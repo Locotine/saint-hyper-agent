@@ -29,14 +29,24 @@ const SIDEBAR_RESIZE_DEFAULT_MIN_WIDTH = 16 * 16;
 /**
  * Soft "drawer" easing for the offcanvas open/close slide, overriding the shell's
  * default `duration-200 ease-linear` (which reads as stepped on wide surfaces). It
- * front-loads the motion and settles softly. Apply to BOTH the sliding container
- * (Sidebar `className`) and the layout `gapClassName` so they animate in lockstep.
+ * front-loads the motion and settles softly. Apply it to the sliding container
+ * (Sidebar `className`); pair it with SIDEBAR_OFFCANVAS_GAP_MOTION_CLASS on `gapClassName`.
  * Shared by the thread sidebar (left) and the right dock so the two slides match.
  * No standing `will-change`: Chromium promotes the layer while the transition runs, and a
  * permanent hint keeps the panel's text rasterized at the old scale after a display or
  * zoom change, so the sidebar stayed blurry until restart.
  */
 const SIDEBAR_OFFCANVAS_MOTION_CLASS = "duration-300 ease-[cubic-bezier(0.32,0.72,0,1)]";
+
+/**
+ * Layout gap for an offcanvas slide: resize the neighbouring content once instead of per
+ * frame. Animating the gap's width reflowed the whole chat column and fired its resize
+ * observers on every frame of the slide, which stuttered badly where painting runs on the
+ * CPU (WebKitGTK). Opening snaps the gap to full width while the panel slides in; closing
+ * keeps the space until the slide (SIDEBAR_OFFCANVAS_MOTION_CLASS, 300ms) has finished.
+ */
+const SIDEBAR_OFFCANVAS_GAP_MOTION_CLASS =
+  "duration-0 group-data-[collapsible=offcanvas]:delay-300";
 
 /**
  * Suppresses the slide entirely — for first mount or a reposition/remount where
@@ -1113,6 +1123,7 @@ export {
   SidebarRail,
   SidebarSeparator,
   SidebarTrigger,
+  SIDEBAR_OFFCANVAS_GAP_MOTION_CLASS,
   SIDEBAR_OFFCANVAS_MOTION_CLASS,
   SIDEBAR_OFFCANVAS_MOTION_SUPPRESSED_CLASS,
   useSidebar,

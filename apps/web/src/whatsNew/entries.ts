@@ -22,6 +22,20 @@ import type { WhatsNewEntry } from "./logic";
 
 export const WHATS_NEW_ENTRIES: readonly WhatsNewEntry[] = [
   {
+    version: "1.2.19",
+    date: "Dec 1",
+    features: [
+      {
+        id: "linux-dmabuf-mesa-render-lag",
+        title: "Smooth chat and terminal again on Linux with Intel and AMD graphics",
+        description:
+          "Saint Hyper Agent on Linux keeps GPU rendering on Intel and AMD graphics again, so the chat, terminal, and the rest of the app no longer lag. The 1.2.18 logo-freeze workaround now applies only to NVIDIA drivers.",
+        details:
+          "`WEBKIT_DISABLE_DMABUF_RENDERER=1` is now injected only when the NVIDIA kernel driver is loaded (`/proc/driver/nvidia/version` or `/sys/module/nvidia_drm`); explicit `WEBKIT_DISABLE_DMABUF_RENDERER` and `SAINT_ENABLE_LINUX_DMABUF=1` are still respected.",
+      },
+    ],
+  },
+  {
     version: "1.2.18",
     date: "Nov 26",
     features: [

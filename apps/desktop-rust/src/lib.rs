@@ -108,16 +108,19 @@ fn resolve_linux_webkit_a11y_bus_address(
     Some(LINUX_DISABLED_WEBKIT_A11Y_BUS_ADDRESS)
 }
 
-/// On Linux desktops (notably Ubuntu 24.04 LTS with WebKitGTK 4.1 under Wayland/NVIDIA/Mesa),
-/// WebKitGTK's DMA-BUF renderer can freeze painting on the initial splash frame while JS and
-/// WebSockets keep running underneath (often only repainting after a resize or a second window).
-/// Disabling the DMA-BUF renderer switches frame sharing to POSIX shared memory while keeping
-/// compositing intact. Users who explicitly set `WEBKIT_DISABLE_DMABUF_RENDERER` or opt back in
-/// via `SAINT_ENABLE_LINUX_DMABUF=1` keep full control.
+/// On Linux desktops with the proprietary NVIDIA driver (notably Ubuntu 24.04 LTS with
+/// WebKitGTK 4.1 under Wayland), WebKitGTK's DMA-BUF renderer can freeze painting on the initial
+/// splash frame while JS and WebSockets keep running underneath. Disabling the DMA-BUF renderer
+/// avoids that, but on current WebKitGTK it also drops accelerated compositing, so the whole UI
+/// paints on the web process main thread and chat/terminal input lags badly on Mesa GPUs (Intel,
+/// AMD) that render DMA-BUF fine. Saint therefore only disables it when the NVIDIA kernel driver
+/// is loaded. Users who explicitly set `WEBKIT_DISABLE_DMABUF_RENDERER` or opt back in via
+/// `SAINT_ENABLE_LINUX_DMABUF=1` keep full control.
 #[cfg(any(target_os = "linux", test))]
 fn resolve_linux_webkit_dmabuf_renderer_env(
     existing_dmabuf_env: Option<&str>,
     enable_dmabuf_opt_in: Option<&str>,
+    nvidia_driver_loaded: bool,
 ) -> Option<&'static str> {
     if existing_dmabuf_env.is_some_and(|value| !value.trim().is_empty()) {
         return None;
@@ -125,7 +128,18 @@ fn resolve_linux_webkit_dmabuf_renderer_env(
     if is_truthy_env_opt_in(enable_dmabuf_opt_in) {
         return None;
     }
+    if !nvidia_driver_loaded {
+        return None;
+    }
     Some(LINUX_DISABLED_WEBKIT_DMABUF_RENDERER)
+}
+
+/// Detects the proprietary NVIDIA kernel driver, the configuration where WebKitGTK's DMA-BUF
+/// renderer freezes the initial frame.
+#[cfg(target_os = "linux")]
+fn linux_nvidia_driver_loaded() -> bool {
+    std::path::Path::new("/proc/driver/nvidia/version").exists()
+        || std::path::Path::new("/sys/module/nvidia_drm").exists()
 }
 
 #[cfg(target_os = "linux")]
@@ -144,6 +158,7 @@ fn configure_linux_webkit_env() {
     if let Some(disabled_dmabuf) = resolve_linux_webkit_dmabuf_renderer_env(
         existing_dmabuf.as_deref(),
         dmabuf_opt_in.as_deref(),
+        linux_nvidia_driver_loaded(),
     ) {
         std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", disabled_dmabuf);
         SAINT_INJECTED_LINUX_WEBKIT_DMABUF.store(true, Ordering::SeqCst);
@@ -2942,22 +2957,45 @@ mod linux_webkit_stability_tests {
     }
 
     #[test]
-    fn linux_webkit_dmabuf_guard_disables_by_default_and_respects_overrides() {
+    fn linux_webkit_dmabuf_guard_disables_only_on_nvidia_and_respects_overrides() {
         assert_eq!(
-            resolve_linux_webkit_dmabuf_renderer_env(None, None),
+            resolve_linux_webkit_dmabuf_renderer_env(None, None, false),
+            None
+        );
+        assert_eq!(
+            resolve_linux_webkit_dmabuf_renderer_env(Some("  "), None, false),
+            None
+        );
+        assert_eq!(
+            resolve_linux_webkit_dmabuf_renderer_env(None, None, true),
             Some(LINUX_DISABLED_WEBKIT_DMABUF_RENDERER)
         );
         assert_eq!(
-            resolve_linux_webkit_dmabuf_renderer_env(Some("  "), None),
+            resolve_linux_webkit_dmabuf_renderer_env(Some("  "), None, true),
             Some(LINUX_DISABLED_WEBKIT_DMABUF_RENDERER)
         );
-        assert_eq!(resolve_linux_webkit_dmabuf_renderer_env(Some("0"), None), None);
-        assert_eq!(resolve_linux_webkit_dmabuf_renderer_env(Some("1"), None), None);
-        assert_eq!(resolve_linux_webkit_dmabuf_renderer_env(None, Some("1")), None);
-        assert_eq!(resolve_linux_webkit_dmabuf_renderer_env(None, Some("true")), None);
-        assert_eq!(resolve_linux_webkit_dmabuf_renderer_env(None, Some("YES")), None);
         assert_eq!(
-            resolve_linux_webkit_dmabuf_renderer_env(None, Some("0")),
+            resolve_linux_webkit_dmabuf_renderer_env(Some("0"), None, true),
+            None
+        );
+        assert_eq!(
+            resolve_linux_webkit_dmabuf_renderer_env(Some("1"), None, true),
+            None
+        );
+        assert_eq!(
+            resolve_linux_webkit_dmabuf_renderer_env(None, Some("1"), true),
+            None
+        );
+        assert_eq!(
+            resolve_linux_webkit_dmabuf_renderer_env(None, Some("true"), true),
+            None
+        );
+        assert_eq!(
+            resolve_linux_webkit_dmabuf_renderer_env(None, Some("YES"), true),
+            None
+        );
+        assert_eq!(
+            resolve_linux_webkit_dmabuf_renderer_env(None, Some("0"), true),
             Some(LINUX_DISABLED_WEBKIT_DMABUF_RENDERER)
         );
     }

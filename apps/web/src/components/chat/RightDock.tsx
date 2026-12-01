@@ -31,6 +31,7 @@ import { IconButton } from "../ui/icon-button";
 import { Menu, MenuItem, MenuTrigger } from "../ui/menu";
 import {
   Sidebar,
+  SIDEBAR_OFFCANVAS_GAP_MOTION_CLASS,
   SIDEBAR_OFFCANVAS_MOTION_CLASS,
   SIDEBAR_OFFCANVAS_MOTION_SUPPRESSED_CLASS,
   SidebarProvider,
@@ -275,8 +276,8 @@ export function RightDock(props: RightDockProps) {
 
   // Smooth drawer-style easing for the open/close slide. `ease-linear` (the
   // sidebar default) reads as stepped/janky on the wide dock; this curve front-
-  // loads motion and settles softly. Applied to both the width gap and the
-  // sliding container so they stay in lockstep.
+  // loads motion and settles softly. The width gap resizes the chat once instead of
+  // per frame (SIDEBAR_OFFCANVAS_GAP_MOTION_CLASS).
   const chromeMotionClass = shouldSuppressChromeMotion
     ? SIDEBAR_OFFCANVAS_MOTION_SUPPRESSED_CLASS
     : SIDEBAR_OFFCANVAS_MOTION_CLASS;
@@ -299,7 +300,11 @@ export function RightDock(props: RightDockProps) {
         style={maximized ? { width: expandedWidth || undefined, zIndex: 30 } : undefined}
         data-dock-maximized={maximized ? "true" : undefined}
         innerClassName={CHAT_BACKGROUND_CLASS_NAME}
-        gapClassName={chromeMotionClass}
+        gapClassName={
+          shouldSuppressChromeMotion
+            ? SIDEBAR_OFFCANVAS_MOTION_SUPPRESSED_CLASS
+            : SIDEBAR_OFFCANVAS_GAP_MOTION_CLASS
+        }
         transparentSurface
         rail={!maximized && <SidebarRail />}
         resizable={{

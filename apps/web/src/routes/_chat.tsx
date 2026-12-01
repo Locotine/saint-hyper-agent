@@ -60,6 +60,7 @@ import { resolveProviderSendAvailabilityWithRefresh } from "~/lib/providerAvaila
 import { toastManager } from "~/components/ui/toast";
 import {
   Sidebar,
+  SIDEBAR_OFFCANVAS_GAP_MOTION_CLASS,
   SIDEBAR_OFFCANVAS_MOTION_CLASS,
   SidebarInstanceProvider,
   SidebarProvider,
@@ -599,7 +600,7 @@ function ChatRouteLayout() {
       // Match the right dock's soft drawer slide (shared token) instead of the
       // shell's default `ease-linear`. Applied to the container + gap in lockstep.
       className={cn("h-full text-foreground", SIDEBAR_OFFCANVAS_MOTION_CLASS)}
-      gapClassName={SIDEBAR_OFFCANVAS_MOTION_CLASS}
+      gapClassName={SIDEBAR_OFFCANVAS_GAP_MOTION_CLASS}
       transparentSurface
       resizable={THREAD_SIDEBAR_RESIZABLE}
     >

@@ -549,7 +549,10 @@ export function ChatHeader({
   const togglesRightDock = onToggleRightDock !== undefined;
   const hasActionControls =
     !minimalChrome && (!hideHandoffControls || activeProjectScripts !== undefined);
-  const rightPanelToggleControl = showDiffToggle ? (
+  // While the dock is open its own header carries the collapse button at the same window
+  // corner, so the chat header drops its toggle instead of showing a second one.
+  const showRightPanelToggle = showDiffToggle && !(togglesRightDock && rightDockOpen);
+  const rightPanelToggleControl = showRightPanelToggle ? (
     <Tooltip>
       <TooltipTrigger
         render={

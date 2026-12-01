@@ -2236,7 +2236,9 @@ async function waitForMountedChatReady(options: {
         "Active thread detail did not hydrate.",
       ).toBe(true);
     },
-    { timeout: 20_000, interval: 16 },
+    // The first full-app mount in a run transforms the whole ChatView graph; on a busy
+    // machine that alone took ~21s, so 20s flaked. Stays well under the 90s test timeout.
+    { timeout: 60_000, interval: 16 },
   );
   await waitForLayout();
 }

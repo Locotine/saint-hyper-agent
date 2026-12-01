@@ -1,5 +1,23 @@
 # Changelog
 
+## 1.2.19 — 2026-12-01
+
+**Fixed laggy chat, terminal, and UI on Linux desktops with Intel/AMD (Mesa) GPUs caused by the 1.2.18 DMA-BUF workaround.**
+
+### Fixed
+
+- **Linux WebKitGTK Software-Rendering Lag (`apps/desktop-rust/src/lib.rs`)**:
+  - `WEBKIT_DISABLE_DMABUF_RENDERER=1` is now set only when the proprietary NVIDIA kernel driver is loaded (`/proc/driver/nvidia/version` or `/sys/module/nvidia_drm`). On WebKitGTK 2.54 disabling DMA-BUF also dropped accelerated compositing, so the whole UI painted on the web process main thread (~40–60% CPU at idle) and chat and terminal input lagged on Mesa GPUs that render DMA-BUF correctly.
+  - Explicit `WEBKIT_DISABLE_DMABUF_RENDERER` values and the `SAINT_ENABLE_LINUX_DMABUF=1` opt-in are still respected. Non-NVIDIA users who hit the splash freeze can set `WEBKIT_DISABLE_DMABUF_RENDERER=1`.
+- **Remote SSH: one connection per host, no more mutual restarts (`apps/desktop-rust/src/remote_ssh.rs`)**:
+  - Each host now has exactly one SSH login from a desktop: a ControlMaster the app owns (`ssh -N`, not `-f`). Scripts, the server forward and Browser panel forwards all multiplex over it (`ssh -O forward` / `-O cancel`); when it drops, reconnect rebuilds it and keeps the same local port. Before, a dead master's leftover socket made every reconnect leave one more detached `ssh -f -N` login behind (31 logins to one host), until the host started dropping sessions.
+  - A dead control socket is removed before starting a master, concurrent connects cannot start two, and a detached master left by an older Saint is asked to exit.
+  - Two desktops of one remote account running the same Saint version from different builds no longer restart each other's server every ~30 s: a running server that differs only in bundle hash is reused. The remote server keeps running in tmux across disconnects.
+  - Browser and phone clients reach Remote SSH through the desktop LAN relay, so they get the same behavior.
+- **Sidebar and right dock slide (`apps/web/src/components/ui/sidebar.tsx`, `RightDock.tsx`, `routes/_chat.tsx`)**: the panels still slide, but the chat column now resizes once instead of on every frame, which reflowed the transcript and re-rendered the chat ~18 times per toggle.
+- **Duplicate right sidebar toggle (`apps/web/src/components/chat/ChatHeader.tsx`)**: while the right dock is open, only its own collapse button shows at the window corner.
+- **Flaky browser test (`apps/web/src/components/ChatView.browser.tsx`)**: the first full-app mount may take up to 60 s (was 20 s) on a busy machine.
+
 ## 1.2.18 — 2026-11-26
 
 **Fixed Ubuntu 24.04 LTS / Linux WebKitGTK DMA-BUF initial-frame splash freeze, spurious `"Reconnecting to Saint…"` banner on working Remote SSH chats, and remote `lastThreadRoute` startup stall & splash-screen recovery deadlock.**
