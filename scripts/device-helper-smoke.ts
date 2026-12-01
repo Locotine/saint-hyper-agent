@@ -262,6 +262,38 @@ class FrameCollector {
 
 const sleep = (ms: number) => new Promise((resolvePromise) => setTimeout(resolvePromise, ms));
 
+const ATTACH_TIMEOUT_MS = 120_000;
+const DESCRIBE_UI_READY_TIMEOUT_MS = 30_000;
+
+type UiTree = { role?: string; children?: unknown[] };
+
+/**
+ * Reads the accessibility tree once SpringBoard answers. Right after the home
+ * button the simulator can briefly have no frontmost application, which failed
+ * the smoke on hosted runners although the helper itself was fine; any other
+ * error still fails at once.
+ */
+async function describeUiWhenReady(client: HelperClient): Promise<UiTree> {
+  const deadline = Date.now() + DESCRIBE_UI_READY_TIMEOUT_MS;
+  for (;;) {
+    let notReady: string;
+    try {
+      const described = await client.call("describe-ui", { maxDepth: 6 });
+      const tree = described["tree"] as UiTree | undefined;
+      if (tree && (tree.children ?? []).length > 0) return tree;
+      notReady = tree ? "accessibility tree has no children" : "describe-ui returned no tree";
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (!/no frontmost application/i.test(message)) throw error;
+      notReady = message;
+    }
+    if (Date.now() >= deadline) {
+      throw new Error(`${notReady} (still after ${DESCRIBE_UI_READY_TIMEOUT_MS / 1000}s)`);
+    }
+    await sleep(1000);
+  }
+}
+
 /** The NAL unit types present in an Annex B payload. */
 function naluTypes(payload: Uint8Array): number[] {
   const types: number[] = [];
@@ -460,7 +492,9 @@ async function main(): Promise<void> {
     client = new HelperClient(child);
 
     step("Attaching");
-    const attached = await client.call("attach", { udid: device.udid });
+    // A freshly booted iOS 26.x simulator on a hosted runner took over 45s to
+    // attach (macos-15 / Xcode 26.2), so the first attach gets a longer budget.
+    const attached = await client.call("attach", { udid: device.udid }, ATTACH_TIMEOUT_MS);
     const capabilities = attached["capabilities"] as { input: boolean; accessibility: boolean };
     info(
       `${attached["name"]} ${attached["pixelWidth"]}x${attached["pixelHeight"]} @${attached["scale"]}x, ` +
@@ -542,10 +576,8 @@ async function main(): Promise<void> {
     await sleep(1200);
 
     step("Dumping the accessibility tree");
-    const described = await client.call("describe-ui", { maxDepth: 6 });
-    const tree = described["tree"] as { role?: string; children?: unknown[] } | undefined;
-    assert(Boolean(tree), "describe-ui returned no tree");
-    const children = tree!.children ?? [];
+    const tree = await describeUiWhenReady(client);
+    const children = tree.children ?? [];
     info(`root role=${tree!.role} children=${children.length}`);
     assert(children.length > 0, "accessibility tree has no children");
 

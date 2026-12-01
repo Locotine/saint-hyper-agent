@@ -31,7 +31,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [macos-14, macos-15, macos-26]
+        # GitHub retired the macos-14 image ("configuration not supported").
+        runner: [macos-15, macos-26]
     steps:
       - name: List installed Xcodes
         run: |
@@ -57,11 +58,8 @@ jobs:
         # than failing — but the pairs here are the ones worth spending a runner
         # on. Refresh when an image's Xcode set moves.
         include:
-          # macOS 14 tops out at Xcode 16.2; this is the old-toolchain floor.
-          - runner: macos-14
-            xcode: "15.4"
-          - runner: macos-14
-            xcode: "16.2"
+          # The old-toolchain floor. GitHub retired the macos-14 image (and with it
+          # Xcode 15.4 / 16.2), so the oldest pair left is macos-15's Xcode 16.4.
           - runner: macos-15
             xcode: "16.4"
           - runner: macos-15
