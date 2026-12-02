@@ -14,13 +14,6 @@ import {
 } from "./flow";
 import { SapListInput } from "./sap";
 import {
-  AegisAlertsInput,
-  AegisResolveInput,
-  AegisStatusInput,
-  AegisUnfreezeInput,
-  AegisUpdateInput,
-} from "./aegis";
-import {
   CyberSecuritySetFindingStatusInput,
   CyberSecurityStartInput,
   CyberSecurityStatusInput,
@@ -236,7 +229,7 @@ import {
   ProviderListSkillsInput,
   ProviderSkillsCatalogInput,
 } from "./providerDiscovery";
-import { ProviderCompactThreadInput } from "./provider";
+import { ProviderCompactThreadInput, ProviderGetContextUsageInput } from "./provider";
 import {
   PullRequestActionInput,
   PullRequestCommentInput,
@@ -356,11 +349,6 @@ export const WS_METHODS = {
   ledgerExport: "ledger.export",
   ledgerHandle: "ledger.handle",
   sapList: "sap.list",
-  aegisStatus: "aegis.status",
-  aegisAlerts: "aegis.alerts",
-  aegisResolve: "aegis.resolve",
-  aegisUpdate: "aegis.update",
-  aegisUnfreeze: "aegis.unfreeze",
   cyberSecurityStatus: "cyberSecurity.status",
   cyberSecurityStart: "cyberSecurity.start",
   cyberSecuritySetFindingStatus: "cyberSecurity.setFindingStatus",
@@ -423,6 +411,7 @@ export const WS_METHODS = {
   // Provider discovery
   providerGetComposerCapabilities: "provider.getComposerCapabilities",
   providerCompactThread: "provider.compactThread",
+  providerGetContextUsage: "provider.getContextUsage",
   providerListCommands: "provider.listCommands",
   providerListSkills: "provider.listSkills",
   providerListSkillsCatalog: "provider.listSkillsCatalog",
@@ -678,11 +667,6 @@ const WebSocketRequestBody = Schema.Union([
   tagRequestBody(WS_METHODS.ledgerExport, LedgerExportInput),
   tagRequestBody(WS_METHODS.ledgerHandle, LedgerHandleInput),
   tagRequestBody(WS_METHODS.sapList, SapListInput),
-  tagRequestBody(WS_METHODS.aegisStatus, AegisStatusInput),
-  tagRequestBody(WS_METHODS.aegisAlerts, AegisAlertsInput),
-  tagRequestBody(WS_METHODS.aegisResolve, AegisResolveInput),
-  tagRequestBody(WS_METHODS.aegisUpdate, AegisUpdateInput),
-  tagRequestBody(WS_METHODS.aegisUnfreeze, AegisUnfreezeInput),
   tagRequestBody(WS_METHODS.cyberSecurityStatus, CyberSecurityStatusInput),
   tagRequestBody(WS_METHODS.cyberSecurityStart, CyberSecurityStartInput),
   tagRequestBody(WS_METHODS.cyberSecuritySetFindingStatus, CyberSecuritySetFindingStatusInput),
@@ -741,6 +725,7 @@ const WebSocketRequestBody = Schema.Union([
   // Provider discovery
   tagRequestBody(WS_METHODS.providerGetComposerCapabilities, ProviderGetComposerCapabilitiesInput),
   tagRequestBody(WS_METHODS.providerCompactThread, ProviderCompactThreadInput),
+  tagRequestBody(WS_METHODS.providerGetContextUsage, ProviderGetContextUsageInput),
   tagRequestBody(WS_METHODS.providerListCommands, ProviderListCommandsInput),
   tagRequestBody(WS_METHODS.providerListSkills, ProviderListSkillsInput),
   tagRequestBody(WS_METHODS.providerListSkillsCatalog, ProviderSkillsCatalogInput),

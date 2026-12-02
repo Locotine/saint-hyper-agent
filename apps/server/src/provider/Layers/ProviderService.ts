@@ -14,6 +14,8 @@ import {
   EventId,
   ProviderCompactThreadInput,
   ProviderForkThreadInput,
+  ProviderGetContextUsageInput,
+  type ProviderGetContextUsageResult,
   ModelSelection,
   RuntimeMode,
   TrimmedNonEmptyString,
@@ -5646,6 +5648,33 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
         );
       });
 
+    const getContextUsage: NonNullable<ProviderServiceShape["getContextUsage"]> = (rawInput) =>
+      Effect.gen(function* () {
+        const input = yield* decodeInputOrValidationError({
+          operation: "ProviderService.getContextUsage",
+          schema: ProviderGetContextUsageInput,
+          payload: rawInput,
+        });
+        const emptyResult: ProviderGetContextUsageResult = {
+          supported: false,
+          live: false,
+          categories: [],
+          mcpTools: [],
+          deferredBuiltinTools: [],
+          systemTools: [],
+          systemPromptSections: [],
+          memoryFiles: [],
+          agents: [],
+        };
+        for (const adapter of adapters) {
+          if (!adapter.getContextUsage) continue;
+          const active = yield* adapter.hasSession(input.threadId);
+          if (!active) continue;
+          return yield* adapter.getContextUsage(input.threadId);
+        }
+        return emptyResult;
+      });
+
     const runStopAll = () =>
       Effect.gen(function* () {
         const stoppedAt = new Date().toISOString();
@@ -5799,6 +5828,7 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
       cancelClaudeCompactionDiscovery,
       rollbackConversation,
       compactThread,
+      getContextUsage,
       closeRuntimeEvents,
       getRuntimeEventPumpHealth: () => Effect.sync(runtimeEventPumpHealth.snapshot),
       // Each access creates a fresh PubSub subscription so that multiple

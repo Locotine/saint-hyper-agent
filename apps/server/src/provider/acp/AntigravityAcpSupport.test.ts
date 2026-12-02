@@ -1,3 +1,7 @@
+import * as nodeFs from "node:fs/promises";
+import * as nodeOs from "node:os";
+import * as nodePath from "node:path";
+
 import type * as Acp from "@agentclientprotocol/sdk";
 import { Effect } from "effect";
 import { describe, expect, it } from "vitest";
@@ -8,6 +12,7 @@ import {
   buildAntigravityAcpSpawnInput,
   buildAntigravityPromptUsageSnapshot,
   parseAntigravityAcpConfigModels,
+  readLatestAntigravityTranscriptStepTokens,
   resolveAntigravityAcpAuthMethodId,
   resolveAntigravityAcpModeId,
   resolveAntigravityAcpModelChoice,
@@ -663,5 +668,53 @@ describe("AntigravityAcpSupport", () => {
       lastUsedTokens: 60_000,
       compactsAutomatically: true,
     });
+  });
+
+  it("reads the latest single-step occupancy from transcript.jsonl when usage_update was missed", async () => {
+    const tempHome = await nodeFs.mkdtemp(nodePath.join(nodeOs.tmpdir(), "saint-agy-transcript-"));
+    try {
+      const sessionId = "conv-123";
+      const logDir = nodePath.join(
+        tempHome,
+        ".gemini",
+        "antigravity-cli",
+        "brain",
+        sessionId,
+        ".system_generated",
+        "logs",
+      );
+      await nodeFs.mkdir(logDir, { recursive: true });
+      await nodeFs.writeFile(
+        nodePath.join(logDir, "transcript.jsonl"),
+        [
+          JSON.stringify({ type: "USER_INPUT", content: "hi" }),
+          JSON.stringify({
+            type: "PLANNER_RESPONSE",
+            input_tokens: 20_000,
+            cache_read_tokens: 100_000,
+            output_tokens: 500,
+          }),
+          JSON.stringify({ type: "GENERIC", content: "tool output" }),
+          JSON.stringify({
+            type: "PLANNER_RESPONSE",
+            input_tokens: 4_000,
+            cache_read_tokens: 120_500,
+            output_tokens: 700,
+            thinking_tokens: 300,
+          }),
+          JSON.stringify({ type: "GENERIC", content: "trailing" }),
+        ].join("\n") + "\n",
+        "utf8",
+      );
+
+      await expect(
+        readLatestAntigravityTranscriptStepTokens(sessionId, { homeDir: tempHome }),
+      ).resolves.toBe(125_500);
+      await expect(
+        readLatestAntigravityTranscriptStepTokens("../escape", { homeDir: tempHome }),
+      ).resolves.toBeUndefined();
+    } finally {
+      await nodeFs.rm(tempHome, { recursive: true, force: true });
+    }
   });
 });

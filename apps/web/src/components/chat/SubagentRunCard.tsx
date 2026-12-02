@@ -13,6 +13,7 @@ import { pluralize } from "@saint/shared/text";
 import { Fragment, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
 import { useNowMs } from "~/hooks/useNowMs";
+import { deriveLatestContextWindowState } from "~/lib/contextWindow";
 import {
   BackgroundTrayIcon,
   ChatBubbleIcon,
@@ -31,6 +32,8 @@ import { DisclosureChevron } from "../ui/DisclosureChevron";
 import { DisclosureRegion } from "../ui/DisclosureRegion";
 import { LiveStatusSpinner } from "../ui/spinner";
 import type { ComposerSubagentStripItem } from "./ComposerSubagentStrip.logic";
+import { formatContextMonitorTokens } from "./ContextMonitor.logic";
+import { ContextWindowMeter } from "./ContextWindowMeter";
 import {
   collectLiveSubagentRunItems,
   deriveSubagentRunCard,
@@ -110,6 +113,17 @@ function SubagentRunRowView({
   const openThread = threadId && context ? () => context.onOpenThread(threadId) : undefined;
   const onStop = context?.onStop;
   const onBackground = context?.onBackground;
+  const childThread = threadId
+    ? context?.threads.find((candidate) => candidate.id === threadId)
+    : undefined;
+  const childContextUsage = childThread
+    ? deriveLatestContextWindowState(childThread.activities).snapshot
+    : null;
+  const childContextLabel = childContextUsage
+    ? childContextUsage.usedPercentage !== null
+      ? `${Math.round(childContextUsage.usedPercentage)}%`
+      : formatContextMonitorTokens(childContextUsage.usedTokens)
+    : null;
   // One color in the row: the live spinner. Outcomes stay muted except failures.
   const wordToneClassName =
     description.statusKind === "failed"
@@ -163,6 +177,13 @@ function SubagentRunRowView({
             </span>
           </span>
         </button>
+        {childContextUsage ? (
+          <ContextWindowMeter
+            usage={childContextUsage}
+            inlineLabel={childContextLabel}
+            triggerClassName="relative z-[1]"
+          />
+        ) : null}
         {row.nested.length > 0 ? (
           <Button
             type="button"

@@ -9,8 +9,8 @@ import { applicableScanners, SCANNERS } from "./registry.ts";
 
 // The OS sandbox has its own tests; here no sandbox exists, which is also what Windows and a host
 // without bwrap or sandbox-exec look like, so the scanner runs plain and the fake binary is reachable.
-vi.mock("../../aegis/sandbox.ts", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("../../aegis/sandbox.ts")>()),
+vi.mock("./scannerSandbox.ts", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./scannerSandbox.ts")>()),
   detectSandbox: () => null,
   sandboxLauncher: vi.fn(),
 }));

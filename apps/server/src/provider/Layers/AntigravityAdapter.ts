@@ -1,5 +1,4 @@
 import { providerProcessPriorityEnabled } from "../../providerProcessPriority";
-import { planProviderLaunch } from "../../aegis/providerLaunch.ts";
 import { recordAgentProcess } from "../../economy/agentProcesses.ts";
 import crypto from "node:crypto";
 import type { ChildProcess } from "node:child_process";
@@ -49,6 +48,7 @@ import {
   type AgentGatewaySessionLease,
   withAgentGatewayTurnCancellation,
 } from "../../agentGateway/sessionLease.ts";
+import { readLatestAntigravityTranscriptStepTokens } from "../acp/AntigravityAcpSupport.ts";
 import { ServerConfig } from "../../config.ts";
 import { buildProviderChildEnvironment } from "../../providerChildEnvironment.ts";
 import {
@@ -1718,12 +1718,40 @@ const makeAntigravityAdapter = (dependencies: AntigravityAdapterDependencies = {
       const cachedInputTokens = usage.cacheReadTokens;
       const outputTokens = usage.outputTokens;
       const reasoningOutputTokens = usage.thinkingTokens;
-      const usedTokens = inputTokens + cachedInputTokens + outputTokens + reasoningOutputTokens;
-      if (usedTokens <= 0) return;
+      const reportedTotalTokens =
+        inputTokens + cachedInputTokens + outputTokens + reasoningOutputTokens;
+      if (reportedTotalTokens <= 0) return;
+      let usedTokens = reportedTotalTokens;
       if (options?.isFinalResult) {
+        // Print-mode `result.usage` sums every step across a multi-step tool loop.
+        // Preserve the latest single step's context occupancy when step usage was observed
+        // so the context meter does not clamp to 100%, and keep the sum in totalProcessedTokens.
+        const activeStepUsage =
+          context.turnStdoutStepUsage.size > 0
+            ? context.turnStdoutStepUsage
+            : context.turnTranscriptStepUsage;
+        let latestStepIndex = -1;
+        let latestStepUsage: AntigravityTokenUsage | undefined;
+        for (const [stepIndex, stepUsage] of activeStepUsage) {
+          if (stepIndex >= latestStepIndex) {
+            latestStepIndex = stepIndex;
+            latestStepUsage = stepUsage;
+          }
+        }
+        if (latestStepUsage) {
+          const latestStepTokens =
+            latestStepUsage.inputTokens +
+            latestStepUsage.cacheReadTokens +
+            latestStepUsage.outputTokens +
+            latestStepUsage.thinkingTokens;
+          if (latestStepTokens > 0) {
+            usedTokens = latestStepTokens;
+          }
+        }
         context.totalProcessedTokens = Math.max(
           context.totalProcessedTokens,
           context.turnBaseProcessedTokens + outputTokens + reasoningOutputTokens,
+          reportedTotalTokens,
           usedTokens,
         );
       } else if (typeof options?.stepIndex === "number") {
@@ -2207,9 +2235,11 @@ const makeAntigravityAdapter = (dependencies: AntigravityAdapterDependencies = {
         readonly conversationId: string;
         readonly ownConversationId: string;
         readonly modelName?: string;
+        readonly transcriptPath?: string;
       },
     ): Promise<void> => {
-      const { eventName, payload, conversationId, ownConversationId, modelName } = input;
+      const { eventName, payload, conversationId, ownConversationId, modelName, transcriptPath } =
+        input;
       let child = context.foreignConversations.get(conversationId);
       if (!child) {
         child = {
@@ -2345,6 +2375,39 @@ const makeAntigravityAdapter = (dependencies: AntigravityAdapterDependencies = {
           );
         }
       } else if (eventName === "stop") {
+        const foreignUsedTokens = await readLatestAntigravityTranscriptStepTokens(conversationId, {
+          ...(transcriptPath ? { transcriptPath } : {}),
+        });
+        if (foreignUsedTokens !== undefined && foreignUsedTokens > 0) {
+          const foreignMaxTokens = resolveAntigravityModelMaxTokens(
+            modelName ?? context.modelName ?? context.session.model ?? DEFAULT_MODEL,
+          );
+          offer(
+            withForeignProviderRefs(
+              {
+                ...base(context),
+                type: "thread.token-usage.updated",
+                payload: {
+                  usage: {
+                    usedTokens: foreignUsedTokens,
+                    ...(foreignMaxTokens !== undefined
+                      ? {
+                          maxTokens: foreignMaxTokens,
+                          usedPercent: Math.min(100, (foreignUsedTokens / foreignMaxTokens) * 100),
+                        }
+                      : {}),
+                  },
+                },
+                raw: raw("foreign-transcript-usage", {
+                  conversationId,
+                  usedTokens: foreignUsedTokens,
+                }),
+              } satisfies ProviderRuntimeEvent,
+              conversationId,
+              ownConversationId,
+            ),
+          );
+        }
         // The subagent finished; settle its child turn. Never tear down the
         // session's own CLI process for a foreign stop.
         settleForeignConversation(context, conversationId, ownConversationId, child, {
@@ -2402,6 +2465,7 @@ const makeAntigravityAdapter = (dependencies: AntigravityAdapterDependencies = {
             conversationId,
             ownConversationId,
             ...(modelName ? { modelName } : {}),
+            ...(transcriptPath ? { transcriptPath } : {}),
           });
           continue;
         }
@@ -3014,23 +3078,12 @@ const makeAntigravityAdapter = (dependencies: AntigravityAdapterDependencies = {
               : {}),
           });
           const turnCwd = context.session.cwd ?? serverConfig.cwd;
-          const launch = yield* Effect.promise(() =>
-            planProviderLaunch({
-              threadId: context.session.threadId,
-              provider: "antigravity",
-              cwd: turnCwd,
-              env: turnEnv,
-              writable: [runDir],
-            }),
-          );
           child = spawnProcess(context.binaryPath, args, {
             lowerPriority: yield* providerProcessPriorityEnabled,
             cwd: turnCwd,
-            env: { ...turnEnv, ...launch.env },
-            ...(launch.sandbox ? { sandbox: launch.sandbox } : {}),
+            env: turnEnv,
             stdio: ["ignore", "pipe", "pipe"],
           });
-          launch.attach(child);
           recordAgentProcess(context.session.threadId, child.pid);
         } catch (cause) {
           releaseTurnGatewayLease(context, gatewaySessionLease);

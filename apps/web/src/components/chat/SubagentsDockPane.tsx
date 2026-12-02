@@ -11,7 +11,7 @@
 import type { ThreadId } from "@saint/contracts";
 import { threadRouteParam } from "@saint/shared/hostId";
 import { useNavigate } from "@tanstack/react-router";
-import { useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 
 import { DisclosureRegion } from "~/components/ui/DisclosureRegion";
 import { DisclosureChevron } from "~/components/ui/DisclosureChevron";
@@ -19,13 +19,18 @@ import { IconButton } from "~/components/ui/icon-button";
 import { stripDiffSearchParams } from "~/diffRouteSearch";
 import { useHostId } from "~/hosts/hostScope";
 import { useNowMs } from "~/hooks/useNowMs";
+import { deriveLatestContextWindowState, type ContextWindowSnapshot } from "~/lib/contextWindow";
 import { BackgroundTrayIcon, BackToParentIcon, StopIcon } from "~/lib/icons";
 import { formatRelativeTime } from "~/lib/relativeTime";
 import { subagentStatusTextToneClassName } from "~/lib/subagentPresentation";
 import { cn } from "~/lib/utils";
 import { useRightDockStore } from "~/rightDockStore";
+import { useStore } from "~/store";
+import { retainThreadDetailSubscription } from "~/threadDetailSubscriptionRetention";
 
 import { formatClockDuration } from "../../session-logic";
+import { formatContextMonitorTokens } from "./ContextMonitor.logic";
+import { ContextWindowMeter } from "./ContextWindowMeter";
 import { ENVIRONMENT_ROW_ICON_CLASS_NAME, EnvironmentRow } from "./environment/EnvironmentRow";
 import {
   environmentSubagentElapsedMs,
@@ -71,12 +76,14 @@ function ListHeading({ label, count }: { label: string; count: number }) {
 
 function ActiveSubagentRow({
   item,
+  contextUsage,
   nowMs,
   onOpen,
   onBackground,
   onStop,
 }: {
   item: EnvironmentSubagentRosterItem;
+  contextUsage?: ContextWindowSnapshot | null;
   nowMs: number;
   onOpen: (threadId: ThreadId) => void;
   onBackground: (item: EnvironmentSubagentRosterItem) => void;
@@ -87,6 +94,11 @@ function ActiveSubagentRow({
   const showBackground = item.isActive && !item.isBackground;
   const showStop = item.isActive;
   const actionCount = Number(showBackground) + Number(showStop);
+  const contextLabel = contextUsage
+    ? contextUsage.usedPercentage !== null
+      ? `${Math.round(contextUsage.usedPercentage)}%`
+      : formatContextMonitorTokens(contextUsage.usedTokens)
+    : null;
 
   // The actions overlay the first line instead of nesting inside the row (a button cannot
   // contain a button); on hover the time gives way to a spacer that reserves their slot.
@@ -126,6 +138,7 @@ function ActiveSubagentRow({
                 {item.statusLabel ?? "Running"}
               </span>
               {meta ? ` · ${meta}` : null}
+              {contextLabel ? ` · ctx ${contextLabel}` : null}
             </span>
           </span>
         }
@@ -139,6 +152,11 @@ function ActiveSubagentRow({
         data-testid="subagents-pane-active-row"
         onClick={() => onOpen(item.threadId)}
       />
+      {contextUsage ? (
+        <div className="absolute right-2 bottom-1 z-[1]">
+          <ContextWindowMeter usage={contextUsage} inlineLabel={contextLabel} />
+        </div>
+      ) : null}
       {actionCount > 0 ? (
         <div className="pointer-events-none invisible absolute top-0.5 right-2 flex items-center opacity-0 transition-opacity group-focus-within/subagent:pointer-events-auto group-focus-within/subagent:visible group-focus-within/subagent:opacity-100 group-hover/subagent:pointer-events-auto group-hover/subagent:visible group-hover/subagent:opacity-100">
           {showBackground ? (
@@ -167,10 +185,12 @@ function ActiveSubagentRow({
 
 function DoneSubagentRow({
   item,
+  contextUsage,
   nowMs,
   onOpen,
 }: {
   item: EnvironmentSubagentRosterItem;
+  contextUsage?: ContextWindowSnapshot | null;
   nowMs: number;
   onOpen: (threadId: ThreadId) => void;
 }) {
@@ -178,43 +198,55 @@ function DoneSubagentRow({
   const outcome =
     item.statusKind === "failed" || item.statusKind === "stopped" ? item.statusLabel : null;
   const finishedAgo = finishedAgoLabel(item, nowMs);
+  const contextLabel = contextUsage
+    ? contextUsage.usedPercentage !== null
+      ? `${Math.round(contextUsage.usedPercentage)}%`
+      : formatContextMonitorTokens(contextUsage.usedTokens)
+    : null;
   return (
-    <EnvironmentRow
-      compact
-      icon={<SubagentAvatar seed={item.key} accentColor={item.accentColor} className="size-5" />}
-      label={
-        <span className="flex min-w-0 items-baseline gap-2">
-          <span className="min-w-0 truncate">{item.primaryLabel}</span>
-          {outcome ? (
-            <span
-              className={cn(
-                "shrink-0 text-ui-sm",
-                subagentStatusTextToneClassName(item.statusKind),
-              )}
-            >
-              {outcome}
-            </span>
-          ) : null}
-        </span>
-      }
-      trailing={
-        finishedAgo ? (
-          <span className={cn("text-ui-sm", SECONDARY_TEXT_CLASS_NAME)}>{finishedAgo}</span>
-        ) : null
-      }
-      className={cn(item.isViewed && "bg-[var(--color-background-elevated-secondary)]")}
-      title={rowTooltip(item)}
-      aria-label={`Open subagent ${item.fullLabel}${item.statusLabel ? ` (${item.statusLabel})` : ""}`}
-      aria-current={item.isViewed ? "page" : undefined}
-      data-testid="subagents-pane-done-row"
-      onClick={() => onOpen(item.threadId)}
-    />
+    <div className="flex min-w-0 items-center gap-0.5">
+      <EnvironmentRow
+        compact
+        icon={<SubagentAvatar seed={item.key} accentColor={item.accentColor} className="size-5" />}
+        label={
+          <span className="flex min-w-0 items-baseline gap-2">
+            <span className="min-w-0 truncate">{item.primaryLabel}</span>
+            {outcome ? (
+              <span
+                className={cn(
+                  "shrink-0 text-ui-sm",
+                  subagentStatusTextToneClassName(item.statusKind),
+                )}
+              >
+                {outcome}
+              </span>
+            ) : null}
+          </span>
+        }
+        trailing={
+          finishedAgo ? (
+            <span className={cn("text-ui-sm", SECONDARY_TEXT_CLASS_NAME)}>{finishedAgo}</span>
+          ) : null
+        }
+        className={cn(
+          "min-w-0 flex-1",
+          item.isViewed && "bg-[var(--color-background-elevated-secondary)]",
+        )}
+        title={rowTooltip(item)}
+        aria-label={`Open subagent ${item.fullLabel}${item.statusLabel ? ` (${item.statusLabel})` : ""}`}
+        aria-current={item.isViewed ? "page" : undefined}
+        data-testid="subagents-pane-done-row"
+        onClick={() => onOpen(item.threadId)}
+      />
+      {contextUsage ? <ContextWindowMeter usage={contextUsage} inlineLabel={contextLabel} /> : null}
+    </div>
   );
 }
 
 export function SubagentsList({
   roster,
   parent,
+  contextByThreadId,
   nowMs,
   onOpen,
   onBackground,
@@ -222,6 +254,7 @@ export function SubagentsList({
 }: {
   roster: EnvironmentSubagentRoster;
   parent: SubagentParentRow | null;
+  contextByThreadId?: ReadonlyMap<ThreadId, ContextWindowSnapshot>;
   nowMs: number;
   onOpen: (threadId: ThreadId) => void;
   onBackground: (item: EnvironmentSubagentRosterItem) => void;
@@ -257,6 +290,7 @@ export function SubagentsList({
             <ActiveSubagentRow
               key={item.key}
               item={item}
+              contextUsage={contextByThreadId?.get(item.threadId) ?? null}
               nowMs={nowMs}
               onOpen={onOpen}
               onBackground={onBackground}
@@ -269,11 +303,23 @@ export function SubagentsList({
         <>
           <ListHeading label="Done" count={previous.length} />
           {visibleDone.map((item) => (
-            <DoneSubagentRow key={item.key} item={item} nowMs={nowMs} onOpen={onOpen} />
+            <DoneSubagentRow
+              key={item.key}
+              item={item}
+              contextUsage={contextByThreadId?.get(item.threadId) ?? null}
+              nowMs={nowMs}
+              onOpen={onOpen}
+            />
           ))}
           <DisclosureRegion open={showAllDone}>
             {previous.slice(DONE_VISIBLE_LIMIT).map((item) => (
-              <DoneSubagentRow key={item.key} item={item} nowMs={nowMs} onOpen={onOpen} />
+              <DoneSubagentRow
+                key={item.key}
+                item={item}
+                contextUsage={contextByThreadId?.get(item.threadId) ?? null}
+                nowMs={nowMs}
+                onOpen={onOpen}
+              />
             ))}
           </DisclosureRegion>
           {previous.length > DONE_VISIBLE_LIMIT ? (
@@ -312,6 +358,46 @@ export function SubagentsDockPane({
     roster.active.length > 0 ? 1_000 : 60_000,
   );
 
+  // Retain child thread detail subscriptions while the Subagents pane is open so
+  // live context usage stays hydrated for every listed nested session.
+  const subagentThreadIds = useMemo(
+    () => [
+      ...roster.active.map((item) => item.threadId),
+      ...roster.previous.slice(0, DONE_VISIBLE_LIMIT).map((item) => item.threadId),
+    ],
+    [roster.active, roster.previous],
+  );
+  const subagentThreadIdsKey = subagentThreadIds.toSorted().join("\n");
+  useEffect(() => {
+    if (!subagentThreadIdsKey) return;
+    const releases = subagentThreadIdsKey
+      .split("\n")
+      .map((id) => retainThreadDetailSubscription(id as ThreadId));
+    return () => {
+      for (const release of releases) release();
+    };
+  }, [subagentThreadIdsKey]);
+
+  const activityIdsByThreadId = useStore((store) => store.activityIdsByThreadId);
+  const activityByThreadId = useStore((store) => store.activityByThreadId);
+  const contextByThreadId = useMemo(() => {
+    const map = new Map<ThreadId, ContextWindowSnapshot>();
+    for (const threadId of subagentThreadIds) {
+      const ids = activityIdsByThreadId?.[threadId];
+      const byId = activityByThreadId?.[threadId];
+      if (!ids || ids.length === 0 || !byId) continue;
+      const activities = ids.flatMap((id) => {
+        const entry = byId[id];
+        return entry ? [entry] : [];
+      });
+      const snapshot = deriveLatestContextWindowState(activities).snapshot;
+      if (snapshot) {
+        map.set(threadId, snapshot);
+      }
+    }
+    return map;
+  }, [activityByThreadId, activityIdsByThreadId, subagentThreadIds]);
+
   // Docks are per thread: open this list in the destination's dock too, so hopping
   // between siblings (or back to the parent) keeps it beside the transcript.
   const openThread = (threadId: ThreadId) => {
@@ -331,6 +417,7 @@ export function SubagentsDockPane({
     <SubagentsList
       roster={roster}
       parent={source.subagentParentRow}
+      contextByThreadId={contextByThreadId}
       nowMs={nowMs}
       onOpen={openThread}
       onBackground={(item) => void backgroundSubagent(item)}

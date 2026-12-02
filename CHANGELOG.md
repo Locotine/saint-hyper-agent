@@ -1,5 +1,32 @@
 # Changelog
 
+## 1.3.0 — 2026-12-02
+
+**Added live Context Monitor for every thread and nested subagent session, fixed Antigravity (AGY) token rings stuck at 100%, eliminated chat streaming/rendering lag across web and server, and removed Aegis while keeping Cyber Security self-contained.**
+
+### Added
+
+- **Thread & Nested Session Context Monitor (`packages/contracts`, `apps/server/src/provider`, `apps/web/src/components/chat/ContextMonitor.tsx`, `ContextWindowMeter.tsx`, `EnvironmentPanel.tsx`, `SubagentsDockPane.tsx`, `SubagentRunCard.tsx`, `SubagentThreadIntro.tsx`)**:
+  - Added a live Context Monitor popover and inspector showing segmented usage bars, percentage/token totals, category breakdowns (messages, system tools, MCP tools, system prompt, skills, MCP server instructions, custom agents, autocompact buffer, free space, and deferred tool categories), and collapsible detail lists.
+  - Added the `provider.getContextUsage` on-demand RPC (including Claude full category breakdown via `detail: "full"`) and forwarded nested-session context usage snapshots across Claude, Codex, Devin ACP, and Antigravity CLI so both primary threads and nested subagent sessions report accurate context usage.
+
+### Fixed
+
+- **Antigravity (AGY) Sidebar Quota & Chat Context Rings (`apps/web/src/components/AppRailUsage.logic.ts`, `apps/server/src/providerUsage/providers/antigravity.ts`, `apps/server/src/provider/acp/AntigravityAcpSupport.ts`, `apps/server/src/provider/Layers/AntigravityAcpAdapter.ts`, `AntigravityAdapter.ts`)**:
+  - Fixed Antigravity quota and chat context rings always rendering at 100% by normalizing quota usage/remaining percentages cleanly and extracting accurate session context window usage from Antigravity ACP/CLI payloads instead of treating total limits or missing usage fields as 100% full.
+
+### Performance
+
+- **Chat Streaming & Transcript Responsiveness (`apps/web/src/components/`, `apps/server/src/`)**:
+  - Eliminated hot-path lag during streaming and long transcripts: added Shiki streaming cache, gated `remarkFindableText`, stabilized `ComposerPromptEditor` refs/memoization, switched `useComposerSingleRow` to a persistent `ResizeObserver`, cached `fontKey` in `useTimelineRowHeightHints`, stopped idle `glassOverlayCutout` `requestAnimationFrame` loops, reduced `collapseSettledTurns` to O(N), short-circuited `collectInlineVisualEmbedOwners`, narrowed Zustand selectors (`__root.tsx`, `taskCompletion.tsx`, `SplitChatSurface.tsx`), and guarded `debouncedPersistState`.
+  - Optimized server streaming throughput with multi-stream event batching, `"fresh-ids-once"` AGY ACP polling, O(1) `wsSnapshotLiveStream` byte estimation, incremental O(chunk) JSON brace tracking for Claude `input_json_delta`, and async Linux `/proc` reads in `hostMetrics.ts`.
+
+### Changed
+
+- **Removed Aegis (`/security`), Preserved Cyber Security (`/cyber-security`)**:
+  - Removed the Aegis UI route, components, server service, and contracts (`packages/contracts/src/aegis.ts`, `apps/server/src/aegis/`, `apps/web/src/components/security/`, `apps/web/src/routes/_chat.security.tsx`).
+  - Kept the Cyber Security workspace (`/cyber-security`) and scanner packs intact and decoupled from Aegis via self-contained scanner isolation helpers (`apps/server/src/cyberSecurity/scanners/scannerAutonomy.ts`, `scannerEgressProxy.ts`, `scannerSandbox.ts`).
+
 ## 1.2.19 — 2026-12-01
 
 **Fixed laggy chat, terminal, and UI on Linux desktops with Intel/AMD (Mesa) GPUs caused by the 1.2.18 DMA-BUF workaround.**

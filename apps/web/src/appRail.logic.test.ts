@@ -32,7 +32,6 @@ describe("rail item order", () => {
       "pullRequests",
       "studio",
       "flows",
-      "security",
       "cyberSecurity",
       "hostEconomy",
     ]);
@@ -49,7 +48,6 @@ describe("rail item order", () => {
       "automations",
       "studio",
       "flows",
-      "security",
       "cyberSecurity",
       "hostEconomy",
     ]);
@@ -81,7 +79,6 @@ describe("rail item order", () => {
       "pullRequests",
       "automations",
       "flows",
-      "security",
       "cyberSecurity",
       "hostEconomy",
     ]);
@@ -106,7 +103,6 @@ describe("rail item order", () => {
       "pullRequests",
       "automations",
       "flows",
-      "security",
       "cyberSecurity",
       "hostEconomy",
     ]);

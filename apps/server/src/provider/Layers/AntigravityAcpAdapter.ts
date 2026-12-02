@@ -117,6 +117,7 @@ import {
   DEFAULT_ANTIGRAVITY_ACP_MODEL,
   makeAntigravityAcpRuntime,
   parseAntigravityAcpConfigModels,
+  readLatestAntigravityTranscriptStepTokens,
   resolveAntigravityCliBinaryPath,
 } from "../acp/AntigravityAcpSupport.ts";
 import { forkViaAcpRuntime } from "../acp/acpFork.ts";
@@ -630,6 +631,7 @@ interface AntigravityAcpSessionContext {
   activePlanResponseText: string;
   activePlanArtifactMarkdown: string | undefined;
   lastContextWindowSize: number | undefined;
+  lastContextUsedTokens: number | undefined;
   activeTurnContextUsedTokens: number | undefined;
   activeTurnId: TurnId | undefined;
   activeTurnHadAssistantContent: boolean;
@@ -1392,6 +1394,7 @@ const makeAntigravityAcpAdapter = (options?: AntigravityAcpAdapterLiveOptions) =
             activePlanResponseText: "",
             activePlanArtifactMarkdown: undefined,
             lastContextWindowSize: undefined,
+            lastContextUsedTokens: undefined,
             activeTurnContextUsedTokens: undefined,
             activeTurnId: undefined,
             activeTurnHadAssistantContent: false,
@@ -1580,7 +1583,7 @@ const makeAntigravityAcpAdapter = (options?: AntigravityAcpAdapterLiveOptions) =
                           ...(lateScopedItemId ? { itemId: lateScopedItemId } : {}),
                           text: event.text,
                           ...(event.streamKind ? { streamKind: event.streamKind } : {}),
-                          rawPayload: event.rawPayload,
+                          rawPayload: {},
                         }),
                       );
                       return;
@@ -1644,7 +1647,7 @@ const makeAntigravityAcpAdapter = (options?: AntigravityAcpAdapterLiveOptions) =
                           itemId: ctx.activeReasoningBlock.itemId,
                           text: event.text,
                           streamKind: "reasoning_text",
-                          rawPayload: event.rawPayload,
+                          rawPayload: {},
                         }),
                       );
                       return;
@@ -1672,7 +1675,7 @@ const makeAntigravityAcpAdapter = (options?: AntigravityAcpAdapterLiveOptions) =
                         ...(scopedItemId ? { itemId: scopedItemId } : {}),
                         text: event.text,
                         ...(event.streamKind ? { streamKind: event.streamKind } : {}),
-                        rawPayload: event.rawPayload,
+                        rawPayload: {},
                       }),
                     );
                     return;
@@ -1680,6 +1683,9 @@ const makeAntigravityAcpAdapter = (options?: AntigravityAcpAdapterLiveOptions) =
                   case "UsageUpdated": {
                     if (event.usage.maxTokens !== undefined) {
                       ctx.lastContextWindowSize = event.usage.maxTokens;
+                    }
+                    if (event.usage.usedTokens > 0) {
+                      ctx.lastContextUsedTokens = event.usage.usedTokens;
                     }
                     const activeTurnId = ctx.activeTurnId;
                     if (activeTurnId !== undefined && event.usage.usedTokens > 0) {
@@ -1925,6 +1931,9 @@ const makeAntigravityAcpAdapter = (options?: AntigravityAcpAdapterLiveOptions) =
           );
           model = appliedModel.model;
           if (needsModelUpdate) {
+            // Drop any cached window size from the previous model so a switch from a
+            // smaller model (e.g. 131k/250k) to a 1M model does not clamp usage to 100%.
+            ctx.lastContextWindowSize = undefined;
             ctx.appliedModelSelectionKeys = new Set([
               requestedModelKey,
               antigravityModelSelectionKey(model, modelOptions),
@@ -2129,13 +2138,30 @@ const makeAntigravityAcpAdapter = (options?: AntigravityAcpAdapterLiveOptions) =
                 }
                 const activeTurnContextUsedTokens = ctx.activeTurnContextUsedTokens;
                 ctx.activeTurnContextUsedTokens = undefined;
+                const transcriptStepUsedTokens =
+                  activeTurnContextUsedTokens === undefined &&
+                  typeof ctx.session.resumeCursor === "string"
+                    ? yield* Effect.promise(() =>
+                        readLatestAntigravityTranscriptStepTokens(
+                          ctx.session.resumeCursor as string,
+                          {
+                            homeDir: serverConfig.homeDir,
+                            geminiConfigDir: process.env.GEMINI_CONFIG_DIR,
+                          },
+                        ),
+                      )
+                    : undefined;
+                const resolvedContextUsedTokens =
+                  activeTurnContextUsedTokens ??
+                  transcriptStepUsedTokens ??
+                  ctx.lastContextUsedTokens;
                 const usageSnapshot = buildAntigravityPromptUsageSnapshot({
                   usage: result.usage,
                   model,
                   previousTotalProcessedTokens: ctx.totalProcessedTokens,
                   maxTokens: ctx.lastContextWindowSize,
-                  ...(activeTurnContextUsedTokens !== undefined
-                    ? { currentContextUsedTokens: activeTurnContextUsedTokens }
+                  ...(resolvedContextUsedTokens !== undefined
+                    ? { currentContextUsedTokens: resolvedContextUsedTokens }
                     : {}),
                 });
                 if (usageSnapshot) {
@@ -2904,6 +2930,7 @@ const makeAntigravityAcpAdapter = (options?: AntigravityAcpAdapterLiveOptions) =
 
     return {
       provider: PROVIDER,
+      runtimeEventDelivery: "fresh-ids-once",
       capabilities: {
         sessionModelSwitch: "in-session",
         conversationRollback: "restart-session",

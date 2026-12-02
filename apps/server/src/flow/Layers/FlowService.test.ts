@@ -28,7 +28,6 @@ import {
 } from "../../orchestration/Services/ProjectionSnapshotQuery.ts";
 import { FlowRepositoryLive } from "../../persistence/Layers/FlowRepository.ts";
 import { SqlitePersistenceMemory } from "../../persistence/Layers/Sqlite.ts";
-import { Aegis, type AegisShape } from "../../aegis/Services/Aegis.ts";
 import {
   ProviderDiscoveryService,
   type ProviderDiscoveryServiceShape,
@@ -704,33 +703,8 @@ edges: []
   );
 });
 
-// Aegis runs its kill handlers inside `kill`, as the real layer does.
-const killHandlers: Array<(threadId: ThreadId) => Effect.Effect<void>> = [];
-const killed: string[] = [];
-const fakeAegis = {
-  status: () => Effect.fail(new Error("not needed")),
-  capRuntimeMode: (requested: Parameters<AegisShape["capRuntimeMode"]>[0]) =>
-    Effect.succeed(requested),
-  gateSandbox: () => Effect.succeed(null),
-  unpermittedWrites: () => Effect.succeed([]),
-  raise: () => Effect.void,
-  setPrincipalResolver: () => {},
-  onKill: (handler: Parameters<AegisShape["onKill"]>[0]) => {
-    killHandlers.push(handler);
-  },
-  kill: (input: Parameters<AegisShape["kill"]>[0]) =>
-    Effect.gen(function* () {
-      killed.push(...input.threadIds);
-      for (const threadId of input.threadIds) {
-        for (const handler of killHandlers) yield* handler(threadId as ThreadId);
-      }
-      return {} as Effect.Success<ReturnType<AegisShape["kill"]>>;
-    }),
-} as unknown as AegisShape;
-
-const killLayer = it.layer(
+const autopilotLayer = it.layer(
   FlowServiceLive.pipe(
-    Layer.provideMerge(Layer.succeed(Aegis, fakeAegis)),
     Layer.provideMerge(FlowRepositoryLive),
     Layer.provideMerge(LedgerLive),
     Layer.provideMerge(Layer.succeed(OrchestrationEngineService, engine)),
@@ -747,11 +721,10 @@ const killLayer = it.layer(
   ),
 );
 
-killLayer("FlowService with Aegis", (it) => {
+autopilotLayer("FlowService autopilot & breaker", (it) => {
   it.effect("a flow that fails under the lock stops its other steps without deadlocking", () =>
     Effect.gen(function* () {
       const flows = yield* FlowService;
-      killHandlers.length = 0;
       yield* flows.startReactor();
       const started = yield* flows.start({
         projectId: ProjectId.makeUnsafe("project-1"),
@@ -773,33 +746,18 @@ edges: []
       );
       finishTurn(one!, "error");
       yield* flows.reconcileThread(one!).pipe(Effect.timeout("2 seconds"));
-      assert.include(killed, two);
+      assert.isTrue(
+        dispatched.some(
+          (command) => command.type === "thread.turn.interrupt" && command.threadId === two,
+        ),
+      );
       assert.strictEqual((yield* flows.get(started.run.id))!.run.status, "failed");
-    }).pipe(Effect.scoped),
-  );
-
-  it.effect("an Aegis kill of a step from outside cancels its flow", () =>
-    Effect.gen(function* () {
-      const flows = yield* FlowService;
-      killHandlers.length = 0;
-      yield* flows.startReactor();
-      const aegis = yield* Aegis;
-      const started = yield* flows.start({
-        projectId: ProjectId.makeUnsafe("project-1"),
-        spec,
-        modelSelection: { provider: "codex", model: "gpt-5-codex" },
-        runtimeMode: "full-access",
-        startedBy: "user",
-      });
-      const step = started.nodes.find((n) => n.nodeId === "architect")!.threadId!;
-      yield* aegis
-        .kill({ threadIds: [step], reason: "tripwire", by: "aegis" })
-        .pipe(Effect.timeout("2 seconds"));
-      assert.strictEqual((yield* flows.get(started.run.id))!.run.status, "cancelled");
     }).pipe(Effect.scoped),
   );
   it.effect("autopilot hands a step whose gate keeps failing to the next allowed agent", () =>
     Effect.gen(function* () {
+      execFileSync("git", ["checkout", "--", "."], { cwd: projectDir });
+      execFileSync("git", ["clean", "-fd"], { cwd: projectDir });
       const flows = yield* FlowService;
       const started = yield* flows.start({
         projectId: ProjectId.makeUnsafe("project-1"),

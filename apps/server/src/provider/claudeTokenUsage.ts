@@ -3,7 +3,11 @@ import type {
   NonNullableUsage,
   SDKControlGetContextUsageResponse,
 } from "@anthropic-ai/claude-agent-sdk";
-import type { ThreadTokenUsageSnapshot } from "@saint/contracts";
+import type {
+  ContextUsageCategory,
+  ProviderGetContextUsageResult,
+  ThreadTokenUsageSnapshot,
+} from "@saint/contracts";
 import {
   getClaudeContextWindowSuffix,
   getDefaultAutoCompactWindow,
@@ -205,6 +209,147 @@ export function resolveEffectiveClaudeContextWindow(input: {
   return reportedContextWindow ?? lastKnownContextWindow;
 }
 
+function mapClaudeContextCategories(
+  categories: SDKControlGetContextUsageResponse["categories"] | undefined,
+): ReadonlyArray<ContextUsageCategory> {
+  if (!Array.isArray(categories) || categories.length === 0) {
+    return [];
+  }
+  const result: ContextUsageCategory[] = [];
+  for (const entry of categories) {
+    if (!entry || typeof entry.name !== "string" || entry.name.trim().length === 0) {
+      continue;
+    }
+    const tokens = Math.max(0, Math.round(Number.isFinite(entry.tokens) ? entry.tokens : 0));
+    const kind =
+      entry.kind === "used" ||
+      entry.kind === "free" ||
+      entry.kind === "buffer" ||
+      entry.kind === "deferred"
+        ? entry.kind
+        : undefined;
+    result.push({
+      name: entry.name,
+      tokens,
+      ...(kind ? { kind } : {}),
+      ...(entry.isDeferred !== undefined ? { isDeferred: Boolean(entry.isDeferred) } : {}),
+      ...(typeof entry.color === "string" && entry.color.trim().length > 0
+        ? { color: entry.color }
+        : {}),
+    });
+  }
+  return result;
+}
+
+function nonNegativeRounded(value: number | undefined): number {
+  return typeof value === "number" && Number.isFinite(value) ? Math.max(0, Math.round(value)) : 0;
+}
+
+export function formatClaudeContextUsageResult(
+  usage: SDKControlGetContextUsageResponse,
+): ProviderGetContextUsageResult {
+  const effectiveMaxTokens =
+    positiveFiniteNumber(usage.autoCompactThreshold) ??
+    positiveFiniteNumber(usage.maxTokens) ??
+    positiveFiniteNumber(usage.rawMaxTokens);
+  const rawMaxTokens = positiveFiniteNumber(usage.rawMaxTokens);
+  const autoCompactThreshold = positiveFiniteNumber(usage.autoCompactThreshold);
+  const totalTokens = nonNegativeRounded(usage.totalTokens);
+  const percentage =
+    typeof usage.percentage === "number" && Number.isFinite(usage.percentage)
+      ? Math.max(0, Math.min(100, usage.percentage))
+      : effectiveMaxTokens !== undefined
+        ? Math.min(100, (totalTokens / effectiveMaxTokens) * 100)
+        : undefined;
+
+  return {
+    supported: true,
+    live: true,
+    provider: "claudeAgent",
+    ...(typeof usage.model === "string" && usage.model.trim().length > 0
+      ? { model: usage.model }
+      : {}),
+    totalTokens,
+    ...(effectiveMaxTokens !== undefined ? { maxTokens: Math.round(effectiveMaxTokens) } : {}),
+    ...(rawMaxTokens !== undefined ? { rawMaxTokens: Math.round(rawMaxTokens) } : {}),
+    ...(autoCompactThreshold !== undefined
+      ? { autoCompactThreshold: Math.round(autoCompactThreshold) }
+      : {}),
+    ...(percentage !== undefined ? { percentage } : {}),
+    isAutoCompactEnabled: usage.isAutoCompactEnabled,
+    categories: [...mapClaudeContextCategories(usage.categories)],
+    mcpTools: (usage.mcpTools ?? []).map((tool) => ({
+      name: tool.name,
+      serverName: tool.serverName,
+      tokens: nonNegativeRounded(tool.tokens),
+      ...(tool.isLoaded !== undefined ? { isLoaded: tool.isLoaded } : {}),
+    })),
+    deferredBuiltinTools: (usage.deferredBuiltinTools ?? []).map((tool) => ({
+      name: tool.name,
+      tokens: nonNegativeRounded(tool.tokens),
+      isLoaded: Boolean(tool.isLoaded),
+    })),
+    systemTools: (usage.systemTools ?? []).map((tool) => ({
+      name: tool.name,
+      tokens: nonNegativeRounded(tool.tokens),
+    })),
+    systemPromptSections: (usage.systemPromptSections ?? []).map((section) => ({
+      name: section.name,
+      tokens: nonNegativeRounded(section.tokens),
+    })),
+    memoryFiles: (usage.memoryFiles ?? []).map((file) => ({
+      path: file.path,
+      type: file.type,
+      tokens: nonNegativeRounded(file.tokens),
+    })),
+    agents: (usage.agents ?? []).map((agent) => ({
+      agentType: agent.agentType,
+      source: agent.source,
+      tokens: nonNegativeRounded(agent.tokens),
+    })),
+    ...(usage.skills
+      ? {
+          skills: {
+            totalSkills: nonNegativeRounded(usage.skills.totalSkills),
+            includedSkills: nonNegativeRounded(usage.skills.includedSkills),
+            tokens: nonNegativeRounded(usage.skills.tokens),
+            skillFrontmatter: (usage.skills.skillFrontmatter ?? []).map((skill) => ({
+              name: skill.name,
+              source: skill.source,
+              tokens: nonNegativeRounded(skill.tokens),
+            })),
+          },
+        }
+      : {}),
+    ...(usage.messageBreakdown
+      ? {
+          messageBreakdown: {
+            toolCallTokens: nonNegativeRounded(usage.messageBreakdown.toolCallTokens),
+            toolResultTokens: nonNegativeRounded(usage.messageBreakdown.toolResultTokens),
+            attachmentTokens: nonNegativeRounded(usage.messageBreakdown.attachmentTokens),
+            assistantMessageTokens: nonNegativeRounded(
+              usage.messageBreakdown.assistantMessageTokens,
+            ),
+            userMessageTokens: nonNegativeRounded(usage.messageBreakdown.userMessageTokens),
+            redirectedContextTokens: nonNegativeRounded(
+              usage.messageBreakdown.redirectedContextTokens,
+            ),
+            unattributedTokens: nonNegativeRounded(usage.messageBreakdown.unattributedTokens),
+            toolCallsByType: (usage.messageBreakdown.toolCallsByType ?? []).map((entry) => ({
+              name: entry.name,
+              callTokens: nonNegativeRounded(entry.callTokens),
+              resultTokens: nonNegativeRounded(entry.resultTokens),
+            })),
+            attachmentsByType: (usage.messageBreakdown.attachmentsByType ?? []).map((entry) => ({
+              name: entry.name,
+              tokens: nonNegativeRounded(entry.tokens),
+            })),
+          },
+        }
+      : {}),
+  };
+}
+
 export function snapshotFromClaudeContextUsage(
   usage: SDKControlGetContextUsageResponse,
   totalProcessedTokens?: number,
@@ -213,6 +358,8 @@ export function snapshotFromClaudeContextUsage(
     positiveFiniteNumber(usage.autoCompactThreshold) ??
     positiveFiniteNumber(usage.maxTokens) ??
     positiveFiniteNumber(usage.rawMaxTokens);
+  const rawMaxTokens = positiveFiniteNumber(usage.rawMaxTokens);
+  const autoCompactThreshold = positiveFiniteNumber(usage.autoCompactThreshold);
   const usedTokens = Math.max(0, Math.round(usage.totalTokens));
   const rawApiUsage = usage.apiUsage as Record<string, unknown> | undefined;
   const inputTokens = Math.max(
@@ -227,15 +374,25 @@ export function snapshotFromClaudeContextUsage(
     0,
     Math.round(finiteClaudeTokenCountOrZero(rawApiUsage?.output_tokens)),
   );
+  const contextCategories = mapClaudeContextCategories(usage.categories);
+  const mcpToolCount = usage.mcpTools?.length ?? 0;
+  const customAgentCount = usage.agents?.length ?? 0;
+  const skillCount = usage.skills?.totalSkills ?? 0;
+  const memoryFileCount = usage.memoryFiles?.length ?? 0;
+
   return {
     usedTokens:
       effectiveMaxTokens !== undefined ? Math.min(usedTokens, effectiveMaxTokens) : usedTokens,
     lastUsedTokens: usedTokens,
     ...(effectiveMaxTokens !== undefined
       ? {
-          maxTokens: effectiveMaxTokens,
+          maxTokens: Math.round(effectiveMaxTokens),
           usedPercent: Math.min(100, (usedTokens / effectiveMaxTokens) * 100),
         }
+      : {}),
+    ...(rawMaxTokens !== undefined ? { rawMaxTokens: Math.round(rawMaxTokens) } : {}),
+    ...(autoCompactThreshold !== undefined
+      ? { autoCompactThreshold: Math.round(autoCompactThreshold) }
       : {}),
     ...(totalProcessedTokens !== undefined && totalProcessedTokens > usedTokens
       ? { totalProcessedTokens }
@@ -246,6 +403,11 @@ export function snapshotFromClaudeContextUsage(
       : {}),
     ...(outputTokens > 0 ? { outputTokens, lastOutputTokens: outputTokens } : {}),
     compactsAutomatically: usage.isAutoCompactEnabled,
+    ...(contextCategories.length > 0 ? { contextCategories: [...contextCategories] } : {}),
+    ...(mcpToolCount > 0 ? { mcpToolCount } : {}),
+    ...(customAgentCount > 0 ? { customAgentCount } : {}),
+    ...(skillCount > 0 ? { skillCount: nonNegativeRounded(skillCount) } : {}),
+    ...(memoryFileCount > 0 ? { memoryFileCount } : {}),
   };
 }
 

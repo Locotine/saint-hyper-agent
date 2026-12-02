@@ -17,7 +17,6 @@ import { Route as ChatHostEconomyRouteImport } from './routes/_chat.host-economy
 import { Route as ChatInboxRouteImport } from './routes/_chat.inbox'
 import { Route as ChatPluginsRouteImport } from './routes/_chat.plugins'
 import { Route as ChatPullRequestsRouteImport } from './routes/_chat.pull-requests'
-import { Route as ChatSecurityRouteImport } from './routes/_chat.security'
 import { Route as ChatSettingsRouteImport } from './routes/_chat.settings'
 import { Route as ChatAutomationsIndexRouteImport } from './routes/_chat.automations.index'
 import { Route as ChatAutomationsAutomationIdRouteImport } from './routes/_chat.automations.$automationId'
@@ -70,11 +69,6 @@ const ChatPluginsRoute = ChatPluginsRouteImport.update({
 const ChatPullRequestsRoute = ChatPullRequestsRouteImport.update({
   id: '/pull-requests',
   path: '/pull-requests',
-  getParentRoute: () => ChatRoute,
-} as any)
-const ChatSecurityRoute = ChatSecurityRouteImport.update({
-  id: '/security',
-  path: '/security',
   getParentRoute: () => ChatRoute,
 } as any)
 const ChatSettingsRoute = ChatSettingsRouteImport.update({
@@ -158,7 +152,6 @@ export interface FileRoutesByFullPath {
   '/inbox': typeof ChatInboxRoute
   '/plugins': typeof ChatPluginsRoute
   '/pull-requests': typeof ChatPullRequestsRouteWithChildren
-  '/security': typeof ChatSecurityRoute
   '/settings': typeof ChatSettingsRoute
   '/automations/$automationId': typeof ChatAutomationsAutomationIdRoute
   '/cyber-security/$projectId': typeof ChatCyberSecurityProjectIdRoute
@@ -179,7 +172,6 @@ export interface FileRoutesByTo {
   '/host-economy': typeof ChatHostEconomyRoute
   '/inbox': typeof ChatInboxRoute
   '/plugins': typeof ChatPluginsRoute
-  '/security': typeof ChatSecurityRoute
   '/settings': typeof ChatSettingsRoute
   '/': typeof ChatIndexRoute
   '/automations/$automationId': typeof ChatAutomationsAutomationIdRoute
@@ -205,7 +197,6 @@ export interface FileRoutesById {
   '/_chat/inbox': typeof ChatInboxRoute
   '/_chat/plugins': typeof ChatPluginsRoute
   '/_chat/pull-requests': typeof ChatPullRequestsRouteWithChildren
-  '/_chat/security': typeof ChatSecurityRoute
   '/_chat/settings': typeof ChatSettingsRoute
   '/_chat/': typeof ChatIndexRoute
   '/_chat/automations/$automationId': typeof ChatAutomationsAutomationIdRoute
@@ -232,7 +223,6 @@ export interface FileRouteTypes {
     | '/inbox'
     | '/plugins'
     | '/pull-requests'
-    | '/security'
     | '/settings'
     | '/automations/$automationId'
     | '/cyber-security/$projectId'
@@ -253,7 +243,6 @@ export interface FileRouteTypes {
     | '/host-economy'
     | '/inbox'
     | '/plugins'
-    | '/security'
     | '/settings'
     | '/'
     | '/automations/$automationId'
@@ -278,7 +267,6 @@ export interface FileRouteTypes {
     | '/_chat/inbox'
     | '/_chat/plugins'
     | '/_chat/pull-requests'
-    | '/_chat/security'
     | '/_chat/settings'
     | '/_chat/'
     | '/_chat/automations/$automationId'
@@ -356,13 +344,6 @@ declare module '@tanstack/react-router' {
       path: '/pull-requests'
       fullPath: '/pull-requests'
       preLoaderRoute: typeof ChatPullRequestsRouteImport
-      parentRoute: typeof ChatRoute
-    }
-    '/_chat/security': {
-      id: '/_chat/security'
-      path: '/security'
-      fullPath: '/security'
-      preLoaderRoute: typeof ChatSecurityRouteImport
       parentRoute: typeof ChatRoute
     }
     '/_chat/settings': {
@@ -498,7 +479,6 @@ interface ChatRouteChildren {
   ChatInboxRoute: typeof ChatInboxRoute
   ChatPluginsRoute: typeof ChatPluginsRoute
   ChatPullRequestsRoute: typeof ChatPullRequestsRouteWithChildren
-  ChatSecurityRoute: typeof ChatSecurityRoute
   ChatSettingsRoute: typeof ChatSettingsRoute
   ChatIndexRoute: typeof ChatIndexRoute
   ChatCyberSecurityProjectIdRoute: typeof ChatCyberSecurityProjectIdRoute
@@ -520,7 +500,6 @@ const ChatRouteChildren: ChatRouteChildren = {
   ChatInboxRoute: ChatInboxRoute,
   ChatPluginsRoute: ChatPluginsRoute,
   ChatPullRequestsRoute: ChatPullRequestsRouteWithChildren,
-  ChatSecurityRoute: ChatSecurityRoute,
   ChatSettingsRoute: ChatSettingsRoute,
   ChatIndexRoute: ChatIndexRoute,
   ChatCyberSecurityProjectIdRoute: ChatCyberSecurityProjectIdRoute,

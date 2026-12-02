@@ -1,5 +1,5 @@
 // FILE: flowQueryOptions.ts
-// Purpose: React Query keys and options for the HyperAgent RPCs: flows, the ledger, SAP, Aegis
+// Purpose: React Query keys and options for the HyperAgent RPCs: flows, the ledger, SAP,
 //          and host economy. Views poll while visible; the server pushes no flow events yet.
 // Layer: Web data
 // Exports: flowQueryKeys and the *QueryOptions factories
@@ -25,9 +25,6 @@ export const flowQueryKeys = {
   sap: (flowId: FlowRunId) => ["hyperagent", "sap", flowId] as const,
   handle: (handle: LedgerHandle) => ["hyperagent", "handle", handle] as const,
   ledgerVerify: ["hyperagent", "ledger-verify"] as const,
-  aegisStatus: ["hyperagent", "aegis-status"] as const,
-  aegisAlerts: (includeResolved: boolean) =>
-    ["hyperagent", "aegis-alerts", includeResolved] as const,
   economy: ["hyperagent", "economy"] as const,
   cyberSecurity: (hostId: HostId, projectId: ProjectId) =>
     ["hyperagent", "cyber-security", hostId, projectId] as const,
@@ -105,22 +102,6 @@ export const cyberSecurityStatusQueryOptions = (hostId: HostId, projectId: Proje
       query.state.data?.assessment?.verdict === "running"
         ? FLOW_POLL_INTERVAL_MS
         : STATUS_POLL_INTERVAL_MS,
-    ...polled,
-  });
-
-export const aegisStatusQueryOptions = (hostId: HostId = LOCAL_HOST_ID) =>
-  queryOptions({
-    queryKey: hostScopedQueryKey(flowQueryKeys.aegisStatus, hostId),
-    queryFn: () => hostApi(hostId).aegis.status({}),
-    refetchInterval: STATUS_POLL_INTERVAL_MS,
-    ...polled,
-  });
-
-export const aegisAlertsQueryOptions = (includeResolved: boolean) =>
-  queryOptions({
-    queryKey: flowQueryKeys.aegisAlerts(includeResolved),
-    queryFn: () => ensureLocalNativeApi().aegis.alerts({ includeResolved }),
-    refetchInterval: STATUS_POLL_INTERVAL_MS,
     ...polled,
   });
 

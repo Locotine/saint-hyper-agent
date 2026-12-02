@@ -23,7 +23,7 @@ import { useEffect, useRef, useState } from "react";
 
 import { RouteInsetSurface } from "~/components/RouteInsetSurface";
 import { RouteSurface, RouteSurfaceHeader } from "~/components/RouteSurface";
-import { SEVERITY_TONE } from "~/components/security/security.logic";
+import { SEVERITY_TONE } from "./cyberSecurity.logic";
 import {
   AlertDialog,
   AlertDialogClose,

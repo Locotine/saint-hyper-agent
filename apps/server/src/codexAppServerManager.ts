@@ -126,7 +126,6 @@ import {
   parseCodexPluginReadResponse,
   parseCodexSkillsListResponse,
 } from "./provider/codexDiscoveryCatalog.ts";
-import { planProviderLaunch } from "./aegis/providerLaunch.ts";
 import type { ProcessSandboxLauncher } from "@saint/shared/platformProcess";
 
 const log = createLogger("codex");
@@ -1516,20 +1515,12 @@ export class CodexAppServerManager extends EventEmitter<CodexAppServerManagerEve
         input.expectedCodexContinuationGeneration,
       );
       const launchAuthFingerprint = processLaunch.authFingerprint;
-      const launch = await planProviderLaunch({
-        threadId,
-        provider: "codex",
-        cwd: resolvedCwd,
-        env: processLaunch.env,
-      });
       const child = this.spawnAppServer({
         lowerPriority: (await this.runPromise(providerProcessPriorityEnabled)) as boolean,
         binaryPath: codexBinaryPath,
         cwd: resolvedCwd,
-        env: { ...processLaunch.env, ...launch.env },
-        sandbox: launch.sandbox,
+        env: processLaunch.env,
       });
-      launch.attach(child);
       recordAgentProcess(threadId, child.pid);
 
       context = {
@@ -2625,21 +2616,12 @@ export class CodexAppServerManager extends EventEmitter<CodexAppServerManagerEve
       const launchAuthFingerprint = processLaunch.authFingerprint;
       const lowerPriority = (await this.runPromise(providerProcessPriorityEnabled)) as boolean;
       signal?.throwIfAborted();
-      const launch = await planProviderLaunch({
-        threadId,
-        provider: "codex",
-        cwd: resolvedCwd,
-        env: processLaunch.env,
-      });
-      signal?.throwIfAborted();
       const child = this.spawnAppServer({
         lowerPriority,
         binaryPath: codexBinaryPath,
         cwd: resolvedCwd,
-        env: { ...processLaunch.env, ...launch.env },
-        sandbox: launch.sandbox,
+        env: processLaunch.env,
       });
-      launch.attach(child);
       recordAgentProcess(threadId, child.pid);
 
       context = {
@@ -5635,18 +5617,19 @@ export class CodexAppServerManager extends EventEmitter<CodexAppServerManagerEve
 
   private shouldSuppressChildConversationNotification(method: string): boolean {
     // Intentionally do NOT suppress `turn/plan/updated` or `item/plan/delta` here,
-    // even for child conversations. These are the events that let the active plan
-    // card advance ("1 out of 5" → "2 out of 5" ...) and render streaming plan text;
-    // suppressing them freezes the plan UI at its initial all-pending snapshot.
+    // Plan events (`turn/plan/updated`, `item/plan/delta`) and context usage /
+    // compaction events (`thread/tokenUsage/updated`, `thread/compacted`) are
+    // intentionally NOT suppressed for child conversations: plan events advance
+    // the plan card, and token usage / compaction events drive the nested-session
+    // Context Monitor without mutating the parent session (parent state mutations
+    // below already guard on `!isChildConversation`).
     return (
       method === "thread/started" ||
       method === "thread/status/changed" ||
       method === "thread/archived" ||
       method === "thread/unarchived" ||
       method === "thread/closed" ||
-      method === "thread/compacted" ||
       method === "thread/name/updated" ||
-      method === "thread/tokenUsage/updated" ||
       method === "turn/started" ||
       method === "turn/completed" ||
       method === "turn/aborted"

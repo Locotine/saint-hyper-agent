@@ -12,7 +12,6 @@ export const SIDEBAR_NAV_ITEM_IDS = [
   "pullRequests",
   "automations",
   "flows",
-  "security",
   "cyberSecurity",
   "hostEconomy",
 ] as const;

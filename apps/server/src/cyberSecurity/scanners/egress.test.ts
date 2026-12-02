@@ -2,7 +2,7 @@ import http from "node:http";
 
 import { afterEach, describe, expect, it } from "vitest";
 
-import { DEFAULT_EGRESS_ALLOWLIST } from "../../aegis/rules.ts";
+import { PROVIDER_EGRESS_HOSTS as DEFAULT_EGRESS_ALLOWLIST } from "./scannerAutonomy.ts";
 import { decideOnline, hostAllowed, openScannerEgress, type ScannerEgress } from "./egress.ts";
 import { SCANNERS } from "./registry.ts";
 

@@ -64,7 +64,7 @@ import {
   useSplitViewStore,
 } from "../../splitViewStore";
 import { useStore } from "../../store";
-import { createThreadShellsSelector } from "../../storeSelectors";
+import { createSidebarThreadSummariesSelector } from "../../storeSelectors";
 import {
   resolveSplitPaneCloseDecision,
   resolveThreadPickerTitle,
@@ -480,10 +480,10 @@ function SplitPaneSurface(props: {
   );
 }
 
-// Module-level and shell-only: this surface only reads shell fields (title, projectId,
-// modelSelection, timestamps, sidechatSourceThreadId), so subscribing to full threads would
-// rebuild every thread's message/activity lists on each streaming flush for no benefit.
-const selectThreadShells = createThreadShellsSelector();
+// Module-level and sidebar-summary-only: `sidebarThreadSummaryById` freezes during streaming
+// (unlike `threadShellById`, whose `updatedAt` changes on every delta), preventing split panes
+// from re-rendering and re-sorting all threads on every streamed chunk.
+const selectSplitSurfaceThreads = createSidebarThreadSummariesSelector();
 
 /** Every pane shows a thread of the surrounding `HostScope`'s host, the split's host. */
 export function SplitChatSurface(props: { splitViewId: SplitViewId; routeThreadId: ThreadId }) {
@@ -491,7 +491,7 @@ export function SplitChatSurface(props: { splitViewId: SplitViewId; routeThreadI
   // Routes keep a remote thread's host: `/$threadId` takes its host-qualified id.
   const hostId = useHostId();
   const { handleNewChat } = useHandleNewChat();
-  const threads = useStore(selectThreadShells);
+  const threads = useStore(selectSplitSurfaceThreads);
   const projects = useStore((store) => store.projects);
   const splitView = useSplitViewStore(
     useMemo(() => selectSplitView(props.splitViewId), [props.splitViewId]),

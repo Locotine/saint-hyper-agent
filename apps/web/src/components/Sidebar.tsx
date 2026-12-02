@@ -27,7 +27,6 @@ import {
   InboxIcon,
   KanbanIcon,
   FlowsIcon,
-  ShieldCheckIcon,
   ShieldCodeIcon,
   UsageGaugeIcon,
   TasksIcon,
@@ -279,7 +278,6 @@ import { AppRailMoreMenu } from "./AppRailMoreMenu";
 import { AppRailUsage } from "./AppRailUsage";
 import { HyperAgentRailStatus } from "./HyperAgentRailStatus";
 import { useFlowAttention } from "./flows/FlowAttention";
-import { aegisStatusQueryOptions } from "~/lib/flowQueryOptions";
 import { ProjectDisclosureChevron, ProjectSidebarIcon } from "./ProjectSidebarIcon";
 import { ThreadHoverCardContent } from "./ThreadHoverCardContent";
 import { ProjectHoverCardContent } from "./ProjectHoverCardContent";
@@ -1408,7 +1406,6 @@ export default function Sidebar() {
   const isOnTasks = pathname.startsWith("/tasks");
   const isOnAutomations = pathname.startsWith("/automations");
   const isOnFlows = pathname.startsWith("/flows");
-  const isOnSecurity = pathname.startsWith("/security");
   const isOnCyberSecurity = pathname.startsWith("/cyber-security");
   const isOnHostEconomy = pathname.startsWith("/host-economy");
   const isOnPullRequests = pathname.startsWith("/pull-requests");
@@ -1427,9 +1424,8 @@ export default function Sidebar() {
       );
     });
   }, [queryClient]);
-  // Held flow steps and open security alerts, the "needs you" counts of the HyperAgent screens.
+  // Held flow steps needing user attention.
   const flowAttentionCount = useFlowAttention().length;
-  const openSecurityAlerts = useQuery(aegisStatusQueryOptions()).data?.openAlerts ?? 0;
   const flowsBadge = useMemo(
     () =>
       flowAttentionCount > 0
@@ -1439,16 +1435,6 @@ export default function Sidebar() {
           }
         : null,
     [flowAttentionCount],
-  );
-  const securityBadge = useMemo(
-    () =>
-      openSecurityAlerts > 0
-        ? {
-            text: String(openSecurityAlerts),
-            accessibleLabel: `${openSecurityAlerts} open ${pluralize(openSecurityAlerts, "security alert")}`,
-          }
-        : null,
-    [openSecurityAlerts],
   );
   const automationCountBadge = useMemo(
     () => resolveAutomationCountBadge(automationListQuery.data?.definitions.length),
@@ -4426,15 +4412,6 @@ export default function Sidebar() {
           void navigate({ to: "/flows" });
         },
       },
-      security: {
-        icon: ShieldCheckIcon,
-        label: "Security",
-        active: isOnSecurity,
-        badge: securityBadge,
-        onClick: () => {
-          void navigate({ to: "/security" });
-        },
-      },
       cyberSecurity: {
         icon: ShieldCodeIcon,
         label: "Cyber Security",
@@ -4456,9 +4433,7 @@ export default function Sidebar() {
     }),
     [
       flowsBadge,
-      securityBadge,
       isOnFlows,
-      isOnSecurity,
       isOnCyberSecurity,
       isOnHostEconomy,
       automationCountBadge,
@@ -7173,7 +7148,7 @@ export default function Sidebar() {
     bottomItems: railBottomItems,
     bottomSlot: (
       <>
-        <HyperAgentRailStatus onOpenSecurity={() => void navigate({ to: "/security" })} />
+        <HyperAgentRailStatus onOpenHostEconomy={() => void navigate({ to: "/host-economy" })} />
         <AppRailUsage
           onOpenUsageSettings={() => {
             void navigate({ to: "/settings", search: { section: "usage" } });

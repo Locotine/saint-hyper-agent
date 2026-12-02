@@ -106,9 +106,36 @@ export function toggleRailUsageAccount(
   return [...current, instanceId];
 }
 
+function pickMostConstrainedPoolRow(
+  rows: ReadonlyArray<ProviderUsageDisplayRow>,
+  exactLabel: "Weekly" | "5h",
+): ProviderUsageDisplayRow | undefined {
+  const suffix = ` ${exactLabel}`;
+  const candidates = rows.filter((row) => row.label === exactLabel || row.label.endsWith(suffix));
+  if (candidates.length === 0) {
+    return undefined;
+  }
+  return candidates.reduce<ProviderUsageDisplayRow>((selected, candidate) => {
+    if (candidate.remainingPercent < selected.remainingPercent) {
+      return candidate;
+    }
+    if (
+      candidate.remainingPercent === selected.remainingPercent &&
+      candidate.label === exactLabel &&
+      selected.label !== exactLabel
+    ) {
+      return candidate;
+    }
+    return selected;
+  }, candidates[0]!);
+}
+
 /**
  * The rows a rail ring draws, outermost first. Named model/pool sublimits can share the
- * account windows' durations, so the account rows are picked by label. A provider that does
+ * account windows' durations, so account-wide providers (Codex/Claude) pick by exact label.
+ * Antigravity splits quota across independent peer pools (`5h`/`Weekly` for Gemini and
+ * `Claude 5h`/`Claude Weekly` for third-party models), so it picks the tightest peer pool
+ * for each window rather than sticking on an unused 100% Gemini pool. A provider that does
  * not report the chosen window shows its other account window, and one with neither keeps
  * its most constrained row, so a chosen provider never loses its ring.
  */
@@ -116,9 +143,16 @@ export function selectRailUsageRows(
   rows: ReadonlyArray<ProviderUsageDisplayRow>,
   primaryRow: ProviderUsageDisplayRow | null,
   window: RailUsageWindow,
+  provider?: ProviderKind,
 ): ReadonlyArray<ProviderUsageDisplayRow> {
-  const weekly = rows.find((row) => row.label === "Weekly");
-  const fiveHour = rows.find((row) => row.label === "5h");
+  const weekly =
+    provider === "antigravity"
+      ? pickMostConstrainedPoolRow(rows, "Weekly")
+      : rows.find((row) => row.label === "Weekly");
+  const fiveHour =
+    provider === "antigravity"
+      ? pickMostConstrainedPoolRow(rows, "5h")
+      : rows.find((row) => row.label === "5h");
   const preferred =
     window === "both"
       ? [weekly, fiveHour]

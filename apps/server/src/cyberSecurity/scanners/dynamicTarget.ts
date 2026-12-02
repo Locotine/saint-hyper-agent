@@ -6,13 +6,9 @@
 // Exports: parseLocalTarget, pickLocalTarget, decideDynamic, pickDevScript, LocalTarget,
 //          DynamicDecision
 
-import type {
-  AutonomyLevel,
-  ProjectDiscoveredScriptTarget,
-  ServerLocalServerProcess,
-} from "@saint/contracts";
+import type { ProjectDiscoveredScriptTarget, ServerLocalServerProcess } from "@saint/contracts";
 
-import { autonomyAtLeast } from "../../aegis/rules.ts";
+import { autonomyAtLeast, type ScannerAutonomyLevel } from "./scannerAutonomy.ts";
 
 export interface LocalTarget {
   /** What the sandboxed scanner is given: always the numeric loopback address, never a name. */
@@ -96,7 +92,7 @@ export type DynamicDecision =
  */
 export function decideDynamic(input: {
   readonly confirmed: boolean;
-  readonly autonomy: AutonomyLevel | null;
+  readonly autonomy: ScannerAutonomyLevel | null;
   readonly startedBy: string;
   /** See `decideOnline`: L2 cannot be reached on a host without an OS sandbox. */
   readonly sandboxAvailable?: boolean;

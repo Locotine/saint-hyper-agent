@@ -19,7 +19,6 @@ import {
 import type { CyberFinding, CyberFindingStatus, CyberSeverity } from "@saint/contracts";
 import { memo, useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
 
-import { SEVERITY_TONE } from "~/components/security/security.logic";
 import { Button } from "~/components/ui/button";
 import { DisclosureChevron } from "~/components/ui/DisclosureChevron";
 import { DisclosureRegion } from "~/components/ui/DisclosureRegion";
@@ -28,7 +27,7 @@ import { DISCLOSURE_TRANSITION_MS } from "~/lib/disclosureMotion";
 import { cn } from "~/lib/utils";
 import { GLASS_RAISED_SURFACE_CLASS_NAME } from "~/surfaceStyles";
 import { RAISED_SURFACE_CHROME_CLASS_NAME } from "../chat/composerPickerStyles";
-import { FINDING_COLUMNS, groupFindings, sourceLabel } from "./cyberSecurity.logic";
+import { FINDING_COLUMNS, groupFindings, SEVERITY_TONE, sourceLabel } from "./cyberSecurity.logic";
 
 const DROP_PREFIX = "finding-column|";
 

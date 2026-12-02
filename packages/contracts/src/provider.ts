@@ -4,6 +4,8 @@ import {
   ApprovalRequestId,
   EventId,
   IsoDateTime,
+  NonNegativeInt,
+  PositiveInt,
   ProviderItemId,
   RuntimeTaskId,
   ThreadId,
@@ -17,6 +19,7 @@ import {
   ProviderApprovalDecision,
   ProviderApprovalPolicy,
   ProviderInteractionMode,
+  ProviderKind,
   ProviderRequestKind,
   ProviderReviewTarget,
   ProviderSandboxMode,
@@ -26,6 +29,7 @@ import {
 } from "./orchestration";
 import { ProviderDriverKind, ProviderInstanceId } from "./providerInstance";
 import { ProviderMentionReference, ProviderSkillReference } from "./providerDiscovery";
+import { ContextUsageCategory } from "./providerRuntime";
 
 const ProviderSessionStatus = Schema.Literals([
   "connecting",
@@ -208,6 +212,107 @@ export const ProviderCompactThreadInput = Schema.Struct({
   threadId: ThreadId,
 });
 export type ProviderCompactThreadInput = typeof ProviderCompactThreadInput.Type;
+
+export const ProviderGetContextUsageInput = Schema.Struct({
+  threadId: ThreadId,
+});
+export type ProviderGetContextUsageInput = typeof ProviderGetContextUsageInput.Type;
+
+export const ProviderContextUsageMcpTool = Schema.Struct({
+  name: Schema.String,
+  serverName: Schema.String,
+  tokens: NonNegativeInt,
+  isLoaded: Schema.optional(Schema.Boolean),
+});
+export type ProviderContextUsageMcpTool = typeof ProviderContextUsageMcpTool.Type;
+
+export const ProviderContextUsageDeferredTool = Schema.Struct({
+  name: Schema.String,
+  tokens: NonNegativeInt,
+  isLoaded: Schema.Boolean,
+});
+export type ProviderContextUsageDeferredTool = typeof ProviderContextUsageDeferredTool.Type;
+
+export const ProviderContextUsageNamedTokens = Schema.Struct({
+  name: Schema.String,
+  tokens: NonNegativeInt,
+});
+export type ProviderContextUsageNamedTokens = typeof ProviderContextUsageNamedTokens.Type;
+
+export const ProviderContextUsageMemoryFile = Schema.Struct({
+  path: Schema.String,
+  type: Schema.String,
+  tokens: NonNegativeInt,
+});
+export type ProviderContextUsageMemoryFile = typeof ProviderContextUsageMemoryFile.Type;
+
+export const ProviderContextUsageAgent = Schema.Struct({
+  agentType: Schema.String,
+  source: Schema.String,
+  tokens: NonNegativeInt,
+});
+export type ProviderContextUsageAgent = typeof ProviderContextUsageAgent.Type;
+
+export const ProviderContextUsageSkills = Schema.Struct({
+  totalSkills: NonNegativeInt,
+  includedSkills: NonNegativeInt,
+  tokens: NonNegativeInt,
+  skillFrontmatter: Schema.Array(
+    Schema.Struct({
+      name: Schema.String,
+      source: Schema.String,
+      tokens: NonNegativeInt,
+    }),
+  ),
+});
+export type ProviderContextUsageSkills = typeof ProviderContextUsageSkills.Type;
+
+export const ProviderContextUsageMessageBreakdown = Schema.Struct({
+  toolCallTokens: NonNegativeInt,
+  toolResultTokens: NonNegativeInt,
+  attachmentTokens: NonNegativeInt,
+  assistantMessageTokens: NonNegativeInt,
+  userMessageTokens: NonNegativeInt,
+  redirectedContextTokens: NonNegativeInt,
+  unattributedTokens: NonNegativeInt,
+  toolCallsByType: Schema.Array(
+    Schema.Struct({
+      name: Schema.String,
+      callTokens: NonNegativeInt,
+      resultTokens: NonNegativeInt,
+    }),
+  ),
+  attachmentsByType: Schema.Array(
+    Schema.Struct({
+      name: Schema.String,
+      tokens: NonNegativeInt,
+    }),
+  ),
+});
+export type ProviderContextUsageMessageBreakdown = typeof ProviderContextUsageMessageBreakdown.Type;
+
+export const ProviderGetContextUsageResult = Schema.Struct({
+  supported: Schema.Boolean,
+  live: Schema.Boolean,
+  provider: Schema.optional(ProviderKind),
+  model: Schema.optional(Schema.String),
+  totalTokens: Schema.optional(NonNegativeInt),
+  maxTokens: Schema.optional(PositiveInt),
+  rawMaxTokens: Schema.optional(PositiveInt),
+  autoCompactThreshold: Schema.optional(PositiveInt),
+  percentage: Schema.optional(Schema.Finite),
+  isAutoCompactEnabled: Schema.optional(Schema.Boolean),
+  categories: Schema.Array(ContextUsageCategory),
+  mcpTools: Schema.Array(ProviderContextUsageMcpTool),
+  deferredBuiltinTools: Schema.Array(ProviderContextUsageDeferredTool),
+  systemTools: Schema.Array(ProviderContextUsageNamedTokens),
+  systemPromptSections: Schema.Array(ProviderContextUsageNamedTokens),
+  memoryFiles: Schema.Array(ProviderContextUsageMemoryFile),
+  agents: Schema.Array(ProviderContextUsageAgent),
+  skills: Schema.optional(ProviderContextUsageSkills),
+  messageBreakdown: Schema.optional(ProviderContextUsageMessageBreakdown),
+});
+export type ProviderGetContextUsageResult = typeof ProviderGetContextUsageResult.Type;
 
 export const ProviderRespondToRequestInput = Schema.Struct({
   threadId: ThreadId,

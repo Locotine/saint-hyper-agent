@@ -78,7 +78,6 @@ import { FlowRepositoryLive } from "./persistence/Layers/FlowRepository";
 import { FlowServiceLive } from "./flow/Layers/FlowService";
 import { SapBusLive } from "./sap/Layers/SapBus";
 import { ForkContinueLive } from "./orchestration/Layers/ForkContinue";
-import { AegisLive } from "./aegis/Layers/Aegis";
 import { CyberSecurityLive } from "./cyberSecurity/Layers/CyberSecurity";
 import { LedgerLive } from "./ledger/Layers/Ledger";
 import { PullRequestAutoFixServiceLive } from "./pullRequestAutoFix/Layers/PullRequestAutoFixService";
@@ -265,13 +264,6 @@ export function makeServerRuntimeServicesLayer(
         Layer.provideMerge(agentGatewayCredentialsLayer),
         Layer.provideMerge(ledgerLayer),
         Layer.provideMerge(ForkContinueLive),
-        // Aegis records kills in the same ledger instance the flow service writes to.
-        Layer.provideMerge(
-          AegisLive.pipe(
-            Layer.provideMerge(agentGatewayCredentialsLayer),
-            Layer.provideMerge(ledgerLayer),
-          ),
-        ),
         Layer.provideMerge(GitCoreLive),
         Layer.provideMerge(runtimeServicesLayer),
       ),

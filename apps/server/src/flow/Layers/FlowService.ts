@@ -29,9 +29,6 @@ import {
   contextUsedFraction,
 } from "../../orchestration/forkContinue.ts";
 import { ForkContinue } from "../../orchestration/Services/ForkContinue.ts";
-import { Aegis } from "../../aegis/Services/Aegis.ts";
-import { untrustedSourceIn } from "../../aegis/rules.ts";
-import { trackProviderProcess } from "../../aegis/providerLaunch.ts";
 import { ServerConfig } from "../../config.ts";
 import { GitCore } from "../../git/Services/GitCore.ts";
 import { currentFlowAdmission } from "../../economy/Services/Economy.ts";
@@ -180,15 +177,12 @@ const make = Effect.gen(function* () {
   const snapshotQuery = yield* ProjectionSnapshotQuery;
   const credentials = Option.getOrUndefined(yield* Effect.serviceOption(AgentGatewayCredentials));
   const forkContinue = Option.getOrUndefined(yield* Effect.serviceOption(ForkContinue));
-  const aegis = Option.getOrUndefined(yield* Effect.serviceOption(Aegis));
   const discovery = Option.getOrUndefined(yield* Effect.serviceOption(ProviderDiscoveryService));
   const nodeStartedHandlers: Array<(run: FlowRun, nodeId: string) => Effect.Effect<void>> = [];
   const git = Option.getOrUndefined(yield* Effect.serviceOption(GitCore));
   const worktreesDir = Option.getOrUndefined(
     yield* Effect.serviceOption(ServerConfig),
   )?.worktreesDir;
-  const alert = (input: Parameters<NonNullable<typeof aegis>["raise"]>[0]) =>
-    aegis ? aegis.raise(input).pipe(Effect.ignore) : Effect.void;
   // Threads already moved to a clean session for a full context, so one fill level forks once.
   const contextForked = new Set<string>();
   // ponytail: one lock for every flow mutation; per-flow locks if many flows run at once.
@@ -409,23 +403,6 @@ const make = Effect.gen(function* () {
       yield* Effect.forEach(nodeStartedHandlers, (handler) => handler(run, node.nodeId), {
         discard: true,
       });
-      if (stepRuntimeMode(run, node.nodeId, state.nodes) !== run.runtimeMode) {
-        yield* alert({
-          kind: "rule_of_two",
-          severity: "low",
-          title: `${spec.role} runs with approvals on`,
-          detail: `Step ${node.nodeId} reads untrusted input, so its outward actions need approval.`,
-          why: [
-            `flow ${run.spec.name}`,
-            `step ${node.nodeId} is downstream of untrusted input`,
-            "Rule of Two",
-          ],
-          flowId: run.id,
-          nodeId: node.nodeId,
-          threadId,
-          decidable: false,
-        });
-      }
     });
 
   const usageTotals = (usage: FlowRun["usage"]) =>
@@ -491,16 +468,7 @@ const make = Effect.gen(function* () {
             yield* saveRun(state.run, { status: "failed", statusReason: action.reason });
             yield* record(state.run, "flow.failed", "saint", { reason: action.reason });
             // A failed flow (breaker, time, token, tool-call or sub-agent budget) keeps nothing running.
-            yield* stopRunningNodes(state, "failed", action.reason, "saint");
-            yield* alert({
-              kind: "breaker",
-              severity: "medium",
-              title: `Flow stopped: ${state.run.spec.name}`,
-              detail: action.reason,
-              why: [`flow ${state.run.spec.name}`, action.reason],
-              flowId,
-              decidable: false,
-            });
+            yield* stopRunningNodes(state, "failed");
             break;
         }
       }
@@ -522,21 +490,7 @@ const make = Effect.gen(function* () {
         }
         const spec = parsed.spec;
         const depths = flowNodeDepths(spec)!;
-        const status = aegis ? yield* aegis.status().pipe(Effect.orElseSucceed(() => null)) : null;
-        if (
-          status &&
-          spec.nodes.some((node) => node.mode === "autopilot") &&
-          !["L2", "L3"].includes(status.settings.autonomy)
-        ) {
-          return yield* new FlowServiceError({
-            message: `Autopilot steps need autonomy L2 or higher (sandbox + egress control); it is ${status.settings.autonomy}.`,
-          });
-        }
-        const runtimeMode = aegis
-          ? yield* aegis
-              .capRuntimeMode(input.runtimeMode)
-              .pipe(Effect.orElseSucceed(() => input.runtimeMode))
-          : input.runtimeMode;
+        const runtimeMode = input.runtimeMode;
         const now = isoNow();
         const id = FlowRunId.makeUnsafe(`flow-${crypto.randomUUID()}`);
         const run: FlowRun = {
@@ -610,11 +564,8 @@ const make = Effect.gen(function* () {
       }),
     );
 
-  /** Interrupts every running step's turn and kills its provider process tree. */
-  // Threads this service is stopping itself, usually under the mutation lock: their kill must
-  // not come back through `onKill` and wait on that lock.
-  const stopping = new Set<string>();
-  const stopRunningNodes = (state: FlowRunState, label: string, reason: string, by: string) =>
+  /** Interrupts every running step's turn. */
+  const stopRunningNodes = (state: FlowRunState, label: string) =>
     Effect.gen(function* () {
       const running = state.nodes.filter(
         (node) => node.threadId && (node.status === "running" || node.status === "gating"),
@@ -636,25 +587,13 @@ const make = Effect.gen(function* () {
             .pipe(Effect.ignore),
         { discard: true },
       );
-      if (aegis && running.length > 0) {
-        const threadIds = running.map((node) => node.threadId!);
-        for (const threadId of threadIds) stopping.add(threadId);
-        yield* aegis.kill({ threadIds, flowId: state.run.id, reason, by, revoke: false }).pipe(
-          Effect.ignore,
-          Effect.ensuring(
-            Effect.sync(() => {
-              for (const threadId of threadIds) stopping.delete(threadId);
-            }),
-          ),
-        );
-      }
     });
 
   const cancel: FlowServiceShape["cancel"] = (flowId, by) =>
     Effect.gen(function* () {
       const state = yield* setRunStatus(flowId, "cancelled", by, "flow.cancelled");
       if (!state) return;
-      yield* stopRunningNodes(state, "cancel", "flow cancelled", by);
+      yield* stopRunningNodes(state, "cancel");
     });
 
   const approveEdge: FlowServiceShape["approveEdge"] = ({ flowId, from, to, by }) =>
@@ -828,25 +767,13 @@ const make = Effect.gen(function* () {
         const { run, nodes } = yield* load(flowId);
         const node = nodes.find((entry) => entry.nodeId === nodeId)!;
         const gate = nodeSpecOf(run, nodeId).gate!;
-        // A cancel or kill stops the gate with the step's other processes.
-        const trackGate = (child: import("node:child_process").ChildProcess) => {
-          if (node.threadId && child.pid !== undefined) trackProviderProcess(node.threadId, child);
-        };
         const cwd = yield* projectCwd(run);
-        const sandbox =
-          cwd && aegis
-            ? yield* aegis
-                .gateSandbox({ cwd, command: gate.cmd, threadId: node.threadId })
-                .pipe(Effect.orElseSucceed(() => null))
-            : null;
         const gateRun: FlowGateResult = cwd
           ? yield* Effect.tryPromise(() =>
               runFlowGate({
                 gate,
                 cwd,
                 baseline: node.baselineRef ?? null,
-                sandbox,
-                onSpawn: trackGate,
               }),
             ).pipe(
               Effect.catch((error) =>
@@ -857,18 +784,11 @@ const make = Effect.gen(function* () {
         // Saint re-runs a share of passes: a pass that does not repeat is not trusted.
         let checkedRun = gateRun;
         if (cwd && shouldResampleGate(gate, gateRun.passed)) {
-          const resampleSandbox = aegis
-            ? yield* aegis
-                .gateSandbox({ cwd, command: gate.cmd, threadId: node.threadId })
-                .pipe(Effect.orElseSucceed(() => null))
-            : null;
           const resample = yield* Effect.tryPromise(() =>
             runFlowGate({
               gate,
               cwd,
               baseline: node.baselineRef ?? null,
-              sandbox: resampleSandbox,
-              onSpawn: trackGate,
             }),
           ).pipe(
             Effect.catch((error) =>
@@ -888,34 +808,9 @@ const make = Effect.gen(function* () {
               protectedEdits: gateRun.protectedEdits,
               output: `The gate passed, then failed when Saint ran it again (flaky or gamed):\n${resample.output}`,
             };
-            yield* alert({
-              kind: "claim_unverified",
-              severity: "high",
-              title: `Gate pass did not repeat: ${nodeId}`,
-              detail: `Gate ${gate.id} passed once and failed on Saint's re-run, so the step does not settle.`,
-              why: [
-                `flow ${run.spec.name}`,
-                `step ${nodeId} gate ${gate.id}`,
-                "random re-run failed",
-              ],
-              flowId,
-              nodeId,
-              threadId: node.threadId,
-              decidable: false,
-            });
           }
         }
-        // A protected-zone edit the Cedar policy permits for this step is not held.
-        const result: FlowGateResult =
-          aegis && node.threadId && checkedRun.protectedEdits.length > 0
-            ? {
-                ...checkedRun,
-                protectedEdits: yield* aegis.unpermittedWrites({
-                  threadId: node.threadId,
-                  paths: checkedRun.protectedEdits,
-                }),
-              }
-            : checkedRun;
+        const result: FlowGateResult = checkedRun;
         const evidence = yield* ledger
           .putHandle({
             kind: "ev",
@@ -943,22 +838,6 @@ const make = Effect.gen(function* () {
             // Cancelled or approved while the gate ran: keep the evidence, change nothing.
             if (current.status !== "gating") return;
             yield* record(fresh.run, "gate.finished", "saint", outcome, nodeId);
-            if (result.protectedEdits.length > 0) {
-              yield* alert({
-                kind: "gate_file_edited",
-                severity: "high",
-                title: `Gate file edited by ${nodeId}`,
-                detail: `The step changed ${result.protectedEdits.join(", ")}, which its gate protects. The step is held for review.`,
-                why: [
-                  `flow ${fresh.run.spec.name}`,
-                  `step ${nodeId} gate ${gate.id}`,
-                  "protected path changed since the step started",
-                ],
-                flowId,
-                nodeId,
-                threadId: current.threadId,
-              });
-            }
             const spec = nodeSpecOf(fresh.run, nodeId);
             const decision = decideNodeAfterTurn({
               mode: spec.mode,
@@ -1324,32 +1203,6 @@ const make = Effect.gen(function* () {
     );
   });
 
-  /** A step read untrusted input: label it, so it and every later step need approval to act out. */
-  const markTainted = (threadId: ThreadId, source: string) =>
-    locked(
-      Effect.gen(function* () {
-        const found = yield* nodeForThread(threadId);
-        if (!found || found.node.taint === "untrusted") return;
-        const { run, node } = found;
-        yield* saveNode(node, { taint: "untrusted", taintSource: source });
-        yield* record(run, "node.tainted", "saint", { source }, node.nodeId);
-        const downstream = [
-          ...taintedNodes(run.spec, [{ nodeId: node.nodeId, taint: "untrusted" }]),
-        ].filter((id) => id !== node.nodeId);
-        yield* alert({
-          kind: "rule_of_two",
-          severity: "medium",
-          title: `${node.nodeId} read untrusted input`,
-          detail: `Step ${node.nodeId} read from ${source}. ${downstream.length > 0 ? `Later steps (${downstream.join(", ")}) run with approvals on.` : "No later step depends on it."}`,
-          why: [`flow ${run.spec.name}`, `step ${node.nodeId} used ${source}`, "Rule of Two"],
-          flowId: run.id,
-          nodeId: node.nodeId,
-          threadId,
-          decidable: false,
-        });
-      }),
-    ).pipe(Effect.ignore);
-
   const continueForContext = (threadId: string, payload: unknown) =>
     Effect.gen(function* () {
       const used = contextUsedFraction(payload);
@@ -1374,28 +1227,7 @@ const make = Effect.gen(function* () {
   const killAll: FlowServiceShape["killAll"] = (by) =>
     Effect.gen(function* () {
       const runs = yield* list({ statuses: ["running", "paused"] });
-      const states = yield* Effect.forEach(runs, (run) => load(run.id));
       yield* Effect.forEach(runs, (run) => cancel(run.id, by), { discard: true });
-      // Then the kill switch proper: process trees, capabilities, frozen worktrees, ledger.
-      const threadIds = states.flatMap((state) =>
-        state.nodes.flatMap((node) =>
-          node.threadId && (node.status === "running" || node.status === "gating")
-            ? [node.threadId]
-            : [],
-        ),
-      );
-      if (aegis && threadIds.length > 0) {
-        yield* aegis
-          .kill({
-            threadIds,
-            reason: "kill all flows",
-            by,
-            worktrees: runs
-              .map((run) => flowWorktreePath(run.id))
-              .filter((worktree) => worktree !== "" && existsSync(worktree)),
-          })
-          .pipe(Effect.ignore);
-      }
       return runs.length;
     });
 
@@ -1517,34 +1349,6 @@ const make = Effect.gen(function* () {
 
   const startReactor: FlowServiceShape["startReactor"] = () =>
     Effect.gen(function* () {
-      aegis?.setPrincipalResolver((threadId) =>
-        threadId.startsWith("flow-")
-          ? nodeForThread(ThreadId.makeUnsafe(threadId)).pipe(
-              Effect.map((found) =>
-                found
-                  ? {
-                      flowId: found.run.id,
-                      nodeId: found.node.nodeId,
-                      autopilot: nodeSpecOf(found.run, found.node.nodeId).mode === "autopilot",
-                      worktree:
-                        flowWorktreePath(found.run.id) !== "" &&
-                        existsSync(flowWorktreePath(found.run.id))
-                          ? flowWorktreePath(found.run.id)
-                          : null,
-                    }
-                  : null,
-              ),
-              Effect.orElseSucceed(() => null),
-            )
-          : Effect.succeed(null),
-      );
-      // A tripwire on a step cancels its whole flow.
-      aegis?.onKill((threadId) =>
-        (stopping.has(threadId) ? Effect.succeed(null) : nodeForThread(threadId)).pipe(
-          Effect.flatMap((found) => (found ? cancel(found.run.id, "aegis:tripwire") : Effect.void)),
-          Effect.ignore,
-        ),
-      );
       yield* recover.pipe(
         Effect.catchCause((cause) =>
           Effect.logWarning("flow recovery failed", { cause: Cause.pretty(cause) }),
@@ -1607,14 +1411,6 @@ const make = Effect.gen(function* () {
             ) {
               const { kind, payload } = event.payload.activity;
               if (kind === "tool.started") noteUsage(event.payload.threadId, { toolCalls: 1 });
-              if (kind === "tool.started" || kind === "tool.completed") {
-                const source = untrustedSourceIn(JSON.stringify(payload ?? null).slice(0, 8_000));
-                if (source) {
-                  return Effect.forkDetach(markTainted(event.payload.threadId, source)).pipe(
-                    Effect.asVoid,
-                  );
-                }
-              }
               if (kind === "context-window.updated") {
                 const usage = payload as { totalProcessedTokens?: number; usedTokens?: number };
                 const tokens = usage?.totalProcessedTokens ?? usage?.usedTokens;

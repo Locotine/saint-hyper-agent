@@ -3,6 +3,7 @@
 // Layer: Provider ACP support
 // Exports: AntigravityAcpSupport helpers and runtime factory.
 
+import * as nodeFs from "node:fs/promises";
 import * as nodeOs from "node:os";
 import * as nodePath from "node:path";
 
@@ -679,9 +680,9 @@ export function buildAntigravityPromptUsageSnapshot(input: {
   const computedTotal = inputTokens + cachedInputTokens + outputTokens + reasoningOutputTokens;
   const turnTotalTokens = explicitTotal && explicitTotal > 0 ? explicitTotal : computedTotal;
   // Prompt completion usage from `agy acp` sums every step in a multi-step tool loop.
-  // When live `usage_update` notifications already reported the current context-window
-  // occupancy during the turn, keep that occupancy for `usedTokens` and record the
-  // multi-step total in `totalProcessedTokens`.
+  // When live `usage_update` notifications or the session transcript already reported
+  // current context-window occupancy, keep that occupancy for `usedTokens` and record
+  // the multi-step total in `totalProcessedTokens`.
   const contextUsedTokens = positiveInteger(input.currentContextUsedTokens);
   const usedTokens = contextUsedTokens ?? turnTotalTokens;
   if (usedTokens <= 0) {
@@ -714,4 +715,110 @@ export function buildAntigravityPromptUsageSnapshot(input: {
       compactsAutomatically: true,
     },
   };
+}
+
+const TRANSCRIPT_TAIL_READ_BYTES = 128 * 1024;
+
+function parseLatestTranscriptStepUsedTokens(text: string): number | undefined {
+  const lines = text.split("\n");
+  for (let index = lines.length - 1; index >= 0; index -= 1) {
+    const raw = lines[index]?.trim();
+    if (!raw || !raw.startsWith("{")) continue;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      continue;
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
+    const record = parsed as Record<string, unknown>;
+    const usage =
+      record.usage && typeof record.usage === "object" && !Array.isArray(record.usage)
+        ? (record.usage as Record<string, unknown>)
+        : undefined;
+    const readField = (snakeKey: string, camelKey: string): number =>
+      nonNegativeInteger(record[snakeKey]) ??
+      nonNegativeInteger(record[camelKey]) ??
+      nonNegativeInteger(usage?.[snakeKey]) ??
+      nonNegativeInteger(usage?.[camelKey]) ??
+      0;
+    const stepTokens =
+      readField("input_tokens", "inputTokens") +
+      readField("cache_read_tokens", "cachedReadTokens") +
+      readField("cache_write_tokens", "cachedWriteTokens") +
+      readField("output_tokens", "outputTokens") +
+      readField("thinking_tokens", "thoughtTokens");
+    if (stepTokens > 0) {
+      return stepTokens;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Fallback for when `agy acp` completes `session/prompt` before emitting a fresh
+ * `usage_update` notification: reads the tail of the session's `transcript.jsonl`
+ * and returns the latest single-step occupancy (`input + cache_read + cache_write +
+ * output + thinking`) rather than letting cumulative multi-step `result.usage`
+ * clamp the context ring to 100%.
+ */
+export async function readLatestAntigravityTranscriptStepTokens(
+  sessionId: string | null | undefined,
+  options?: {
+    readonly homeDir?: string | undefined;
+    readonly geminiConfigDir?: string | undefined;
+    readonly transcriptPath?: string | undefined;
+  },
+): Promise<number | undefined> {
+  const directTranscriptPath = options?.transcriptPath?.trim();
+  let transcriptPath: string;
+  if (directTranscriptPath) {
+    transcriptPath = directTranscriptPath;
+  } else {
+    const trimmedSessionId = sessionId?.trim();
+    if (!trimmedSessionId || /[/\\]/u.test(trimmedSessionId) || trimmedSessionId.includes("..")) {
+      return undefined;
+    }
+    const configRoot =
+      options?.geminiConfigDir?.trim() ||
+      nodePath.join(options?.homeDir?.trim() || nodeOs.homedir(), ".gemini");
+    transcriptPath = nodePath.join(
+      configRoot,
+      "antigravity-cli",
+      "brain",
+      trimmedSessionId,
+      ".system_generated",
+      "logs",
+      "transcript.jsonl",
+    );
+  }
+  let handle: Awaited<ReturnType<typeof nodeFs.open>>;
+  try {
+    handle = await nodeFs.open(transcriptPath, "r");
+  } catch {
+    return undefined;
+  }
+  try {
+    const stats = await handle.stat();
+    if (stats.size <= 0) {
+      return undefined;
+    }
+    const readLength = Math.min(stats.size, TRANSCRIPT_TAIL_READ_BYTES);
+    const startOffset = stats.size - readLength;
+    const buffer = Buffer.allocUnsafe(readLength);
+    let offset = 0;
+    while (offset < readLength) {
+      const result = await handle.read(buffer, offset, readLength - offset, startOffset + offset);
+      if (result.bytesRead === 0) break;
+      offset += result.bytesRead;
+    }
+    const chunk = buffer.subarray(0, offset).toString("utf8");
+    const firstNewline = startOffset > 0 ? chunk.indexOf("\n") : -1;
+    const completeLines = firstNewline >= 0 ? chunk.slice(firstNewline + 1) : chunk;
+    return parseLatestTranscriptStepUsedTokens(completeLines);
+  } catch {
+    return undefined;
+  } finally {
+    await handle.close().catch(() => undefined);
+  }
 }

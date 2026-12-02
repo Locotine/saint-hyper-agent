@@ -362,6 +362,8 @@ import {
   collectForegroundRunningSubagentStripItems,
   collectRunningSubagentStripItems,
 } from "./chat/ComposerSubagentStrip.logic";
+import type { ContextMonitorAutoCompactControl } from "./chat/ContextMonitor";
+import type { NestedSessionContextSummary } from "./chat/ContextMonitor.logic";
 import { ContextWindowMeter } from "./chat/ContextWindowMeter";
 import { ExpandedImageOverlay } from "./chat/ExpandedImageOverlay";
 import { ExpandedImagePreview } from "./chat/ExpandedImagePreview";
@@ -5938,25 +5940,91 @@ export default function ChatView({
       }}
     />
   );
+  const contextMonitorAutoCompactControl: ContextMonitorAutoCompactControl | null = (() => {
+    if (
+      selectedProvider !== "claudeAgent" ||
+      composerTraitSelection.contextWindowOptions.length <= 1
+    ) {
+      return null;
+    }
+    const traitId = composerTraitSelection.contextWindowDescriptor?.id ?? "contextWindow";
+    const value =
+      composerTraitSelection.contextWindow ?? composerTraitSelection.defaultContextWindow ?? "auto";
+    const activeLabel =
+      composerTraitSelection.contextWindowOptions.find((option) => option.value === value)?.label ??
+      value;
+    return {
+      value,
+      activeLabel,
+      pendingLabel: contextWindowSelectionStatus.pendingSelectedLabel,
+      options: composerTraitSelection.contextWindowOptions.map((option) => ({
+        value: option.value,
+        label: option.label,
+      })),
+      onChange: (nextValue: string) => {
+        setComposerDraftProviderModelOptions(
+          threadId,
+          selectedProvider,
+          buildNextProviderOptions(selectedProvider, selectedProviderModelOptions, {
+            [traitId]: nextValue,
+          }),
+          { instanceId: selectedProviderInstanceId, model: selectedModel, persistSticky: true },
+        );
+      },
+    };
+  })();
+  const nestedSessionContextSummaries: NestedSessionContextSummary[] = (() => {
+    const items = [...subagentRoster.active, ...subagentRoster.previous];
+    if (items.length === 0) {
+      return [];
+    }
+    const threadById = new Map(subagentRunThreads.map((entry) => [entry.id, entry] as const));
+    return items.map((item) => {
+      const child = threadById.get(item.threadId);
+      const usage = child ? deriveLatestContextWindowState(child.activities).snapshot : null;
+      return {
+        threadId: item.threadId,
+        label: item.primaryLabel,
+        role: item.role ?? null,
+        modelLabel: item.modelLabel ?? null,
+        statusKind: item.statusKind ?? null,
+        usage,
+        totalTokensFallback: item.totalTokens,
+      };
+    });
+  })();
+  const activeContextCompactAction =
+    selectedProvider === "claudeAgent" &&
+    activeThread?.session?.provider === "claudeAgent" &&
+    isServerThread
+      ? {
+          disabledReason: standaloneClaudeCompactDisabledReason,
+          isSubmitting: isRequestingClaudeCompaction,
+          onCompact: onCompactClaudeContext,
+        }
+      : undefined;
+  const subagentThreadWithContext: SubagentThreadPresentation | null = subagentThread
+    ? {
+        ...subagentThread,
+        threadId: activeThread?.id ?? null,
+        contextUsage: runtimeUsageContextWindow,
+      }
+    : null;
   const composerContextMeter =
     (composerStatusBelow || (!isVoiceRecording && !isVoiceTranscribing)) &&
     runtimeUsageContextWindow &&
     composerFooterControlsPlan.showContextMeter ? (
       <ContextWindowMeter
         usage={runtimeUsageContextWindow}
+        threadId={activeThread?.id ?? null}
+        provider={activeThread?.session?.provider ?? selectedProvider}
+        isServerThread={isServerThread}
         showClaudeCache={activeThread?.session?.provider === "claudeAgent"}
+        autoCompactControl={contextMonitorAutoCompactControl}
+        nestedSessions={nestedSessionContextSummaries}
+        onOpenNestedSession={onNavigateToThread}
         onOpenChange={setIsContextWindowMeterOpen}
-        {...(selectedProvider === "claudeAgent" &&
-        activeThread?.session?.provider === "claudeAgent" &&
-        isServerThread
-          ? {
-              compactAction: {
-                disabledReason: standaloneClaudeCompactDisabledReason,
-                isSubmitting: isRequestingClaudeCompaction,
-                onCompact: onCompactClaudeContext,
-              },
-            }
-          : {})}
+        {...(activeContextCompactAction ? { compactAction: activeContextCompactAction } : {})}
         {...(activeCumulativeCostUsd != null ? { cumulativeCostUsd: activeCumulativeCostUsd } : {})}
         {...(contextWindowSelectionStatus.activeLabel !== undefined
           ? {
@@ -6236,6 +6304,18 @@ export default function ChatView({
         }
       : {}),
     onClose: closeEnvironmentPanelAfterAction,
+    contextMonitor: {
+      usage: runtimeUsageContextWindow,
+      isServerThread,
+      autoCompactControl: contextMonitorAutoCompactControl,
+      activeWindowLabel: contextWindowSelectionStatus.activeLabel,
+      pendingWindowLabel: contextWindowSelectionStatus.pendingSelectedLabel,
+      cumulativeCostUsd: activeCumulativeCostUsd,
+      showClaudeCache: activeThread.session?.provider === "claudeAgent",
+      ...(activeContextCompactAction ? { compactAction: activeContextCompactAction } : {}),
+      nestedSessions: nestedSessionContextSummaries,
+      onOpenNestedSession: onNavigateToThread,
+    },
     onRegisterCommitAndPushTrigger,
   };
   // Full-width single chat: overlay plus transcript/composer inset. Floating overlay when the
@@ -7143,7 +7223,7 @@ export default function ChatView({
                     // The composer's "N agents running" capsule already counts and
                     // scrolls to these agents; one indicator is enough.
                     runningSubagentRun={runningAgents.count > 0 ? null : runningSubagentRun}
-                    subagentThread={subagentThread}
+                    subagentThread={subagentThreadWithContext}
                     collapseFinishedTurns={settings.collapseFinishedTurns}
                     activeTurnStartedAt={activeWorkStartedAt}
                     listRef={legendListRef}

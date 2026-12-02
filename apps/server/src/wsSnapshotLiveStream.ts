@@ -11,7 +11,14 @@ const eventSizes = new WeakMap<OrchestrationEvent, number>();
 const eventBytes = (event: OrchestrationEvent) => {
   const cached = eventSizes.get(event);
   if (cached !== undefined) return cached;
-  const bytes = Buffer.byteLength(JSON.stringify({ kind: "event", event }));
+  const bytes =
+    event.type === "thread.message-sent" &&
+    event.payload.streaming === true &&
+    event.payload.attachments === undefined
+      ? // O(1) upper-bound wire-size estimate for streaming text deltas avoids
+        // full JSON.stringify overhead on every chunk just for buffer accounting.
+        384 + Buffer.byteLength(event.payload.text)
+      : Buffer.byteLength(JSON.stringify({ kind: "event", event }));
   eventSizes.set(event, bytes);
   return bytes;
 };

@@ -14,6 +14,7 @@ import type {
   ProviderApprovalDecision,
   ProviderForkThreadInput,
   ProviderForkThreadResult,
+  ProviderGetContextUsageResult,
   ProviderKind,
   ProviderListAgentsInput,
   ProviderListAgentsResult,
@@ -336,6 +337,13 @@ export interface ProviderAdapterShape<TError> {
    * Trigger provider-native context compaction for a thread when supported.
    */
   readonly compactThread?: (threadId: ThreadId) => Effect.Effect<void, TError>;
+
+  /**
+   * Read a live structured context breakdown for a running session when supported.
+   */
+  readonly getContextUsage?: (
+    threadId: ThreadId,
+  ) => Effect.Effect<ProviderGetContextUsageResult, TError>;
 
   /** Queue native Claude compaction; terminal events report whether it actually compacted. */
   readonly startClaudeCompaction?: (input: {

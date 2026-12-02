@@ -84,7 +84,7 @@ import {
 } from "../composerDraftStore";
 import { useStore } from "../store";
 import { EMPTY_THREAD_IDS } from "../storeState";
-import { createAllThreadsSelector } from "../storeSelectors";
+import { selectNeedsDesktopProjectBootstrap } from "../storeSelectors";
 import { selectThreadTerminalState, useTerminalStateStore } from "../terminalStateStore";
 import { terminalActivityFromEvent } from "../terminalActivity";
 import {
@@ -2928,8 +2928,7 @@ function EventRouter() {
 
 function DesktopProjectBootstrap() {
   const syncServerReadModel = useStore((store) => store.syncServerReadModel);
-  const projects = useStore((store) => store.projects);
-  const threads = useStore(selectAllThreads);
+  const needsProjectBootstrap = useStore(selectNeedsDesktopProjectBootstrap);
   const threadsHydrated = useStore((store) => store.threadsHydrated);
   const recoveryAttemptGateRef = useRef<ReturnType<
     typeof createDesktopProjectRecoveryAttemptGate
@@ -2942,13 +2941,7 @@ function DesktopProjectBootstrap() {
   useEffect(() => {
     let disposed = false;
     const api = readLocalNativeApi();
-    if (!api || !threadsHydrated) {
-      return;
-    }
-
-    const projectIds = new Set(projects.map((project) => project.id));
-    const hasThreadWithoutProject = threads.some((thread) => !projectIds.has(thread.projectId));
-    if (projects.length > 0 && !hasThreadWithoutProject) {
+    if (!api || !threadsHydrated || !needsProjectBootstrap) {
       return;
     }
 
@@ -2981,9 +2974,8 @@ function DesktopProjectBootstrap() {
       disposed = true;
       attempt.release();
     };
-  }, [projects, recoveryAttemptGate, syncServerReadModel, threads, threadsHydrated]);
+  }, [needsProjectBootstrap, recoveryAttemptGate, syncServerReadModel, threadsHydrated]);
 
   // Desktop hydration normally runs through EventRouter project + orchestration sync.
   return null;
 }
-const selectAllThreads = createAllThreadsSelector();

@@ -132,6 +132,7 @@ export function resolveComposerSingleRowDecision(
 /** Horizontal margins of inline descendant elements (e.g. link/mention chips with `mx-0.5`),
  *  which CSS line-breaking includes but `Range.getBoundingClientRect()` can undercount. */
 function measureInlineHorizontalMargins(line: Element): number {
+  if (line.childElementCount === 0) return 0;
   let margins = 0;
   for (const child of line.querySelectorAll("*")) {
     const style = getComputedStyle(child);
@@ -188,17 +189,41 @@ export function useComposerSingleRow(input: {
   const oscillationRef = useRef<ComposerSingleRowOscillationState>(
     createComposerSingleRowOscillationState(prompt),
   );
+  const latestStateRef = useRef({ prompt, fits, singleRow });
+  const syncRef = useRef<() => void>(() => undefined);
 
+  useLayoutEffect(() => {
+    latestStateRef.current = { prompt, fits, singleRow };
+  }, [fits, prompt, singleRow]);
+
+  // Keep a single persistent ResizeObserver across keystrokes instead of disconnecting
+  // and reconstructing the observer on every typed character.
   useLayoutEffect(() => {
     if (!eligible) {
       lastOverflowRef.current = null;
-      oscillationRef.current = createComposerSingleRowOscillationState(prompt);
+      oscillationRef.current = createComposerSingleRowOscillationState(
+        latestStateRef.current.prompt,
+      );
+      syncRef.current = () => undefined;
       return;
     }
     const editor = formRef.current?.querySelector<HTMLElement>(EDITOR_SELECTOR);
     const surface = editor?.closest<HTMLElement>(SURFACE_SELECTOR);
-    if (!editor || !surface) return;
+    if (!editor || !surface) {
+      syncRef.current = () => undefined;
+      return;
+    }
     const sync = () => {
+      const {
+        prompt: currentPrompt,
+        fits: currentFits,
+        singleRow: currentSingleRow,
+      } = latestStateRef.current;
+      // Fast path: once latched in multi-line mode on a prompt with a newline, avoid
+      // synchronous DOM layout reads until the newline is removed or the container widens.
+      if (!currentSingleRow && currentPrompt.includes("\n")) {
+        return;
+      }
       // Fractional widths: rounded clientWidth would leave a sub-pixel band where the row
       // wraps while the block measures the same line as fitting.
       const surfaceWidth = surface.getBoundingClientRect().width;
@@ -206,18 +231,18 @@ export function useComposerSingleRow(input: {
       // Dictation and hidden panes have no measurable editor slot. Preserve the last
       // visible layout until ResizeObserver sees the editor again.
       if (surfaceWidth <= 0 || editorWidth <= 0) return;
-      if (singleRow) {
+      if (currentSingleRow) {
         rowChromeWidthRef.current = surfaceWidth - editorWidth;
       }
       const rowChromeWidth =
         rowChromeWidthRef.current ?? surfaceWidth * UNMEASURED_ROW_CHROME_SHARE;
       const slotWidth = surfaceWidth - rowChromeWidth;
-      const lineWidth = prompt.includes("\n")
+      const lineWidth = currentPrompt.includes("\n")
         ? Number.POSITIVE_INFINITY
         : measureDraftLineWidth(editor);
       const decision = resolveComposerSingleRowDecision({
-        prompt,
-        singleRow,
+        prompt: currentPrompt,
+        singleRow: currentSingleRow,
         surfaceWidth,
         slotWidth,
         lineWidth,
@@ -225,24 +250,33 @@ export function useComposerSingleRow(input: {
       });
       const guarded = applyComposerSingleRowOscillationGuard({
         state: oscillationRef.current,
-        prompt,
-        currentFits: fits,
+        prompt: currentPrompt,
+        currentFits,
         proposedFits: decision.fits,
         nowMs: performance.now(),
       });
       oscillationRef.current = guarded.nextState;
       lastOverflowRef.current = guarded.nextState.latchedBlock
-        ? { prompt, surfaceWidth }
+        ? { prompt: currentPrompt, surfaceWidth }
         : decision.nextLastOverflow;
       setFits((current) => (current === guarded.fits ? current : guarded.fits));
     };
+    syncRef.current = sync;
     sync();
     if (typeof ResizeObserver === "undefined") return;
     const observer = new ResizeObserver(sync);
     observer.observe(editor);
     observer.observe(surface);
-    return () => observer.disconnect();
-  }, [eligible, fits, formRef, prompt, singleRow]);
+    return () => {
+      observer.disconnect();
+      syncRef.current = () => undefined;
+    };
+  }, [eligible, formRef]);
+
+  useLayoutEffect(() => {
+    if (!eligible) return;
+    syncRef.current();
+  }, [eligible, prompt]);
 
   return singleRow;
 }

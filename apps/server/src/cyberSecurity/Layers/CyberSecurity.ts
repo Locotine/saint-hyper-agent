@@ -17,8 +17,7 @@ import type {
 import { Effect, Layer, Option } from "effect";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 
-import { detectSandbox } from "../../aegis/sandbox.ts";
-import { Aegis } from "../../aegis/Services/Aegis.ts";
+import { detectSandbox } from "../scanners/scannerSandbox.ts";
 import { ServerConfig } from "../../config.ts";
 import { DevServerManager } from "../../devServerManager.ts";
 import { FlowService } from "../../flow/Services/FlowService.ts";
@@ -143,7 +142,6 @@ const make = Effect.gen(function* () {
   // Scanners are fetched here the first time they are needed (pinned official releases), so
   // nothing ships in the app and a remote host keeps only what it runs.
   const toolsDir = path.join(config.stateDir, "cyber-security", "tools");
-  const aegis = Option.getOrUndefined(yield* Effect.serviceOption(Aegis));
   const devServers = Option.getOrUndefined(yield* Effect.serviceOption(DevServerManager));
   // Assessments whose scanners this server is running right now; a "running" scanner row of any
   // other assessment was cut off by a restart.
@@ -618,14 +616,9 @@ const make = Effect.gen(function* () {
         );
         const created = yield* selectAssessment(assessmentId);
         activeScans.add(assessmentId);
-        // Network scanners run only when a person started this run at an autonomy level that
-        // allows egress; otherwise they stay offline and say why in their summary.
-        const autonomy = aegis
-          ? yield* aegis.settings().pipe(
-              Effect.map((settings) => settings.autonomy),
-              Effect.orElseSucceed(() => null),
-            )
-          : null;
+        // Starting an assessment or confirming a dynamic scan in Cyber Security is the
+        // user's explicit authorization for per-scanner allowlisted network / localhost access.
+        const autonomy = input.startedBy === "user" ? ("L2" as const) : null;
         const sandboxAvailable = detectSandbox() !== null;
         const online = decideOnline({
           autonomy,

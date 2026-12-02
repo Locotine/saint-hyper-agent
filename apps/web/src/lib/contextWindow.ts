@@ -1,5 +1,6 @@
 import {
   ClaudeCacheObservation,
+  ContextUsageCategory,
   type ProviderKind,
   type OrchestrationThreadActivity,
   type ThreadTokenUsageSnapshot,
@@ -8,10 +9,19 @@ import { normalizeModelSlug, stripClaudeContextWindowSuffix } from "@saint/share
 import { Schema } from "effect";
 
 const decodeClaudeCacheObservation = Schema.decodeUnknownOption(ClaudeCacheObservation);
+const decodeContextUsageCategories = Schema.decodeUnknownOption(Schema.Array(ContextUsageCategory));
 
 function readClaudeCacheObservation(value: unknown): ClaudeCacheObservation | null {
   const decoded = decodeClaudeCacheObservation(value);
   return decoded._tag === "Some" ? decoded.value : null;
+}
+
+function readContextUsageCategories(value: unknown): ReadonlyArray<ContextUsageCategory> | null {
+  if (!Array.isArray(value) || value.length === 0) {
+    return null;
+  }
+  const decoded = decodeContextUsageCategories(value);
+  return decoded._tag === "Some" && decoded.value.length > 0 ? decoded.value : null;
 }
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -135,6 +145,8 @@ export function deriveLatestContextWindowState(
             : asFiniteNumber(payload?.totalProcessedTokens),
         tokenAccountingVersion: payload?.tokenAccountingVersion === 1 ? 1 : null,
         maxTokens,
+        rawMaxTokens: asFiniteNumber(payload?.rawMaxTokens),
+        autoCompactThreshold: asFiniteNumber(payload?.autoCompactThreshold),
         remainingTokens,
         usedPercentage,
         remainingPercentage,
@@ -150,6 +162,11 @@ export function deriveLatestContextWindowState(
         toolUses: asFiniteNumber(payload?.toolUses),
         durationMs: asFiniteNumber(payload?.durationMs),
         compactsAutomatically: asBoolean(payload?.compactsAutomatically) ?? false,
+        contextCategories: readContextUsageCategories(payload?.contextCategories),
+        mcpToolCount: asFiniteNumber(payload?.mcpToolCount),
+        customAgentCount: asFiniteNumber(payload?.customAgentCount),
+        skillCount: asFiniteNumber(payload?.skillCount),
+        memoryFileCount: asFiniteNumber(payload?.memoryFileCount),
         updatedAt: activity.createdAt,
       },
       invalidatedByCompaction: false,

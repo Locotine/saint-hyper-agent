@@ -41,6 +41,7 @@ import {
 import {
   createContext,
   forwardRef,
+  memo,
   useCallback,
   useContext,
   useEffect,
@@ -560,7 +561,11 @@ interface ComposerPromptEditorInnerProps extends ComposerPromptEditorProps {
   editorRef: Ref<ComposerPromptEditorHandle>;
 }
 
-function ComposerCommandKeyPlugin(props: {
+function ComposerCommandKeyPlugin({
+  onCommandKeyDown,
+  isDomComposingRef,
+  lastCompositionEndAtRef,
+}: {
   onCommandKeyDown?: (
     key: "ArrowDown" | "ArrowUp" | "Enter" | "Tab" | "Slash",
     event: KeyboardEvent,
@@ -569,30 +574,34 @@ function ComposerCommandKeyPlugin(props: {
   lastCompositionEndAtRef: RefObject<number>;
 }) {
   const [editor] = useLexicalComposerContext();
+  const onCommandKeyDownRef = useRef(onCommandKeyDown);
+  useLayoutEffect(() => {
+    onCommandKeyDownRef.current = onCommandKeyDown;
+  }, [onCommandKeyDown]);
 
   useEffect(() => {
     const handleCommand = (
       key: "ArrowDown" | "ArrowUp" | "Enter" | "Tab" | "Slash",
       event: KeyboardEvent | null,
     ): boolean => {
-      if (!props.onCommandKeyDown || !event) {
+      const handler = onCommandKeyDownRef.current;
+      if (!handler || !event) {
         return false;
       }
       const recentlyEndedComposition =
-        props.lastCompositionEndAtRef.current > 0 &&
-        performance.now() - props.lastCompositionEndAtRef.current <=
-          COMPOSER_POST_COMPOSITION_GRACE_MS;
+        lastCompositionEndAtRef.current > 0 &&
+        performance.now() - lastCompositionEndAtRef.current <= COMPOSER_POST_COMPOSITION_GRACE_MS;
       // Never intercept keys during active IME composition (e.g. Vietnamese Telex/VNI on WebKitGTK)
       // or during the immediate post-compositionend WebKit Enter commit frame.
       if (
         event.isComposing ||
         event.keyCode === 229 ||
-        props.isDomComposingRef.current ||
+        isDomComposingRef.current ||
         recentlyEndedComposition
       ) {
         return false;
       }
-      const handled = props.onCommandKeyDown(key, event);
+      const handled = handler(key, event);
       if (handled) {
         event.preventDefault();
         event.stopPropagation();
@@ -634,7 +643,7 @@ function ComposerCommandKeyPlugin(props: {
       unregisterTab();
       unregisterSlash();
     };
-  }, [editor, props]);
+  }, [editor, isDomComposingRef, lastCompositionEndAtRef]);
 
   return null;
 }
@@ -1164,14 +1173,23 @@ function ComposerPromptEditorInner({
     mentionReferences,
     mentionsSignature,
   });
-  latestControlledPropsRef.current = {
+  useLayoutEffect(() => {
+    latestControlledPropsRef.current = {
+      value,
+      cursor,
+      terminalContexts,
+      terminalContextsSignature,
+      mentionReferences,
+      mentionsSignature,
+    };
+  }, [
     value,
     cursor,
     terminalContexts,
     terminalContextsSignature,
     mentionReferences,
     mentionsSignature,
-  };
+  ]);
 
   useEffect(() => {
     onChangeRef.current = onChange;
@@ -1711,68 +1729,70 @@ function ComposerPromptEditorInner({
   );
 }
 
-export const ComposerPromptEditor = forwardRef<
-  ComposerPromptEditorHandle,
-  ComposerPromptEditorProps
->(function ComposerPromptEditor(
-  {
-    value,
-    cursor,
-    terminalContexts,
-    mentionReferences,
-    disabled,
-    placeholder,
-    ariaLabel,
-    className,
-    singleLine,
-    onRemoveTerminalContext,
-    onCollapsePastedText,
-    onChange,
-    onCommandKeyDown,
-    onPaste,
-  },
-  ref,
-) {
-  const initialValueRef = useRef(value);
-  const initialTerminalContextsRef = useRef(terminalContexts);
-  // Normalize once at the wrapper boundary so the inner editor can treat mention refs as concrete.
-  const normalizedMentionReferences = mentionReferences ?? [];
-  const initialMentionReferencesRef = useRef(normalizedMentionReferences);
-  const initialConfig: InitialConfigType = {
-    namespace: "saint-composer-editor",
-    editable: true,
-    nodes: [...COMPOSER_NODE_CLASSES],
-    editorState: () => {
-      $setComposerEditorPrompt(
-        initialValueRef.current,
-        initialTerminalContextsRef.current,
-        initialMentionReferencesRef.current,
-      );
+export const ComposerPromptEditor = memo(
+  forwardRef<ComposerPromptEditorHandle, ComposerPromptEditorProps>(function ComposerPromptEditor(
+    {
+      value,
+      cursor,
+      terminalContexts,
+      mentionReferences,
+      disabled,
+      placeholder,
+      ariaLabel,
+      className,
+      singleLine,
+      onRemoveTerminalContext,
+      onCollapsePastedText,
+      onChange,
+      onCommandKeyDown,
+      onPaste,
     },
-    onError: (error) => {
-      throw error;
-    },
-  };
+    ref,
+  ) {
+    const initialValueRef = useRef(value);
+    const initialTerminalContextsRef = useRef(terminalContexts);
+    // Normalize once at the wrapper boundary so the inner editor can treat mention refs as concrete.
+    const normalizedMentionReferences = mentionReferences ?? [];
+    const initialMentionReferencesRef = useRef(normalizedMentionReferences);
+    const initialConfig = useMemo<InitialConfigType>(
+      () => ({
+        namespace: "saint-composer-editor",
+        editable: true,
+        nodes: [...COMPOSER_NODE_CLASSES],
+        editorState: () => {
+          $setComposerEditorPrompt(
+            initialValueRef.current,
+            initialTerminalContextsRef.current,
+            initialMentionReferencesRef.current,
+          );
+        },
+        onError: (error) => {
+          throw error;
+        },
+      }),
+      [],
+    );
 
-  return (
-    <LexicalComposer key={COMPOSER_EDITOR_HMR_KEY} initialConfig={initialConfig}>
-      <ComposerPromptEditorInner
-        value={value}
-        cursor={cursor}
-        terminalContexts={terminalContexts}
-        mentionReferences={normalizedMentionReferences}
-        disabled={disabled}
-        placeholder={placeholder}
-        ariaLabel={ariaLabel}
-        onRemoveTerminalContext={onRemoveTerminalContext}
-        onChange={onChange}
-        onPaste={onPaste}
-        editorRef={ref}
-        {...(onCollapsePastedText ? { onCollapsePastedText } : {})}
-        {...(onCommandKeyDown ? { onCommandKeyDown } : {})}
-        {...(className ? { className } : {})}
-        {...(singleLine ? { singleLine } : {})}
-      />
-    </LexicalComposer>
-  );
-});
+    return (
+      <LexicalComposer key={COMPOSER_EDITOR_HMR_KEY} initialConfig={initialConfig}>
+        <ComposerPromptEditorInner
+          value={value}
+          cursor={cursor}
+          terminalContexts={terminalContexts}
+          mentionReferences={normalizedMentionReferences}
+          disabled={disabled}
+          placeholder={placeholder}
+          ariaLabel={ariaLabel}
+          onRemoveTerminalContext={onRemoveTerminalContext}
+          onChange={onChange}
+          onPaste={onPaste}
+          editorRef={ref}
+          {...(onCollapsePastedText ? { onCollapsePastedText } : {})}
+          {...(onCommandKeyDown ? { onCommandKeyDown } : {})}
+          {...(className ? { className } : {})}
+          {...(singleLine ? { singleLine } : {})}
+        />
+      </LexicalComposer>
+    );
+  }),
+);

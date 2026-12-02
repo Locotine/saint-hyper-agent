@@ -57,6 +57,9 @@ export function useComposerReferences({
     ) => {
       const existing = selectedComposerSkillsRef.current;
       const resolved = typeof next === "function" ? next(existing) : next;
+      if (resolved === existing) {
+        return;
+      }
       selectedComposerSkillsRef.current = resolved;
       setSelectedComposerSkills(resolved);
       setComposerDraftSkills(scopeThread(chatHost.hostId, threadId), resolved);
@@ -71,6 +74,9 @@ export function useComposerReferences({
     ) => {
       const existing = selectedComposerMentionsRef.current;
       const resolved = typeof next === "function" ? next(existing) : next;
+      if (resolved === existing) {
+        return;
+      }
       selectedComposerMentionsRef.current = resolved;
       setSelectedComposerMentions(resolved);
       setComposerDraftMentions(scopeThread(chatHost.hostId, threadId), resolved);

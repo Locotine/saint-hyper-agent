@@ -26,6 +26,12 @@ export const FINDING_COLUMNS: ReadonlyArray<{
 ];
 
 export const SEVERITY_ORDER: ReadonlyArray<CyberSeverity> = ["critical", "high", "medium", "low"];
+export const SEVERITY_TONE: Record<CyberSeverity, string> = {
+  critical: "text-destructive",
+  high: "text-destructive",
+  medium: "text-warning",
+  low: "text-muted-foreground",
+};
 const RANK: Record<CyberSeverity, number> = { critical: 0, high: 1, medium: 2, low: 3 };
 
 /** Findings per board column, most severe first; `filter` narrows to one severity. */

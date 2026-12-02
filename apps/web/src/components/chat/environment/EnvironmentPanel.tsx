@@ -51,6 +51,14 @@ import { useTerminalStateStore } from "~/terminalStateStore";
 import { useTemporaryThreadStore } from "~/temporaryThreadStore";
 import { useRightDockStore } from "~/rightDockStore";
 
+import { useThreadContextInspection } from "~/hooks/useThreadContextInspection";
+import {
+  ContextMonitor,
+  type ContextMonitorAutoCompactControl,
+  type ContextMonitorCompactAction,
+} from "../ContextMonitor";
+import type { NestedSessionContextSummary } from "../ContextMonitor.logic";
+import type { ContextWindowSnapshot } from "~/lib/contextWindow";
 import { EnvironmentEditorSection } from "./EnvironmentEditorSection";
 import { EnvironmentActionsSection } from "./EnvironmentActionsSection";
 import type { NewProjectScriptInput } from "../ProjectActionDialog";
@@ -200,8 +208,86 @@ export interface EnvironmentPanelProps {
   onOpenEditorView?: (() => void) | null;
   /** Dismiss the panel overlay — invoked after actions that open the dock. */
   onClose: () => void;
+  /** Context Monitor data for the active thread or nested session. */
+  contextMonitor?: {
+    readonly usage: ContextWindowSnapshot | null;
+    readonly isServerThread: boolean;
+    readonly autoCompactControl?: ContextMonitorAutoCompactControl | null;
+    readonly activeWindowLabel?: string | null;
+    readonly pendingWindowLabel?: string | null;
+    readonly cumulativeCostUsd?: number | null;
+    readonly showClaudeCache?: boolean;
+    readonly compactAction?: ContextMonitorCompactAction;
+    readonly nestedSessions?: ReadonlyArray<NestedSessionContextSummary>;
+    readonly onOpenNestedSession?: (threadId: ThreadId) => void;
+  } | null;
   /** Registers the panel's "Commit and Push" row as the target for the global shortcut. */
   onRegisterCommitAndPushTrigger?: (trigger: (() => void) | null) => void;
+}
+
+function EnvironmentContextMonitorSection({
+  open,
+  threadId,
+  provider,
+  contextMonitor,
+}: {
+  readonly open: boolean;
+  readonly threadId: ThreadId | null;
+  readonly provider: ProviderKind;
+  readonly contextMonitor: NonNullable<EnvironmentPanelProps["contextMonitor"]>;
+}) {
+  const hostId = useHostId();
+  const inspection = useThreadContextInspection({
+    threadId,
+    hostId,
+    provider,
+    enabled: open,
+    isServerThread: contextMonitor.isServerThread,
+    usageRevision: contextMonitor.usage?.updatedAt ?? null,
+  });
+
+  return (
+    <>
+      <ContextMonitor
+        collapsible
+        defaultOpen
+        usage={contextMonitor.usage}
+        provider={provider}
+        liveInspection={inspection.data ?? null}
+        isLoadingLiveInspection={inspection.isFetching}
+        {...(provider === "claudeAgent" && contextMonitor.isServerThread && threadId
+          ? {
+              onRefreshLiveInspection: () => {
+                void inspection.refetch();
+              },
+            }
+          : {})}
+        {...(contextMonitor.autoCompactControl !== undefined
+          ? { autoCompactControl: contextMonitor.autoCompactControl }
+          : {})}
+        {...(contextMonitor.activeWindowLabel !== undefined
+          ? { activeWindowLabel: contextMonitor.activeWindowLabel }
+          : {})}
+        {...(contextMonitor.pendingWindowLabel !== undefined
+          ? { pendingWindowLabel: contextMonitor.pendingWindowLabel }
+          : {})}
+        {...(contextMonitor.cumulativeCostUsd !== undefined
+          ? { cumulativeCostUsd: contextMonitor.cumulativeCostUsd }
+          : {})}
+        {...(contextMonitor.showClaudeCache !== undefined
+          ? { showClaudeCache: contextMonitor.showClaudeCache }
+          : {})}
+        {...(contextMonitor.compactAction ? { compactAction: contextMonitor.compactAction } : {})}
+        {...(contextMonitor.nestedSessions
+          ? { nestedSessions: contextMonitor.nestedSessions }
+          : {})}
+        {...(contextMonitor.onOpenNestedSession
+          ? { onOpenNestedSession: contextMonitor.onOpenNestedSession }
+          : {})}
+      />
+      <EnvironmentSectionDivider />
+    </>
+  );
 }
 
 function EnvironmentRecapSection({
@@ -276,6 +362,7 @@ export function EnvironmentPanel({
   onNotesChange,
   onOpenEditorView: onOpenEditorViewProp,
   onClose,
+  contextMonitor: contextMonitorProp,
   onRegisterCommitAndPushTrigger,
   railBottom,
 }: EnvironmentPanelProps) {
@@ -287,6 +374,7 @@ export function EnvironmentPanel({
   const diffDisabledReason = diffDisabledReasonProp ?? null;
   const recap = recapProp ?? null;
   const subagentRoster = subagentRosterProp ?? null;
+  const contextMonitor = contextMonitorProp ?? null;
   const onOpenEditorView = onOpenEditorViewProp ?? null;
   const navigate = useNavigate();
   const queryClient = useQueryClient();
@@ -310,6 +398,15 @@ export function EnvironmentPanel({
 
   const content = (
     <div className="flex flex-col gap-0.5 p-1.5">
+      {contextMonitor ? (
+        <EnvironmentContextMonitorSection
+          open={open}
+          threadId={activeThreadId}
+          provider={activeProvider}
+          contextMonitor={contextMonitor}
+        />
+      ) : null}
+
       {threadAutomations.length > 0 ? (
         <>
           <EnvironmentAutomationsSection

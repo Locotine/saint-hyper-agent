@@ -22,7 +22,6 @@ import { agentGatewayRouteLayer } from "./agentGateway/httpRoute";
 import { AgentGatewayCredentials } from "./agentGateway/Services/AgentGatewayCredentials";
 import { AutomationRunReactor } from "./automation/Services/AutomationRunReactor";
 import { FlowService } from "./flow/Services/FlowService";
-import { Aegis } from "./aegis/Services/Aegis";
 import { Economy } from "./economy/Services/Economy";
 import { AutomationScheduler } from "./automation/Services/AutomationScheduler";
 import { AutomationService } from "./automation/Services/AutomationService";
@@ -101,7 +100,6 @@ export interface ServerShape {
     | ManagedAttachmentCleanup
     | AutomationRunReactor
     | FlowService
-    | Aegis
     | AutomationScheduler
     | AutomationService
     | AutomationRepository
@@ -228,7 +226,6 @@ export const createEffectServer = Effect.fn(function* (
   const agentGatewayCredentials = yield* AgentGatewayCredentials;
   const automationRunReactor = yield* AutomationRunReactor;
   const flowService = yield* FlowService;
-  const aegis = yield* Aegis;
   // Optional so test servers built without the provider layer still start.
   const economy = Option.getOrUndefined(yield* Effect.serviceOption(Economy));
   const automationScheduler = yield* AutomationScheduler;
@@ -347,8 +344,6 @@ export const createEffectServer = Effect.fn(function* (
     reactors: [
       automationScheduler,
       automationRunReactor,
-      // Aegis first so the egress proxy is up before flows spawn agents.
-      { start: () => aegis.start() },
       { start: () => flowService.startReactor() },
       ...(economy ? [{ start: () => economy.start() }] : []),
       threadDeletionReactor,

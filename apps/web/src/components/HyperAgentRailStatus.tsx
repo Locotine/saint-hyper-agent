@@ -1,7 +1,7 @@
 // FILE: HyperAgentRailStatus.tsx
-// Purpose: The rail's HyperAgent chips: a status button (autonomy level, open alerts, host memory,
-//          agent seats, flows waiting) whose hover card is the status bar, and a Kill button,
-//          shown while flows run, that cancels every flow after a confirm.
+// Purpose: The rail's HyperAgent chips: a status button (host memory, agent seats, flows running
+//          and waiting) whose hover card is the status bar, and a Kill button, shown while flows
+//          run, that cancels every flow after a confirm.
 // Layer: Web shell
 // Exports: HyperAgentRailStatus
 
@@ -32,13 +32,12 @@ import { toastManager } from "./ui/toast";
 import { UsageProgressTrack } from "./UsageProgressTrack";
 import { useViewedHostId } from "~/hosts/viewedHost";
 import {
-  aegisStatusQueryOptions,
   economyStatusQueryOptions,
   flowListQueryOptions,
   flowQueryKeys,
   hostApi,
 } from "~/lib/flowQueryOptions";
-import { ShieldCheckIcon, StopFilledIcon } from "~/lib/icons";
+import { StopFilledIcon, UsageGaugeIcon } from "~/lib/icons";
 import { cn } from "~/lib/utils";
 
 function Row({ label, value }: { label: string; value: string }) {
@@ -50,12 +49,10 @@ function Row({ label, value }: { label: string; value: string }) {
   );
 }
 
-export function HyperAgentRailStatus({ onOpenSecurity }: { onOpenSecurity: () => void }) {
+export function HyperAgentRailStatus({ onOpenHostEconomy }: { onOpenHostEconomy: () => void }) {
   const hostId = useViewedHostId();
-  const aegisQuery = useQuery(aegisStatusQueryOptions(hostId));
   const economyQuery = useQuery(economyStatusQueryOptions(hostId));
   const flowsQuery = useQuery(flowListQueryOptions(hostId));
-  const aegis = aegisQuery.data;
   const economy = economyQuery.data;
   const runs = flowsQuery.data?.runs ?? [];
   // Flow attention is read from this computer only; another host shows no count rather than ours.
@@ -64,9 +61,8 @@ export function HyperAgentRailStatus({ onOpenSecurity }: { onOpenSecurity: () =>
   const running = runs.filter((run) => run.status === "running" || run.status === "paused").length;
   const latest = economy?.latest ?? null;
   const usedPct = latest && latest.totalMb > 0 ? (latest.usedMb / latest.totalMb) * 100 : 0;
-  const openAlerts = aegis?.openAlerts ?? 0;
   const tone =
-    latest?.level === "critical" || openAlerts > 0
+    latest?.level === "critical"
       ? "bg-destructive"
       : latest?.level === "warn" || (waiting ?? 0) > 0
         ? "bg-warning"
@@ -74,10 +70,7 @@ export function HyperAgentRailStatus({ onOpenSecurity }: { onOpenSecurity: () =>
 
   // Another host's status appears only once that host answered; a failed read hides the block
   // instead of showing this computer's numbers.
-  if (
-    hostId !== LOCAL_HOST_ID &&
-    (!aegis || !economy || aegisQuery.isError || economyQuery.isError)
-  ) {
+  if (hostId !== LOCAL_HOST_ID && (!economy || economyQuery.isError)) {
     return null;
   }
 
@@ -89,16 +82,16 @@ export function HyperAgentRailStatus({ onOpenSecurity }: { onOpenSecurity: () =>
           render={
             <button
               type="button"
-              aria-label={`Autonomy ${aegis?.settings.autonomy ?? "unknown"}, ${openAlerts} open alerts. Open Security`}
+              aria-label={`Host memory ${latest ? `${Math.round(usedPct)}%` : "unknown"}, ${running} flows running. Open Host Economy`}
               className={cn(
                 appRailButtonClassName(false),
                 "relative flex shrink-0 items-center justify-center",
               )}
-              onClick={onOpenSecurity}
+              onClick={onOpenHostEconomy}
             />
           }
         >
-          <ShieldCheckIcon className="size-4" aria-hidden />
+          <UsageGaugeIcon className="size-4" aria-hidden />
           {tone ? <StatusDot className={cn("absolute top-1 right-1", tone)} /> : null}
         </PreviewCardTrigger>
         <PreviewCardPopup
@@ -108,8 +101,6 @@ export function HyperAgentRailStatus({ onOpenSecurity }: { onOpenSecurity: () =>
           className={SIDEBAR_HOVER_CARD_SURFACE_CLASS_NAME}
         >
           <div className="space-y-2 p-2.5">
-            <Row label="Autonomy" value={aegis?.settings.autonomy ?? "—"} />
-            <Row label="Open alerts" value={String(openAlerts)} />
             <Row label="Flows waiting for you" value={waiting === null ? "—" : String(waiting)} />
             <Row label="Flows running" value={String(running)} />
             <Row

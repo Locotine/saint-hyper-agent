@@ -5,7 +5,6 @@
 
 import { Schema } from "effect";
 
-import { AegisSeverity } from "./aegis";
 import {
   FlowRunId,
   IsoDateTime,
@@ -15,7 +14,7 @@ import {
 } from "./baseSchemas";
 import { ModelSelection } from "./orchestration";
 
-export const CyberSeverity = AegisSeverity;
+export const CyberSeverity = Schema.Literals(["low", "medium", "high", "critical"]);
 export type CyberSeverity = typeof CyberSeverity.Type;
 
 /** open → triaging → fixing → resolved: the columns of the dashboard board. */

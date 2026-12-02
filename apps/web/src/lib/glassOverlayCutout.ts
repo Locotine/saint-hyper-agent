@@ -186,17 +186,20 @@ export function installGlassOverlayCutout(root: HTMLElement): () => void {
   let frame: number | null = null;
   let idleFrames = 0;
 
-  const applyClipPaths = (next: Map<HTMLElement, CutoutBox>) => {
+  const applyClipPaths = (next: Map<HTMLElement, CutoutBox>): boolean => {
+    let changed = false;
     for (const [element, state] of applied) {
       if (next.has(element)) continue;
       element.style.clipPath = state.previous;
       state.definitions?.remove();
       applied.delete(element);
+      changed = true;
     }
     for (const [element, box] of next) {
       const signature = JSON.stringify(box);
       const state = applied.get(element) ?? { previous: element.style.clipPath, signature: "" };
       if (state.signature === signature) continue;
+      changed = true;
       state.signature = signature;
       state.definitions?.remove();
       if (box.rects.length === 1) {
@@ -224,6 +227,7 @@ export function installGlassOverlayCutout(root: HTMLElement): () => void {
       }
       applied.set(element, state);
     }
+    return changed;
   };
 
   const addCutout = (
@@ -306,15 +310,15 @@ export function installGlassOverlayCutout(root: HTMLElement): () => void {
   const tick = () => {
     frame = null;
     const next = new Map<HTMLElement, CutoutBox>();
-    const covering =
-      documentElement.dataset.windowMaterial === "translucent"
-        ? collectPortaledCutouts(next) + collectInPageCutouts(next)
-        : 0;
-    applyClipPaths(next);
-    idleFrames = covering > 0 ? 0 : idleFrames + 1;
+    if (documentElement.dataset.windowMaterial === "translucent") {
+      collectPortaledCutouts(next);
+      collectInPageCutouts(next);
+    }
+    const changed = applyClipPaths(next);
+    // Stop spinning rAF once open overlays have settled for several consecutive frames;
+    // mutation, resize, scroll, and transition listeners wake the loop when geometry moves.
+    idleFrames = changed ? 0 : idleFrames + 1;
     if (idleFrames > IDLE_FRAMES_BEFORE_STOP) return;
-    // Overlays move while they animate in, follow their anchor, and resize with their content,
-    // so the holes are re-read every frame for as long as one is showing.
     frame = requestAnimationFrame(tick);
   };
 
@@ -323,6 +327,14 @@ export function installGlassOverlayCutout(root: HTMLElement): () => void {
     if (frame === null) frame = requestAnimationFrame(tick);
   };
   scheduleInstalledCutout = schedule;
+
+  const resizeObserver =
+    typeof ResizeObserver === "undefined" ? null : new ResizeObserver(schedule);
+  resizeObserver?.observe(root);
+  window.addEventListener("resize", schedule, { passive: true });
+  document.addEventListener("scroll", schedule, { capture: true, passive: true });
+  document.addEventListener("transitionrun", schedule, { capture: true, passive: true });
+  document.addEventListener("animationstart", schedule, { capture: true, passive: true });
 
   // Portaled overlays mount inside containers appended to the body, never inside the root, so
   // the root's own (very busy) subtree is not observed.
@@ -350,6 +362,11 @@ export function installGlassOverlayCutout(root: HTMLElement): () => void {
   schedule();
 
   return () => {
+    resizeObserver?.disconnect();
+    window.removeEventListener("resize", schedule);
+    document.removeEventListener("scroll", schedule, { capture: true });
+    document.removeEventListener("transitionrun", schedule, { capture: true });
+    document.removeEventListener("animationstart", schedule, { capture: true });
     bodyObserver.disconnect();
     containerObserver.disconnect();
     materialObserver.disconnect();

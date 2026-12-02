@@ -321,6 +321,18 @@ const ThreadMetadataUpdatedPayload = Schema.Struct({
 });
 export type ThreadMetadataUpdatedPayload = typeof ThreadMetadataUpdatedPayload.Type;
 
+export const ContextUsageCategoryKind = Schema.Literals(["used", "free", "buffer", "deferred"]);
+export type ContextUsageCategoryKind = typeof ContextUsageCategoryKind.Type;
+
+export const ContextUsageCategory = Schema.Struct({
+  name: Schema.String,
+  tokens: NonNegativeInt,
+  kind: Schema.optional(ContextUsageCategoryKind),
+  isDeferred: Schema.optional(Schema.Boolean),
+  color: Schema.optional(Schema.String),
+});
+export type ContextUsageCategory = typeof ContextUsageCategory.Type;
+
 export const ThreadTokenUsageSnapshot = Schema.Struct({
   claudeCache: Schema.optional(ClaudeCacheObservation),
   // Provider session totals, distinct from the latest request/context snapshot.
@@ -340,6 +352,8 @@ export const ThreadTokenUsageSnapshot = Schema.Struct({
   // Claude v1 counts API responses once; unversioned Claude totals are unreliable.
   tokenAccountingVersion: Schema.optional(Schema.Literal(1)),
   maxTokens: Schema.optional(PositiveInt),
+  rawMaxTokens: Schema.optional(PositiveInt),
+  autoCompactThreshold: Schema.optional(PositiveInt),
   inputTokens: Schema.optional(NonNegativeInt),
   cachedInputTokens: Schema.optional(NonNegativeInt),
   outputTokens: Schema.optional(NonNegativeInt),
@@ -352,6 +366,11 @@ export const ThreadTokenUsageSnapshot = Schema.Struct({
   toolUses: Schema.optional(NonNegativeInt),
   durationMs: Schema.optional(NonNegativeInt),
   compactsAutomatically: Schema.optional(Schema.Boolean),
+  contextCategories: Schema.optional(Schema.Array(ContextUsageCategory)),
+  mcpToolCount: Schema.optional(NonNegativeInt),
+  customAgentCount: Schema.optional(NonNegativeInt),
+  skillCount: Schema.optional(NonNegativeInt),
+  memoryFileCount: Schema.optional(NonNegativeInt),
 });
 export type ThreadTokenUsageSnapshot = typeof ThreadTokenUsageSnapshot.Type;
 

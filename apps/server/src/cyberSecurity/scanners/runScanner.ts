@@ -12,7 +12,7 @@ import path from "node:path";
 
 import type { CyberRepoInventory } from "@saint/contracts";
 
-import { detectSandbox, sandboxLauncher } from "../../aegis/sandbox.ts";
+import { detectSandbox, sandboxLauncher } from "./scannerSandbox.ts";
 import { runProcess } from "../../processRunner.ts";
 import type { ParsedFinding } from "../findings.ts";
 import type { LocalTarget } from "./dynamicTarget.ts";

@@ -1,31 +1,91 @@
-import {
-  type ContextWindowSnapshot,
-  deriveContextWindowMeterDisplay,
-  formatContextWindowTokens,
-  formatCostUsd,
-} from "~/lib/contextWindow";
+import type { ProviderKind, ThreadId } from "@saint/contracts";
 import { useState } from "react";
-import { useNowMs } from "~/hooks/useNowMs";
+import { useHostId } from "~/hosts/hostScope";
+import { useThreadContextInspection } from "~/hooks/useThreadContextInspection";
+import { type ContextWindowSnapshot, deriveContextWindowMeterDisplay } from "~/lib/contextWindow";
+import { cn } from "~/lib/utils";
 import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
-import { ClaudeCacheDetails } from "./ClaudeCacheDetails";
-import { Button } from "../ui/button";
+import {
+  ContextMonitor,
+  type ContextMonitorAutoCompactControl,
+  type ContextMonitorCompactAction,
+} from "./ContextMonitor";
+import type { NestedSessionContextSummary } from "./ContextMonitor.logic";
+
+function LiveInspectedContextMonitor(props: {
+  readonly threadId: ThreadId;
+  readonly provider: ProviderKind;
+  readonly isServerThread: boolean;
+  readonly open: boolean;
+  readonly usage: ContextWindowSnapshot;
+  readonly cumulativeCostUsd?: number | null;
+  readonly activeWindowLabel?: string | null;
+  readonly pendingWindowLabel?: string | null;
+  readonly showClaudeCache?: boolean;
+  readonly autoCompactControl?: ContextMonitorAutoCompactControl | null;
+  readonly compactAction?: ContextMonitorCompactAction;
+  readonly nestedSessions?: ReadonlyArray<NestedSessionContextSummary>;
+  readonly onOpenNestedSession?: (threadId: ThreadId) => void;
+}) {
+  const hostId = useHostId();
+  const inspection = useThreadContextInspection({
+    threadId: props.threadId,
+    hostId,
+    provider: props.provider,
+    enabled: props.open,
+    isServerThread: props.isServerThread,
+    usageRevision: props.usage.updatedAt,
+  });
+
+  return (
+    <ContextMonitor
+      usage={props.usage}
+      provider={props.provider}
+      liveInspection={inspection.data ?? null}
+      isLoadingLiveInspection={inspection.isFetching}
+      onRefreshLiveInspection={() => {
+        void inspection.refetch();
+      }}
+      {...(props.cumulativeCostUsd !== undefined
+        ? { cumulativeCostUsd: props.cumulativeCostUsd }
+        : {})}
+      {...(props.activeWindowLabel !== undefined
+        ? { activeWindowLabel: props.activeWindowLabel }
+        : {})}
+      {...(props.pendingWindowLabel !== undefined
+        ? { pendingWindowLabel: props.pendingWindowLabel }
+        : {})}
+      {...(props.showClaudeCache !== undefined ? { showClaudeCache: props.showClaudeCache } : {})}
+      {...(props.autoCompactControl !== undefined
+        ? { autoCompactControl: props.autoCompactControl }
+        : {})}
+      {...(props.compactAction ? { compactAction: props.compactAction } : {})}
+      {...(props.nestedSessions ? { nestedSessions: props.nestedSessions } : {})}
+      {...(props.onOpenNestedSession ? { onOpenNestedSession: props.onOpenNestedSession } : {})}
+    />
+  );
+}
 
 export function ContextWindowMeter(props: {
   usage: ContextWindowSnapshot;
+  threadId?: ThreadId | null | undefined;
+  provider?: ProviderKind | null | undefined;
+  isServerThread?: boolean | undefined;
   cumulativeCostUsd?: number | null | undefined;
   activeWindowLabel?: string | null | undefined;
   pendingWindowLabel?: string | null | undefined;
   showClaudeCache?: boolean;
+  autoCompactControl?: ContextMonitorAutoCompactControl | null | undefined;
+  nestedSessions?: ReadonlyArray<NestedSessionContextSummary> | undefined;
+  onOpenNestedSession?: ((threadId: ThreadId) => void) | undefined;
+  /** Optional inline percentage/token badge rendered beside the ring trigger (used on nested session rows). */
+  inlineLabel?: string | null | undefined;
+  triggerClassName?: string | undefined;
   onOpenChange?: (open: boolean) => void;
-  compactAction?: {
-    disabledReason: string | null;
-    isSubmitting: boolean;
-    onCompact: () => Promise<boolean>;
-  };
+  compactAction?: ContextMonitorCompactAction;
 }) {
   const { usage, cumulativeCostUsd, activeWindowLabel, pendingWindowLabel } = props;
   const [open, setOpen] = useState(false);
-  const nowMs = useNowMs(open && usage.claudeCache != null, 10_000);
   const display = deriveContextWindowMeterDisplay(usage);
   const radius = 6;
   const circumference = 2 * Math.PI * radius;
@@ -34,6 +94,9 @@ export function ContextWindowMeter(props: {
   const visualPercentage =
     display.normalizedPercentage > 0 ? Math.max(display.normalizedPercentage, 5) : 0;
   const dashOffset = circumference - (visualPercentage / 100) * circumference;
+
+  const canInspectLive =
+    props.threadId != null && props.provider === "claudeAgent" && props.isServerThread !== false;
 
   return (
     <Popover
@@ -50,10 +113,18 @@ export function ContextWindowMeter(props: {
         render={
           <button
             type="button"
-            className="group inline-flex shrink-0 items-center justify-center rounded-full p-0.5 transition-opacity hover:opacity-80"
+            className={cn(
+              "group inline-flex shrink-0 items-center justify-center gap-1 rounded-full p-0.5 transition-opacity hover:opacity-80",
+              props.inlineLabel &&
+                "rounded-md px-1 py-0.5 text-ui-xs tabular-nums text-muted-foreground hover:bg-muted/50 hover:text-foreground",
+              props.triggerClassName,
+            )}
             aria-label={display.ariaLabel}
+            onClick={(event) => {
+              event.stopPropagation();
+            }}
           >
-            <span className="relative flex h-4 w-4 items-center justify-center">
+            <span className="relative flex h-4 w-4 shrink-0 items-center justify-center">
               <svg
                 viewBox="0 0 16 16"
                 className="-rotate-90 absolute inset-0 h-full w-full transform-gpu"
@@ -84,96 +155,58 @@ export function ContextWindowMeter(props: {
                 ) : null}
               </svg>
             </span>
+            {props.inlineLabel ? <span>{props.inlineLabel}</span> : null}
           </button>
         }
       />
-      <PopoverPopup tooltipStyle side="top" align="end" className="w-max max-w-none px-3 py-2">
-        <div className="space-y-1.5 leading-tight">
-          <div className="text-ui-sm font-medium text-muted-foreground">Context window</div>
-          {pendingWindowLabel ? (
-            <div className="text-ui leading-snug text-muted-foreground">
-              Current session: {activeWindowLabel ?? "Unknown"}
-            </div>
-          ) : null}
-          {display.usedPercentageLabel ? (
-            <div className="whitespace-nowrap text-ui leading-snug font-medium text-foreground">
-              <span>{display.usedPercentageLabel}</span>
-              {display.hasReliableTokenRatio ? (
-                <>
-                  <span className="mx-1">⋅</span>
-                  <span>{display.tokenUsageLabel}</span>
-                  <span>/</span>
-                  <span>{formatContextWindowTokens(usage.maxTokens)} context used</span>
-                </>
-              ) : (
-                <span className="ml-1">context used</span>
-              )}
-            </div>
-          ) : (
-            <div className="text-ui leading-snug text-foreground">
-              {display.tokenUsageLabel} tokens used so far
-            </div>
-          )}
-          {usage.maxTokens !== null ? (
-            <div className="text-ui leading-snug text-muted-foreground">
-              Active context limit: {formatContextWindowTokens(usage.maxTokens)} tokens
-            </div>
-          ) : null}
-          {props.showClaudeCache && activeWindowLabel ? (
-            <div className="max-w-72 space-y-1 text-ui leading-snug text-muted-foreground">
-              <div>Auto-compact target: {activeWindowLabel}</div>
-              <p className="leading-relaxed">
-                The session's auto-compact target can be lower than the model's supported window.
-              </p>
-            </div>
-          ) : null}
-          {pendingWindowLabel ? (
-            <div className="text-ui leading-snug text-muted-foreground">
-              Next turn: {pendingWindowLabel}
-            </div>
-          ) : null}
-          {(usage.totalProcessedTokens ?? null) !== null &&
-          (usage.totalProcessedTokens ?? 0) > usage.usedTokens ? (
-            <div className="text-ui leading-snug text-muted-foreground">
-              {usage.tokenAccountingVersion === 1 ? "Estimated total processed" : "Total processed"}
-              : {formatContextWindowTokens(usage.totalProcessedTokens ?? null)} tokens
-            </div>
-          ) : null}
-          {usage.compactsAutomatically ? (
-            <div className="text-ui leading-snug text-muted-foreground">
-              Automatically compacts its context when needed.
-            </div>
-          ) : null}
-          {cumulativeCostUsd !== null && cumulativeCostUsd !== undefined ? (
-            <div className="text-ui leading-snug text-muted-foreground">
-              Session cost: {formatCostUsd(cumulativeCostUsd)}
-            </div>
-          ) : null}
-          {usage.claudeCache || props.showClaudeCache ? (
-            <ClaudeCacheDetails observation={usage.claudeCache ?? undefined} nowMs={nowMs} />
-          ) : null}
-          {props.compactAction ? (
-            <div className="max-w-72 space-y-1.5 border-t border-border/50 pt-2">
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                disabled={
-                  props.compactAction.disabledReason !== null || props.compactAction.isSubmitting
-                }
-                onClick={() => {
-                  void props.compactAction?.onCompact();
-                }}
-              >
-                {props.compactAction.isSubmitting ? "Starting compaction..." : "Compact now"}
-              </Button>
-              <p className="text-ui leading-relaxed text-muted-foreground">
-                {props.compactAction.disabledReason ??
-                  "Compaction processes this conversation and consumes usage. Later turns use its summary."}
-              </p>
-            </div>
-          ) : null}
-        </div>
+      <PopoverPopup
+        tooltipStyle
+        side="top"
+        align="end"
+        className="w-72 max-w-[min(20rem,calc(100vw-2rem))] px-3 py-2.5"
+      >
+        {canInspectLive && props.threadId && props.provider ? (
+          <LiveInspectedContextMonitor
+            threadId={props.threadId}
+            provider={props.provider}
+            isServerThread={props.isServerThread !== false}
+            open={open}
+            usage={usage}
+            {...(cumulativeCostUsd !== undefined ? { cumulativeCostUsd } : {})}
+            {...(activeWindowLabel !== undefined ? { activeWindowLabel } : {})}
+            {...(pendingWindowLabel !== undefined ? { pendingWindowLabel } : {})}
+            {...(props.showClaudeCache !== undefined
+              ? { showClaudeCache: props.showClaudeCache }
+              : {})}
+            {...(props.autoCompactControl !== undefined
+              ? { autoCompactControl: props.autoCompactControl }
+              : {})}
+            {...(props.compactAction ? { compactAction: props.compactAction } : {})}
+            {...(props.nestedSessions ? { nestedSessions: props.nestedSessions } : {})}
+            {...(props.onOpenNestedSession
+              ? { onOpenNestedSession: props.onOpenNestedSession }
+              : {})}
+          />
+        ) : (
+          <ContextMonitor
+            usage={usage}
+            {...(props.provider !== undefined ? { provider: props.provider } : {})}
+            {...(cumulativeCostUsd !== undefined ? { cumulativeCostUsd } : {})}
+            {...(activeWindowLabel !== undefined ? { activeWindowLabel } : {})}
+            {...(pendingWindowLabel !== undefined ? { pendingWindowLabel } : {})}
+            {...(props.showClaudeCache !== undefined
+              ? { showClaudeCache: props.showClaudeCache }
+              : {})}
+            {...(props.autoCompactControl !== undefined
+              ? { autoCompactControl: props.autoCompactControl }
+              : {})}
+            {...(props.compactAction ? { compactAction: props.compactAction } : {})}
+            {...(props.nestedSessions ? { nestedSessions: props.nestedSessions } : {})}
+            {...(props.onOpenNestedSession
+              ? { onOpenNestedSession: props.onOpenNestedSession }
+              : {})}
+          />
+        )}
       </PopoverPopup>
     </Popover>
   );

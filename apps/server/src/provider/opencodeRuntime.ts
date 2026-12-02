@@ -3,7 +3,6 @@
 // Layer: Provider runtime utility
 // Exports: OpenCodeRuntime, OpenCodeRuntimeLive, model/auth parsers, SDK helpers
 
-import { planProviderLaunch } from "../aegis/providerLaunch.ts";
 import { createHash } from "node:crypto";
 import { resolve as resolvePath } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -47,7 +46,6 @@ import * as Semaphore from "effect/Semaphore";
 import { ChildProcessSpawner } from "effect/unstable/process";
 import {
   makeEffectProcessCommand,
-  effectLaunchedChild,
   spawnProviderProcess,
 } from "../platform/effectProcessRuntime.ts";
 
@@ -1061,19 +1059,6 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
         // V2 gives this name precedence over the legacy variable, including an
         // inherited value from another OpenCode instance.
         childEnv.OPENCODE_PASSWORD = serverPassword;
-        const ownerThreadId = input.ownerThreadId;
-        const launch = ownerThreadId
-          ? yield* Effect.promise(() =>
-              planProviderLaunch({
-                threadId: ownerThreadId,
-                provider: "opencode",
-                cwd: input.cwd ? expandHomePath(input.cwd) : undefined,
-                env: childEnv,
-                inboundPorts: [port],
-              }),
-            )
-          : null;
-        if (launch) Object.assign(childEnv, launch.env);
         const preparationStartedAt = yield* Clock.currentTimeMillis;
         const preparedTeardown = yield* Effect.acquireRelease(
           Effect.sync(() => prepareProviderProcessTeardown(options, timeoutMs)),
@@ -1133,7 +1118,6 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
           {
             env: childEnv,
             ...(input.cwd ? { cwd: expandHomePath(input.cwd) } : {}),
-            ...(launch?.sandbox ? { sandbox: launch.sandbox } : {}),
             detached: false,
             killSignal: "SIGKILL",
             forceKillAfter: "1500 millis",
@@ -1164,7 +1148,6 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
             }),
           );
 
-        launch?.attach(effectLaunchedChild(child));
         const stdoutFiber = yield* child.stdout.pipe(
           Stream.decodeText(),
           Stream.runForEach(setReadyFromStdoutChunk),

@@ -118,6 +118,58 @@ export function createAllThreadsSelector(): (state: AppState) => readonly Thread
   };
 }
 
+/** Narrow selector for TaskCompletionNotifications: skips re-deriving all threads during
+ *  pure assistant text streaming (where only `messageByThreadId` / `threadShellById.updatedAt`
+ *  change). Recomputes full threads only when lifecycle, session, activity, or summary state moves. */
+export function createNotificationThreadsSelector(): (state: AppState) => readonly Thread[] {
+  let previousThreadIds: readonly ThreadId[] | undefined;
+  let previousThreadSessionById: AppState["threadSessionById"] | undefined;
+  let previousThreadTurnStateById: AppState["threadTurnStateById"] | undefined;
+  let previousActivityIdsByThreadId: AppState["activityIdsByThreadId"] | undefined;
+  let previousActivityByThreadId: AppState["activityByThreadId"] | undefined;
+  let previousSidebarThreadSummaryById: AppState["sidebarThreadSummaryById"] | undefined;
+  let previousThreads: readonly Thread[] = [];
+
+  return (state) => {
+    if (
+      previousThreadIds === state.threadIds &&
+      previousThreadSessionById === state.threadSessionById &&
+      previousThreadTurnStateById === state.threadTurnStateById &&
+      previousActivityIdsByThreadId === state.activityIdsByThreadId &&
+      previousActivityByThreadId === state.activityByThreadId &&
+      previousSidebarThreadSummaryById === state.sidebarThreadSummaryById
+    ) {
+      return previousThreads;
+    }
+
+    previousThreadIds = state.threadIds;
+    previousThreadSessionById = state.threadSessionById;
+    previousThreadTurnStateById = state.threadTurnStateById;
+    previousActivityIdsByThreadId = state.activityIdsByThreadId;
+    previousActivityByThreadId = state.activityByThreadId;
+    previousSidebarThreadSummaryById = state.sidebarThreadSummaryById;
+    previousThreads = getThreadsFromState(state);
+    return previousThreads;
+  };
+}
+
+/** True when desktop project bootstrap should inspect or repair projects (zero projects or
+ *  a thread references a missing project id). Returns a primitive boolean so streaming deltas
+ *  do not re-render `DesktopProjectBootstrap`. */
+export function selectNeedsDesktopProjectBootstrap(state: AppState): boolean {
+  if (state.projects.length === 0) {
+    return true;
+  }
+  const projectIds = new Set(state.projects.map((project) => project.id));
+  for (const threadId of state.threadIds ?? []) {
+    const shell = state.threadShellById?.[threadId];
+    if (shell && !projectIds.has(shell.projectId)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export interface AccountRateLimitThreadActivities {
   readonly activities: Thread["activities"];
 }

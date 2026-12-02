@@ -68,15 +68,27 @@ export {
 } from "./storeProjection";
 export { applyOrchestrationEvents, applyOrchestrationEventsHotPath } from "./storeEventReducer";
 
+let lastPersistedProjects: readonly Project[] | undefined;
+let lastPersistedHydrated = false;
+
 const debouncedPersistState = new Debouncer(
   (state: AppState) => {
-    persistState(state);
+    if (
+      state.projects !== lastPersistedProjects ||
+      state.threadsHydrated !== lastPersistedHydrated
+    ) {
+      lastPersistedProjects = state.projects;
+      lastPersistedHydrated = state.threadsHydrated;
+      persistState(state);
+    }
     persistThreadVisitedState(state);
   },
   { wait: 500 },
 );
 
 export function persistAppStateNow(state: AppState = useStore.getState()): void {
+  lastPersistedProjects = state.projects;
+  lastPersistedHydrated = state.threadsHydrated;
   persistState(state);
   persistThreadVisitedState(state, { force: true });
 }
@@ -405,15 +417,24 @@ export function createHostStore(hostId: HostId) {
   if (hostId !== LOCAL_HOST_ID) return store;
 
   // Persist state changes with debouncing to avoid localStorage thrashing.
-  // Project snapshots only depend on `state.projects` (immutable — every project mutation
-  // produces a new array), so skip them on the streaming hot path where only thread slices move.
+  // Persistence only depends on `state.projects`, `state.sidebarThreadSummaryById`, and
+  // `state.threadsHydrated` — none of which change on the streaming hot path.
   let lastRememberedProjects: readonly Project[] | undefined;
+  let lastScheduledSummaries: AppState["sidebarThreadSummaryById"] | undefined;
+  let lastScheduledHydrated = false;
   store.subscribe((state) => {
-    if (state.projects !== lastRememberedProjects) {
+    const projectsChanged = state.projects !== lastRememberedProjects;
+    if (projectsChanged) {
       lastRememberedProjects = state.projects;
       rememberProjectState(state.projects);
     }
-    debouncedPersistState.maybeExecute(state);
+    const summariesChanged = state.sidebarThreadSummaryById !== lastScheduledSummaries;
+    const hydratedChanged = state.threadsHydrated !== lastScheduledHydrated;
+    if (projectsChanged || summariesChanged || hydratedChanged) {
+      lastScheduledSummaries = state.sidebarThreadSummaryById;
+      lastScheduledHydrated = state.threadsHydrated;
+      debouncedPersistState.maybeExecute(state);
+    }
   });
 
   // Flush pending writes synchronously before page unload to prevent data loss.

@@ -16,6 +16,8 @@ import type {
   ProviderBackgroundTaskInput,
   ProviderForkThreadInput,
   ProviderForkThreadResult,
+  ProviderGetContextUsageInput,
+  ProviderGetContextUsageResult,
   ProviderInterruptTurnInput,
   ProviderKind,
   ModelSelection,
@@ -341,6 +343,13 @@ export interface ProviderServiceShape {
   readonly compactThread: (input: {
     readonly threadId: ThreadId;
   }) => Effect.Effect<void, ProviderServiceError>;
+
+  /**
+   * Inspect live context usage breakdown for an active session without spawning one.
+   */
+  readonly getContextUsage?: (
+    input: ProviderGetContextUsageInput,
+  ) => Effect.Effect<ProviderGetContextUsageResult, ProviderServiceError>;
 
   /**
    * Stop provider event producers, drain the lossless fan-out while subscribers

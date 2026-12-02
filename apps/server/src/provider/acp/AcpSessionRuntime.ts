@@ -22,8 +22,7 @@ import {
   Stream,
 } from "effect";
 import { ChildProcessSpawner } from "effect/unstable/process";
-import { effectLaunchedChild, spawnProviderProcess } from "../../platform/effectProcessRuntime.ts";
-import { planProviderLaunch } from "../../aegis/providerLaunch.ts";
+import { spawnProviderProcess } from "../../platform/effectProcessRuntime.ts";
 import * as AcpErrors from "./AcpErrors.ts";
 import { makeAcpLoadReplayGate, type AcpLoadReplayGate } from "./AcpLoadReplayGate.ts";
 import { loadAcpSdk, type AcpSdkModule } from "./AcpSdk.ts";
@@ -1526,21 +1525,9 @@ const makeAcpSessionRuntime = (
         buildAcpSpawnProcessEnv(options.spawn, process.env, process.platform, launchProvider),
       catch: (cause) => new AcpErrors.AcpSpawnError({ command: options.spawn.command, cause }),
     });
-    const ownerThreadId = options.ownerThreadId;
-    const launch = ownerThreadId
-      ? yield* Effect.promise(() =>
-          planProviderLaunch({
-            threadId: ownerThreadId,
-            provider: launchProvider,
-            cwd: options.spawn.cwd,
-            env,
-          }),
-        )
-      : null;
     const child = yield* spawnProviderProcess(spawner, options.spawn.command, options.spawn.args, {
       ...(options.spawn.cwd ? { cwd: options.spawn.cwd } : {}),
-      env: launch ? { ...env, ...launch.env } : env,
-      ...(launch?.sandbox ? { sandbox: launch.sandbox } : {}),
+      env,
     }).pipe(
       Effect.provideService(Scope.Scope, runtimeScope),
       Effect.mapError(
@@ -1553,7 +1540,6 @@ const makeAcpSessionRuntime = (
     );
 
     if (options.ownerThreadId) recordAgentProcess(options.ownerThreadId, child.pid);
-    launch?.attach(effectLaunchedChild(child));
     yield* Effect.addFinalizer(() => teardownAcpChildProcess(child, options.teardownProcessTree));
     // Registered after child teardown so LIFO scope closure releases any first
     // prompt/fork waiter before waiting for the child process to exit.

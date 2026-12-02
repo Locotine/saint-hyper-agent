@@ -1538,8 +1538,22 @@ function collapseSettledTurns(
     return bMs < aMs ? b : a;
   };
 
+  const removed = new Uint8Array(rows.length);
+  let removedCount = 0;
+  let nextResponseBoundaryAt: string | null = null;
+
   for (let pass = rows.length - 1; pass >= 0; pass -= 1) {
+    if (removed[pass] === 1) continue;
     const row = rows[pass]!;
+    if (
+      isBackgroundTaskCompletionRow(row) ||
+      (row.kind === "message" && row.message.role === "user")
+    ) {
+      if (row.kind === "work" || row.kind === "message") {
+        nextResponseBoundaryAt = row.createdAt;
+      }
+      continue;
+    }
     if (row.kind !== "message" || row.message.role !== "assistant") continue;
     const message = row.message;
     if (message.asyncUserInput) continue;
@@ -1568,6 +1582,7 @@ function collapseSettledTurns(
     let wokenAt: string | null = null;
     let resumedBy: TurnResumedBy[] | null = null;
     for (let scan = pass - 1; scan >= 0; scan -= 1) {
+      if (removed[scan] === 1) continue;
       const prev = rows[scan]!;
       // The response started where a background task woke the agent; every
       // completion that arrived together woke it.
@@ -1667,17 +1682,7 @@ function collapseSettledTurns(
     // Message timestamps only bound the visible output: a turn without a
     // request (subagent child), a stopped turn, or a turn woken by a
     // background task would report the wrong span. Prefer the turn's own.
-    const nextResponseBoundary = rows
-      .slice(pass + 1)
-      .find(
-        (candidate) =>
-          isBackgroundTaskCompletionRow(candidate) ||
-          (candidate.kind === "message" && candidate.message.role === "user"),
-      );
-    const nextResponseBoundaryAt =
-      nextResponseBoundary?.kind === "work" || nextResponseBoundary?.kind === "message"
-        ? nextResponseBoundary.createdAt
-        : null;
+    // `nextResponseBoundaryAt` is maintained incrementally during the backward pass.
     const timingForThisResponse = (id: TurnId) => {
       const timing = turnTimingByTurnId?.get(id);
       if (
@@ -1749,11 +1754,24 @@ function collapseSettledTurns(
       delete row.inlineWorkEntries;
       delete row.inlineWorkGroupId;
 
-      for (const index of foldIndices.toSorted((a, b) => b - a)) {
-        rows.splice(index, 1);
+      for (const index of foldIndices) {
+        if (removed[index] === 0) {
+          removed[index] = 1;
+          removedCount += 1;
+        }
       }
-      pass -= foldIndices.length;
     }
+  }
+
+  if (removedCount > 0) {
+    let write = 0;
+    for (let index = 0; index < rows.length; index += 1) {
+      if (removed[index] === 0) {
+        rows[write] = rows[index]!;
+        write += 1;
+      }
+    }
+    rows.length = write;
   }
 }
 
@@ -2189,16 +2207,25 @@ export function collectInlineVisuals(
   return visuals;
 }
 
+const EMPTY_INLINE_VISUAL_EMBED_OWNERS: ReadonlyMap<string, string> = new Map();
+
 /** Only the last visible assistant reply in the publishing turn can place its visual. */
 export function collectInlineVisualEmbedOwners(
   entries: ReadonlyArray<TimelineEntry>,
 ): ReadonlyMap<string, string> {
-  const turnByVisual = new Map<string, string>();
-  const replyByTurn = new Map<string, { id: string; text: string }>();
+  let turnByVisual: Map<string, string> | null = null;
   for (const entry of entries) {
     if (entry.kind === "work" && entry.entry.inlineVisual && entry.entry.turnId) {
+      turnByVisual ??= new Map();
       turnByVisual.set(entry.entry.inlineVisual.visualId, entry.entry.turnId);
-    } else if (
+    }
+  }
+  if (!turnByVisual) {
+    return EMPTY_INLINE_VISUAL_EMBED_OWNERS;
+  }
+  const replyByTurn = new Map<string, { id: string; text: string }>();
+  for (const entry of entries) {
+    if (
       (entry.kind === "message" || entry.kind === "message-segment") &&
       entry.message.role === "assistant" &&
       entry.message.turnId

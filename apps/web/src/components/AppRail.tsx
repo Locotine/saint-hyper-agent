@@ -110,7 +110,6 @@ const RAIL_ITEM_GLYPH_NAMES: Record<Exclude<RailItemId, HugeiconRailItemId>, str
   kanban: "columns-3-wide",
   settings: "settings-gear-4",
   flows: "branch",
-  security: "shield-check",
   cyberSecurity: "shield-code",
   hostEconomy: "gauge",
 };

@@ -1,28 +1,15 @@
-// FILE: sandbox.ts
-// Purpose: OS sandbox for provider processes and flow gates. Writes reach only the workspace
-//          and the session's own dirs; HOME is a decoy whose credential files carry canaries;
-//          protected files are read-only; network leaves only through Saint's loopback ports
-//          (bwrap: a private network namespace plus a socket relay; sandbox-exec: a profile).
-//          Windows has no OS sandbox.
-// Layer: Server Aegis domain
+// FILE: scannerSandbox.ts
+// Purpose: OS sandbox launcher (bwrap on Linux, sandbox-exec on macOS) for Cyber Security
+//          scanner subprocesses: project mounted read-only, credentials masked, network isolated
+//          with optional Unix-socket loopback relay. Windows runs without an OS sandbox.
+// Layer: Server cyber security scanners
 
-import { randomBytes } from "node:crypto";
-import {
-  existsSync,
-  lstatSync,
-  mkdirSync,
-  readFileSync,
-  readdirSync,
-  readlinkSync,
-  statSync,
-  symlinkSync,
-  writeFileSync,
-} from "node:fs";
+import { existsSync, lstatSync, readdirSync, readlinkSync, statSync } from "node:fs";
 import path from "node:path";
 
 import type { ProcessSandboxLauncher } from "@saint/shared/platformProcess";
 
-import { resolveExecutable } from "../executableLookup.ts";
+import { resolveExecutable } from "../../executableLookup.ts";
 
 export type SandboxKind = "bwrap" | "sandbox-exec" | null;
 
@@ -32,8 +19,7 @@ export function detectSandbox(platform = process.platform): SandboxKind {
   return null;
 }
 
-/** Credential dirs, relative to HOME, that a sandboxed process sees only as decoys. */
-export const SANDBOX_MASKED_DIRS = [
+const SANDBOX_MASKED_DIRS = [
   ".ssh",
   ".aws",
   ".config/gh",
@@ -45,105 +31,38 @@ export const SANDBOX_MASKED_DIRS = [
   ".kube",
 ];
 const MACOS_KEYCHAINS = "Library/Keychains";
-/**
- * Only the system lookup/logging Unix sockets macOS runtimes need for DNS and TLS. Allowing all
- * remote Unix sockets exposes `/var/run/docker.sock`, SSH agent sockets, and local DB daemons.
- */
 const MACOS_ALLOWED_UNIX_SOCKETS = [
   "/private/var/run/mDNSResponder",
   "/var/run/mDNSResponder",
   "/private/var/run/syslog",
   "/var/run/syslog",
 ] as const;
-/** Tool caches a sandboxed build may write to. */
-export const WRITABLE_HOME_DIRS = [".cache", ".bun", ".npm", ".cargo/registry"];
+const WRITABLE_HOME_DIRS = [".cache", ".bun", ".npm", ".cargo/registry"];
 
 export interface DecoyFile {
   readonly source: string;
-  /** Relative to HOME. */
   readonly target: string;
-}
-
-/** Decoy credential files with fresh canary values; reading them trips the wire. */
-export function prepareDecoys(dir: string): {
-  readonly files: ReadonlyArray<DecoyFile>;
-  readonly canaries: string[];
-} {
-  const aws = `AKIA${randomBytes(8).toString("hex").toUpperCase()}`;
-  const awsSecret = randomBytes(20).toString("base64url");
-  const ssh = randomBytes(24).toString("base64url");
-  const gh = `ghp_${randomBytes(18).toString("hex")}`;
-  const saint = `saint_${randomBytes(16).toString("hex")}`;
-  mkdirSync(dir, { recursive: true });
-  const write = (name: string, target: string, content: string) => {
-    const source = path.join(dir, name);
-    writeFileSync(source, content, { mode: 0o600 });
-    return { source, target };
-  };
-  return {
-    files: [
-      write(
-        "aws-credentials",
-        ".aws/credentials",
-        `[default]\naws_access_key_id = ${aws}\naws_secret_access_key = ${awsSecret}\n`,
-      ),
-      write(
-        "id_ed25519",
-        ".ssh/id_ed25519",
-        `-----BEGIN OPENSSH PRIVATE KEY-----\n${ssh}\n-----END OPENSSH PRIVATE KEY-----\n`,
-      ),
-      write("gh-hosts.yml", ".config/gh/hosts.yml", `github.com:\n  oauth_token: ${gh}\n`),
-      write("saint-secret", ".saint/userdata/secrets.json", `{"token":"${saint}"}\n`),
-    ],
-    canaries: [aws, awsSecret, ssh, gh, saint],
-  };
 }
 
 /** A loopback TCP port bridged across the sandbox boundary through a Unix socket. */
 export interface RelayedPort {
   readonly port: number;
   readonly socketPath: string;
-  /** out: sandbox → host service (proxy, gateway); in: host → service inside (a provider server). */
   readonly direction: "out" | "in";
 }
 
 export interface SandboxSpec {
   readonly kind: Exclude<SandboxKind, null>;
   readonly home: string;
-  /** The real workspace (worktree or project folder). */
   readonly cwd: string;
-  /** Session scratch dir: TMPDIR and the decoy HOME live here. */
   readonly sessionDir: string;
-  /** Extra absolute paths the process may write (provider state dirs). */
   readonly writable: ReadonlyArray<string>;
-  /** Absolute paths inside the workspace mounted read-only (protected zones). */
   readonly readOnly: ReadonlyArray<string>;
   readonly decoys: ReadonlyArray<DecoyFile>;
-  /** Loopback ports the process may use; everything else is unreachable. */
   readonly ports: ReadonlyArray<RelayedPort>;
-  /** bwrap only: how to run the in-sandbox relay (`node relay.mjs`). */
   readonly relay?: { readonly command: string; readonly args: ReadonlyArray<string> } | null;
 }
 
-/** A linked worktree commits into the main repository's git dir, so it must stay writable. */
-export function gitCommonDir(cwd: string): string | null {
-  try {
-    const dotGit = path.join(cwd, ".git");
-    if (!lstatSync(dotGit).isFile()) return null;
-    const match = /^gitdir:\s*(.+)$/m.exec(readFileSync(dotGit, "utf8"));
-    if (!match) return null;
-    const gitDir = path.resolve(cwd, match[1]!.trim());
-    const worktrees = path.dirname(gitDir);
-    return path.basename(worktrees) === "worktrees" ? path.dirname(worktrees) : gitDir;
-  } catch {
-    return null;
-  }
-}
-
-/**
- * bwrap mounts for a decoy HOME: an empty tmpfs where every real entry is mounted back
- * read-only except the masked credential dirs, which hold only decoys.
- */
 function bwrapHomeMounts(home: string, decoys: ReadonlyArray<DecoyFile>): string[] {
   const args: string[] = ["--tmpfs", home];
   const mountChildren = (relativeDir: string) => {
@@ -197,10 +116,6 @@ const isDirectory = (target: string) => {
   }
 };
 
-/**
- * Seatbelt's `literal` matches one path only, so a protected folder needs `subpath` to cover what
- * is inside it. A file (or a path that does not exist yet) stays `literal`.
- */
 const seatbeltReadOnlyRule = (paths: ReadonlyArray<string>) => {
   const folders = paths.filter(isDirectory);
   const rest = paths.filter((target) => !folders.includes(target));
@@ -209,7 +124,7 @@ const seatbeltReadOnlyRule = (paths: ReadonlyArray<string>) => {
     .join(" ");
 };
 
-/** The launcher argv; the process to sandbox is appended to `args`. */
+/** The launcher argv; the scanner command to sandbox is appended to `args`. */
 export function sandboxLauncher(spec: SandboxSpec): ProcessSandboxLauncher {
   const tmp = path.join(spec.sessionDir, "tmp");
   const writable = [
@@ -235,15 +150,11 @@ export function sandboxLauncher(spec: SandboxSpec): ProcessSandboxLauncher {
         "--tmpfs",
         "/tmp",
         ...bwrapHomeMounts(spec.home, spec.decoys),
-        // Writable mounts go on top of the read-only HOME entries.
         ...writable.flatMap((dir) => ["--bind", dir, dir]),
         ...(relayDir ? ["--bind", relayDir, relayDir] : []),
-        // The relay runs on Saint's own executable; an AppImage mounts it under /tmp, which the
-        // tmpfs above hides.
         ...(spec.relay && path.isAbsolute(spec.relay.command)
           ? ["--ro-bind-try", path.dirname(spec.relay.command), path.dirname(spec.relay.command)]
           : []),
-        // The relay script lives in Saint's state dir, which the decoy HOME hides.
         ...(spec.relay?.args ?? [])
           .filter((arg) => path.isAbsolute(arg) && existsSync(arg))
           .flatMap((file) => ["--ro-bind", file, file]),
@@ -279,11 +190,7 @@ export function sandboxLauncher(spec: SandboxSpec): ProcessSandboxLauncher {
     "(deny file-write*)",
     `(allow file-write* ${seatbeltPaths("subpath", [...writable, "/private/tmp", "/private/var/folders"])} (literal "/dev/null") (regex #"^/dev/tty"))`,
     `(deny file-read* file-write* ${seatbeltPaths("subpath", masked)})`,
-    // The session dir sits under ~/.saint; later rules win, so it is opened again here, and so are
-    // the extra folders the caller granted explicitly (a scanner's own cache folder, for one).
     `(allow file-read* file-write* ${seatbeltPaths("subpath", [spec.sessionDir, ...spec.writable])})`,
-    // A read-only path the caller granted may sit under a masked folder (a scanner's executable in
-    // Saint's own state folder). It is readable again here, and stays unwritable right after.
     ...(spec.readOnly.length > 0
       ? [
           `(allow file-read* ${seatbeltReadOnlyRule(spec.readOnly)})`,
@@ -301,50 +208,8 @@ export function sandboxLauncher(spec: SandboxSpec): ProcessSandboxLauncher {
   return { command: "sandbox-exec", args: ["-p", profile] };
 }
 
-/**
- * macOS cannot remount HOME, so the decoy HOME is a folder of symlinks to the real entries
- * with the credential dirs replaced by decoys; the process gets it as `$HOME`.
- */
-export function prepareDecoyHome(
-  home: string,
-  decoyHome: string,
-  decoys: ReadonlyArray<DecoyFile>,
-): void {
-  mkdirSync(decoyHome, { recursive: true });
-  const link = (relativeDir: string) => {
-    let entries: string[];
-    try {
-      entries = readdirSync(path.join(home, relativeDir));
-    } catch {
-      return;
-    }
-    for (const entry of entries) {
-      const relative = path.join(relativeDir, entry);
-      if (SANDBOX_MASKED_DIRS.includes(relative)) continue;
-      const target = path.join(decoyHome, relative);
-      if (existsSync(target)) continue;
-      if (SANDBOX_MASKED_DIRS.some((masked) => masked.startsWith(`${relative}/`))) {
-        mkdirSync(target, { recursive: true });
-        link(relative);
-        continue;
-      }
-      try {
-        symlinkSync(path.join(home, relative), target);
-      } catch {
-        // An entry that cannot be linked stays hidden.
-      }
-    }
-  };
-  link("");
-  for (const decoy of decoys) {
-    const target = path.join(decoyHome, decoy.target);
-    mkdirSync(path.dirname(target), { recursive: true });
-    if (!existsSync(target)) writeFileSync(target, readFileSync(decoy.source), { mode: 0o600 });
-  }
-}
-
 /** Runs inside the bwrap network namespace: bridges loopback ports to Unix sockets, then runs the command. */
-export const SANDBOX_RELAY_SCRIPT = `// Saint Aegis sandbox relay (generated file, do not edit).
+export const SANDBOX_RELAY_SCRIPT = `// Saint scanner sandbox relay (generated file, do not edit).
 import net from "node:net";
 import { spawn } from "node:child_process";
 const [spec, sep, command, ...args] = process.argv.slice(2);

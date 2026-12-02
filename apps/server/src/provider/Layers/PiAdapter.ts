@@ -1,5 +1,4 @@
 import { providerProcessPriorityEnabled } from "../../providerProcessPriority";
-import { planProviderLaunch } from "../../aegis/providerLaunch.ts";
 import { refreshPiOpenCodeCatalog } from "../piOpenCodeCatalog";
 import crypto from "node:crypto";
 import path from "node:path";
@@ -304,27 +303,16 @@ export function makePiBashProcessSupervisor(
             : {}),
         }),
       });
-      // Pi runs its model in Saint's process; the commands it runs are what Aegis sandboxes.
-      const launch = options.threadId
-        ? await planProviderLaunch({
-            threadId: options.threadId,
-            provider: "pi",
-            cwd,
-            env: commandEnv,
-          })
-        : null;
       const child = spawnProcess(
         shell.shell,
         commandFromStdin ? shell.args : [...shell.args, command],
         {
           cwd,
           lowerPriority: options.lowerPriority ?? true,
-          env: launch ? { ...commandEnv, ...launch.env } : commandEnv,
-          ...(launch?.sandbox ? { sandbox: launch.sandbox } : {}),
+          env: commandEnv,
           stdio: [commandFromStdin ? "pipe" : "ignore", "pipe", "pipe"],
         },
       );
-      launch?.attach(child);
       const active: PiActiveProcess = {
         child,
         teardown: undefined,

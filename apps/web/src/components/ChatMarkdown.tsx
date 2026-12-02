@@ -1224,9 +1224,7 @@ function LoadedShikiCodeBlock({
   sourceOffset,
 }: SuspenseShikiCodeBlockProps & { syntaxHighlighting: SyntaxHighlightingModule }) {
   const cacheKey = syntaxHighlighting.createSyntaxHighlightCacheKey(code, language, themeName);
-  const cachedHighlightedHtml = !isStreaming
-    ? syntaxHighlighting.getCachedSyntaxHighlightedHtml(cacheKey)
-    : null;
+  const cachedHighlightedHtml = syntaxHighlighting.getCachedSyntaxHighlightedHtml(cacheKey);
 
   if (cachedHighlightedHtml != null) {
     return <FindAwareShikiHtml html={cachedHighlightedHtml} sourceOffset={sourceOffset} />;
@@ -1477,7 +1475,7 @@ const MARKDOWN_COMPONENTS: Components = {
     const fence = parseCodeFenceInfo(rawFenceInfo);
     const code = dedentCode(codeBlock.code);
     const blockStart = node?.position?.start?.offset ?? 0;
-    const codeOffsetInSource = sourceText.indexOf(code, blockStart);
+    const codeOffsetInSource = sourceText.length > 0 ? sourceText.indexOf(code, blockStart) : -1;
     const sourceOffset = codeOffsetInSource < 0 ? blockStart : codeOffsetInSource;
     const highlightedFallback = (
       <pre {...props}>
@@ -1523,7 +1521,7 @@ const MARKDOWN_COMPONENTS: Components = {
       const filePath = inlineCodeFilePath(nodeToPlainText(children));
       if (filePath) {
         const nodeStart = node?.position?.start?.offset ?? 0;
-        const filePathOffset = sourceText.indexOf(filePath, nodeStart);
+        const filePathOffset = sourceText.length > 0 ? sourceText.indexOf(filePath, nodeStart) : -1;
         const sourceOffset = filePathOffset < 0 ? nodeStart : filePathOffset;
         const findLabelProps = {
           label: <FindAwareMarkdownText text={filePath} sourceOffset={sourceOffset} />,
@@ -1762,7 +1760,8 @@ function ChatMarkdown({
   const splitBlocks = isStreaming && !isUserVariant && !parseHtml;
   // Find ranges are empty without a query; keep the provider's value stable
   // then instead of recomputing it (and every text node) per streamed token.
-  const findSourceText = normalizeFindQuery(findQuery).length > 0 ? sourceText : "";
+  const hasFindQuery = normalizeFindQuery(findQuery).length > 0;
+  const findSourceText = hasFindQuery ? sourceText : "";
   const composerChipsRemarkPlugin = useMemo(
     () =>
       isUserVariant
@@ -1778,14 +1777,16 @@ function ChatMarkdown({
   );
   const remarkPlugins = useMemo<MarkdownRemarkPlugins>(() => {
     if (composerChipsRemarkPlugin) {
-      return [...USER_MARKDOWN_REMARK_PLUGINS, composerChipsRemarkPlugin, remarkFindableText];
+      return hasFindQuery
+        ? [...USER_MARKDOWN_REMARK_PLUGINS, composerChipsRemarkPlugin, remarkFindableText]
+        : [...USER_MARKDOWN_REMARK_PLUGINS, composerChipsRemarkPlugin];
     }
-    return [
+    const base: MarkdownRemarkPlugins = [
       ...MARKDOWN_REMARK_PLUGINS,
       [remarkWikiLinks, { root: wikiLinkRoot ?? cwd }],
-      remarkFindableText,
     ];
-  }, [composerChipsRemarkPlugin, wikiLinkRoot, cwd]);
+    return hasFindQuery ? [...base, remarkFindableText] : base;
+  }, [composerChipsRemarkPlugin, hasFindQuery, wikiLinkRoot, cwd]);
   const rehypePlugins = useMemo<MarkdownRehypePlugins>(() => {
     // Raw HTML is only enabled for authored local-file previews. Sanitize
     // immediately after parsing so scripts, event handlers, and unsafe URL
@@ -1846,7 +1847,7 @@ function ChatMarkdown({
         activeRange={findActiveRange}
       >
         <MarkdownRenderContext.Provider value={renderContext}>
-          <MarkdownSourceTextContext.Provider value={sourceText}>
+          <MarkdownSourceTextContext.Provider value={findSourceText}>
             <ParsedMarkdown
               text={renderedText}
               splitBlocks={splitBlocks}

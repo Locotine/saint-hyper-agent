@@ -69,6 +69,7 @@ const EXPENSIVE_READ_METHODS = new Set<string>([
   WS_METHODS.statsGetProfileTokenStats,
   WS_METHODS.statsGetRecap,
   WS_METHODS.providerCompactThread,
+  WS_METHODS.providerGetContextUsage,
   WS_METHODS.providerListCommands,
   WS_METHODS.providerListSkills,
   WS_METHODS.providerListSkillsCatalog,

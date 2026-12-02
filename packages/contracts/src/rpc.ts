@@ -26,21 +26,12 @@ import {
 } from "./flow";
 import { SapListInput, SapListResult } from "./sap";
 import {
-  AegisAlertsInput,
-  AegisAlertsResult,
-  AegisResolveInput,
-  AegisStatus,
-  AegisStatusInput,
-  AegisUnfreezeInput,
-  AegisUpdateInput,
-} from "./aegis";
-import {
+  CyberAssessment,
   CyberFinding,
   CyberSecuritySetFindingStatusInput,
   CyberSecurityStartInput,
   CyberSecurityStatus,
   CyberSecurityStatusInput,
-  CyberAssessment,
 } from "./cyberSecurity";
 import {
   EconomyAgentInput,
@@ -318,7 +309,11 @@ import {
   OrchestrationShellStreamItem,
   OrchestrationThreadStreamItem,
 } from "./orchestration";
-import { ProviderCompactThreadInput } from "./provider";
+import {
+  ProviderCompactThreadInput,
+  ProviderGetContextUsageInput,
+  ProviderGetContextUsageResult,
+} from "./provider";
 import {
   ProviderGetComposerCapabilitiesInput,
   ProviderComposerCapabilities,
@@ -1415,32 +1410,6 @@ export const WsSapListRpc = Rpc.make(WS_METHODS.sapList, {
   error: WsRpcError,
 });
 
-export const WsAegisStatusRpc = Rpc.make(WS_METHODS.aegisStatus, {
-  payload: AegisStatusInput,
-  success: AegisStatus,
-  error: WsRpcError,
-});
-export const WsAegisAlertsRpc = Rpc.make(WS_METHODS.aegisAlerts, {
-  payload: AegisAlertsInput,
-  success: AegisAlertsResult,
-  error: WsRpcError,
-});
-export const WsAegisResolveRpc = Rpc.make(WS_METHODS.aegisResolve, {
-  payload: AegisResolveInput,
-  success: AegisAlertsResult,
-  error: WsRpcError,
-});
-export const WsAegisUpdateRpc = Rpc.make(WS_METHODS.aegisUpdate, {
-  payload: AegisUpdateInput,
-  success: AegisStatus,
-  error: WsRpcError,
-});
-export const WsAegisUnfreezeRpc = Rpc.make(WS_METHODS.aegisUnfreeze, {
-  payload: AegisUnfreezeInput,
-  success: AegisStatus,
-  error: WsRpcError,
-});
-
 export const WsCyberSecurityStatusRpc = Rpc.make(WS_METHODS.cyberSecurityStatus, {
   payload: CyberSecurityStatusInput,
   success: CyberSecurityStatus,
@@ -1881,6 +1850,12 @@ export const WsProviderGetComposerCapabilitiesRpc = Rpc.make(
 export const WsProviderCompactThreadRpc = Rpc.make(WS_METHODS.providerCompactThread, {
   payload: ProviderCompactThreadInput,
   success: Schema.Void,
+  error: WsRpcError,
+});
+
+export const WsProviderGetContextUsageRpc = Rpc.make(WS_METHODS.providerGetContextUsage, {
+  payload: ProviderGetContextUsageInput,
+  success: ProviderGetContextUsageResult,
   error: WsRpcError,
 });
 
@@ -2364,6 +2339,7 @@ export const WsFeatureRpcGroup = RpcGroup.make(
   WsSubscribeServerSettingsRpc,
   WsProviderGetComposerCapabilitiesRpc,
   WsProviderCompactThreadRpc,
+  WsProviderGetContextUsageRpc,
   WsProviderListCommandsRpc,
   WsProviderListSkillsRpc,
   WsProviderListSkillsCatalogRpc,
@@ -2453,11 +2429,6 @@ export const WsHyperAgentRpcGroup = RpcGroup.make(
   WsLedgerExportRpc,
   WsLedgerHandleRpc,
   WsSapListRpc,
-  WsAegisStatusRpc,
-  WsAegisAlertsRpc,
-  WsAegisResolveRpc,
-  WsAegisUpdateRpc,
-  WsAegisUnfreezeRpc,
   WsCyberSecurityStatusRpc,
   WsCyberSecurityStartRpc,
   WsCyberSecuritySetFindingStatusRpc,

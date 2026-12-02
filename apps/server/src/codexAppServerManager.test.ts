@@ -6153,6 +6153,74 @@ describe("collab child conversation routing", () => {
     expect(updateSession).not.toHaveBeenCalled();
   });
 
+  it("forwards child token usage and compaction notifications without mutating the parent session", () => {
+    const { manager, context, emitEvent, updateSession } = createCollabNotificationHarness();
+    context.session.status = "running";
+    delete (context.session as { activeTurnId?: string }).activeTurnId;
+
+    (
+      manager as unknown as {
+        handleServerNotification: (context: unknown, notification: Record<string, unknown>) => void;
+      }
+    ).handleServerNotification(context, {
+      method: "item/completed",
+      params: {
+        item: {
+          type: "collabAgentToolCall",
+          id: "call_collab_1",
+          receiverThreadIds: ["child_provider_1"],
+        },
+        threadId: "provider_parent",
+        turnId: "turn_parent",
+      },
+    });
+    emitEvent.mockClear();
+    updateSession.mockClear();
+
+    (
+      manager as unknown as {
+        handleServerNotification: (context: unknown, notification: Record<string, unknown>) => void;
+      }
+    ).handleServerNotification(context, {
+      method: "thread/tokenUsage/updated",
+      params: {
+        threadId: "child_provider_1",
+        turnId: "turn_child_1",
+        tokenUsage: {
+          modelContextWindow: 200_000,
+          last: { totalTokens: 42_000, inputTokens: 30_000, outputTokens: 12_000 },
+        },
+      },
+    });
+
+    (
+      manager as unknown as {
+        handleServerNotification: (context: unknown, notification: Record<string, unknown>) => void;
+      }
+    ).handleServerNotification(context, {
+      method: "thread/compacted",
+      params: {
+        threadId: "child_provider_1",
+      },
+    });
+
+    expect(emitEvent).toHaveBeenCalledWith(
+      expect.objectContaining({
+        method: "thread/tokenUsage/updated",
+        providerThreadId: "child_provider_1",
+        providerParentThreadId: "provider_parent",
+      }),
+    );
+    expect(emitEvent).toHaveBeenCalledWith(
+      expect.objectContaining({
+        method: "thread/compacted",
+        providerThreadId: "child_provider_1",
+        providerParentThreadId: "provider_parent",
+      }),
+    );
+    expect(updateSession).not.toHaveBeenCalled();
+  });
+
   it("forwards child plan notifications so the active plan card can advance", () => {
     // Plan events (`turn/plan/updated`, `item/plan/delta`) are intentionally NOT
     // suppressed for child conversations. Suppressing them freezes the plan UI at

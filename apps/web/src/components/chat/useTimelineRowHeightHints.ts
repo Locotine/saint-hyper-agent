@@ -36,6 +36,9 @@ export function useTimelineRowHeightHints(
   const rowWidthMeasuredRef = useRef(false);
   const initialFontKey = useMemo(readTimelineFontKey, [namespace, chatFontSizePx]);
   const fontKeyRef = useRef(initialFontKey);
+  useLayoutEffect(() => {
+    fontKeyRef.current = initialFontKey;
+  }, [initialFontKey]);
 
   // Reads one rendered row. Callers run right after layout (resize callbacks and the
   // list's own measurement pass), so this does not force an extra layout.
@@ -87,7 +90,6 @@ export function useTimelineRowHeightHints(
       // rebuilt after render, so the report carries no row or the row now at that index.
       if (itemData?.id !== itemKey) return;
       if (!rowWidthMeasuredRef.current) measureRowWidth();
-      fontKeyRef.current = readTimelineFontKey();
       rememberTimelineRowHeight(
         itemKey,
         { rowWidthPx: rowWidthPxRef.current, chatFontSizePx, fontKey: fontKeyRef.current },

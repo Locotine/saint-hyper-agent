@@ -3601,12 +3601,20 @@ export function makeDevinAdapter(
 
                   case "UsageUpdated":
                     {
-                      const activeTurnId = yield* activeTurnIdForDevinRuntimeEvent(ctx, event._tag);
-                      if (activeTurnId === undefined) {
+                      const subagentContext = readDevinSubagentContext(event.metadata);
+                      const parent = subagentContext?.parentAgentId
+                        ? ctx.devinSubagents.get(subagentContext.parentAgentId)
+                        : undefined;
+                      const activeTurnId = parent
+                        ? parent.turnId
+                        : yield* activeTurnIdForDevinRuntimeEvent(ctx, event._tag);
+                      if (activeTurnId === undefined && !parent) {
                         return;
                       }
                       yield* logNative(ctx.threadId, "session/update", event.rawPayload);
-                      recordAcpSessionCost(ctx, event.cost);
+                      if (!parent) {
+                        recordAcpSessionCost(ctx, event.cost);
+                      }
                       yield* offerRuntimeEvent(
                         input.lifecycleGeneration,
                         makeAcpTokenUsageEvent({
@@ -3614,6 +3622,10 @@ export function makeDevinAdapter(
                           provider: PROVIDER,
                           threadId: ctx.threadId,
                           turnId: activeTurnId,
+                          providerRefs: devinProviderRefsForAgent(
+                            ctx,
+                            subagentContext?.parentAgentId,
+                          ),
                           usage: event.usage,
                           method: "session/update",
                           rawPayload: event.rawPayload,

@@ -11,18 +11,15 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 
-import type { AutonomyLevel } from "@saint/contracts";
-
-import { startEgressProxy } from "../../aegis/egressProxy.ts";
-import { globMatch } from "../../aegis/policy.ts";
-import { autonomyAtLeast } from "../../aegis/rules.ts";
+import { autonomyAtLeast, globMatch, type ScannerAutonomyLevel } from "./scannerAutonomy.ts";
+import { startEgressProxy } from "./scannerEgressProxy.ts";
 import {
   proxyEnv,
   SANDBOX_RELAY_SCRIPT,
   type RelayedPort,
   type SandboxKind,
   type SandboxSpec,
-} from "../../aegis/sandbox.ts";
+} from "./scannerSandbox.ts";
 
 export type OnlineDecision = { readonly online: true } | { readonly online: false; reason: string };
 
@@ -33,13 +30,8 @@ export type OnlineDecision = { readonly online: true } | { readonly online: fals
  * allowlist, which then is advisory (nothing blocks a direct connection), and its summary says so.
  */
 export function decideOnline(input: {
-  readonly autonomy: AutonomyLevel | null;
+  readonly autonomy: ScannerAutonomyLevel | null;
   readonly startedBy: string;
-  /**
-   * Whether this host has an OS sandbox. Aegis locks L2 on a host without one, so the person can
-   * never reach it there; requiring it would switch these features off for good on Windows and on
-   * a Linux host without bubblewrap. There the person starting the run is the decision.
-   */
   readonly sandboxAvailable?: boolean;
 }): OnlineDecision {
   if (input.startedBy !== "user") {

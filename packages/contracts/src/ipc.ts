@@ -403,7 +403,11 @@ import type {
   ProviderReadPluginInput,
   ProviderReadPluginResult,
 } from "./providerDiscovery";
-import type { ProviderCompactThreadInput } from "./provider";
+import type {
+  ProviderCompactThreadInput,
+  ProviderGetContextUsageInput,
+  ProviderGetContextUsageResult,
+} from "./provider";
 import type {
   StatsGetProfileStatsInput,
   StatsGetProfileStatsResult,
@@ -415,7 +419,6 @@ import type {
 import type { BrowserAnnotationMethods } from "./browserAnnotations";
 import type * as FlowContracts from "./flow";
 import type * as SapContracts from "./sap";
-import type * as AegisContracts from "./aegis";
 import type * as CyberSecurityContracts from "./cyberSecurity";
 import type * as EconomyContracts from "./hostEconomy";
 
@@ -1565,22 +1568,6 @@ export interface NativeApi {
   sap: {
     list: SchemaRpc<typeof SapContracts.SapListInput, typeof SapContracts.SapListResult>;
   };
-  aegis: {
-    status: SchemaRpc<typeof AegisContracts.AegisStatusInput, typeof AegisContracts.AegisStatus>;
-    alerts: SchemaRpc<
-      typeof AegisContracts.AegisAlertsInput,
-      typeof AegisContracts.AegisAlertsResult
-    >;
-    resolve: SchemaRpc<
-      typeof AegisContracts.AegisResolveInput,
-      typeof AegisContracts.AegisAlertsResult
-    >;
-    update: SchemaRpc<typeof AegisContracts.AegisUpdateInput, typeof AegisContracts.AegisStatus>;
-    unfreeze: SchemaRpc<
-      typeof AegisContracts.AegisUnfreezeInput,
-      typeof AegisContracts.AegisStatus
-    >;
-  };
   cyberSecurity: {
     status: SchemaRpc<
       typeof CyberSecurityContracts.CyberSecurityStatusInput,
@@ -1706,6 +1693,9 @@ export interface NativeApi {
       input: ProviderGetComposerCapabilitiesInput,
     ) => Promise<ProviderComposerCapabilities>;
     compactThread: (input: ProviderCompactThreadInput) => Promise<void>;
+    getContextUsage: (
+      input: ProviderGetContextUsageInput,
+    ) => Promise<ProviderGetContextUsageResult>;
     listCommands: (input: ProviderListCommandsInput) => Promise<ProviderListCommandsResult>;
     listSkills: (input: ProviderListSkillsInput) => Promise<ProviderListSkillsResult>;
     listSkillsCatalog: (input: ProviderSkillsCatalogInput) => Promise<ProviderSkillsCatalogResult>;

@@ -46,7 +46,6 @@ export * from "./projectAgent";
 export * from "./hubWork";
 export * from "./flow";
 export * from "./sap";
-export * from "./aegis";
 export * from "./cyberSecurity";
 export * from "./hostEconomy";
 export * from "./projectImport";

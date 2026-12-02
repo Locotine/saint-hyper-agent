@@ -1,6 +1,5 @@
 import { providerProcessPriorityEnabled } from "../../providerProcessPriority";
 import { recordAgentProcess } from "../../economy/agentProcesses.ts";
-import { planProviderLaunch, type ProviderLaunch } from "../../aegis/providerLaunch.ts";
 import { claudeTurnResultUsage, type ClaudeResultUsageBaseline } from "../claudeResultUsage.ts";
 import { restoreClaudeImportedCopyDates } from "../claudeImportedCopyDates.ts";
 /**
@@ -149,6 +148,7 @@ import {
   resolveClaudeEffectiveContextBudget,
   resolveEffectiveClaudeContextWindow,
   resolveSelectedClaudeAutoCompactWindow,
+  formatClaudeContextUsageResult,
   snapshotFromClaudeContextUsage,
 } from "../claudeTokenUsage.ts";
 import {
@@ -368,6 +368,49 @@ function remapAnswersToClaudeQuestionText(
   return remapped;
 }
 
+interface PartialJsonObjectState {
+  readonly depth: number;
+  readonly inString: boolean;
+  readonly escaped: boolean;
+  readonly seenRootObject: boolean;
+}
+
+const INITIAL_PARTIAL_JSON_OBJECT_STATE: PartialJsonObjectState = {
+  depth: 0,
+  inString: false,
+  escaped: false,
+  seenRootObject: false,
+};
+
+function advancePartialJsonObjectState(
+  state: PartialJsonObjectState,
+  chunk: string,
+): PartialJsonObjectState {
+  let { depth, inString, escaped, seenRootObject } = state;
+  for (let index = 0; index < chunk.length; index += 1) {
+    const ch = chunk.charCodeAt(index);
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === 92 /* \\ */) {
+        escaped = true;
+      } else if (ch === 34 /* " */) {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === 34 /* " */) {
+      inString = true;
+    } else if (ch === 123 /* { */) {
+      depth += 1;
+      seenRootObject = true;
+    } else if (ch === 125 /* } */) {
+      depth -= 1;
+    }
+  }
+  return { depth, inString, escaped, seenRootObject };
+}
+
 interface ToolInFlight {
   readonly itemId: string;
   readonly itemType: CanonicalItemType;
@@ -376,6 +419,7 @@ interface ToolInFlight {
   readonly detail?: string;
   readonly input: Record<string, unknown>;
   readonly partialInputJson: string;
+  readonly partialInputJsonState: PartialJsonObjectState;
   readonly lastEmittedInputFingerprint?: string;
 }
 
@@ -692,11 +736,9 @@ interface ClaudeProcessOwner {
 function spawnOwnedClaudeCodeProcess(
   options: ClaudeSpawnOptions,
   lowerPriority: boolean,
-  launch?: ProviderLaunch,
 ): ClaudeOwnedProcess {
   return spawnProcess(options.command, options.args, {
     lowerPriority,
-    ...(launch?.sandbox ? { sandbox: launch.sandbox } : {}),
     requireExecutable: true,
     ...(options.cwd ? { cwd: options.cwd } : {}),
     env: options.env,
@@ -2550,24 +2592,11 @@ function makeClaudeAdapter(options?: ClaudeAdapterLiveOptions) {
       );
 
     const bindClaudeProcessOwner =
-      (
-        owner: ClaudeProcessOwner,
-        lowerPriority: boolean,
-        threadId?: ThreadId,
-        // Planned before the query: the SDK's spawn callback is synchronous.
-        launch?: ProviderLaunch,
-      ) =>
+      (owner: ClaudeProcessOwner, lowerPriority: boolean, threadId?: ThreadId) =>
       (spawnOptions: ClaudeSpawnOptions): ClaudeSpawnedProcess => {
         const process = options?.spawnClaudeCodeProcess
           ? options.spawnClaudeCodeProcess(spawnOptions)
-          : spawnOwnedClaudeCodeProcess(
-              launch
-                ? { ...spawnOptions, env: { ...spawnOptions.env, ...launch.env } }
-                : spawnOptions,
-              lowerPriority,
-              launch,
-            );
-        launch?.attach(process);
+          : spawnOwnedClaudeCodeProcess(spawnOptions, lowerPriority);
         if (threadId) recordAgentProcess(threadId, process.pid);
         owner.process = process;
         return process;
@@ -3180,20 +3209,24 @@ function makeClaudeAdapter(options?: ClaudeAdapterLiveOptions) {
 
     const readClaudeContextUsage = (
       context: ClaudeSessionContext,
+      detail: "summary" | "full" = "summary",
     ): Effect.Effect<SDKControlGetContextUsageResponse | undefined> => {
       if (!context.contextUsageControlEnabled) {
         return Effect.succeed(undefined);
       }
       return Effect.tryPromise({
-        try: () => context.query.getContextUsage({ detail: "summary" }),
+        try: () => context.query.getContextUsage({ detail }),
         catch: (cause) => toError(cause, "Failed to read Claude context usage."),
       }).pipe(
         Effect.timeoutOption(CLAUDE_CONTEXT_USAGE_TIMEOUT_MS),
         Effect.map(
           Option.match({
             onNone: () => {
-              // A missing control response otherwise blocks every future turn.
-              context.contextUsageControlEnabled = false;
+              // Only disable automatic summary reads on timeout; a slow on-demand full
+              // inspection should not disable lightweight summary snapshots.
+              if (detail === "summary") {
+                context.contextUsageControlEnabled = false;
+              }
               return undefined;
             },
             onSome: (usage) => usage,
@@ -3202,6 +3235,41 @@ function makeClaudeAdapter(options?: ClaudeAdapterLiveOptions) {
         Effect.catch(() => Effect.succeed(undefined)),
       );
     };
+
+    const getContextUsage: NonNullable<ClaudeAdapterShape["getContextUsage"]> = (threadId) =>
+      Effect.gen(function* () {
+        const context = sessions.get(threadId);
+        if (!context || context.stopped) {
+          return {
+            supported: true,
+            live: false,
+            provider: PROVIDER,
+            categories: [],
+            mcpTools: [],
+            deferredBuiltinTools: [],
+            systemTools: [],
+            systemPromptSections: [],
+            memoryFiles: [],
+            agents: [],
+          };
+        }
+        const usage = yield* readClaudeContextUsage(context, "full");
+        if (!usage) {
+          return {
+            supported: true,
+            live: false,
+            provider: PROVIDER,
+            categories: [],
+            mcpTools: [],
+            deferredBuiltinTools: [],
+            systemTools: [],
+            systemPromptSections: [],
+            memoryFiles: [],
+            agents: [],
+          };
+        }
+        return formatClaudeContextUsageResult(usage);
+      });
 
     const emitClaudeCacheObservation = (context: ClaudeSessionContext): Effect.Effect<void> =>
       Effect.gen(function* () {
@@ -4209,6 +4277,7 @@ function makeClaudeAdapter(options?: ClaudeAdapterLiveOptions) {
           detail,
           input: input.toolInput,
           partialInputJson: "",
+          partialInputJsonState: INITIAL_PARTIAL_JSON_OBJECT_STATE,
           ...(inputFingerprint ? { lastEmittedInputFingerprint: inputFingerprint } : {}),
         };
         context.inFlightTools.set(input.blockIndex, tool);
@@ -4402,13 +4471,23 @@ function makeClaudeAdapter(options?: ClaudeAdapterLiveOptions) {
             }
 
             const partialInputJson = tool.partialInputJson + event.delta.partial_json;
-            const parsedInput = tryParseCompleteJsonRecord(partialInputJson);
+            const partialInputJsonState = advancePartialJsonObjectState(
+              tool.partialInputJsonState,
+              event.delta.partial_json,
+            );
+            const parsedInput =
+              partialInputJsonState.seenRootObject &&
+              !partialInputJsonState.inString &&
+              partialInputJsonState.depth === 0
+                ? tryParseCompleteJsonRecord(partialInputJson)
+                : undefined;
             const detail = parsedInput
               ? summarizeToolRequest(tool.toolName, parsedInput.value, parsedInput.serialized)
               : tool.detail;
             let nextTool: ToolInFlight = {
               ...tool,
               partialInputJson,
+              partialInputJsonState,
               ...(parsedInput ? { input: parsedInput.value } : {}),
               ...(detail ? { detail } : {}),
             };
@@ -7455,14 +7534,6 @@ function makeClaudeAdapter(options?: ClaudeAdapterLiveOptions) {
             processOwner,
             yield* providerProcessPriorityEnabled,
             input.threadId,
-            yield* Effect.promise(() =>
-              planProviderLaunch({
-                threadId: input.threadId,
-                provider: "claude",
-                cwd: input.cwd,
-                env: claudeSdkEnv,
-              }),
-            ),
           ),
           ...(input.cwd || input.additionalDirectories?.length
             ? {
@@ -9275,6 +9346,7 @@ function makeClaudeAdapter(options?: ClaudeAdapterLiveOptions) {
       didResumeSession,
       prepareSessionReplacement,
       getClaudeCacheObservation,
+      getContextUsage,
       startClaudeCompaction,
       cancelClaudeCompactionDiscovery,
       sendTurn,

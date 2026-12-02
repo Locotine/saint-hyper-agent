@@ -1,7 +1,7 @@
-// FILE: egressProxy.ts
-// Purpose: Loopback HTTP/CONNECT proxy that lets agent traffic reach only allowlisted hosts.
-//          Unknown hosts are refused and reported, so a person can allow or deny them.
-// Layer: Server Aegis domain
+// FILE: scannerEgressProxy.ts
+// Purpose: Loopback HTTP/CONNECT proxy that confines Cyber Security network scanners to their
+//          own allowlisted vulnerability-database hosts while pinning DNS and blocking private IPs.
+// Layer: Server cyber security scanners
 
 import * as Dns from "node:dns/promises";
 import http from "node:http";
@@ -14,7 +14,7 @@ import {
   OutboundPolicyError,
 } from "@saint/shared/outboundHttpPolicy";
 
-import type { EgressVerdict } from "./policy.ts";
+export type EgressVerdict = "allow" | "deny" | "unknown";
 
 export interface EgressProxyOptions {
   readonly decide: (host: string) => EgressVerdict;
@@ -275,8 +275,6 @@ export function startEgressProxy(options: EgressProxyOptions): Promise<EgressPro
         url: `http://127.0.0.1:${port}`,
         close: () =>
           new Promise((done) => {
-            // CONNECT tunnels are raw sockets that closeAllConnections does not reach; without
-            // destroying them server.close would wait forever (and hang shutdown).
             for (const socket of sockets) socket.destroy();
             server.closeAllConnections();
             server.close(() => done());

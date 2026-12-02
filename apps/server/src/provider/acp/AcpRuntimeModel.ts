@@ -99,6 +99,7 @@ export type AcpParsedSessionEvent =
       readonly _tag: "UsageUpdated";
       readonly usage: ThreadTokenUsageSnapshot;
       readonly cost?: Acp.Cost | null | undefined;
+      readonly metadata?: Record<string, unknown>;
       readonly rawPayload: unknown;
     };
 
@@ -799,6 +800,7 @@ export function parseSessionUpdateEvent(params: Acp.SessionNotification): {
           _tag: "UsageUpdated",
           usage,
           ...(upd.cost !== undefined ? { cost: upd.cost } : {}),
+          ...(upd._meta ? { metadata: upd._meta } : {}),
           rawPayload: params,
         });
       }

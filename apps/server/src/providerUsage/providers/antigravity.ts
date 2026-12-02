@@ -466,7 +466,7 @@ export function parseAntigravityQuotaSummary(
     const buckets = asRecord(group)?.buckets;
     for (const bucket of Array.isArray(buckets) ? buckets : []) {
       const record = asRecord(bucket);
-      const bucketId = asString(record?.bucketId);
+      const bucketId = asString(record?.bucketId ?? record?.bucket_id);
       if (record && bucketId && !bucketsById.has(bucketId)) {
         bucketsById.set(bucketId, record);
       }
@@ -475,12 +475,12 @@ export function parseAntigravityQuotaSummary(
   return QUOTA_SUMMARY_BUCKETS.flatMap((spec) => {
     const bucket = bucketsById.get(spec.bucketId);
     if (!bucket) return [];
-    const remainingFraction = asFiniteNumber(bucket.remainingFraction);
+    const remainingFraction = asFiniteNumber(bucket.remainingFraction ?? bucket.remaining_fraction);
     const usedPercent =
       remainingFraction !== undefined
         ? clampPercent(Math.round((1 - remainingFraction) * 100))
-        : undefined;
-    const resetsAt = isoFromString(bucket.resetTime);
+        : toUsedPercent(asFiniteNumber(bucket.usedFraction ?? bucket.used_fraction));
+    const resetsAt = isoFromString(bucket.resetTime ?? bucket.reset_time);
     if (usedPercent === undefined && !resetsAt) return [];
     return [
       {
@@ -505,14 +505,17 @@ export function parseAntigravityQuota(input: {
   for (const bucket of buckets) {
     const record = asRecord(bucket);
     if (!record) continue;
-    const remainingFraction = asFiniteNumber(record.remainingFraction);
+    const remainingFraction = asFiniteNumber(record.remainingFraction ?? record.remaining_fraction);
     const usedPercent =
       remainingFraction !== undefined
         ? clampPercent(Math.round((1 - remainingFraction) * 100))
-        : toUsedPercent(asFiniteNumber(record.usedFraction));
-    const modelId = asString(record.modelId) ?? asString(record.displayName) ?? "Quota";
+        : toUsedPercent(asFiniteNumber(record.usedFraction ?? record.used_fraction));
+    const modelId =
+      asString(record.modelId ?? record.model_id) ??
+      asString(record.displayName ?? record.display_name) ??
+      "Quota";
     const window = quotaWindowLabel(modelId);
-    const resetsAt = isoFromString(record.resetTime);
+    const resetsAt = isoFromString(record.resetTime ?? record.reset_time);
     if (usedPercent === undefined && !resetsAt) continue;
     const previous = grouped.get(window);
     const previousUsed = previous?.usedPercent ?? Number.NEGATIVE_INFINITY;
@@ -526,12 +529,15 @@ export function parseAntigravityQuota(input: {
   }
 
   const preferred = ["Pro", "Flash"];
+  const remaining = [...grouped.values()]
+    .filter((limit) => !preferred.includes(limit.window))
+    .toSorted((left, right) => (right.usedPercent ?? -1) - (left.usedPercent ?? -1));
   const limits = [
     ...preferred.flatMap((window) => {
       const limit = grouped.get(window);
       return limit ? [limit] : [];
     }),
-    ...[...grouped.values()].filter((limit) => !preferred.includes(limit.window)),
+    ...remaining,
   ].slice(0, MAX_QUOTA_WINDOWS);
 
   return buildSnapshot({

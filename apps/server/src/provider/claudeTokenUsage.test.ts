@@ -4,6 +4,7 @@ import { describe, expect, it } from "vitest";
 import {
   claudePromptTokensFromRawUsage,
   decideClaudeContextUsageWarnings,
+  formatClaudeContextUsageResult,
   maxClaudeContextWindowFromModelUsage,
   mergeClaudeTokenUsageSnapshot,
   normalizeClaudeTokenUsage,
@@ -125,6 +126,8 @@ describe("Claude token arithmetic", () => {
       usedTokens: 200_000,
       lastUsedTokens: 220_000,
       maxTokens: 200_000,
+      rawMaxTokens: 1_000_000,
+      autoCompactThreshold: 200_000,
       usedPercent: 100,
       totalProcessedTokens: 535_000,
       inputTokens: 120_000,
@@ -135,6 +138,61 @@ describe("Claude token arithmetic", () => {
       lastOutputTokens: 2_000,
       compactsAutomatically: true,
     });
+  });
+
+  it("preserves context categories and item counts in snapshot and full inspection results", () => {
+    const usage = {
+      categories: [
+        { name: "Messages", tokens: 37_600, color: "blue", kind: "used" },
+        { name: "System tools", tokens: 28_200, color: "orange", kind: "used" },
+        { name: "MCP tools", tokens: 15_100, color: "emerald", kind: "used" },
+        { name: "Autocompact buffer", tokens: 33_000, color: "gray", kind: "buffer" },
+        { name: "Free space", tokens: 862_400, color: "darkGray", kind: "free" },
+        {
+          name: "MCP tools (deferred)",
+          tokens: 201_000,
+          color: "gray",
+          isDeferred: true,
+          kind: "deferred",
+        },
+      ],
+      totalTokens: 104_100,
+      maxTokens: 1_000_000,
+      rawMaxTokens: 1_000_000,
+      percentage: 10.4,
+      gridRows: [],
+      model: "claude-opus-4-6[1m]",
+      memoryFiles: [{ path: "CLAUDE.md", type: "Project", tokens: 1_200 }],
+      mcpTools: [{ name: "search", serverName: "docs", tokens: 400, isLoaded: true }],
+      deferredBuiltinTools: [{ name: "WebFetch", tokens: 800, isLoaded: false }],
+      systemTools: [{ name: "Bash", tokens: 2_500 }],
+      systemPromptSections: [{ name: "Core instructions", tokens: 4_100 }],
+      agents: [{ agentType: "Explore", source: "built-in", tokens: 142 }],
+      skills: {
+        totalSkills: 5,
+        includedSkills: 3,
+        tokens: 9_900,
+        skillFrontmatter: [{ name: "plan", source: "user", tokens: 300 }],
+      },
+      autoCompactThreshold: 967_000,
+      isAutoCompactEnabled: true,
+      apiUsage: null,
+    } satisfies SDKControlGetContextUsageResponse;
+
+    const snapshot = snapshotFromClaudeContextUsage(usage);
+    expect(snapshot.contextCategories).toHaveLength(6);
+    expect(snapshot.mcpToolCount).toBe(1);
+    expect(snapshot.customAgentCount).toBe(1);
+    expect(snapshot.skillCount).toBe(5);
+    expect(snapshot.memoryFileCount).toBe(1);
+
+    const inspected = formatClaudeContextUsageResult(usage);
+    expect(inspected.supported).toBe(true);
+    expect(inspected.live).toBe(true);
+    expect(inspected.mcpTools).toHaveLength(1);
+    expect(inspected.agents).toEqual([{ agentType: "Explore", source: "built-in", tokens: 142 }]);
+    expect(inspected.skills?.totalSkills).toBe(5);
+    expect(inspected.memoryFiles).toHaveLength(1);
   });
 });
 

@@ -269,7 +269,6 @@ import { handleFlowRpc } from "./flow/flowRpc";
 import { FlowService } from "./flow/Services/FlowService";
 import { Ledger } from "./ledger/Services/Ledger";
 import { SapBus } from "./sap/Services/SapBus";
-import { Aegis } from "./aegis/Services/Aegis";
 import { CyberSecurity } from "./cyberSecurity/Services/CyberSecurity";
 import { Economy, EconomyError } from "./economy/Services/Economy";
 import {
@@ -587,7 +586,6 @@ const makeWsRpcHandlersLayer = () =>
       const pullRequestAutoFix = yield* PullRequestAutoFixService;
       const flowRpc = handleFlowRpc({ flows: yield* FlowService, ledger: yield* Ledger });
       const sapBus = yield* SapBus;
-      const aegis = yield* Aegis;
       const cyberSecurity = yield* CyberSecurity;
       const economyService = Option.getOrUndefined(yield* Effect.serviceOption(Economy));
       const economy = <A>(
@@ -2703,33 +2701,6 @@ const makeWsRpcHandlersLayer = () =>
             requireOwnFlow(input.flowId).pipe(Effect.andThen(sapBus.list(input.flowId))),
             "Failed to read the flow's messages",
           ),
-        [WS_METHODS.aegisStatus]: () => rpcEffect(aegis.status(), "Failed to read security status"),
-        [WS_METHODS.aegisAlerts]: (input) =>
-          rpcEffect(
-            aegis.alerts(input.includeResolved ?? false).pipe(Effect.map((alerts) => ({ alerts }))),
-            "Failed to read alerts",
-          ),
-        [WS_METHODS.aegisResolve]: (input) =>
-          rpcEffect(
-            requireWsOwnerSession.pipe(
-              Effect.andThen(() =>
-                aegis
-                  .resolve(input.ids, input.decision, "user")
-                  .pipe(Effect.map((alerts) => ({ alerts }))),
-              ),
-            ),
-            "Failed to resolve alerts",
-          ),
-        [WS_METHODS.aegisUnfreeze]: (input) =>
-          rpcEffect(
-            requireWsOwnerSession.pipe(Effect.andThen(() => aegis.unfreeze(input.id, "user"))),
-            "Failed to unfreeze the worktree",
-          ),
-        [WS_METHODS.aegisUpdate]: (input) =>
-          rpcEffect(
-            requireWsOwnerSession.pipe(Effect.andThen(() => aegis.update(input, "user"))),
-            "Failed to update security settings",
-          ),
         [WS_METHODS.cyberSecurityStatus]: (input) =>
           requireClientProject(input.projectId).pipe(
             Effect.andThen(
@@ -3461,6 +3432,27 @@ const makeWsRpcHandlersLayer = () =>
           requireClientThread(input.threadId).pipe(
             Effect.andThen(
               rpcEffect(providerService.compactThread(input), "Failed to compact thread"),
+            ),
+          ),
+        [WS_METHODS.providerGetContextUsage]: (input) =>
+          requireClientThread(input.threadId).pipe(
+            Effect.andThen(
+              rpcEffect(
+                providerService.getContextUsage
+                  ? providerService.getContextUsage(input)
+                  : Effect.succeed({
+                      supported: false,
+                      live: false,
+                      categories: [],
+                      mcpTools: [],
+                      deferredBuiltinTools: [],
+                      systemTools: [],
+                      systemPromptSections: [],
+                      memoryFiles: [],
+                      agents: [],
+                    }),
+                "Failed to inspect context usage",
+              ),
             ),
           ),
         [WS_METHODS.providerListCommands]: (input) =>

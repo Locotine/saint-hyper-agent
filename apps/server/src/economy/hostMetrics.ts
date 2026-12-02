@@ -4,7 +4,7 @@
 //          the sample ring and MCP Hub grouping.
 // Layer: Server economy
 
-import { readFileSync, readdirSync } from "node:fs";
+import { readFile, readdir } from "node:fs/promises";
 import os from "node:os";
 
 import type {
@@ -137,21 +137,31 @@ export function descendants(rows: ReadonlyArray<RawProcess>, root: number): RawP
   return out;
 }
 
-function readLinuxProcesses(): RawProcess[] {
-  return readdirSync("/proc").flatMap((entry) => {
-    if (!/^\d+$/.test(entry)) return [];
-    try {
-      const stat = parseProcStat(readFileSync(`/proc/${entry}/stat`, "utf8"));
-      if (!stat) return [];
-      const label = readFileSync(`/proc/${entry}/cmdline`, "utf8")
-        .replaceAll("\0", " ")
-        .trim()
-        .slice(0, LABEL_CHARS);
-      return [{ ...stat, label }];
-    } catch {
-      return []; // The process exited between listing and reading.
-    }
-  });
+async function readLinuxProcesses(): Promise<RawProcess[]> {
+  let entries: string[];
+  try {
+    entries = await readdir("/proc");
+  } catch {
+    return [];
+  }
+  const pids = entries.filter((entry) => /^\d+$/.test(entry));
+  const results = await Promise.all(
+    pids.map(async (entry): Promise<RawProcess | null> => {
+      try {
+        const [statRaw, cmdlineRaw] = await Promise.all([
+          readFile(`/proc/${entry}/stat`, "utf8"),
+          readFile(`/proc/${entry}/cmdline`, "utf8"),
+        ]);
+        const stat = parseProcStat(statRaw);
+        if (!stat) return null;
+        const label = cmdlineRaw.replaceAll("\0", " ").trim().slice(0, LABEL_CHARS);
+        return { ...stat, label };
+      } catch {
+        return null; // The process exited between listing and reading.
+      }
+    }),
+  );
+  return results.filter((row): row is RawProcess => row !== null);
 }
 
 export interface HostReading {
@@ -168,12 +178,12 @@ export async function readHost(): Promise<HostReading> {
   let stallPct: number | null = null;
   let all: RawProcess[] = [];
   if (process.platform === "linux") {
-    try {
-      stallPct = parsePsi(readFileSync("/proc/pressure/memory", "utf8"));
-    } catch {
-      stallPct = null; // Kernel without PSI.
-    }
-    all = readLinuxProcesses();
+    const [psiRaw, linuxProcesses] = await Promise.all([
+      readFile("/proc/pressure/memory", "utf8").catch(() => null),
+      readLinuxProcesses(),
+    ]);
+    stallPct = psiRaw !== null ? parsePsi(psiRaw) : null;
+    all = linuxProcesses;
   } else if (process.platform === "darwin") {
     // os.freemem() leaves out reclaimable memory on macOS; memory_pressure counts it.
     const pressure = await runProcess("memory_pressure", ["-Q"], {

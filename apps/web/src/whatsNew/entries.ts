@@ -22,6 +22,36 @@ import type { WhatsNewEntry } from "./logic";
 
 export const WHATS_NEW_ENTRIES: readonly WhatsNewEntry[] = [
   {
+    version: "1.3.0",
+    date: "Dec 2",
+    features: [
+      {
+        id: "thread-and-subagent-context-monitor",
+        title: "Context Monitor for every thread and nested subagent session",
+        description:
+          "Inspect live context window usage with a segmented breakdown bar across messages, system tools, MCP tools, system prompt, skills, custom agents, autocompact buffer, and free space on every thread and nested subagent.",
+        details:
+          "Added `ContextMonitor` in `ContextWindowMeter`, `EnvironmentPanel`, `SubagentThreadIntro`, `SubagentRunCard`, and `SubagentsDockPane`, backed by the on-demand `provider.getContextUsage` RPC (`ClaudeAdapter` full breakdown) and nested-session context forwarding across Claude, Codex, Devin ACP, and Antigravity.",
+      },
+      {
+        id: "antigravity-token-rings-and-chat-performance",
+        title: "Accurate Antigravity token rings and faster streaming chat",
+        description:
+          "Antigravity quota and chat context rings now reflect real usage instead of staying stuck at 100%, and chat streaming stays smooth across long threads and heavy tool runs.",
+        details:
+          "Fixed Antigravity quota and ACP/CLI context usage extraction, added Shiki streaming cache, O(N) turn collapsing, narrow Zustand selectors, idle-stopped overlay cutout frames, multi-stream server batching, O(1) WS byte estimation, incremental Claude JSON delta tracking, and async Linux `/proc` host metrics.",
+      },
+      {
+        id: "aegis-removed-cyber-security-preserved",
+        title: "Streamlined security workspace: Aegis removed, Cyber Security kept",
+        description:
+          "Removed the unused Aegis security view while keeping the Cyber Security workspace and scanner packs fully functional and self-contained.",
+        details:
+          "Removed `/security` routes, Aegis components, server service, and contracts while decoupling Cyber Security scanners with standalone autonomy, sandbox, and egress helpers under `apps/server/src/cyberSecurity/scanners/`.",
+      },
+    ],
+  },
+  {
     version: "1.2.19",
     date: "Dec 1",
     features: [

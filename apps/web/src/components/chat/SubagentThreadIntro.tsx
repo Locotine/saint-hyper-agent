@@ -11,6 +11,7 @@ import type { ProviderKind, ThreadId } from "@saint/contracts";
 import type { CSSProperties } from "react";
 
 import { useNowMs } from "~/hooks/useNowMs";
+import type { ContextWindowSnapshot } from "~/lib/contextWindow";
 import { ArrowUpRightIcon, BackToParentIcon, BotIcon } from "~/lib/icons";
 import {
   subagentOutcomeTextToneClassName,
@@ -20,8 +21,11 @@ import { cn } from "~/lib/utils";
 import { formatClockDuration } from "../../session-logic";
 import ChatMarkdown from "../ChatMarkdown";
 import { ProviderIcon } from "../ProviderIcon";
+import { formatContextMonitorTokens } from "./ContextMonitor.logic";
+import { ContextWindowMeter } from "./ContextWindowMeter";
 
 export interface SubagentThreadPresentation {
+  threadId?: ThreadId | null;
   parentThreadId: ThreadId;
   parentTitle: string;
   role: string | null;
@@ -30,6 +34,7 @@ export interface SubagentThreadPresentation {
   statusKind: SubagentStatusKind | null;
   startedAt: string | null;
   endedAt: string | null;
+  contextUsage?: ContextWindowSnapshot | null;
 }
 
 function durationMs(startedAt: string | null, endedAt: string | null, nowMs: number) {
@@ -114,6 +119,23 @@ export function SubagentThreadIntro({
           >
             {stateLabel}
           </span>
+        ) : null}
+        {subagent.contextUsage ? (
+          <>
+            {subagent.role || subagent.modelLabel || stateLabel ? (
+              <span aria-hidden="true">·</span>
+            ) : null}
+            <ContextWindowMeter
+              usage={subagent.contextUsage}
+              {...(subagent.threadId ? { threadId: subagent.threadId } : {})}
+              {...(subagent.provider ? { provider: subagent.provider } : {})}
+              inlineLabel={
+                subagent.contextUsage.usedPercentage !== null
+                  ? `${Math.round(subagent.contextUsage.usedPercentage)}% · ${formatContextMonitorTokens(subagent.contextUsage.usedTokens)}`
+                  : formatContextMonitorTokens(subagent.contextUsage.usedTokens)
+              }
+            />
+          </>
         ) : null}
       </div>
     </div>

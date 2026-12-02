@@ -792,13 +792,6 @@ function buildNativeApi(
     sap: {
       list: (input) => transport.request(WS_METHODS.sapList, input),
     },
-    aegis: {
-      status: (input) => transport.request(WS_METHODS.aegisStatus, input),
-      alerts: (input) => transport.request(WS_METHODS.aegisAlerts, input),
-      resolve: (input) => transport.request(WS_METHODS.aegisResolve, input),
-      update: (input) => transport.request(WS_METHODS.aegisUpdate, input),
-      unfreeze: (input) => transport.request(WS_METHODS.aegisUnfreeze, input),
-    },
     cyberSecurity: {
       status: (input) => transport.request(WS_METHODS.cyberSecurityStatus, input),
       start: (input) => transport.request(WS_METHODS.cyberSecurityStart, input),
@@ -954,6 +947,7 @@ function buildNativeApi(
       // to the 10-minute turn-idle ceiling), so the server owns this bound.
       compactThread: (input) =>
         transport.request(WS_METHODS.providerCompactThread, input, { timeoutMs: null }),
+      getContextUsage: (input) => transport.request(WS_METHODS.providerGetContextUsage, input),
       listCommands: (input) => transport.request(WS_METHODS.providerListCommands, input),
       listSkills: (input) => transport.request(WS_METHODS.providerListSkills, input),
       listSkillsCatalog: (input) => transport.request(WS_METHODS.providerListSkillsCatalog, input),
