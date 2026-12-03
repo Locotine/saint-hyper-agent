@@ -8,7 +8,13 @@ import { describe, expect, it, vi } from "vitest";
 
 import { makeReadModelThread } from "../storeTestFixtures";
 import { registerThreadDetailSyncRetry, retryThreadDetailSync } from "../threadDetailSyncRetry";
-import { followHostThread } from "./hostThreadDetail";
+import {
+  clearRemoteHostThreadDetailTracking,
+  followHostThread,
+  MAX_REMOTE_HOST_RETAINED_THREAD_DETAILS,
+  releaseRemoteHostThreadDetail,
+  retainRemoteHostThreadDetail,
+} from "./hostThreadDetail";
 
 const threadId = ThreadId.makeUnsafe("thread-1");
 
@@ -141,6 +147,98 @@ describe("followHostThread", () => {
     });
     expect(onError).toHaveBeenCalledTimes(1);
   });
+
+  it("flushes first streaming delta immediately and coalesces subsequent deltas over 100ms", () => {
+    vi.useFakeTimers();
+    try {
+      const t = setup();
+      const stop = followHostThread({ api: t.api, store: t.store, threadId });
+      t.emit(t.snapshot(5));
+
+      const streamDelta = (sequence: number, text: string, streaming = true) => ({
+        kind: "event",
+        event: {
+          sequence,
+          aggregateId: threadId,
+          type: "thread.message-sent",
+          payload: {
+            threadId,
+            messageId: "msg-1",
+            turnId: "turn-1",
+            role: "assistant",
+            text,
+            streaming,
+            createdAt: "2026-04-05T10:00:00.000Z",
+          },
+        },
+      });
+
+      // Opening streaming delta flushes immediately for first-token latency.
+      t.emit(streamDelta(6, "Hello"));
+      expect(t.state.applyOrchestrationEvents).toHaveBeenCalledTimes(1);
+
+      // Subsequent deltas within 100ms coalesce into a single reducer pass.
+      t.emit(streamDelta(7, " "));
+      t.emit(streamDelta(8, "world"));
+      t.emit(streamDelta(9, "!"));
+      expect(t.state.applyOrchestrationEvents).toHaveBeenCalledTimes(1);
+
+      vi.advanceTimersByTime(100);
+      expect(t.state.applyOrchestrationEvents).toHaveBeenCalledTimes(2);
+      const secondBatch = t.state.applyOrchestrationEvents.mock.calls[1]![0] as Array<{
+        sequence: number;
+        payload: { text: string };
+      }>;
+      expect(secondBatch).toHaveLength(1);
+      expect(secondBatch[0]!.sequence).toBe(9);
+      expect(secondBatch[0]!.payload.text).toBe(" world!");
+
+      stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("batches activity bursts and flushes buffered events before a reconnect snapshot or stop", () => {
+    vi.useFakeTimers();
+    try {
+      const t = setup();
+      const stop = followHostThread({ api: t.api, store: t.store, threadId });
+      t.emit(t.snapshot(10));
+
+      const activityEvent = (sequence: number, id: string) => ({
+        kind: "event",
+        event: {
+          sequence,
+          aggregateId: threadId,
+          type: "thread.activity-appended",
+          payload: {
+            threadId,
+            activity: { id, kind: "tool.started" },
+          },
+        },
+      });
+
+      t.emit(activityEvent(11, "a1"));
+      t.emit(activityEvent(12, "a2"));
+      expect(t.state.applyOrchestrationEvents).not.toHaveBeenCalled();
+
+      // Reconnect snapshot flushes buffered deltas before rebasing sequence.
+      t.emit(t.snapshot(3));
+      expect(sequences(t.state.applyOrchestrationEvents)).toEqual([[11, 12]]);
+      expect(t.state.syncServerThreadDetailHotPath).toHaveBeenCalledTimes(2);
+
+      // Stop flushes any buffered events and cancels timers.
+      t.emit(activityEvent(4, "a3"));
+      expect(t.state.applyOrchestrationEvents).toHaveBeenCalledTimes(1);
+      stop();
+      expect(sequences(t.state.applyOrchestrationEvents)).toEqual([[11, 12], [4]]);
+      vi.advanceTimersByTime(200);
+      expect(t.state.applyOrchestrationEvents).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe("retryThreadDetailSync host routing", () => {
@@ -167,6 +265,61 @@ describe("retryThreadDetailSync host routing", () => {
     } finally {
       unregisterRemote();
       unregisterLocal();
+    }
+  });
+});
+
+describe("remote host thread detail LRU eviction", () => {
+  it("evicts oldest idle detached remote thread details past capacity while keeping active and running ones", () => {
+    const remoteHostId = sshHostId("c3d4e5f6");
+    clearRemoteHostThreadDetailTracking(remoteHostId);
+    const evicted: ThreadId[] = [];
+    const activeThread = ThreadId.makeUnsafe("remote-active");
+    const runningThread = ThreadId.makeUnsafe("remote-running");
+    const store = {
+      getState: () =>
+        ({
+          sidebarThreadSummaryById: {
+            [runningThread]: {
+              id: runningThread,
+              hasPendingApprovals: false,
+              hasPendingUserInput: false,
+              hasActionableProposedPlan: false,
+              hasLiveTailWork: true,
+              latestTurn: null,
+              session: null,
+            },
+          },
+          threadSessionById: {},
+          threadTurnStateById: {},
+          evictThreadDetail: (id: ThreadId) => {
+            evicted.push(id);
+          },
+        }) as never,
+    };
+
+    try {
+      // Keep one active (mounted) and one running (detached) thread.
+      retainRemoteHostThreadDetail(remoteHostId, activeThread);
+      retainRemoteHostThreadDetail(remoteHostId, runningThread);
+      releaseRemoteHostThreadDetail(remoteHostId, runningThread, store);
+
+      for (let index = 0; index < MAX_REMOTE_HOST_RETAINED_THREAD_DETAILS + 2; index += 1) {
+        const id = ThreadId.makeUnsafe(`remote-idle-${index}`);
+        retainRemoteHostThreadDetail(remoteHostId, id);
+        releaseRemoteHostThreadDetail(remoteHostId, id, store);
+      }
+
+      expect(evicted).toEqual([
+        ThreadId.makeUnsafe("remote-idle-0"),
+        ThreadId.makeUnsafe("remote-idle-1"),
+        ThreadId.makeUnsafe("remote-idle-2"),
+        ThreadId.makeUnsafe("remote-idle-3"),
+      ]);
+      expect(evicted).not.toContain(activeThread);
+      expect(evicted).not.toContain(runningThread);
+    } finally {
+      clearRemoteHostThreadDetailTracking(remoteHostId);
     }
   });
 });

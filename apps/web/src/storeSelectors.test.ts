@@ -227,6 +227,49 @@ describe("createAccountRateLimitThreadsSelector", () => {
     expect(after).not.toBe(before);
     expect(after[0]?.activities).toEqual([rateLimitActivity, laterRateLimitActivity]);
   });
+
+  it("shares computed results across mounted callers on the same store while isolating distinct stores", () => {
+    const selectCallerOne = createAccountRateLimitThreadsSelector();
+    const selectCallerTwo = createAccountRateLimitThreadsSelector();
+    const selectRemote = createAccountRateLimitThreadsSelector();
+    const remoteRateLimitActivity = makeActivity("activity-rate-remote", "account.rate-limited");
+
+    const localThreadIds = [threadIdA];
+    const localState = makeState({
+      threadIds: localThreadIds,
+      activityIdsByThreadId: { [threadIdA]: [rateLimitActivity.id] },
+      activityByThreadId: { [threadIdA]: { [rateLimitActivity.id]: rateLimitActivity } },
+    });
+    const remoteState = makeState({
+      threadIds: [threadIdB],
+      activityIdsByThreadId: { [threadIdB]: [remoteRateLimitActivity.id] },
+      activityByThreadId: {
+        [threadIdB]: { [remoteRateLimitActivity.id]: remoteRateLimitActivity },
+      },
+    });
+
+    const firstLocal = selectCallerOne(localState);
+    const secondLocal = selectCallerTwo(localState);
+    const firstRemote = selectRemote(remoteState);
+
+    expect(secondLocal).toBe(firstLocal);
+    expect(firstRemote).not.toBe(firstLocal);
+    expect(firstRemote[0]?.activities).toEqual([remoteRateLimitActivity]);
+
+    // A second non-rate-limit append keeps both local callers on the same reference.
+    const nextLocalState = makeState({
+      threadIds: localThreadIds,
+      activityIdsByThreadId: { [threadIdA]: [rateLimitActivity.id, toolActivity.id] },
+      activityByThreadId: {
+        [threadIdA]: {
+          [rateLimitActivity.id]: rateLimitActivity,
+          [toolActivity.id]: toolActivity,
+        },
+      },
+    });
+    expect(selectCallerOne(nextLocalState)).toBe(firstLocal);
+    expect(selectCallerTwo(nextLocalState)).toBe(firstLocal);
+  });
 });
 
 describe("sidebar thread visibility", () => {

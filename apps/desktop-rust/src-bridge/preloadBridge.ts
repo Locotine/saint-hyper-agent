@@ -23,9 +23,15 @@ export interface TauriBootstrapConfig {
   readonly storageMigrationSnapshot?: SaintStorageSnapshot | null | undefined;
 }
 
+export interface TauriCallbackRegistration {
+  readonly id: number;
+  readonly unregister: () => void;
+}
+
 export interface TauriRuntimeAdapter {
   invoke<T = unknown>(command: string, args?: Record<string, unknown>): Promise<T>;
   listen(event: string, handler: (payload: unknown) => void): () => void;
+  registerCallback?: (callback: (payload: unknown) => void) => TauriCallbackRegistration | null;
 }
 
 declare global {
@@ -34,6 +40,7 @@ declare global {
     __TAURI_INTERNALS__?: {
       invoke: <T = unknown>(command: string, args?: Record<string, unknown>) => Promise<T>;
       transformCallback?: (callback: (payload: unknown) => void, once?: boolean) => number;
+      unregisterCallback?: (id: number) => void;
     };
     desktopBridge?: DesktopBridge;
   }
@@ -52,7 +59,26 @@ function normalizeWsUrl(candidate: unknown): string | null {
   }
 }
 
+const COMPUTER_PREVIEW_BINARY_HEADER_BYTES = 16;
+const MAX_PENDING_CHANNEL_CHUNKS = 32;
+
+function decodeBase64Bytes(encoded: string): Uint8Array | null {
+  const trimmed = encoded.trim();
+  if (trimmed.length === 0) return null;
+  try {
+    const binary = atob(trimmed);
+    const bytes = new Uint8Array(binary.length);
+    for (let index = 0; index < binary.length; index += 1) {
+      bytes[index] = binary.charCodeAt(index);
+    }
+    return bytes;
+  } catch {
+    return null;
+  }
+}
+
 function computerPreviewFrameBytes(value: unknown): Uint8Array | null {
+  if (typeof value === "string") return decodeBase64Bytes(value);
   if (value instanceof Uint8Array) return value;
   if (value instanceof ArrayBuffer) return new Uint8Array(value);
   if (ArrayBuffer.isView(value)) {
@@ -72,14 +98,128 @@ function computerPreviewFrameBytes(value: unknown): Uint8Array | null {
   return null;
 }
 
+export function parseBinaryComputerPreviewFrame(
+  value: unknown,
+): DesktopComputerPreviewFrame | null {
+  let buffer: ArrayBuffer;
+  let byteOffset = 0;
+  let byteLength = 0;
+  if (value instanceof ArrayBuffer) {
+    buffer = value;
+    byteLength = value.byteLength;
+  } else if (ArrayBuffer.isView(value)) {
+    buffer = value.buffer as ArrayBuffer;
+    byteOffset = value.byteOffset;
+    byteLength = value.byteLength;
+  } else {
+    return null;
+  }
+  if (byteLength <= COMPUTER_PREVIEW_BINARY_HEADER_BYTES) return null;
+  const view = new DataView(buffer, byteOffset, COMPUTER_PREVIEW_BINARY_HEADER_BYTES);
+  const windowId = view.getUint32(0, true) + view.getUint32(4, true) * 0x100000000;
+  const seq = view.getUint32(8, true) + view.getUint32(12, true) * 0x100000000;
+  if (!Number.isFinite(windowId) || !Number.isFinite(seq)) return null;
+  const jpeg = new Uint8Array(
+    buffer,
+    byteOffset + COMPUTER_PREVIEW_BINARY_HEADER_BYTES,
+    byteLength - COMPUTER_PREVIEW_BINARY_HEADER_BYTES,
+  );
+  return { windowId, seq, jpeg };
+}
+
 export function parseComputerPreviewFrame(payload: unknown): DesktopComputerPreviewFrame | null {
+  if (payload instanceof ArrayBuffer || ArrayBuffer.isView(payload)) {
+    return parseBinaryComputerPreviewFrame(payload);
+  }
   if (!payload || typeof payload !== "object") return null;
   const frame = payload as Record<string, unknown>;
   if (typeof frame.windowId !== "number" || !Number.isFinite(frame.windowId)) return null;
   if (typeof frame.seq !== "number" || !Number.isFinite(frame.seq)) return null;
-  const jpeg = computerPreviewFrameBytes(frame.jpeg);
+  const jpeg = computerPreviewFrameBytes(frame.jpeg ?? frame.jpegBase64);
   if (!jpeg || jpeg.byteLength === 0) return null;
   return { windowId: frame.windowId, seq: frame.seq, jpeg };
+}
+
+function createTauriChannelCallback(
+  onMessage: (message: unknown) => void,
+  onEnd: () => void,
+): { readonly handle: (raw: unknown) => void; readonly dispose: () => void } {
+  let nextIndex = 0;
+  let endIndex: number | null = null;
+  let disposed = false;
+  const pending = new Map<number, unknown>();
+
+  const dispose = () => {
+    if (disposed) return;
+    disposed = true;
+    pending.clear();
+  };
+
+  const finish = () => {
+    dispose();
+    onEnd();
+  };
+
+  const drain = () => {
+    while (pending.has(nextIndex)) {
+      if (disposed) return;
+      const queued = pending.get(nextIndex);
+      pending.delete(nextIndex);
+      nextIndex += 1;
+      onMessage(queued);
+    }
+    if (!disposed && endIndex !== null && nextIndex >= endIndex) {
+      finish();
+    }
+  };
+
+  const handle = (raw: unknown) => {
+    if (disposed) return;
+    if (raw instanceof ArrayBuffer || ArrayBuffer.isView(raw)) {
+      onMessage(raw);
+      return;
+    }
+    if (raw && typeof raw === "object") {
+      const envelope = raw as {
+        readonly message?: unknown;
+        readonly index?: unknown;
+        readonly end?: unknown;
+      };
+      if (envelope.end === true && typeof envelope.index === "number") {
+        endIndex = envelope.index;
+        if (nextIndex >= endIndex) {
+          finish();
+        }
+        return;
+      }
+      if (typeof envelope.index === "number" && "message" in envelope) {
+        if (envelope.index < nextIndex) {
+          return;
+        }
+        if (envelope.index === nextIndex) {
+          nextIndex += 1;
+          onMessage(envelope.message);
+          drain();
+        } else {
+          pending.set(envelope.index, envelope.message);
+          if (pending.size > MAX_PENDING_CHANNEL_CHUNKS) {
+            let minIndex = Number.POSITIVE_INFINITY;
+            for (const key of pending.keys()) {
+              if (key < minIndex) minIndex = key;
+            }
+            if (Number.isFinite(minIndex)) {
+              nextIndex = minIndex;
+              drain();
+            }
+          }
+        }
+        return;
+      }
+    }
+    onMessage(raw);
+  };
+
+  return { handle, dispose };
 }
 
 export function parseBrowserOpenPanelRequest(payload: unknown): BrowserUseOpenPanelRequest | null {
@@ -198,6 +338,19 @@ export function createDefaultTauriAdapter(): TauriRuntimeAdapter {
         }
       };
     },
+    registerCallback: (callback: (payload: unknown) => void): TauriCallbackRegistration | null => {
+      const internals = typeof window !== "undefined" ? window.__TAURI_INTERNALS__ : undefined;
+      if (!internals?.transformCallback) {
+        return null;
+      }
+      const id = internals.transformCallback(callback, false);
+      return {
+        id,
+        unregister: () => {
+          internals.unregisterCallback?.(id);
+        },
+      };
+    },
   };
 }
 
@@ -211,7 +364,19 @@ export function createTauriDesktopBridge(
       ? boot.zoomFactor
       : 1;
   let cachedStorageSnapshot: SaintStorageSnapshot | null = boot.storageMigrationSnapshot ?? null;
-  let computerPreviewListenerCount = 0;
+  const computerPreviewListeners = new Set<{
+    readonly fn: (frame: DesktopComputerPreviewFrame) => void;
+  }>();
+  let activePreviewCleanup: (() => void) | null = null;
+
+  const dispatchComputerPreviewFrame = (raw: unknown) => {
+    if (computerPreviewListeners.size === 0) return;
+    const frame = parseComputerPreviewFrame(raw);
+    if (!frame) return;
+    for (const entry of Array.from(computerPreviewListeners)) {
+      entry.fn(frame);
+    }
+  };
 
   // Keep synchronous state updated when Rust broadcasts changes.
   adapter.listen("desktop:ws-url-changed", (payload) => {
@@ -295,21 +460,48 @@ export function createTauriDesktopBridge(
     },
     computerPreview: {
       onFrame: (listener) => {
-        const unlisten = adapter.listen("computerPreview.frame", (payload) => {
-          const frame = parseComputerPreviewFrame(payload);
-          if (frame) listener(frame);
-        });
-        computerPreviewListenerCount += 1;
-        if (computerPreviewListenerCount === 1) {
-          void adapter.invoke("desktop_computer_preview_subscribe").catch(() => {});
+        const entry = { fn: listener };
+        computerPreviewListeners.add(entry);
+        if (computerPreviewListeners.size === 1) {
+          let registration: TauriCallbackRegistration | null = null;
+          let channelCallback: {
+            readonly handle: (raw: unknown) => void;
+            readonly dispose: () => void;
+          } | null = null;
+          if (adapter.registerCallback) {
+            channelCallback = createTauriChannelCallback(dispatchComputerPreviewFrame, () => {
+              registration?.unregister();
+            });
+            registration = adapter.registerCallback(channelCallback.handle);
+          }
+          if (registration && channelCallback) {
+            const activeReg = registration;
+            const activeCb = channelCallback;
+            activePreviewCleanup = () => {
+              activeCb.dispose();
+              activeReg.unregister();
+            };
+            void adapter
+              .invoke("desktop_computer_preview_subscribe", {
+                channel: `__CHANNEL__:${activeReg.id}`,
+              })
+              .catch(() => {});
+          } else {
+            activePreviewCleanup = adapter.listen(
+              "computerPreview.frame",
+              dispatchComputerPreviewFrame,
+            );
+            void adapter.invoke("desktop_computer_preview_subscribe").catch(() => {});
+          }
         }
         let released = false;
         return () => {
           if (released) return;
           released = true;
-          unlisten();
-          computerPreviewListenerCount -= 1;
-          if (computerPreviewListenerCount === 0) {
+          computerPreviewListeners.delete(entry);
+          if (computerPreviewListeners.size === 0) {
+            activePreviewCleanup?.();
+            activePreviewCleanup = null;
             void adapter.invoke("desktop_computer_preview_unsubscribe").catch(() => {});
           }
         };

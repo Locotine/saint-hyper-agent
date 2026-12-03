@@ -6,10 +6,17 @@
 
 import type { ThreadId } from "@saint/contracts";
 import { create } from "zustand";
-import { createJSONStorage, persist } from "zustand/middleware";
+import { persist } from "zustand/middleware";
 
+import {
+  createDeferredPersistStorage,
+  createMemoryStorage,
+  flushStorageBeforePageHide,
+  type StateStorage,
+} from "./lib/storage";
 import { randomUUID } from "./lib/utils";
 import {
+  GITHUB_INBOX_DOCK_HOST_ID,
   type OpenPaneInput,
   type RightDockHostId,
   type RightDockPane,
@@ -27,6 +34,7 @@ import {
 } from "./rightDockStore.logic";
 
 const RIGHT_DOCK_STORAGE_KEY = "saint:right-dock-state:v1";
+export const MAX_RIGHT_DOCK_THREAD_STATES = 128;
 
 interface RightDockStore {
   dockStateByThreadId: Record<string, RightDockThreadState | undefined>;
@@ -61,6 +69,7 @@ interface RightDockStore {
   ) => void;
   setSidechatPaneThread: (hostId: RightDockHostId, threadId: ThreadId | null) => void;
   clearThreadDockState: (threadId: ThreadId) => void;
+  pruneThreadDockStates: (validThreadIds?: ReadonlySet<string>, maxEntries?: number) => void;
 }
 
 // Frozen shared snapshot: it is handed back from `selectRightDockState` for any
@@ -69,6 +78,50 @@ interface RightDockStore {
 const DEFAULT_RIGHT_DOCK_STATE = createDefaultRightDockState();
 Object.freeze(DEFAULT_RIGHT_DOCK_STATE);
 Object.freeze(DEFAULT_RIGHT_DOCK_STATE.panes);
+
+function trimRightDockRecord(
+  record: Record<string, RightDockThreadState | undefined>,
+  validThreadIds: ReadonlySet<string> | undefined,
+  maxEntries: number,
+): Record<string, RightDockThreadState | undefined> {
+  const keys = Object.keys(record);
+  const keptThreadKeys: string[] = [];
+  let hasGithubInbox = false;
+  let droppedAny = false;
+
+  for (const key of keys) {
+    const value = record[key];
+    if (value === undefined) {
+      droppedAny = true;
+      continue;
+    }
+    if (key === GITHUB_INBOX_DOCK_HOST_ID) {
+      hasGithubInbox = true;
+      continue;
+    }
+    if (validThreadIds && !validThreadIds.has(key)) {
+      droppedAny = true;
+      continue;
+    }
+    keptThreadKeys.push(key);
+  }
+
+  const normalizedMax = Math.max(0, maxEntries);
+  const overflow = keptThreadKeys.length - normalizedMax;
+  if (!droppedAny && overflow <= 0) {
+    return record;
+  }
+
+  const retainedKeys = overflow > 0 ? keptThreadKeys.slice(overflow) : keptThreadKeys;
+  const next: Record<string, RightDockThreadState | undefined> = {};
+  if (hasGithubInbox) {
+    next[GITHUB_INBOX_DOCK_HOST_ID] = record[GITHUB_INBOX_DOCK_HOST_ID];
+  }
+  for (const key of retainedKeys) {
+    next[key] = record[key];
+  }
+  return next;
+}
 
 function commit(
   set: (fn: (store: RightDockStore) => Partial<RightDockStore>) => void,
@@ -81,18 +134,34 @@ function commit(
     if (next === previous) {
       return {};
     }
+    // Re-insert `threadId` at the tail so key insertion order tracks LRU recency.
+    const nextRecord: Record<string, RightDockThreadState | undefined> = {
+      ...store.dockStateByThreadId,
+    };
+    delete nextRecord[threadId];
+    nextRecord[threadId] = next;
     return {
-      dockStateByThreadId: {
-        ...store.dockStateByThreadId,
-        [threadId]: next,
-      },
+      dockStateByThreadId: trimRightDockRecord(nextRecord, undefined, MAX_RIGHT_DOCK_THREAD_STATES),
     };
   });
 }
 
+const fallbackRightDockMemoryStorage: StateStorage = createMemoryStorage();
+const rightDockPersistStorage = createDeferredPersistStorage<
+  RightDockStore,
+  { dockStateByThreadId: Record<string, RightDockThreadState | undefined> }
+>({
+  getStorage: () =>
+    typeof localStorage !== "undefined" ? localStorage : fallbackRightDockMemoryStorage,
+  partialize: (state) => ({ dockStateByThreadId: state.dockStateByThreadId }),
+  debounceMs: 200,
+});
+
+flushStorageBeforePageHide(() => rightDockPersistStorage.flush());
+
 export const useRightDockStore = create<RightDockStore>()(
   persist(
-    (set) => ({
+    (set, get) => ({
       dockStateByThreadId: {},
       openPane: (threadId, input) =>
         commit(set, threadId, (state) =>
@@ -116,7 +185,10 @@ export const useRightDockStore = create<RightDockStore>()(
         commit(set, hostId, (state) =>
           setSidechatPaneThreadInState(state, { paneId: randomUUID(), threadId }),
         ),
-      clearThreadDockState: (threadId) =>
+      clearThreadDockState: (threadId) => {
+        if (!Object.hasOwn(get().dockStateByThreadId, threadId)) {
+          return;
+        }
         set((store) => {
           if (!Object.hasOwn(store.dockStateByThreadId, threadId)) {
             return {};
@@ -124,17 +196,30 @@ export const useRightDockStore = create<RightDockStore>()(
           const next = { ...store.dockStateByThreadId };
           delete next[threadId];
           return { dockStateByThreadId: next };
-        }),
+        });
+      },
+      pruneThreadDockStates: (validThreadIds, maxEntries = MAX_RIGHT_DOCK_THREAD_STATES) => {
+        const current = get().dockStateByThreadId;
+        const next = trimRightDockRecord(current, validThreadIds, maxEntries);
+        if (next === current) {
+          return;
+        }
+        set({ dockStateByThreadId: next });
+      },
     }),
     {
       name: RIGHT_DOCK_STORAGE_KEY,
-      storage: createJSONStorage(() => localStorage),
+      storage: rightDockPersistStorage,
       // Validate persisted panes on rehydrate so a stale/unknown pane kind from
       // an older app version can never crash the dock during render.
       merge: (persisted, current) => ({
         ...current,
-        dockStateByThreadId: sanitizeRightDockStateByThreadId(
-          (persisted as { dockStateByThreadId?: unknown } | undefined)?.dockStateByThreadId,
+        dockStateByThreadId: trimRightDockRecord(
+          sanitizeRightDockStateByThreadId(
+            (persisted as { dockStateByThreadId?: unknown } | undefined)?.dockStateByThreadId,
+          ),
+          undefined,
+          MAX_RIGHT_DOCK_THREAD_STATES,
         ),
       }),
     },

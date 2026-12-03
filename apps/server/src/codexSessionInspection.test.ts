@@ -395,3 +395,60 @@ it("suppresses a completed preparation invalidated by synchronous lifecycle prun
     ),
   );
 });
+
+it("coalesces concurrent auth revalidation reads sharing the same Codex home", async () => {
+  const { manager, context, sessions, threadId, authPath, auth } = fixture();
+  const threadIds = [
+    threadId,
+    ThreadId.makeUnsafe("shared-home-2"),
+    ThreadId.makeUnsafe("shared-home-3"),
+    ThreadId.makeUnsafe("shared-home-4"),
+  ];
+  for (const id of threadIds.slice(1)) {
+    sessions.set(id, { ...context, session: { ...context.session, threadId: id } });
+  }
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let realpathCalls = 0;
+  const realpath = fs.promises.realpath.bind(fs.promises);
+  vi.spyOn(fs.promises, "realpath").mockImplementation(async (file) => {
+    if (file === context.codexOptions.homePath) {
+      realpathCalls += 1;
+      await gate;
+    }
+    return realpath(file);
+  });
+
+  // Baseline: a single inspection reads the auth directory once (which may resolve realpath twice).
+  release();
+  await expect(manager.inspectSessionAsync(threadId)).resolves.toBeDefined();
+  const singleReadRealpathCalls = realpathCalls;
+  expect(singleReadRealpathCalls).toBeGreaterThan(0);
+
+  // Now gate four concurrent inspections on the same home and verify they coalesce into one read.
+  realpathCalls = 0;
+  let releaseConcurrent!: () => void;
+  const concurrentGate = new Promise<void>((resolve) => {
+    releaseConcurrent = resolve;
+  });
+  vi.mocked(fs.promises.realpath).mockImplementation(async (file) => {
+    if (file === context.codexOptions.homePath) {
+      realpathCalls += 1;
+      await concurrentGate;
+    }
+    return realpath(file);
+  });
+
+  const pending = Promise.all(threadIds.map((id) => manager.inspectSessionAsync(id)));
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  releaseConcurrent();
+  const results = await pending;
+  expect(results.every((result) => result !== undefined)).toBe(true);
+  expect(realpathCalls).toBe(singleReadRealpathCalls);
+
+  // Subsequent reads after settlement must not use a stale cached result.
+  fs.writeFileSync(authPath, auth("rotated-account", "new-token"));
+  await expect(manager.inspectSessionAsync(threadId)).rejects.toThrow("authentication changed");
+});

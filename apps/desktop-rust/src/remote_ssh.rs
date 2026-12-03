@@ -9,7 +9,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
@@ -194,8 +194,9 @@ pub struct RemoteSshManager {
     /// Closed with the host's tunnel.
     port_forwards: Mutex<PortForwards>,
     sessions: Mutex<HashMap<String, Session>>,
-    // ponytail: one connect at a time across hosts; per-host locks if parallel connects matter.
-    connect_lock: Mutex<()>,
+    /// Per-host serialization lock so connects/stops/reconnects for different hosts run
+    /// concurrently while operations on the same host remain strictly serialized.
+    connect_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     client_id: String,
     /// This desktop's own folder from before the default was shared (`<store>/clients/<id>`),
     /// when it had connected before. A host where it still holds data keeps using it.
@@ -228,7 +229,7 @@ impl RemoteSshManager {
             masters: Mutex::new(HashMap::new()),
             port_forwards: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
-            connect_lock: Mutex::new(()),
+            connect_locks: Mutex::new(HashMap::new()),
             client_id,
             legacy_root,
             default_roots: Mutex::new(HashMap::new()),
@@ -240,6 +241,29 @@ impl RemoteSshManager {
 
     pub fn subscribe_state_changes(&self) -> tokio::sync::broadcast::Receiver<()> {
         self.state_tx.subscribe()
+    }
+
+    fn connect_lock_for(&self, host: &str) -> Arc<Mutex<()>> {
+        let mut guard = self
+            .connect_locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Arc::clone(
+            guard
+                .entry(host.to_string())
+                .or_insert_with(|| Arc::new(Mutex::new(()))),
+        )
+    }
+
+    fn cleanup_unused_connect_lock(&self, host: &str) {
+        if let Ok(mut guard) = self.connect_locks.lock() {
+            if guard
+                .get(host)
+                .is_some_and(|lock| Arc::strong_count(lock) == 1)
+            {
+                guard.remove(host);
+            }
+        }
     }
 
     fn notify_state_change(&self) {
@@ -793,6 +817,8 @@ impl RemoteSshManager {
                     }
                 }
             }
+            self.cleanup_unused_connect_lock(prev);
+            cleanup_unused_control_master_lock(prev);
         }
 
         self.notify_state_change();
@@ -914,7 +940,8 @@ impl RemoteSshManager {
     ) -> Result<DesktopRemoteSshHostState, String> {
         let trimmed_host = input.host.trim().to_string();
         let generation = self.generation(&trimmed_host);
-        let _serial = self.connect_lock.lock().map_err(|e| e.to_string())?;
+        let host_lock = self.connect_lock_for(&trimmed_host);
+        let _serial = host_lock.lock().map_err(|e| e.to_string())?;
         // Stopped or disconnected while this connect waited for the previous one: abort BEFORE
         // persisting `auto_connect: true` via `upsert_saved_entry`.
         if self.generation(&trimmed_host) != generation {
@@ -1583,12 +1610,13 @@ impl RemoteSshManager {
             return;
         };
         let path_option = format!("ControlPath={path}");
-        // Two connects racing here would both start a master; the loser cannot bind the
-        // socket and lingers as a plain connection (see remove_stale_control_socket).
-        let _guard = CONTROL_MASTER_LOCK
+        // Two connects racing on the same host would both start a master; the loser cannot bind
+        // the socket and lingers as a plain connection (see remove_stale_control_socket).
+        let host = entry.host.as_str();
+        let master_lock = control_master_lock_for(host);
+        let _guard = master_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let host = entry.host.as_str();
         let answers = || self.control_request(entry, &["-O", "check"]);
         if self.master_alive(host) {
             if answers() {
@@ -2121,8 +2149,8 @@ impl RemoteSshManager {
         }
         // A connect already past its last check may still be starting the server; wait for it
         // (disconnect above made it give up at its next step) so the stop runs last.
-        let result = self
-            .connect_lock
+        let host_lock = self.connect_lock_for(&host);
+        let result = host_lock
             .lock()
             .map_err(|e| e.to_string())
             .and_then(|_serial| self.run_stop(&merged, &remote_root));
@@ -2295,7 +2323,8 @@ impl RemoteSshManager {
             while Instant::now() < wake && self.still_reconnecting(host) {
                 std::thread::sleep(Duration::from_millis(200));
             }
-            let Ok(_serial) = self.connect_lock.lock() else {
+            let host_lock = self.connect_lock_for(host);
+            let Ok(_serial) = host_lock.lock() else {
                 break;
             };
             if self.generation(host) != generation {
@@ -2447,6 +2476,8 @@ impl RemoteSshManager {
         if let Ok(mut sessions) = self.sessions.lock() {
             sessions.remove(trimmed);
         }
+        self.cleanup_unused_connect_lock(trimmed);
+        cleanup_unused_control_master_lock(trimmed);
         self.notify_state_change();
     }
 
@@ -2917,8 +2948,32 @@ impl Drop for RemoteSshManager {
     }
 }
 
-/// Serializes `ensure_control_master` so concurrent connects never start two masters.
-static CONTROL_MASTER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// Per-host `ensure_control_master` serialization locks so concurrent connects to different
+/// hosts never block each other while same-host races never start two masters.
+static CONTROL_MASTER_LOCKS: OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock::new();
+
+fn control_master_lock_for(host: &str) -> Arc<Mutex<()>> {
+    let map = CONTROL_MASTER_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    Arc::clone(
+        guard
+            .entry(host.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(()))),
+    )
+}
+
+fn cleanup_unused_control_master_lock(host: &str) {
+    if let Some(map) = CONTROL_MASTER_LOCKS.get() {
+        if let Ok(mut guard) = map.lock() {
+            if guard
+                .get(host)
+                .is_some_and(|lock| Arc::strong_count(lock) == 1)
+            {
+                guard.remove(host);
+            }
+        }
+    }
+}
 
 /// A control socket Saint may delete: inside its own `ssh` state directory, never elsewhere
 /// (a user's `~/.ssh` ControlPath belongs to them).
@@ -3425,6 +3480,85 @@ mod tests {
         let state = manager.set_phase("devbox", "hk-devbox", ".saint", "reconnecting", None);
         assert_eq!(state.phase, "reconnecting");
         assert!(!state.auto_reconnect_suppressed);
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn per_host_connect_and_control_master_locks_run_concurrently_across_hosts_and_serialize_same_host() {
+        use std::sync::Barrier;
+
+        let temp_dir = std::env::temp_dir().join(format!(
+            "saint-remote-ssh-per-host-locks-{}",
+            Uuid::new_v4().simple()
+        ));
+        let paths = SaintPaths::from_base_dir(temp_dir.clone());
+        let manager = Arc::new(RemoteSshManager::new(paths));
+
+        // 1. Different hosts acquire connect locks and control master locks concurrently
+        //    without deadlocking on a barrier held while both locks are locked.
+        let barrier = Arc::new(Barrier::new(2));
+        let m1 = Arc::clone(&manager);
+        let b1 = Arc::clone(&barrier);
+        let t1 = std::thread::spawn(move || {
+            let connect = m1.connect_lock_for("host-alpha");
+            let master = control_master_lock_for("host-alpha");
+            let _c_guard = connect.lock().unwrap();
+            let _m_guard = master.lock().unwrap();
+            b1.wait();
+        });
+        let m2 = Arc::clone(&manager);
+        let b2 = Arc::clone(&barrier);
+        let t2 = std::thread::spawn(move || {
+            let connect = m2.connect_lock_for("host-beta");
+            let master = control_master_lock_for("host-beta");
+            let _c_guard = connect.lock().unwrap();
+            let _m_guard = master.lock().unwrap();
+            b2.wait();
+        });
+        t1.join().unwrap();
+        t2.join().unwrap();
+
+        // 2. Same host serializes cleanly: second acquirer observes try_lock failure while held.
+        let same_a = manager.connect_lock_for("host-alpha");
+        let same_b = manager.connect_lock_for("host-alpha");
+        let guard = same_a.lock().unwrap();
+        assert!(same_b.try_lock().is_err(), "same-host connect lock must serialize");
+        drop(guard);
+        assert!(same_b.try_lock().is_ok());
+
+        let cm_a = control_master_lock_for("host-alpha");
+        let cm_b = control_master_lock_for("host-alpha");
+        let cm_guard = cm_a.lock().unwrap();
+        assert!(cm_b.try_lock().is_err(), "same-host control master lock must serialize");
+        drop(cm_guard);
+        drop(cm_a);
+        drop(cm_b);
+        drop(same_a);
+        drop(same_b);
+
+        // 3. forget_host cleans up unused lock map entries; update_host cleans up old name on rename.
+        manager.forget_host("host-alpha");
+        assert!(!manager.connect_locks.lock().unwrap().contains_key("host-alpha"));
+
+        let _ = manager.connect_lock_for("host-beta");
+        manager
+            .update_host(DesktopRemoteSshUpdateHostInput {
+                previous_host: Some("host-beta".to_string()),
+                target: DesktopRemoteSshSavedHost {
+                    host: "host-gamma".to_string(),
+                    remote_root: None,
+                    host_key: None,
+                    auto_connect: None,
+                    label: None,
+                    user: None,
+                    port: None,
+                    identity_file: None,
+                },
+            })
+            .unwrap();
+        assert!(!manager.connect_locks.lock().unwrap().contains_key("host-beta"));
+
+        cleanup_unused_control_master_lock("host-gamma");
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

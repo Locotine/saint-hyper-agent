@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
 import { ThreadId } from "@saint/contracts";
+import { MAX_RIGHT_DOCK_THREAD_STATES, useRightDockStore } from "./rightDockStore";
 
 import {
+  GITHUB_INBOX_DOCK_HOST_ID,
   closePaneInState,
   createDefaultRightDockState,
   findMissingSidechatPaneIds,
@@ -470,5 +472,28 @@ describe("terminal panes", () => {
     });
     expect(state.panes.map((pane) => pane.id)).toEqual(["terminal-a", "terminal-b", "terminal-c"]);
     expect(state.activePaneId).toBe("terminal-b");
+  });
+});
+
+describe("useRightDockStore pruning and LRU bounds", () => {
+  it("prunes stale threads and bounds LRU size without ever dropping the GitHub inbox dock", () => {
+    useRightDockStore.setState({ dockStateByThreadId: {} });
+    const store = useRightDockStore.getState();
+    store.setDockOpen(GITHUB_INBOX_DOCK_HOST_ID, true);
+
+    for (let index = 0; index < MAX_RIGHT_DOCK_THREAD_STATES + 4; index += 1) {
+      store.setDockOpen(ThreadId.makeUnsafe(`dock-thread-${index}`), true);
+    }
+
+    const afterCap = useRightDockStore.getState().dockStateByThreadId;
+    expect(afterCap[GITHUB_INBOX_DOCK_HOST_ID]?.open).toBe(true);
+    expect(afterCap["dock-thread-0"]).toBeUndefined();
+    expect(Object.keys(afterCap)).toHaveLength(MAX_RIGHT_DOCK_THREAD_STATES + 1);
+
+    const keep = ThreadId.makeUnsafe(`dock-thread-${MAX_RIGHT_DOCK_THREAD_STATES + 3}`);
+    store.pruneThreadDockStates(new Set([keep]));
+    expect(Object.keys(useRightDockStore.getState().dockStateByThreadId).toSorted()).toEqual(
+      [GITHUB_INBOX_DOCK_HOST_ID, keep].toSorted(),
+    );
   });
 });

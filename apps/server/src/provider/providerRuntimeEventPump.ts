@@ -8,7 +8,7 @@
  * @module providerRuntimeEventPump
  */
 import type { ProviderKind, ProviderRuntimeEvent, ThreadId } from "@saint/contracts";
-import { Cause, Effect, Stream } from "effect";
+import { Cause, Clock, Effect, Stream } from "effect";
 import * as Semaphore from "effect/Semaphore";
 
 import type {
@@ -16,6 +16,8 @@ import type {
   ProviderRuntimeEventPumpStatus,
 } from "./Services/ProviderService.ts";
 import {
+  assistantTextBatchKey,
+  type BatchableTextRuntimeEvent,
   compatibleAssistantText,
   isBatchableAssistantText,
   PROVIDER_RUNTIME_TEXT_BATCH_MAX_BYTES,
@@ -296,91 +298,174 @@ export function runProviderRuntimeEventPump<R>(
     return Effect.scoped(
       Effect.gen(function* () {
         const lock = yield* Semaphore.make(1);
-        let pending: Extract<ProviderRuntimeEvent, { readonly type: "content.delta" }> | undefined;
-        let pendingBytes = 0;
-        let pendingCount = 0;
+        interface PendingTextBatch {
+          readonly key: string;
+          readonly threadId: ThreadId;
+          event: BatchableTextRuntimeEvent;
+          bytes: number;
+          count: number;
+          readonly deadlineMs: number;
+        }
+        const pendingByKey = new Map<string, PendingTextBatch>();
         let timerGeneration = 0;
+        let timerRunning = false;
+        let timerScheduledDeadlineMs: number | undefined;
 
         // Called under the lock. The exact envelope stays pending across uncertain
         // commits; retry never consumes new input or changes its identity/content.
-        const flush = Effect.suspend(() => {
-          const current = pending;
-          if (current === undefined) return Effect.void;
-          return processEventReliably(current).pipe(
-            Effect.tap(() =>
-              Effect.sync(() => {
-                pending = undefined;
-                pendingBytes = 0;
-                pendingCount = 0;
-                timerGeneration += 1;
-              }),
-            ),
-          );
-        });
-        options.onTextBatchFlusher?.((threadId) =>
-          lock.withPermits(1)(
-            Effect.suspend(() =>
-              threadId === undefined || pending?.threadId === threadId ? flush : Effect.void,
-            ),
-          ),
-        );
+        const flushKey = (key: string): Effect.Effect<void, never, R> =>
+          Effect.suspend(() => {
+            const current = pendingByKey.get(key);
+            if (current === undefined) return Effect.void;
+            return processEventReliably(current.event).pipe(
+              Effect.tap(() =>
+                Effect.sync(() => {
+                  if (pendingByKey.get(key) === current) {
+                    pendingByKey.delete(key);
+                  }
+                }),
+              ),
+            );
+          });
+
+        const flushThread = (threadId?: ThreadId): Effect.Effect<void, never, R> =>
+          Effect.gen(function* () {
+            const keys: string[] = [];
+            for (const [key, entry] of pendingByKey) {
+              if (threadId === undefined || entry.threadId === threadId) {
+                keys.push(key);
+              }
+            }
+            for (const key of keys) {
+              yield* flushKey(key);
+            }
+          });
+
+        const runTimer = (
+          generation: number,
+          initialDelayMs: number,
+        ): Effect.Effect<void, never, R> =>
+          Effect.gen(function* () {
+            let delayMs = initialDelayMs;
+            while (true) {
+              yield* Effect.sleep(delayMs);
+              const nextDelay = yield* lock.withPermits(1)(
+                Effect.gen(function* () {
+                  if (timerGeneration !== generation) {
+                    return null;
+                  }
+                  const nowMs = yield* Clock.currentTimeMillis;
+                  const dueKeys: string[] = [];
+                  for (const [key, entry] of pendingByKey) {
+                    if (entry.deadlineMs <= nowMs) {
+                      dueKeys.push(key);
+                    }
+                  }
+                  for (const key of dueKeys) {
+                    yield* flushKey(key);
+                  }
+                  let earliest: number | undefined;
+                  for (const entry of pendingByKey.values()) {
+                    if (earliest === undefined || entry.deadlineMs < earliest) {
+                      earliest = entry.deadlineMs;
+                    }
+                  }
+                  if (earliest === undefined) {
+                    timerRunning = false;
+                    timerScheduledDeadlineMs = undefined;
+                    return null;
+                  }
+                  const afterFlushNow = yield* Clock.currentTimeMillis;
+                  timerScheduledDeadlineMs = earliest;
+                  return Math.max(0, earliest - afterFlushNow);
+                }),
+              );
+              if (nextDelay === null) {
+                return;
+              }
+              delayMs = nextDelay;
+            }
+          });
+
+        const ensureTimerScheduled = (nowMs: number, deadlineMs: number) =>
+          Effect.gen(function* () {
+            if (
+              timerRunning &&
+              timerScheduledDeadlineMs !== undefined &&
+              timerScheduledDeadlineMs <= deadlineMs
+            ) {
+              return;
+            }
+            const generation = ++timerGeneration;
+            timerRunning = true;
+            timerScheduledDeadlineMs = deadlineMs;
+            yield* runTimer(generation, Math.max(0, deadlineMs - nowMs)).pipe(Effect.forkScoped);
+          });
+
+        options.onTextBatchFlusher?.((threadId) => lock.withPermits(1)(flushThread(threadId)));
+
         const accept = (event: ProviderRuntimeEvent) =>
           Effect.uninterruptible(
             lock.withPermits(1)(
               Effect.gen(function* () {
-                const bytes =
-                  event.type === "content.delta" ? Buffer.byteLength(event.payload.delta) : 0;
+                if (!isBatchableAssistantText(event)) {
+                  yield* flushThread(event.threadId);
+                  yield* processEventReliably(event);
+                  return;
+                }
+                const bytes = Buffer.byteLength(event.payload.delta);
+                const key = assistantTextBatchKey(event);
+                const existing = pendingByKey.get(key);
                 if (
-                  pending !== undefined &&
-                  compatibleAssistantText(pending, event) &&
-                  pendingBytes + bytes <= PROVIDER_RUNTIME_TEXT_BATCH_MAX_BYTES &&
-                  pendingCount < PROVIDER_RUNTIME_TEXT_BATCH_MAX_EVENTS
+                  existing !== undefined &&
+                  compatibleAssistantText(existing.event, event) &&
+                  existing.bytes + bytes <= PROVIDER_RUNTIME_TEXT_BATCH_MAX_BYTES &&
+                  existing.count < PROVIDER_RUNTIME_TEXT_BATCH_MAX_EVENTS
                 ) {
-                  pending = {
-                    ...pending,
+                  existing.event = {
+                    ...existing.event,
                     payload: {
-                      ...pending.payload,
-                      delta: pending.payload.delta + event.payload.delta,
+                      ...existing.event.payload,
+                      delta: existing.event.payload.delta + event.payload.delta,
                     },
                   };
-                  pendingBytes += bytes;
-                  pendingCount += 1;
+                  existing.bytes += bytes;
+                  existing.count += 1;
                 } else {
-                  yield* flush;
-                  if (
-                    !isBatchableAssistantText(event) ||
-                    bytes >= PROVIDER_RUNTIME_TEXT_BATCH_MAX_BYTES
-                  ) {
+                  if (existing !== undefined) {
+                    yield* flushKey(key);
+                  }
+                  if (bytes >= PROVIDER_RUNTIME_TEXT_BATCH_MAX_BYTES) {
                     yield* processEventReliably(event);
                     return;
                   }
-                  pending = event;
-                  pendingBytes = bytes;
-                  pendingCount = 1;
-                  const generation = ++timerGeneration;
-                  yield* Effect.sleep(PROVIDER_RUNTIME_TEXT_BATCH_WINDOW_MS).pipe(
-                    Effect.andThen(
-                      lock.withPermits(1)(
-                        Effect.suspend(() =>
-                          timerGeneration === generation ? flush : Effect.void,
-                        ),
-                      ),
-                    ),
-                    Effect.forkScoped,
-                  );
+                  const nowMs = yield* Clock.currentTimeMillis;
+                  const deadlineMs = nowMs + PROVIDER_RUNTIME_TEXT_BATCH_WINDOW_MS;
+                  pendingByKey.set(key, {
+                    key,
+                    threadId: event.threadId,
+                    event,
+                    bytes,
+                    count: 1,
+                    deadlineMs,
+                  });
+                  yield* ensureTimerScheduled(nowMs, deadlineMs);
                 }
+                const updated = pendingByKey.get(key);
                 if (
-                  pendingBytes >= PROVIDER_RUNTIME_TEXT_BATCH_MAX_BYTES ||
-                  pendingCount >= PROVIDER_RUNTIME_TEXT_BATCH_MAX_EVENTS
-                )
-                  yield* flush;
+                  updated !== undefined &&
+                  (updated.bytes >= PROVIDER_RUNTIME_TEXT_BATCH_MAX_BYTES ||
+                    updated.count >= PROVIDER_RUNTIME_TEXT_BATCH_MAX_EVENTS)
+                ) {
+                  yield* flushKey(key);
+                }
               }),
             ),
           );
         // End, defect, and graceful scope interruption settle every admitted delta
         // before subscription restart or producer shutdown. Controls flush inline.
         yield* Stream.runForEach(options.stream, accept).pipe(
-          Effect.ensuring(lock.withPermits(1)(flush)),
+          Effect.ensuring(lock.withPermits(1)(flushThread(undefined))),
           Effect.ensuring(Effect.sync(() => options.onTextBatchFlusher?.(undefined))),
         );
       }),

@@ -19,7 +19,7 @@ mod window_state;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use tauri::{Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
+use tauri::{Manager, State, WebviewUrl, WebviewWindowBuilder};
 
 use crate::appsnap::{
     DesktopAppSnapShortcutAvailability, DesktopAppSnapShortcutUpdateResult, DesktopAppSnapState,
@@ -56,7 +56,7 @@ use crate::window_state::{
     physical_to_logical_bounds, read_custom_title_bar_preference, read_desktop_window_state,
     read_saint_storage_snapshot, resolve_desktop_custom_title_bar_state,
     resolve_reported_menu_accelerators, resolve_visible_window_bounds, resolve_window_translucency,
-    supports_custom_title_bar, write_custom_title_bar_preference, write_desktop_window_state,
+    supports_custom_title_bar, write_custom_title_bar_preference,
     AgentCursorStylePreference, ContextMenuPosition, DesktopContextMenuItem,
     DesktopCustomTitleBarState, DesktopMenuAccelerators, DesktopMenuShortcuts,
     DesktopQuitConfirmationRequest, DesktopQuitConfirmationResponse, DesktopWindowBounds,
@@ -308,6 +308,7 @@ fn install_linux_web_process_recovery(
 }
 
 fn cleanup_all_managed_resources(state: &DesktopSharedState) {
+    let _ = state.window_state_persister.flush_sync();
     state.backend.begin_shutdown();
     state.pty_host.kill_all_sync();
     state.lan_relay.stop_sync();
@@ -316,25 +317,67 @@ fn cleanup_all_managed_resources(state: &DesktopSharedState) {
     state.browser.stop_rpc_pipe_server();
 }
 
-pub fn emit_window_event<T: serde::Serialize>(
+#[derive(serde::Serialize)]
+struct BridgeEventEnvelope<'a, T: serde::Serialize + ?Sized> {
+    event: &'a str,
+    payload: &'a T,
+}
+
+fn format_bridge_event_dispatch_js<T: serde::Serialize + ?Sized>(
+    event: &str,
+    payload: &T,
+) -> Option<String> {
+    const PREFIX: &str = "window.dispatchEvent(new CustomEvent(\"saint:tauri-event\", { detail: ";
+    const SUFFIX: &str = " }));";
+    let mut js = Vec::with_capacity(PREFIX.len() + event.len() + 64 + SUFFIX.len());
+    js.extend_from_slice(PREFIX.as_bytes());
+    serde_json::to_writer(&mut js, &BridgeEventEnvelope { event, payload }).ok()?;
+    js.extend_from_slice(SUFFIX.as_bytes());
+    String::from_utf8(js).ok()
+}
+
+fn record_window_state_if_changed(
+    last_emitted: &std::sync::Mutex<Option<DesktopWindowState>>,
+    next: DesktopWindowState,
+) -> bool {
+    last_emitted
+        .lock()
+        .map(|mut guard| {
+            if *guard == Some(next) {
+                false
+            } else {
+                *guard = Some(next);
+                true
+            }
+        })
+        .unwrap_or(true)
+}
+
+fn emit_window_state_if_changed(
+    state: &DesktopSharedState,
+    window: &tauri::Webview,
+    next: DesktopWindowState,
+) -> bool {
+    if record_window_state_if_changed(&state.last_emitted_window_state, next) {
+        emit_window_event(window, "desktop:window-state", &next);
+        true
+    } else {
+        false
+    }
+}
+
+pub fn emit_window_event<T: serde::Serialize + ?Sized>(
     window: &tauri::Webview,
     event: &str,
     payload: &T,
 ) {
-    let _ = window.emit(event, payload);
-    if let Ok(detail_json) = serde_json::to_string(&serde_json::json!({
-        "event": event,
-        "payload": payload,
-    })) {
-        let js = format!(
-            "window.dispatchEvent(new CustomEvent(\"saint:tauri-event\", {{ detail: {detail_json} }}));"
-        );
+    if let Some(js) = format_bridge_event_dispatch_js(event, payload) {
         let _ = window.eval(&js);
     }
 }
 
 #[cfg(test)]
-pub fn emit_app_event<T: serde::Serialize>(
+pub fn emit_app_event<T: serde::Serialize + ?Sized>(
     _app: &tauri::AppHandle,
     _event: &str,
     _payload: &T,
@@ -342,20 +385,13 @@ pub fn emit_app_event<T: serde::Serialize>(
 }
 
 #[cfg(not(test))]
-pub fn emit_app_event<T: serde::Serialize>(
+pub fn emit_app_event<T: serde::Serialize + ?Sized>(
     app: &tauri::AppHandle,
     event: &str,
     payload: &T,
 ) {
-    let _ = app.emit(event, payload);
     if let Some(window) = app.get_webview_window("main") {
-        if let Ok(detail_json) = serde_json::to_string(&serde_json::json!({
-            "event": event,
-            "payload": payload,
-        })) {
-            let js = format!(
-                "window.dispatchEvent(new CustomEvent(\"saint:tauri-event\", {{ detail: {detail_json} }}));"
-            );
+        if let Some(js) = format_bridge_event_dispatch_js(event, payload) {
             let _ = window.eval(&js);
         }
     }
@@ -1267,6 +1303,7 @@ fn desktop_window_minimize(webview: tauri::Webview) -> Result<(), String> {
 #[tauri::command]
 fn desktop_window_toggle_maximize(
     webview: tauri::Webview,
+    state: State<'_, Arc<DesktopSharedState>>,
 ) -> Result<DesktopWindowState, String> {
     let window = webview.window();
     let is_max = window.is_maximized().unwrap_or(false);
@@ -1275,12 +1312,12 @@ fn desktop_window_toggle_maximize(
     } else {
         window.maximize().map_err(|e| e.to_string())?;
     }
-    let state = DesktopWindowState {
+    let win_state = DesktopWindowState {
         is_maximized: window.is_maximized().unwrap_or(false),
         is_fullscreen: window.is_fullscreen().unwrap_or(false),
     };
-    emit_window_event(&webview, "desktop:window-state", &state);
-    Ok(state)
+    emit_window_state_if_changed(&state, &webview, win_state);
+    Ok(win_state)
 }
 
 #[tauri::command]
@@ -1333,8 +1370,13 @@ fn desktop_custom_title_bar_relaunch(
 }
 
 #[tauri::command]
-fn desktop_computer_preview_subscribe(state: State<'_, Arc<DesktopSharedState>>) {
-    state.cua_host.subscribe_preview();
+fn desktop_computer_preview_subscribe(
+    webview: tauri::Webview,
+    state: State<'_, Arc<DesktopSharedState>>,
+    channel: Option<tauri::ipc::JavaScriptChannelId>,
+) {
+    let resolved_channel = channel.map(|id| id.channel_on(webview));
+    state.cua_host.subscribe_preview(resolved_channel);
 }
 
 #[tauri::command]
@@ -2632,7 +2674,9 @@ pub fn run() {
                 state.current_ws_url()
             );
 
-            let window_state_path = state.paths.window_state_path.clone();
+            if let Some(ref persisted) = saved_window {
+                state.window_state_persister.seed_persisted(persisted.clone());
+            }
             let window_for_events = window.clone();
             let state_for_window = Arc::clone(&state);
             let app_for_window = app_handle.clone();
@@ -2711,7 +2755,11 @@ pub fn run() {
                         is_maximized: window_for_events.is_maximized().unwrap_or(false),
                         is_fullscreen: window_for_events.is_fullscreen().unwrap_or(false),
                     };
-                    emit_window_event(window_for_events.as_ref(), "desktop:window-state", &win_state);
+                    emit_window_state_if_changed(
+                        &state_for_window,
+                        window_for_events.as_ref(),
+                        win_state,
+                    );
                 }
                 if matches!(
                     event,
@@ -2752,8 +2800,11 @@ pub fn run() {
                                 bounds,
                                 is_maximized,
                             };
-                            let _ = write_desktop_window_state(&window_state_path, &persisted);
+                            state_for_window.window_state_persister.schedule(persisted);
                         }
+                    }
+                    if matches!(event, tauri::WindowEvent::CloseRequested { .. }) {
+                        let _ = state_for_window.window_state_persister.flush_sync();
                     }
                 }
             });
@@ -3058,5 +3109,45 @@ mod linux_webkit_stability_tests {
             ),
             WebProcessTerminationKind::Crashed
         );
+    }
+}
+
+#[cfg(test)]
+mod event_bridge_tests {
+    use super::{format_bridge_event_dispatch_js, record_window_state_if_changed};
+    use crate::window_state::DesktopWindowState;
+    use std::sync::Mutex;
+
+    #[test]
+    fn formats_bridge_event_dispatch_js_in_single_pass() {
+        let payload = DesktopWindowState {
+            is_maximized: true,
+            is_fullscreen: false,
+        };
+        let js = format_bridge_event_dispatch_js("desktop:window-state", &payload)
+            .expect("should serialize bridge event JS");
+        assert_eq!(
+            js,
+            "window.dispatchEvent(new CustomEvent(\"saint:tauri-event\", { detail: {\"event\":\"desktop:window-state\",\"payload\":{\"isMaximized\":true,\"isFullscreen\":false}} }));"
+        );
+    }
+
+    #[test]
+    fn deduplicates_identical_desktop_window_states() {
+        let slot = Mutex::new(None);
+        let normal = DesktopWindowState {
+            is_maximized: false,
+            is_fullscreen: false,
+        };
+        let maximized = DesktopWindowState {
+            is_maximized: true,
+            is_fullscreen: false,
+        };
+
+        assert!(record_window_state_if_changed(&slot, normal));
+        assert!(!record_window_state_if_changed(&slot, normal));
+        assert!(record_window_state_if_changed(&slot, maximized));
+        assert!(!record_window_state_if_changed(&slot, maximized));
+        assert!(record_window_state_if_changed(&slot, normal));
     }
 }

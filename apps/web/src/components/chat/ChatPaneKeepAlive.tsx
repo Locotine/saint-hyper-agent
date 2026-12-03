@@ -5,9 +5,10 @@
 // Layer: Chat surface primitive
 // Exports: ChatPaneKeepAliveProvider, KeptChatPane, ChatPaneBody
 
-import { LOCAL_HOST_ID } from "@saint/shared/hostId";
+import { LOCAL_HOST_ID, type HostId } from "@saint/shared/hostId";
 import {
   createContext,
+  isValidElement,
   useContext,
   useEffect,
   useLayoutEffect,
@@ -34,6 +35,9 @@ interface KeptPane {
   slotKey: string;
   threadId: string | null;
   host: HTMLDivElement;
+  hostId: HostId;
+  hasContent: boolean;
+  rawChildren: ReactNode;
   content: ReactNode;
   listeners: Set<() => void>;
   orphanTimer: number | null;
@@ -97,6 +101,108 @@ function moveInto(parent: HTMLElement, node: HTMLElement) {
   parent.append(node);
 }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== "object" || value === null || isValidElement(value)) {
+    return false;
+  }
+  const prototype = Object.getPrototypeOf(value);
+  return prototype === Object.prototype || prototype === null;
+}
+
+function shallowPlainObjectsEqual(
+  left: Record<string, unknown>,
+  right: Record<string, unknown>,
+): boolean {
+  const leftKeys = Object.keys(left);
+  const rightKeys = Object.keys(right);
+  if (leftKeys.length !== rightKeys.length) {
+    return false;
+  }
+  for (let index = 0; index < leftKeys.length; index += 1) {
+    const key = leftKeys[index]!;
+    if (!Object.hasOwn(right, key) || !Object.is(left[key], right[key])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Conservative equivalence check for React nodes passed into `KeptChatPane`:
+ * skips redundant synchronous portal commits when a surface re-renders with
+ * fresh JSX wrappers (`<ChatPaneBody>` + inline `dropOverlay`/`inset` objects)
+ * whose props and callbacks are identical, while never suppressing genuine updates.
+ */
+export function areKeptPaneNodesEquivalent(
+  left: ReactNode,
+  right: ReactNode,
+  maxDepth = 4,
+): boolean {
+  if (Object.is(left, right)) {
+    return true;
+  }
+  if (maxDepth <= 0 || left == null || right == null) {
+    return false;
+  }
+  if (Array.isArray(left) || Array.isArray(right)) {
+    if (!Array.isArray(left) || !Array.isArray(right) || left.length !== right.length) {
+      return false;
+    }
+    for (let index = 0; index < left.length; index += 1) {
+      if (!areKeptPaneNodesEquivalent(left[index], right[index], maxDepth - 1)) {
+        return false;
+      }
+    }
+    return true;
+  }
+  if (!isValidElement(left) || !isValidElement(right)) {
+    return false;
+  }
+  if (left.type !== right.type || left.key !== right.key) {
+    return false;
+  }
+  const leftProps = left.props as Record<string, unknown>;
+  const rightProps = right.props as Record<string, unknown>;
+  const leftKeys = Object.keys(leftProps);
+  const rightKeys = Object.keys(rightProps);
+  if (leftKeys.length !== rightKeys.length) {
+    return false;
+  }
+  for (let index = 0; index < leftKeys.length; index += 1) {
+    const key = leftKeys[index]!;
+    if (!Object.hasOwn(rightProps, key)) {
+      return false;
+    }
+    const leftValue = leftProps[key];
+    const rightValue = rightProps[key];
+    if (Object.is(leftValue, rightValue)) {
+      continue;
+    }
+    if (key === "children") {
+      if (
+        !areKeptPaneNodesEquivalent(leftValue as ReactNode, rightValue as ReactNode, maxDepth - 1)
+      ) {
+        return false;
+      }
+      continue;
+    }
+    if (isValidElement(leftValue) && isValidElement(rightValue)) {
+      if (!areKeptPaneNodesEquivalent(leftValue, rightValue, maxDepth - 1)) {
+        return false;
+      }
+      continue;
+    }
+    if (isPlainObject(leftValue) && isPlainObject(rightValue)) {
+      if (!shallowPlainObjectsEqual(leftValue, rightValue)) {
+        return false;
+      }
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
+
 function KeptPaneContent({ pane }: { pane: KeptPane }) {
   return useSyncExternalStore(
     (listener) => {
@@ -150,6 +256,9 @@ export function ChatPaneKeepAliveProvider({ children }: { children: ReactNode })
           slotKey,
           threadId,
           host,
+          hostId: LOCAL_HOST_ID,
+          hasContent: false,
+          rawChildren: null,
           content: null,
           listeners: new Set(),
           orphanTimer: null,
@@ -314,7 +423,8 @@ export function KeptChatPane({
     };
   }, [keepAlive, slotKey]);
 
-  // Every render: hand the latest children to the pane, which re-renders them in its host.
+  // Hand the latest children to the pane only when content or host actually changed,
+  // avoiding redundant synchronous portal commits on unrelated surface re-renders.
   useLayoutEffect(() => {
     threadIdRef.current = threadId;
     const pane = paneRef.current;
@@ -322,12 +432,22 @@ export function KeptChatPane({
       return;
     }
     pane.threadId = threadId;
+    if (
+      pane.hasContent &&
+      pane.hostId === hostId &&
+      areKeptPaneNodesEquivalent(pane.rawChildren, children)
+    ) {
+      return;
+    }
+    pane.hasContent = true;
+    pane.hostId = hostId;
+    pane.rawChildren = children;
     pane.content =
       hostId === LOCAL_HOST_ID ? children : <HostScope hostId={hostId}>{children}</HostScope>;
     for (const listener of pane.listeners) {
       listener();
     }
-  });
+  }, [children, hostId, keepAlive, slotKey, threadId]);
 
   if (!keepAlive) {
     return <>{children}</>;

@@ -1300,6 +1300,66 @@ describe("collectInputNeededThreadCandidates", () => {
       ).map((candidate) => candidate.requestId),
     ).toEqual([ApprovalRequestId.makeUnsafe("retryable-input")]);
   });
+
+  it("ignores non-interaction activity appends without suppressing later interaction requests", () => {
+    const existingToolActivity = {
+      id: "act-tool-1" as never,
+      tone: "tool" as const,
+      kind: "tool.started",
+      summary: "Running command",
+      payload: {},
+      turnId: TurnId.makeUnsafe("turn-1"),
+      createdAt: "2026-04-05T10:00:01.000Z",
+    };
+    const appendedToolActivity = {
+      id: "act-tool-2" as never,
+      tone: "tool" as const,
+      kind: "tool.completed",
+      summary: "Finished command",
+      payload: {},
+      turnId: TurnId.makeUnsafe("turn-1"),
+      createdAt: "2026-04-05T10:00:02.000Z",
+    };
+    const approvalActivity = {
+      id: "act-approval-1" as never,
+      tone: "approval" as const,
+      kind: "approval.requested",
+      summary: "Approval requested",
+      payload: {
+        requestId: "approval-after-tools",
+        requestKind: "command",
+      },
+      turnId: TurnId.makeUnsafe("turn-1"),
+      createdAt: "2026-04-05T10:00:03.000Z",
+    };
+
+    const previous = makeThread({
+      activities: [existingToolActivity],
+      latestTurn: {
+        turnId: TurnId.makeUnsafe("turn-1"),
+        state: "running",
+        requestedAt: "2026-04-05T10:00:00.000Z",
+        startedAt: "2026-04-05T10:00:00.000Z",
+        completedAt: null,
+        assistantMessageId: null,
+      },
+    });
+    const afterToolAppend = makeThread({
+      activities: [existingToolActivity, appendedToolActivity],
+      latestTurn: previous.latestTurn,
+    });
+    const afterApprovalAppend = makeThread({
+      activities: [existingToolActivity, appendedToolActivity, approvalActivity],
+      latestTurn: previous.latestTurn,
+    });
+
+    expect(collectInputNeededThreadCandidates([previous], [afterToolAppend])).toEqual([]);
+    expect(
+      collectInputNeededThreadCandidates([afterToolAppend], [afterApprovalAppend]).map(
+        (candidate) => candidate.requestId,
+      ),
+    ).toEqual([ApprovalRequestId.makeUnsafe("approval-after-tools")]);
+  });
 });
 
 describe("buildInputNeededCopy", () => {

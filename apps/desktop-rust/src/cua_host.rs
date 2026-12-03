@@ -23,6 +23,17 @@ use crate::window_state::{write_agent_cursor_preference, AgentCursorStylePrefere
 pub const CUA_CURSOR_IDLE_HIDE_MS: u64 = 60_000;
 pub const MAX_CUA_SOCKET_LINE_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_CUA_DRIVER_RESPONSE_BYTES: usize = 96 * 1024 * 1024;
+pub const COMPUTER_PREVIEW_BINARY_HEADER_BYTES: usize = 16;
+
+/// Packs a computer-preview JPEG frame as `[u64 LE window_id][u64 LE seq][jpeg bytes]`
+/// for zero-JSON binary streaming over a Tauri v2 `Channel<InvokeResponseBody>`.
+pub fn pack_computer_preview_frame_binary(window_id: u64, seq: u64, jpeg: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(COMPUTER_PREVIEW_BINARY_HEADER_BYTES + jpeg.len());
+    out.extend_from_slice(&window_id.to_le_bytes());
+    out.extend_from_slice(&seq.to_le_bytes());
+    out.extend_from_slice(jpeg);
+    out
+}
 const DRIVER_CONNECT_MAX_WAIT: Duration = Duration::from_secs(5);
 const DRIVER_CONNECT_RETRY_INTERVAL: Duration = Duration::from_millis(50);
 const DRIVER_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -172,6 +183,7 @@ pub struct CuaDriverHost {
     driver_child: Mutex<Option<Child>>,
     control: Mutex<HostControlState>,
     app_handle: Mutex<Option<tauri::AppHandle>>,
+    preview_channel: Mutex<Option<tauri::ipc::Channel<tauri::ipc::InvokeResponseBody>>>,
     #[cfg(test)]
     test_preview_sink: Mutex<Option<Arc<Mutex<Vec<ComputerPreviewFrameEvent>>>>>,
 }
@@ -237,6 +249,7 @@ impl CuaDriverHost {
             driver_child: Mutex::new(None),
             control: Mutex::new(HostControlState::default()),
             app_handle: Mutex::new(None),
+            preview_channel: Mutex::new(None),
             #[cfg(test)]
             test_preview_sink: Mutex::new(None),
         }
@@ -304,13 +317,22 @@ impl CuaDriverHost {
             .join(bin_name)
     }
 
-    pub fn subscribe_preview(self: &Arc<Self>) {
+    pub fn subscribe_preview(
+        self: &Arc<Self>,
+        channel: Option<tauri::ipc::Channel<tauri::ipc::InvokeResponseBody>>,
+    ) {
+        if let Ok(mut guard) = self.preview_channel.lock() {
+            *guard = channel;
+        }
         self.preview_subscribed.store(true, Ordering::SeqCst);
         self.ensure_preview_poll_loop();
     }
 
     pub fn unsubscribe_preview(&self) {
         self.preview_subscribed.store(false, Ordering::SeqCst);
+        if let Ok(mut guard) = self.preview_channel.lock() {
+            *guard = None;
+        }
     }
 
     pub fn set_cursor_style(
@@ -336,16 +358,34 @@ impl CuaDriverHost {
                 });
             }
         }
+        let channel = self
+            .preview_channel
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone());
+        if let Some(channel) = channel {
+            let frame_bytes = pack_computer_preview_frame_binary(window_id, seq, &jpeg);
+            let _ = channel.send(tauri::ipc::InvokeResponseBody::Raw(frame_bytes));
+            return;
+        }
         let app = self.app_handle.lock().ok().and_then(|g| g.clone());
         if let Some(app_handle) = app {
+            #[derive(serde::Serialize)]
+            #[serde(rename_all = "camelCase")]
+            struct FallbackPreviewFrame<'a> {
+                window_id: u64,
+                seq: u64,
+                jpeg_base64: &'a str,
+            }
+            let jpeg_base64 = base64::engine::general_purpose::STANDARD.encode(&jpeg);
             crate::emit_app_event(
                 &app_handle,
                 "computerPreview.frame",
-                &json!({
-                    "windowId": window_id,
-                    "seq": seq,
-                    "jpeg": jpeg,
-                }),
+                &FallbackPreviewFrame {
+                    window_id,
+                    seq,
+                    jpeg_base64: &jpeg_base64,
+                },
             );
         }
     }
@@ -2072,5 +2112,46 @@ mod tests {
 
         host.kill_sync();
         let _ = std::fs::remove_dir_all(&tmp_state);
+    }
+
+    #[tokio::test]
+    async fn streams_binary_preview_frames_over_tauri_channel_and_clears_on_unsubscribe() {
+        let host = Arc::new(CuaDriverHost::new(SaintPaths::resolve()));
+        let captured = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+        let captured_tx = Arc::clone(&captured);
+
+        let channel = tauri::ipc::Channel::new(move |body| {
+            if let tauri::ipc::InvokeResponseBody::Raw(bytes) = body {
+                captured_tx.lock().unwrap().push(bytes);
+            }
+            Ok(())
+        });
+
+        host.subscribe_preview(Some(channel));
+        let jpeg_a = vec![0xFFu8, 0xD8, 0xAA, 0xBB, 0xFF, 0xD9];
+        let jpeg_b = vec![0xFFu8, 0xD8, 0x01, 0x02, 0xFF, 0xD9];
+        host.emit_preview_frame(0x0000_0001_0000_002A, jpeg_a.clone());
+        host.emit_preview_frame(42, jpeg_b.clone());
+
+        host.unsubscribe_preview();
+        assert!(host.preview_channel.lock().unwrap().is_none());
+        host.emit_preview_frame(42, vec![0xFF, 0xD8, 0xFF, 0xD9]);
+
+        let frames = captured.lock().unwrap();
+        assert_eq!(frames.len(), 2);
+
+        let first = &frames[0];
+        assert_eq!(first.len(), COMPUTER_PREVIEW_BINARY_HEADER_BYTES + jpeg_a.len());
+        assert_eq!(
+            u64::from_le_bytes(first[0..8].try_into().unwrap()),
+            0x0000_0001_0000_002A
+        );
+        assert_eq!(u64::from_le_bytes(first[8..16].try_into().unwrap()), 1);
+        assert_eq!(&first[16..], jpeg_a.as_slice());
+
+        let second = &frames[1];
+        assert_eq!(u64::from_le_bytes(second[0..8].try_into().unwrap()), 42);
+        assert_eq!(u64::from_le_bytes(second[8..16].try_into().unwrap()), 2);
+        assert_eq!(&second[16..], jpeg_b.as_slice());
     }
 }

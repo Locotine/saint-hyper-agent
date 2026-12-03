@@ -1301,12 +1301,11 @@ type ThreadActivity = Thread["activities"][number];
  *
  * `normalizeActivities` re-dedupes, re-maps and re-caps the whole list for every activity, which
  * is O(events x activities) inside a batch. The accumulator keeps an id index instead, so each
- * append is O(1) amortised while staying observationally identical:
+ * append is O(1) amortised and capping runs once on `result()` instead of on every item:
  * - unseen ids append at the end, known ids merge in place via `preferRicherActivity`,
- * - the cap is applied after every append (not just once at the end), so retention of pending
- *   approval/user-input requests is decided at exactly the same points,
- * - `result()` returns `previous` by reference when the batch changed nothing, and `append()`
- *   reports per-activity change so callers can reproduce the old `updatedAt` bumping rule.
+ * - `result()` applies `capThreadActivities` once at the end and returns `previous` by reference
+ *   when the batch changed nothing,
+ * - `append()` reports per-activity change so callers can reproduce the old `updatedAt` rule.
  */
 export interface ThreadActivityAccumulator {
   /** Appends one already-sequenced activity. Returns true when the accumulated list changed. */
@@ -1323,9 +1322,11 @@ export function createThreadActivityAccumulator(
   // different reference here means the first `append()` must report a change even if that append
   // is itself a no-op (matching `normalizeActivities`, which dedupes `previous` on every call).
   let pendingDedupeChange = deduped !== previous;
+  let pendingInitialCapChange = deduped.length > MAX_THREAD_ACTIVITIES;
   let working: ThreadActivity[] = deduped;
   let owned = pendingDedupeChange;
   let indexById: Map<string, number> | undefined;
+  let finalizedResult: Thread["activities"] | undefined;
 
   const ensureIndexById = (): Map<string, number> => {
     if (!indexById) {
@@ -1347,6 +1348,7 @@ export function createThreadActivityAccumulator(
 
   return {
     append: (activity) => {
+      finalizedResult = undefined;
       const activityIndexById = ensureIndexById();
       const existingIndex = activityIndexById.get(activity.id);
       let changed = false;
@@ -1364,23 +1366,24 @@ export function createThreadActivityAccumulator(
           changed = true;
         }
       }
-      if (working.length > MAX_THREAD_ACTIVITIES) {
-        const capped = capThreadActivities(working);
-        // `capThreadActivities` only filters, so an unchanged length means unchanged contents.
-        if (capped.length !== working.length) {
-          working = capped;
-          owned = true;
-          indexById = undefined;
-          changed = true;
-        }
-      }
-      if (pendingDedupeChange) {
+      if (pendingDedupeChange || pendingInitialCapChange) {
         pendingDedupeChange = false;
+        pendingInitialCapChange = false;
         return true;
       }
       return changed;
     },
-    result: () => (arraysShallowEqual(previous, working) ? previous : working),
+    result: () => {
+      if (finalizedResult !== undefined) {
+        return finalizedResult;
+      }
+      let finalized = working;
+      if (finalized.length > MAX_THREAD_ACTIVITIES) {
+        finalized = capThreadActivities(finalized);
+      }
+      finalizedResult = arraysShallowEqual(previous, finalized) ? previous : finalized;
+      return finalizedResult;
+    },
   };
 }
 

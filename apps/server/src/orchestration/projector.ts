@@ -1,7 +1,7 @@
 import type { OrchestrationEvent, OrchestrationReadModel, ThreadId } from "@saint/contracts";
 import {
   OrchestrationCheckpointSummary,
-  OrchestrationMessage,
+  type OrchestrationMessage,
   OrchestrationSession,
   OrchestrationThread,
   ThreadAsyncUserInputAnsweredPayload,
@@ -106,6 +106,19 @@ function settleLatestTurnForSessionStatus(
   };
 }
 
+function updateThreadAtIndex(
+  threads: ReadonlyArray<OrchestrationThread>,
+  index: number,
+  patch: ThreadPatch,
+): OrchestrationThread[] {
+  const nextThreads = threads.slice();
+  if (index < 0 || index >= nextThreads.length) {
+    return nextThreads;
+  }
+  nextThreads[index] = { ...nextThreads[index]!, ...patch };
+  return nextThreads;
+}
+
 // Every projected event patches exactly one thread, and streaming assistant
 // deltas run this on the dispatch hot path, so patch the single affected slot
 // instead of mapping a closure over every thread.
@@ -114,13 +127,8 @@ function updateThread(
   threadId: ThreadId,
   patch: ThreadPatch,
 ): OrchestrationThread[] {
-  const nextThreads = threads.slice();
-  const index = nextThreads.findIndex((thread) => thread.id === threadId);
-  if (index === -1) {
-    return nextThreads;
-  }
-  nextThreads[index] = { ...nextThreads[index]!, ...patch };
-  return nextThreads;
+  const index = threads.findIndex((thread) => thread.id === threadId);
+  return updateThreadAtIndex(threads, index, patch);
 }
 
 interface ProjectedProviderSessionBinding {
@@ -1034,37 +1042,32 @@ export function projectEvent(
           event.type,
           "payload",
         );
-        const thread = nextBase.threads.find((entry) => entry.id === payload.threadId);
-        if (!thread) {
+        const threadIndex = nextBase.threads.findIndex((entry) => entry.id === payload.threadId);
+        if (threadIndex === -1) {
           return nextBase;
         }
+        const thread = nextBase.threads[threadIndex]!;
 
-        const message: OrchestrationMessage = yield* decodeForEvent(
-          OrchestrationMessage,
-          {
-            id: payload.messageId,
-            role: payload.role,
-            text: payload.text,
-            ...(payload.asyncUserInput ? { asyncUserInput: payload.asyncUserInput } : {}),
-            ...(payload.attachments !== undefined ? { attachments: payload.attachments } : {}),
-            ...(payload.skills !== undefined ? { skills: payload.skills } : {}),
-            ...(payload.mentions !== undefined ? { mentions: payload.mentions } : {}),
-            ...(payload.dispatchMode !== undefined ? { dispatchMode: payload.dispatchMode } : {}),
-            ...(payload.dispatchOrigin !== undefined
-              ? { dispatchOrigin: payload.dispatchOrigin }
-              : {}),
-            ...(payload.startsNewTurn !== undefined
-              ? { startsNewTurn: payload.startsNewTurn }
-              : {}),
-            turnId: payload.turnId,
-            streaming: payload.streaming,
-            source: payload.source,
-            createdAt: payload.createdAt,
-            updatedAt: payload.updatedAt,
-          },
-          event.type,
-          "message",
-        );
+        // MessageSentPayloadSchema already validated every OrchestrationMessage field.
+        const message: OrchestrationMessage = {
+          id: payload.messageId,
+          role: payload.role,
+          text: payload.text,
+          ...(payload.asyncUserInput ? { asyncUserInput: payload.asyncUserInput } : {}),
+          ...(payload.attachments !== undefined ? { attachments: payload.attachments } : {}),
+          ...(payload.skills !== undefined ? { skills: payload.skills } : {}),
+          ...(payload.mentions !== undefined ? { mentions: payload.mentions } : {}),
+          ...(payload.dispatchMode !== undefined ? { dispatchMode: payload.dispatchMode } : {}),
+          ...(payload.dispatchOrigin !== undefined
+            ? { dispatchOrigin: payload.dispatchOrigin }
+            : {}),
+          ...(payload.startsNewTurn !== undefined ? { startsNewTurn: payload.startsNewTurn } : {}),
+          turnId: payload.turnId,
+          streaming: payload.streaming,
+          source: payload.source,
+          createdAt: payload.createdAt,
+          updatedAt: payload.updatedAt,
+        };
 
         // Hot path: one streamed delta must not cost a full copy-and-rebuild of
         // the transcript. Update the one affected slot in a single shallow copy
@@ -1092,8 +1095,7 @@ export function projectEvent(
                 })
               : undefined;
           const nextMessages = thread.messages.slice();
-          const entryWithoutTextSegments = { ...entry };
-          delete entryWithoutTextSegments.textSegments;
+          const { textSegments: _ignoredTextSegments, ...entryWithoutTextSegments } = entry;
           nextMessages[existingIndex] = {
             ...entryWithoutTextSegments,
             ...(message.asyncUserInput ? { asyncUserInput: message.asyncUserInput } : {}),
@@ -1158,7 +1160,7 @@ export function projectEvent(
 
         return {
           ...nextBase,
-          threads: updateThread(nextBase.threads, payload.threadId, {
+          threads: updateThreadAtIndex(nextBase.threads, threadIndex, {
             messages: cappedMessages,
             updatedAt: event.occurredAt,
           }),
@@ -1173,10 +1175,11 @@ export function projectEvent(
           event.type,
           "payload",
         );
-        const thread = nextBase.threads.find((entry) => entry.id === payload.threadId);
-        if (!thread) {
+        const threadIndex = nextBase.threads.findIndex((entry) => entry.id === payload.threadId);
+        if (threadIndex === -1) {
           return nextBase;
         }
+        const thread = nextBase.threads[threadIndex]!;
 
         const session: OrchestrationSession = yield* decodeForEvent(
           OrchestrationSession,
@@ -1187,7 +1190,7 @@ export function projectEvent(
 
         return {
           ...nextBase,
-          threads: updateThread(nextBase.threads, payload.threadId, {
+          threads: updateThreadAtIndex(nextBase.threads, threadIndex, {
             session,
             ...(isSidechatThread(thread) && !thread.sidechatExpiredAt
               ? { sidechatLastActivityAt: session.updatedAt }
@@ -1491,10 +1494,11 @@ export function projectEvent(
         "payload",
       ).pipe(
         Effect.map((payload) => {
-          const thread = nextBase.threads.find((entry) => entry.id === payload.threadId);
-          if (!thread) {
+          const threadIndex = nextBase.threads.findIndex((entry) => entry.id === payload.threadId);
+          if (threadIndex === -1) {
             return nextBase;
           }
+          const thread = nextBase.threads[threadIndex]!;
 
           const activities = upsertThreadActivity(
             thread.activities,
@@ -1505,7 +1509,7 @@ export function projectEvent(
 
           return {
             ...nextBase,
-            threads: updateThread(nextBase.threads, payload.threadId, {
+            threads: updateThreadAtIndex(nextBase.threads, threadIndex, {
               activities,
               updatedAt: event.occurredAt,
             }),

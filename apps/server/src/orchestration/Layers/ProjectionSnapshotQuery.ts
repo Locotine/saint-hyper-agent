@@ -1640,9 +1640,9 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
       `,
   });
 
-  // Seek one turn per thread using the existing (thread_id, requested_at) index.
-  // Keep the history timestamp as a scalar aggregate instead of decoding every
-  // historical turn merely to discard it in collectProjectedLatestTurns.
+  // Seek one turn per thread using the (thread_id, requested_at DESC, turn_id DESC)
+  // partial index, and compute the history timestamp from three indexed MAX seeks
+  // instead of full-scanning projection_turns on every snapshot query.
   const listLatestTurnRows = SqlSchema.findAll({
     Request: Schema.Void,
     Result: ProjectionLatestTurnDbRowSchema,
@@ -1658,14 +1658,16 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
           latest.assistant_message_id AS "assistantMessageId",
           latest.source_proposed_plan_thread_id AS "sourceProposedPlanThreadId",
           latest.source_proposed_plan_id AS "sourceProposedPlanId",
-          (
-            SELECT MAX(MAX(
-              requested_at,
-              COALESCE(started_at, requested_at),
-              COALESCE(completed_at, requested_at)
-            ))
-            FROM projection_turns
-            WHERE turn_id IS NOT NULL
+          MAX(
+            (SELECT MAX(requested_at) FROM projection_turns WHERE turn_id IS NOT NULL),
+            COALESCE(
+              (SELECT MAX(started_at) FROM projection_turns WHERE turn_id IS NOT NULL AND started_at IS NOT NULL),
+              (SELECT MAX(requested_at) FROM projection_turns WHERE turn_id IS NOT NULL)
+            ),
+            COALESCE(
+              (SELECT MAX(completed_at) FROM projection_turns WHERE turn_id IS NOT NULL AND completed_at IS NOT NULL),
+              (SELECT MAX(requested_at) FROM projection_turns WHERE turn_id IS NOT NULL)
+            )
           ) AS "historyUpdatedAt"
         FROM projection_threads AS threads
         JOIN projection_turns AS latest ON latest.row_id = (
@@ -1856,6 +1858,48 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
         WHERE thread_id = ${threadId}
         LIMIT 1
       `,
+  });
+
+  const getActiveThreadIdRowById = SqlSchema.findOneOption({
+    Request: ThreadIdLookupInput,
+    Result: ProjectionThreadIdLookupRowSchema,
+    execute: ({ threadId }) =>
+      sql`
+        SELECT
+          thread_id AS "threadId"
+        FROM projection_threads
+        WHERE thread_id = ${threadId}
+          AND deleted_at IS NULL
+        LIMIT 1
+      `,
+  });
+
+  const ChildThreadLookupInput = Schema.Struct({
+    parentThreadId: ThreadId,
+    sourceTurnId: Schema.NullOr(TurnId),
+  });
+
+  const listChildThreadIdRowsByParent = SqlSchema.findAll({
+    Request: ChildThreadLookupInput,
+    Result: ProjectionThreadIdLookupRowSchema,
+    execute: ({ parentThreadId, sourceTurnId }) =>
+      sourceTurnId === null
+        ? sql`
+            SELECT
+              thread_id AS "threadId"
+            FROM projection_threads
+            WHERE parent_thread_id = ${parentThreadId}
+              AND source_turn_id IS NULL
+              AND deleted_at IS NULL
+          `
+        : sql`
+            SELECT
+              thread_id AS "threadId"
+            FROM projection_threads
+            WHERE parent_thread_id = ${parentThreadId}
+              AND source_turn_id = ${sourceTurnId}
+              AND deleted_at IS NULL
+          `,
   });
 
   const getThreadRowById = SqlSchema.findOneOption({
@@ -2783,13 +2827,26 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
   });
 
   const getSnapshot: ProjectionSnapshotQueryShape["getSnapshot"] = () =>
-    sql
-      .withTransaction(
+    Effect.gen(function* () {
+      const {
+        spaceRows,
+        rawProjectRows,
+        rawThreadRows,
+        messageRows,
+        proposedPlanRows,
+        activityRows,
+        pendingInteractionRows,
+        sessionRows,
+        checkpointRows,
+        latestTurnRows,
+        stateRows,
+        segmentRows,
+      } = yield* sql.withTransaction(
         Effect.gen(function* () {
           const [
             spaceRows,
-            projectRows,
-            threadRows,
+            rawProjectRows,
+            rawThreadRows,
             messageRows,
             proposedPlanRows,
             activityRows,
@@ -2814,24 +2871,12 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
                   "ProjectionSnapshotQuery.getSnapshot:listProjects:decodeRows",
                 ),
               ),
-              Effect.flatMap((rows) =>
-                decodeProjectionProjectRowsForCurrentSettings(
-                  rows,
-                  "ProjectionSnapshotQuery.getSnapshot:listProjects:decodeModelSelections",
-                ),
-              ),
             ),
             listThreadRows(undefined).pipe(
               Effect.mapError(
                 toPersistenceSqlOrDecodeError(
                   "ProjectionSnapshotQuery.getSnapshot:listThreads:query",
                   "ProjectionSnapshotQuery.getSnapshot:listThreads:decodeRows",
-                ),
-              ),
-              Effect.flatMap((rows) =>
-                decodeProjectionThreadRowsForCurrentSettings(
-                  rows,
-                  "ProjectionSnapshotQuery.getSnapshot:listThreads:decodeModelSelections",
                 ),
               ),
             ),
@@ -2905,72 +2950,109 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
             messageRows,
             "ProjectionSnapshotQuery.getSnapshot",
           );
-          const messages = collectProjectedMessages(
-            attachThreadMessageSegments(messageRows, segmentRows),
-          );
-          const proposedPlans = collectProjectedProposedPlans(proposedPlanRows);
-          const activities = collectProjectedActivities(activityRows);
-          const pendingInteractions = collectPendingInteractions(pendingInteractionRows);
-          const checkpoints = collectProjectedCheckpoints(checkpointRows);
-          const latestTurns = collectProjectedLatestTurns(latestTurnRows);
-          const sessions = collectProjectedSessions(sessionRows);
-
-          let updatedAt = collectBaseUpdatedAt({ spaceRows, projectRows, threadRows, stateRows });
-          updatedAt = maxOptionalIso(updatedAt, messages.updatedAt);
-          updatedAt = maxOptionalIso(updatedAt, proposedPlans.updatedAt);
-          updatedAt = maxOptionalIso(updatedAt, activities.updatedAt);
-          updatedAt = maxOptionalIso(updatedAt, pendingInteractions.updatedAt);
-          updatedAt = maxOptionalIso(updatedAt, checkpoints.updatedAt);
-          updatedAt = maxOptionalIso(updatedAt, latestTurns.updatedAt);
-          updatedAt = maxOptionalIso(updatedAt, sessions.updatedAt);
-
-          const projects: ReadonlyArray<OrchestrationProject> = projectRows.map(toProjectedProject);
-
-          const threads: ReadonlyArray<OrchestrationThread> = threadRows.map((row) =>
-            toProjectedThread({
-              threadRow: row,
-              latestTurn: latestTurns.byThread.get(row.threadId) ?? null,
-              messages: messages.byThread.get(row.threadId) ?? [],
-              proposedPlans: proposedPlans.byThread.get(row.threadId) ?? [],
-              activities: activities.byThread.get(row.threadId) ?? [],
-              pendingInteractions: pendingInteractions.byThread.get(row.threadId) ?? [],
-              checkpoints: checkpoints.byThread.get(row.threadId) ?? [],
-              session: sessions.byThread.get(row.threadId) ?? null,
-            }),
-          );
-
-          const snapshot = {
-            snapshotSequence: yield* computeSnapshotSequence(stateRows),
-            spaces: spaceRows.map(toProjectedSpace),
-            projects,
-            threads,
-            updatedAt: updatedAt ?? new Date(0).toISOString(),
+          return {
+            spaceRows,
+            rawProjectRows,
+            rawThreadRows,
+            messageRows,
+            proposedPlanRows,
+            activityRows,
+            pendingInteractionRows,
+            sessionRows,
+            checkpointRows,
+            latestTurnRows,
+            stateRows,
+            segmentRows,
           };
-
-          return yield* decodeReadModel(snapshot).pipe(
-            Effect.mapError(
-              toPersistenceDecodeError("ProjectionSnapshotQuery.getSnapshot:decodeReadModel"),
-            ),
-          );
-        }),
-      )
-      .pipe(
-        Effect.mapError((error) => {
-          if (isPersistenceError(error)) {
-            return error;
-          }
-          return toPersistenceSqlError("ProjectionSnapshotQuery.getSnapshot:query")(error);
         }),
       );
 
+      // Release the SQLite transaction semaphore before model-selection resolution,
+      // JS aggregation, and full read-model Schema decoding.
+      const [projectRows, threadRows] = yield* Effect.all([
+        decodeProjectionProjectRowsForCurrentSettings(
+          rawProjectRows,
+          "ProjectionSnapshotQuery.getSnapshot:listProjects:decodeModelSelections",
+        ),
+        decodeProjectionThreadRowsForCurrentSettings(
+          rawThreadRows,
+          "ProjectionSnapshotQuery.getSnapshot:listThreads:decodeModelSelections",
+        ),
+      ]);
+
+      const messages = collectProjectedMessages(
+        attachThreadMessageSegments(messageRows, segmentRows),
+      );
+      const proposedPlans = collectProjectedProposedPlans(proposedPlanRows);
+      const activities = collectProjectedActivities(activityRows);
+      const pendingInteractions = collectPendingInteractions(pendingInteractionRows);
+      const checkpoints = collectProjectedCheckpoints(checkpointRows);
+      const latestTurns = collectProjectedLatestTurns(latestTurnRows);
+      const sessions = collectProjectedSessions(sessionRows);
+
+      let updatedAt = collectBaseUpdatedAt({ spaceRows, projectRows, threadRows, stateRows });
+      updatedAt = maxOptionalIso(updatedAt, messages.updatedAt);
+      updatedAt = maxOptionalIso(updatedAt, proposedPlans.updatedAt);
+      updatedAt = maxOptionalIso(updatedAt, activities.updatedAt);
+      updatedAt = maxOptionalIso(updatedAt, pendingInteractions.updatedAt);
+      updatedAt = maxOptionalIso(updatedAt, checkpoints.updatedAt);
+      updatedAt = maxOptionalIso(updatedAt, latestTurns.updatedAt);
+      updatedAt = maxOptionalIso(updatedAt, sessions.updatedAt);
+
+      const projects: ReadonlyArray<OrchestrationProject> = projectRows.map(toProjectedProject);
+
+      const threads: ReadonlyArray<OrchestrationThread> = threadRows.map((row) =>
+        toProjectedThread({
+          threadRow: row,
+          latestTurn: latestTurns.byThread.get(row.threadId) ?? null,
+          messages: messages.byThread.get(row.threadId) ?? [],
+          proposedPlans: proposedPlans.byThread.get(row.threadId) ?? [],
+          activities: activities.byThread.get(row.threadId) ?? [],
+          pendingInteractions: pendingInteractions.byThread.get(row.threadId) ?? [],
+          checkpoints: checkpoints.byThread.get(row.threadId) ?? [],
+          session: sessions.byThread.get(row.threadId) ?? null,
+        }),
+      );
+
+      const snapshot = {
+        snapshotSequence: yield* computeSnapshotSequence(stateRows),
+        spaces: spaceRows.map(toProjectedSpace),
+        projects,
+        threads,
+        updatedAt: updatedAt ?? new Date(0).toISOString(),
+      };
+
+      return yield* decodeReadModel(snapshot).pipe(
+        Effect.mapError(
+          toPersistenceDecodeError("ProjectionSnapshotQuery.getSnapshot:decodeReadModel"),
+        ),
+      );
+    }).pipe(
+      Effect.mapError((error) => {
+        if (isPersistenceError(error)) {
+          return error;
+        }
+        return toPersistenceSqlError("ProjectionSnapshotQuery.getSnapshot:query")(error);
+      }),
+    );
+
   const getCommandReadModel: ProjectionSnapshotQueryShape["getCommandReadModel"] = () =>
-    sql
-      .withTransaction(
+    Effect.gen(function* () {
+      const {
+        spaceRows,
+        rawProjectRows,
+        rawThreadRows,
+        proposedPlanRows,
+        checkpointRevertActivityRows,
+        sessionRows,
+        latestTurnRows,
+        stateRows,
+      } = yield* sql.withTransaction(
         Effect.gen(function* () {
           const [
             spaceRows,
-            projectRows,
-            threadRows,
+            rawProjectRows,
+            rawThreadRows,
             proposedPlanRows,
             checkpointRevertActivityRows,
             sessionRows,
@@ -2992,24 +3074,12 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
                   "ProjectionSnapshotQuery.getCommandReadModel:listProjects:decodeRows",
                 ),
               ),
-              Effect.flatMap((rows) =>
-                decodeProjectionProjectRowsForCurrentSettings(
-                  rows,
-                  "ProjectionSnapshotQuery.getCommandReadModel:listProjects:decodeModelSelections",
-                ),
-              ),
             ),
             listThreadRows(undefined).pipe(
               Effect.mapError(
                 toPersistenceSqlOrDecodeError(
                   "ProjectionSnapshotQuery.getCommandReadModel:listThreads:query",
                   "ProjectionSnapshotQuery.getCommandReadModel:listThreads:decodeRows",
-                ),
-              ),
-              Effect.flatMap((rows) =>
-                decodeProjectionThreadRowsForCurrentSettings(
-                  rows,
-                  "ProjectionSnapshotQuery.getCommandReadModel:listThreads:decodeModelSelections",
                 ),
               ),
             ),
@@ -3054,64 +3124,89 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
               ),
             ),
           ]);
-
-          const proposedPlans = collectProjectedProposedPlans(proposedPlanRows);
-          const checkpointRevertActivities = collectProjectedActivities(
+          return {
+            spaceRows,
+            rawProjectRows,
+            rawThreadRows,
+            proposedPlanRows,
             checkpointRevertActivityRows,
-          );
-          const sessions = collectProjectedSessions(sessionRows);
-          const latestTurns = collectProjectedLatestTurns(latestTurnRows);
-
-          let updatedAt = collectBaseUpdatedAt({ spaceRows, projectRows, threadRows, stateRows });
-          updatedAt = maxOptionalIso(updatedAt, proposedPlans.updatedAt);
-          updatedAt = maxOptionalIso(updatedAt, checkpointRevertActivities.updatedAt);
-          updatedAt = maxOptionalIso(updatedAt, sessions.updatedAt);
-          updatedAt = maxOptionalIso(updatedAt, latestTurns.updatedAt);
-
-          const projects: ReadonlyArray<OrchestrationProject> = projectRows.map(toProjectedProject);
-
-          const threads: ReadonlyArray<OrchestrationThread> = threadRows.map((row) =>
-            toProjectedThread({
-              threadRow: row,
-              latestTurn: latestTurns.byThread.get(row.threadId) ?? null,
-              messages: [],
-              proposedPlans: proposedPlans.byThread.get(row.threadId) ?? [],
-              activities: checkpointRevertActivities.byThread.get(row.threadId) ?? [],
-              pendingInteractions: [],
-              checkpoints: [],
-              session: sessions.byThread.get(row.threadId) ?? null,
-            }),
-          );
-
-          return yield* decodeReadModel({
-            snapshotSequence: yield* computeSnapshotSequence(stateRows),
-            spaces: spaceRows.map(toProjectedSpace),
-            projects,
-            threads,
-            updatedAt: updatedAt ?? new Date(0).toISOString(),
-          }).pipe(
-            Effect.mapError(
-              toPersistenceDecodeError(
-                "ProjectionSnapshotQuery.getCommandReadModel:decodeReadModel",
-              ),
-            ),
-          );
-        }),
-      )
-      .pipe(
-        Effect.mapError((error) => {
-          if (isPersistenceError(error)) {
-            return error;
-          }
-          return toPersistenceSqlError("ProjectionSnapshotQuery.getCommandReadModel:query")(error);
+            sessionRows,
+            latestTurnRows,
+            stateRows,
+          };
         }),
       );
 
+      const [projectRows, threadRows] = yield* Effect.all([
+        decodeProjectionProjectRowsForCurrentSettings(
+          rawProjectRows,
+          "ProjectionSnapshotQuery.getCommandReadModel:listProjects:decodeModelSelections",
+        ),
+        decodeProjectionThreadRowsForCurrentSettings(
+          rawThreadRows,
+          "ProjectionSnapshotQuery.getCommandReadModel:listThreads:decodeModelSelections",
+        ),
+      ]);
+
+      const proposedPlans = collectProjectedProposedPlans(proposedPlanRows);
+      const checkpointRevertActivities = collectProjectedActivities(checkpointRevertActivityRows);
+      const sessions = collectProjectedSessions(sessionRows);
+      const latestTurns = collectProjectedLatestTurns(latestTurnRows);
+
+      let updatedAt = collectBaseUpdatedAt({ spaceRows, projectRows, threadRows, stateRows });
+      updatedAt = maxOptionalIso(updatedAt, proposedPlans.updatedAt);
+      updatedAt = maxOptionalIso(updatedAt, checkpointRevertActivities.updatedAt);
+      updatedAt = maxOptionalIso(updatedAt, sessions.updatedAt);
+      updatedAt = maxOptionalIso(updatedAt, latestTurns.updatedAt);
+
+      const projects: ReadonlyArray<OrchestrationProject> = projectRows.map(toProjectedProject);
+
+      const threads: ReadonlyArray<OrchestrationThread> = threadRows.map((row) =>
+        toProjectedThread({
+          threadRow: row,
+          latestTurn: latestTurns.byThread.get(row.threadId) ?? null,
+          messages: [],
+          proposedPlans: proposedPlans.byThread.get(row.threadId) ?? [],
+          activities: checkpointRevertActivities.byThread.get(row.threadId) ?? [],
+          pendingInteractions: [],
+          checkpoints: [],
+          session: sessions.byThread.get(row.threadId) ?? null,
+        }),
+      );
+
+      return yield* decodeReadModel({
+        snapshotSequence: yield* computeSnapshotSequence(stateRows),
+        spaces: spaceRows.map(toProjectedSpace),
+        projects,
+        threads,
+        updatedAt: updatedAt ?? new Date(0).toISOString(),
+      }).pipe(
+        Effect.mapError(
+          toPersistenceDecodeError("ProjectionSnapshotQuery.getCommandReadModel:decodeReadModel"),
+        ),
+      );
+    }).pipe(
+      Effect.mapError((error) => {
+        if (isPersistenceError(error)) {
+          return error;
+        }
+        return toPersistenceSqlError("ProjectionSnapshotQuery.getCommandReadModel:query")(error);
+      }),
+    );
+
   const getShellSnapshot: ProjectionSnapshotQueryShape["getShellSnapshot"] = () =>
-    sql
-      .withTransaction(
+    Effect.gen(function* () {
+      const {
+        spaceRows,
+        rawProjectRows,
+        rawThreadRows,
+        sessionRows,
+        latestTurnRows,
+        stateRows,
+        requiresEmptyProjectShellRepair,
+      } = yield* sql.withTransaction(
         Effect.gen(function* () {
-          const [spaceRows, projectRows, threadRows, sessionRows, latestTurnRows, stateRows] =
+          const [spaceRows, rawProjectRows, rawThreadRows, sessionRows, latestTurnRows, stateRows] =
             yield* Effect.all([
               listSpaceRows(undefined).pipe(
                 Effect.mapError(
@@ -3128,24 +3223,12 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
                     "ProjectionSnapshotQuery.getShellSnapshot:listProjects:decodeRows",
                   ),
                 ),
-                Effect.flatMap((rows) =>
-                  decodeProjectionProjectRowsForCurrentSettings(
-                    rows,
-                    "ProjectionSnapshotQuery.getShellSnapshot:listProjects:decodeModelSelections",
-                  ),
-                ),
               ),
               listThreadShellRows(undefined).pipe(
                 Effect.mapError(
                   toPersistenceSqlOrDecodeError(
                     "ProjectionSnapshotQuery.getShellSnapshot:listThreads:query",
                     "ProjectionSnapshotQuery.getShellSnapshot:listThreads:decodeRows",
-                  ),
-                ),
-                Effect.flatMap((rows) =>
-                  decodeProjectionThreadShellRowsForCurrentSettings(
-                    rows,
-                    "ProjectionSnapshotQuery.getShellSnapshot:listThreads:decodeModelSelections",
                   ),
                 ),
               ),
@@ -3175,16 +3258,9 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
               ),
             ]);
 
-          const latestTurns = collectProjectedLatestTurns(latestTurnRows);
-          const sessions = collectProjectedSessions(sessionRows);
-
-          let updatedAt = collectBaseUpdatedAt({ spaceRows, projectRows, threadRows, stateRows });
-          updatedAt = maxOptionalIso(updatedAt, latestTurns.updatedAt);
-          updatedAt = maxOptionalIso(updatedAt, sessions.updatedAt);
-
           const shellIsEmpty =
-            !projectRows.some((row) => row.deletedAt === null) &&
-            !threadRows.some((row) => row.deletedAt === null);
+            !rawProjectRows.some((row) => row.deletedAt === null) &&
+            !rawThreadRows.some((row) => row.deletedAt === null);
           const requiresEmptyProjectShellRepair = shellIsEmpty
             ? yield* readEmptyProjectShellRepair(undefined).pipe(
                 Effect.mapError(
@@ -3197,42 +3273,70 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
               )
             : false;
 
-          const snapshot = {
-            snapshotSequence: yield* computeSnapshotSequence(stateRows),
+          return {
+            spaceRows,
+            rawProjectRows,
+            rawThreadRows,
+            sessionRows,
+            latestTurnRows,
+            stateRows,
             requiresEmptyProjectShellRepair,
-            spaces: spaceRows.filter((row) => row.deletedAt === null).map(toProjectedSpaceShell),
-            projects: projectRows
-              .filter((row) => row.deletedAt === null)
-              .map((row) => toProjectedProjectShell(row)),
-            threads: threadRows
-              .filter((row) => row.deletedAt === null)
-              .map((row) =>
-                toProjectedThreadShellFromStoredSummary({
-                  threadRow: row,
-                  latestTurn: latestTurns.byThread.get(row.threadId) ?? null,
-                  session: sessions.byThread.get(row.threadId) ?? null,
-                }),
-              ),
-            updatedAt: updatedAt ?? new Date(0).toISOString(),
           };
-
-          return yield* decodeShellSnapshot(snapshot).pipe(
-            Effect.mapError(
-              toPersistenceDecodeError(
-                "ProjectionSnapshotQuery.getShellSnapshot:decodeShellSnapshot",
-              ),
-            ),
-          );
-        }),
-      )
-      .pipe(
-        Effect.mapError((error) => {
-          if (isPersistenceError(error)) {
-            return error;
-          }
-          return toPersistenceSqlError("ProjectionSnapshotQuery.getShellSnapshot:query")(error);
         }),
       );
+
+      // Release the SQLite transaction semaphore before model-selection resolution,
+      // JS aggregation, and shell-snapshot Schema decoding.
+      const [projectRows, threadRows] = yield* Effect.all([
+        decodeProjectionProjectRowsForCurrentSettings(
+          rawProjectRows,
+          "ProjectionSnapshotQuery.getShellSnapshot:listProjects:decodeModelSelections",
+        ),
+        decodeProjectionThreadShellRowsForCurrentSettings(
+          rawThreadRows,
+          "ProjectionSnapshotQuery.getShellSnapshot:listThreads:decodeModelSelections",
+        ),
+      ]);
+
+      const latestTurns = collectProjectedLatestTurns(latestTurnRows);
+      const sessions = collectProjectedSessions(sessionRows);
+
+      let updatedAt = collectBaseUpdatedAt({ spaceRows, projectRows, threadRows, stateRows });
+      updatedAt = maxOptionalIso(updatedAt, latestTurns.updatedAt);
+      updatedAt = maxOptionalIso(updatedAt, sessions.updatedAt);
+
+      const snapshot = {
+        snapshotSequence: yield* computeSnapshotSequence(stateRows),
+        requiresEmptyProjectShellRepair,
+        spaces: spaceRows.filter((row) => row.deletedAt === null).map(toProjectedSpaceShell),
+        projects: projectRows
+          .filter((row) => row.deletedAt === null)
+          .map((row) => toProjectedProjectShell(row)),
+        threads: threadRows
+          .filter((row) => row.deletedAt === null)
+          .map((row) =>
+            toProjectedThreadShellFromStoredSummary({
+              threadRow: row,
+              latestTurn: latestTurns.byThread.get(row.threadId) ?? null,
+              session: sessions.byThread.get(row.threadId) ?? null,
+            }),
+          ),
+        updatedAt: updatedAt ?? new Date(0).toISOString(),
+      };
+
+      return yield* decodeShellSnapshot(snapshot).pipe(
+        Effect.mapError(
+          toPersistenceDecodeError("ProjectionSnapshotQuery.getShellSnapshot:decodeShellSnapshot"),
+        ),
+      );
+    }).pipe(
+      Effect.mapError((error) => {
+        if (isPersistenceError(error)) {
+          return error;
+        }
+        return toPersistenceSqlError("ProjectionSnapshotQuery.getShellSnapshot:query")(error);
+      }),
+    );
 
   const listStaleInFlightThreadIds: ProjectionSnapshotQueryShape["listStaleInFlightThreadIds"] = (
     input,
@@ -3569,6 +3673,30 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
         ),
         Effect.map(Option.isSome),
       );
+
+  const threadIdExistsActive: ProjectionSnapshotQueryShape["threadIdExistsActive"] = (threadId) =>
+    getActiveThreadIdRowById({ threadId }).pipe(
+      Effect.mapError(
+        toPersistenceSqlOrDecodeError(
+          "ProjectionSnapshotQuery.threadIdExistsActive:query",
+          "ProjectionSnapshotQuery.threadIdExistsActive:decodeRow",
+        ),
+      ),
+      Effect.map(Option.isSome),
+    );
+
+  const listChildThreadIdsByParent: ProjectionSnapshotQueryShape["listChildThreadIdsByParent"] = (
+    input,
+  ) =>
+    listChildThreadIdRowsByParent(input).pipe(
+      Effect.mapError(
+        toPersistenceSqlOrDecodeError(
+          "ProjectionSnapshotQuery.listChildThreadIdsByParent:query",
+          "ProjectionSnapshotQuery.listChildThreadIdsByParent:decodeRows",
+        ),
+      ),
+      Effect.map((rows) => rows.map((row) => row.threadId)),
+    );
 
   // Three light row reads (thread, latest turn, session) and no transcript
   // decode. Shared by `getThreadShellById` and the synthetic-subagent parent
@@ -4145,6 +4273,8 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
     getThreadShellById,
     getThreadShellsByIds,
     threadIdExistsIncludingDeleted,
+    threadIdExistsActive,
+    listChildThreadIdsByParent,
     findSyntheticSubagentParentThread,
     getThreadDetailById,
     getThreadDetailWithoutActivitiesById,

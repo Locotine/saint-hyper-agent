@@ -5,7 +5,12 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+pub const WINDOW_STATE_PERSIST_DEBOUNCE: Duration = Duration::from_millis(300);
 
 pub const DESKTOP_WINDOW_BLUR_RADIUS_MIN: u32 = 1;
 pub const DESKTOP_WINDOW_BLUR_RADIUS_MAX: u32 = 64;
@@ -54,6 +59,216 @@ pub fn write_desktop_window_state(
     }
     let serialized = serde_json::to_string_pretty(state)?;
     std::fs::write(path, format!("{serialized}\n"))
+}
+
+struct WindowStatePersisterInner {
+    pending: Option<PersistedDesktopWindowState>,
+    in_flight: Option<PersistedDesktopWindowState>,
+    last_written: Option<PersistedDesktopWindowState>,
+    deadline: Option<Instant>,
+    stopped: bool,
+    #[cfg(test)]
+    write_count: usize,
+}
+
+/// Debounces and deduplicates window-bounds persistence off the GUI thread while
+/// supporting synchronous flush on window close and app exit.
+pub struct WindowStatePersister {
+    path: PathBuf,
+    debounce: Duration,
+    state: Arc<(Mutex<WindowStatePersisterInner>, Condvar)>,
+    io_lock: Arc<Mutex<()>>,
+    worker_started: AtomicBool,
+    worker: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl WindowStatePersister {
+    pub fn new(path: PathBuf) -> Self {
+        Self::with_debounce(path, WINDOW_STATE_PERSIST_DEBOUNCE)
+    }
+
+    pub fn with_debounce(path: PathBuf, debounce: Duration) -> Self {
+        Self {
+            path,
+            debounce,
+            state: Arc::new((
+                Mutex::new(WindowStatePersisterInner {
+                    pending: None,
+                    in_flight: None,
+                    last_written: None,
+                    deadline: None,
+                    stopped: false,
+                    #[cfg(test)]
+                    write_count: 0,
+                }),
+                Condvar::new(),
+            )),
+            io_lock: Arc::new(Mutex::new(())),
+            worker_started: AtomicBool::new(false),
+            worker: Mutex::new(None),
+        }
+    }
+
+    pub fn seed_persisted(&self, state: PersistedDesktopWindowState) {
+        let (lock, _) = &*self.state;
+        let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.last_written.is_none() && guard.pending.is_none() && guard.in_flight.is_none() {
+            guard.last_written = Some(state);
+        }
+    }
+
+    fn ensure_worker_started(&self) {
+        if self.worker_started.load(Ordering::Acquire) {
+            return;
+        }
+        let mut worker_guard = self.worker.lock().unwrap_or_else(|p| p.into_inner());
+        if worker_guard.is_some() {
+            self.worker_started.store(true, Ordering::Release);
+            return;
+        }
+        let path = self.path.clone();
+        let state = Arc::clone(&self.state);
+        let io_lock = Arc::clone(&self.io_lock);
+        let handle = std::thread::Builder::new()
+            .name("saint-window-state-persister".to_string())
+            .spawn(move || {
+                let (lock, cvar) = &*state;
+                loop {
+                    let to_write = {
+                        let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+                        loop {
+                            if guard.stopped {
+                                return;
+                            }
+                            match (guard.pending.as_ref(), guard.deadline) {
+                                (Some(_), Some(deadline)) => {
+                                    let now = Instant::now();
+                                    if now >= deadline {
+                                        let next = guard.pending.take().unwrap();
+                                        guard.deadline = None;
+                                        if guard.last_written.as_ref() == Some(&next) {
+                                            continue;
+                                        }
+                                        guard.in_flight = Some(next.clone());
+                                        break next;
+                                    }
+                                    let (next_guard, _) = cvar
+                                        .wait_timeout(guard, deadline - now)
+                                        .unwrap_or_else(|p| p.into_inner());
+                                    guard = next_guard;
+                                }
+                                _ => {
+                                    guard = cvar.wait(guard).unwrap_or_else(|p| p.into_inner());
+                                }
+                            }
+                        }
+                    };
+
+                    let _io = io_lock.lock().unwrap_or_else(|p| p.into_inner());
+                    let still_current = {
+                        let guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+                        guard.in_flight.as_ref() == Some(&to_write)
+                    };
+                    if still_current {
+                        let write_ok = write_desktop_window_state(&path, &to_write).is_ok();
+                        let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+                        if guard.in_flight.as_ref() == Some(&to_write) {
+                            guard.in_flight = None;
+                        }
+                        if write_ok {
+                            guard.last_written = Some(to_write);
+                            #[cfg(test)]
+                            {
+                                guard.write_count += 1;
+                            }
+                        }
+                    }
+                }
+            })
+            .ok();
+        if handle.is_some() {
+            *worker_guard = handle;
+            self.worker_started.store(true, Ordering::Release);
+        }
+    }
+
+    pub fn schedule(&self, next: PersistedDesktopWindowState) {
+        let should_spawn = {
+            let (lock, cvar) = &*self.state;
+            let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+            if guard.stopped {
+                return;
+            }
+            if guard.pending.as_ref() == Some(&next) {
+                return;
+            }
+            if guard.in_flight.is_none() && guard.last_written.as_ref() == Some(&next) {
+                if guard.pending.is_some() {
+                    guard.pending = None;
+                    guard.deadline = None;
+                    cvar.notify_all();
+                }
+                return;
+            }
+            guard.pending = Some(next);
+            guard.deadline = Some(Instant::now() + self.debounce);
+            cvar.notify_all();
+            true
+        };
+        if should_spawn {
+            self.ensure_worker_started();
+        }
+    }
+
+    pub fn flush_sync(&self) -> std::io::Result<()> {
+        let _io = self.io_lock.lock().unwrap_or_else(|p| p.into_inner());
+        let to_write = {
+            let (lock, cvar) = &*self.state;
+            let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+            let pending = guard.pending.take().or_else(|| guard.in_flight.take());
+            guard.deadline = None;
+            guard.in_flight = None;
+            cvar.notify_all();
+            match pending {
+                Some(state) if guard.last_written.as_ref() != Some(&state) => Some(state),
+                _ => None,
+            }
+        };
+        if let Some(state) = to_write {
+            write_desktop_window_state(&self.path, &state)?;
+            let (lock, _) = &*self.state;
+            let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+            guard.last_written = Some(state);
+            #[cfg(test)]
+            {
+                guard.write_count += 1;
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn write_count(&self) -> usize {
+        let (lock, _) = &*self.state;
+        lock.lock()
+            .map(|guard| guard.write_count)
+            .unwrap_or_default()
+    }
+}
+
+impl Drop for WindowStatePersister {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.state;
+        if let Ok(mut guard) = lock.lock() {
+            guard.stopped = true;
+            cvar.notify_all();
+        }
+        if let Ok(mut worker) = self.worker.lock() {
+            if let Some(handle) = worker.take() {
+                let _ = handle.join();
+            }
+        }
+    }
 }
 
 fn intersection_area(left: DesktopWindowBounds, right: DesktopWindowBounds) -> i64 {
@@ -826,5 +1041,103 @@ mod tests {
                 height: 800,
             }
         );
+    }
+
+    #[test]
+    fn window_state_persister_dedupes_debounces_and_flushes_synchronously() {
+        let dir = std::env::temp_dir().join(format!(
+            "saint-win-persister-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let path = dir.join("desktop-window-state.json");
+        let persister = WindowStatePersister::with_debounce(path.clone(), Duration::from_millis(60));
+
+        let s1 = PersistedDesktopWindowState {
+            version: 1,
+            bounds: DesktopWindowBounds {
+                x: 100,
+                y: 80,
+                width: 1200,
+                height: 800,
+            },
+            is_maximized: false,
+        };
+        let s2 = PersistedDesktopWindowState {
+            version: 1,
+            bounds: DesktopWindowBounds {
+                x: 240,
+                y: 120,
+                width: 1400,
+                height: 900,
+            },
+            is_maximized: false,
+        };
+        let s3 = PersistedDesktopWindowState {
+            version: 1,
+            bounds: DesktopWindowBounds {
+                x: 240,
+                y: 120,
+                width: 1400,
+                height: 900,
+            },
+            is_maximized: true,
+        };
+
+        // Coalesce rapid updates into a single debounced disk write.
+        for step in 0..10 {
+            persister.schedule(PersistedDesktopWindowState {
+                version: 1,
+                bounds: DesktopWindowBounds {
+                    x: 100 + step * 10,
+                    y: 80,
+                    width: 1200,
+                    height: 800,
+                },
+                is_maximized: false,
+            });
+        }
+        persister.schedule(s1.clone());
+        persister.schedule(s1.clone()); // identical pending state is a no-op
+        assert!(!path.exists(), "schedule must not write synchronously on GUI thread");
+
+        let wait_deadline = Instant::now() + Duration::from_secs(2);
+        while persister.write_count() == 0 && Instant::now() < wait_deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(persister.write_count(), 1, "burst should coalesce to 1 write");
+        assert_eq!(read_desktop_window_state(&path), Some(s1.clone()));
+
+        // Scheduling the already-written state must not trigger another write.
+        persister.schedule(s1.clone());
+        std::thread::sleep(Duration::from_millis(110));
+        assert_eq!(persister.write_count(), 1, "identical state must be deduped");
+
+        // Scheduling a change then reverting back to last_written before debounce cancels the write.
+        persister.schedule(s2.clone());
+        persister.schedule(s1.clone());
+        std::thread::sleep(Duration::from_millis(110));
+        assert_eq!(persister.write_count(), 1, "reverted state must cancel pending write");
+
+        // flush_sync() writes immediately without waiting for the debounce timer.
+        let slow_persister =
+            WindowStatePersister::with_debounce(path.clone(), Duration::from_secs(30));
+        slow_persister.seed_persisted(s1);
+        slow_persister.schedule(s3.clone());
+        let start = Instant::now();
+        slow_persister.flush_sync().expect("flush_sync should write dirty state");
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "flush_sync must not wait for debounce timer"
+        );
+        assert_eq!(slow_persister.write_count(), 1);
+        assert_eq!(read_desktop_window_state(&path), Some(s3));
+
+        // Second flush_sync() with no new changes skips disk write.
+        slow_persister.flush_sync().expect("clean flush_sync should succeed");
+        assert_eq!(slow_persister.write_count(), 1);
+
+        drop(persister);
+        drop(slow_persister);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

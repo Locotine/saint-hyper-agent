@@ -1,12 +1,62 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   createTauriDesktopBridge,
+  parseBinaryComputerPreviewFrame,
   parseBrowserAnnotationEvent,
   parseBrowserOpenPanelRequest,
   parseComputerPreviewFrame,
   parseQuitConfirmationRequest,
   type TauriRuntimeAdapter,
 } from "./preloadBridge";
+
+function packBinaryPreviewFrame(
+  windowId: number,
+  seq: number,
+  jpeg: readonly number[],
+): ArrayBuffer {
+  const buf = new ArrayBuffer(16 + jpeg.length);
+  const view = new DataView(buf);
+  view.setUint32(0, windowId >>> 0, true);
+  view.setUint32(4, Math.floor(windowId / 0x100000000) >>> 0, true);
+  view.setUint32(8, seq >>> 0, true);
+  view.setUint32(12, Math.floor(seq / 0x100000000) >>> 0, true);
+  new Uint8Array(buf, 16).set(jpeg);
+  return buf;
+}
+
+function createMockChannelAdapter() {
+  const base = createMockAdapter();
+  let nextCallbackId = 100;
+  const callbacks = new Map<number, (payload: unknown) => void>();
+  const unregisteredIds: number[] = [];
+
+  const adapter: TauriRuntimeAdapter = {
+    ...base.adapter,
+    registerCallback: (callback) => {
+      const id = nextCallbackId++;
+      callbacks.set(id, callback);
+      return {
+        id,
+        unregister: () => {
+          callbacks.delete(id);
+          unregisteredIds.push(id);
+        },
+      };
+    },
+  };
+
+  const runCallback = (id: number, payload: unknown) => {
+    callbacks.get(id)?.(payload);
+  };
+
+  return {
+    ...base,
+    adapter,
+    callbacks,
+    unregisteredIds,
+    runCallback,
+  };
+}
 
 function createMockAdapter() {
   const listeners = new Map<string, Set<(payload: unknown) => void>>();
@@ -300,5 +350,114 @@ describe("createTauriDesktopBridge", () => {
       allow: "yes" as unknown as boolean,
     });
     expect(invoke).not.toHaveBeenCalled();
+  });
+
+  it("streams binary preview frames over Tauri Channel with in-order reassembly and single-parse fan-out", () => {
+    const { adapter, invoke, callbacks, unregisteredIds, runCallback } = createMockChannelAdapter();
+    const bridge = createTauriDesktopBridge({ wsUrl: null, zoomFactor: 1 }, adapter);
+
+    const seenA: Array<{ windowId: number; seq: number; jpeg: Uint8Array }> = [];
+    const seenB: Array<{ windowId: number; seq: number; jpeg: Uint8Array }> = [];
+    const unsubA = bridge.computerPreview!.onFrame((frame) => seenA.push(frame));
+    const unsubB = bridge.computerPreview!.onFrame((frame) => seenB.push(frame));
+
+    expect(invoke).toHaveBeenCalledTimes(1);
+    expect(invoke).toHaveBeenCalledWith("desktop_computer_preview_subscribe", {
+      channel: "__CHANNEL__:100",
+    });
+    expect(callbacks.has(100)).toBe(true);
+
+    // Out-of-order Tauri v2 channel chunks: index 1 arrives before index 0.
+    const frame0Buf = packBinaryPreviewFrame(0x1_0000_002a, 1, [0xff, 0xd8, 0xaa, 0xd9]);
+    const frame1Buf = packBinaryPreviewFrame(77, 2, [0xff, 0xd8, 0xbb, 0xd9]);
+    const frame2Buf = packBinaryPreviewFrame(77, 3, [0xff, 0xd8, 0xcc, 0xd9]);
+
+    runCallback(100, { message: frame1Buf, index: 1 });
+    expect(seenA).toHaveLength(0);
+    expect(seenB).toHaveLength(0);
+
+    runCallback(100, { message: frame0Buf, index: 0 });
+    expect(seenA).toHaveLength(2);
+    expect(seenB).toHaveLength(2);
+
+    // Ordered delivery + 64-bit little-endian windowId + zero-copy buffer view.
+    expect(seenA[0]?.windowId).toBe(0x1_0000_002a);
+    expect(seenA[0]?.seq).toBe(1);
+    expect(Array.from(seenA[0]!.jpeg)).toEqual([0xff, 0xd8, 0xaa, 0xd9]);
+    expect(seenA[0]!.jpeg.buffer).toBe(frame0Buf);
+    expect(seenA[0]!.jpeg.byteOffset).toBe(16);
+
+    expect(seenA[1]?.windowId).toBe(77);
+    expect(seenA[1]?.seq).toBe(2);
+    expect(Array.from(seenA[1]!.jpeg)).toEqual([0xff, 0xd8, 0xbb, 0xd9]);
+
+    // Single-parse fan-out: both subscribers receive the exact same parsed frame & Uint8Array instance.
+    expect(seenA[0]).toBe(seenB[0]);
+    expect(seenA[0]!.jpeg).toBe(seenB[0]!.jpeg);
+    expect(seenA[1]).toBe(seenB[1]);
+
+    // Direct ArrayBuffer delivery (without { message, index } wrapper) is also supported.
+    runCallback(100, frame2Buf);
+    expect(seenA).toHaveLength(3);
+    expect(seenA[2]?.seq).toBe(3);
+    expect(seenA[2]).toBe(seenB[2]);
+
+    // Refcount teardown: removing first listener keeps channel active; removing last unregisters + unsubscribes.
+    unsubA();
+    expect(callbacks.has(100)).toBe(true);
+    expect(invoke).toHaveBeenCalledTimes(1);
+
+    unsubB();
+    expect(callbacks.has(100)).toBe(false);
+    expect(unregisteredIds).toEqual([100]);
+    expect(invoke).toHaveBeenCalledTimes(2);
+    expect(invoke).toHaveBeenLastCalledWith("desktop_computer_preview_unsubscribe");
+  });
+
+  it("handles Tauri Channel end envelope and parses jpegBase64 fallback payloads", () => {
+    // 1. Base64 fallback payload (`jpegBase64` field) + direct binary parser validation.
+    const b64 = btoa(String.fromCharCode(0xff, 0xd8, 0x01, 0x02, 0xff, 0xd9));
+    const parsedB64 = parseComputerPreviewFrame({
+      windowId: 99,
+      seq: 5,
+      jpegBase64: b64,
+    });
+    expect(parsedB64).toEqual({
+      windowId: 99,
+      seq: 5,
+      jpeg: new Uint8Array([0xff, 0xd8, 0x01, 0x02, 0xff, 0xd9]),
+    });
+    expect(parseComputerPreviewFrame({ windowId: 99, seq: 5, jpegBase64: "" })).toBeNull();
+    expect(parseBinaryComputerPreviewFrame(new ArrayBuffer(16))).toBeNull();
+
+    // 2. Fallback event fan-out delivers single parsed frame instance across subscribers.
+    const { adapter: fallbackAdapter, emit } = createMockAdapter();
+    const fallbackBridge = createTauriDesktopBridge(
+      { wsUrl: null, zoomFactor: 1 },
+      fallbackAdapter,
+    );
+    const fanA: unknown[] = [];
+    const fanB: unknown[] = [];
+    const offA = fallbackBridge.computerPreview!.onFrame((f) => fanA.push(f));
+    const offB = fallbackBridge.computerPreview!.onFrame((f) => fanB.push(f));
+    emit("computerPreview.frame", { windowId: 12, seq: 4, jpegBase64: b64 });
+    expect(fanA).toHaveLength(1);
+    expect(fanB).toHaveLength(1);
+    expect(fanA[0]).toBe(fanB[0]);
+    offA();
+    offB();
+
+    // 3. Tauri channel `{ end: true, index }` unregisters callback once pending messages drain.
+    const { adapter, callbacks, unregisteredIds, runCallback } = createMockChannelAdapter();
+    const bridge = createTauriDesktopBridge({ wsUrl: null, zoomFactor: 1 }, adapter);
+    const received: number[] = [];
+    const unsub = bridge.computerPreview!.onFrame((f) => received.push(f.seq));
+    runCallback(100, { end: true, index: 1 });
+    expect(callbacks.has(100)).toBe(true);
+    runCallback(100, { message: packBinaryPreviewFrame(5, 11, [1, 2, 3]), index: 0 });
+    expect(received).toEqual([11]);
+    expect(callbacks.has(100)).toBe(false);
+    expect(unregisteredIds).toEqual([100]);
+    unsub();
   });
 });

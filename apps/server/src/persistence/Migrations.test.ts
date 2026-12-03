@@ -691,6 +691,7 @@ managedAttachmentsLegacyLayer("managed attachment migration after private migrat
         [142, "CyberSecurityScanners"],
         [143, "CyberSecurityPartialRuns"],
         [144, "ClientOwnership"],
+        [145, "PerformanceIndexes"],
       ]);
 
       const tracker = yield* trackerRows(sql);
@@ -787,6 +788,7 @@ managedAttachmentsLegacyLayer("managed attachment migration after private migrat
           { migration_id: 142, name: "CyberSecurityScanners" },
           { migration_id: 143, name: "CyberSecurityPartialRuns" },
           { migration_id: 144, name: "ClientOwnership" },
+          { migration_id: 145, name: "PerformanceIndexes" },
         ],
       );
       const groupConfigColumns = yield* sql<{ readonly name: string }>`
@@ -963,6 +965,7 @@ agentGatewayRetentionLegacyLayer(
           [142, "CyberSecurityScanners"],
           [143, "CyberSecurityPartialRuns"],
           [144, "ClientOwnership"],
+          [145, "PerformanceIndexes"],
         ]);
 
         const columns = yield* sql<{ readonly name: string }>`
@@ -1102,6 +1105,7 @@ spacesMigrationCollisionLayer("Spaces migration after the private migration 70 c
         [142, "CyberSecurityScanners"],
         [143, "CyberSecurityPartialRuns"],
         [144, "ClientOwnership"],
+        [145, "PerformanceIndexes"],
       ]);
 
       const tracker = yield* trackerRows(sql);
@@ -1182,6 +1186,7 @@ spacesMigrationCollisionLayer("Spaces migration after the private migration 70 c
           [142, "CyberSecurityScanners"],
           [143, "CyberSecurityPartialRuns"],
           [144, "ClientOwnership"],
+          [145, "PerformanceIndexes"],
         ],
       );
 
@@ -1316,6 +1321,7 @@ spacesMigrationCollisionLayer("Spaces migration after the private migration 70 c
         [142, "CyberSecurityScanners"],
         [143, "CyberSecurityPartialRuns"],
         [144, "ClientOwnership"],
+        [145, "PerformanceIndexes"],
       ]);
 
       const tracker = yield* trackerRows(sql);
@@ -1392,6 +1398,7 @@ spacesMigrationCollisionLayer("Spaces migration after the private migration 70 c
           [142, "CyberSecurityScanners"],
           [143, "CyberSecurityPartialRuns"],
           [144, "ClientOwnership"],
+          [145, "PerformanceIndexes"],
         ],
       );
       const preservedSpaces = yield* sql<{ readonly spaceId: string }>`

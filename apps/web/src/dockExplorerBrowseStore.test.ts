@@ -5,6 +5,7 @@ import { dropFileOnSplitZone } from "./editorViewState";
 import {
   dockExplorerSplitLayout,
   EMPTY_DOCK_EXPLORER_BROWSE_STATE,
+  MAX_DOCK_EXPLORER_BROWSE_THREADS,
   selectDockExplorerBrowseState,
   useDockExplorerBrowseStore,
 } from "./dockExplorerBrowseStore";
@@ -110,5 +111,27 @@ describe("dockExplorerBrowseStore", () => {
       openFilePaths: ["a.ts"],
       selectedFilePath: "a.ts",
     });
+  });
+
+  it("clears, prunes, and LRU-caps per-thread browse states", () => {
+    const store = useDockExplorerBrowseStore.getState();
+    for (let index = 0; index < MAX_DOCK_EXPLORER_BROWSE_THREADS + 3; index += 1) {
+      store.selectFile(ThreadId.makeUnsafe(`browse-${index}`), `file-${index}.ts`);
+    }
+
+    expect(Object.keys(useDockExplorerBrowseStore.getState().browseStateByThreadId)).toHaveLength(
+      MAX_DOCK_EXPLORER_BROWSE_THREADS,
+    );
+    expect(useDockExplorerBrowseStore.getState().browseStateByThreadId["browse-0"]).toBeUndefined();
+
+    const newest = ThreadId.makeUnsafe(`browse-${MAX_DOCK_EXPLORER_BROWSE_THREADS + 2}`);
+    store.clearThreadBrowseState(newest);
+    expect(useDockExplorerBrowseStore.getState().browseStateByThreadId[newest]).toBeUndefined();
+
+    const keep = ThreadId.makeUnsafe(`browse-${MAX_DOCK_EXPLORER_BROWSE_THREADS + 1}`);
+    store.pruneThreadBrowseStates(new Set([keep]));
+    expect(Object.keys(useDockExplorerBrowseStore.getState().browseStateByThreadId)).toEqual([
+      keep,
+    ]);
   });
 });

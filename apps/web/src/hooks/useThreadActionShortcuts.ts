@@ -7,7 +7,11 @@ import { resolveShortcutCommand } from "../keybindings";
 import { hasOpenDismissibleOverlay } from "../lib/editableEventTarget";
 import { isTerminalFocused } from "../lib/terminalFocus";
 import { resolveSplitViewFocusedPaneThreadId, type SplitView } from "../splitViewStore";
-import { selectThreadTerminalState, type ThreadTerminalState } from "../terminalStateStore";
+import {
+  selectThreadTerminalState,
+  useTerminalStateStore,
+  type ThreadTerminalState,
+} from "../terminalStateStore";
 import type { SidebarThreadSummary } from "../types";
 
 export interface ThreadActionShortcutsInput {
@@ -16,7 +20,7 @@ export interface ThreadActionShortcutsInput {
   readonly routeThreadId: ThreadId | null;
   readonly activeSplitView: SplitView | null | undefined;
   readonly threadById: Readonly<Record<string, SidebarThreadSummary>>;
-  readonly terminalStateByThreadId: Record<ScopedThreadId, ThreadTerminalState>;
+  readonly terminalStateByThreadId?: Record<ScopedThreadId, ThreadTerminalState> | undefined;
   readonly canSnooze: (thread: SidebarThreadSummary) => boolean;
   readonly onArchive: (threadId: ThreadId) => Promise<void>;
   readonly onSnooze: (threadId: ThreadId) => void;
@@ -40,15 +44,17 @@ export function useThreadActionShortcuts({
     ? resolveSplitViewFocusedPaneThreadId(activeSplitView)
     : routeThreadId;
   const thread = threadId ? threadById[threadId] : undefined;
-  const terminalState = threadId
-    ? selectThreadTerminalState(terminalStateByThreadId, scopeLocalThread(threadId))
-    : null;
-  const terminalOpen = terminalState?.terminalOpen ?? false;
-  const terminalWorkspaceOpen = terminalState?.presentationMode === "workspace" && terminalOpen;
   useEffect(() => {
     if (!enabled || !thread || thread.archivedAt != null) return;
     const handler = (event: KeyboardEvent) => {
       if (event.defaultPrevented || event.repeat || event.isComposing) return;
+      const terminalStates =
+        terminalStateByThreadId ?? useTerminalStateStore.getState().terminalStateByThreadId;
+      const terminalState = threadId
+        ? selectThreadTerminalState(terminalStates, scopeLocalThread(threadId))
+        : null;
+      const terminalOpen = terminalState?.terminalOpen ?? false;
+      const terminalWorkspaceOpen = terminalState?.presentationMode === "workspace" && terminalOpen;
       const command = resolveShortcutCommand(event, keybindings, {
         context: {
           composerFocus:
@@ -90,10 +96,9 @@ export function useThreadActionShortcuts({
   }, [
     enabled,
     thread,
+    threadId,
     keybindings,
-    terminalOpen,
-    terminalWorkspaceOpen,
-    terminalState,
+    terminalStateByThreadId,
     canSnooze,
     onArchive,
     onSnooze,

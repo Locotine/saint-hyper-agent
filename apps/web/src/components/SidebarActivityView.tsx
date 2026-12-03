@@ -6,6 +6,7 @@
 
 import { scopeLocalThread } from "@saint/shared/hostId";
 import {
+  memo,
   useCallback,
   useEffect,
   useMemo,
@@ -106,7 +107,8 @@ import {
   MenuSeparator,
   MenuTrigger,
 } from "./ui/menu";
-import { Tooltip, TooltipTrigger } from "./ui/tooltip";
+import { LazySidebarTooltip } from "./SidebarLazyHoverCard";
+import { TooltipTrigger } from "./ui/tooltip";
 
 const ACTIVITY_LIST_BASE_LIMIT = 20;
 const ACTIVITY_LIST_PAGE_SIZE = 20;
@@ -119,7 +121,7 @@ function stopRowActivation(event: MouseEvent) {
   event.stopPropagation();
 }
 
-export function ActivityThreadRow({
+export const ActivityThreadRow = memo(function ActivityThreadRow({
   thread,
   project,
   isActive,
@@ -195,7 +197,7 @@ export function ActivityThreadRow({
   });
 
   return (
-    <Tooltip>
+    <LazySidebarTooltip renderPopup={() => renderHoverCard(hoverAnchorId)}>
       <TooltipTrigger
         {...SIDEBAR_HOVER_CARD_TRIGGER_PROPS}
         render={
@@ -362,10 +364,9 @@ export function ActivityThreadRow({
           />
         </span>
       </TooltipTrigger>
-      {renderHoverCard(hoverAnchorId)}
-    </Tooltip>
+    </LazySidebarTooltip>
   );
-}
+});
 
 /** The same accessible Snoozed section serves Activity and the classic sidebar. */
 export function SidebarSnoozedThreadsSection({

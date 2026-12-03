@@ -11,12 +11,11 @@ import { useNavigate, useRouter } from "@tanstack/react-router";
 import {
   LOCAL_HOST_ID,
   parseScopedThreadId,
-  scopeLocalThread,
   scopeThread,
   threadRouteParam,
   unscopeThread,
 } from "@saint/shared/hostId";
-import { useEffect, useLayoutEffect, useMemo, useRef, useSyncExternalStore } from "react";
+import { useEffect, useLayoutEffect, useMemo, useSyncExternalStore } from "react";
 import { useShallow } from "zustand/react/shallow";
 
 import { useComposerDraftStore } from "../composerDraftStore";
@@ -33,7 +32,7 @@ import {
   type OpenThreadTabSource,
 } from "../openThreadTabs.logic";
 import { useOpenThreadTabsStore } from "../openThreadTabsStore";
-import { useHostId } from "../hosts/hostScope";
+import { useHostHandle, useHostId } from "../hosts/hostScope";
 import { useStore } from "../store";
 import { selectThreadActivities } from "../threadDerivation";
 import { selectThreadTerminalState, useTerminalStateStore } from "../terminalStateStore";
@@ -50,7 +49,7 @@ export function useOpenThreadTabs(input: {
 }): OpenThreadTab[] {
   const { activeThreadId } = input;
   const scopedThreadIds = useOpenThreadTabsStore((state) => state.threadIds);
-  const hostId = useHostId();
+  const { hostId, store: hostStore } = useHostHandle();
   const threadIds = useMemo(
     () => hostOpenThreadIds(scopedThreadIds, hostId),
     [scopedThreadIds, hostId],
@@ -87,29 +86,36 @@ export function useOpenThreadTabs(input: {
       ),
     ),
   );
-  // Once per mount after hydration: pruning on every thread change would also drop tabs
-  // for threads that only disappear transiently (a draft promoting to a server thread).
-  // Between prunes, tab derivation already hides ids that cannot keep a tab.
-  const didPruneRef = useRef(false);
+  // Prune deleted/archived tabs once this host's snapshot is hydrated and whenever any
+  // open tab's summary updates (both local and hydrated remote hosts), while protecting
+  // the active thread, active draft threads, and in-flight composer sends/promotions.
   useEffect(() => {
-    // Only this computer's snapshot is authoritative; a remote chat's strip leaves pruning to local chats.
-    if (hostId !== LOCAL_HOST_ID || !threadsHydrated || didPruneRef.current) return;
-    didPruneRef.current = true;
+    if (!threadsHydrated || threadIds.length === 0) return;
     const { draftThreadsByThreadId } = useComposerDraftStore.getState();
-    const { sidebarThreadSummaryById } = useStore.getState();
+    const { sidebarThreadSummaryById } = hostStore.getState();
     pruneThreadTabs((scoped) => {
       const { hostId: tabHostId, threadId } = unscopeThread(scoped);
-      // Another host's tabs stay.
-      if (tabHostId !== LOCAL_HOST_ID) return true;
+      // Other hosts' tabs stay intact while viewing this host.
+      if (tabHostId !== hostId) return true;
       return (
         threadId === activeThreadId ||
+        activeComposerSendThreadIds.has(threadId) ||
         canKeepOpenThreadTab(
           sidebarThreadSummaryById[threadId],
-          draftThreadsByThreadId[scopeLocalThread(threadId)] !== undefined,
+          draftThreadsByThreadId[scoped] !== undefined,
         )
       );
     });
-  }, [activeThreadId, hostId, pruneThreadTabs, threadsHydrated]);
+  }, [
+    activeComposerSendThreadIds,
+    activeThreadId,
+    hostId,
+    hostStore,
+    pruneThreadTabs,
+    summaries,
+    threadIds,
+    threadsHydrated,
+  ]);
 
   const sources = threadIds.map((threadId, index): OpenThreadTabSource => {
     const summary = summaries[index];

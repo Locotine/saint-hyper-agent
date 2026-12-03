@@ -6,11 +6,14 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::watch;
+use tokio::sync::{watch, Semaphore};
 
 use crate::backend::BackendSupervisor;
 use crate::remote_ssh::{
@@ -20,6 +23,10 @@ use crate::updater::now_iso8601;
 
 pub const DEFAULT_LAN_RELAY_PORT: u16 = 3883;
 pub const MAX_LAN_RELAY_SESSIONS: usize = 64;
+pub const MAX_LAN_RELAY_CONNECTIONS: usize = 128;
+pub const MAX_LAN_FORWARD_CONNECTIONS: usize = 64;
+const HTTP_PROXY_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+const LONG_LIVED_PROXY_IDLE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const LAN_SESSION_COOKIE_NAME: &str = "saint_lan_session";
 const LAN_RELAY_CAPABILITY_COOKIE_NAME: &str = "saint_lan_relay";
 const MAX_CONTROL_API_BODY_BYTES: usize = 64 * 1024;
@@ -544,17 +551,178 @@ fn parse_ipconfig(text: &str) -> Vec<(String, Ipv4Addr)> {
     out
 }
 
+fn configure_relay_socket(stream: &TcpStream) {
+    let _ = stream.set_nodelay(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let fd = stream.as_raw_fd();
+        let enable: libc::c_int = 1;
+        // SAFETY: `fd` is a valid open socket owned by `stream` and `enable` is a valid `c_int`.
+        unsafe {
+            let _ = libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_KEEPALIVE,
+                (&enable as *const libc::c_int).cast::<libc::c_void>(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+    }
+}
+
+fn is_sse_request(headers: &[(String, String)]) -> bool {
+    headers.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("accept")
+            && v.to_ascii_lowercase().contains("text/event-stream")
+    })
+}
+
+fn proxy_idle_timeout(headers: &[(String, String)], is_upgrade: bool) -> Duration {
+    if is_upgrade || is_sse_request(headers) {
+        LONG_LIVED_PROXY_IDLE_TIMEOUT
+    } else {
+        HTTP_PROXY_IDLE_TIMEOUT
+    }
+}
+
+struct ActivityTracker {
+    started: Instant,
+    last_activity_ms: AtomicU64,
+}
+
+impl ActivityTracker {
+    fn new() -> Self {
+        Self {
+            started: Instant::now(),
+            last_activity_ms: AtomicU64::new(0),
+        }
+    }
+
+    fn touch(&self) {
+        let elapsed = self.started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+        self.last_activity_ms.store(elapsed, Ordering::Relaxed);
+    }
+
+    fn idle_duration(&self) -> Duration {
+        let now = self.started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+        let last = self.last_activity_ms.load(Ordering::Relaxed);
+        Duration::from_millis(now.saturating_sub(last))
+    }
+}
+
+struct ActivityTrackedIo<'a, T> {
+    inner: &'a mut T,
+    tracker: &'a ActivityTracker,
+}
+
+impl<T: AsyncRead + Unpin> AsyncRead for ActivityTrackedIo<'_, T> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let poll = Pin::new(&mut *self.inner).poll_read(cx, buf);
+        if matches!(&poll, Poll::Ready(Ok(()))) && buf.filled().len() > before {
+            self.tracker.touch();
+        }
+        poll
+    }
+}
+
+impl<T: AsyncWrite + Unpin> AsyncWrite for ActivityTrackedIo<'_, T> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let poll = Pin::new(&mut *self.inner).poll_write(cx, buf);
+        if matches!(&poll, Poll::Ready(Ok(n)) if *n > 0) {
+            self.tracker.touch();
+        }
+        poll
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut *self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut *self.inner).poll_shutdown(cx)
+    }
+}
+
+async fn wait_for_idle_timeout(tracker: &ActivityTracker, idle_timeout: Duration) {
+    loop {
+        let idle = tracker.idle_duration();
+        if idle >= idle_timeout {
+            return;
+        }
+        tokio::time::sleep(idle_timeout - idle).await;
+    }
+}
+
+async fn copy_bidirectional_with_idle_timeout<A, B>(
+    a: &mut A,
+    b: &mut B,
+    idle_timeout: Duration,
+) -> std::io::Result<(u64, u64)>
+where
+    A: AsyncRead + AsyncWrite + Unpin,
+    B: AsyncRead + AsyncWrite + Unpin,
+{
+    let tracker = ActivityTracker::new();
+    let mut tracked_a = ActivityTrackedIo {
+        inner: a,
+        tracker: &tracker,
+    };
+    let mut tracked_b = ActivityTrackedIo {
+        inner: b,
+        tracker: &tracker,
+    };
+    tokio::select! {
+        res = tokio::io::copy_bidirectional(&mut tracked_a, &mut tracked_b) => res,
+        () = wait_for_idle_timeout(&tracker, idle_timeout) => {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "LAN relay proxy stream idle timeout",
+            ))
+        }
+    }
+}
+
 async fn run_relay_accept_loop(
+    listener: TcpListener,
+    stop_rx: watch::Receiver<bool>,
+    inner: Arc<Mutex<RelayInner>>,
+    backend: Arc<BackendSupervisor>,
+    remote_ssh: Arc<RemoteSshManager>,
+) {
+    run_relay_accept_loop_with_limit(
+        listener,
+        stop_rx,
+        inner,
+        backend,
+        remote_ssh,
+        MAX_LAN_RELAY_CONNECTIONS,
+    )
+    .await;
+}
+
+async fn run_relay_accept_loop_with_limit(
     listener: TcpListener,
     mut stop_rx: watch::Receiver<bool>,
     inner: Arc<Mutex<RelayInner>>,
     backend: Arc<BackendSupervisor>,
     remote_ssh: Arc<RemoteSshManager>,
+    max_connections: usize,
 ) {
     let relay_local_ip = listener
         .local_addr()
         .map(|addr| addr.ip())
         .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    let conn_semaphore = Arc::new(Semaphore::new(max_connections.max(1)));
     loop {
         tokio::select! {
             changed = stop_rx.changed() => {
@@ -566,11 +734,21 @@ async fn run_relay_accept_loop(
                 let Ok((stream, remote_addr)) = accepted else {
                     continue;
                 };
+                configure_relay_socket(&stream);
+                let Ok(permit) = Arc::clone(&conn_semaphore).try_acquire_owned() else {
+                    let resp = build_json_error_response(
+                        "503 Service Unavailable",
+                        "Too many active LAN relay connections.",
+                    );
+                    let _ = stream.try_write(resp.as_bytes());
+                    continue;
+                };
                 let inner_conn = Arc::clone(&inner);
                 let backend_conn = Arc::clone(&backend);
                 let remote_ssh_conn = Arc::clone(&remote_ssh);
                 let stop_conn = stop_rx.clone();
                 tokio::spawn(async move {
+                    let _permit = permit;
                     if let Err(err) = handle_relay_connection(stream, remote_addr, relay_local_ip, inner_conn, backend_conn, remote_ssh_conn, stop_conn).await {
                         eprintln!("[lan-relay] {remote_addr}: {err}");
                     }
@@ -826,9 +1004,29 @@ async fn run_forward_proxy_accept_loop(
     listener: TcpListener,
     local_port: u16,
     inner: Arc<Mutex<RelayInner>>,
+    proxy_stop_rx: watch::Receiver<bool>,
+    relay_stop_rx: watch::Receiver<bool>,
+) {
+    run_forward_proxy_accept_loop_with_limit(
+        listener,
+        local_port,
+        inner,
+        proxy_stop_rx,
+        relay_stop_rx,
+        MAX_LAN_FORWARD_CONNECTIONS,
+    )
+    .await;
+}
+
+async fn run_forward_proxy_accept_loop_with_limit(
+    listener: TcpListener,
+    local_port: u16,
+    inner: Arc<Mutex<RelayInner>>,
     mut proxy_stop_rx: watch::Receiver<bool>,
     mut relay_stop_rx: watch::Receiver<bool>,
+    max_connections: usize,
 ) {
+    let conn_semaphore = Arc::new(Semaphore::new(max_connections.max(1)));
     loop {
         tokio::select! {
             changed = proxy_stop_rx.changed() => {
@@ -845,10 +1043,20 @@ async fn run_forward_proxy_accept_loop(
                 let Ok((stream, _remote_addr)) = accepted else {
                     continue;
                 };
+                configure_relay_socket(&stream);
+                let Ok(permit) = Arc::clone(&conn_semaphore).try_acquire_owned() else {
+                    let resp = build_json_error_response(
+                        "503 Service Unavailable",
+                        "Too many active forwarded port connections.",
+                    );
+                    let _ = stream.try_write(resp.as_bytes());
+                    continue;
+                };
                 let inner_conn = Arc::clone(&inner);
                 let stop_a = proxy_stop_rx.clone();
                 let stop_b = relay_stop_rx.clone();
                 tokio::spawn(async move {
+                    let _permit = permit;
                     let _ = handle_isolated_forward_connection(
                         stream,
                         local_port,
@@ -923,6 +1131,7 @@ async fn handle_isolated_forward_connection(
             return Ok(());
         }
     };
+    configure_relay_socket(&upstream);
     let forward_header = build_forwarded_request_header(
         &parsed.method,
         &parsed.target,
@@ -940,8 +1149,9 @@ async fn handle_isolated_forward_connection(
             .await
             .map_err(|e| e.to_string())?;
     }
+    let idle_timeout = proxy_idle_timeout(&parsed.headers, is_upgrade);
     tokio::select! {
-        _ = tokio::io::copy_bidirectional(&mut client_stream, &mut upstream) => {}
+        _ = copy_bidirectional_with_idle_timeout(&mut client_stream, &mut upstream, idle_timeout) => {}
         _ = revoke_rx.changed() => {}
         _ = proxy_stop_rx.changed() => {}
         _ = relay_stop_rx.changed() => {}
@@ -1239,6 +1449,7 @@ async fn handle_remote_ssh_route(
                 return Ok(());
             }
         };
+        configure_relay_socket(&upstream);
         let forward_header = build_forwarded_request_header(
             &parsed.method,
             &rewritten_target,
@@ -1256,8 +1467,9 @@ async fn handle_remote_ssh_route(
                 .await
                 .map_err(|e| e.to_string())?;
         }
+        let idle_timeout = proxy_idle_timeout(&parsed.headers, is_upgrade);
         tokio::select! {
-            _ = tokio::io::copy_bidirectional(client_stream, &mut upstream) => {}
+            _ = copy_bidirectional_with_idle_timeout(client_stream, &mut upstream, idle_timeout) => {}
             _ = revoke_rx.changed() => {}
             _ = stop_rx.changed() => {}
         }
@@ -1811,6 +2023,8 @@ async fn handle_relay_connection(
             )
         };
 
+    configure_relay_socket(&upstream);
+
     // Rewrite request line and Host/Origin headers so loopback guards on `saint-server` succeed
     let forward_header = build_forwarded_request_header(
         &parsed.method,
@@ -1831,8 +2045,9 @@ async fn handle_relay_connection(
             .map_err(|e| e.to_string())?;
     }
 
+    let idle_timeout = proxy_idle_timeout(&parsed.headers, is_upgrade);
     tokio::select! {
-        _ = tokio::io::copy_bidirectional(&mut client_stream, &mut upstream) => {}
+        _ = copy_bidirectional_with_idle_timeout(&mut client_stream, &mut upstream, idle_timeout) => {}
         _ = revoke_rx.changed() => {}
         _ = stop_rx.changed() => {}
     }
@@ -3028,5 +3243,123 @@ mod tests {
             .and_then(|v| v.parse::<usize>().ok())
             .expect("Content-Length header");
         assert_eq!(content_len, body.len());
+    }
+
+    #[tokio::test]
+    async fn copy_bidirectional_idle_timeout_closes_idle_streams_and_preserves_active_streams() {
+        // 1. Completely idle stream terminates with TimedOut promptly.
+        let (client_end, mut proxy_a) = tokio::io::duplex(256);
+        let (mut proxy_b, upstream_end) = tokio::io::duplex(256);
+        let err = copy_bidirectional_with_idle_timeout(
+            &mut proxy_a,
+            &mut proxy_b,
+            Duration::from_millis(60),
+        )
+        .await
+        .expect_err("idle stream must time out");
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        drop((client_end, upstream_end));
+
+        // 2. Active stream sending keepalive pings every 30ms stays open past 150ms (> 80ms idle limit).
+        let (mut client_end, mut proxy_a) = tokio::io::duplex(256);
+        let (mut proxy_b, mut upstream_end) = tokio::io::duplex(256);
+        let proxy_task = tokio::spawn(async move {
+            copy_bidirectional_with_idle_timeout(
+                &mut proxy_a,
+                &mut proxy_b,
+                Duration::from_millis(90),
+            )
+            .await
+        });
+        let reader_task = tokio::spawn(async move {
+            let mut received = Vec::new();
+            let mut chunk = [0u8; 32];
+            while let Ok(n) = upstream_end.read(&mut chunk).await {
+                if n == 0 {
+                    break;
+                }
+                received.extend_from_slice(&chunk[..n]);
+            }
+            received
+        });
+
+        for _ in 0..5 {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            client_end.write_all(b"ping").await.unwrap();
+        }
+        drop(client_end);
+
+        let copied = proxy_task.await.unwrap().expect("active stream must complete cleanly");
+        assert_eq!(copied.0, 20);
+        let received = reader_task.await.unwrap();
+        assert_eq!(received.len(), 20);
+
+        // 3. Long-lived timeout applies to WebSockets and SSE while plain HTTP uses shorter limit.
+        assert_eq!(proxy_idle_timeout(&[], false), HTTP_PROXY_IDLE_TIMEOUT);
+        assert_eq!(proxy_idle_timeout(&[], true), LONG_LIVED_PROXY_IDLE_TIMEOUT);
+        assert_eq!(
+            proxy_idle_timeout(
+                &[("Accept".to_string(), "text/event-stream".to_string())],
+                false,
+            ),
+            LONG_LIVED_PROXY_IDLE_TIMEOUT
+        );
+    }
+
+    #[tokio::test]
+    async fn relay_accept_loop_caps_concurrent_connections_with_503_and_recovers() {
+        let root = std::env::temp_dir().join(format!(
+            "saint-relay-cap-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let paths = crate::state::SaintPaths::from_base_dir(root.clone());
+        let backend = Arc::new(BackendSupervisor::new(paths.clone()));
+        let remote_ssh = Arc::new(RemoteSshManager::new(paths));
+        let manager = LanRelayManager::new(Arc::clone(&backend), Arc::clone(&remote_ssh));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (_stop_tx, stop_rx) = watch::channel(false);
+        tokio::spawn(run_relay_accept_loop_with_limit(
+            listener,
+            stop_rx,
+            Arc::clone(&manager.inner),
+            backend,
+            remote_ssh,
+            2,
+        ));
+
+        // Hold 2 connections open in header-wait state to saturate the limit of 2.
+        let held1 = TcpStream::connect(addr).await.unwrap();
+        let held2 = TcpStream::connect(addr).await.unwrap();
+        // Give the accept loop a moment to accept both sockets and acquire both permits.
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        let mut overflow = TcpStream::connect(addr).await.unwrap();
+        let mut resp = String::new();
+        let _ = tokio::time::timeout(Duration::from_secs(2), overflow.read_to_string(&mut resp)).await;
+        assert!(
+            resp.starts_with("HTTP/1.1 503"),
+            "saturated relay must reject 3rd concurrent socket with 503, got: {resp:?}"
+        );
+
+        // Release one held socket and verify the relay accepts requests again.
+        drop(held1);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        let mut recovered = TcpStream::connect(addr).await.unwrap();
+        recovered
+            .write_all(format!("GET /pair HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n", addr.port()).as_bytes())
+            .await
+            .unwrap();
+        let mut ok_resp = String::new();
+        let _ = tokio::time::timeout(Duration::from_secs(2), recovered.read_to_string(&mut ok_resp))
+            .await;
+        assert!(
+            ok_resp.starts_with("HTTP/1.1 200"),
+            "relay must accept again after permit release, got: {ok_resp:?}"
+        );
+
+        drop(held2);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

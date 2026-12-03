@@ -2167,6 +2167,102 @@ describe("store event reducer", () => {
     expect(threadsOf(batched)[0]?.updatedAt).toBe("2026-07-09T00:00:01.000Z");
   });
 
+  it("batches interleaved multi-thread activity bursts equivalently to single-event reduction", () => {
+    const threadIdA = ThreadId.makeUnsafe("thread-1");
+    const threadIdB = ThreadId.makeUnsafe("thread-2");
+    const stateA = makeState(makeThread({ id: threadIdA }));
+    const stateB = makeState(makeThread({ id: threadIdB }));
+    const initialState: AppState = {
+      ...stateA,
+      threadIds: [...(stateA.threadIds ?? []), ...(stateB.threadIds ?? [])],
+      threadShellById: { ...stateA.threadShellById, ...stateB.threadShellById },
+      threadSessionById: { ...stateA.threadSessionById, ...stateB.threadSessionById },
+      threadTurnStateById: { ...stateA.threadTurnStateById, ...stateB.threadTurnStateById },
+      messageIdsByThreadId: { ...stateA.messageIdsByThreadId, ...stateB.messageIdsByThreadId },
+      messageByThreadId: { ...stateA.messageByThreadId, ...stateB.messageByThreadId },
+      activityIdsByThreadId: { ...stateA.activityIdsByThreadId, ...stateB.activityIdsByThreadId },
+      activityByThreadId: { ...stateA.activityByThreadId, ...stateB.activityByThreadId },
+      proposedPlanIdsByThreadId: {
+        ...stateA.proposedPlanIdsByThreadId,
+        ...stateB.proposedPlanIdsByThreadId,
+      },
+      proposedPlanByThreadId: {
+        ...stateA.proposedPlanByThreadId,
+        ...stateB.proposedPlanByThreadId,
+      },
+      turnDiffIdsByThreadId: { ...stateA.turnDiffIdsByThreadId, ...stateB.turnDiffIdsByThreadId },
+      turnDiffSummaryByThreadId: {
+        ...stateA.turnDiffSummaryByThreadId,
+        ...stateB.turnDiffSummaryByThreadId,
+      },
+    };
+
+    const events = [
+      makeDomainEvent(
+        "thread.activity-appended",
+        {
+          threadId: threadIdA,
+          activity: makeActivity({
+            id: "a-1",
+            kind: "tool.started",
+            summary: "A1",
+            createdAt: "2026-07-09T00:00:01.000Z",
+          }),
+        },
+        { sequence: 1 },
+      ),
+      makeDomainEvent(
+        "thread.activity-appended",
+        {
+          threadId: threadIdB,
+          activity: makeActivity({
+            id: "b-1",
+            kind: "tool.started",
+            summary: "B1",
+            createdAt: "2026-07-09T00:00:02.000Z",
+          }),
+        },
+        { sequence: 2 },
+      ),
+      makeDomainEvent(
+        "thread.activity-appended",
+        {
+          threadId: threadIdA,
+          activity: makeActivity({
+            id: "a-2",
+            kind: "tool.completed",
+            summary: "A2",
+            createdAt: "2026-07-09T00:00:03.000Z",
+          }),
+        },
+        { sequence: 3 },
+      ),
+      makeDomainEvent(
+        "thread.activity-appended",
+        {
+          threadId: threadIdB,
+          activity: makeActivity({
+            id: "b-2",
+            kind: "tool.completed",
+            summary: "B2",
+            createdAt: "2026-07-09T00:00:04.000Z",
+          }),
+        },
+        { sequence: 4 },
+      ),
+    ];
+
+    const sequential = events.reduce(
+      (state, currentEvent) => applyOrchestrationEventsHotPath(state, [currentEvent]),
+      initialState,
+    );
+    const batched = applyOrchestrationEventsHotPath(initialState, events);
+
+    expect(threadsOf(batched)).toEqual(threadsOf(sequential));
+    expect(batched.activityIdsByThreadId?.[threadIdA]).toEqual(["a-1", "a-2"]);
+    expect(batched.activityIdsByThreadId?.[threadIdB]).toEqual(["b-1", "b-2"]);
+  });
+
   it("keeps richer activity payloads when duplicate events arrive with generic data", () => {
     const threadId = ThreadId.makeUnsafe("thread-1");
     const richActivity = makeActivity({

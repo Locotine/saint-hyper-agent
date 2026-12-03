@@ -116,6 +116,16 @@ export function makeCursorSafeSnapshotLiveStream<Snapshot, E>(input: {
   readonly resumeFromSequence?: number | undefined;
   readonly batchReplay?: boolean | undefined;
   /**
+   * Optional subject-scoped event counter used when the global journal gap
+   * exceeds `ORCHESTRATION_RESUME_REPLAY_LIMIT` so unrelated traffic on other
+   * aggregates does not force a full snapshot fallback for an idle aggregate.
+   */
+  readonly countResumeGap?: (
+    fromSequenceExclusive: number,
+    throughSequenceInclusive: number,
+    limit: number,
+  ) => Effect.Effect<number, E>;
+  /**
    * Guards the resume shortcut against a subject that no longer exists. A hard
    * purge removes a thread's rows while unrelated events keep the journal head
    * above the client's cursor, so the gap check alone would accept the resume
@@ -198,7 +208,19 @@ export function makeCursorSafeSnapshotLiveStream<Snapshot, E>(input: {
           input.resumeSubjectExists === undefined
             ? true
             : yield* duringLive(input.resumeSubjectExists);
-        if (subjectExists && resumeGap >= 0 && resumeGap <= ORCHESTRATION_RESUME_REPLAY_LIMIT) {
+        const withinResumeWindow =
+          subjectExists &&
+          resumeGap >= 0 &&
+          (resumeGap <= ORCHESTRATION_RESUME_REPLAY_LIMIT ||
+            (input.countResumeGap !== undefined &&
+              (yield* duringLive(
+                input.countResumeGap(
+                  resumeFromSequence,
+                  highWaterSequence,
+                  ORCHESTRATION_RESUME_REPLAY_LIMIT + 1,
+                ),
+              )) <= ORCHESTRATION_RESUME_REPLAY_LIMIT));
+        if (withinResumeWindow) {
           yield* bufferedLive.retainAfter((event) => event.sequence > highWaterSequence, false);
           const resumeRows: Array<OrchestrationEvent> = [];
           const releaseResumeRows = () => {

@@ -766,6 +766,36 @@ function requestedActivityInstanceKeys(
   );
 }
 
+const PENDING_INTERACTION_ACTIVITY_KINDS = new Set([
+  "approval.requested",
+  "approval.resolved",
+  "user-input.requested",
+  "user-input.resolved",
+  "provider.approval.respond.failed",
+  "provider.user-input.respond.failed",
+]);
+
+function isActivityPrefixWithoutInteractionChanges(
+  previousActivities: Thread["activities"],
+  nextActivities: Thread["activities"],
+): boolean {
+  if (nextActivities.length < previousActivities.length) {
+    return false;
+  }
+  for (let index = 0; index < previousActivities.length; index += 1) {
+    if (previousActivities[index] !== nextActivities[index]) {
+      return false;
+    }
+  }
+  for (let index = previousActivities.length; index < nextActivities.length; index += 1) {
+    const activity = nextActivities[index];
+    if (activity && PENDING_INTERACTION_ACTIVITY_KINDS.has(activity.kind)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 // Compare consecutive activity snapshots and emit only fresh input-needed transitions.
 export function collectThreadAttentionCandidates(
   previousThreads: readonly Thread[],
@@ -780,17 +810,29 @@ export function collectThreadAttentionCandidates(
     if (!previousThread) {
       continue;
     }
+    // Authoritative empty pending state can never emit an attention candidate.
+    if (
+      (thread.pendingInteractions !== undefined && thread.pendingInteractions.length === 0) ||
+      (thread.pendingInteractions === undefined &&
+        thread.hasPendingApprovals === false &&
+        thread.hasPendingUserInput === false)
+    ) {
+      continue;
+    }
     // Both derivations below are pure functions of these inputs. When none of
     // them changed (the whole workspace during ordinary text streaming, where
     // only message text moves), every next request id already sits in the
     // previous id set and nothing can be emitted, so replaying every thread's
     // activities per streamed token is skipped outright.
-    if (
-      previousThread.activities === thread.activities &&
+    const interactionMetadataUnchanged =
       previousThread.pendingInteractions === thread.pendingInteractions &&
       previousThread.hasPendingApprovals === thread.hasPendingApprovals &&
       previousThread.hasPendingUserInput === thread.hasPendingUserInput &&
-      previousThread.latestTurn?.turnId === thread.latestTurn?.turnId
+      previousThread.latestTurn?.turnId === thread.latestTurn?.turnId;
+    if (
+      interactionMetadataUnchanged &&
+      (previousThread.activities === thread.activities ||
+        isActivityPrefixWithoutInteractionChanges(previousThread.activities, thread.activities))
     ) {
       continue;
     }
@@ -807,14 +849,14 @@ export function collectThreadAttentionCandidates(
         latestTurnId: previousThread.latestTurn?.turnId,
       }).map((request) => request.requestId),
     );
-    const previousApprovalActivityKeys = requestedActivityInstanceKeys(
-      previousThread.activities,
-      "approval.requested",
-    );
-    const previousUserInputActivityKeys = requestedActivityInstanceKeys(
-      previousThread.activities,
-      "user-input.requested",
-    );
+    const previousApprovalActivityKeys =
+      thread.pendingInteractions === undefined
+        ? requestedActivityInstanceKeys(previousThread.activities, "approval.requested")
+        : null;
+    const previousUserInputActivityKeys =
+      thread.pendingInteractions === undefined
+        ? requestedActivityInstanceKeys(previousThread.activities, "user-input.requested")
+        : null;
 
     for (const approval of derivePendingApprovals(thread.activities, thread.pendingInteractions, {
       authoritativeHasPending: thread.hasPendingApprovals,
@@ -822,7 +864,7 @@ export function collectThreadAttentionCandidates(
     })) {
       if (
         previousApprovalIds.has(approval.requestId) ||
-        (thread.pendingInteractions === undefined &&
+        (previousApprovalActivityKeys !== null &&
           previousApprovalActivityKeys.has(
             pendingRequestInstanceKey(approval.requestId, approval.lifecycleGeneration),
           ))
@@ -846,7 +888,7 @@ export function collectThreadAttentionCandidates(
     })) {
       if (
         previousUserInputIds.has(request.requestId) ||
-        (thread.pendingInteractions === undefined &&
+        (previousUserInputActivityKeys !== null &&
           previousUserInputActivityKeys.has(
             pendingRequestInstanceKey(request.requestId, request.lifecycleGeneration),
           ))

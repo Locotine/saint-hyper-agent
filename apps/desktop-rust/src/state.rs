@@ -15,7 +15,7 @@ use crate::lan_relay::LanRelayManager;
 use crate::pty_host::PtyHostManager;
 use crate::remote_ssh::RemoteSshManager;
 use crate::updater::UpdaterCoordinator;
-use crate::window_state::DesktopMenuAccelerators;
+use crate::window_state::{DesktopMenuAccelerators, DesktopWindowState, WindowStatePersister};
 
 pub const APP_DISPLAY_NAME: &str = "Saint Hyper Agent";
 pub const APP_BUNDLE_ID: &str = "com.locotine.saint";
@@ -218,6 +218,8 @@ pub struct DesktopSharedState {
     pub ws_url: RwLock<Option<String>>,
     pub custom_title_bar_active: bool,
     pub menu_accelerators: RwLock<DesktopMenuAccelerators>,
+    pub last_emitted_window_state: Mutex<Option<DesktopWindowState>>,
+    pub window_state_persister: WindowStatePersister,
     pub active_context_menu: Mutex<Option<(String, oneshot::Sender<Option<String>>)>>,
     pub quit_allowed: AtomicBool,
     pub pending_quit_request_id: Mutex<Option<String>>,
@@ -258,11 +260,15 @@ impl DesktopSharedState {
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| backend.current_ws_url().to_string());
 
+        let window_state_persister = WindowStatePersister::new(paths.window_state_path.clone());
+
         Arc::new(Self {
             paths,
             ws_url: RwLock::new(Some(initial_ws_url)),
             custom_title_bar_active,
             menu_accelerators: RwLock::new(DesktopMenuAccelerators::default()),
+            last_emitted_window_state: Mutex::new(None),
+            window_state_persister,
             active_context_menu: Mutex::new(None),
             quit_allowed: AtomicBool::new(false),
             pending_quit_request_id: Mutex::new(None),

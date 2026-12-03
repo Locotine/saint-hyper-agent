@@ -5,7 +5,13 @@
 
 import type { ThreadId } from "@saint/contracts";
 import { scopeLocalThread } from "@saint/shared/hostId";
+import { useBrowserStateStore } from "../browserStateStore";
+import { composerThreadDraftIsPending, useComposerDraftStore } from "../composerDraftStore";
 import { useDiffRenderModeStore } from "../diffRenderModeStore";
+import { useDockExplorerBrowseStore } from "../dockExplorerBrowseStore";
+import { useOpenThreadTabsStore } from "../openThreadTabsStore";
+import { useRightDockStore } from "../rightDockStore";
+import { getActiveComposerSendThreadIds } from "./composerSendOwnership";
 
 interface DeletedThreadClientReconciliationInput {
   threadIds: ReadonlyArray<ThreadId>;
@@ -38,8 +44,35 @@ export async function reconcileDeletedThreadsFromClient(
     return;
   }
 
+  const activeSendThreadIds = getActiveComposerSendThreadIds();
+  const composerDraftStore = useComposerDraftStore.getState();
+  const rightDockStore = useRightDockStore.getState();
+  const browserStateStore = useBrowserStateStore.getState();
+  const dockExplorerBrowseStore = useDockExplorerBrowseStore.getState();
+  const openThreadTabsStore = useOpenThreadTabsStore.getState();
+  const diffRenderModeStore = useDiffRenderModeStore.getState();
+
   for (const threadId of threadIds) {
-    useDiffRenderModeStore.getState().removeThread(scopeLocalThread(threadId));
+    const scopedThreadId = scopeLocalThread(threadId);
+    diffRenderModeStore.removeThread(scopedThreadId);
+    rightDockStore.clearThreadDockState(threadId);
+    browserStateStore.removeThreadState(threadId);
+    dockExplorerBrowseStore.clearThreadBrowseState(threadId);
+    openThreadTabsStore.closeThreadTab(scopedThreadId);
+
+    // Prune orphaned empty/preference-only composer drafts for deleted threads,
+    // never discarding active/promoting draft threads, active sends, or user content.
+    const draft = composerDraftStore.draftsByThreadId[scopedThreadId];
+    if (
+      draft !== undefined &&
+      composerDraftStore.draftThreadsByThreadId[scopedThreadId] === undefined &&
+      !activeSendThreadIds.has(threadId) &&
+      !composerThreadDraftIsPending(draft) &&
+      draft.queuedTurns.length === 0
+    ) {
+      composerDraftStore.clearDraftThread(scopedThreadId);
+    }
+
     input.removeDeletedThreadFromClientState(threadId);
   }
 }

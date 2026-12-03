@@ -6,6 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 #[cfg(not(test))]
 use tauri::Manager;
@@ -15,6 +16,33 @@ use uuid::Uuid;
 pub const MAX_BROWSER_PIPE_FRAME_BYTES: usize = 12 * 1024 * 1024;
 pub const MAX_TAB_HISTORY_ENTRIES: usize = 100;
 pub const MAX_CLOSED_BROWSER_THREAD_SESSIONS: usize = 32;
+pub const MAX_RESIDENT_BROWSER_WEBVIEWS: usize = 6;
+
+/// Selects hidden non-active resident browser tab IDs to evict (least-recently-used first,
+/// tie-broken lexicographically for determinism) so total resident webviews stay within
+/// `max_resident`. Never selects `active_tab_id`.
+pub fn select_browser_webviews_to_evict(
+    resident_tab_ids: &[String],
+    active_tab_id: Option<&str>,
+    last_used: &HashMap<String, u64>,
+    max_resident: usize,
+) -> Vec<String> {
+    if resident_tab_ids.len() <= max_resident {
+        return Vec::new();
+    }
+    let excess = resident_tab_ids.len() - max_resident;
+    let mut candidates: Vec<(u64, &str)> = resident_tab_ids
+        .iter()
+        .filter(|tab_id| Some(tab_id.as_str()) != active_tab_id)
+        .map(|tab_id| (last_used.get(tab_id.as_str()).copied().unwrap_or(0), tab_id.as_str()))
+        .collect();
+    candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+    candidates
+        .into_iter()
+        .take(excess)
+        .map(|(_, tab_id)| tab_id.to_string())
+        .collect()
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -137,6 +165,8 @@ struct ThreadSession {
 pub struct BrowserManager {
     threads: Mutex<HashMap<String, ThreadSession>>,
     visible_thread_id: Mutex<Option<String>>,
+    tab_last_used: Mutex<HashMap<String, u64>>,
+    usage_clock: AtomicU64,
     pipe_path: String,
     capability: String,
 }
@@ -148,8 +178,49 @@ impl BrowserManager {
         Self {
             threads: Mutex::new(HashMap::new()),
             visible_thread_id: Mutex::new(None),
+            tab_last_used: Mutex::new(HashMap::new()),
+            usage_clock: AtomicU64::new(0),
             pipe_path,
             capability,
+        }
+    }
+
+    fn touch_tab(&self, tab_id: &str) {
+        let tick = self.usage_clock.fetch_add(1, Ordering::Relaxed) + 1;
+        if let Ok(mut guard) = self.tab_last_used.lock() {
+            guard.insert(tab_id.to_string(), tick);
+        }
+    }
+
+    fn forget_tab_usage(&self, tab_id: &str) {
+        if let Ok(mut guard) = self.tab_last_used.lock() {
+            guard.remove(tab_id);
+        }
+    }
+
+    fn update_tab_url_from_webview(&self, tab_id: &str, live_url: &str) {
+        let trimmed = live_url.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("about:blank") {
+            return;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if !(lower.starts_with("http://")
+            || lower.starts_with("https://")
+            || lower.starts_with("saint-html-preview:"))
+        {
+            return;
+        }
+        if let Ok(mut guard) = self.threads.lock() {
+            for session in guard.values_mut() {
+                if let Some(tab) = session.state.tabs.iter_mut().find(|t| t.id == tab_id) {
+                    if tab.url != trimmed {
+                        tab.url = trimmed.to_string();
+                        tab.title = Self::default_title_for_url(trimmed);
+                        tab.last_committed_url = Some(trimmed.to_string());
+                    }
+                    break;
+                }
+            }
         }
     }
 
@@ -360,7 +431,13 @@ impl BrowserManager {
             }
         }
 
-        entry.state.clone()
+        let state = entry.state.clone();
+        let active_tab_id = state.active_tab_id.clone();
+        drop(guard);
+        if let Some(tab_id) = active_tab_id {
+            self.touch_tab(&tab_id);
+        }
+        state
     }
 
     pub fn close(&self, thread_id: &str) -> ThreadBrowserState {
@@ -373,10 +450,21 @@ impl BrowserManager {
         entry.bounds = None;
         let result = entry.state.clone();
 
+        let mut pruned_tab_ids: Vec<String> = Vec::new();
         let closed_count = guard.values().filter(|s| !s.state.open).count();
         if closed_count > MAX_CLOSED_BROWSER_THREAD_SESSIONS {
             let target_tid = thread_id.to_string();
-            guard.retain(|tid, s| s.state.open || tid == &target_tid);
+            guard.retain(|tid, s| {
+                let keep = s.state.open || tid == &target_tid;
+                if !keep {
+                    pruned_tab_ids.extend(s.state.tabs.iter().map(|t| t.id.clone()));
+                }
+                keep
+            });
+        }
+        drop(guard);
+        for tab_id in pruned_tab_ids {
+            self.forget_tab_usage(&tab_id);
         }
 
         result
@@ -439,14 +527,15 @@ impl BrowserManager {
             .tab_id
             .or_else(|| entry.state.active_tab_id.clone());
 
-        if let Some(tab_id) = target_id {
+        let touched_tab_id = if let Some(tab_id) = target_id {
+            let mut touched = None;
             if let Some(tab) = entry.state.tabs.iter_mut().find(|t| t.id == tab_id) {
                 tab.url = url.clone();
                 tab.title = Self::default_title_for_url(&url);
                 tab.last_committed_url = Some(url.clone());
                 let hist = entry
                     .history
-                    .entry(tab_id)
+                    .entry(tab_id.clone())
                     .or_insert_with(|| (Vec::new(), 0));
                 let next_idx = hist.1 + 1;
                 hist.0.truncate(next_idx);
@@ -458,18 +547,26 @@ impl BrowserManager {
                 hist.1 = hist.0.len().saturating_sub(1);
                 tab.can_go_back = hist.1 > 0;
                 tab.can_go_forward = false;
+                touched = Some(tab_id);
             }
+            touched
         } else {
             let tab = Self::create_tab(url.clone());
             let tab_id = tab.id.clone();
             entry.history.insert(tab_id.clone(), (vec![url], 0));
-            entry.state.active_tab_id = Some(tab_id);
+            entry.state.active_tab_id = Some(tab_id.clone());
             entry.state.tabs.push(tab);
-        }
+            Some(tab_id)
+        };
 
         entry.state.open = true;
         entry.state.version += 1;
-        entry.state.clone()
+        let state = entry.state.clone();
+        drop(guard);
+        if let Some(tab_id) = touched_tab_id {
+            self.touch_tab(&tab_id);
+        }
+        state
     }
 
     pub fn new_tab(&self, input: BrowserNewTabInput) -> ThreadBrowserState {
@@ -489,12 +586,15 @@ impl BrowserManager {
         let tab_id = tab.id.clone();
         entry.history.insert(tab_id.clone(), (vec![url], 0));
         if input.activate.unwrap_or(true) || entry.state.active_tab_id.is_none() {
-            entry.state.active_tab_id = Some(tab_id);
+            entry.state.active_tab_id = Some(tab_id.clone());
         }
         entry.state.tabs.push(tab);
         entry.state.open = true;
         entry.state.version += 1;
-        entry.state.clone()
+        let state = entry.state.clone();
+        drop(guard);
+        self.touch_tab(&tab_id);
+        state
     }
 
     pub fn close_tab(&self, input: BrowserTabInput) -> ThreadBrowserState {
@@ -511,7 +611,10 @@ impl BrowserManager {
             entry.state.open = false;
         }
         entry.state.version += 1;
-        entry.state.clone()
+        let state = entry.state.clone();
+        drop(guard);
+        self.forget_tab_usage(&input.tab_id);
+        state
     }
 
     pub fn select_tab(&self, input: BrowserTabInput) -> ThreadBrowserState {
@@ -519,11 +622,18 @@ impl BrowserManager {
         let Some(entry) = guard.get_mut(&input.thread_id) else {
             return Self::empty_state(&input.thread_id);
         };
+        let mut selected = None;
         if entry.state.tabs.iter().any(|t| t.id == input.tab_id) {
+            selected = Some(input.tab_id.clone());
             entry.state.active_tab_id = Some(input.tab_id);
             entry.state.version += 1;
         }
-        entry.state.clone()
+        let state = entry.state.clone();
+        drop(guard);
+        if let Some(tab_id) = selected {
+            self.touch_tab(&tab_id);
+        }
+        state
     }
 
     pub fn go_back(&self, input: BrowserTabInput) -> ThreadBrowserState {
@@ -539,6 +649,7 @@ impl BrowserManager {
         let Some(entry) = guard.get_mut(&input.thread_id) else {
             return Self::empty_state(&input.thread_id);
         };
+        let mut stepped = false;
         if let Some((urls, index)) = entry.history.get_mut(&input.tab_id) {
             let next_index = (*index as isize) + delta;
             if next_index >= 0 && (next_index as usize) < urls.len() {
@@ -552,9 +663,15 @@ impl BrowserManager {
                     tab.can_go_forward = *index + 1 < urls.len();
                 }
                 entry.state.version += 1;
+                stepped = true;
             }
         }
-        entry.state.clone()
+        let state = entry.state.clone();
+        drop(guard);
+        if stepped {
+            self.touch_tab(&input.tab_id);
+        }
+        state
     }
 
     pub fn tab_url(&self, thread_id: &str, tab_id: &str) -> Option<String> {
@@ -636,28 +753,57 @@ impl BrowserManager {
                 let _ = existing.set_zoom(zoom);
             }
             let _ = existing.show();
-            return;
+            self.touch_tab(&tab_id);
+        } else if let (Ok(parsed_url), Some(main_window)) =
+            (url::Url::parse(&url), app.get_window("main"))
+        {
+            let builder = tauri::webview::WebviewBuilder::new(
+                &label,
+                tauri::WebviewUrl::External(parsed_url),
+            );
+            if let Ok(created) = main_window.add_child(builder, pos, size) {
+                #[cfg(target_os = "linux")]
+                linux_overlay::place(
+                    &created,
+                    &label,
+                    (bounds.x, bounds.y, bounds.width, bounds.height),
+                );
+                if let Some(zoom) = zoom_factor.filter(|z| z.is_finite() && *z > 0.1) {
+                    let _ = created.set_zoom(zoom);
+                }
+                let _ = created.show();
+                self.touch_tab(&tab_id);
+            }
         }
 
-        let Ok(parsed_url) = url::Url::parse(&url) else {
-            return;
-        };
-        let Some(main_window) = app.get_window("main") else {
-            return;
-        };
-        let builder =
-            tauri::webview::WebviewBuilder::new(&label, tauri::WebviewUrl::External(parsed_url));
-        if let Ok(created) = main_window.add_child(builder, pos, size) {
-            #[cfg(target_os = "linux")]
-            linux_overlay::place(
-                &created,
-                &label,
-                (bounds.x, bounds.y, bounds.width, bounds.height),
+        // Enforce resident child-webview LRU cap so memory/GPU usage stays bounded.
+        let resident_tab_ids: Vec<String> = app
+            .webviews()
+            .keys()
+            .filter_map(|wv_label| wv_label.strip_prefix("browser-tab-").map(str::to_string))
+            .collect();
+        if resident_tab_ids.len() > MAX_RESIDENT_BROWSER_WEBVIEWS {
+            let usage_snapshot = self
+                .tab_last_used
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_default();
+            let to_evict = select_browser_webviews_to_evict(
+                &resident_tab_ids,
+                Some(&tab_id),
+                &usage_snapshot,
+                MAX_RESIDENT_BROWSER_WEBVIEWS,
             );
-            if let Some(zoom) = zoom_factor.filter(|z| z.is_finite() && *z > 0.1) {
-                let _ = created.set_zoom(zoom);
+            for evict_tab_id in to_evict {
+                let evict_label = Self::webview_label_for_tab(&evict_tab_id);
+                if let Some(webview) = app.get_webview(&evict_label) {
+                    if let Ok(live_url) = webview.url() {
+                        self.update_tab_url_from_webview(&evict_tab_id, live_url.as_str());
+                    }
+                }
+                self.close_native_webview(app, &evict_tab_id);
+                self.forget_tab_usage(&evict_tab_id);
             }
-            let _ = created.show();
         }
     }
 
@@ -684,7 +830,10 @@ impl BrowserManager {
     pub fn reload_native_webview(&self, app: &tauri::AppHandle, tab_id: &str) {
         let label = Self::webview_label_for_tab(tab_id);
         if let Some(webview) = app.get_webview(&label) {
+            self.touch_tab(tab_id);
             let _ = webview.eval("window.location.reload();");
+        } else {
+            self.sync_native_webviews(app);
         }
     }
 
@@ -709,6 +858,7 @@ impl BrowserManager {
             let _ = webview.hide();
             let _ = webview.close();
         }
+        linux_overlay::remove(&label);
     }
 
     pub fn execute_rpc_tool(
@@ -1236,6 +1386,99 @@ mod tests {
             path.len()
         );
     }
+
+    #[test]
+    fn selects_lru_browser_webviews_while_protecting_active_tab() {
+        let resident: Vec<String> = (1..=8).map(|i| format!("tab-{i}")).collect();
+        let mut last_used = HashMap::new();
+        // Make tab-1 (active) the oldest so we verify active-tab protection explicitly.
+        last_used.insert("tab-1".to_string(), 1);
+        last_used.insert("tab-2".to_string(), 5);
+        last_used.insert("tab-3".to_string(), 2);
+        last_used.insert("tab-4".to_string(), 8);
+        last_used.insert("tab-5".to_string(), 4);
+        last_used.insert("tab-6".to_string(), 3);
+        last_used.insert("tab-7".to_string(), 7);
+        last_used.insert("tab-8".to_string(), 6);
+
+        // Under or at cap: nothing evicted.
+        assert!(select_browser_webviews_to_evict(&resident[..6], Some("tab-1"), &last_used, 6).is_empty());
+
+        // Over cap (8 resident, cap 6): evict 2 oldest non-active tabs -> tab-3 (ts 2), tab-6 (ts 3).
+        let evicted = select_browser_webviews_to_evict(
+            &resident,
+            Some("tab-1"),
+            &last_used,
+            MAX_RESIDENT_BROWSER_WEBVIEWS,
+        );
+        assert_eq!(evicted, vec!["tab-3".to_string(), "tab-6".to_string()]);
+        assert!(!evicted.contains(&"tab-1".to_string()));
+
+        // Even with max_resident == 0, active tab is never evicted.
+        let evicted_all_hidden =
+            select_browser_webviews_to_evict(&resident[..3], Some("tab-1"), &last_used, 0);
+        assert_eq!(evicted_all_hidden, vec!["tab-3".to_string(), "tab-2".to_string()]);
+    }
+
+    #[test]
+    fn tracks_tab_recency_and_preserves_live_url_on_eviction() {
+        let manager = BrowserManager::new();
+        let opened = manager.open(BrowserOpenInput {
+            thread_id: "t-lru".into(),
+            initial_url: Some("https://first.example".into()),
+        });
+        let tab1 = opened.tabs[0].id.clone();
+
+        let after_tab2 = manager.new_tab(BrowserNewTabInput {
+            thread_id: "t-lru".into(),
+            url: Some("https://second.example".into()),
+            activate: Some(true),
+        });
+        let tab2 = after_tab2.tabs[1].id.clone();
+
+        let after_tab3 = manager.new_tab(BrowserNewTabInput {
+            thread_id: "t-lru".into(),
+            url: Some("https://third.example".into()),
+            activate: Some(true),
+        });
+        let tab3 = after_tab3.tabs[2].id.clone();
+
+        // Re-selecting tab1 makes tab2 the least recently used.
+        manager.select_tab(BrowserTabInput {
+            thread_id: "t-lru".into(),
+            tab_id: tab1.clone(),
+        });
+        let usage = manager.tab_last_used.lock().unwrap().clone();
+        assert!(usage[&tab1] > usage[&tab3]);
+        assert!(usage[&tab3] > usage[&tab2]);
+
+        let evicted = select_browser_webviews_to_evict(
+            &[tab1.clone(), tab2.clone(), tab3.clone()],
+            Some(&tab1),
+            &usage,
+            2,
+        );
+        assert_eq!(evicted, vec![tab2.clone()]);
+
+        // URL fidelity on eviction: update live navigated URL before closing, ignore unsafe/blank URLs.
+        manager.update_tab_url_from_webview(&tab2, "https://second.example/navigated-path");
+        assert_eq!(
+            manager.tab_url("t-lru", &tab2).as_deref(),
+            Some("https://second.example/navigated-path")
+        );
+        manager.update_tab_url_from_webview(&tab2, "about:blank");
+        manager.update_tab_url_from_webview(&tab2, "javascript:alert(1)");
+        assert_eq!(
+            manager.tab_url("t-lru", &tab2).as_deref(),
+            Some("https://second.example/navigated-path")
+        );
+
+        manager.close_tab(BrowserTabInput {
+            thread_id: "t-lru".into(),
+            tab_id: tab2.clone(),
+        });
+        assert!(!manager.tab_last_used.lock().unwrap().contains_key(&tab2));
+    }
 }
 
 /// Linux places browser tabs over the app with a `gtk::Overlay`. Tauri packs every child
@@ -1253,6 +1496,14 @@ mod linux_overlay {
 
     fn rect_for(name: &str) -> Option<Rect> {
         RECTS.lock().ok()?.as_ref()?.get(name).copied()
+    }
+
+    pub fn remove(label: &str) {
+        if let Ok(mut guard) = RECTS.lock() {
+            if let Some(map) = guard.as_mut() {
+                map.remove(label);
+            }
+        }
     }
 
     /// Moves `webview` (a tab) into the overlay above the main webview and gives it `rect`.
@@ -1323,4 +1574,9 @@ mod linux_overlay {
         overlay.show();
         Some(overlay)
     }
+}
+
+#[cfg(all(not(target_os = "linux"), not(test)))]
+mod linux_overlay {
+    pub fn remove(_label: &str) {}
 }

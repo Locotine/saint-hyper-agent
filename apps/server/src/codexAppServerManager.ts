@@ -1317,6 +1317,19 @@ export class CodexAppServerManager extends EventEmitter<CodexAppServerManagerEve
   // they settle, even after the caller's deadline rejects its session origin.
   // Stay below libuv's default four-worker pool so auth reads cannot occupy it all.
   private readonly authReadSlots = Semaphore.makeUnsafe(2);
+  // Single-flight concurrent auth fingerprint reads sharing the same Codex home
+  // so N streaming sessions do not queue N redundant disk reads behind 2 permits.
+  // Entries are removed immediately upon settlement or timeout so subsequent
+  // reads never observe a cached/stale result or join a hung filesystem call.
+  private readonly inFlightAuthReads = new Map<
+    string,
+    {
+      readonly promise: Promise<string>;
+      readonly abort: AbortController;
+      waiters: number;
+      expired: boolean;
+    }
+  >();
 
   /** Codex deep-merges MCP tables: never mix a connector with the user's server. */
   private async gatewayThreadConfig(
@@ -3487,46 +3500,89 @@ export class CodexAppServerManager extends EventEmitter<CodexAppServerManagerEve
     let stalenessMessage: string | undefined;
     if (context.authTracking && context.authFingerprint !== undefined) {
       try {
-        let expired = false;
-        const abort = new AbortController();
-        let cancelDeadline: (() => void) | undefined;
-        const read = async () => {
-          for (let attempt = 0; ; attempt++) {
-            if (expired || context.authInvalidation)
-              throw new CodexSessionAuthInvalidatedError("Codex auth revalidation expired.");
-            try {
-              return await readCodexAuthFingerprintAsync(
-                codexProcessEnvInputForOptions(context.codexOptions),
-              );
-            } catch (error) {
-              // A token refresh may replace/rewrite auth between the descriptor checks.
-              // Retry the entire security algorithm, never a partial or cached snapshot.
-              if (
-                !(error instanceof CodexPreparedHomeFileSnapshotError) ||
-                error.failure !== "file-changed" ||
-                attempt >= 2
-              )
-                throw error;
+        const coalesceKey = JSON.stringify([
+          context.codexOptions?.accountId ?? null,
+          context.codexOptions?.homePath ?? null,
+          context.codexOptions?.shadowHomePath ?? null,
+          context.codexOptions?.environment ?? null,
+        ]);
+        let entry = this.inFlightAuthReads.get(coalesceKey);
+        if (entry) {
+          entry.waiters += 1;
+        } else {
+          const abort = new AbortController();
+          const newEntry = {
+            promise: undefined as unknown as Promise<string>,
+            abort,
+            waiters: 1,
+            expired: false,
+          };
+          const envInput = codexProcessEnvInputForOptions(context.codexOptions);
+          const read = async () => {
+            for (let attempt = 0; ; attempt++) {
+              if (newEntry.expired) {
+                throw new CodexSessionAuthInvalidatedError("Codex auth revalidation expired.");
+              }
+              try {
+                return await readCodexAuthFingerprintAsync(envInput);
+              } catch (error) {
+                // A token refresh may replace/rewrite auth between the descriptor checks.
+                // Retry the entire security algorithm, never a partial or cached snapshot.
+                if (
+                  !(error instanceof CodexPreparedHomeFileSnapshotError) ||
+                  error.failure !== "file-changed" ||
+                  attempt >= 2
+                )
+                  throw error;
+              }
             }
+          };
+          const promise = Effect.runPromise(
+            this.authReadSlots.withPermit(Effect.uninterruptible(Effect.promise(read))),
+            { signal: abort.signal },
+          );
+          const settled = promise.finally(() => {
+            if (this.inFlightAuthReads.get(coalesceKey) === newEntry) {
+              this.inFlightAuthReads.delete(coalesceKey);
+            }
+          });
+          // Avoid unhandled rejections when all callers time out before settlement.
+          settled.catch(() => {});
+          newEntry.promise = settled;
+          this.inFlightAuthReads.set(coalesceKey, newEntry);
+          entry = newEntry;
+        }
+        let cancelDeadline: (() => void) | undefined;
+        let waiterReleased = false;
+        const releaseWaiter = (timedOut: boolean) => {
+          if (waiterReleased) return;
+          waiterReleased = true;
+          if (timedOut && this.inFlightAuthReads.get(coalesceKey) === entry) {
+            this.inFlightAuthReads.delete(coalesceKey);
+          }
+          entry.waiters = Math.max(0, entry.waiters - 1);
+          if (timedOut && entry.waiters === 0) {
+            entry.expired = true;
+            entry.abort.abort();
           }
         };
         let fingerprint: string;
         try {
           fingerprint = await Promise.race([
-            Effect.runPromise(
-              this.authReadSlots.withPermit(Effect.uninterruptible(Effect.promise(read))),
-              { signal: abort.signal },
-            ),
+            entry.promise,
             // A timeout stops the session, so a server event-loop stall must not
             // count against the read: only a hung read on a live loop expires.
             new Promise<never>((_, reject) => {
               cancelDeadline = startEventLoopDeadline(this.authRevalidationTimeoutMs, () => {
-                expired = true;
-                abort.abort();
+                releaseWaiter(true);
                 reject(new Error("Codex auth revalidation timed out."));
               });
             }),
           ]);
+          releaseWaiter(false);
+        } catch (error) {
+          releaseWaiter(false);
+          throw error;
         } finally {
           cancelDeadline?.();
         }

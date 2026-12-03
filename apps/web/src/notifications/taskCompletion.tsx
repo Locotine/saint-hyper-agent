@@ -158,7 +158,107 @@ function showThreadToast(
   });
 }
 
-const NO_TERMINAL_STATE = {};
+interface LocalTerminalCompletionNotificationsProps {
+  readonly threadsHydrated: boolean;
+  readonly snoozedThreadIds: ReadonlySet<ThreadId>;
+  readonly visibleThreadIds: ReadonlySet<ThreadId>;
+  readonly enableTaskCompletionToasts: boolean;
+  readonly enableSystemTaskCompletionNotifications: boolean;
+  readonly navigate: ReturnType<typeof useNavigate>;
+}
+
+/** Local-only terminal subscriber so remote host notification runtimes never re-render on local terminal updates. */
+function LocalTerminalCompletionNotifications({
+  threadsHydrated,
+  snoozedThreadIds,
+  visibleThreadIds,
+  enableTaskCompletionToasts,
+  enableSystemTaskCompletionNotifications,
+  navigate,
+}: LocalTerminalCompletionNotificationsProps) {
+  const terminalStateByThreadId = useTerminalStateStore((store) => store.terminalStateByThreadId);
+  const previousTerminalStateRef = useRef(terminalStateByThreadId);
+  const readyRef = useRef(false);
+
+  useEffect(() => {
+    if (!threadsHydrated) {
+      return;
+    }
+
+    if (!readyRef.current) {
+      previousTerminalStateRef.current = terminalStateByThreadId;
+      readyRef.current = true;
+      return;
+    }
+
+    if (previousTerminalStateRef.current === terminalStateByThreadId) {
+      return;
+    }
+
+    const terminalCompletions = collectCompletedTerminalCandidates(
+      previousTerminalStateRef.current,
+      terminalStateByThreadId,
+    ).filter((candidate) => !snoozedThreadIds.has(candidate.threadId));
+    const terminalAttentionCandidates = collectTerminalAttentionCandidates(
+      previousTerminalStateRef.current,
+      terminalStateByThreadId,
+    ).filter((candidate) => !snoozedThreadIds.has(candidate.threadId));
+    previousTerminalStateRef.current = terminalStateByThreadId;
+
+    if (terminalCompletions.length === 0 && terminalAttentionCandidates.length === 0) {
+      return;
+    }
+
+    const shouldAttemptSystemNotification = shouldAttemptSystemTaskNotification({
+      enabled: enableSystemTaskCompletionNotifications,
+      isWindowForeground: isWindowForeground(),
+    });
+
+    for (const completion of terminalCompletions) {
+      const copy = buildTerminalCompletionCopy(completion);
+      if (
+        enableTaskCompletionToasts &&
+        shouldShowThreadNotificationToast({
+          threadId: completion.threadId,
+          visibleThreadIds,
+        })
+      ) {
+        showThreadToast(copy, completion.threadId, "success", navigate);
+      }
+
+      if (shouldAttemptSystemNotification) {
+        void showSystemThreadNotification(copy, completion.threadId, navigate);
+      }
+    }
+
+    for (const candidate of terminalAttentionCandidates) {
+      const copy = buildTerminalAttentionCopy(candidate);
+      if (
+        enableTaskCompletionToasts &&
+        shouldShowThreadNotificationToast({
+          threadId: candidate.threadId,
+          visibleThreadIds,
+        })
+      ) {
+        showThreadToast(copy, candidate.threadId, "warning", navigate);
+      }
+
+      if (shouldAttemptSystemNotification) {
+        void showSystemThreadNotification(copy, candidate.threadId, navigate);
+      }
+    }
+  }, [
+    enableSystemTaskCompletionNotifications,
+    enableTaskCompletionToasts,
+    navigate,
+    snoozedThreadIds,
+    terminalStateByThreadId,
+    threadsHydrated,
+    visibleThreadIds,
+  ]);
+
+  return null;
+}
 
 /** The route id that opens a host's thread: bare for this computer, host-qualified otherwise. */
 function hostThreadRouteId(hostId: HostId, threadId: Thread["id"]): Thread["id"] {
@@ -199,18 +299,25 @@ export function TaskCompletionNotifications(props: { hostId?: HostId } = {}) {
     [sidebarSummaries],
   );
   const threadsHydrated = useStore((store) => store.threadsHydrated);
-  const localTerminalStateByThreadId = useTerminalStateStore(
-    (store) => store.terminalStateByThreadId,
+  const visibleThreadIdsKey = useMemo(
+    () =>
+      [
+        ...resolveVisibleToastThreadIds({
+          activeThreadId,
+          splitView,
+          rightDockRendered: routeSearch.view !== "editor",
+          rightDockState,
+        }),
+      ]
+        .toSorted()
+        .join("\0"),
+    [activeThreadId, rightDockState, routeSearch.view, splitView],
   );
-  const terminalStateByThreadId = isLocal ? localTerminalStateByThreadId : NO_TERMINAL_STATE;
-  const visibleThreadIds = resolveVisibleToastThreadIds({
-    activeThreadId,
-    splitView,
-    rightDockRendered: routeSearch.view !== "editor",
-    rightDockState,
-  });
+  const visibleThreadIds = useMemo<ReadonlySet<ThreadId>>(
+    () => new Set(visibleThreadIdsKey ? (visibleThreadIdsKey.split("\0") as ThreadId[]) : []),
+    [visibleThreadIdsKey],
+  );
   const previousThreadsRef = useRef<readonly Thread[]>([]);
-  const previousTerminalStateRef = useRef(terminalStateByThreadId);
   // Lazy state init: evaluated once, keeping the impure Date.now() call out
   // of re-renders (useRef(Date.now()) re-evaluates its argument every render).
   const [runtimeStartedAtMs] = useState(() => Date.now());
@@ -294,8 +401,11 @@ export function TaskCompletionNotifications(props: { hostId?: HostId } = {}) {
 
     if (!readyRef.current) {
       previousThreadsRef.current = threads;
-      previousTerminalStateRef.current = terminalStateByThreadId;
       readyRef.current = true;
+      return;
+    }
+
+    if (previousThreadsRef.current === threads) {
       return;
     }
 
@@ -307,10 +417,6 @@ export function TaskCompletionNotifications(props: { hostId?: HostId } = {}) {
         !snoozedThreadIds.has(candidate.threadId) &&
         !notifiedCompletionKeysRef.current.has(completedThreadNotificationKey(candidate)),
     );
-    const terminalCompletions = collectCompletedTerminalCandidates(
-      previousTerminalStateRef.current,
-      terminalStateByThreadId,
-    ).filter((candidate) => !snoozedThreadIds.has(candidate.threadId));
     const inputNeededCandidates = collectInputNeededThreadCandidates(
       previousThreadsRef.current,
       threads,
@@ -319,19 +425,9 @@ export function TaskCompletionNotifications(props: { hostId?: HostId } = {}) {
         isNotificationRuntimeFreshTimestamp(candidate.createdAt, runtimeStartedAtMs) &&
         !snoozedThreadIds.has(candidate.threadId),
     );
-    const terminalAttentionCandidates = collectTerminalAttentionCandidates(
-      previousTerminalStateRef.current,
-      terminalStateByThreadId,
-    ).filter((candidate) => !snoozedThreadIds.has(candidate.threadId));
     previousThreadsRef.current = threads;
-    previousTerminalStateRef.current = terminalStateByThreadId;
 
-    if (
-      completions.length === 0 &&
-      inputNeededCandidates.length === 0 &&
-      terminalCompletions.length === 0 &&
-      terminalAttentionCandidates.length === 0
-    ) {
+    if (completions.length === 0 && inputNeededCandidates.length === 0) {
       return;
     }
 
@@ -382,62 +478,32 @@ export function TaskCompletionNotifications(props: { hostId?: HostId } = {}) {
         );
       }
     }
-
-    for (const completion of terminalCompletions) {
-      const copy = buildTerminalCompletionCopy(completion);
-      if (
-        settings.enableTaskCompletionToasts &&
-        shouldShowThreadNotificationToast({
-          threadId: hostThreadRouteId(hostId, completion.threadId),
-          visibleThreadIds,
-        })
-      ) {
-        showThreadToast(copy, hostThreadRouteId(hostId, completion.threadId), "success", navigate);
-      }
-
-      if (shouldAttemptSystemNotification) {
-        void showSystemThreadNotification(
-          copy,
-          hostThreadRouteId(hostId, completion.threadId),
-          navigate,
-        );
-      }
-    }
-
-    for (const candidate of terminalAttentionCandidates) {
-      const copy = buildTerminalAttentionCopy(candidate);
-      if (
-        settings.enableTaskCompletionToasts &&
-        shouldShowThreadNotificationToast({
-          threadId: hostThreadRouteId(hostId, candidate.threadId),
-          visibleThreadIds,
-        })
-      ) {
-        showThreadToast(copy, hostThreadRouteId(hostId, candidate.threadId), "warning", navigate);
-      }
-
-      if (shouldAttemptSystemNotification) {
-        void showSystemThreadNotification(
-          copy,
-          hostThreadRouteId(hostId, candidate.threadId),
-          navigate,
-        );
-      }
-    }
   }, [
     hostId,
     navigate,
     settings.enableSystemTaskCompletionNotifications,
     settings.enableTaskCompletionToasts,
     settings.notifyAfterSubagentsFinish,
-    terminalStateByThreadId,
     snoozedThreadIds,
     threads,
     threadsHydrated,
     visibleThreadIds,
   ]);
 
-  return null;
+  if (!isLocal) {
+    return null;
+  }
+
+  return (
+    <LocalTerminalCompletionNotifications
+      threadsHydrated={threadsHydrated}
+      snoozedThreadIds={snoozedThreadIds}
+      visibleThreadIds={visibleThreadIds}
+      enableTaskCompletionToasts={settings.enableTaskCompletionToasts}
+      enableSystemTaskCompletionNotifications={settings.enableSystemTaskCompletionNotifications}
+      navigate={navigate}
+    />
+  );
 }
 
 /** Multi-host: a notification runtime per connected host, reading that host's store. */

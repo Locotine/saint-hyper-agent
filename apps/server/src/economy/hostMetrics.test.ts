@@ -11,6 +11,7 @@ import {
   economyLevel,
   hubServers,
   idleThresholdMs,
+  mapWithConcurrency,
   parseMacFreePct,
   parseProcStat,
   parsePs,
@@ -54,6 +55,21 @@ describe("host readings", () => {
     const reading = await readHost();
     expect(reading.totalMb).toBeGreaterThan(0);
     expect(reading.usedMb).toBeLessThanOrEqual(reading.totalMb);
+  });
+
+  it("bounds async worker concurrency while preserving input order", async () => {
+    let active = 0;
+    let peak = 0;
+    const items = Array.from({ length: 40 }, (_, index) => index);
+    const out = await mapWithConcurrency(items, 4, async (value) => {
+      active += 1;
+      peak = Math.max(peak, active);
+      await new Promise((resolve) => setTimeout(resolve, 2));
+      active -= 1;
+      return value * 2;
+    });
+    expect(peak).toBeLessThanOrEqual(4);
+    expect(out).toEqual(items.map((value) => value * 2));
   });
 });
 

@@ -318,6 +318,7 @@ function flushPendingWrites(entry: TerminalRuntimeEntry): void {
 }
 
 function scheduleWrite(entry: TerminalRuntimeEntry, data: string, byteLength: number): void {
+  entry.lastActiveAt = Date.now();
   entry.pendingWrites.push({
     data,
     byteLength,
@@ -987,6 +988,7 @@ export function createRuntimeEntry(config: TerminalRuntimeConfig): TerminalRunti
     unsubscribeTransportState: null,
     unsubscribeHostConnection: null,
     lastKnownRemoteApi: null,
+    lastActiveAt: Date.now(),
   };
   if (config.runtimeEnv !== undefined) {
     entry.runtimeEnv = config.runtimeEnv;
@@ -1384,6 +1386,7 @@ export function attachRuntimeToContainer(
   viewState: TerminalRuntimeViewState,
   container: HTMLDivElement,
 ): void {
+  entry.lastActiveAt = Date.now();
   if (entry.container !== container) {
     detachRuntimeFromContainer(entry);
     entry.container = container;
@@ -1401,6 +1404,7 @@ export function updateRuntimeViewState(
   entry: TerminalRuntimeEntry,
   nextViewState: TerminalRuntimeViewState,
 ): void {
+  entry.lastActiveAt = Date.now();
   const wasVisible = entry.viewState.isVisible;
   entry.viewState = nextViewState;
 
@@ -1425,6 +1429,7 @@ export function updateRuntimeViewState(
 }
 
 export function detachRuntimeFromContainer(entry: TerminalRuntimeEntry): void {
+  entry.lastActiveAt = Date.now();
   cancelScheduledVisualResize(entry);
   stopVisibilityRecovery(entry);
   disposeWebglAddon(entry);

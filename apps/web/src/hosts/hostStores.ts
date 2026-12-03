@@ -56,7 +56,25 @@ export function createHostStoreRegistry(
   };
 
   const attach = (hostId: HostId, store: HostStore) => {
-    detach.set(hostId, store.subscribe(notify));
+    detach.set(
+      hostId,
+      store.subscribe((state, previousState) => {
+        // Skip high-frequency streaming detail deltas (messages, activities, updatedAt-only shells):
+        // every hostStores subscriber watches host membership, status, projects/spaces, hydration,
+        // sidebar summaries, or detail-sync state.
+        if (
+          state.projects === previousState.projects &&
+          state.spaces === previousState.spaces &&
+          state.threadIds === previousState.threadIds &&
+          state.sidebarThreadSummaryById === previousState.sidebarThreadSummaryById &&
+          state.threadsHydrated === previousState.threadsHydrated &&
+          state.threadDetailSyncById === previousState.threadDetailSyncById
+        ) {
+          return;
+        }
+        notify();
+      }),
+    );
   };
   attach(LOCAL_HOST_ID, local);
 

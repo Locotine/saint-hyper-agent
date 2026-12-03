@@ -1,5 +1,5 @@
 import type { GitStatusResult, GitStatusStreamEvent } from "@saint/contracts";
-import { Deferred, Effect, Layer, Scope, Stream } from "effect";
+import { Deferred, Effect, Fiber, Layer, Scope, Stream } from "effect";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { GitManagerServiceError } from "../Errors";
@@ -411,5 +411,63 @@ describe("GitStatusBroadcasterLive", () => {
         });
       }),
     );
+  });
+
+  it("single-flights concurrent getStatus calls for the same working directory", async () => {
+    let statusCalls = 0;
+    const gate = Deferred.makeUnsafe<void>();
+    const started = Deferred.makeUnsafe<void>();
+    const gitCore = {
+      statusDetails: () => Effect.succeed(baseDetails),
+    } as unknown as GitCoreShape;
+    const gitManager: GitManagerShape = {
+      status: () =>
+        Effect.gen(function* () {
+          statusCalls += 1;
+          yield* Deferred.succeed(started, undefined);
+          yield* Deferred.await(gate);
+          return baseStatus;
+        }),
+      pullRequestForBranch: () => Effect.die("unused"),
+      readWorkingTreeDiff: () => Effect.die("unused"),
+      readWorkingTreeDiffStats: () => Effect.die("unused"),
+      blameLine: () => Effect.die("unused"),
+      readFileAtRev: () => Effect.die("unused"),
+      summarizeDiff: () => Effect.die("unused"),
+      resolvePullRequest: () => Effect.die("unused"),
+      pullRequestSnapshot: () => Effect.die("unused"),
+      preparePullRequestThread: () => Effect.die("unused"),
+      handoffThread: () => Effect.die("unused"),
+      runStackedAction: () => Effect.die("unused"),
+    };
+
+    const layer = GitStatusBroadcasterLive.pipe(
+      Layer.provide(
+        Layer.mergeAll(Layer.succeed(GitCore, gitCore), Layer.succeed(GitManager, gitManager)),
+      ),
+    );
+
+    await Effect.gen(function* () {
+      const broadcaster = yield* GitStatusBroadcaster;
+      const fiberA = yield* broadcaster
+        .getStatus({ cwd: "/repo-single-flight" })
+        .pipe(Effect.forkChild);
+      yield* Deferred.await(started);
+      const fiberB = yield* broadcaster
+        .getStatus({ cwd: "/repo-single-flight" })
+        .pipe(Effect.forkChild);
+      const fiberC = yield* broadcaster
+        .getStatus({ cwd: "/repo-single-flight" })
+        .pipe(Effect.forkChild);
+      yield* Effect.yieldNow;
+      yield* Deferred.succeed(gate, undefined);
+      const results = yield* Effect.all([
+        Fiber.join(fiberA),
+        Fiber.join(fiberB),
+        Fiber.join(fiberC),
+      ]);
+      expect(statusCalls).toBe(1);
+      expect(results).toEqual([baseStatus, baseStatus, baseStatus]);
+    }).pipe(Effect.provide(layer), Effect.scoped, Effect.runPromise);
   });
 });

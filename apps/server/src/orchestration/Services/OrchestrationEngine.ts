@@ -103,6 +103,18 @@ export interface OrchestrationEngineShape {
     limit?: number,
   ) => Stream.Stream<OrchestrationEvent, OrchestrationEventStoreError, never>;
 
+  /**
+   * Count up to `limit` matching events for one thread in `(fromSequenceExclusive,
+   * throughSequenceInclusive]` without decoding payloads.
+   */
+  readonly countThreadEventsThrough?: (
+    threadId: string,
+    fromSequenceExclusive: number,
+    throughSequenceInclusive: number,
+    eventTypes?: ReadonlyArray<string>,
+    limit?: number,
+  ) => Effect.Effect<number, OrchestrationEventStoreError, never>;
+
   /** Capture the durable orchestration event-log high-water sequence. */
   readonly getEventHighWaterSequence: Effect.Effect<number, OrchestrationEventStoreError>;
 
@@ -120,6 +132,15 @@ export interface OrchestrationEngineShape {
     never,
     Scope.Scope
   >;
+
+  /**
+   * Register a per-thread domain-event subscriber backed by an isolated
+   * per-thread sliding PubSub so traffic on other threads never wakes or
+   * overflows this thread's live stream.
+   */
+  readonly subscribeThreadDomainEvents?: (
+    threadId: string,
+  ) => Effect.Effect<Stream.Stream<OrchestrationEvent>, never, Scope.Scope>;
 
   /**
    * Read the command-oriented in-memory model used by orchestration tests and

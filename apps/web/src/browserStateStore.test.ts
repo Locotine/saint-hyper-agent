@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   createDedupedBrowserStateStorage,
+  MAX_BROWSER_STATE_THREADS,
   sanitizeRecentHistoryByThreadId,
   selectThreadBrowserHistory,
   useBrowserStateStore,
@@ -167,5 +168,62 @@ describe("sanitizeRecentHistoryByThreadId", () => {
     const result = sanitizeRecentHistoryByThreadId({ "thread-1": entries });
 
     expect(result["thread-1"]).toHaveLength(12);
+  });
+});
+
+describe("browserStateStore cleanup and bounds", () => {
+  it("removes recentHistoryByThreadId even when threadStatesByThreadId has no live entry", () => {
+    const historyOnlyThread = ThreadId.makeUnsafe("thread-history-only");
+    useBrowserStateStore.setState({
+      threadStatesByThreadId: {},
+      recentHistoryByThreadId: {
+        [historyOnlyThread]: [{ url: "https://example.com", title: "Example", tabId: "tab-1" }],
+      },
+    });
+
+    useBrowserStateStore.getState().removeThreadState(historyOnlyThread);
+
+    expect(
+      useBrowserStateStore.getState().recentHistoryByThreadId[historyOnlyThread],
+    ).toBeUndefined();
+  });
+
+  it("caps stored browser states and histories at the LRU budget", () => {
+    useBrowserStateStore.setState({ threadStatesByThreadId: {}, recentHistoryByThreadId: {} });
+    const upsert = useBrowserStateStore.getState().upsertThreadState;
+    for (let index = 0; index < MAX_BROWSER_STATE_THREADS + 5; index += 1) {
+      const id = ThreadId.makeUnsafe(`thread-cap-${index}`);
+      upsert({
+        threadId: id,
+        version: 1,
+        open: true,
+        activeTabId: "tab-1",
+        tabs: [
+          {
+            id: "tab-1",
+            url: `https://example.com/${index}`,
+            title: `Page ${index}`,
+            status: "live",
+            isLoading: false,
+            canGoBack: false,
+            canGoForward: false,
+            faviconUrl: null,
+            lastCommittedUrl: `https://example.com/${index}`,
+            lastError: null,
+          },
+        ],
+        lastError: null,
+      });
+    }
+
+    const state = useBrowserStateStore.getState();
+    expect(Object.keys(state.threadStatesByThreadId)).toHaveLength(MAX_BROWSER_STATE_THREADS);
+    expect(Object.keys(state.recentHistoryByThreadId)).toHaveLength(MAX_BROWSER_STATE_THREADS);
+    expect(state.threadStatesByThreadId[ThreadId.makeUnsafe("thread-cap-0")]).toBeUndefined();
+    expect(
+      state.threadStatesByThreadId[
+        ThreadId.makeUnsafe(`thread-cap-${MAX_BROWSER_STATE_THREADS + 4}`)
+      ],
+    ).toBeDefined();
   });
 });

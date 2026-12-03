@@ -27,6 +27,7 @@ const STALL_WARN_PCT = 10;
 const STALL_CRITICAL_PCT = 40;
 const LINUX_CLOCK_TICKS = 100;
 const LABEL_CHARS = 160;
+export const LINUX_PROC_READ_CONCURRENCY = 32;
 
 export const DEFAULT_ECONOMY_SETTINGS: EconomySettings = {
   idleMinutes: 10,
@@ -124,20 +125,51 @@ export function parseWindowsProcesses(text: string): RawProcess[] {
 }
 
 /** Every process below `root`, the root excluded. */
-export function descendants(rows: ReadonlyArray<RawProcess>, root: number): RawProcess[] {
-  const children = new Map<number, RawProcess[]>();
-  for (const row of rows) children.set(row.ppid, [...(children.get(row.ppid) ?? []), row]);
-  const out: RawProcess[] = [];
+export function descendants<T extends { readonly pid: number; readonly ppid: number }>(
+  rows: ReadonlyArray<T>,
+  root: number,
+): T[] {
+  const children = new Map<number, T[]>();
+  for (const row of rows) {
+    const list = children.get(row.ppid);
+    if (list) list.push(row);
+    else children.set(row.ppid, [row]);
+  }
+  const out: T[] = [];
   const queue = [...(children.get(root) ?? [])];
-  while (queue.length > 0) {
-    const next = queue.shift()!;
+  for (let head = 0; head < queue.length; head += 1) {
+    const next = queue[head]!;
     out.push(next);
-    queue.push(...(children.get(next.pid) ?? []));
+    const nextChildren = children.get(next.pid);
+    if (nextChildren) {
+      for (const child of nextChildren) queue.push(child);
+    }
   }
   return out;
 }
 
-async function readLinuxProcesses(): Promise<RawProcess[]> {
+export async function mapWithConcurrency<T, R>(
+  items: ReadonlyArray<T>,
+  concurrency: number,
+  worker: (item: T) => Promise<R>,
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const results = new Array<R>(items.length);
+  let nextIndex = 0;
+  const workerCount = Math.max(1, Math.min(concurrency, items.length));
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (nextIndex < items.length) {
+        const index = nextIndex;
+        nextIndex += 1;
+        results[index] = await worker(items[index]!);
+      }
+    }),
+  );
+  return results;
+}
+
+async function readLinuxDescendantProcesses(rootPid: number): Promise<RawProcess[]> {
   let entries: string[];
   try {
     entries = await readdir("/proc");
@@ -145,21 +177,34 @@ async function readLinuxProcesses(): Promise<RawProcess[]> {
     return [];
   }
   const pids = entries.filter((entry) => /^\d+$/.test(entry));
-  const results = await Promise.all(
-    pids.map(async (entry): Promise<RawProcess | null> => {
+  const stats = await mapWithConcurrency(
+    pids,
+    LINUX_PROC_READ_CONCURRENCY,
+    async (entry): Promise<Omit<RawProcess, "label"> | null> => {
       try {
-        const [statRaw, cmdlineRaw] = await Promise.all([
-          readFile(`/proc/${entry}/stat`, "utf8"),
-          readFile(`/proc/${entry}/cmdline`, "utf8"),
-        ]);
-        const stat = parseProcStat(statRaw);
-        if (!stat) return null;
-        const label = cmdlineRaw.replaceAll("\0", " ").trim().slice(0, LABEL_CHARS);
-        return { ...stat, label };
+        const statRaw = await readFile(`/proc/${entry}/stat`, "utf8");
+        return parseProcStat(statRaw);
       } catch {
         return null; // The process exited between listing and reading.
       }
-    }),
+    },
+  );
+  const descendantStats = descendants(
+    stats.filter((row): row is Omit<RawProcess, "label"> => row !== null),
+    rootPid,
+  );
+  const results = await mapWithConcurrency(
+    descendantStats,
+    LINUX_PROC_READ_CONCURRENCY,
+    async (stat): Promise<RawProcess | null> => {
+      try {
+        const cmdlineRaw = await readFile(`/proc/${stat.pid}/cmdline`, "utf8");
+        const label = cmdlineRaw.replaceAll("\0", " ").trim().slice(0, LABEL_CHARS);
+        return { ...stat, label };
+      } catch {
+        return null; // The process exited before cmdline could be read.
+      }
+    },
   );
   return results.filter((row): row is RawProcess => row !== null);
 }
@@ -180,10 +225,10 @@ export async function readHost(): Promise<HostReading> {
   if (process.platform === "linux") {
     const [psiRaw, linuxProcesses] = await Promise.all([
       readFile("/proc/pressure/memory", "utf8").catch(() => null),
-      readLinuxProcesses(),
+      readLinuxDescendantProcesses(process.pid),
     ]);
     stallPct = psiRaw !== null ? parsePsi(psiRaw) : null;
-    all = linuxProcesses;
+    return { totalMb, usedMb, stallPct, processes: linuxProcesses };
   } else if (process.platform === "darwin") {
     // os.freemem() leaves out reclaimable memory on macOS; memory_pressure counts it.
     const pressure = await runProcess("memory_pressure", ["-Q"], {

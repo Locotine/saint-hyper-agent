@@ -2013,6 +2013,92 @@ describe("OrchestrationEngine", () => {
     }
   }, 15_000);
 
+  it("isolates per-thread PubSub subscriptions and counts thread-scoped events accurately", async () => {
+    const system = await createOrchestrationSystem();
+    const { engine } = system;
+    const projectId = asProjectId("project-per-thread-pubsub");
+    const threadA = ThreadId.makeUnsafe("thread-pubsub-a");
+    const threadB = ThreadId.makeUnsafe("thread-pubsub-b");
+    try {
+      await system.run(
+        engine.dispatch({
+          type: "project.create",
+          commandId: CommandId.makeUnsafe("cmd-ptp-project"),
+          projectId,
+          title: "Per-thread PubSub",
+          workspaceRoot: "/tmp/per-thread-pubsub",
+          defaultModelSelection: null,
+          createdAt: now(),
+        }),
+      );
+      for (const threadId of [threadA, threadB]) {
+        await system.run(
+          engine.dispatch({
+            type: "thread.create",
+            commandId: CommandId.makeUnsafe(`cmd-ptp-create-${threadId}`),
+            threadId,
+            projectId,
+            title: String(threadId),
+            modelSelection: { provider: "codex", model: "gpt-5.4" },
+            interactionMode: "default",
+            runtimeMode: "full-access",
+            branch: null,
+            worktreePath: null,
+            createdAt: now(),
+          }),
+        );
+      }
+
+      const startSeq = await system.run(engine.getEventHighWaterSequence);
+      const result = await system.run(
+        Effect.gen(function* () {
+          const liveA = yield* engine.subscribeThreadDomainEvents!(threadA);
+          for (let index = 0; index < 150; index += 1) {
+            yield* engine.dispatch({
+              type: "thread.meta.update",
+              commandId: CommandId.makeUnsafe(`cmd-ptp-b-${index}`),
+              threadId: threadB,
+              title: `Busy B ${index}`,
+            });
+          }
+          yield* engine.dispatch({
+            type: "thread.meta.update",
+            commandId: CommandId.makeUnsafe("cmd-ptp-a-1"),
+            threadId: threadA,
+            title: "Quiet A 1",
+          });
+          yield* engine.dispatch({
+            type: "thread.meta.update",
+            commandId: CommandId.makeUnsafe("cmd-ptp-a-2"),
+            threadId: threadA,
+            title: "Quiet A 2",
+          });
+          return Array.from(yield* Stream.runCollect(Stream.take(liveA, 2)));
+        }).pipe(Effect.scoped, Effect.timeoutOption("5 seconds")),
+      );
+      expect(Option.isSome(result)).toBe(true);
+      const eventsA = Option.getOrThrow(result);
+      expect(eventsA.map((event) => event.aggregateId)).toEqual([threadA, threadA]);
+      expect(eventsA.map((event) => (event.payload as { title?: string }).title)).toEqual([
+        "Quiet A 1",
+        "Quiet A 2",
+      ]);
+
+      const endSeq = await system.run(engine.getEventHighWaterSequence);
+      expect(endSeq - startSeq).toBe(152);
+      const countA = await system.run(
+        engine.countThreadEventsThrough!(threadA, startSeq, endSeq, undefined, 129),
+      );
+      const countB = await system.run(
+        engine.countThreadEventsThrough!(threadB, startSeq, endSeq, undefined, 129),
+      );
+      expect(countA).toBe(2);
+      expect(countB).toBe(129);
+    } finally {
+      await system.dispose();
+    }
+  }, 15_000);
+
   it("materializes an oversized thread goal to a file and stores a read-file reference", async () => {
     const system = await createOrchestrationSystem();
     const { engine } = system;

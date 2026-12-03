@@ -1151,14 +1151,12 @@ const make = Effect.gen(function* () {
     const budgetKey = `${parentThreadId}:${sourceTurnId ?? "session"}`;
     const slotState = yield* Cache.get(nativeChildIdsBySourceTurn, budgetKey);
     if (!slotState.initialized) {
-      const snapshot = yield* projectionSnapshotQuery.getShellSnapshot();
-      for (const thread of snapshot.threads) {
-        if (
-          thread.parentThreadId === parentThreadId &&
-          (thread.sourceTurnId ?? null) === sourceTurnId
-        ) {
-          slotState.childIds.add(thread.id);
-        }
+      const existingChildIds = yield* projectionSnapshotQuery.listChildThreadIdsByParent({
+        parentThreadId,
+        sourceTurnId,
+      });
+      for (const existingChildId of existingChildIds) {
+        slotState.childIds.add(existingChildId);
       }
       slotState.initialized = true;
     }

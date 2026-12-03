@@ -144,6 +144,42 @@ describe("threadDetailSubscriptionRetention", () => {
     ).toBe(true);
   });
 
+  it("skips retention scans for updatedAt-only threadShellById streaming updates while reconciling shell removal", () => {
+    const threadId = ThreadId.makeUnsafe("thread-shell-updated-at");
+    const release = retainThreadDetailSubscription(threadId);
+    try {
+      const baseShell = {
+        id: threadId,
+        projectId: "project-1" as never,
+        title: "Streaming thread",
+        updatedAt: "2026-01-01T00:00:00.000Z",
+      } as never;
+      const previous = {
+        ...useStore.getState(),
+        threadShellById: {
+          ...useStore.getState().threadShellById,
+          [threadId]: baseShell,
+        },
+      };
+      const updatedAtOnly = {
+        ...previous,
+        threadShellById: {
+          ...previous.threadShellById,
+          [threadId]: { ...(baseShell as object), updatedAt: "2026-01-01T00:00:05.000Z" } as never,
+        },
+      };
+      expect(shouldReconcileThreadDetailRetention(updatedAtOnly, previous)).toBe(false);
+
+      const shellRemoved = {
+        ...previous,
+        threadShellById: { ...useStore.getState().threadShellById },
+      };
+      expect(shouldReconcileThreadDetailRetention(shellRemoved, previous)).toBe(true);
+    } finally {
+      release();
+    }
+  });
+
   it("keeps non-idle threads retained past the idle timeout until they settle", () => {
     vi.useFakeTimers();
     const threadId = ThreadId.makeUnsafe("thread-busy");

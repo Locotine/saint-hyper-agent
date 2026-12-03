@@ -69,6 +69,20 @@ export interface OrchestrationEventStoreShape {
   ) => Stream.Stream<OrchestrationEvent, OrchestrationEventStoreError>;
 
   /**
+   * Count up to `limit` matching events for one thread in `(sequenceExclusive,
+   * throughSequenceInclusive]` using the thread stream index without decoding
+   * event payloads. Used to decide per-thread cursor resume independently of
+   * unrelated global traffic on other threads.
+   */
+  readonly countThreadEventsThrough?: (
+    threadId: string,
+    sequenceExclusive: number,
+    throughSequenceInclusive: number,
+    eventTypes?: ReadonlyArray<string>,
+    limit?: number,
+  ) => Effect.Effect<number, OrchestrationEventStoreError>;
+
+  /**
    * Replay events after the provided sequence.
    *
    * @param sequenceExclusive - Sequence cursor (exclusive).

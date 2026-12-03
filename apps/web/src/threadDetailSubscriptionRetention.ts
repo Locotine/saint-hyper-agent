@@ -111,12 +111,25 @@ export function shouldReconcileThreadDetailRetention(
   current: AppState,
   previous: AppState,
 ): boolean {
-  return (
+  if (
+    current.threadIds !== previous.threadIds ||
     current.sidebarThreadSummaryById !== previous.sidebarThreadSummaryById ||
-    current.threadShellById !== previous.threadShellById ||
     current.threadSessionById !== previous.threadSessionById ||
     current.threadTurnStateById !== previous.threadTurnStateById
-  );
+  ) {
+    return true;
+  }
+  if (current.threadShellById === previous.threadShellById) {
+    return false;
+  }
+  for (const threadId of retainedThreadEntries.keys()) {
+    if (
+      Boolean(current.threadShellById?.[threadId]) !== Boolean(previous.threadShellById?.[threadId])
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function shouldEvictEntry(threadId: ThreadId, entry: RetainedThreadEntry): boolean {

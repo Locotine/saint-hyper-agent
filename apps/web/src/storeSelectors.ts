@@ -175,12 +175,122 @@ export interface AccountRateLimitThreadActivities {
 }
 
 const EMPTY_RATE_LIMIT_THREADS: readonly AccountRateLimitThreadActivities[] = [];
+const EMPTY_THREAD_IDS_KEY: readonly ThreadId[] = [];
+const EMPTY_ACTIVITY_IDS_BY_THREAD_KEY: Readonly<Record<string, readonly string[]>> = {};
+const EMPTY_ACTIVITY_BY_THREAD_KEY: Readonly<
+  Record<string, Readonly<Record<string, Thread["activities"][number]>>>
+> = {};
+
+const threadRateLimitActivitiesCache = new WeakMap<
+  readonly string[],
+  WeakMap<object, Thread["activities"] | null>
+>();
+
+const stateRateLimitThreadsCache = new WeakMap<
+  object,
+  WeakMap<object, WeakMap<readonly ThreadId[], readonly AccountRateLimitThreadActivities[]>>
+>();
+
+/**
+ * Incrementally carries forward cached per-thread rate-limit activities when an append-only
+ * update extends a previously cached `(activityIds, activityById)` slice, turning the active
+ * streaming thread into an O(delta) update instead of re-scanning all retained activities.
+ */
+export function primeThreadRateLimitActivitiesOnAppend(
+  previousIds: readonly string[] | undefined,
+  previousById: object | undefined,
+  nextIds: readonly string[],
+  nextById: object,
+  appendedActivities: readonly Thread["activities"][number][],
+): void {
+  if (!previousIds || !previousById) {
+    return;
+  }
+  const previousMatched = threadRateLimitActivitiesCache.get(previousIds)?.get(previousById);
+  if (previousMatched === undefined) {
+    return;
+  }
+
+  let nextMatched: Thread["activities"] | null = previousMatched;
+  for (const activity of appendedActivities) {
+    if (ACCOUNT_RATE_LIMIT_ACTIVITY_KINDS.has(activity.kind)) {
+      nextMatched = nextMatched ? [...nextMatched, activity] : [activity];
+    }
+  }
+
+  let byRecord = threadRateLimitActivitiesCache.get(nextIds);
+  if (!byRecord) {
+    byRecord = new WeakMap();
+    threadRateLimitActivitiesCache.set(nextIds, byRecord);
+  }
+  byRecord.set(nextById, nextMatched);
+}
+
+function getThreadRateLimitActivities(
+  activityIds: readonly string[],
+  activityById: Readonly<Record<string, Thread["activities"][number] | undefined>>,
+): Thread["activities"] | null {
+  let byRecord = threadRateLimitActivitiesCache.get(activityIds);
+  if (byRecord) {
+    const cached = byRecord.get(activityById);
+    if (cached !== undefined) {
+      return cached;
+    }
+  } else {
+    byRecord = new WeakMap();
+    threadRateLimitActivitiesCache.set(activityIds, byRecord);
+  }
+
+  let matched: Thread["activities"][number][] | null = null;
+  for (const activityId of activityIds) {
+    const activity = activityById[activityId];
+    if (activity && ACCOUNT_RATE_LIMIT_ACTIVITY_KINDS.has(activity.kind)) {
+      (matched ??= []).push(activity);
+    }
+  }
+  byRecord.set(activityById, matched);
+  return matched;
+}
+
+function areAccountRateLimitThreadActivitiesEqual(
+  left: readonly AccountRateLimitThreadActivities[],
+  right: readonly AccountRateLimitThreadActivities[],
+): boolean {
+  if (left === right) {
+    return true;
+  }
+  if (left.length !== right.length) {
+    return false;
+  }
+  for (let entryIndex = 0; entryIndex < left.length; entryIndex += 1) {
+    const leftEntry = left[entryIndex];
+    const rightEntry = right[entryIndex];
+    if (!leftEntry || !rightEntry) {
+      return false;
+    }
+    if (leftEntry.activities === rightEntry.activities) {
+      continue;
+    }
+    if (leftEntry.activities.length !== rightEntry.activities.length) {
+      return false;
+    }
+    for (let activityIndex = 0; activityIndex < leftEntry.activities.length; activityIndex += 1) {
+      if (leftEntry.activities[activityIndex] !== rightEntry.activities[activityIndex]) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
 
 /** Threads narrowed to just their account rate-limit activities (the only input
  *  `deriveAccountRateLimits` reads). Unlike `createAllThreadsSelector`, this ignores message
  *  slices entirely and returns a reference-stable result while ordinary activities stream in:
  *  the result only changes when a rate-limit activity itself is added, removed, or replaced.
- *  Usage chips subscribe here so a streaming turn does not re-render them per store flush. */
+ *  Usage chips subscribe here so a streaming turn does not re-render them per store flush.
+ *  A WeakMap chain keyed by `(activityByThreadId -> activityIdsByThreadId -> threadIds)` shares
+ *  one computed result across all mounted callers on the same store while isolating distinct
+ *  local/remote stores. */
 export function createAccountRateLimitThreadsSelector(): (
   state: AppState,
 ) => readonly AccountRateLimitThreadActivities[] {
@@ -202,20 +312,38 @@ export function createAccountRateLimitThreadsSelector(): (
     previousActivityIdsByThreadId = state.activityIdsByThreadId;
     previousActivityByThreadId = state.activityByThreadId;
 
+    const threadIdsKey = state.threadIds ?? EMPTY_THREAD_IDS_KEY;
+    const activityIdsKey = state.activityIdsByThreadId ?? EMPTY_ACTIVITY_IDS_BY_THREAD_KEY;
+    const activityByKey = state.activityByThreadId ?? EMPTY_ACTIVITY_BY_THREAD_KEY;
+
+    let byIdsMap = stateRateLimitThreadsCache.get(activityByKey);
+    if (!byIdsMap) {
+      byIdsMap = new WeakMap();
+      stateRateLimitThreadsCache.set(activityByKey, byIdsMap);
+    }
+    let byThreadIdsMap = byIdsMap.get(activityIdsKey);
+    if (!byThreadIdsMap) {
+      byThreadIdsMap = new WeakMap();
+      byIdsMap.set(activityIdsKey, byThreadIdsMap);
+    }
+
+    const cached = byThreadIdsMap.get(threadIdsKey);
+    if (cached !== undefined) {
+      if (areAccountRateLimitThreadActivitiesEqual(cached, previousResult)) {
+        return previousResult;
+      }
+      previousResult = cached;
+      return previousResult;
+    }
+
     const nextResult: AccountRateLimitThreadActivities[] = [];
-    for (const threadId of state.threadIds ?? []) {
+    for (const threadId of threadIdsKey) {
       const activityIds = state.activityIdsByThreadId?.[threadId];
       const activityById = state.activityByThreadId?.[threadId];
       if (!activityIds || activityIds.length === 0 || !activityById) {
         continue;
       }
-      let matched: Thread["activities"][number][] | undefined;
-      for (const activityId of activityIds) {
-        const activity = activityById[activityId];
-        if (activity && ACCOUNT_RATE_LIMIT_ACTIVITY_KINDS.has(activity.kind)) {
-          (matched ??= []).push(activity);
-        }
-      }
+      const matched = getThreadRateLimitActivities(activityIds, activityById);
       if (matched) {
         nextResult.push({ activities: matched });
       }
@@ -223,23 +351,14 @@ export function createAccountRateLimitThreadsSelector(): (
 
     // Rate-limit activities are rare, so nearly every activity append lands here with an
     // element-wise identical result; keep the previous reference to spare subscribers.
-    const unchanged =
-      nextResult.length === previousResult.length &&
-      nextResult.every((entry, entryIndex) => {
-        const previousEntry = previousResult[entryIndex];
-        return (
-          previousEntry !== undefined &&
-          entry.activities.length === previousEntry.activities.length &&
-          entry.activities.every(
-            (activity, activityIndex) => previousEntry.activities[activityIndex] === activity,
-          )
-        );
-      });
-    if (unchanged) {
-      return previousResult;
-    }
+    const resolved = areAccountRateLimitThreadActivitiesEqual(nextResult, previousResult)
+      ? previousResult
+      : nextResult.length > 0
+        ? nextResult
+        : EMPTY_RATE_LIMIT_THREADS;
 
-    previousResult = nextResult.length > 0 ? nextResult : EMPTY_RATE_LIMIT_THREADS;
+    byThreadIdsMap.set(threadIdsKey, resolved);
+    previousResult = resolved;
     return previousResult;
   };
 }

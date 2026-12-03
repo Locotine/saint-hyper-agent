@@ -489,6 +489,34 @@ const makeEventStore = Effect.gen(function* () {
     execute: (request) => buildReadEventRowsFromSequenceQuery(sql, request),
   });
 
+  const ThreadEventCountRowSchema = Schema.Struct({
+    count: Schema.Number,
+  });
+
+  const countThreadEventRowsFromSequence = SqlSchema.findOne({
+    Request: ReadThreadFromSequenceRequestSchema,
+    Result: ThreadEventCountRowSchema,
+    execute: (request) => {
+      const typeFilter =
+        request.eventTypes.length === 0
+          ? sql``
+          : sql`AND +event_type IN ${sql.in(request.eventTypes)}`;
+      return sql`
+        SELECT COUNT(*) AS count
+        FROM (
+          SELECT 1
+          FROM orchestration_events
+          WHERE aggregate_kind = 'thread'
+            AND stream_id = ${request.threadId}
+            AND sequence > ${request.sequenceExclusive}
+            AND sequence <= ${request.throughSequenceInclusive}
+            ${typeFilter}
+          LIMIT ${request.limit}
+        )
+      `;
+    },
+  });
+
   const readThreadEventRowsFromSequence = SqlSchema.findAll({
     Request: ReadThreadFromSequenceRequestSchema,
     Result: RawPersistedEventRowSchema,
@@ -744,6 +772,37 @@ const makeEventStore = Effect.gen(function* () {
       });
     };
 
+  const countThreadEventsThrough: NonNullable<
+    OrchestrationEventStoreShape["countThreadEventsThrough"]
+  > = (
+    threadId,
+    sequenceExclusive,
+    throughSequenceInclusive,
+    eventTypes = [],
+    limit = DEFAULT_READ_FROM_SEQUENCE_LIMIT,
+  ) => {
+    const normalizedLimit = Math.max(0, Math.floor(limit));
+    const normalizedThroughSequence = Math.max(0, Math.floor(throughSequenceInclusive));
+    if (normalizedLimit === 0 || normalizedThroughSequence <= sequenceExclusive) {
+      return Effect.succeed(0);
+    }
+    return countThreadEventRowsFromSequence({
+      threadId,
+      sequenceExclusive,
+      throughSequenceInclusive: normalizedThroughSequence,
+      limit: normalizedLimit,
+      eventTypes: [...eventTypes],
+    }).pipe(
+      Effect.mapError(
+        toPersistenceSqlOrDecodeError(
+          "OrchestrationEventStore.countThreadEventsThrough:query",
+          "OrchestrationEventStore.countThreadEventsThrough:decodeRow",
+        ),
+      ),
+      Effect.map((row) => row.count),
+    );
+  };
+
   const getHighWaterSequence: OrchestrationEventStoreShape["getHighWaterSequence"] = () =>
     readHighWaterSequenceRow(undefined).pipe(
       Effect.mapError(
@@ -814,6 +873,7 @@ const makeEventStore = Effect.gen(function* () {
     getThreadTitleHighWaterSequence,
     readThreadEvents,
     readThreadEventsFromSequence,
+    countThreadEventsThrough,
     readFromSequence,
     readAll: () => readFromSequence(0, Number.MAX_SAFE_INTEGER),
   } satisfies OrchestrationEventStoreShape;

@@ -2,7 +2,8 @@ import type { OrchestrationCommand } from "@saint/contracts";
 
 export const ORCHESTRATION_COMMAND_QUEUE_CAPACITY = 256;
 export const ORCHESTRATION_COMMAND_CONTROL_RESERVE = 32;
-export const ORCHESTRATION_EVENT_PUBSUB_CAPACITY = 1_024;
+export const ORCHESTRATION_EVENT_PUBSUB_CAPACITY = 2_048;
+export const ORCHESTRATION_THREAD_EVENT_PUBSUB_CAPACITY = 1_024;
 
 export type OrchestrationCommandAdmissionDecision =
   | { readonly accepted: true }

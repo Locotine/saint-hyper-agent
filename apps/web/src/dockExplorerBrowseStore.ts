@@ -50,6 +50,8 @@ Object.freeze(EMPTY_DOCK_EXPLORER_BROWSE_STATE.expandedDirectories);
 Object.freeze(EMPTY_DOCK_EXPLORER_BROWSE_STATE.openFilePaths);
 Object.freeze(EMPTY_DOCK_EXPLORER_BROWSE_STATE.rootHistory);
 
+export const MAX_DOCK_EXPLORER_BROWSE_THREADS = 64;
+
 interface DockExplorerBrowseStore {
   browseStateByThreadId: Record<string, DockExplorerBrowseState>;
   /** Shows a file, opening a tab for it when it has none. */
@@ -67,6 +69,8 @@ interface DockExplorerBrowseStore {
     threadId: ThreadId,
     update: (layout: EditorSplitLayoutState) => EditorSplitLayoutState,
   ) => void;
+  clearThreadBrowseState: (threadId: ThreadId) => void;
+  pruneThreadBrowseStates: (validThreadIds?: ReadonlySet<string>, maxEntries?: number) => void;
 }
 
 /** The viewer's groups; a single group built from the open tabs when not split. */
@@ -97,6 +101,29 @@ function patchFromSplitLayout(layout: EditorSplitLayoutState): Partial<DockExplo
   };
 }
 
+function trimBrowseStateRecord(
+  record: Record<string, DockExplorerBrowseState>,
+  validThreadIds: ReadonlySet<string> | undefined,
+  maxEntries: number,
+): Record<string, DockExplorerBrowseState> {
+  const keys = Object.keys(record);
+  const keptKeys = validThreadIds ? keys.filter((key) => validThreadIds.has(key)) : keys;
+  const normalizedMax = Math.max(0, maxEntries);
+  const overflow = keptKeys.length - normalizedMax;
+  if (keptKeys.length === keys.length && overflow <= 0) {
+    return record;
+  }
+  const retainedKeys = overflow > 0 ? keptKeys.slice(overflow) : keptKeys;
+  const next: Record<string, DockExplorerBrowseState> = {};
+  for (const key of retainedKeys) {
+    const entry = record[key];
+    if (entry) {
+      next[key] = entry;
+    }
+  }
+  return next;
+}
+
 export const useDockExplorerBrowseStore = create<DockExplorerBrowseStore>()((set) => {
   const update = (
     threadId: ThreadId,
@@ -111,11 +138,17 @@ export const useDockExplorerBrowseStore = create<DockExplorerBrowseStore>()((set
       if (!changed) {
         return {};
       }
+      const nextRecord: Record<string, DockExplorerBrowseState> = {
+        ...store.browseStateByThreadId,
+      };
+      delete nextRecord[threadId];
+      nextRecord[threadId] = { ...previous, ...next };
       return {
-        browseStateByThreadId: {
-          ...store.browseStateByThreadId,
-          [threadId]: { ...previous, ...next },
-        },
+        browseStateByThreadId: trimBrowseStateRecord(
+          nextRecord,
+          undefined,
+          MAX_DOCK_EXPLORER_BROWSE_THREADS,
+        ),
       };
     });
 
@@ -205,6 +238,23 @@ export const useDockExplorerBrowseStore = create<DockExplorerBrowseStore>()((set
           openFilePaths: [],
           splitLayout: null,
         };
+      }),
+    clearThreadBrowseState: (threadId) =>
+      set((store) => {
+        if (!Object.hasOwn(store.browseStateByThreadId, threadId)) {
+          return {};
+        }
+        const next = { ...store.browseStateByThreadId };
+        delete next[threadId];
+        return { browseStateByThreadId: next };
+      }),
+    pruneThreadBrowseStates: (validThreadIds, maxEntries = MAX_DOCK_EXPLORER_BROWSE_THREADS) =>
+      set((store) => {
+        const next = trimBrowseStateRecord(store.browseStateByThreadId, validThreadIds, maxEntries);
+        if (next === store.browseStateByThreadId) {
+          return {};
+        }
+        return { browseStateByThreadId: next };
       }),
   };
 });

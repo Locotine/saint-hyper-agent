@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 use uuid::Uuid;
@@ -85,11 +85,11 @@ enum BridgeClientCommand {
 
 #[derive(Debug, Serialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
-enum BridgeServerEvent {
+enum BridgeServerEvent<'a> {
     #[serde(rename_all = "camelCase")]
     Spawned { pid: u32 },
     #[serde(rename_all = "camelCase")]
-    Data { data_base64: String },
+    Data { data_base64: &'a str },
     #[serde(rename_all = "camelCase")]
     Exit {
         exit_code: i32,
@@ -99,17 +99,25 @@ enum BridgeServerEvent {
     Error { message: String },
 }
 
-fn send_bridge_event(writer: &Arc<Mutex<TcpStream>>, event: &BridgeServerEvent) -> bool {
-    let Ok(serialized) = serde_json::to_string(event) else {
+fn send_bridge_event_with_buf(
+    writer: &Arc<Mutex<TcpStream>>,
+    event: &BridgeServerEvent<'_>,
+    buf: &mut Vec<u8>,
+) -> bool {
+    buf.clear();
+    if serde_json::to_writer(&mut *buf, event).is_err() {
         return false;
-    };
+    }
+    buf.push(b'\n');
     let Ok(mut guard) = writer.lock() else {
         return false;
     };
-    guard
-        .write_all(format!("{serialized}\n").as_bytes())
-        .and_then(|_| guard.flush())
-        .is_ok()
+    guard.write_all(buf).and_then(|_| guard.flush()).is_ok()
+}
+
+fn send_bridge_event(writer: &Arc<Mutex<TcpStream>>, event: &BridgeServerEvent<'_>) -> bool {
+    let mut buf = Vec::with_capacity(128);
+    send_bridge_event_with_buf(writer, event, &mut buf)
 }
 
 fn send_exit_or_shutdown_bridge_stream(
@@ -122,18 +130,22 @@ fn send_exit_or_shutdown_bridge_stream(
         match writer.try_lock() {
             Ok(mut guard) => {
                 let _ = guard.set_write_timeout(Some(Duration::from_millis(250)));
-                let sent = serde_json::to_string(&BridgeServerEvent::Exit {
-                    exit_code,
-                    signal: None,
-                })
-                .ok()
-                .map(|serialized| {
-                    guard
-                        .write_all(format!("{serialized}\n").as_bytes())
-                        .and_then(|_| guard.flush())
-                        .is_ok()
-                })
-                .unwrap_or(false);
+                let mut frame = Vec::with_capacity(64);
+                let sent = serde_json::to_writer(
+                    &mut frame,
+                    &BridgeServerEvent::Exit {
+                        exit_code,
+                        signal: None,
+                    },
+                )
+                .is_ok()
+                    && {
+                        frame.push(b'\n');
+                        guard
+                            .write_all(&frame)
+                            .and_then(|_| guard.flush())
+                            .is_ok()
+                    };
                 let _ = guard.shutdown(std::net::Shutdown::Both);
                 return sent;
             }
@@ -185,6 +197,7 @@ fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> std::io::R
 
 struct ActivePtySession {
     pid: u32,
+    exited: Arc<AtomicBool>,
     killer: Box<dyn portable_pty::ChildKiller + Send + Sync>,
     shutdown_stream: Option<TcpStream>,
 }
@@ -320,6 +333,7 @@ fn handle_pty_bridge_client(
     };
     let master = Arc::new(Mutex::new(Some(pair.master)));
     let pty_writer = Arc::new(Mutex::new(Some(pty_writer)));
+    let exited = Arc::new(AtomicBool::new(false));
     let mut child_killer = child.clone_killer();
     let session_id = next_session_id.fetch_add(1, Ordering::Relaxed);
     if let Ok(mut guard) = active_sessions.lock() {
@@ -327,6 +341,7 @@ fn handle_pty_bridge_client(
             session_id,
             ActivePtySession {
                 pid,
+                exited: Arc::clone(&exited),
                 killer: child.clone_killer(),
                 shutdown_stream: shutdown_stream_for_registry,
             },
@@ -352,6 +367,8 @@ fn handle_pty_bridge_client(
     let reader_done_for_output = Arc::clone(&reader_done_pair);
     std::thread::spawn(move || {
         let mut buf = [0u8; 8192];
+        let mut encoded_buf = String::with_capacity(11 * 1024);
+        let mut frame_buf = Vec::with_capacity(12 * 1024);
         #[cfg(windows)]
         let mut send_open = true;
         while let Ok(n) = pty_reader.read(&mut buf) {
@@ -362,12 +379,14 @@ fn handle_pty_bridge_client(
             if !send_open {
                 continue;
             }
-            let encoded = base64::engine::general_purpose::STANDARD.encode(&buf[..n]);
-            if !send_bridge_event(
+            encoded_buf.clear();
+            base64::engine::general_purpose::STANDARD.encode_string(&buf[..n], &mut encoded_buf);
+            if !send_bridge_event_with_buf(
                 &writer_for_output,
                 &BridgeServerEvent::Data {
-                    data_base64: encoded,
+                    data_base64: &encoded_buf,
                 },
+                &mut frame_buf,
             ) {
                 #[cfg(windows)]
                 {
@@ -393,11 +412,13 @@ fn handle_pty_bridge_client(
     let reader_done_for_wait = Arc::clone(&reader_done_pair);
     let master_for_wait = Arc::clone(&master);
     let pty_writer_for_wait = Arc::clone(&pty_writer);
+    let exited_for_wait = Arc::clone(&exited);
     std::thread::spawn(move || {
         let exit_code = child
             .wait()
             .map(|status| status.exit_code() as i32)
             .unwrap_or(1);
+        exited_for_wait.store(true, Ordering::SeqCst);
 
         // Drop the writer and ConPTY master on a short-lived thread outside their mutex locks
         // so ClosePseudoConsole flushes remaining output without blocking the 2s drain timer
@@ -477,11 +498,13 @@ fn handle_pty_bridge_client(
         .lock()
         .ok()
         .and_then(|mut guard| guard.remove(&session_id));
-    if removed.is_some() {
-        if pid > 0 {
-            crate::backend::BackendSupervisor::kill_process_tree_no_reap(pid);
+    if let Some(session) = removed {
+        if !session.exited.load(Ordering::SeqCst) {
+            if pid > 0 {
+                crate::backend::BackendSupervisor::kill_process_tree_no_reap(pid);
+            }
+            let _ = child_killer.kill();
         }
-        let _ = child_killer.kill();
     }
     std::thread::spawn(move || {
         take_and_drop(&pty_writer);
@@ -539,20 +562,118 @@ impl PtyHostManager {
     }
 
     /// Synchronously terminates every active PTY process tree before app exit or `app.restart()`.
+    /// Signals live non-exited sessions in parallel and shares a single grace wait on Unix so
+    /// teardown latency stays bounded even with many open terminals.
     pub fn kill_all_sync(&self) {
         let drained: Vec<ActivePtySession> = self
             .active_sessions
             .lock()
             .map(|mut guard| guard.drain().map(|(_, session)| session).collect())
             .unwrap_or_default();
+
+        let mut live_sessions = Vec::with_capacity(drained.len());
         for mut session in drained {
             if let Some(stream) = session.shutdown_stream.take() {
                 let _ = stream.shutdown(std::net::Shutdown::Both);
             }
-            if session.pid > 0 {
-                crate::backend::BackendSupervisor::kill_process_tree_no_reap(session.pid);
+            if !session.exited.load(Ordering::SeqCst) {
+                live_sessions.push(session);
             }
-            let _ = session.killer.kill();
+        }
+        if live_sessions.is_empty() {
+            return;
+        }
+
+        #[cfg(unix)]
+        {
+            let mut pending: Vec<(libc::pid_t, Arc<AtomicBool>)> =
+                Vec::with_capacity(live_sessions.len());
+            for session in &live_sessions {
+                if session.exited.load(Ordering::SeqCst) {
+                    continue;
+                }
+                let Ok(pgid) = libc::pid_t::try_from(session.pid) else {
+                    continue;
+                };
+                if pgid <= 0 {
+                    continue;
+                }
+                // SAFETY: signals the PTY process group without calling `waitpid`
+                // (preserving the waiter thread's sole reaping ownership).
+                let term_rc = unsafe { libc::killpg(pgid, libc::SIGTERM) };
+                if term_rc == 0
+                    || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+                {
+                    pending.push((pgid, Arc::clone(&session.exited)));
+                }
+            }
+
+            if !pending.is_empty() {
+                let deadline = std::time::Instant::now() + Duration::from_millis(250);
+                while !pending.is_empty() && std::time::Instant::now() < deadline {
+                    pending.retain(|(pgid, exited)| {
+                        if exited.load(Ordering::SeqCst) {
+                            return false;
+                        }
+                        // SAFETY: signal 0 probes process-group existence without reaping.
+                        let probe_rc = unsafe { libc::killpg(*pgid, 0) };
+                        probe_rc == 0
+                            || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+                    });
+                    if pending.is_empty() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                for (pgid, exited) in pending {
+                    if !exited.load(Ordering::SeqCst) {
+                        // SAFETY: escalate remaining live process groups after shared grace window.
+                        unsafe {
+                            let _ = libc::killpg(pgid, libc::SIGKILL);
+                        }
+                    }
+                }
+            }
+
+            for mut session in live_sessions {
+                if !session.exited.load(Ordering::SeqCst) {
+                    let _ = session.killer.kill();
+                }
+            }
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            let handles: Vec<std::thread::JoinHandle<()>> = live_sessions
+                .into_iter()
+                .map(|mut session| {
+                    std::thread::spawn(move || {
+                        if session.exited.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        if session.pid > 0 {
+                            crate::backend::BackendSupervisor::kill_process_tree_no_reap(
+                                session.pid,
+                            );
+                        }
+                        if !session.exited.load(Ordering::SeqCst) {
+                            let _ = session.killer.kill();
+                        }
+                    })
+                })
+                .collect();
+            for handle in handles {
+                let _ = handle.join();
+            }
+        }
+
+        #[cfg(not(any(unix, target_os = "windows")))]
+        {
+            for mut session in live_sessions {
+                if !session.exited.load(Ordering::SeqCst) {
+                    let _ = session.killer.kill();
+                }
+            }
         }
     }
 }
@@ -755,5 +876,90 @@ mod tests {
         let (non_cmd, non_cmd_env) = resolve_windows_verbatim_cmd_args("/bin/bash", &args, true);
         assert_eq!(non_cmd, args);
         assert_eq!(non_cmd_env, None);
+    }
+
+    #[test]
+    fn send_bridge_event_with_buf_reuses_buffer_and_emits_ndjson() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let (server_stream, _) = listener.accept().unwrap();
+        let writer = Arc::new(Mutex::new(server_stream));
+        let mut frame_buf = Vec::with_capacity(256);
+
+        assert!(send_bridge_event_with_buf(
+            &writer,
+            &BridgeServerEvent::Data {
+                data_base64: "aGVsbG8=",
+            },
+            &mut frame_buf,
+        ));
+        assert!(send_bridge_event_with_buf(
+            &writer,
+            &BridgeServerEvent::Data {
+                data_base64: "d29ybGQ=",
+            },
+            &mut frame_buf,
+        ));
+        drop(writer);
+
+        let lines: Vec<String> = BufReader::new(client)
+            .lines()
+            .map(|l| l.unwrap())
+            .collect();
+        assert_eq!(lines.len(), 2);
+        let first: serde_json::Value = serde_json::from_str(&lines[0]).unwrap();
+        let second: serde_json::Value = serde_json::from_str(&lines[1]).unwrap();
+        assert_eq!(first, serde_json::json!({ "type": "data", "dataBase64": "aGVsbG8=" }));
+        assert_eq!(second, serde_json::json!({ "type": "data", "dataBase64": "d29ybGQ=" }));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn kill_all_sync_shares_single_grace_wait_across_multiple_ptys() {
+        let manager = PtyHostManager::new();
+        let port = manager.bridge_port();
+        let mut streams = Vec::new();
+        for _ in 0..4 {
+            let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut writer = stream.try_clone().unwrap();
+            let mut reader = BufReader::new(stream);
+            let spawn_cmd = serde_json::json!({
+                "type": "spawn",
+                "token": manager.bridge_token(),
+                "shell": "/bin/sh",
+                "args": ["-c", "trap '' TERM; sleep 30"],
+                "cwd": std::env::temp_dir().to_string_lossy(),
+                "cols": 80,
+                "rows": 24,
+                "env": {},
+            });
+            writer
+                .write_all(format!("{spawn_cmd}\n").as_bytes())
+                .unwrap();
+            writer.flush().unwrap();
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert!(line.contains("\"spawned\""), "expected spawned event: {line}");
+            streams.push((writer, reader));
+        }
+
+        // Wait briefly for shells to install the TERM trap so all 4 hit the grace wait.
+        std::thread::sleep(Duration::from_millis(80));
+        let start = std::time::Instant::now();
+        manager.kill_all_sync();
+        let elapsed = start.elapsed();
+
+        assert!(
+            elapsed < Duration::from_millis(850),
+            "4 SIGTERM-ignoring PTYs should share one ~250ms grace wait instead of 4x250ms serial, took {elapsed:?}"
+        );
+        drop(streams);
     }
 }

@@ -5,7 +5,12 @@ import { scopeLocalThread } from "@saint/shared/hostId";
 
 import { ThreadId } from "@saint/contracts";
 import { describe, expect, it, vi } from "vitest";
+import { useBrowserStateStore } from "../browserStateStore";
+import { useComposerDraftStore } from "../composerDraftStore";
 import { useDiffRenderModeStore } from "../diffRenderModeStore";
+import { useDockExplorerBrowseStore } from "../dockExplorerBrowseStore";
+import { useOpenThreadTabsStore } from "../openThreadTabsStore";
+import { useRightDockStore } from "../rightDockStore";
 
 import {
   reconcileDeletedThreadFromClient,
@@ -13,10 +18,21 @@ import {
 } from "./deletedThreadClientReconciliation";
 
 describe("reconcileDeletedThreadFromClient", () => {
-  it("removes the local row without applying a shell snapshot", async () => {
+  it("removes the local row and thread-scoped UI state without applying a shell snapshot", async () => {
     const threadId = ThreadId.makeUnsafe("thread-delete");
+    const scoped = scopeLocalThread(threadId);
     const removeDeletedThreadFromClientState = vi.fn();
-    useDiffRenderModeStore.getState().setModeForThread(scopeLocalThread(threadId), "stacked");
+    useDiffRenderModeStore.getState().setModeForThread(scoped, "stacked");
+    useRightDockStore.getState().setDockOpen(threadId, true);
+    useBrowserStateStore.setState({
+      recentHistoryByThreadId: {
+        ...useBrowserStateStore.getState().recentHistoryByThreadId,
+        [threadId]: [{ url: "https://example.com", title: "Example", tabId: "t1" }],
+      },
+    });
+    useDockExplorerBrowseStore.getState().selectFile(threadId, "README.md");
+    useOpenThreadTabsStore.getState().openThreadTab(scoped);
+    useComposerDraftStore.getState().setRuntimeMode(scoped, "full-access");
 
     await reconcileDeletedThreadFromClient({
       threadId,
@@ -25,9 +41,28 @@ describe("reconcileDeletedThreadFromClient", () => {
 
     expect(removeDeletedThreadFromClientState).toHaveBeenCalledOnce();
     expect(removeDeletedThreadFromClientState).toHaveBeenCalledWith(threadId);
-    expect(
-      useDiffRenderModeStore.getState().getModeForThread(scopeLocalThread(threadId), "split"),
-    ).toBe("split");
+    expect(useDiffRenderModeStore.getState().getModeForThread(scoped, "split")).toBe("split");
+    expect(useRightDockStore.getState().dockStateByThreadId[threadId]).toBeUndefined();
+    expect(useBrowserStateStore.getState().recentHistoryByThreadId[threadId]).toBeUndefined();
+    expect(useDockExplorerBrowseStore.getState().browseStateByThreadId[threadId]).toBeUndefined();
+    expect(useOpenThreadTabsStore.getState().threadIds).not.toContain(scoped);
+    expect(useComposerDraftStore.getState().draftsByThreadId[scoped]).toBeUndefined();
+  });
+
+  it("preserves non-empty composer drafts when reconciling a deleted thread", async () => {
+    const threadId = ThreadId.makeUnsafe("thread-delete-keep-draft");
+    const scoped = scopeLocalThread(threadId);
+    useComposerDraftStore.getState().setPrompt(scoped, "unsent user message");
+
+    await reconcileDeletedThreadFromClient({
+      threadId,
+      removeDeletedThreadFromClientState: vi.fn(),
+    });
+
+    expect(useComposerDraftStore.getState().draftsByThreadId[scoped]?.prompt).toBe(
+      "unsent user message",
+    );
+    useComposerDraftStore.getState().clearDraftThread(scoped);
   });
 });
 

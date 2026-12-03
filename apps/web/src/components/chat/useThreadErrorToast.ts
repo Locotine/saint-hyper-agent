@@ -1,11 +1,10 @@
 // FILE: useThreadErrorToast.ts
 // Purpose: Surfaces thread-level runtime errors as a floating error toast.
 // Layer: Chat status presentation
-// Exports: useThreadErrorToast, buildThreadErrorToastOptions, threadErrorToastId, decideThreadErrorToastAction, collectThreadErrorMap
+// Exports: useThreadErrorToast, buildThreadErrorToastOptions, threadErrorToastId, decideThreadErrorToastAction, collectThreadErrorMap, reconcileThreadErrorShells
 
 import type { ThreadId } from "@saint/contracts";
 import { useHostHandle } from "~/hosts/hostScope";
-import { useStore } from "../../store";
 import { isProviderDeliveryBlockDetail } from "@saint/shared/providerDeliveryBlock";
 import { useEffect, useRef, type RefObject } from "react";
 
@@ -103,6 +102,101 @@ function closeSilently(threadId: ThreadId, silentRef: RefObject<boolean>): void 
   silentRef.current = false;
 }
 
+export interface ThreadErrorToastReconcileState {
+  previousShells: Readonly<Record<ThreadId, ThreadShell>> | undefined;
+  readonly lastErrorByThread: Map<ThreadId, string | null>;
+  readonly liveToastThreads: Set<ThreadId>;
+}
+
+/**
+ * Incrementally reconciles `threadShellById` updates against previously observed
+ * shells so high-frequency streaming `updatedAt` bumps skip unchanged shells in
+ * O(1) and never call `toastManager.close` for threads without an open toast.
+ */
+export function reconcileThreadErrorShells(input: {
+  readonly shells: Readonly<Record<ThreadId, ThreadShell>> | undefined;
+  readonly state: ThreadErrorToastReconcileState;
+  readonly isVisible: (threadId: ThreadId) => boolean;
+  readonly isUnblocking: (threadId: ThreadId) => boolean;
+  readonly onAddToast: (threadId: ThreadId, error: string, unblocking: boolean) => void;
+  readonly onCloseToastSilently: (threadId: ThreadId) => void;
+}): void {
+  const { shells, state, isVisible, isUnblocking, onAddToast, onCloseToastSilently } = input;
+  if (shells === state.previousShells && shells !== undefined) {
+    return;
+  }
+
+  const nextShells = shells ?? ({} as Readonly<Record<ThreadId, ThreadShell>>);
+  const previousShells = state.previousShells;
+  const { lastErrorByThread, liveToastThreads } = state;
+
+  // Initial hydration pass: record baseline errors without toasting stored errors.
+  if (previousShells === undefined) {
+    for (const threadIdKey of Object.keys(nextShells)) {
+      const threadId = threadIdKey as ThreadId;
+      const shell = nextShells[threadId];
+      if (!shell) continue;
+      lastErrorByThread.set(threadId, shell.error ?? null);
+    }
+    state.previousShells = nextShells;
+    return;
+  }
+
+  const nextKeys = Object.keys(nextShells);
+  for (let index = 0; index < nextKeys.length; index += 1) {
+    const threadId = nextKeys[index] as ThreadId;
+    const nextShell = nextShells[threadId];
+    const previousShell = previousShells[threadId];
+    if (nextShell === previousShell) {
+      continue;
+    }
+
+    const nextError = nextShell?.error ?? null;
+    const previousError = lastErrorByThread.get(threadId);
+    if (nextError === previousError) {
+      continue;
+    }
+
+    lastErrorByThread.set(threadId, nextError);
+    if (!nextError) {
+      if (liveToastThreads.delete(threadId)) {
+        onCloseToastSilently(threadId);
+      }
+      continue;
+    }
+
+    const action = decideThreadErrorToastAction({
+      previous: previousError,
+      error: nextError,
+      liveToastOpen: liveToastThreads.has(threadId),
+      threadVisible: isVisible(threadId),
+    });
+    if (action === "toast") {
+      liveToastThreads.add(threadId);
+    }
+    if (action === "none") {
+      continue;
+    }
+    onAddToast(threadId, nextError, isUnblocking(threadId));
+  }
+
+  // Every key in `nextShells` is now present in `lastErrorByThread` (newly seen
+  // keys had `previousError === undefined !== nextError`). Only when the map holds
+  // more entries than `nextKeys` did any thread vanish.
+  if (lastErrorByThread.size > nextKeys.length) {
+    for (const removedThreadId of lastErrorByThread.keys()) {
+      if (!Object.hasOwn(nextShells, removedThreadId)) {
+        lastErrorByThread.delete(removedThreadId);
+        if (liveToastThreads.delete(removedThreadId)) {
+          onCloseToastSilently(removedThreadId);
+        }
+      }
+    }
+  }
+
+  state.previousShells = nextShells;
+}
+
 /**
  * Mirrors live thread-level errors into a floating toast, but only for threads
  * the user is not currently viewing — a visible thread's error already shows in
@@ -126,15 +220,56 @@ export function useThreadErrorToast(input: {
   // Per-thread observation state: the first error seen for a thread is the
   // hydrated/stored one (inline surface only); a value that changes afterwards
   // is a live event and earns a toast when the thread is off screen.
-  const lastErrorByThreadRef = useRef(new Map<ThreadId, string | null>());
-  const liveToastThreadRef = useRef(new Set<ThreadId>());
+  const reconcileStateRef = useRef<ThreadErrorToastReconcileState>({
+    previousShells: undefined,
+    lastErrorByThread: new Map<ThreadId, string | null>(),
+    liveToastThreads: new Set<ThreadId>(),
+  });
 
   useEffect(() => {
     callbacksRef.current = { onDismiss, onUnblock };
   }, [onDismiss, onUnblock]);
 
+  const addOrRefreshToast = (observedThreadId: ThreadId, error: string, unblocking: boolean) => {
+    toastManager.add(
+      buildThreadErrorToastOptions({
+        error,
+        threadId: observedThreadId,
+        unblocking,
+        onClose: () => {
+          if (closingSilentlyRef.current) return;
+          reconcileStateRef.current.liveToastThreads.delete(observedThreadId);
+          callbacksRef.current.onDismiss(observedThreadId);
+        },
+        onUnblock: () => {
+          callbacksRef.current.onUnblock(observedThreadId);
+        },
+      }),
+    );
+  };
+
   useEffect(() => {
+    const previousUnblockingThreadId = unblockingThreadIdRef.current;
     unblockingThreadIdRef.current = unblockingThreadId;
+    const { liveToastThreads, lastErrorByThread } = reconcileStateRef.current;
+    if (liveToastThreads.size === 0 || previousUnblockingThreadId === unblockingThreadId) {
+      return;
+    }
+    // Re-add under the same id while a live toast is open so the card refreshes
+    // in place (e.g. the "Unblocking…" action state) without a re-animation.
+    for (const affectedThreadId of [previousUnblockingThreadId, unblockingThreadId]) {
+      if (!affectedThreadId || !liveToastThreads.has(affectedThreadId)) {
+        continue;
+      }
+      if (isThreadVisible(affectedThreadId)) {
+        continue;
+      }
+      const error = lastErrorByThread.get(affectedThreadId);
+      if (!error) {
+        continue;
+      }
+      addOrRefreshToast(affectedThreadId, error, unblockingThreadId === affectedThreadId);
+    }
   }, [unblockingThreadId]);
 
   // Declared before the observation effect so a thread registered as visible in
@@ -144,7 +279,7 @@ export function useThreadErrorToast(input: {
     visibleThreadCounts.set(threadId, (visibleThreadCounts.get(threadId) ?? 0) + 1);
     // A toast that opened while this thread was off screen must yield to the
     // inline banner now that the thread is on screen.
-    liveToastThreadRef.current.delete(threadId);
+    reconcileStateRef.current.liveToastThreads.delete(threadId);
     closeSilently(threadId, closingSilentlyRef);
     return () => {
       const count = (visibleThreadCounts.get(threadId) ?? 1) - 1;
@@ -157,60 +292,25 @@ export function useThreadErrorToast(input: {
   }, [threadId]);
 
   useEffect(() => {
-    const reconcile = (errors: Map<ThreadId, string | null>): void => {
-      const previousByThread = lastErrorByThreadRef.current;
-      for (const [observedThreadId, error] of errors) {
-        if (!error) {
-          liveToastThreadRef.current.delete(observedThreadId);
-          closeSilently(observedThreadId, closingSilentlyRef);
-          continue;
-        }
-        const action = decideThreadErrorToastAction({
-          previous: previousByThread.get(observedThreadId),
-          error,
-          liveToastOpen: liveToastThreadRef.current.has(observedThreadId),
-          threadVisible: isThreadVisible(observedThreadId),
-        });
-        if (action === "toast") {
-          liveToastThreadRef.current.add(observedThreadId);
-        }
-        // Re-add under the same id while a live toast is open so the card
-        // refreshes in place (e.g. the "Unblocking…" action state) without a
-        // re-animation.
-        if (action === "none") {
-          continue;
-        }
-        toastManager.add(
-          buildThreadErrorToastOptions({
-            error,
-            threadId: observedThreadId,
-            unblocking: unblockingThreadIdRef.current === observedThreadId,
-            onClose: () => {
-              if (closingSilentlyRef.current) return;
-              liveToastThreadRef.current.delete(observedThreadId);
-              callbacksRef.current.onDismiss(observedThreadId);
-            },
-            onUnblock: () => {
-              callbacksRef.current.onUnblock(observedThreadId);
-            },
-          }),
-        );
-      }
-      // Threads that vanished (deleted) can no longer surface a banner — drop
-      // any toast their live error opened.
-      for (const removedThreadId of previousByThread.keys()) {
-        if (!errors.has(removedThreadId)) {
-          liveToastThreadRef.current.delete(removedThreadId);
-          closeSilently(removedThreadId, closingSilentlyRef);
-        }
-      }
-      lastErrorByThreadRef.current = errors;
+    const state = reconcileStateRef.current;
+    state.previousShells = undefined;
+    state.lastErrorByThread.clear();
+    const runReconcile = (shells: Readonly<Record<ThreadId, ThreadShell>> | undefined): void => {
+      reconcileThreadErrorShells({
+        shells,
+        state,
+        isVisible: isThreadVisible,
+        isUnblocking: (observedThreadId) => unblockingThreadIdRef.current === observedThreadId,
+        onAddToast: addOrRefreshToast,
+        onCloseToastSilently: (observedThreadId) =>
+          closeSilently(observedThreadId, closingSilentlyRef),
+      });
     };
 
-    reconcile(collectThreadErrorMap(chatHost.store.getState().threadShellById));
-    return useStore.subscribe((state, previousState) => {
-      if (state.threadShellById === previousState.threadShellById) return;
-      reconcile(collectThreadErrorMap(state.threadShellById));
+    runReconcile(chatHost.store.getState().threadShellById);
+    return chatHost.store.subscribe((nextState, previousState) => {
+      if (nextState.threadShellById === previousState.threadShellById) return;
+      runReconcile(nextState.threadShellById);
     });
   }, [chatHost]);
 }

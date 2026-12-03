@@ -393,7 +393,8 @@ const make = Effect.gen(function* () {
   // describe a turn that can no longer emit output.
   const pruneSettledOpenTurns: ProviderRuntimeEventRepositoryShape["pruneSettledOpenTurns"] =
     Effect.sync(
-      // Rows of any turn pruned here become sweepable wherever they are.
+      // Out-of-band open-turn pruning resets the sweep floor so any released rows
+      // (including previously superseded file notifications) are reclaimed on the next sweep.
       () => lowerSweepFloor(0),
     ).pipe(
       Effect.andThen(sql`
@@ -488,11 +489,14 @@ const make = Effect.gen(function* () {
     eventType === "session.exited" || eventType === "runtime.error";
 
   // Open-turn bookkeeping for one accepted row. Runs inside the caller's
-  // transaction, in journal order.
+  // transaction, in journal order. Returns the minimum `first_sequence` among
+  // any open turns closed by this event so the retention sweep starts there
+  // instead of rescanning from sequence 0.
   const recordAckedOpenTurn = (event: AckedEventRow, updatedAt: string) =>
     Effect.gen(function* () {
       const isTerminalTurnEvent = isTerminalTurnEventType(event.eventType);
       const isThreadTerminalEvent = isThreadTerminalEventType(event.eventType);
+      let deletedRows: ReadonlyArray<{ readonly firstSequence: number }> = [];
       if (event.turnId !== null && !isTerminalTurnEvent && !isThreadTerminalEvent) {
         yield* sql`
           INSERT INTO provider_runtime_open_turns (
@@ -508,26 +512,38 @@ const make = Effect.gen(function* () {
             updated_at = excluded.updated_at
         `;
       } else if (event.turnId !== null) {
-        yield* sql`
+        deletedRows = yield* sql<{ readonly firstSequence: number }>`
           DELETE FROM provider_runtime_open_turns
           WHERE thread_id = ${event.threadId} AND turn_id = ${event.turnId}
+          RETURNING first_sequence AS "firstSequence"
         `;
       } else if (isThreadTerminalEvent) {
-        yield* sql`
+        deletedRows = yield* sql<{ readonly firstSequence: number }>`
           DELETE FROM provider_runtime_open_turns
           WHERE thread_id = ${event.threadId}
+          RETURNING first_sequence AS "firstSequence"
         `;
       } else if (isTerminalTurnEvent) {
-        yield* sql`
+        deletedRows = yield* sql<{ readonly firstSequence: number }>`
           DELETE FROM provider_runtime_open_turns
           WHERE thread_id = ${event.threadId}
             AND 1 = (
               SELECT COUNT(*) FROM provider_runtime_open_turns
               WHERE thread_id = ${event.threadId}
             )
+          RETURNING first_sequence AS "firstSequence"
         `;
       }
-      return isTerminalTurnEvent || isThreadTerminalEvent;
+      let minSettledFirstSequence: number | null = null;
+      for (const row of deletedRows) {
+        if (minSettledFirstSequence === null || row.firstSequence < minSettledFirstSequence) {
+          minSettledFirstSequence = row.firstSequence;
+        }
+      }
+      return {
+        settled: isTerminalTurnEvent || isThreadTerminalEvent,
+        minSettledFirstSequence,
+      };
     });
 
   // Pending rows are above the cursor. Accepted rows for an open turn remain
@@ -575,15 +591,21 @@ const make = Effect.gen(function* () {
       )
   `;
 
-  // Runs inside the caller's transaction. A settling ACK scans from 0; any
-  // other sweep starts at the floor left by the previous committed sweep. The
-  // returned floor is only a candidate: the caller applies it after commit.
-  const sweepAcceptedHistoryThrough = (throughSequence: number, settlesOpenTurns: boolean) =>
+  // Runs inside the caller's transaction. When an open turn settles, start just
+  // before the earliest newly-settled turn's `first_sequence` rather than
+  // rescanning from sequence 0; otherwise start at the floor left by the
+  // previous committed sweep. The returned floor is applied after commit.
+  const sweepAcceptedHistoryThrough = (
+    throughSequence: number,
+    minSettledFirstSequence: number | null,
+  ) =>
     Effect.gen(function* () {
       const epoch = sweepFloorEpoch;
-      const fromSequenceExclusive = settlesOpenTurns
-        ? 0
-        : Math.min(sweepFloorSequence, throughSequence);
+      const baseFloor = Math.min(sweepFloorSequence, throughSequence);
+      const fromSequenceExclusive =
+        minSettledFirstSequence !== null
+          ? Math.min(baseFloor, Math.max(0, minSettledFirstSequence - 1))
+          : baseFloor;
       yield* deleteAcceptedHistoryBetween(fromSequenceExclusive, throughSequence);
       const tail = yield* sql<{ readonly sequence: number | null }>`
         SELECT MIN(sequence) AS sequence FROM (
@@ -735,14 +757,14 @@ const make = Effect.gen(function* () {
             yield* pruneCheckpointAcceptedHistory;
           }
           if (input.consumerName !== PROVIDER_RUNTIME_INGESTION_CONSUMER) return true;
-          const settlesOpenTurns = yield* recordAckedOpenTurn(event, input.updatedAt);
+          const openTurnOutcome = yield* recordAckedOpenTurn(event, input.updatedAt);
 
           // Nothing below the cursor can become deletable while a turn only
           // grows, so the scan is worth running when a turn just settled (its
           // whole backlog is releasable now) or when enough events have piled up
           // since the last scan. See the interval constant for why this is safe.
           if (
-            !settlesOpenTurns &&
+            !openTurnOutcome.settled &&
             input.eventSequence - lastRetentionScanSequence <
               PROVIDER_RUNTIME_EVENT_RETENTION_SCAN_INTERVAL
           ) {
@@ -751,7 +773,7 @@ const make = Effect.gen(function* () {
           retentionScanSequence = input.eventSequence;
           sweepFloorCandidate = yield* sweepAcceptedHistoryThrough(
             input.eventSequence,
-            settlesOpenTurns,
+            openTurnOutcome.minSettledFirstSequence,
           );
           return true;
         }),
@@ -831,8 +853,17 @@ const make = Effect.gen(function* () {
 
             if (input.consumerName !== PROVIDER_RUNTIME_INGESTION_CONSUMER) return true;
             let settlesOpenTurns = false;
+            let minSettledFirstSequence: number | null = null;
             for (const event of events) {
-              if (yield* recordAckedOpenTurn(event, input.updatedAt)) settlesOpenTurns = true;
+              const outcome = yield* recordAckedOpenTurn(event, input.updatedAt);
+              if (outcome.settled) settlesOpenTurns = true;
+              if (
+                outcome.minSettledFirstSequence !== null &&
+                (minSettledFirstSequence === null ||
+                  outcome.minSettledFirstSequence < minSettledFirstSequence)
+              ) {
+                minSettledFirstSequence = outcome.minSettledFirstSequence;
+              }
             }
 
             if (
@@ -845,7 +876,7 @@ const make = Effect.gen(function* () {
             retentionScanSequence = input.throughSequence;
             sweepFloorCandidate = yield* sweepAcceptedHistoryThrough(
               input.throughSequence,
-              settlesOpenTurns,
+              minSettledFirstSequence,
             );
             return true;
           }),

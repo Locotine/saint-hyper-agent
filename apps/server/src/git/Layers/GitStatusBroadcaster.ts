@@ -1,6 +1,6 @@
-import { realpathSync } from "node:fs";
+import { realpath } from "node:fs/promises";
 
-import { Effect, Layer, PubSub, Ref, Stream } from "effect";
+import { Deferred, Effect, Layer, PubSub, Ref, Stream } from "effect";
 import type {
   GitStatusLocalResult,
   GitStatusRemoteResult,
@@ -9,6 +9,7 @@ import type {
 } from "@saint/contracts";
 import { mergeGitStatusParts } from "@saint/shared/git";
 
+import type { GitManagerServiceError } from "../Errors";
 import { GitCore } from "../Services/GitCore";
 import { GitManager } from "../Services/GitManager";
 import {
@@ -32,13 +33,8 @@ interface GitStatusChange {
   readonly event: GitStatusStreamEvent;
 }
 
-function normalizeCwd(cwd: string): string {
-  try {
-    return realpathSync.native(cwd);
-  } catch {
-    return cwd;
-  }
-}
+const NORMALIZED_CWD_CACHE_MAX_ENTRIES = 256;
+const NORMALIZED_CWD_CACHE_TTL_MS = 30_000;
 
 export const GitStatusBroadcasterLive = Layer.effect(
   GitStatusBroadcaster,
@@ -50,6 +46,73 @@ export const GitStatusBroadcasterLive = Layer.effect(
       (pubsub) => PubSub.shutdown(pubsub),
     );
     const cacheRef = yield* Ref.make(new Map<string, CachedGitStatus>());
+    const normalizedCwdCache = new Map<
+      string,
+      { readonly resolved: string; readonly at: number }
+    >();
+    const inFlightGetStatus = new Map<
+      string,
+      Deferred.Deferred<GitStatusResult, GitManagerServiceError>
+    >();
+    const inFlightRefreshStatus = new Map<
+      string,
+      Deferred.Deferred<GitStatusResult, GitManagerServiceError>
+    >();
+
+    const normalizeCwd = (cwd: string): Effect.Effect<string> =>
+      Effect.suspend(() => {
+        const now = Date.now();
+        const cached = normalizedCwdCache.get(cwd);
+        if (cached !== undefined && now - cached.at < NORMALIZED_CWD_CACHE_TTL_MS) {
+          normalizedCwdCache.delete(cwd);
+          normalizedCwdCache.set(cwd, cached);
+          return Effect.succeed(cached.resolved);
+        }
+        return Effect.promise(async () => {
+          let resolved: string;
+          try {
+            resolved = await realpath(cwd);
+          } catch {
+            resolved = cwd;
+          }
+          normalizedCwdCache.set(cwd, { resolved, at: Date.now() });
+          while (normalizedCwdCache.size > NORMALIZED_CWD_CACHE_MAX_ENTRIES) {
+            const oldestKey = normalizedCwdCache.keys().next().value;
+            if (oldestKey === undefined) break;
+            normalizedCwdCache.delete(oldestKey);
+          }
+          return resolved;
+        });
+      });
+
+    const singleFlightStatus = (
+      inFlightMap: Map<string, Deferred.Deferred<GitStatusResult, GitManagerServiceError>>,
+      key: string,
+      run: () => Effect.Effect<GitStatusResult, GitManagerServiceError>,
+    ): Effect.Effect<GitStatusResult, GitManagerServiceError> =>
+      Effect.suspend(() => {
+        const existing = inFlightMap.get(key);
+        if (existing !== undefined) {
+          return Deferred.await(existing);
+        }
+        return Effect.uninterruptible(
+          Effect.gen(function* () {
+            const deferred = yield* Deferred.make<GitStatusResult, GitManagerServiceError>();
+            inFlightMap.set(key, deferred);
+            const exit = yield* Effect.exit(run()).pipe(
+              Effect.ensuring(
+                Effect.sync(() => {
+                  if (inFlightMap.get(key) === deferred) {
+                    inFlightMap.delete(key);
+                  }
+                }),
+              ),
+            );
+            yield* Deferred.done(deferred, exit);
+            return yield* exit;
+          }),
+        );
+      });
 
     const getCachedStatus = (cwd: string) =>
       Ref.get(cacheRef).pipe(Effect.map((cache) => cache.get(cwd) ?? null));
@@ -110,29 +173,38 @@ export const GitStatusBroadcasterLive = Layer.effect(
 
     const getStatus: GitStatusBroadcasterShape["getStatus"] = (input) =>
       Effect.gen(function* () {
-        const normalizedCwd = normalizeCwd(input.cwd);
-        const cached = yield* getCachedStatus(normalizedCwd);
-        // Only probe git for details when the cached remote metadata could still be
-        // reused. `statusDetails` spawns several git subprocesses, and a full status
-        // load runs it again, so probing against expired cache state would double the
-        // git work on every poll (the sidebar polls at 60 s against a 30 s TTL, so the
-        // reuse check could never pass on that path).
-        if (cached?.remote && isCachedRemoteStatusFresh({ cached })) {
-          const details = yield* gitCore.statusDetails(normalizedCwd);
-          if (canReuseCachedRemoteStatus({ cached, details })) {
-            const local = yield* updateCachedLocalStatus(
-              normalizedCwd,
-              splitLocalStatusDetails(details),
-            );
-            const remote = splitRemoteStatusDetails(details, cached.remote.value);
-            return mergeGitStatusParts(local, remote) as GitStatusResult;
-          }
-        }
-        return yield* loadStatus(normalizedCwd);
+        const normalizedCwd = yield* normalizeCwd(input.cwd);
+        return yield* singleFlightStatus(inFlightGetStatus, normalizedCwd, () =>
+          Effect.gen(function* () {
+            const cached = yield* getCachedStatus(normalizedCwd);
+            // Only probe git for details when the cached remote metadata could still be
+            // reused. `statusDetails` spawns several git subprocesses, and a full status
+            // load runs it again, so probing against expired cache state would double the
+            // git work on every poll (the sidebar polls at 60 s against a 30 s TTL, so the
+            // reuse check could never pass on that path).
+            if (cached?.remote && isCachedRemoteStatusFresh({ cached })) {
+              const details = yield* gitCore.statusDetails(normalizedCwd);
+              if (canReuseCachedRemoteStatus({ cached, details })) {
+                const local = yield* updateCachedLocalStatus(
+                  normalizedCwd,
+                  splitLocalStatusDetails(details),
+                );
+                const remote = splitRemoteStatusDetails(details, cached.remote.value);
+                return mergeGitStatusParts(local, remote) as GitStatusResult;
+              }
+            }
+            return yield* loadStatus(normalizedCwd);
+          }),
+        );
       });
 
     const refreshStatus: GitStatusBroadcasterShape["refreshStatus"] = (cwd) =>
-      loadStatus(normalizeCwd(cwd), { publish: true });
+      Effect.gen(function* () {
+        const normalizedCwd = yield* normalizeCwd(cwd);
+        return yield* singleFlightStatus(inFlightRefreshStatus, normalizedCwd, () =>
+          loadStatus(normalizedCwd, { publish: true }),
+        );
+      });
 
     const refreshLocalStatus: GitStatusBroadcasterShape["refreshLocalStatus"] = (cwd) =>
       refreshStatus(cwd).pipe(Effect.map(splitLocalStatus));
@@ -140,7 +212,7 @@ export const GitStatusBroadcasterLive = Layer.effect(
     const streamStatus: GitStatusBroadcasterShape["streamStatus"] = (input) =>
       Stream.unwrap(
         Effect.gen(function* () {
-          const normalizedCwd = normalizeCwd(input.cwd);
+          const normalizedCwd = yield* normalizeCwd(input.cwd);
           const subscription = yield* PubSub.subscribe(changesPubSub);
           const status = yield* getStatus({ cwd: normalizedCwd });
           const snapshot: GitStatusStreamEvent = {

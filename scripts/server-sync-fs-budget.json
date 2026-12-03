@@ -141,12 +141,6 @@
       "realpathSync": 1
     }
   },
-  "apps/server/src/git/Layers/GitStatusBroadcaster.ts": {
-    "reason": "Existing unprofiled boundary; frozen reference budget, no new sync operations.",
-    "references": {
-      "realpathSync": 1
-    }
-  },
   "apps/server/src/git/Layers/codexTextGenerationIsolation.ts": {
     "reason": "Existing unprofiled boundary; frozen reference budget, no new sync operations.",
     "references": {

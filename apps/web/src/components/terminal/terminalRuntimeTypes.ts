@@ -114,4 +114,5 @@ export interface TerminalRuntimeEntry {
   unsubscribeTransportState: (() => void) | null;
   unsubscribeHostConnection: (() => void) | null;
   lastKnownRemoteApi: unknown;
+  lastActiveAt: number;
 }

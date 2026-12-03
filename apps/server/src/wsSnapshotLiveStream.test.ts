@@ -215,6 +215,33 @@ describe("makeCursorSafeSnapshotLiveStream", () => {
     expect(Array.from(items)).toEqual([{ kind: "snapshot", snapshot: { snapshotSequence: 129 } }]);
   });
 
+  it("resumes across a large global gap when countResumeGap reports <= 128 subject events", async () => {
+    let snapshotLoaded = false;
+    let countArgs: readonly [number, number, number] | undefined;
+    const items = await Effect.runPromise(
+      makeCursorSafeSnapshotLiveStream({
+        subscribeLive: Effect.succeed(Stream.never),
+        resumeFromSequence: 10,
+        batchReplay: true,
+        snapshot: Effect.sync(() => {
+          snapshotLoaded = true;
+          return { snapshotSequence: 510 };
+        }),
+        snapshotSequence: (snapshot) => snapshot.snapshotSequence,
+        getHighWaterSequence: Effect.succeed(510),
+        countResumeGap: (from, through, limit) =>
+          Effect.sync(() => {
+            countArgs = [from, through, limit];
+            return 2;
+          }),
+        replay: () => Stream.fromIterable([event(215), event(490)]),
+      }).pipe(Stream.take(1), Stream.runCollect),
+    );
+    expect(snapshotLoaded).toBe(false);
+    expect(countArgs).toEqual([10, 510, 129]);
+    expect(Array.from(items)).toEqual([{ kind: "replay", events: [event(215), event(490)] }]);
+  });
+
   it("stops an oversized resume scan and falls back to the snapshot", async () => {
     let snapshotLoaded = false;
     let sourceClosed = false;

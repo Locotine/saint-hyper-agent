@@ -8,13 +8,16 @@
 import {
   LOCAL_HOST_ID,
   hostIdOf,
+  parseScopedThreadId,
   type HostId,
   type ScopedProjectId,
   type ScopedThreadId,
 } from "@saint/shared/hostId";
 
+import { useBrowserStateStore } from "../browserStateStore";
 import { useComposerDraftStore } from "../composerDraftStore";
 import { useDiffRenderModeStore } from "../diffRenderModeStore";
+import { useDockExplorerBrowseStore } from "../dockExplorerBrowseStore";
 import { useGroupPanelClosedStore } from "../groupPanelClosedStore";
 import { useKanbanUiStore } from "../kanbanUiStore";
 import { useLatestProjectStore } from "../latestProjectStore";
@@ -25,9 +28,12 @@ import { usePinnedThreadsStore } from "../pinnedThreadsStore";
 import { useProjectEnvironmentStore } from "../projectEnvironmentStore";
 import { useProjectInstructionsStore } from "../projectInstructionsStore";
 import { useRecentViewsStore } from "../recentViewsStore";
+import { useRightDockStore } from "../rightDockStore";
+import { GITHUB_INBOX_DOCK_HOST_ID } from "../rightDockStore.logic";
 import { useSplitViewStore } from "../splitViewStore";
 import { useTerminalStateStore } from "../terminalStateStore";
 import { useWorkflowRunUiStore } from "../workflowRunUiStore";
+import { clearRemoteHostThreadDetailTracking } from "./hostThreadDetail";
 
 type ScopedId = ScopedThreadId | ScopedProjectId;
 
@@ -41,9 +47,34 @@ function withoutHost<K extends ScopedId, V>(record: Record<K, V>, hostId: HostId
   return next;
 }
 
+function keyBelongsToRemoteHost(key: string, hostId: HostId): boolean {
+  const scoped = parseScopedThreadId(key);
+  return scoped !== null && hostIdOf(scoped) === hostId;
+}
+
+function withoutLooseHostKeys<V>(
+  record: Record<string, V>,
+  hostId: HostId,
+  preserveKey?: string,
+): Record<string, V> {
+  const keys = Object.keys(record);
+  if (!keys.some((key) => key !== preserveKey && keyBelongsToRemoteHost(key, hostId))) {
+    return record;
+  }
+  const next: Record<string, V> = {};
+  for (const key of keys) {
+    if (key === preserveKey || !keyBelongsToRemoteHost(key, hostId)) {
+      next[key] = record[key]!;
+    }
+  }
+  return next;
+}
+
 export function forgetHostClientState(hostId: HostId): void {
   if (hostId === LOCAL_HOST_ID) return;
   const onHost = (id: ScopedId) => hostIdOf(id) === hostId;
+
+  clearRemoteHostThreadDetailTracking(hostId);
 
   // Through the store action, so attachment blobs are released with the draft.
   const drafts = useComposerDraftStore.getState();
@@ -57,6 +88,32 @@ export function forgetHostClientState(hostId: HostId): void {
 
   useOpenThreadTabsStore.getState().pruneThreadTabs((threadId) => !onHost(threadId));
   useTerminalStateStore.getState().removeOrphanedTerminalStates(hostId, new Set());
+  const rightDockState = useRightDockStore.getState();
+  const nextDockStateByThreadId = withoutLooseHostKeys(
+    rightDockState.dockStateByThreadId,
+    hostId,
+    GITHUB_INBOX_DOCK_HOST_ID,
+  );
+  if (nextDockStateByThreadId !== rightDockState.dockStateByThreadId) {
+    useRightDockStore.setState({ dockStateByThreadId: nextDockStateByThreadId });
+  }
+  const browserState = useBrowserStateStore.getState();
+  const nextBrowserThreadStates = withoutLooseHostKeys(browserState.threadStatesByThreadId, hostId);
+  const nextBrowserHistory = withoutLooseHostKeys(browserState.recentHistoryByThreadId, hostId);
+  if (
+    nextBrowserThreadStates !== browserState.threadStatesByThreadId ||
+    nextBrowserHistory !== browserState.recentHistoryByThreadId
+  ) {
+    useBrowserStateStore.setState({
+      threadStatesByThreadId: nextBrowserThreadStates,
+      recentHistoryByThreadId: nextBrowserHistory,
+    });
+  }
+  const browseState = useDockExplorerBrowseStore.getState();
+  const nextBrowseStateByThreadId = withoutLooseHostKeys(browseState.browseStateByThreadId, hostId);
+  if (nextBrowseStateByThreadId !== browseState.browseStateByThreadId) {
+    useDockExplorerBrowseStore.setState({ browseStateByThreadId: nextBrowseStateByThreadId });
+  }
   usePinnedThreadsStore.setState((state) => ({
     pinnedThreadIds: state.pinnedThreadIds.filter((id) => !onHost(id)),
   }));

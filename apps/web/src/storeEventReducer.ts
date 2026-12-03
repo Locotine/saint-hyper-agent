@@ -1931,6 +1931,7 @@ function applyThreadActivityEventBatch(
       ...options,
       recomputeSummarySignals: updatesSummary,
       updateSidebarSummary: options.updateSidebarSummary === true || updatesSummary,
+      activitiesPreNormalized: true,
     },
   );
 }
@@ -1953,24 +1954,45 @@ export function applyOrchestrationEventsHotPath(
     updateSidebarSummary: options?.updateSidebarSummary ?? false,
   };
   let nextState = state;
+  // Different threads are independent aggregates, so interleaved activity bursts across
+  // concurrent agents/subagents can batch per thread until a non-activity event for that
+  // same thread or a cross-thread project/space barrier arrives.
+  const pendingActivityBatches = new Map<ThreadId, ThreadActivityAppendedEvent[]>();
+
+  const flushThreadActivities = (threadId: ThreadId): void => {
+    const batch = pendingActivityBatches.get(threadId);
+    if (!batch) return;
+    pendingActivityBatches.delete(threadId);
+    nextState = applyThreadActivityEventBatch(nextState, batch, normalizedOptions);
+  };
+
+  const flushAllPendingActivities = (): void => {
+    if (pendingActivityBatches.size === 0) return;
+    for (const batch of pendingActivityBatches.values()) {
+      nextState = applyThreadActivityEventBatch(nextState, batch, normalizedOptions);
+    }
+    pendingActivityBatches.clear();
+  };
+
   for (let index = 0; index < events.length; index += 1) {
     const event = events[index]!;
     if (event.type === "thread.activity-appended") {
-      const activityEvents = [event];
-      while (index + 1 < events.length) {
-        const nextEvent = events[index + 1];
-        if (
-          nextEvent?.type !== "thread.activity-appended" ||
-          nextEvent.payload.threadId !== event.payload.threadId
-        ) {
-          break;
-        }
-        activityEvents.push(nextEvent);
-        index += 1;
+      const threadId = event.payload.threadId;
+      let batch = pendingActivityBatches.get(threadId);
+      if (!batch) {
+        batch = [];
+        pendingActivityBatches.set(threadId, batch);
       }
-      nextState = applyThreadActivityEventBatch(nextState, activityEvents, normalizedOptions);
+      batch.push(event);
       continue;
     }
+
+    if (event.payload && "threadId" in event.payload) {
+      flushThreadActivities(event.payload.threadId);
+    } else {
+      flushAllPendingActivities();
+    }
+
     nextState = applyOrchestrationEvent(nextState, event, normalizedOptions);
     if (
       (event.type === "thread.reverted" || event.type === "thread.conversation-rolled-back") &&
@@ -1989,5 +2011,6 @@ export function applyOrchestrationEventsHotPath(
       };
     }
   }
+  flushAllPendingActivities();
   return nextState;
 }

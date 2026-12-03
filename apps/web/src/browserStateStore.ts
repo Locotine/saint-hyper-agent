@@ -8,11 +8,34 @@
 import type { ThreadBrowserState, ThreadId } from "@saint/contracts";
 import { create } from "zustand";
 import { createJSONStorage, persist } from "zustand/middleware";
+import { createMemoryStorage } from "./lib/storage";
 import { isPlainObject, sanitizeStringKeyedRecord } from "./persistedRecord";
 
 const BROWSER_STATE_STORAGE_KEY = "saint:browser-state:v1";
 const BROWSER_HISTORY_LIMIT = 12;
+export const MAX_BROWSER_STATE_THREADS = 128;
 const EMPTY_BROWSER_HISTORY: BrowserHistoryEntry[] = [];
+
+function upsertBoundedRecord<T>(
+  record: Record<string, T | undefined>,
+  key: string,
+  value: T,
+  maxEntries: number,
+): Record<string, T | undefined> {
+  const next: Record<string, T | undefined> = { ...record };
+  // Move updated key to the tail so insertion order tracks LRU recency.
+  delete next[key];
+  next[key] = value;
+  const keys = Object.keys(next);
+  if (keys.length <= maxEntries) {
+    return next;
+  }
+  const dropCount = keys.length - maxEntries;
+  for (let index = 0; index < dropCount; index += 1) {
+    delete next[keys[index]!];
+  }
+  return next;
+}
 
 interface StringStorage {
   getItem: (name: string) => string | null;
@@ -135,11 +158,14 @@ export function createDedupedBrowserStateStorage(
   };
 }
 
-const browserStateStorage = createDedupedBrowserStateStorage(() => localStorage);
+const fallbackBrowserMemoryStorage = createMemoryStorage() as StringStorage;
+const browserStateStorage = createDedupedBrowserStateStorage(() =>
+  typeof localStorage !== "undefined" ? localStorage : fallbackBrowserMemoryStorage,
+);
 
 export const useBrowserStateStore = create<BrowserStateStore>()(
   persist(
-    (set) => ({
+    (set, get) => ({
       threadStatesByThreadId: {},
       recentHistoryByThreadId: {},
       upsertThreadState: (state) =>
@@ -170,36 +196,52 @@ export const useBrowserStateStore = create<BrowserStateStore>()(
           const historyChanged = !sameBrowserHistoryEntries(previousHistory, nextHistory);
 
           return {
-            threadStatesByThreadId: {
-              ...current.threadStatesByThreadId,
-              [state.threadId]: state,
-            },
+            threadStatesByThreadId: upsertBoundedRecord(
+              current.threadStatesByThreadId,
+              state.threadId,
+              state,
+              MAX_BROWSER_STATE_THREADS,
+            ),
             recentHistoryByThreadId: historyChanged
-              ? {
-                  ...current.recentHistoryByThreadId,
-                  [state.threadId]: nextHistory,
-                }
+              ? upsertBoundedRecord(
+                  current.recentHistoryByThreadId,
+                  state.threadId,
+                  nextHistory,
+                  MAX_BROWSER_STATE_THREADS,
+                )
               : current.recentHistoryByThreadId,
           };
         }),
-      removeThreadState: (threadId) =>
+      removeThreadState: (threadId) => {
+        const snapshot = get();
+        if (
+          !Object.hasOwn(snapshot.threadStatesByThreadId, threadId) &&
+          !Object.hasOwn(snapshot.recentHistoryByThreadId, threadId)
+        ) {
+          return;
+        }
         set((current) => {
-          if (!Object.hasOwn(current.threadStatesByThreadId, threadId)) {
+          const hasThreadState = Object.hasOwn(current.threadStatesByThreadId, threadId);
+          const hasHistory = Object.hasOwn(current.recentHistoryByThreadId, threadId);
+          if (!hasThreadState && !hasHistory) {
             return current;
           }
-          const nextThreadStatesByThreadId = {
-            ...current.threadStatesByThreadId,
-          };
-          const nextRecentHistoryByThreadId = {
-            ...current.recentHistoryByThreadId,
-          };
-          delete nextThreadStatesByThreadId[threadId];
-          delete nextRecentHistoryByThreadId[threadId];
+          let nextThreadStatesByThreadId = current.threadStatesByThreadId;
+          if (hasThreadState) {
+            nextThreadStatesByThreadId = { ...current.threadStatesByThreadId };
+            delete nextThreadStatesByThreadId[threadId];
+          }
+          let nextRecentHistoryByThreadId = current.recentHistoryByThreadId;
+          if (hasHistory) {
+            nextRecentHistoryByThreadId = { ...current.recentHistoryByThreadId };
+            delete nextRecentHistoryByThreadId[threadId];
+          }
           return {
             threadStatesByThreadId: nextThreadStatesByThreadId,
             recentHistoryByThreadId: nextRecentHistoryByThreadId,
           };
-        }),
+        });
+      },
     }),
     {
       name: BROWSER_STATE_STORAGE_KEY,

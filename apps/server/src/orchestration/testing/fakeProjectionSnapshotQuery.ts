@@ -39,6 +39,8 @@ export function fakeProjectionSnapshotQuery(
     getThreadShellById: unused,
     getThreadShellsByIds: unused,
     threadIdExistsIncludingDeleted: unused,
+    threadIdExistsActive: unused,
+    listChildThreadIdsByParent: unused,
     findSyntheticSubagentParentThread: unused,
     getThreadDetailById: unused,
     getThreadDetailWithoutActivitiesById: unused,

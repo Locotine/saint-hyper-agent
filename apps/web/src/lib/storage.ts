@@ -127,6 +127,7 @@ export function createDeferredPersistStorage<State, Persisted = State>(options: 
   // (there must be no `partialize` in the persist config — see the doc above), so
   // it is typed as `Persisted` per the PersistStorage contract but is really `State`.
   let pending: { readonly name: string; readonly value: StorageValue<Persisted> } | null = null;
+  const lastSerializedByName = new Map<string, string>();
 
   const writePending = (): void => {
     if (pending === null) {
@@ -137,13 +138,19 @@ export function createDeferredPersistStorage<State, Persisted = State>(options: 
     try {
       // Mirror zustand's `{ state, version }` StorageValue key order so the produced
       // bytes stay identical to createJSONStorage for the same state.
-      getStorage().setItem(
-        name,
-        JSON.stringify({
-          state: partialize(value.state as unknown as State),
-          version: value.version,
-        }),
-      );
+      const serialized = JSON.stringify({
+        state: partialize(value.state as unknown as State),
+        version: value.version,
+      });
+      const storage = getStorage();
+      if (lastSerializedByName.get(name) === serialized) {
+        const existing = storage.getItem(name);
+        if (typeof existing === "string" && existing === serialized) {
+          return;
+        }
+      }
+      storage.setItem(name, serialized);
+      lastSerializedByName.set(name, serialized);
     } catch {
       // Ignore quota / security / serialization failures so background flushes never crash the app.
     }
@@ -166,6 +173,9 @@ export function createDeferredPersistStorage<State, Persisted = State>(options: 
     getItem: (name) => {
       try {
         const raw = getStorage().getItem(name);
+        if (typeof raw === "string") {
+          lastSerializedByName.set(name, raw);
+        }
         return raw instanceof Promise ? raw.then(parse, () => null) : parse(raw);
       } catch {
         return null;
@@ -177,6 +187,7 @@ export function createDeferredPersistStorage<State, Persisted = State>(options: 
     },
     removeItem: (name) => {
       pending = null;
+      lastSerializedByName.delete(name);
       debouncedWrite.cancel();
       try {
         getStorage().removeItem(name);

@@ -54,4 +54,38 @@ describe("createDeferredPersistStorage resilience", () => {
     expect(setItem).toHaveBeenCalledTimes(1);
     expect(storage.getItem("ok")).toEqual({ state: { count: 7 }, version: 2 });
   });
+
+  it("deduplicates unchanged serialized writes and writes again when value changes or is removed", () => {
+    const setItem = vi.fn();
+    const map = new Map<string, string>();
+    const storage = createDeferredPersistStorage<{ count: number }, { count: number }>({
+      getStorage: () => ({
+        getItem: (key) => map.get(key) ?? null,
+        setItem: (key, value) => {
+          setItem(key, value);
+          map.set(key, value);
+        },
+        removeItem: (key) => {
+          map.delete(key);
+        },
+      }),
+      partialize: (state) => state,
+      debounceMs: 50,
+    });
+
+    storage.setItem("k", { state: { count: 1 }, version: 1 });
+    storage.flush();
+    storage.setItem("k", { state: { count: 1 }, version: 1 });
+    storage.flush();
+    expect(setItem).toHaveBeenCalledTimes(1);
+
+    storage.setItem("k", { state: { count: 2 }, version: 1 });
+    storage.flush();
+    expect(setItem).toHaveBeenCalledTimes(2);
+
+    storage.removeItem("k");
+    storage.setItem("k", { state: { count: 2 }, version: 1 });
+    storage.flush();
+    expect(setItem).toHaveBeenCalledTimes(3);
+  });
 });

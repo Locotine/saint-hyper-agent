@@ -6,7 +6,10 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 
 import {
+  collectUniqueStoredPrQueryTargets,
   resolveThreadPullRequestFallback,
+  stabilizeThreadPullRequestMap,
+  toThreadPullRequest,
   useThreadPullRequests,
   type ThreadPullRequest,
   type ThreadPullRequestSource,
@@ -149,5 +152,93 @@ describe("useThreadPullRequests requireLiveStatus", () => {
       },
     });
     expect(map.get(THREAD)?.number).toBe(42);
+  });
+
+  it("deduplicates stored PR query targets by (cwd, url) and skips merged PRs when requireLiveStatus is off", () => {
+    const mergedPr: OrchestrationThreadPullRequest = {
+      ...openStoredPr,
+      number: 99,
+      url: "https://github.com/acme/repo/pull/99",
+      state: "merged",
+    };
+    const targets = [
+      { cwd: "/tmp/repo", lastKnownPr: openStoredPr },
+      { cwd: "/tmp/repo", lastKnownPr: { ...openStoredPr } },
+      { cwd: "/tmp/repo", lastKnownPr: mergedPr },
+      { cwd: "/tmp/other-repo", lastKnownPr: openStoredPr },
+    ];
+
+    expect(collectUniqueStoredPrQueryTargets(targets, false)).toEqual([
+      { key: `/tmp/repo\0${openStoredPr.url}`, cwd: "/tmp/repo", url: openStoredPr.url },
+      {
+        key: `/tmp/other-repo\0${openStoredPr.url}`,
+        cwd: "/tmp/other-repo",
+        url: openStoredPr.url,
+      },
+    ]);
+
+    // When requireLiveStatus is true, merged PRs still stay eligible for live confirmation.
+    expect(collectUniqueStoredPrQueryTargets(targets, true)).toHaveLength(3);
+
+    // Merged PR still resolves from persisted fallback when requireLiveStatus is off.
+    const mergedMap = readPullRequestMap({
+      threads: [threadSource({ lastKnownPr: mergedPr, worktreePath: null, envMode: "local" })],
+      requireLiveStatus: false,
+    });
+    expect(mergedMap.get(THREAD)?.state).toBe("merged");
+    expect(mergedMap.get(THREAD)?.number).toBe(99);
+  });
+
+  it("stabilizes the PR Map and unchanged per-thread entries across identical recomputations", () => {
+    const threadA = ThreadId.makeUnsafe("thread-a");
+    const threadB = ThreadId.makeUnsafe("thread-b");
+    const prA = toThreadPullRequest(openStoredPr);
+    const prB = toThreadPullRequest({
+      ...openStoredPr,
+      number: 43,
+      url: "https://github.com/acme/repo/pull/43",
+    });
+
+    const first = stabilizeThreadPullRequestMap(
+      new Map(),
+      new Map<ThreadId, ThreadPullRequest>([
+        [threadA, prA],
+        [threadB, prB],
+      ]),
+    );
+    // Fresh equivalent objects keep the exact previous Map reference.
+    const second = stabilizeThreadPullRequestMap(
+      first,
+      new Map<ThreadId, ThreadPullRequest>([
+        [threadA, toThreadPullRequest(openStoredPr)],
+        [
+          threadB,
+          toThreadPullRequest({
+            ...openStoredPr,
+            number: 43,
+            url: "https://github.com/acme/repo/pull/43",
+          }),
+        ],
+      ]),
+    );
+    expect(second).toBe(first);
+
+    // When only threadB changes, threadA keeps its exact previous PR object reference.
+    const updatedPrB = toThreadPullRequest({
+      ...openStoredPr,
+      number: 43,
+      url: "https://github.com/acme/repo/pull/43",
+      state: "merged",
+    });
+    const third = stabilizeThreadPullRequestMap(
+      first,
+      new Map<ThreadId, ThreadPullRequest>([
+        [threadA, toThreadPullRequest(openStoredPr)],
+        [threadB, updatedPrB],
+      ]),
+    );
+    expect(third).not.toBe(first);
+    expect(third.get(threadA)).toBe(first.get(threadA));
+    expect(third.get(threadB)?.state).toBe("merged");
   });
 });

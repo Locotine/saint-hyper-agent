@@ -149,4 +149,28 @@ describe("hostStores", () => {
     expect(storage.get(PERSISTED_STATE_KEY)).toBe(before);
     expect(store.getState().projects[0]?.localName).toBe("Remote rename");
   });
+
+  it("does not notify subscribers on streaming message/activity deltas that leave structural slices unchanged", async () => {
+    const { registry } = await freshRegistry();
+    const store = registry.get(hostA);
+    store.getState().syncServerShellSnapshot(snapshotAt("/srv/a", "On A"));
+
+    const listener = vi.fn();
+    const unsubscribe = registry.subscribe(listener);
+    try {
+      store.setState((current) => ({
+        messageByThreadId: { ...current.messageByThreadId },
+        activityByThreadId: { ...current.activityByThreadId },
+        threadShellById: { ...current.threadShellById },
+      }));
+      expect(listener).not.toHaveBeenCalled();
+
+      store.setState((current) => ({
+        threadDetailSyncById: { ...current.threadDetailSyncById },
+      }));
+      expect(listener).toHaveBeenCalledTimes(1);
+    } finally {
+      unsubscribe();
+    }
+  });
 });

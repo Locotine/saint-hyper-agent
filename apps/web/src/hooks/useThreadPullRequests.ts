@@ -13,7 +13,7 @@ import type {
 } from "@saint/contracts";
 import { resolveThreadWorkspaceCwd } from "@saint/shared/threadEnvironment";
 import { useQueries } from "@tanstack/react-query";
-import { useMemo } from "react";
+import { useMemo, useRef } from "react";
 
 import { resolveSidebarThreadPullRequest } from "../components/Sidebar.logic";
 import { gitResolvePullRequestQueryOptions, gitStatusQueryOptions } from "../lib/gitReactQuery";
@@ -30,6 +30,102 @@ const THREAD_PR_STALE_TIME_MS = 30_000;
 // Every visible row costs one GitHub API call per tick, so badges poll at the relaxed git-status
 // cadence. Local pushes, merges, and turn activity still refresh them through git invalidation.
 const THREAD_PR_REFETCH_INTERVAL_MS = 300_000;
+const EMPTY_THREAD_PULL_REQUEST_MAP: ReadonlyMap<ThreadId, ThreadPullRequest> = new Map();
+
+export interface UniqueStoredPrQueryTarget {
+  readonly key: string;
+  readonly cwd: string;
+  readonly url: string;
+}
+
+function storedPrLookupKey(cwd: string, url: string): string {
+  return `${cwd}\0${url}`;
+}
+
+/**
+ * Deduplicates stored-PR lookup queries by `(cwd, url)` and skips live PR resolution for
+ * already-merged PRs when `requireLiveStatus` is off (merged PRs are terminal).
+ */
+export function collectUniqueStoredPrQueryTargets(
+  targets: readonly {
+    readonly cwd: string | null;
+    readonly lastKnownPr: OrchestrationThreadPullRequest | null;
+  }[],
+  requireLiveStatus: boolean | undefined,
+): UniqueStoredPrQueryTarget[] {
+  const seenKeys = new Set<string>();
+  const uniqueTargets: UniqueStoredPrQueryTarget[] = [];
+  for (const target of targets) {
+    if (target.cwd === null || target.lastKnownPr === null) {
+      continue;
+    }
+    const url = target.lastKnownPr.url.trim();
+    if (url.length === 0) {
+      continue;
+    }
+    if (!requireLiveStatus && target.lastKnownPr.state === "merged") {
+      continue;
+    }
+    const key = storedPrLookupKey(target.cwd, url);
+    if (seenKeys.has(key)) {
+      continue;
+    }
+    seenKeys.add(key);
+    uniqueTargets.push({ key, cwd: target.cwd, url });
+  }
+  return uniqueTargets;
+}
+
+function threadPullRequestsEqual(left: ThreadPullRequest, right: ThreadPullRequest): boolean {
+  if (left === right) {
+    return true;
+  }
+  if (left === null || right === null) {
+    return false;
+  }
+  return (
+    left.number === right.number &&
+    left.title === right.title &&
+    left.url === right.url &&
+    left.baseBranch === right.baseBranch &&
+    left.headBranch === right.headBranch &&
+    left.state === right.state &&
+    left.isDraft === right.isDraft &&
+    left.mergeability === right.mergeability &&
+    left.additions === right.additions &&
+    left.deletions === right.deletions &&
+    left.changedFiles === right.changedFiles
+  );
+}
+
+/**
+ * Reuses the previous `Map` reference when every thread resolves to the exact same PR value,
+ * and reuses per-thread PR object references for unchanged rows so memoized rows skip re-renders.
+ */
+export function stabilizeThreadPullRequestMap(
+  previous: ReadonlyMap<ThreadId, ThreadPullRequest>,
+  next: Map<ThreadId, ThreadPullRequest>,
+): ReadonlyMap<ThreadId, ThreadPullRequest> {
+  if (next.size === 0) {
+    return previous.size === 0 ? previous : EMPTY_THREAD_PULL_REQUEST_MAP;
+  }
+  let allEqual = previous.size === next.size;
+  for (const [threadId, nextPr] of next) {
+    if (!previous.has(threadId)) {
+      allEqual = false;
+      continue;
+    }
+    const previousPr = previous.get(threadId) ?? null;
+    if (threadPullRequestsEqual(previousPr, nextPr)) {
+      if (previousPr !== nextPr) {
+        next.set(threadId, previousPr);
+      }
+    } else {
+      allEqual = false;
+    }
+  }
+  return allEqual ? previous : next;
+}
 
 // Also accepts persisted `lastKnownPr` entries, whose draft/mergeability/diff fields are
 // optional because older rows predate them.
@@ -135,30 +231,25 @@ export function useThreadPullRequests(input: {
       ...gitStatusQueryOptions(cwd),
       staleTime: THREAD_PR_STALE_TIME_MS,
       refetchInterval: THREAD_PR_REFETCH_INTERVAL_MS,
+      ...(requireLiveStatus ? {} : { refetchOnWindowFocus: false, refetchOnReconnect: false }),
     })),
   });
-  const threadStoredPrTargets = useMemo(
-    () =>
-      threadGitTargets.flatMap((target) =>
-        target.cwd !== null &&
-        target.lastKnownPr !== null &&
-        target.lastKnownPr.url.trim().length > 0
-          ? [{ ...target, cwd: target.cwd, lastKnownPr: target.lastKnownPr }]
-          : [],
-      ),
-    [threadGitTargets],
+  const uniqueStoredPrTargets = useMemo(
+    () => collectUniqueStoredPrQueryTargets(threadGitTargets, requireLiveStatus),
+    [requireLiveStatus, threadGitTargets],
   );
   const threadStoredPrQueries = useQueries({
-    queries: threadStoredPrTargets.map((target) => ({
+    queries: uniqueStoredPrTargets.map((target) => ({
       ...gitResolvePullRequestQueryOptions({
         cwd: target.cwd,
-        reference: target.lastKnownPr.url,
+        reference: target.url,
         pollIntervalMs: THREAD_PR_REFETCH_INTERVAL_MS,
       }),
       staleTime: THREAD_PR_STALE_TIME_MS,
+      ...(requireLiveStatus ? {} : { refetchOnWindowFocus: false, refetchOnReconnect: false }),
     })),
   });
-  return useMemo(() => {
+  const computedMap = useMemo(() => {
     const statusByCwd = new Map<string, GitStatusResult>();
     for (let index = 0; index < threadGitStatusCwds.length; index += 1) {
       const cwd = threadGitStatusCwds[index];
@@ -171,20 +262,16 @@ export function useThreadPullRequests(input: {
       }
     }
 
-    const storedPrByThreadId = new Map<ThreadId, ThreadPullRequest>();
-    const liveResolvedStoredPrByThreadId = new Map<ThreadId, ThreadPullRequest>();
-    for (let index = 0; index < threadStoredPrTargets.length; index += 1) {
-      const target = threadStoredPrTargets[index];
+    const liveResolvedStoredPrByKey = new Map<string, ThreadPullRequest>();
+    for (let index = 0; index < uniqueStoredPrTargets.length; index += 1) {
+      const target = uniqueStoredPrTargets[index];
       if (!target) {
         continue;
       }
       const result = threadStoredPrQueries[index]?.data?.pullRequest ?? null;
       if (result) {
-        storedPrByThreadId.set(target.threadId, toThreadPullRequest(result));
-        liveResolvedStoredPrByThreadId.set(target.threadId, toThreadPullRequest(result));
-        continue;
+        liveResolvedStoredPrByKey.set(target.key, toThreadPullRequest(result));
       }
-      storedPrByThreadId.set(target.threadId, toThreadPullRequest(target.lastKnownPr));
     }
 
     const map = new Map<ThreadId, ThreadPullRequest>();
@@ -193,12 +280,17 @@ export function useThreadPullRequests(input: {
       if (requireLiveStatus && status === undefined) {
         continue;
       }
+      const lookupUrl = target.lastKnownPr?.url.trim() ?? "";
+      const liveResolvedStoredPr =
+        target.cwd !== null && lookupUrl.length > 0
+          ? (liveResolvedStoredPrByKey.get(storedPrLookupKey(target.cwd, lookupUrl)) ?? null)
+          : null;
       // requireLiveStatus also narrows the persisted channel to PRs the
       // resolve-query actually re-fetched — a raw lastKnownPr is not live
       // confirmation either.
       const persistedPr = requireLiveStatus
-        ? (liveResolvedStoredPrByThreadId.get(target.threadId) ?? null)
-        : (storedPrByThreadId.get(target.threadId) ??
+        ? liveResolvedStoredPr
+        : (liveResolvedStoredPr ??
           (target.lastKnownPr ? toThreadPullRequest(target.lastKnownPr) : null));
       map.set(
         target.threadId,
@@ -219,6 +311,12 @@ export function useThreadPullRequests(input: {
     threadGitStatusQueries,
     threadGitTargets,
     threadStoredPrQueries,
-    threadStoredPrTargets,
+    uniqueStoredPrTargets,
   ]);
+  const previousMapRef = useRef<ReadonlyMap<ThreadId, ThreadPullRequest>>(
+    EMPTY_THREAD_PULL_REQUEST_MAP,
+  );
+  const stabilizedMap = stabilizeThreadPullRequestMap(previousMapRef.current, computedMap);
+  previousMapRef.current = stabilizedMap;
+  return stabilizedMap;
 }

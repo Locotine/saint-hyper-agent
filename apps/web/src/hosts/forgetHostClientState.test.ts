@@ -9,11 +9,15 @@ import {
 } from "@saint/shared/hostId";
 import { describe, expect, it } from "vitest";
 
+import { useBrowserStateStore } from "../browserStateStore";
 import { useComposerDraftStore } from "../composerDraftStore";
 import { useDiffRenderModeStore } from "../diffRenderModeStore";
+import { useDockExplorerBrowseStore } from "../dockExplorerBrowseStore";
 import { usePinnedProjectsStore } from "../pinnedProjectsStore";
 import { usePinnedThreadsStore } from "../pinnedThreadsStore";
 import { useRecentViewsStore } from "../recentViewsStore";
+import { useRightDockStore } from "../rightDockStore";
+import { GITHUB_INBOX_DOCK_HOST_ID } from "../rightDockStore.logic";
 import { useSplitViewStore } from "../splitViewStore";
 import { forgetHostClientState } from "./forgetHostClientState";
 
@@ -34,6 +38,18 @@ describe("forgetHostClientState", () => {
       pinnedProjectIds: [scopeLocalProject(RAW_PROJECT), scopeProject(HOST, RAW_PROJECT)],
     });
     useDiffRenderModeStore.setState({ modeByThreadId: { [local]: "split", [forgotten]: "split" } });
+    useRightDockStore.getState().setDockOpen(GITHUB_INBOX_DOCK_HOST_ID, true);
+    useRightDockStore.getState().setDockOpen(RAW_THREAD, true);
+    useRightDockStore.getState().setDockOpen(forgotten as unknown as ThreadId, true);
+    useBrowserStateStore.setState({
+      threadStatesByThreadId: {},
+      recentHistoryByThreadId: {
+        [RAW_THREAD]: [{ url: "https://local.example", title: "Local", tabId: "t1" }],
+        [forgotten]: [{ url: "https://remote.example", title: "Remote", tabId: "t2" }],
+      },
+    });
+    useDockExplorerBrowseStore.getState().selectFile(RAW_THREAD, "local.ts");
+    useDockExplorerBrowseStore.getState().selectFile(forgotten as unknown as ThreadId, "remote.ts");
     useRecentViewsStore.setState({
       recentViews: [
         { kind: "thread", threadId: forgotten },
@@ -62,6 +78,15 @@ describe("forgetHostClientState", () => {
       scopeLocalProject(RAW_PROJECT),
     ]);
     expect(useDiffRenderModeStore.getState().modeByThreadId).toEqual({ [local]: "split" });
+    expect(useRightDockStore.getState().dockStateByThreadId[GITHUB_INBOX_DOCK_HOST_ID]?.open).toBe(
+      true,
+    );
+    expect(useRightDockStore.getState().dockStateByThreadId[RAW_THREAD]?.open).toBe(true);
+    expect(useRightDockStore.getState().dockStateByThreadId[forgotten]).toBeUndefined();
+    expect(useBrowserStateStore.getState().recentHistoryByThreadId[RAW_THREAD]).toBeDefined();
+    expect(useBrowserStateStore.getState().recentHistoryByThreadId[forgotten]).toBeUndefined();
+    expect(useDockExplorerBrowseStore.getState().browseStateByThreadId[RAW_THREAD]).toBeDefined();
+    expect(useDockExplorerBrowseStore.getState().browseStateByThreadId[forgotten]).toBeUndefined();
     expect(useRecentViewsStore.getState().recentViews).toEqual([
       { kind: "thread", threadId: local },
       { kind: "settings" },

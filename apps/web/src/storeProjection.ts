@@ -19,6 +19,7 @@ import {
   retainThreadDetailResumeCursors,
 } from "./threadDetailResumeCursors";
 import { getThreadFromState, getThreadsFromState } from "./threadDerivation";
+import { primeThreadRateLimitActivitiesOnAppend } from "./storeSelectors";
 import {
   arraysShallowEqual,
   capThreadActivities,
@@ -162,6 +163,8 @@ function toThreadTurnState(thread: Thread): ThreadTurnState {
 interface NormalizedSlice<TId extends string, TValue> {
   readonly ids: TId[];
   readonly byId: Record<TId, TValue>;
+  /** When set, indices `[0 .. appendOnlyFrom)` are reference-identical to `previousItems` and only the tail was appended. */
+  readonly appendOnlyFrom?: number;
 }
 
 /**
@@ -184,31 +187,46 @@ function buildNormalizedSlice<TId extends string, TValue>(
   previousById: Record<TId, TValue> | undefined,
 ): NormalizedSlice<TId, TValue> {
   let reusableIds: TId[] | undefined;
+  let appendOnlyFrom: number | undefined;
   if (
     previousItems !== undefined &&
     previousIds !== undefined &&
     previousById !== undefined &&
-    previousItems.length === items.length &&
-    previousIds.length === items.length
+    previousIds.length === previousItems.length
   ) {
-    // Object identity proves a slot is untouched with a pointer compare, so a no-op rewrite of the
-    // array (same contents, new reference) costs a scan instead of a rebuild.
-    let firstChangedIndex = -1;
-    for (let index = 0; index < items.length; index += 1) {
-      if (previousItems[index] !== items[index]) {
-        firstChangedIndex = index;
-        break;
+    if (previousItems.length === items.length) {
+      // Object identity proves a slot is untouched with a pointer compare, so a no-op rewrite of the
+      // array (same contents, new reference) costs a scan instead of a rebuild.
+      let firstChangedIndex = -1;
+      for (let index = 0; index < items.length; index += 1) {
+        if (previousItems[index] !== items[index]) {
+          firstChangedIndex = index;
+          break;
+        }
       }
-    }
-    if (firstChangedIndex < 0) {
-      return { ids: previousIds, byId: previousById };
-    }
-    // Everything before the first changed slot is identical, so only the tail can have reordered.
-    reusableIds = previousIds;
-    for (let index = firstChangedIndex; index < items.length; index += 1) {
-      if (previousIds[index] !== getId(items[index]!)) {
-        reusableIds = undefined;
-        break;
+      if (firstChangedIndex < 0) {
+        return { ids: previousIds, byId: previousById };
+      }
+      // Everything before the first changed slot is identical, so only the tail can have reordered.
+      reusableIds = previousIds;
+      for (let index = firstChangedIndex; index < items.length; index += 1) {
+        if (previousIds[index] !== getId(items[index]!)) {
+          reusableIds = undefined;
+          break;
+        }
+      }
+    } else if (items.length > previousItems.length) {
+      // Common append path: verify prefix identity so `ids` can be cloned via native slice and
+      // only the appended tail needs `getId(...)`.
+      let prefixMatches = true;
+      for (let index = 0; index < previousItems.length; index += 1) {
+        if (previousItems[index] !== items[index]) {
+          prefixMatches = false;
+          break;
+        }
+      }
+      if (prefixMatches) {
+        appendOnlyFrom = previousItems.length;
       }
     }
   }
@@ -216,10 +234,20 @@ function buildNormalizedSlice<TId extends string, TValue>(
   const byId = {} as Record<TId, TValue>;
   if (reusableIds !== undefined) {
     for (let index = 0; index < items.length; index += 1) {
-      const item = items[index]!;
-      byId[getId(item)] = item;
+      byId[reusableIds[index]!] = items[index]!;
     }
     return { ids: reusableIds, byId };
+  }
+
+  if (appendOnlyFrom !== undefined && previousIds !== undefined) {
+    const ids = previousIds.slice();
+    for (let index = appendOnlyFrom; index < items.length; index += 1) {
+      ids.push(getId(items[index]!));
+    }
+    for (let index = 0; index < items.length; index += 1) {
+      byId[ids[index]!] = items[index]!;
+    }
+    return { ids, byId, appendOnlyFrom };
   }
 
   const ids: TId[] = new Array<TId>(items.length);
@@ -733,7 +761,12 @@ export function clearThreadDetailSyncFailureInClientState(
   return clearThreadDetailSyncState(state, threadId);
 }
 
-function writeThreadState(state: AppState, nextThread: Thread, previousThread?: Thread): AppState {
+function writeThreadState(
+  state: AppState,
+  nextThread: Thread,
+  previousThread?: Thread,
+  options?: { readonly activitiesPreNormalized?: boolean },
+): AppState {
   const nextShell = toThreadShell(nextThread);
   const nextTurnState = toThreadTurnState(nextThread);
   const previousShell = state.threadShellById?.[nextThread.id];
@@ -804,13 +837,15 @@ function writeThreadState(state: AppState, nextThread: Thread, previousThread?: 
   if (previousThread?.activities !== nextThread.activities) {
     const previousIds = nextState.activityIdsByThreadId?.[nextThread.id];
     const previousById = nextState.activityByThreadId?.[nextThread.id];
-    const activities = capThreadActivities(
-      dedupeActivitiesByIdAfterAppend(
-        nextThread.activities,
-        previousThread?.activities,
-        previousById,
-      ),
-    );
+    const activities = options?.activitiesPreNormalized
+      ? nextThread.activities
+      : capThreadActivities(
+          dedupeActivitiesByIdAfterAppend(
+            nextThread.activities,
+            previousThread?.activities,
+            previousById,
+          ),
+        );
     const slice = buildNormalizedSlice(
       activities,
       activityId,
@@ -818,6 +853,15 @@ function writeThreadState(state: AppState, nextThread: Thread, previousThread?: 
       previousIds,
       previousById,
     );
+    if (slice.appendOnlyFrom !== undefined) {
+      primeThreadRateLimitActivitiesOnAppend(
+        previousIds,
+        previousById,
+        slice.ids,
+        slice.byId,
+        activities.slice(slice.appendOnlyFrom),
+      );
+    }
     if (slice.ids !== previousIds) {
       nextState = {
         ...nextState,
@@ -1286,6 +1330,7 @@ export function applyThreadUpdate(
   options?: {
     recomputeSummarySignals?: boolean;
     updateSidebarSummary?: boolean;
+    activitiesPreNormalized?: boolean;
   },
 ): AppState {
   const currentThread = getThreadFromState(state, threadId);
@@ -1299,9 +1344,17 @@ export function applyThreadUpdate(
   if (updatedThread === currentThread) {
     return state;
   }
-  return commitThreadProjection(writeThreadState(state, updatedThread, currentThread), threadId, {
-    updateSidebarSummary: options?.updateSidebarSummary ?? true,
-  });
+  return commitThreadProjection(
+    writeThreadState(state, updatedThread, currentThread, {
+      ...(options?.activitiesPreNormalized !== undefined
+        ? { activitiesPreNormalized: options.activitiesPreNormalized }
+        : {}),
+    }),
+    threadId,
+    {
+      updateSidebarSummary: options?.updateSidebarSummary ?? true,
+    },
+  );
 }
 
 export function syncServerShellSnapshot(

@@ -48,10 +48,14 @@ async function processTextBurst(events: ReadonlyArray<ProviderRuntimeEvent>) {
         const processed: ProviderRuntimeEvent[] = [];
         const completed = yield* Deferred.make<void>();
         const terminal = completedEvent("burst-terminal");
-        yield* runProviderRuntimeEventPump({
+        let flusher: ((threadId?: ThreadId) => Effect.Effect<void>) | undefined;
+        yield* runProviderRuntimeEventPump<never>({
           provider: "codex",
           stream: Stream.fromIterable([...events, terminal]),
           batchAssistantText: true,
+          onTextBatchFlusher: (next) => {
+            flusher = next;
+          },
           processEvent: (event) =>
             Effect.sync(() => processed.push(event)).pipe(
               Effect.andThen(
@@ -64,7 +68,10 @@ async function processTextBurst(events: ReadonlyArray<ProviderRuntimeEvent>) {
           updateHealth: () => {},
         }).pipe(Effect.forkScoped);
         yield* Deferred.await(completed);
-        return processed.slice(0, -1);
+        if (flusher) {
+          yield* flusher(undefined);
+        }
+        return processed.filter((event) => event.eventId !== terminal.eventId);
       }),
     ),
   );
@@ -353,6 +360,91 @@ describe("providerRuntimeEventPump assistant text batching", () => {
         ),
       );
     },
+  );
+
+  it("batches interleaved deltas across concurrent threads without cross-flushing", async () => {
+    const threadA = ThreadId.makeUnsafe("thread-a");
+    const threadB = ThreadId.makeUnsafe("thread-b");
+    const threadC = ThreadId.makeUnsafe("thread-c");
+    const makeDelta = (threadId: ThreadId, id: string, delta: string): TextEvent => ({
+      ...textEvent(id, delta),
+      threadId,
+    });
+
+    const output = await processTextBurst([
+      makeDelta(threadA, "a1", "Hello "),
+      makeDelta(threadB, "b1", "Foo "),
+      makeDelta(threadC, "c1", "1"),
+      makeDelta(threadA, "a2", "world"),
+      makeDelta(threadB, "b2", "bar"),
+      makeDelta(threadC, "c2", "2"),
+      { ...completedEvent("a-done"), threadId: threadA },
+      makeDelta(threadB, "b3", "!"),
+      makeDelta(threadC, "c3", "3"),
+    ]);
+
+    expect(
+      output.map((event) => ({
+        threadId: event.threadId,
+        type: event.type,
+        delta: event.type === "content.delta" ? event.payload.delta : undefined,
+      })),
+    ).toEqual([
+      { threadId: threadA, type: "content.delta", delta: "Hello world" },
+      { threadId: threadA, type: "turn.completed", delta: undefined },
+      { threadId: threadB, type: "content.delta", delta: "Foo bar!" },
+      { threadId: threadC, type: "content.delta", delta: "123" },
+    ]);
+  });
+
+  effectIt.effect(
+    "flushes staggered multi-thread batches on each thread's own 25 ms deadline",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const queue = yield* Queue.unbounded<ProviderRuntimeEvent>();
+          const processed: ProviderRuntimeEvent[] = [];
+          const threadA = ThreadId.makeUnsafe("stagger-a");
+          const threadB = ThreadId.makeUnsafe("stagger-b");
+          const makeDelta = (threadId: ThreadId, id: string, delta: string): TextEvent => ({
+            ...textEvent(id, delta),
+            threadId,
+          });
+
+          yield* runProviderRuntimeEventPump({
+            provider: "codex",
+            stream: Stream.fromQueue(queue),
+            batchAssistantText: true,
+            processEvent: (event) =>
+              Effect.sync(() => {
+                processed.push(event);
+              }),
+            updateHealth: () => {},
+          }).pipe(Effect.forkScoped);
+
+          yield* Queue.offer(queue, makeDelta(threadA, "a1", "A1"));
+          yield* Effect.yieldNow;
+          yield* TestClock.adjust("10 millis");
+          yield* Queue.offer(queue, makeDelta(threadB, "b1", "B1"));
+          yield* Queue.offer(queue, makeDelta(threadA, "a2", "A2"));
+          yield* Effect.yieldNow;
+
+          yield* TestClock.adjust("14 millis");
+          expect(processed).toHaveLength(0);
+
+          yield* TestClock.adjust("1 millis");
+          expect(processed).toHaveLength(1);
+          expect(processed[0]?.threadId).toBe(threadA);
+          expect(processed[0]?.type === "content.delta" && processed[0].payload.delta).toBe("A1A2");
+
+          yield* Queue.offer(queue, makeDelta(threadB, "b2", "B2"));
+          yield* Effect.yieldNow;
+          yield* TestClock.adjust("10 millis");
+          expect(processed).toHaveLength(2);
+          expect(processed[1]?.threadId).toBe(threadB);
+          expect(processed[1]?.type === "content.delta" && processed[1].payload.delta).toBe("B1B2");
+        }),
+      ),
   );
 });
 

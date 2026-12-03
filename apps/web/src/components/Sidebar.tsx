@@ -59,6 +59,7 @@ import {
 import { autoAnimate } from "@formkit/auto-animate";
 import {
   Fragment,
+  memo,
   useCallback,
   useEffect,
   useEffectEvent,
@@ -76,6 +77,7 @@ import {
   type MouseEvent,
   type PointerEvent as ReactPointerEvent,
   type ReactNode,
+  type RefObject,
 } from "react";
 import {
   DndContext,
@@ -121,6 +123,7 @@ import { resolveThreadWorkspaceCwd } from "@saint/shared/threadEnvironment";
 import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate, useParams, useSearch } from "@tanstack/react-router";
 import {
+  type AppSettings,
   type SidebarProjectSortOrder,
   type SidebarThreadSortOrder,
   getProviderInstanceOptions,
@@ -248,7 +251,12 @@ import { resolveComposerSlashRootBranch } from "../composerSlashCommands";
 import { dispatchThreadRename } from "../lib/threadRename";
 import { openPathInThreadTerminal } from "../lib/openPathInThreadTerminal";
 import { useStableValue } from "~/hooks/useStableValue";
-import { DEFAULT_THREAD_TERMINAL_ID, type SidebarThreadSummary, type Thread } from "../types";
+import {
+  DEFAULT_THREAD_TERMINAL_ID,
+  type Project,
+  type SidebarThreadSummary,
+  type Thread,
+} from "../types";
 import {
   applyAutomationEvent,
   automationQueryKey,
@@ -291,7 +299,8 @@ import {
   createProjectHoverCardAnchor,
   createThreadHoverCardAnchor,
 } from "./sidebarHoverCardAnchors";
-import { PreviewCard, PreviewCardPopup, PreviewCardTrigger } from "./ui/preview-card";
+import { LazySidebarPreviewCard, LazySidebarTooltip } from "./SidebarLazyHoverCard";
+import { PreviewCardPopup, PreviewCardTrigger } from "./ui/preview-card";
 import {
   type ActivityGroupMode,
   type ActivityScopeSelection,
@@ -1317,6 +1326,544 @@ export function SidebarSurfacePicker({
   );
 }
 
+interface SidebarThreadRowActions {
+  readonly primeThreadActivation: (
+    event: ReactPointerEvent<HTMLElement>,
+    threadId: ThreadId,
+  ) => void;
+  readonly activateThreadRow: (threadId: ThreadId, row: HTMLElement) => void;
+  readonly handleThreadClick: (
+    event: MouseEvent<HTMLElement>,
+    threadId: ThreadId,
+    orderedProjectThreadIds: readonly ThreadId[],
+  ) => void;
+  readonly openRenameThreadDialog: (threadId: ThreadId) => void;
+  readonly handleThreadRenamePointerUp: (
+    event: ReactPointerEvent<HTMLElement>,
+    threadId: ThreadId,
+  ) => void;
+  readonly handleThreadContextMenu: (
+    threadId: ThreadId,
+    position: { x: number; y: number },
+  ) => Promise<void>;
+  readonly handleMultiSelectContextMenu: (position: { x: number; y: number }) => Promise<void>;
+  readonly clearSelection: () => void;
+  readonly toggleThreadPinned: (threadId: ThreadId) => void;
+  readonly archiveThreadWithUndo: (threadId: ThreadId) => Promise<void>;
+  readonly confirmAndDeleteThread: (threadId: ThreadId) => Promise<void>;
+  readonly openPrLink: (event: MouseEvent<HTMLElement>, prUrl: string) => void;
+}
+
+function SidebarThreadHoverCardPopup({
+  thread,
+  hoverAnchorId,
+  isActive,
+  hoverProject,
+  pr,
+  threadStatus,
+  appSettings,
+  serverCwd,
+  onOpenPullRequest,
+}: {
+  readonly thread: SidebarThreadSummary;
+  readonly hoverAnchorId: string;
+  readonly isActive: boolean;
+  readonly hoverProject: Project | null;
+  readonly pr: ThreadPullRequest;
+  readonly threadStatus: ThreadStatusPill | null;
+  readonly appSettings: AppSettings;
+  readonly serverCwd: string | null;
+  readonly onOpenPullRequest: (event: MouseEvent<HTMLElement>, prUrl: string) => void;
+}) {
+  const hoverMetadata = resolveThreadHoverCardMetadata({
+    thread,
+    project: hoverProject,
+  });
+  const hoverStatus = resolveThreadStatusTrailingIndicator({
+    status: threadStatus,
+    isActive,
+  });
+  return (
+    <TooltipPopup
+      {...SIDEBAR_HOVER_CARD_POPUP_PROPS}
+      // Zero the viewport's px-2 py-1 inset so the card's own padding matches
+      // the project PreviewCard (which has no viewport). The var also drives
+      // the viewport width calc, so setting it to 0 keeps the content full-width.
+      viewportClassName="[--viewport-inline-padding:0px] py-0"
+      anchor={createThreadHoverCardAnchor(hoverAnchorId)}
+      className={cn(SIDEBAR_HOVER_CARD_SURFACE_CLASS_NAME, "whitespace-normal leading-tight")}
+    >
+      <ThreadHoverCardContent
+        threadId={thread.id}
+        title={thread.title}
+        timeLabel={formatRelativeTime(thread.updatedAt ?? thread.createdAt)}
+        projectName={hoverMetadata.projectName}
+        projectCwd={hoverMetadata.projectCwd}
+        projectAppearance={hoverProject?.appearance ?? null}
+        sourceProjectName={hoverMetadata.sourceProjectName}
+        branch={hoverMetadata.branch}
+        worktreeName={hoverMetadata.worktreeName}
+        pullRequest={pr}
+        onOpenPullRequest={onOpenPullRequest}
+        model={thread.modelSelection}
+        modelCatalogQueryOptions={modelQueryOptionsForProviderInstance({
+          provider: thread.modelSelection.provider,
+          instanceId: thread.modelSelection.instanceId ?? thread.modelSelection.provider,
+          settings: appSettings,
+          enabled: false,
+          cwd: resolveProviderDiscoveryCwd({
+            activeThreadWorktreePath: thread.worktreePath,
+            activeProjectCwd: hoverProject?.cwd ?? null,
+            serverCwd,
+          }),
+        })}
+        status={hoverStatus}
+      />
+    </TooltipPopup>
+  );
+}
+
+const SidebarPinnedThreadRow = memo(function SidebarPinnedThreadRow({
+  thread,
+  project,
+  projectLabel,
+  isActive,
+  isRouteActive,
+  dismissedStatusKey,
+  isPreparingWorktree,
+  pr,
+  threadJumpLabel,
+  threadAutomations,
+  appSettings,
+  serverCwd,
+  actionsRef,
+}: {
+  readonly thread: SidebarThreadSummary;
+  readonly project: Project | null;
+  readonly projectLabel: string;
+  readonly isActive: boolean;
+  readonly isRouteActive: boolean;
+  readonly dismissedStatusKey: string | undefined;
+  readonly isPreparingWorktree: boolean;
+  readonly pr: ThreadPullRequest;
+  readonly threadJumpLabel: string | null;
+  readonly threadAutomations: readonly AutomationDefinition[] | undefined;
+  readonly appSettings: AppSettings;
+  readonly serverCwd: string | null;
+  readonly actionsRef: RefObject<SidebarThreadRowActions | null>;
+}) {
+  const scopedThreadId = scopeLocalThread(thread.id);
+  const threadTerminalState = useTerminalStateStore((state) =>
+    selectThreadTerminalState(state.terminalStateByThreadId, scopedThreadId),
+  );
+  const threadEntryPoint = threadTerminalState.entryPoint;
+  const terminalStatus = terminalStatusFromThreadState({
+    runningTerminalIds: threadTerminalState.runningTerminalIds,
+    terminalAttentionStatesById: threadTerminalState.terminalAttentionStatesById,
+  });
+  const terminalCount = threadTerminalState.terminalIds.length;
+  const rightMetaChips = resolveThreadRowMetaChips({
+    thread,
+    includeHandoffBadge: true,
+    handoffShownInAvatar:
+      threadEntryPoint !== "terminal" &&
+      !isGenericChatThreadTitle(thread.title) &&
+      Boolean(thread.handoff?.sourceProvider),
+    threadAutomations,
+  });
+  const threadStatus = resolveThreadStatusPill({
+    thread: {
+      ...thread,
+      dismissedStatusKey,
+    },
+    hasPendingApprovals: thread.hasPendingApprovals,
+    hasPendingUserInput: thread.hasPendingUserInput,
+    isPreparingWorktree,
+  });
+  const prChip = !thread.forkSourceThreadId && pr ? resolveThreadRowPrChip(pr) : null;
+  const hoverAnchorId = createSidebarThreadHoverAnchorId({
+    scope: "pinned",
+    threadId: thread.id,
+  });
+
+  return (
+    <LazySidebarTooltip
+      renderPopup={() => (
+        <SidebarThreadHoverCardPopup
+          thread={thread}
+          hoverAnchorId={hoverAnchorId}
+          isActive={isRouteActive}
+          hoverProject={project}
+          pr={pr}
+          threadStatus={threadStatus}
+          appSettings={appSettings}
+          serverCwd={serverCwd}
+          onOpenPullRequest={(event, prUrl) => actionsRef.current?.openPrLink(event, prUrl)}
+        />
+      )}
+    >
+      <TooltipTrigger
+        {...SIDEBAR_HOVER_CARD_TRIGGER_PROPS}
+        render={
+          <div
+            data-thread-hover-anchor={hoverAnchorId}
+            className="group/thread-row relative w-full"
+          />
+        }
+      >
+        <div
+          role="button"
+          tabIndex={0}
+          data-thread-item
+          aria-label={resolveThreadRowAriaLabel(thread)}
+          aria-description={prChip?.tooltip}
+          className={cn(
+            SIDEBAR_HEADER_ROW_CLASS_NAME,
+            // Metadata and shortcut hints occupy their actual width in the flex row.
+            "relative gap-1.5 pr-2 transition-colors",
+            isActive
+              ? SIDEBAR_ROW_ACTIVE_CLASS_NAME
+              : cn(
+                  SIDEBAR_ROW_IDLE_TEXT_CLASS_NAME,
+                  SIDEBAR_ROW_HOVER_CLASS_NAME,
+                  threadStatus?.label === "Reminder" && SIDEBAR_ROW_SNOOZE_REMINDER_CLASS_NAME,
+                ),
+          )}
+          onPointerDown={(event) => actionsRef.current?.primeThreadActivation(event, thread.id)}
+          onClick={(event) => actionsRef.current?.activateThreadRow(thread.id, event.currentTarget)}
+          onDoubleClick={(event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            actionsRef.current?.openRenameThreadDialog(thread.id);
+          }}
+          onPointerUp={(event) => actionsRef.current?.handleThreadRenamePointerUp(event, thread.id)}
+          onKeyDown={(event) => {
+            if (event.key === "Enter" || event.key === " ") {
+              event.preventDefault();
+              actionsRef.current?.activateThreadRow(thread.id, event.currentTarget);
+            }
+          }}
+          onContextMenu={(event) => {
+            event.preventDefault();
+            void actionsRef.current?.handleThreadContextMenu(thread.id, {
+              x: event.clientX,
+              y: event.clientY,
+            });
+          }}
+        >
+          <SidebarThreadRowContent
+            thread={thread}
+            terminalEntryPoint={threadEntryPoint === "terminal"}
+            terminalStatus={terminalStatus}
+            terminalCount={terminalCount}
+            isActive={isActive}
+            variant="pinned"
+            pendingStatusColorClass={
+              threadStatus?.label === "Pending Approval" ? threadStatus.colorClass : null
+            }
+            suffix={
+              projectLabel ? (
+                // While shortcut hints show, the project name yields width before the title.
+                <span
+                  className={cn(
+                    "min-w-0 max-w-[40%] truncate text-right text-ui-meta text-muted-foreground/38",
+                    threadJumpLabel ? "shrink-[2]" : "shrink-0",
+                  )}
+                >
+                  {projectLabel}
+                </span>
+              ) : null
+            }
+          />
+          <div className="flex min-w-0 items-center">
+            {renderThreadRowTrailingCluster({
+              threadJumpLabel,
+              rightMetaChips,
+              prChip,
+              threadStatus,
+              timestampToneClassName: "text-muted-foreground/38",
+              hoverActions: (
+                <SidebarRowHoverActions threadId={thread.id}>
+                  <div className="pointer-events-auto inline-flex items-center gap-2">
+                    <ThreadPinToggleButton
+                      pinned
+                      presentation="inline"
+                      toneClassName="text-muted-foreground/42"
+                      onToggle={(event) => {
+                        event.preventDefault();
+                        event.stopPropagation();
+                        actionsRef.current?.toggleThreadPinned(thread.id);
+                      }}
+                    />
+                    <ThreadArchiveActionButton
+                      threadId={thread.id}
+                      toneClassName="text-muted-foreground/42"
+                      onArchive={() => void actionsRef.current?.archiveThreadWithUndo(thread.id)}
+                    />
+                    <ThreadDeleteActionButton
+                      threadId={thread.id}
+                      toneClassName="text-muted-foreground/42"
+                      onDelete={() => void actionsRef.current?.confirmAndDeleteThread(thread.id)}
+                    />
+                  </div>
+                </SidebarRowHoverActions>
+              ),
+            })}
+          </div>
+        </div>
+      </TooltipTrigger>
+    </LazySidebarTooltip>
+  );
+});
+
+const SidebarThreadRow = memo(function SidebarThreadRow({
+  thread,
+  orderedProjectThreadIds,
+  topLevel,
+  projectContextLabel,
+  nestedOpen,
+  project,
+  isActive,
+  isRouteActive,
+  isPinned,
+  isSelected,
+  hasSelection,
+  dismissedStatusKey,
+  isPreparingWorktree,
+  pr,
+  threadJumpLabel,
+  threadAutomations,
+  appSettings,
+  serverCwd,
+  actionsRef,
+}: {
+  readonly thread: SidebarThreadSummary;
+  readonly orderedProjectThreadIds: readonly ThreadId[];
+  readonly topLevel: boolean;
+  readonly projectContextLabel: string | undefined;
+  readonly nestedOpen: boolean | undefined;
+  readonly project: Project | null;
+  readonly isActive: boolean;
+  readonly isRouteActive: boolean;
+  readonly isPinned: boolean;
+  readonly isSelected: boolean;
+  readonly hasSelection: boolean;
+  readonly dismissedStatusKey: string | undefined;
+  readonly isPreparingWorktree: boolean;
+  readonly pr: ThreadPullRequest;
+  readonly threadJumpLabel: string | null;
+  readonly threadAutomations: readonly AutomationDefinition[] | undefined;
+  readonly appSettings: AppSettings;
+  readonly serverCwd: string | null;
+  readonly actionsRef: RefObject<SidebarThreadRowActions | null>;
+}) {
+  const scopedThreadId = scopeLocalThread(thread.id);
+  const threadTerminalState = useTerminalStateStore((state) =>
+    selectThreadTerminalState(state.terminalStateByThreadId, scopedThreadId),
+  );
+  const isTemporaryInStore = useTemporaryThreadStore(
+    (store) => store.temporaryThreadIds[thread.id] === true,
+  );
+  const isTemporaryDraft = useComposerDraftStore(
+    (store) => store.draftThreadsByThreadId[scopedThreadId]?.isTemporary === true,
+  );
+  const threadEntryPoint = threadTerminalState.entryPoint;
+  const isHighlighted = isActive || isSelected;
+  const threadStatus = resolveThreadStatusPill({
+    thread: {
+      ...thread,
+      dismissedStatusKey,
+    },
+    hasPendingApprovals: thread.hasPendingApprovals,
+    hasPendingUserInput: thread.hasPendingUserInput,
+    isPreparingWorktree,
+  });
+  const terminalStatus = terminalStatusFromThreadState({
+    runningTerminalIds: threadTerminalState.runningTerminalIds,
+    terminalAttentionStatesById: threadTerminalState.terminalAttentionStatesById,
+  });
+  const terminalCount = threadTerminalState.terminalIds.length;
+  const isTemporaryThread = isTemporaryInStore || isTemporaryDraft;
+  const secondaryMetaClass = isHighlighted
+    ? "text-foreground/54 dark:text-foreground/64"
+    : "text-muted-foreground/34";
+  const rightMetaChips = resolveThreadRowMetaChips({
+    thread,
+    includeHandoffBadge: !isTemporaryThread,
+    handoffShownInAvatar:
+      threadEntryPoint !== "terminal" &&
+      !isGenericChatThreadTitle(thread.title) &&
+      Boolean(thread.handoff?.sourceProvider),
+    threadAutomations,
+  });
+  const prChip = !thread.forkSourceThreadId && pr ? resolveThreadRowPrChip(pr) : null;
+  const hoverAnchorId = createSidebarThreadHoverAnchorId({
+    scope: topLevel ? "chat" : "project",
+    threadId: thread.id,
+  });
+  const titleAdornment =
+    nestedOpen !== undefined ? (
+      <NestedThreadsToggle
+        open={nestedOpen}
+        onToggle={() => useNestedThreadsStore.getState().toggleNestedThreads(scopedThreadId)}
+      />
+    ) : undefined;
+
+  return (
+    <SidebarMenuSubItem
+      data-thread-hover-anchor={hoverAnchorId}
+      className="group/thread-row w-full"
+      data-thread-item
+    >
+      <LazySidebarTooltip
+        renderPopup={() => (
+          <SidebarThreadHoverCardPopup
+            thread={thread}
+            hoverAnchorId={hoverAnchorId}
+            isActive={isRouteActive}
+            hoverProject={project}
+            pr={pr}
+            threadStatus={threadStatus}
+            appSettings={appSettings}
+            serverCwd={serverCwd}
+            onOpenPullRequest={(event, prUrl) => actionsRef.current?.openPrLink(event, prUrl)}
+          />
+        )}
+      >
+        <TooltipTrigger
+          {...SIDEBAR_HOVER_CARD_TRIGGER_PROPS}
+          render={
+            <SidebarMenuSubButton
+              render={<div role="button" tabIndex={0} />}
+              data-thread-entry-point={threadEntryPoint}
+              size="sm"
+              isActive={isActive}
+              aria-label={resolveThreadRowAriaLabel(thread)}
+              aria-description={prChip?.tooltip}
+              className={cn(
+                resolveThreadRowClassName({
+                  isActive,
+                  isSelected,
+                  isSnoozeReminder: threadStatus?.label === "Reminder",
+                }),
+                topLevel ? "pl-2" : null,
+                "pr-2",
+              )}
+              draggable
+              onDragStart={(event) => beginThreadDrag(event, thread.id)}
+              onDragEnd={endThreadDrag}
+              onClick={(event) => {
+                actionsRef.current?.handleThreadClick(event, thread.id, orderedProjectThreadIds);
+              }}
+              onPointerDown={(event) => actionsRef.current?.primeThreadActivation(event, thread.id)}
+              onDoubleClick={(event) => {
+                event.preventDefault();
+                event.stopPropagation();
+                actionsRef.current?.openRenameThreadDialog(thread.id);
+              }}
+              onPointerUp={(event) =>
+                actionsRef.current?.handleThreadRenamePointerUp(event, thread.id)
+              }
+              onKeyDown={(event) => {
+                if (event.key !== "Enter" && event.key !== " ") return;
+                event.preventDefault();
+                actionsRef.current?.activateThreadRow(thread.id, event.currentTarget);
+              }}
+              onContextMenu={(event) => {
+                event.preventDefault();
+                // A right-click inside an active multi-selection acts on the whole
+                // selection; anywhere else it drops the selection and targets the row.
+                if (hasSelection && isSelected) {
+                  void actionsRef.current?.handleMultiSelectContextMenu({
+                    x: event.clientX,
+                    y: event.clientY,
+                  });
+                  return;
+                }
+                if (hasSelection) {
+                  actionsRef.current?.clearSelection();
+                }
+                void actionsRef.current?.handleThreadContextMenu(thread.id, {
+                  x: event.clientX,
+                  y: event.clientY,
+                });
+              }}
+            />
+          }
+        >
+          <SidebarThreadRowContent
+            thread={thread}
+            terminalEntryPoint={threadEntryPoint === "terminal"}
+            terminalStatus={terminalStatus}
+            terminalCount={terminalCount}
+            isActive={isActive}
+            variant="standard"
+            titleAdornment={titleAdornment}
+            pendingStatusColorClass={
+              threadStatus?.label === "Pending Approval" ? threadStatus.colorClass : null
+            }
+            suffix={
+              isTemporaryThread ? (
+                <div className="ml-auto flex shrink-0 items-center gap-1.5 pr-1">
+                  <Tooltip>
+                    <TooltipTrigger
+                      render={
+                        <span className="inline-flex shrink-0 items-center text-muted-foreground/55">
+                          <TemporaryThreadIcon />
+                        </span>
+                      }
+                    />
+                    <TooltipPopup side="top">Temporary chat</TooltipPopup>
+                  </Tooltip>
+                </div>
+              ) : projectContextLabel ? (
+                <span className="min-w-0 max-w-[40%] shrink truncate pl-1 pr-1 text-ui-meta text-muted-foreground/38">
+                  {projectContextLabel}
+                </span>
+              ) : undefined
+            }
+          />
+          <div className="flex min-w-0 items-center">
+            {renderThreadRowTrailingCluster({
+              threadJumpLabel,
+              rightMetaChips,
+              prChip,
+              threadStatus,
+              timestampToneClassName: secondaryMetaClass,
+              hoverActions: (
+                <SidebarRowHoverActions threadId={thread.id}>
+                  <div className="pointer-events-auto inline-flex items-center gap-2">
+                    <ThreadPinToggleButton
+                      pinned={isPinned}
+                      presentation="inline"
+                      toneClassName={secondaryMetaClass}
+                      onToggle={(event) => {
+                        event.preventDefault();
+                        event.stopPropagation();
+                        actionsRef.current?.toggleThreadPinned(thread.id);
+                      }}
+                    />
+                    <ThreadArchiveActionButton
+                      threadId={thread.id}
+                      toneClassName={secondaryMetaClass}
+                      onArchive={() => void actionsRef.current?.archiveThreadWithUndo(thread.id)}
+                    />
+                    <ThreadDeleteActionButton
+                      threadId={thread.id}
+                      toneClassName={secondaryMetaClass}
+                      onDelete={() => void actionsRef.current?.confirmAndDeleteThread(thread.id)}
+                    />
+                  </div>
+                </SidebarRowHoverActions>
+              ),
+            })}
+          </div>
+        </TooltipTrigger>
+      </LazySidebarTooltip>
+    </SidebarMenuSubItem>
+  );
+});
+
 export default function Sidebar() {
   const githubProvisioningAvailable = useSyncExternalStore(
     subscribeGitHubProvisioningCapability,
@@ -1366,7 +1913,6 @@ export default function Sidebar() {
   const removeDeletedProjectFromClientState = useStore(
     (store) => store.removeDeletedProjectFromClientState,
   );
-  const terminalStateByThreadId = useTerminalStateStore((state) => state.terminalStateByThreadId);
   const clearTerminalState = useTerminalStateStore((state) => state.clearTerminalState);
   const openChatThreadPage = useTerminalStateStore((state) => state.openChatThreadPage);
   const openTerminalThreadPage = useTerminalStateStore((state) => state.openTerminalThreadPage);
@@ -1377,7 +1923,6 @@ export default function Sidebar() {
     getActiveComposerSendThreadIds,
     getActiveComposerSendThreadIds,
   );
-  const temporaryThreadIds = useTemporaryThreadStore((store) => store.temporaryThreadIds);
   const persistedScopedPinnedProjectIds = usePinnedProjectsStore((store) => store.pinnedProjectIds);
   const persistedPinnedProjectIds = useMemo(
     () => localProjectIds(persistedScopedPinnedProjectIds),
@@ -2017,14 +2562,6 @@ export default function Sidebar() {
       sidebarThreadSummaryById,
     ],
   );
-  const routeTerminalState = routeThreadId
-    ? selectThreadTerminalState(terminalStateByThreadId, scopeLocalThread(routeThreadId))
-    : null;
-  const terminalOpen = routeTerminalState?.terminalOpen ?? false;
-  const terminalWorkspaceOpen = shouldRenderTerminalWorkspace({
-    presentationMode: routeTerminalState?.presentationMode ?? "drawer",
-    terminalOpen,
-  });
   const projectById = useMemo(
     () => new Map(projects.map((project) => [project.id, project] as const)),
     [projects],
@@ -2082,7 +2619,6 @@ export default function Sidebar() {
     routeThreadId,
     activeSplitView,
     threadById: sidebarThreadSummaryById,
-    terminalStateByThreadId,
     canSnooze: canSnoozeThread,
     onArchive: confirmAndArchiveThread,
     onSnooze: setSnoozeDialogThreadId,
@@ -3888,7 +4424,6 @@ export default function Sidebar() {
     setSplitFocusedPane,
     sidebarThreadSummaryById,
     splitViewsById,
-    terminalStateByThreadId,
   });
   // Capture at activation, after selection modifiers and before the route changes layout.
   const activateThreadRow = (threadId: ThreadId, row: HTMLElement) => {
@@ -4609,6 +5144,10 @@ export default function Sidebar() {
       renderedChatEntries: visibleEntries,
     };
   }, [activeChatPreviewEntry?.rowId, chatThreadListExtraPages, visibleChatPreviewEntries]);
+  const renderedChatThreadIds = useMemo(
+    () => renderedChatEntries.map((entry) => entry.rowId),
+    [renderedChatEntries],
+  );
   const allStandardProjectsBase = useMemo(
     () =>
       sortedProjects.filter((project) =>
@@ -5042,9 +5581,9 @@ export default function Sidebar() {
       new Set(
         activityViewEnabled && !isOnGroups
           ? visibleSidebarThreadIds
-          : [...visibleSidebarThreadIds, ...visibleChatThreadIds],
+          : [...visibleSidebarThreadIds, ...renderedChatThreadIds],
       ),
-    [activityViewEnabled, isOnGroups, visibleChatThreadIds, visibleSidebarThreadIds],
+    [activityViewEnabled, isOnGroups, renderedChatThreadIds, visibleSidebarThreadIds],
   );
   const visibleSidebarThreads = useMemo(
     () => sidebarThreads.filter((thread) => visibleSidebarThreadIdSet.has(thread.id)),
@@ -5072,14 +5611,24 @@ export default function Sidebar() {
     () => [...threadJumpCommandByThreadId.keys()],
     [threadJumpCommandByThreadId],
   );
-  const getCurrentSidebarShortcutContext = useCallback(
-    () => ({
+  const getCurrentSidebarShortcutContext = useCallback(() => {
+    const routeTerminalState = routeThreadId
+      ? selectThreadTerminalState(
+          useTerminalStateStore.getState().terminalStateByThreadId,
+          scopeLocalThread(routeThreadId),
+        )
+      : null;
+    const terminalOpen = routeTerminalState?.terminalOpen ?? false;
+    const terminalWorkspaceOpen = shouldRenderTerminalWorkspace({
+      presentationMode: routeTerminalState?.presentationMode ?? "drawer",
+      terminalOpen,
+    });
+    return {
       terminalFocus: isTerminalFocused(),
       terminalOpen,
       terminalWorkspaceOpen,
-    }),
-    [terminalOpen, terminalWorkspaceOpen],
-  );
+    };
+  }, [routeThreadId]);
   const [threadJumpLabelByThreadId, setThreadJumpLabelByThreadId] =
     useState<ReadonlyMap<ThreadId, string>>(EMPTY_THREAD_JUMP_LABELS);
   const threadJumpLabelsRef = useRef<ReadonlyMap<ThreadId, string>>(EMPTY_THREAD_JUMP_LABELS);
@@ -5120,50 +5669,23 @@ export default function Sidebar() {
     return resolveThreadProjectLabel(projectById.get(projectId));
   }
 
-  // Keep hover actions in the same trailing slot used by the timestamp they replace.
-  function renderThreadArchiveAction(threadId: ThreadId, toneClassName: string) {
-    return (
-      <ThreadArchiveActionButton
-        threadId={threadId}
-        toneClassName={toneClassName}
-        onArchive={() => void archiveThreadWithUndo(threadId)}
-      />
-    );
-  }
-
-  function renderThreadHoverActions(input: {
-    threadId: ThreadId;
-    toneClassName: string;
-    isPinned: boolean;
-    includePinToggle?: boolean;
-  }) {
-    const includePinToggle = input.includePinToggle !== false;
-
-    return (
-      <SidebarRowHoverActions threadId={input.threadId}>
-        <div className="pointer-events-auto inline-flex items-center gap-2">
-          {includePinToggle ? (
-            <ThreadPinToggleButton
-              pinned={input.isPinned}
-              presentation="inline"
-              toneClassName={input.toneClassName}
-              onToggle={(event) => {
-                event.preventDefault();
-                event.stopPropagation();
-                toggleThreadPinned(input.threadId);
-              }}
-            />
-          ) : null}
-          {renderThreadArchiveAction(input.threadId, input.toneClassName)}
-          <ThreadDeleteActionButton
-            threadId={input.threadId}
-            toneClassName={input.toneClassName}
-            onDelete={() => void confirmAndDeleteThread(input.threadId)}
-          />
-        </div>
-      </SidebarRowHoverActions>
-    );
-  }
+  const threadRowActionsRef = useRef<SidebarThreadRowActions | null>(null);
+  useLayoutEffect(() => {
+    threadRowActionsRef.current = {
+      primeThreadActivation,
+      activateThreadRow,
+      handleThreadClick,
+      openRenameThreadDialog,
+      handleThreadRenamePointerUp,
+      handleThreadContextMenu,
+      handleMultiSelectContextMenu,
+      clearSelection,
+      toggleThreadPinned,
+      archiveThreadWithUndo,
+      confirmAndDeleteThread,
+      openPrLink,
+    };
+  });
 
   // Section header (label + hover-revealed toolbar) shared by the Threads and Groups surfaces,
   // so spacing/typography stay in lockstep; only the label and toolbar contents vary.
@@ -5261,52 +5783,18 @@ export default function Sidebar() {
     hoverAnchorId: string,
     isActive: boolean,
   ) {
-    const hoverProject = projectById.get(thread.projectId) ?? null;
-    const hoverMetadata = resolveThreadHoverCardMetadata({
-      thread,
-      project: hoverProject,
-    });
-    const hoverStatus = resolveThreadStatusTrailingIndicator({
-      status: resolveThreadStatusForSidebar(thread),
-      isActive,
-    });
     return (
-      <TooltipPopup
-        {...SIDEBAR_HOVER_CARD_POPUP_PROPS}
-        // Zero the viewport's px-2 py-1 inset so the card's own padding matches
-        // the project PreviewCard (which has no viewport). The var also drives
-        // the viewport width calc, so setting it to 0 keeps the content full-width.
-        viewportClassName="[--viewport-inline-padding:0px] py-0"
-        anchor={createThreadHoverCardAnchor(hoverAnchorId)}
-        className={cn(SIDEBAR_HOVER_CARD_SURFACE_CLASS_NAME, "whitespace-normal leading-tight")}
-      >
-        <ThreadHoverCardContent
-          threadId={thread.id}
-          title={thread.title}
-          timeLabel={formatRelativeTime(thread.updatedAt ?? thread.createdAt)}
-          projectName={hoverMetadata.projectName}
-          projectCwd={hoverMetadata.projectCwd}
-          projectAppearance={hoverProject?.appearance ?? null}
-          sourceProjectName={hoverMetadata.sourceProjectName}
-          branch={hoverMetadata.branch}
-          worktreeName={hoverMetadata.worktreeName}
-          pullRequest={prByThreadId.get(thread.id) ?? null}
-          onOpenPullRequest={openPrLink}
-          model={thread.modelSelection}
-          modelCatalogQueryOptions={modelQueryOptionsForProviderInstance({
-            provider: thread.modelSelection.provider,
-            instanceId: thread.modelSelection.instanceId ?? thread.modelSelection.provider,
-            settings: appSettings,
-            enabled: false,
-            cwd: resolveProviderDiscoveryCwd({
-              activeThreadWorktreePath: thread.worktreePath,
-              activeProjectCwd: hoverProject?.cwd ?? null,
-              serverCwd,
-            }),
-          })}
-          status={hoverStatus}
-        />
-      </TooltipPopup>
+      <SidebarThreadHoverCardPopup
+        thread={thread}
+        hoverAnchorId={hoverAnchorId}
+        isActive={isActive}
+        hoverProject={projectById.get(thread.projectId) ?? null}
+        pr={prByThreadId.get(thread.id) ?? null}
+        threadStatus={resolveThreadStatusForSidebar(thread)}
+        appSettings={appSettings}
+        serverCwd={serverCwd}
+        onOpenPullRequest={openPrLink}
+      />
     );
   }
 
@@ -5338,128 +5826,28 @@ export default function Sidebar() {
   }
 
   function renderPinnedThreadRow(thread: SidebarThreadSummary) {
-    const threadTerminalState = selectThreadTerminalState(
-      terminalStateByThreadId,
-      scopeLocalThread(thread.id),
-    );
-    const threadEntryPoint = threadTerminalState.entryPoint;
-    const terminalStatus = terminalStatusFromThreadState({
-      runningTerminalIds: threadTerminalState.runningTerminalIds,
-      terminalAttentionStatesById: threadTerminalState.terminalAttentionStatesById,
-    });
-    const terminalCount = threadTerminalState.terminalIds.length;
-    const isActive = visualActiveSidebarThreadId === thread.id;
-    const projectLabel = resolvePinnedThreadProjectLabel(thread.projectId);
-    const rightMetaChips = resolveThreadRowMetaChips({
-      thread,
-      includeHandoffBadge: true,
-      handoffShownInAvatar:
-        threadEntryPoint !== "terminal" &&
-        !isGenericChatThreadTitle(thread.title) &&
-        Boolean(thread.handoff?.sourceProvider),
-      threadAutomations: automationsByThreadId.get(thread.id),
-    });
-    const threadStatus = resolveThreadStatusForSidebar(thread);
-    const pr = prByThreadId.get(thread.id) ?? null;
-    const prChip = !thread.forkSourceThreadId && pr ? resolveThreadRowPrChip(pr) : null;
-    const threadJumpLabel = visibleThreadJumpLabelByThreadId.get(thread.id) ?? null;
-    const hoverAnchorId = createSidebarThreadHoverAnchorId({
-      scope: "pinned",
-      threadId: thread.id,
-    });
+    const isPreparingWorktree =
+      activeComposerSendThreadIds.has(thread.id) &&
+      thread.envMode === "worktree" &&
+      thread.latestTurn === null &&
+      thread.session === null;
     return (
-      <Tooltip key={thread.id}>
-        <TooltipTrigger
-          {...SIDEBAR_HOVER_CARD_TRIGGER_PROPS}
-          render={
-            <div
-              data-thread-hover-anchor={hoverAnchorId}
-              className="group/thread-row relative w-full"
-            />
-          }
-        >
-          <div
-            role="button"
-            tabIndex={0}
-            data-thread-item
-            aria-label={resolveThreadRowAriaLabel(thread)}
-            aria-description={prChip?.tooltip}
-            className={cn(
-              SIDEBAR_HEADER_ROW_CLASS_NAME,
-              // Metadata and shortcut hints occupy their actual width in the flex row.
-              "relative gap-1.5 pr-2 transition-colors",
-              isActive
-                ? SIDEBAR_ROW_ACTIVE_CLASS_NAME
-                : cn(
-                    SIDEBAR_ROW_IDLE_TEXT_CLASS_NAME,
-                    SIDEBAR_ROW_HOVER_CLASS_NAME,
-                    threadStatus?.label === "Reminder" && SIDEBAR_ROW_SNOOZE_REMINDER_CLASS_NAME,
-                  ),
-            )}
-            onPointerDown={(event) => primeThreadActivation(event, thread.id)}
-            onClick={(event) => activateThreadRow(thread.id, event.currentTarget)}
-            onDoubleClick={(event) => {
-              event.preventDefault();
-              event.stopPropagation();
-              openRenameThreadDialog(thread.id);
-            }}
-            onPointerUp={(event) => handleThreadRenamePointerUp(event, thread.id)}
-            onKeyDown={(event) => {
-              if (event.key === "Enter" || event.key === " ") {
-                event.preventDefault();
-                activateThreadRow(thread.id, event.currentTarget);
-              }
-            }}
-            onContextMenu={(event) => {
-              event.preventDefault();
-              void handleThreadContextMenu(thread.id, {
-                x: event.clientX,
-                y: event.clientY,
-              });
-            }}
-          >
-            <SidebarThreadRowContent
-              thread={thread}
-              terminalEntryPoint={threadEntryPoint === "terminal"}
-              terminalStatus={terminalStatus}
-              terminalCount={terminalCount}
-              isActive={isActive}
-              variant="pinned"
-              pendingStatusColorClass={
-                threadStatus?.label === "Pending Approval" ? threadStatus.colorClass : null
-              }
-              suffix={
-                projectLabel ? (
-                  // While shortcut hints show, the project name yields width before the title.
-                  <span
-                    className={cn(
-                      "min-w-0 max-w-[40%] truncate text-right text-ui-meta text-muted-foreground/38",
-                      threadJumpLabel ? "shrink-[2]" : "shrink-0",
-                    )}
-                  >
-                    {projectLabel}
-                  </span>
-                ) : null
-              }
-            />
-            <div className="flex min-w-0 items-center">
-              {renderThreadRowTrailingCluster({
-                threadJumpLabel,
-                rightMetaChips,
-                prChip,
-                threadStatus,
-                timestampToneClassName: "text-muted-foreground/38",
-                hoverActions: renderThreadHoverActions({
-                  threadId: thread.id,
-                  toneClassName: "text-muted-foreground/42",
-                  isPinned: true,
-                }),
-              })}
-            </div>
-          </div>
-        </TooltipTrigger>
-        {renderThreadHoverCardPopup(thread, hoverAnchorId, activeSidebarThreadId === thread.id)}
-      </Tooltip>
+      <SidebarPinnedThreadRow
+        key={thread.id}
+        thread={thread}
+        project={projectById.get(thread.projectId) ?? null}
+        projectLabel={resolvePinnedThreadProjectLabel(thread.projectId)}
+        isActive={visualActiveSidebarThreadId === thread.id}
+        isRouteActive={activeSidebarThreadId === thread.id}
+        dismissedStatusKey={dismissedThreadStatusKeyByThreadId[thread.id]}
+        isPreparingWorktree={isPreparingWorktree}
+        pr={prByThreadId.get(thread.id) ?? null}
+        threadJumpLabel={visibleThreadJumpLabelByThreadId.get(thread.id) ?? null}
+        threadAutomations={automationsByThreadId.get(thread.id)}
+        appSettings={appSettings}
+        serverCwd={serverCwd}
+        actionsRef={threadRowActionsRef}
+      />
     );
   }
 
@@ -5484,7 +5872,7 @@ export default function Sidebar() {
           orderedProjectThreadIds,
           topLevel,
           projectContextLabel,
-          <NestedThreadsToggle open={nestedOpen} onToggle={toggleNested} />,
+          nestedOpen,
         )}
         <SidebarNestedThreads
           open={nestedOpen}
@@ -5509,163 +5897,36 @@ export default function Sidebar() {
     // A group member thread dispatched into a linked repo shows where it runs —
     // same small-label treatment as pinned rows' project name.
     projectContextLabel?: string,
-    titleAdornment?: ReactNode,
+    nestedOpen?: boolean,
   ) {
-    const threadTerminalState = selectThreadTerminalState(
-      terminalStateByThreadId,
-      scopeLocalThread(thread.id),
-    );
-    const threadEntryPoint = threadTerminalState.entryPoint;
-    const isActive = visualActiveSidebarThreadId === thread.id;
-    const isPinned = pinnedThreadIdSet.has(thread.id);
-    const isSelected = selectedThreadIds.has(thread.id);
-    const isHighlighted = isActive || isSelected;
-    const threadStatus = resolveThreadStatusForSidebar(thread);
-    const pr = prByThreadId.get(thread.id) ?? null;
-    const terminalStatus = terminalStatusFromThreadState({
-      runningTerminalIds: threadTerminalState.runningTerminalIds,
-      terminalAttentionStatesById: threadTerminalState.terminalAttentionStatesById,
-    });
-    const terminalCount = threadTerminalState.terminalIds.length;
-    const isTemporaryThread =
-      temporaryThreadIds[thread.id] === true ||
-      draftThreadsByThreadId[scopeLocalThread(thread.id)]?.isTemporary === true;
-    const secondaryMetaClass = isHighlighted
-      ? "text-foreground/54 dark:text-foreground/64"
-      : "text-muted-foreground/34";
-    const rightMetaChips = resolveThreadRowMetaChips({
-      thread,
-      includeHandoffBadge: !isTemporaryThread,
-      handoffShownInAvatar:
-        threadEntryPoint !== "terminal" &&
-        !isGenericChatThreadTitle(thread.title) &&
-        Boolean(thread.handoff?.sourceProvider),
-      threadAutomations: automationsByThreadId.get(thread.id),
-    });
-    const prChip = !thread.forkSourceThreadId && pr ? resolveThreadRowPrChip(pr) : null;
-    const threadJumpLabel = visibleThreadJumpLabelByThreadId.get(thread.id) ?? null;
-    const hoverAnchorId = createSidebarThreadHoverAnchorId({
-      scope: topLevel ? "chat" : "project",
-      threadId: thread.id,
-    });
-
+    const isPreparingWorktree =
+      activeComposerSendThreadIds.has(thread.id) &&
+      thread.envMode === "worktree" &&
+      thread.latestTurn === null &&
+      thread.session === null;
     return (
-      <SidebarMenuSubItem
+      <SidebarThreadRow
         key={thread.id}
-        data-thread-hover-anchor={hoverAnchorId}
-        className="group/thread-row w-full"
-        data-thread-item
-      >
-        <Tooltip>
-          <TooltipTrigger
-            {...SIDEBAR_HOVER_CARD_TRIGGER_PROPS}
-            render={
-              <SidebarMenuSubButton
-                render={<div role="button" tabIndex={0} />}
-                data-thread-entry-point={threadEntryPoint}
-                size="sm"
-                isActive={isActive}
-                aria-label={resolveThreadRowAriaLabel(thread)}
-                aria-description={prChip?.tooltip}
-                className={cn(
-                  resolveThreadRowClassName({
-                    isActive,
-                    isSelected,
-                    isSnoozeReminder: threadStatus?.label === "Reminder",
-                  }),
-                  topLevel ? "pl-2" : null,
-                  "pr-2",
-                )}
-                draggable
-                onDragStart={(event) => beginThreadDrag(event, thread.id)}
-                onDragEnd={endThreadDrag}
-                onClick={(event) => {
-                  handleThreadClick(event, thread.id, orderedProjectThreadIds);
-                }}
-                onPointerDown={(event) => primeThreadActivation(event, thread.id)}
-                onDoubleClick={(event) => {
-                  event.preventDefault();
-                  event.stopPropagation();
-                  openRenameThreadDialog(thread.id);
-                }}
-                onPointerUp={(event) => handleThreadRenamePointerUp(event, thread.id)}
-                onKeyDown={(event) => {
-                  if (event.key !== "Enter" && event.key !== " ") return;
-                  event.preventDefault();
-                  activateThreadRow(thread.id, event.currentTarget);
-                }}
-                onContextMenu={(event) => {
-                  event.preventDefault();
-                  // A right-click inside an active multi-selection acts on the whole
-                  // selection; anywhere else it drops the selection and targets the row.
-                  if (selectedThreadIds.size > 0 && selectedThreadIds.has(thread.id)) {
-                    void handleMultiSelectContextMenu({
-                      x: event.clientX,
-                      y: event.clientY,
-                    });
-                    return;
-                  }
-                  if (selectedThreadIds.size > 0) {
-                    clearSelection();
-                  }
-                  void handleThreadContextMenu(thread.id, {
-                    x: event.clientX,
-                    y: event.clientY,
-                  });
-                }}
-              />
-            }
-          >
-            <SidebarThreadRowContent
-              thread={thread}
-              terminalEntryPoint={threadEntryPoint === "terminal"}
-              terminalStatus={terminalStatus}
-              terminalCount={terminalCount}
-              isActive={isActive}
-              variant="standard"
-              titleAdornment={titleAdornment}
-              pendingStatusColorClass={
-                threadStatus?.label === "Pending Approval" ? threadStatus.colorClass : null
-              }
-              suffix={
-                isTemporaryThread ? (
-                  <div className="ml-auto flex shrink-0 items-center gap-1.5 pr-1">
-                    <Tooltip>
-                      <TooltipTrigger
-                        render={
-                          <span className="inline-flex shrink-0 items-center text-muted-foreground/55">
-                            <TemporaryThreadIcon />
-                          </span>
-                        }
-                      />
-                      <TooltipPopup side="top">Temporary chat</TooltipPopup>
-                    </Tooltip>
-                  </div>
-                ) : projectContextLabel ? (
-                  <span className="min-w-0 max-w-[40%] shrink truncate pl-1 pr-1 text-ui-meta text-muted-foreground/38">
-                    {projectContextLabel}
-                  </span>
-                ) : undefined
-              }
-            />
-            <div className="flex min-w-0 items-center">
-              {renderThreadRowTrailingCluster({
-                threadJumpLabel,
-                rightMetaChips,
-                prChip,
-                threadStatus,
-                timestampToneClassName: secondaryMetaClass,
-                hoverActions: renderThreadHoverActions({
-                  threadId: thread.id,
-                  toneClassName: secondaryMetaClass,
-                  isPinned,
-                }),
-              })}
-            </div>
-          </TooltipTrigger>
-          {renderThreadHoverCardPopup(thread, hoverAnchorId, activeSidebarThreadId === thread.id)}
-        </Tooltip>
-      </SidebarMenuSubItem>
+        thread={thread}
+        orderedProjectThreadIds={orderedProjectThreadIds}
+        topLevel={topLevel}
+        projectContextLabel={projectContextLabel}
+        nestedOpen={nestedOpen}
+        project={projectById.get(thread.projectId) ?? null}
+        isActive={visualActiveSidebarThreadId === thread.id}
+        isRouteActive={activeSidebarThreadId === thread.id}
+        isPinned={pinnedThreadIdSet.has(thread.id)}
+        isSelected={selectedThreadIds.has(thread.id)}
+        hasSelection={selectedThreadIds.size > 0}
+        dismissedStatusKey={dismissedThreadStatusKeyByThreadId[thread.id]}
+        isPreparingWorktree={isPreparingWorktree}
+        pr={prByThreadId.get(thread.id) ?? null}
+        threadJumpLabel={visibleThreadJumpLabelByThreadId.get(thread.id) ?? null}
+        threadAutomations={automationsByThreadId.get(thread.id)}
+        appSettings={appSettings}
+        serverCwd={serverCwd}
+        actionsRef={threadRowActionsRef}
+      />
     );
   }
 
@@ -5834,7 +6095,9 @@ export default function Sidebar() {
 
     return (
       <div className="group/collapsible">
-        <PreviewCard>
+        <LazySidebarPreviewCard
+          renderPopup={() => renderProjectHoverCardPopup(project, allProjectThreadCount)}
+        >
           <PreviewCardTrigger
             {...SIDEBAR_HOVER_CARD_TRIGGER_PROPS}
             render={
@@ -5966,8 +6229,7 @@ export default function Sidebar() {
               {renderProjectThreadActions(project)}
             </SidebarSectionToolbar>
           </PreviewCardTrigger>
-          {renderProjectHoverCardPopup(project, allProjectThreadCount)}
-        </PreviewCard>
+        </LazySidebarPreviewCard>
 
         <div
           className={cn(

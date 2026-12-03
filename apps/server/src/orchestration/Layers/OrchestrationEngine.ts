@@ -65,6 +65,7 @@ import {
   ORCHESTRATION_COMMAND_CONTROL_RESERVE,
   ORCHESTRATION_COMMAND_QUEUE_CAPACITY,
   ORCHESTRATION_EVENT_PUBSUB_CAPACITY,
+  ORCHESTRATION_THREAD_EVENT_PUBSUB_CAPACITY,
   type OrchestrationCommandAdmissionDecision,
   orchestrationCommandLane,
   isQuiescingCommandAdmissible,
@@ -201,6 +202,15 @@ const makeOrchestrationEngine = Effect.gen(function* () {
   const eventPubSub = yield* PubSub.sliding<OrchestrationEvent>(
     ORCHESTRATION_EVENT_PUBSUB_CAPACITY,
   );
+  interface ThreadEventPubSubEntry {
+    readonly pubSub: PubSub.PubSub<{
+      readonly event: OrchestrationEvent;
+      readonly threadSeq: number;
+    }>;
+    publishedCount: number;
+    subscribers: number;
+  }
+  const threadEventPubSubs = new Map<string, ThreadEventPubSubEntry>();
   const eventPublicationLock = yield* Semaphore.make(1);
   let lastPublishedSequence = 0;
   const initiallyIdle = yield* Deferred.make<void>();
@@ -292,13 +302,20 @@ const makeOrchestrationEngine = Effect.gen(function* () {
         Effect.suspend(() =>
           event.sequence <= lastPublishedSequence
             ? Effect.void
-            : PubSub.publish(eventPubSub, event).pipe(
-                Effect.andThen(
-                  Effect.sync(() => {
-                    lastPublishedSequence = Math.max(lastPublishedSequence, event.sequence);
-                  }),
-                ),
-              ),
+            : Effect.gen(function* () {
+                yield* PubSub.publish(eventPubSub, event);
+                if (event.aggregateKind === "thread") {
+                  const threadEntry = threadEventPubSubs.get(String(event.aggregateId));
+                  if (threadEntry !== undefined) {
+                    const nextThreadSeq = ++threadEntry.publishedCount;
+                    yield* PubSub.publish(threadEntry.pubSub, {
+                      event,
+                      threadSeq: nextThreadSeq,
+                    });
+                  }
+                }
+                lastPublishedSequence = Math.max(lastPublishedSequence, event.sequence);
+              }),
         ),
       )
       .pipe(Effect.uninterruptible);
@@ -1721,6 +1738,32 @@ const makeOrchestrationEngine = Effect.gen(function* () {
       throughSequenceInclusive,
       eventTypes,
     );
+  const countThreadEventsThrough: NonNullable<
+    OrchestrationEngineShape["countThreadEventsThrough"]
+  > = (
+    threadId,
+    fromSequenceExclusive,
+    throughSequenceInclusive,
+    eventTypes,
+    limit = Number.MAX_SAFE_INTEGER,
+  ) =>
+    eventStore.countThreadEventsThrough
+      ? eventStore.countThreadEventsThrough(
+          threadId,
+          fromSequenceExclusive,
+          throughSequenceInclusive,
+          eventTypes,
+          limit,
+        )
+      : eventStore
+          .readThreadEventsFromSequence(
+            threadId,
+            fromSequenceExclusive,
+            limit,
+            throughSequenceInclusive,
+            eventTypes,
+          )
+          .pipe(Stream.runCount);
   const getEventHighWaterSequence = eventStore.getHighWaterSequence();
   const getThreadTitleHighWaterSequence = (threadId: string) =>
     eventStore.getThreadTitleHighWaterSequence(threadId);
@@ -1744,6 +1787,75 @@ const makeOrchestrationEngine = Effect.gen(function* () {
               Stream.tap((delivered) =>
                 Effect.sync(() => {
                   cursor = delivered.sequence;
+                }),
+              ),
+            );
+          }),
+        );
+      }),
+    );
+
+  const subscribeThreadDomainEvents: NonNullable<
+    OrchestrationEngineShape["subscribeThreadDomainEvents"]
+  > = (threadId) =>
+    eventPublicationLock.withPermits(1)(
+      Effect.gen(function* () {
+        let entry = threadEventPubSubs.get(threadId);
+        if (entry === undefined) {
+          entry = {
+            pubSub: yield* PubSub.sliding<{
+              readonly event: OrchestrationEvent;
+              readonly threadSeq: number;
+            }>(ORCHESTRATION_THREAD_EVENT_PUBSUB_CAPACITY),
+            publishedCount: 0,
+            subscribers: 0,
+          };
+          threadEventPubSubs.set(threadId, entry);
+        }
+        const activeEntry = entry;
+        activeEntry.subscribers += 1;
+        yield* Effect.addFinalizer(() =>
+          eventPublicationLock
+            .withPermits(1)(
+              Effect.gen(function* () {
+                activeEntry.subscribers -= 1;
+                if (
+                  activeEntry.subscribers <= 0 &&
+                  threadEventPubSubs.get(threadId) === activeEntry
+                ) {
+                  threadEventPubSubs.delete(threadId);
+                  yield* PubSub.shutdown(activeEntry.pubSub);
+                }
+              }),
+            )
+            .pipe(Effect.ignore),
+        );
+        const subscription = yield* PubSub.subscribe(activeEntry.pubSub);
+        let cursor = lastPublishedSequence;
+        let expectedThreadSeq = activeEntry.publishedCount + 1;
+        return Stream.fromEffectRepeat(PubSub.take(subscription)).pipe(
+          Stream.flatMap(({ event, threadSeq }) => {
+            if (event.sequence <= cursor) return Stream.empty;
+            const gap =
+              threadSeq > expectedThreadSeq
+                ? eventStore
+                    .readThreadEventsFromSequence(
+                      threadId,
+                      cursor,
+                      Number.MAX_SAFE_INTEGER,
+                      event.sequence - 1,
+                    )
+                    .pipe(Stream.orDie)
+                : Stream.empty;
+            return Stream.concat(gap, Stream.succeed(event)).pipe(
+              Stream.tap((delivered) =>
+                Effect.sync(() => {
+                  cursor = delivered.sequence;
+                }),
+              ),
+              Stream.ensuring(
+                Effect.sync(() => {
+                  expectedThreadSeq = Math.max(expectedThreadSeq, threadSeq + 1);
                 }),
               ),
             );
@@ -2077,9 +2189,11 @@ const makeOrchestrationEngine = Effect.gen(function* () {
     readEventsThrough,
     readThreadEvents,
     readThreadEventsThrough,
+    countThreadEventsThrough,
     getEventHighWaterSequence,
     getThreadTitleHighWaterSequence,
     subscribeDomainEvents,
+    subscribeThreadDomainEvents,
     dispatch,
     repairState,
     // Each access creates a fresh PubSub subscription so that multiple

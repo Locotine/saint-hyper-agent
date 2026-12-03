@@ -45,7 +45,7 @@ export function coalesceOrchestrationUiEvents(
   const coalesced: OrchestrationEvent[] = [];
   const lastSlotByThread = new Map<string, number>();
   for (const event of events) {
-    if (!("threadId" in event.payload)) {
+    if (!event.payload || !("threadId" in event.payload)) {
       lastSlotByThread.clear();
     } else {
       const threadId = event.payload.threadId;

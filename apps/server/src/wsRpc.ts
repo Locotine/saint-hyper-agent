@@ -59,7 +59,18 @@ import {
   type TodoStreamEvent,
 } from "@saint/contracts";
 import { clamp } from "effect/Number";
-import { Effect, FileSystem, Layer, Option, Path, Queue, Schema, Scope, Stream } from "effect";
+import {
+  Deferred,
+  Effect,
+  FileSystem,
+  Layer,
+  Option,
+  Path,
+  Queue,
+  Schema,
+  Scope,
+  Stream,
+} from "effect";
 import { Headers, HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/unstable/http";
 import { RpcMiddleware, RpcSchema, RpcSerialization, RpcServer } from "effect/unstable/rpc";
 
@@ -1398,21 +1409,70 @@ const makeWsRpcHandlersLayer = () =>
         ),
       );
 
+      const SHELL_STREAM_EVENT_CACHE_MAX_ENTRIES = 256;
+      const shellStreamEventCache = new Map<string, Option.Option<OrchestrationShellStreamEvent>>();
+      const shellStreamEventInFlight = new Map<
+        string,
+        Deferred.Deferred<Option.Option<OrchestrationShellStreamEvent>>
+      >();
+
+      const resolveCachedShellStreamEvent = (
+        cacheKey: string,
+        load: () => Effect.Effect<Option.Option<OrchestrationShellStreamEvent>, never>,
+      ): Effect.Effect<Option.Option<OrchestrationShellStreamEvent>, never> =>
+        Effect.suspend(() => {
+          const cached = shellStreamEventCache.get(cacheKey);
+          if (cached !== undefined) {
+            shellStreamEventCache.delete(cacheKey);
+            shellStreamEventCache.set(cacheKey, cached);
+            return Effect.succeed(cached);
+          }
+          const inFlight = shellStreamEventInFlight.get(cacheKey);
+          if (inFlight !== undefined) {
+            return Deferred.await(inFlight);
+          }
+          return Effect.uninterruptible(
+            Effect.gen(function* () {
+              const deferred = yield* Deferred.make<Option.Option<OrchestrationShellStreamEvent>>();
+              shellStreamEventInFlight.set(cacheKey, deferred);
+              const resolved = yield* load().pipe(
+                Effect.ensuring(
+                  Effect.sync(() => {
+                    shellStreamEventInFlight.delete(cacheKey);
+                  }),
+                ),
+              );
+              shellStreamEventCache.set(cacheKey, resolved);
+              while (shellStreamEventCache.size > SHELL_STREAM_EVENT_CACHE_MAX_ENTRIES) {
+                const oldestKey = shellStreamEventCache.keys().next().value;
+                if (oldestKey === undefined) break;
+                shellStreamEventCache.delete(oldestKey);
+              }
+              yield* Deferred.succeed(deferred, resolved);
+              return resolved;
+            }),
+          );
+        });
+
       const toShellStreamEvent = (
         event: OrchestrationEvent,
       ): Effect.Effect<Option.Option<OrchestrationShellStreamEvent>, never> => {
         switch (event.type) {
           case "space.created":
           case "space.meta-updated":
-            return projectionReadModelQuery.getSpaceShellById(event.payload.spaceId).pipe(
-              Effect.map((space) =>
-                Option.map(space, (nextSpace) => ({
-                  kind: "space-upserted" as const,
-                  sequence: event.sequence,
-                  space: nextSpace,
-                })),
-              ),
-              Effect.catch(() => Effect.succeed(Option.none())),
+            return resolveCachedShellStreamEvent(
+              `${event.sequence}:${event.type}:${event.payload.spaceId}`,
+              () =>
+                projectionReadModelQuery.getSpaceShellById(event.payload.spaceId).pipe(
+                  Effect.map((space) =>
+                    Option.map(space, (nextSpace) => ({
+                      kind: "space-upserted" as const,
+                      sequence: event.sequence,
+                      space: nextSpace,
+                    })),
+                  ),
+                  Effect.catch(() => Effect.succeed(Option.none())),
+                ),
             );
           case "space.order-updated":
             return Effect.succeed(
@@ -1433,15 +1493,19 @@ const makeWsRpcHandlersLayer = () =>
             );
           case "project.created":
           case "project.meta-updated":
-            return projectionReadModelQuery.getProjectShellById(event.payload.projectId).pipe(
-              Effect.map((project) =>
-                Option.map(project, (nextProject) => ({
-                  kind: "project-upserted" as const,
-                  sequence: event.sequence,
-                  project: nextProject,
-                })),
-              ),
-              Effect.catch(() => Effect.succeed(Option.none())),
+            return resolveCachedShellStreamEvent(
+              `${event.sequence}:${event.type}:${event.payload.projectId}`,
+              () =>
+                projectionReadModelQuery.getProjectShellById(event.payload.projectId).pipe(
+                  Effect.map((project) =>
+                    Option.map(project, (nextProject) => ({
+                      kind: "project-upserted" as const,
+                      sequence: event.sequence,
+                      project: nextProject,
+                    })),
+                  ),
+                  Effect.catch(() => Effect.succeed(Option.none())),
+                ),
             );
           case "project.deleted":
             return Effect.succeed(
@@ -1461,18 +1525,22 @@ const makeWsRpcHandlersLayer = () =>
             );
           default:
             if (event.aggregateKind !== "thread") return Effect.succeed(Option.none());
-            return projectionReadModelQuery
-              .getThreadShellById(ThreadId.makeUnsafe(String(event.aggregateId)))
-              .pipe(
-                Effect.map((thread) =>
-                  Option.map(thread, (nextThread) => ({
-                    kind: "thread-upserted" as const,
-                    sequence: event.sequence,
-                    thread: nextThread,
-                  })),
-                ),
-                Effect.catch(() => Effect.succeed(Option.none())),
-              );
+            return resolveCachedShellStreamEvent(
+              `${event.sequence}:thread:${String(event.aggregateId)}`,
+              () =>
+                projectionReadModelQuery
+                  .getThreadShellById(ThreadId.makeUnsafe(String(event.aggregateId)))
+                  .pipe(
+                    Effect.map((thread) =>
+                      Option.map(thread, (nextThread) => ({
+                        kind: "thread-upserted" as const,
+                        sequence: event.sequence,
+                        thread: nextThread,
+                      })),
+                    ),
+                    Effect.catch(() => Effect.succeed(Option.none())),
+                  ),
+            );
         }
       };
 
@@ -2006,16 +2074,41 @@ const makeWsRpcHandlersLayer = () =>
                       // predicate but skips hydrating and validating the transcript,
                       // which the resume path would discard for a boolean anyway.
                       resumeSubjectExists: projectionReadModelQuery
-                        .getThreadShellById(input.threadId)
+                        .threadIdExistsActive(input.threadId)
                         .pipe(
-                          Effect.map(Option.isSome),
                           Effect.mapError((cause) =>
                             toWsRpcError(cause, "Failed to verify thread before cursor resume"),
                           ),
                         ),
+                      ...(orchestrationEngine.countThreadEventsThrough
+                        ? {
+                            countResumeGap: (
+                              fromSequenceExclusive: number,
+                              throughSequenceInclusive: number,
+                              limit: number,
+                            ) =>
+                              orchestrationEngine.countThreadEventsThrough!(
+                                input.threadId,
+                                fromSequenceExclusive,
+                                throughSequenceInclusive,
+                                THREAD_DETAIL_EVENT_TYPES,
+                                limit,
+                              ).pipe(
+                                Effect.mapError((cause) =>
+                                  toWsRpcError(
+                                    cause,
+                                    "Failed to count thread events before cursor resume",
+                                  ),
+                                ),
+                              ),
+                          }
+                        : {}),
                       onResnapshotRequired: (report) =>
                         recordThreadResnapshotRequired(input.threadId, report),
-                      subscribeLive: orchestrationEngine.subscribeDomainEvents.pipe(
+                      subscribeLive: (orchestrationEngine.subscribeThreadDomainEvents
+                        ? orchestrationEngine.subscribeThreadDomainEvents(input.threadId)
+                        : orchestrationEngine.subscribeDomainEvents
+                      ).pipe(
                         Effect.map((stream) =>
                           stream.pipe(
                             Stream.filter((event) => isThreadDetailEventFor(event, input.threadId)),

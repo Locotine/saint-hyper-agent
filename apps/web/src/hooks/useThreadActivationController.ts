@@ -12,7 +12,7 @@ import {
   type SplitView,
   type SplitViewId,
 } from "../splitViewStore";
-import { selectThreadTerminalState } from "../terminalStateStore";
+import { selectThreadTerminalState, useTerminalStateStore } from "../terminalStateStore";
 import type { SidebarThreadSummary } from "../types";
 import {
   resolvePreferredSplitForCommand,
@@ -44,7 +44,7 @@ export type ThreadActivationControllerInput = {
   setSplitFocusedPane: (splitViewId: SplitViewId, paneId: PaneId) => void;
   sidebarThreadSummaryById: Readonly<Partial<Record<ThreadId, SidebarThreadActivationSummary>>>;
   splitViewsById: Record<SplitViewId, SplitView | undefined>;
-  terminalStateByThreadId: ThreadTerminalStateById;
+  terminalStateByThreadId?: ThreadTerminalStateById | undefined;
 };
 
 // Runs the complete sidebar activation side-effect chain for one thread intent.
@@ -208,7 +208,7 @@ function activateThreadSingle(input: ThreadActivationControllerInput, threadId: 
   input.setSelectionAnchor(threadId);
 
   const threadEntryPoint = selectThreadTerminalState(
-    input.terminalStateByThreadId,
+    input.terminalStateByThreadId ?? useTerminalStateStore.getState().terminalStateByThreadId,
     scopeLocalThread(threadId),
   ).entryPoint;
   if (threadEntryPoint === "terminal") {

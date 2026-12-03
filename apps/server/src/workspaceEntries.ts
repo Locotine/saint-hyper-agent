@@ -2,7 +2,9 @@ import fs from "node:fs/promises";
 import type { Dirent } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { runProcess } from "./processRunner";
+import { Effect } from "effect";
+import { withGitCommandAdmission } from "./git/Layers/GitCommandAdmission";
+import { runProcess, type ProcessRunOptions, type ProcessRunResult } from "./processRunner";
 
 import {
   FilesystemBrowseInput,
@@ -39,7 +41,7 @@ import { normalizeWorkspaceEntrySearchQuery } from "@saint/shared/searchQuery";
 import { resolveRealPathWithinRoot } from "./workspace/realPathContainment";
 
 const WORKSPACE_CACHE_TTL_MS = 15_000;
-const WORKSPACE_CACHE_MAX_KEYS = 4;
+const WORKSPACE_CACHE_MAX_KEYS = 32;
 const WORKSPACE_INDEX_MAX_ENTRIES = 25_000;
 const WORKSPACE_SCAN_READDIR_CONCURRENCY = 32;
 const PROJECT_SCRIPT_DISCOVERY_DEFAULT_DEPTH = 2;
@@ -480,13 +482,37 @@ async function mapWithConcurrency<TInput, TOutput>(
   return results;
 }
 
+async function runAdmittedWorkspaceGit(
+  operation: string,
+  cwd: string,
+  args: ReadonlyArray<string>,
+  options: ProcessRunOptions,
+): Promise<ProcessRunResult | null> {
+  return Effect.runPromise(
+    withGitCommandAdmission(
+      {
+        operation,
+        cwd,
+        args,
+        timeoutMs: options.timeoutMs ?? 20_000,
+      },
+      Effect.tryPromise(() => runProcess("git", [...args], options)),
+    ),
+  ).catch(() => null);
+}
+
 async function isInsideGitWorkTree(cwd: string): Promise<boolean> {
-  const insideWorkTree = await runProcess("git", ["rev-parse", "--is-inside-work-tree"], {
+  const insideWorkTree = await runAdmittedWorkspaceGit(
+    "WorkspaceEntries.isInsideGitWorkTree",
     cwd,
-    allowNonZeroExit: true,
-    timeoutMs: 5_000,
-    maxBufferBytes: 4_096,
-  }).catch(() => null);
+    ["rev-parse", "--is-inside-work-tree"],
+    {
+      cwd,
+      allowNonZeroExit: true,
+      timeoutMs: 5_000,
+      maxBufferBytes: 4_096,
+    },
+  );
   return Boolean(
     insideWorkTree && insideWorkTree.code === 0 && insideWorkTree.stdout.trim() === "true",
   );
@@ -506,8 +532,9 @@ async function filterGitIgnoredPaths(cwd: string, relativePaths: string[]): Prom
       return true;
     }
 
-    const checkIgnore = await runProcess(
-      "git",
+    const checkIgnore = await runAdmittedWorkspaceGit(
+      "WorkspaceEntries.checkIgnore",
+      cwd,
       [...WORKSPACE_GIT_HARDENED_CONFIG_ARGS, "check-ignore", "--no-index", "-z", "--stdin"],
       {
         cwd,
@@ -517,7 +544,7 @@ async function filterGitIgnoredPaths(cwd: string, relativePaths: string[]): Prom
         outputMode: "truncate",
         stdin: `${chunk.join("\0")}\0`,
       },
-    ).catch(() => null);
+    );
     chunk = [];
     chunkBytes = 0;
 
@@ -569,13 +596,16 @@ async function filterGitIgnoredPaths(cwd: string, relativePaths: string[]): Prom
   return relativePaths.filter((relativePath) => !ignoredPaths.has(relativePath));
 }
 
-async function buildWorkspaceIndexFromGit(cwd: string): Promise<WorkspaceIndex | null> {
+async function buildWorkspaceIndexFromGit(
+  cwd: string,
+): Promise<{ readonly isGitRepo: boolean; readonly index: WorkspaceIndex | null }> {
   if (!(await isInsideGitWorkTree(cwd))) {
-    return null;
+    return { isGitRepo: false, index: null };
   }
 
-  const listedFiles = await runProcess(
-    "git",
+  const listedFiles = await runAdmittedWorkspaceGit(
+    "WorkspaceEntries.lsFiles",
+    cwd,
     [
       ...WORKSPACE_GIT_HARDENED_CONFIG_ARGS,
       "ls-files",
@@ -591,16 +621,17 @@ async function buildWorkspaceIndexFromGit(cwd: string): Promise<WorkspaceIndex |
       maxBufferBytes: 16 * 1024 * 1024,
       outputMode: "truncate",
     },
-  ).catch(() => null);
+  );
   if (!listedFiles || listedFiles.code !== 0) {
-    return null;
+    return { isGitRepo: true, index: null };
   }
 
   // `--cached` keeps listing tracked files that were deleted from disk but not
   // staged (e.g. an agent's `rm`), so they would show up in search and open to
   // ENOENT. Drop them, and fall back to the filesystem walk if this listing fails.
-  const deletedFiles = await runProcess(
-    "git",
+  const deletedFiles = await runAdmittedWorkspaceGit(
+    "WorkspaceEntries.lsDeletedFiles",
+    cwd,
     [...WORKSPACE_GIT_HARDENED_CONFIG_ARGS, "ls-files", "--deleted", "-z"],
     {
       cwd,
@@ -609,9 +640,9 @@ async function buildWorkspaceIndexFromGit(cwd: string): Promise<WorkspaceIndex |
       maxBufferBytes: 16 * 1024 * 1024,
       outputMode: "truncate",
     },
-  ).catch(() => null);
+  );
   if (!deletedFiles || deletedFiles.code !== 0 || deletedFiles.stdoutTruncated) {
-    return null;
+    return { isGitRepo: true, index: null };
   }
   const deletedPaths = new Set(splitNullSeparatedPaths(deletedFiles.stdout, false));
 
@@ -656,18 +687,22 @@ async function buildWorkspaceIndexFromGit(cwd: string): Promise<WorkspaceIndex |
 
   const entries = [...directoryEntries, ...fileEntries];
   return {
-    scannedAt: Date.now(),
-    entries: entries.slice(0, WORKSPACE_INDEX_MAX_ENTRIES),
-    truncated: Boolean(listedFiles.stdoutTruncated) || entries.length > WORKSPACE_INDEX_MAX_ENTRIES,
+    isGitRepo: true,
+    index: {
+      scannedAt: Date.now(),
+      entries: entries.slice(0, WORKSPACE_INDEX_MAX_ENTRIES),
+      truncated:
+        Boolean(listedFiles.stdoutTruncated) || entries.length > WORKSPACE_INDEX_MAX_ENTRIES,
+    },
   };
 }
 
 async function buildWorkspaceIndex(cwd: string): Promise<WorkspaceIndex> {
-  const gitIndexed = await buildWorkspaceIndexFromGit(cwd);
-  if (gitIndexed) {
-    return gitIndexed;
+  const gitResult = await buildWorkspaceIndexFromGit(cwd);
+  if (gitResult.index) {
+    return gitResult.index;
   }
-  const shouldFilterWithGitIgnore = await isInsideGitWorkTree(cwd);
+  const shouldFilterWithGitIgnore = gitResult.isGitRepo;
 
   let pendingDirectories: string[] = [""];
   const entries: SearchableWorkspaceEntry[] = [];
@@ -776,6 +811,9 @@ const workspaceIndexGenerations = new Map<string, number>();
 async function getWorkspaceIndex(cwd: string): Promise<WorkspaceIndex> {
   const cached = workspaceIndexCache.get(cwd);
   if (cached && Date.now() - cached.scannedAt < WORKSPACE_CACHE_TTL_MS) {
+    // Promote hit to MRU so hot worktrees survive LRU eviction.
+    workspaceIndexCache.delete(cwd);
+    workspaceIndexCache.set(cwd, cached);
     return cached;
   }
 

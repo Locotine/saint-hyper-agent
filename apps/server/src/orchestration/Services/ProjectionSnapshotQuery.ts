@@ -316,6 +316,24 @@ export interface ProjectionSnapshotQueryShape {
   ) => Effect.Effect<boolean, ProjectionRepositoryError>;
 
   /**
+   * Lightweight existence check for a single non-deleted thread. Avoids
+   * hydrating the full thread shell/session/turn when callers only need a
+   * boolean active-thread gate (such as cursor-resume validation).
+   */
+  readonly threadIdExistsActive: (
+    threadId: ThreadId,
+  ) => Effect.Effect<boolean, ProjectionRepositoryError>;
+
+  /**
+   * Read active child thread ids for a given parent thread and optional source
+   * turn without hydrating the full shell snapshot.
+   */
+  readonly listChildThreadIdsByParent: (input: {
+    readonly parentThreadId: ThreadId;
+    readonly sourceTurnId: TurnId | null;
+  }) => Effect.Effect<ReadonlyArray<ThreadId>, ProjectionRepositoryError>;
+
+  /**
    * Recover the parent thread shell for legacy synthetic subagent IDs.
    *
    * Shell-only on purpose: the provider-session resolver that consumes this

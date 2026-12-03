@@ -5,12 +5,15 @@
 
 import { ThreadId } from "@saint/contracts";
 import { formatProviderDeliveryBlockDetail } from "@saint/shared/providerDeliveryBlock";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
+import type { ThreadShell } from "../../types";
 import {
   buildThreadErrorToastOptions,
   decideThreadErrorToastAction,
+  reconcileThreadErrorShells,
   threadErrorToastId,
+  type ThreadErrorToastReconcileState,
 } from "./useThreadErrorToast";
 
 const threadId = ThreadId.makeUnsafe("11111111-1111-4111-8111-111111111111");
@@ -141,5 +144,74 @@ describe("decideThreadErrorToastAction", () => {
         threadVisible: false,
       }),
     ).toBe("refresh");
+  });
+});
+
+describe("reconcileThreadErrorShells", () => {
+  const threadA = ThreadId.makeUnsafe("22222222-2222-4222-8222-222222222222");
+  const threadB = ThreadId.makeUnsafe("33333333-3333-4333-8333-333333333333");
+  const makeShell = (id: ThreadId, error: string | null, updatedAt: string): ThreadShell =>
+    ({ id, error, updatedAt }) as unknown as ThreadShell;
+
+  it("skips unchanged shells and updatedAt-only bumps without calling close or add", () => {
+    const state: ThreadErrorToastReconcileState = {
+      previousShells: undefined,
+      lastErrorByThread: new Map(),
+      liveToastThreads: new Set(),
+    };
+    const onAddToast = vi.fn();
+    const onCloseToastSilently = vi.fn();
+    const run = (shells: Record<ThreadId, ThreadShell>) =>
+      reconcileThreadErrorShells({
+        shells,
+        state,
+        isVisible: () => false,
+        isUnblocking: () => false,
+        onAddToast,
+        onCloseToastSilently,
+      });
+
+    const shellA = makeShell(threadA, null, "2026-04-05T10:00:00.000Z");
+    const shellB = makeShell(threadB, "hydrated error", "2026-04-05T10:00:00.000Z");
+
+    // Hydration records baseline without toasting or closing error-free threads.
+    run({ [threadA]: shellA, [threadB]: shellB });
+    expect(onAddToast).not.toHaveBeenCalled();
+    expect(onCloseToastSilently).not.toHaveBeenCalled();
+
+    // Streaming updatedAt bumps on an error-free thread emit zero toast operations.
+    run({
+      [threadA]: makeShell(threadA, null, "2026-04-05T10:00:01.000Z"),
+      [threadB]: shellB,
+    });
+    expect(onAddToast).not.toHaveBeenCalled();
+    expect(onCloseToastSilently).not.toHaveBeenCalled();
+
+    // A live error on an off-screen thread opens one toast.
+    const liveErrorShellA = makeShell(threadA, "Provider timeout", "2026-04-05T10:00:02.000Z");
+    run({ [threadA]: liveErrorShellA, [threadB]: shellB });
+    expect(onAddToast).toHaveBeenCalledTimes(1);
+    expect(onAddToast).toHaveBeenCalledWith(threadA, "Provider timeout", false);
+    expect(onCloseToastSilently).not.toHaveBeenCalled();
+
+    // Clearing the error closes ONLY the thread with an active live toast.
+    run({
+      [threadA]: makeShell(threadA, null, "2026-04-05T10:00:03.000Z"),
+      [threadB]: shellB,
+    });
+    expect(onCloseToastSilently).toHaveBeenCalledTimes(1);
+    expect(onCloseToastSilently).toHaveBeenCalledWith(threadA);
+
+    // A new live error on threadB followed by deletion closes its live toast silently.
+    run({
+      [threadA]: makeShell(threadA, null, "2026-04-05T10:00:03.000Z"),
+      [threadB]: makeShell(threadB, "Fresh error", "2026-04-05T10:00:04.000Z"),
+    });
+    expect(onAddToast).toHaveBeenCalledTimes(2);
+    run({
+      [threadA]: makeShell(threadA, null, "2026-04-05T10:00:03.000Z"),
+    });
+    expect(onCloseToastSilently).toHaveBeenCalledTimes(2);
+    expect(onCloseToastSilently).toHaveBeenLastCalledWith(threadB);
   });
 });
