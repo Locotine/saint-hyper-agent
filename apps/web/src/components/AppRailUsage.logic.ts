@@ -106,38 +106,37 @@ export function toggleRailUsageAccount(
   return [...current, instanceId];
 }
 
-function pickMostConstrainedPoolRow(
+function pickAntigravityWindowRow(
   rows: ReadonlyArray<ProviderUsageDisplayRow>,
   exactLabel: "Weekly" | "5h",
 ): ProviderUsageDisplayRow | undefined {
+  // Prefer the primary Gemini pool ("Weekly" / "5h") so the two concentric Antigravity
+  // rings match Claude's Weekly + 5h rings and `agy`'s primary Gemini quota bars. Fall back
+  // to a named pool (e.g. "Claude Weekly" / "Claude 5h") only when the primary pool is absent.
+  const primary = rows.find((row) => row.label === exactLabel);
+  if (primary) {
+    return primary;
+  }
   const suffix = ` ${exactLabel}`;
-  const candidates = rows.filter((row) => row.label === exactLabel || row.label.endsWith(suffix));
+  const candidates = rows.filter((row) => row.label.endsWith(suffix));
   if (candidates.length === 0) {
     return undefined;
   }
-  return candidates.reduce<ProviderUsageDisplayRow>((selected, candidate) => {
-    if (candidate.remainingPercent < selected.remainingPercent) {
-      return candidate;
-    }
-    if (
-      candidate.remainingPercent === selected.remainingPercent &&
-      candidate.label === exactLabel &&
-      selected.label !== exactLabel
-    ) {
-      return candidate;
-    }
-    return selected;
-  }, candidates[0]!);
+  return candidates.reduce<ProviderUsageDisplayRow>(
+    (selected, candidate) =>
+      candidate.remainingPercent < selected.remainingPercent ? candidate : selected,
+    candidates[0]!,
+  );
 }
 
 /**
  * The rows a rail ring draws, outermost first. Named model/pool sublimits can share the
  * account windows' durations, so account-wide providers (Codex/Claude) pick by exact label.
- * Antigravity splits quota across independent peer pools (`5h`/`Weekly` for Gemini and
- * `Claude 5h`/`Claude Weekly` for third-party models), so it picks the tightest peer pool
- * for each window rather than sticking on an unused 100% Gemini pool. A provider that does
- * not report the chosen window shows its other account window, and one with neither keeps
- * its most constrained row, so a chosen provider never loses its ring.
+ * Antigravity prefers its primary Gemini `Weekly` + `5h` pool (matching Claude's two rings)
+ * and falls back to named third-party pools (`Claude Weekly` / `Claude 5h`) only when the
+ * Gemini pool is absent. A provider that does not report the chosen window shows its other
+ * account window, and one with neither keeps its most constrained row, so a chosen provider
+ * never loses its ring.
  */
 export function selectRailUsageRows(
   rows: ReadonlyArray<ProviderUsageDisplayRow>,
@@ -147,11 +146,11 @@ export function selectRailUsageRows(
 ): ReadonlyArray<ProviderUsageDisplayRow> {
   const weekly =
     provider === "antigravity"
-      ? pickMostConstrainedPoolRow(rows, "Weekly")
+      ? pickAntigravityWindowRow(rows, "Weekly")
       : rows.find((row) => row.label === "Weekly");
   const fiveHour =
     provider === "antigravity"
-      ? pickMostConstrainedPoolRow(rows, "5h")
+      ? pickAntigravityWindowRow(rows, "5h")
       : rows.find((row) => row.label === "5h");
   const preferred =
     window === "both"

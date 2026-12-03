@@ -140,16 +140,16 @@ describe("selectRailUsageRows", () => {
     expect(labels([], null, "both")).toEqual([]);
   });
 
-  it("picks the tightest peer pool per window for Antigravity so used 3p quota is not hidden by 100% Gemini", () => {
+  it("prefers primary Weekly + 5h rings for Antigravity and falls back to named pools when Gemini pool is absent", () => {
     const agyRows = deriveProviderUsageDisplayRows([
       {
         provider: "antigravity",
         updatedAt: "2026-10-02T12:00:00.000Z",
         limits: [
-          { window: "5h", usedPercent: 0, windowDurationMins: 300 },
-          { window: "Weekly", usedPercent: 0, windowDurationMins: 10_080 },
-          { window: "Claude 5h", usedPercent: 75, windowDurationMins: 300 },
-          { window: "Claude Weekly", usedPercent: 40, windowDurationMins: 10_080 },
+          { window: "5h", usedPercent: 32, windowDurationMins: 300 },
+          { window: "Weekly", usedPercent: 13, windowDurationMins: 10_080 },
+          { window: "Claude 5h", usedPercent: 0, windowDurationMins: 300 },
+          { window: "Claude Weekly", usedPercent: 99, windowDurationMins: 10_080 },
         ],
       },
     ]);
@@ -159,23 +159,31 @@ describe("selectRailUsageRows", () => {
         remainingPercent: row.remainingPercent,
       })),
     ).toEqual([
-      { label: "Claude Weekly", remainingPercent: 60 },
-      { label: "Claude 5h", remainingPercent: 25 },
+      { label: "Weekly", remainingPercent: 87 },
+      { label: "5h", remainingPercent: 68 },
     ]);
-    // Equal remaining prefers the default Gemini label.
-    const untouchedAgyRows = deriveProviderUsageDisplayRows([
+
+    const thirdPartyOnlyRows = deriveProviderUsageDisplayRows([
       {
         provider: "antigravity",
         updatedAt: "2026-10-02T12:00:00.000Z",
         limits: [
-          { window: "5h", usedPercent: 0, windowDurationMins: 300 },
-          { window: "Weekly", usedPercent: 0, windowDurationMins: 10_080 },
-          { window: "Claude 5h", usedPercent: 0, windowDurationMins: 300 },
-          { window: "Claude Weekly", usedPercent: 0, windowDurationMins: 10_080 },
+          { window: "Pro", usedPercent: 0 },
+          { window: "Flash", usedPercent: 0 },
+          { window: "Claude 5h", usedPercent: 75, windowDurationMins: 300 },
+          { window: "Claude Weekly", usedPercent: 40, windowDurationMins: 10_080 },
         ],
       },
     ]);
-    expect(labels(untouchedAgyRows, null, "both", "antigravity")).toEqual(["Weekly", "5h"]);
+    expect(
+      selectRailUsageRows(thirdPartyOnlyRows, null, "both", "antigravity").map((row) => ({
+        label: row.label,
+        remainingPercent: row.remainingPercent,
+      })),
+    ).toEqual([
+      { label: "Claude Weekly", remainingPercent: 60 },
+      { label: "Claude 5h", remainingPercent: 25 },
+    ]);
   });
 });
 

@@ -228,6 +228,7 @@ describe("antigravityUsageFetcher", () => {
     });
     const fetchMock = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
       const target = String(url);
+      expect(target).toMatch(/^https:\/\/daily-cloudcode-pa\.googleapis\.com\//u);
       const headers = init?.headers as Record<string, string>;
       expect(headers.Authorization).toBe("Bearer ya29-access");
       // Cloud Code answers consumer accounts with a 403 license error without this agent.
@@ -590,8 +591,12 @@ describe("antigravityUsageFetcher", () => {
       if (isLegacyQuotaUrl(target)) {
         return jsonResponse({
           buckets: [
+            { modelId: "chat_20706", remainingFraction: 1 },
+            { modelId: "chat_23310", remainingFraction: 1 },
+            { modelId: "tab_flash_lite_preview", remainingFraction: 1 },
             { modelId: "gemini-3.1-pro-high", remainingFraction: 0.95 },
             { modelId: "gemini-3-flash-agent", remainingFraction: 0.8 },
+            { modelId: "gpt-oss-120b-medium", remainingFraction: 0.5 },
           ],
         });
       }
@@ -747,6 +752,51 @@ describe("antigravityUsageFetcher", () => {
     });
     expect(second.status).toBe("ok");
     expect(readerCalls).toBe(1);
+  });
+
+  it("falls back from daily-cloudcode-pa to cloudcode-pa when daily returns 404 for an agy token", async () => {
+    const { homeDir } = makeGeminiHome(".gemini/antigravity-cli/antigravity-oauth-token", {
+      token: { access_token: "ya29-access", expiry: new Date(NOW_MS + 3_600_000).toISOString() },
+    });
+    const seenUrls: string[] = [];
+    stubOutboundFetch(async (url) => {
+      const target = String(url);
+      seenUrls.push(target);
+      if (target.startsWith("https://daily-cloudcode-pa.googleapis.com/")) {
+        return jsonResponse({ error: { code: 404 } }, 404);
+      }
+      if (target.startsWith("https://cloudcode-pa.googleapis.com/") && isQuotaSummaryUrl(target)) {
+        return jsonResponse(QUOTA_SUMMARY);
+      }
+      if (
+        target.startsWith("https://cloudcode-pa.googleapis.com/") &&
+        target.includes("loadCodeAssist")
+      ) {
+        return jsonResponse({ paidTier: { name: "Google AI Pro" } });
+      }
+      throw new Error(`unexpected url ${target}`);
+    });
+
+    const snapshot = await antigravityUsageFetcher.fetch({
+      homeDir,
+      env: {},
+      platform: "linux",
+      nowMs: NOW_MS,
+    });
+
+    expect(snapshot.status).toBe("ok");
+    expect(snapshot.planName).toBe("Google AI Pro");
+    expect(snapshot.limits.map((limit) => limit.window)).toEqual([
+      "5h",
+      "Weekly",
+      "Claude 5h",
+      "Claude Weekly",
+    ]);
+    expect(seenUrls).toEqual([
+      "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary",
+      "https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary",
+      "https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist",
+    ]);
   });
 });
 

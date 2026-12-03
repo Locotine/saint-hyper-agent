@@ -35,11 +35,16 @@ import {
 import type { ProviderUsageContext, ProviderUsageFetcher } from "../types";
 
 const SOURCE = "antigravity-cloudcode";
-const LOAD_URL = "https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist";
-const QUOTA_URL = "https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuota";
-const QUOTA_SUMMARY_URL = "https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary";
+// `agy` (Antigravity CLI) talks to daily-cloudcode-pa.googleapis.com, where Gemini 4 / Antigravity
+// 5h + weekly quota pools live. Prod cloudcode-pa omits the Gemini summary group on Antigravity
+// accounts and reports stale 100% fractions; keep it for Gemini CLI tokens and as a 403/404 fallback.
+const DAILY_CLOUD_CODE_ORIGIN = "https://daily-cloudcode-pa.googleapis.com";
+const PROD_CLOUD_CODE_ORIGIN = "https://cloudcode-pa.googleapis.com";
+const CLOUD_CODE_ALLOWED_ORIGINS = [DAILY_CLOUD_CODE_ORIGIN, PROD_CLOUD_CODE_ORIGIN] as const;
+const LOAD_PATH = "/v1internal:loadCodeAssist";
+const QUOTA_PATH = "/v1internal:retrieveUserQuota";
+const QUOTA_SUMMARY_PATH = "/v1internal:retrieveUserQuotaSummary";
 const REFRESH_URL = "https://oauth2.googleapis.com/token";
-const CLOUD_CODE_ORIGIN = new URL(LOAD_URL).origin;
 // Public Gemini CLI installed-app OAuth client (not a Saint-issued secret).
 // Assembled so GitHub push protection does not treat the published CLI client as a leak.
 const GEMINI_OAUTH_CLIENT_ID = [
@@ -410,11 +415,20 @@ function postCloudCode(url: string, accessToken: string, body: unknown) {
   return fetchJson({
     service: "provider-usage-antigravity",
     url,
-    allowedOrigins: [CLOUD_CODE_ORIGIN],
+    allowedOrigins: CLOUD_CODE_ALLOWED_ORIGINS,
     method: "POST",
     headers: googleHeaders(accessToken),
     body,
   });
+}
+
+function cloudCodeOriginForClient(client: GoogleOAuthClientKind): string {
+  return client === "antigravity" ? DAILY_CLOUD_CODE_ORIGIN : PROD_CLOUD_CODE_ORIGIN;
+}
+
+function isInternalQuotaModelId(modelId: string): boolean {
+  const lower = modelId.trim().toLowerCase();
+  return /^chat_\d+$/u.test(lower) || lower.startsWith("tab_");
 }
 
 function googleOAuthClient(
@@ -514,6 +528,7 @@ export function parseAntigravityQuota(input: {
       asString(record.modelId ?? record.model_id) ??
       asString(record.displayName ?? record.display_name) ??
       "Quota";
+    if (isInternalQuotaModelId(modelId)) continue;
     const window = quotaWindowLabel(modelId);
     const resetsAt = isoFromString(record.resetTime ?? record.reset_time);
     if (usedPercent === undefined && !resetsAt) continue;
@@ -666,14 +681,30 @@ export const antigravityUsageFetcher: ProviderUsageFetcher = {
 
     let planName: string | undefined;
     try {
-      const summaryResult = await postCloudCode(QUOTA_SUMMARY_URL, creds.accessToken, {});
+      let origin = cloudCodeOriginForClient(creds.client);
+      let summaryResult = await postCloudCode(
+        `${origin}${QUOTA_SUMMARY_PATH}`,
+        creds.accessToken,
+        {},
+      );
+      if (
+        origin === DAILY_CLOUD_CODE_ORIGIN &&
+        (summaryResult.status === 403 || summaryResult.status === 404)
+      ) {
+        origin = PROD_CLOUD_CODE_ORIGIN;
+        summaryResult = await postCloudCode(
+          `${origin}${QUOTA_SUMMARY_PATH}`,
+          creds.accessToken,
+          {},
+        );
+      }
       const summaryLimits = summaryResult.ok
         ? parseAntigravityQuotaSummary(summaryResult.json)
         : undefined;
       if (summaryLimits) {
         // The plan only labels the card; a failed lookup must not hide quota that already loaded.
         const planResult = await postCloudCode(
-          LOAD_URL,
+          `${origin}${LOAD_PATH}`,
           creds.accessToken,
           LOAD_CODE_ASSIST_BODY,
         ).catch(() => null);
@@ -686,7 +717,7 @@ export const antigravityUsageFetcher: ProviderUsageFetcher = {
           ? asString(asRecord(planResult.json)?.cloudaicompanionProject)
           : undefined;
         if (!hasGeminiPool && assistProjectId) {
-          const quotaResult = await postCloudCode(QUOTA_URL, creds.accessToken, {
+          const quotaResult = await postCloudCode(`${origin}${QUOTA_PATH}`, creds.accessToken, {
             project: assistProjectId,
           }).catch(() => null);
           if (quotaResult?.ok) {
@@ -696,10 +727,13 @@ export const antigravityUsageFetcher: ProviderUsageFetcher = {
               nowMs: ctx.nowMs,
             });
             if (legacySnapshot.limits.length > 0) {
-              mergedLimits = [...legacySnapshot.limits, ...summaryLimits].slice(
-                0,
-                MAX_QUOTA_WINDOWS,
-              );
+              // Always keep summary 5h/Weekly pools inside MAX_QUOTA_WINDOWS so legacy model rows
+              // never slice off the ring windows.
+              const legacyBudget = Math.max(0, MAX_QUOTA_WINDOWS - summaryLimits.length);
+              mergedLimits = [
+                ...legacySnapshot.limits.slice(0, legacyBudget),
+                ...summaryLimits,
+              ].slice(0, MAX_QUOTA_WINDOWS);
             }
           }
         }
@@ -725,7 +759,11 @@ export const antigravityUsageFetcher: ProviderUsageFetcher = {
       }
 
       // Accounts without the summary RPC: per-model Gemini quota, 5-hour windows only.
-      const loadResult = await postCloudCode(LOAD_URL, creds.accessToken, LOAD_CODE_ASSIST_BODY);
+      const loadResult = await postCloudCode(
+        `${origin}${LOAD_PATH}`,
+        creds.accessToken,
+        LOAD_CODE_ASSIST_BODY,
+      );
       if (isAuthFailureStatus(loadResult.status)) {
         return needsAuthSnapshot("antigravity", ctx.nowMs, SOURCE);
       }
@@ -745,7 +783,7 @@ export const antigravityUsageFetcher: ProviderUsageFetcher = {
         ctx.env.GOOGLE_CLOUD_PROJECT?.trim() ??
         ctx.env.GOOGLE_CLOUD_PROJECT_ID?.trim();
       const quotaResult = await postCloudCode(
-        QUOTA_URL,
+        `${origin}${QUOTA_PATH}`,
         creds.accessToken,
         projectId ? { project: projectId } : {},
       );
