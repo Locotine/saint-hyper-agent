@@ -5736,6 +5736,28 @@ export default function Sidebar() {
     );
   }
 
+  // Shared rich hover card for thread/chat rows. Worktree metadata is resolved
+  // once here so pinned and nested rows stay visually and semantically identical.
+  function renderThreadHoverCardPopup(
+    thread: SidebarThreadSummary,
+    hoverAnchorId: string,
+    isActive: boolean,
+  ) {
+    return (
+      <SidebarThreadHoverCardPopup
+        thread={thread}
+        hoverAnchorId={hoverAnchorId}
+        isActive={isActive}
+        hoverProject={projectById.get(thread.projectId) ?? null}
+        pr={prByThreadId.get(thread.id) ?? null}
+        threadStatus={resolveThreadStatusForSidebar(thread)}
+        appSettings={appSettings}
+        serverCwd={serverCwd}
+        onOpenPullRequest={openPrLink}
+      />
+    );
+  }
+
   function renderSnoozedThreadRow(thread: SidebarThreadSummary) {
     return (
       <ActivityThreadRow
@@ -5772,28 +5794,6 @@ export default function Sidebar() {
         renderHoverCard={(anchorId) =>
           renderThreadHoverCardPopup(thread, anchorId, activeSidebarThreadId === thread.id)
         }
-      />
-    );
-  }
-
-  // Shared rich hover card for thread/chat rows. Worktree metadata is resolved
-  // once here so pinned and nested rows stay visually and semantically identical.
-  function renderThreadHoverCardPopup(
-    thread: SidebarThreadSummary,
-    hoverAnchorId: string,
-    isActive: boolean,
-  ) {
-    return (
-      <SidebarThreadHoverCardPopup
-        thread={thread}
-        hoverAnchorId={hoverAnchorId}
-        isActive={isActive}
-        hoverProject={projectById.get(thread.projectId) ?? null}
-        pr={prByThreadId.get(thread.id) ?? null}
-        threadStatus={resolveThreadStatusForSidebar(thread)}
-        appSettings={appSettings}
-        serverCwd={serverCwd}
-        onOpenPullRequest={openPrLink}
       />
     );
   }
