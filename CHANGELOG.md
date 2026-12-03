@@ -1,5 +1,30 @@
 # Changelog
 
+## 1.3.1 — 2026-12-03
+
+**Eliminated high-load bottlenecks across concurrent streaming sessions (Server/SQLite, Web client, and Tauri Rust shell) and refined Antigravity (AGY) quota endpoint resolution and primary Gemini usage rings.**
+
+### Performance
+
+- **Server & SQLite High-Load Scaling (`apps/server/src/`)**:
+  - Replaced the single-slot per-provider text batcher with a multi-key `(threadId, turnId, itemId, streamKind)` batcher and shared earliest-deadline timer fiber (`providerRuntimeEventPump.ts`, `providerRuntimeTextBatch.ts`), cutting interleaved multi-session SQLite writes by ~20× under 12 concurrent streams.
+  - Moved `Schema.decode` and read-model assembly out of `sql.withTransaction` in `ProjectionSnapshotQuery` (`getSnapshot`, `getCommandReadModel`, `getShellSnapshot`), added additive partial indexes in Migration `145_PerformanceIndexes` for `projection_turns` and `provider_runtime_events`, replaced full `getShellSnapshot()` calls in `ProviderRuntimeIngestion` with `listChildThreadIdsByParent`, added `threadIdExistsActive` and a shared single-flight `toShellStreamEvent` cache in `wsRpc.ts`, and removed redundant double-scans/decodes in `projector.ts`.
+  - Bounded Linux `/proc` scans in `hostMetrics.ts` (concurrency 32, reading `cmdline` only for server descendants), single-flighted concurrent Codex auth revalidation reads per home directory (`codexAppServerManager.ts`), upgraded `workspaceEntries` cache to a 32-entry LRU routed through `GitCommandAdmission`, converted `GitStatusBroadcaster` to async cached `realpath` with single-flight `getStatus`/`refreshStatus`, and bounded `ProviderRuntimeEvents` settled-turn retention sweeps to the settled turn's `first_sequence`.
+  - Added per-thread `PubSub` fan-out (`subscribeThreadDomainEvents`) and thread-scoped cursor resume gap counting (`countThreadEventsThrough` + `wsSnapshotLiveStream.countResumeGap`) so busy concurrent threads no longer wake idle thread subscribers or trigger full-snapshot fallback loops.
+- **Web Client Multi-Thread Responsiveness & Memory Caps (`apps/web/src/`)**:
+  - Shared a 3-tier `WeakMap` cache across all mounted `createAccountRateLimitThreadsSelector` callers, decoupled `useThreadErrorToast` and `threadDetailSubscriptionRetention` from streaming `updatedAt` churn, extracted local-only terminal notifications with O(delta) prefix fast paths in `taskCompletion.logic.ts`, stabilized `KeptChatPane` `useLayoutEffect`, and added 100ms throttling/coalescing for remote `hostThreadDetail` streams.
+  - Added multi-thread `thread.activity-appended` batching, single-pass capping in `createThreadActivityAccumulator`, tail-append optimization in `buildNormalizedSlice`, LRU/idle eviction for parked `terminalRuntimeRegistry` instances (12 cap / 15m idle), and bounded LRU + deleted-thread cleanup across `rightDockStore`, `browserStateStore`, `dockExplorerBrowseStore`, `openThreadTabsStore`, `composerDraftStore`, and remote `hostStores`.
+  - Added lazy-mounted Sidebar hover cards (`LazySidebarTooltip` / `LazySidebarPreviewCard`), extracted memoized Sidebar thread rows with per-row terminal/temp subscriptions, and deduplicated/stabilized `useThreadPullRequests` queries while skipping redundant polling for merged PRs and unpaged chat threads.
+- **Desktop Tauri Rust Shell (`apps/desktop-rust/`)**:
+  - Removed unused `window.emit`/`app.emit` and intermediate `serde_json::Value` allocations in single-pass event dispatch (`lib.rs`), deduplicated `desktop:window-state` emissions, and debounced window bounds persistence off the GUI thread with synchronous close/exit flush (`window_state.rs`).
+  - Added LRU eviction (`6` resident tabs) with live URL preservation and fixed the `linux_overlay::RECTS` leak (`browser.rs`), switched SSH `connect_lock` and `CONTROL_MASTER_LOCK` to per-host locks (`remote_ssh.rs`), reused PTY output buffers with parallel `kill_all_sync` teardown (`pty_host.rs`), and hardened `lan_relay.rs` with `TCP_NODELAY`, `SO_KEEPALIVE`, connection caps, and idle timeouts.
+  - Switched Computer Use preview frames from JSON byte arrays over `window.eval()` to binary `tauri::ipc::Channel<InvokeResponseBody::Raw>` with zero-copy `Uint8Array` decoding and single-parse fan-out (`cua_host.rs`, `preloadBridge.ts`).
+
+### Fixed
+
+- **Antigravity (AGY) Quota Endpoint & Primary Gemini Rail Ring (`apps/server/src/providerUsage/providers/antigravity.ts`, `apps/web/src/components/AppRailUsage.logic.ts`)**:
+  - Routed Antigravity CLI (`agy`) quota requests to `daily-cloudcode-pa.googleapis.com` with 403/404 fallback to `cloudcode-pa.googleapis.com` so Gemini 4 / Antigravity 5h and Weekly quota pools stay accurate, and prioritized the primary Gemini `Weekly` + `5h` pool in rail usage rings with fallback to named third-party pools only when absent.
+
 ## 1.3.0 — 2026-12-02
 
 **Added live Context Monitor for every thread and nested subagent session, fixed Antigravity (AGY) token rings stuck at 100%, eliminated chat streaming/rendering lag across web and server, and removed Aegis while keeping Cyber Security self-contained.**

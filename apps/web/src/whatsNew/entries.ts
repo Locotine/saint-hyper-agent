@@ -22,6 +22,28 @@ import type { WhatsNewEntry } from "./logic";
 
 export const WHATS_NEW_ENTRIES: readonly WhatsNewEntry[] = [
   {
+    version: "1.3.1",
+    date: "Dec 3",
+    features: [
+      {
+        id: "high-load-multi-session-performance",
+        title: "Smooth multi-session performance across Server, Web, and Desktop",
+        description:
+          "Running many concurrent agent threads stays fast and lean: multi-session text batching cuts database writes, per-thread live streams prevent reconnect resnapshots, and LRU memory caps keep long sessions lightweight.",
+        details:
+          "Added multi-key `(threadId, turnId, itemId, streamKind)` runtime text batching, out-of-transaction snapshot decoding with Migration `145_PerformanceIndexes`, per-thread `PubSub` and thread-scoped cursor resume, shared `WeakMap` rate-limit selectors, lazy-mounted Sidebar hover cards with memoized rows, LRU eviction for parked terminals, dock/browser stores, and native child WebViews, per-host SSH locks, and binary Tauri `Channel` streaming for Computer Use preview frames.",
+      },
+      {
+        id: "antigravity-daily-quota-and-gemini-ring",
+        title: "Accurate Antigravity daily quota and primary Gemini rail rings",
+        description:
+          "Antigravity (`agy`) quota rings now read live 5h and Weekly Gemini pools directly and keep the primary Gemini rings aligned with Claude's dual-window layout.",
+        details:
+          "Routed `agy` OAuth quota queries to `daily-cloudcode-pa.googleapis.com` with 403/404 fallback to `cloudcode-pa.googleapis.com` in `antigravity.ts`, and updated `selectRailUsageRows` in `AppRailUsage.logic.ts` to prefer the primary Gemini `Weekly` + `5h` pool before falling back to third-party pools.",
+      },
+    ],
+  },
+  {
     version: "1.3.0",
     date: "Dec 2",
     features: [
