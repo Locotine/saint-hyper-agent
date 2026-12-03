@@ -9,9 +9,13 @@ import { createTerminalImeGuard } from "./terminalImeGuard";
 function makeGuard() {
   let clock = 1_000;
   const committed: string[] = [];
+  let textareaResets = 0;
   const pendingTimers: Array<{ fn: () => void; cancelled: boolean }> = [];
   const guard = createTerminalImeGuard({
     onCommit: (data) => committed.push(data),
+    resetTextarea: () => {
+      textareaResets += 1;
+    },
     now: () => clock,
     schedule: (fn) => {
       const entry = { fn, cancelled: false };
@@ -29,7 +33,7 @@ function makeGuard() {
       if (!entry.cancelled) entry.fn();
     }
   };
-  return { guard, committed, advance, flushTimers };
+  return { guard, committed, advance, flushTimers, textareaResets: () => textareaResets };
 }
 
 describe("createTerminalImeGuard", () => {
@@ -117,5 +121,85 @@ describe("createTerminalImeGuard", () => {
     guard.handleCompositionEnd("");
     expect(committed).toEqual([]);
     expect(guard.isComposing()).toBe(false);
+  });
+
+  it("sends Uinput-mode replacement text itself, after the IME Backspace, without xterm diffing", () => {
+    const { guard, committed } = makeGuard();
+    const sent: string[] = [];
+    // fcitx5-lotus Uinput (Smooth): "a" then "s" -> fake Backspace via uinput, then commit "á".
+    // xterm sends the Backspace keydown as DEL through onData.
+    const del = guard.filterOnData("\u007f");
+    if (del !== null) sent.push(del);
+    // keydown 229 passes through the guard (the runtime keeps xterm from diffing the textarea).
+    expect(guard.shouldSuppressKeyDown({ key: "Process", keyCode: 229 })).toBe(false);
+    expect(guard.handleInputEvent({ inputType: "insertText", data: "á" })).toBe("handled");
+    sent.push(...committed);
+    expect(sent).toEqual(["\u007f", "á"]);
+  });
+
+  it("handles every Uinput commit even when the same text repeats (no textarea diff)", () => {
+    const { guard, committed } = makeGuard();
+    for (const data of ["t", "i", "ế", "n", "g", " ", "v", "i", "ệ", "t"]) {
+      expect(guard.handleInputEvent({ inputType: "insertText", data })).toBe("handled");
+    }
+    expect(committed.join("")).toBe("tiếng việt");
+  });
+
+  it("composes decomposed IME commits (NFC) so one Backspace removes one letter", () => {
+    const { guard, committed } = makeGuard();
+    // "ệ" as e + combining circumflex + combining dot below.
+    expect(guard.handleInputEvent({ inputType: "insertText", data: "e\u0302\u0323" })).toBe(
+      "handled",
+    );
+    guard.handleCompositionStart();
+    guard.handleCompositionEnd("Vie\u0323\u0302t");
+    expect(committed).toEqual(["ệ", "Việt"]);
+  });
+
+  it("sends a Backspace for IME delete-surrounding outside a composition", () => {
+    const { guard, committed } = makeGuard();
+    expect(guard.handleInputEvent({ inputType: "deleteContentBackward" })).toBe("handled");
+    expect(committed).toEqual(["\u007f"]);
+  });
+
+  it("leaves preedit input to xterm's composition tracking", () => {
+    const { guard, committed } = makeGuard();
+    guard.handleCompositionStart();
+    expect(guard.handleInputEvent({ inputType: "insertText", data: "v" })).toBe("suppress");
+    expect(guard.handleInputEvent({ inputType: "insertReplacementText", data: "việ" })).toBe(
+      "pass",
+    );
+    expect(guard.handleInputEvent({ inputType: "deleteContentBackward" })).toBe("pass");
+    expect(committed).toEqual([]);
+  });
+
+  it("does not send a word twice when a new composition starts right after a commit", () => {
+    const { guard, committed, flushTimers, textareaResets } = makeGuard();
+
+    guard.handleCompositionStart();
+    guard.handleCompositionEnd("tiếng");
+    // The next preedit starts within the same keystroke, before xterm's delayed flush runs.
+    guard.handleCompositionStart();
+    // xterm's flush now sends substring(start, newStart) == the previous commit: drop it.
+    expect(guard.filterOnData("tiếng")).toBeNull();
+    // The textarea is not emptied while the new composition is active.
+    flushTimers();
+    expect(textareaResets()).toBe(0);
+
+    guard.handleCompositionEnd("việt");
+    flushTimers();
+    expect(committed).toEqual(["tiếng", "việt"]);
+    expect(textareaResets()).toBe(1);
+  });
+
+  it("drops the WebKit duplicate insertText after a commit without sending it again", () => {
+    const { guard, committed, advance } = makeGuard();
+    guard.handleCompositionStart();
+    guard.handleCompositionEnd("được");
+    advance(5);
+    expect(guard.handleInputEvent({ inputType: "insertText", data: "được" })).toBe("suppress");
+    advance(100);
+    expect(guard.handleInputEvent({ inputType: "insertText", data: "được" })).toBe("handled");
+    expect(committed).toEqual(["được", "được"]);
   });
 });

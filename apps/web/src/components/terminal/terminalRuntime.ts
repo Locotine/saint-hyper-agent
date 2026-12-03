@@ -60,6 +60,7 @@ import type {
 } from "./terminalRuntimeTypes";
 import { waitForTerminalFontReady } from "./terminalFontSettle";
 import { attachTerminalImeGuard } from "./terminalImeGuard";
+import { createTerminalInputQueue } from "./terminalInputQueue";
 import { observeTerminalWriteParsed } from "./terminalPerformance";
 
 const ENABLE_TERMINAL_WEBGL = true;
@@ -731,20 +732,6 @@ function clearAttachDisposables(entry: TerminalRuntimeEntry): void {
   entry.resizeObserver = null;
 }
 
-async function sendTerminalInput(
-  entry: TerminalRuntimeEntry,
-  data: string,
-  fallbackError: string,
-): Promise<void> {
-  const api = terminalApiFor(entry);
-  if (!api) return;
-  try {
-    await api.terminal.write({ threadId: entry.threadId, terminalId: entry.terminalId, data });
-  } catch (error) {
-    writeSystemMessage(entry.terminal, describeErrorMessage(error, fallbackError));
-  }
-}
-
 function reconcileTerminalSnapshot(entry: TerminalRuntimeEntry): void {
   if (entry.disposed || !entry.opened || entry.hasHandledExit) return;
   const api = terminalApiFor(entry);
@@ -1018,6 +1005,25 @@ export function createRuntimeEntry(config: TerminalRuntimeConfig): TerminalRunti
 
   bindHostTransportSubscriptions(entry);
 
+  // One ordered stream of keystrokes per terminal: an IME Backspace must reach the PTY before the
+  // replacement text that follows it.
+  const inputQueue = createTerminalInputQueue({
+    write: async (data) => {
+      const api = terminalApiFor(entry);
+      if (!api) return;
+      await api.terminal.write({ threadId: entry.threadId, terminalId: entry.terminalId, data });
+    },
+    onError: (error, fallbackError) => {
+      writeSystemMessage(terminal, describeErrorMessage(error, fallbackError));
+    },
+  });
+  entry.persistentDisposables.push(() => {
+    inputQueue.dispose();
+  });
+  const sendTerminalInput = (data: string, fallbackError: string) => {
+    inputQueue.enqueue(data, fallbackError);
+  };
+
   const submitTerminalData = (data: string) => {
     if (data.length === 0) return;
     const nextIdentityState = consumeTerminalIdentityInput(entry.titleInputBuffer, data);
@@ -1033,13 +1039,7 @@ export function createRuntimeEntry(config: TerminalRuntimeConfig): TerminalRunti
     if (data.includes("\r") || data.includes("\n")) {
       entry.pendingInputWorkspaceNotify = true;
     }
-    const api = terminalApiFor(entry);
-    if (!api) return;
-    void api.terminal
-      .write({ threadId: entry.threadId, terminalId: entry.terminalId, data })
-      .catch((error) =>
-        writeSystemMessage(terminal, describeErrorMessage(error, "Terminal write failed")),
-      );
+    inputQueue.enqueue(data, "Terminal write failed");
   };
 
   const imeGuard = attachTerminalImeGuard(wrapper, submitTerminalData);
@@ -1050,14 +1050,20 @@ export function createRuntimeEntry(config: TerminalRuntimeConfig): TerminalRunti
   terminal.attachCustomKeyEventHandler((event) => {
     // Yield all keys to the active IME composition so custom terminal shortcuts never hijack
     // preedit keys (e.g. fcitx5-lotus Preedit mode on Linux WebKitGTK).
-    if (event.isComposing || event.keyCode === 229 || imeGuard.isComposing()) {
+    if (event.isComposing || imeGuard.isComposing()) {
       return true;
+    }
+    // A 229 keydown outside a composition means the IME inserts text directly (fcitx5-lotus
+    // Uinput modes, number/punctuation keys). The IME guard sends that text from its `input`
+    // event, so keep xterm from diffing its helper textarea and sending it a second time.
+    if (event.keyCode === 229) {
+      return event.type !== "keydown";
     }
 
     if (event.type === "keydown" && event.key === "\u00a0" && !event.metaKey && !event.ctrlKey) {
       event.preventDefault();
       event.stopPropagation();
-      void sendTerminalInput(entry, " ", "Failed to write space");
+      sendTerminalInput(" ", "Failed to write space");
       return false;
     }
 
@@ -1071,7 +1077,7 @@ export function createRuntimeEntry(config: TerminalRuntimeConfig): TerminalRunti
     ) {
       event.preventDefault();
       event.stopPropagation();
-      void sendTerminalInput(entry, "\n", "Failed to insert newline");
+      sendTerminalInput("\n", "Failed to insert newline");
       return false;
     }
 
@@ -1089,14 +1095,14 @@ export function createRuntimeEntry(config: TerminalRuntimeConfig): TerminalRunti
     if (navigationData !== null) {
       event.preventDefault();
       event.stopPropagation();
-      void sendTerminalInput(entry, navigationData, "Failed to move cursor");
+      sendTerminalInput(navigationData, "Failed to move cursor");
       return false;
     }
 
     if (!isTerminalClearShortcut(event)) return true;
     event.preventDefault();
     event.stopPropagation();
-    void sendTerminalInput(entry, "\u000c", "Failed to clear terminal");
+    sendTerminalInput("\u000c", "Failed to clear terminal");
     return false;
   });
 

@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.3.2 — 2026-12-03
+
+**Fixed Vietnamese typing with fcitx5-lotus in the integrated terminal on Linux and made SSH remote reconnects immune to forwards declared in the user's `~/.ssh/config`.**
+
+### Fixed
+
+- **Terminal IME input with fcitx5-lotus Uinput modes (`apps/web/src/components/terminal/`)**:
+  - Text an IME inserts outside a composition (Lotus Uinput Smooth/Super Smooth, number and punctuation keys) is now sent by Saint from the `input` event, and xterm's hidden helper textarea is emptied right after, so xterm's textarea diffing can no longer resend or mangle accumulated old text (`terminalImeGuard.ts`). Keydown 229 outside a composition no longer triggers xterm's diff path (`terminalRuntime.ts`).
+  - A word is no longer sent twice when one composition ends and the next starts within the same keystroke; IME commits are NFC-composed so one Backspace removes one letter (`terminalInputNormalization.ts`); IME delete-surrounding outside a composition sends a single DEL.
+  - Terminal keystrokes are written to the PTY through one ordered queue per terminal that coalesces input typed while a write is in flight (`terminalInputQueue.ts`), so an IME Backspace always reaches the PTY before its replacement text.
+  - Added an opt-in event trace (`localStorage["saint.debug.terminalIme"] = "1"`) for diagnosing IME input.
+- **SSH reconnect ignores user ssh_config forwards (`apps/desktop-rust/src/remote_ssh.rs`)**:
+  - Control requests (`-O check/exit/forward/cancel`) now run with `-F /dev/null` and the master's literal resolved `ControlPath`, so `RemoteForward`/`LocalForward` entries in `~/.ssh/config` are no longer sent with Saint's port forwards. A busy `RemoteForward` port no longer fails "could not forward port" and reconnect loops.
+  - The Unix fallback tunnel now uses a private ControlMaster with `ClearAllForwardings=yes` and adds its forward by control request; on Windows the plain tunnel adds `ExitOnForwardFailure=no`. A forward failure naming a port Saint did not request is logged once as a config-forward conflict.
+
 ## 1.3.1 — 2026-12-03
 
 **Eliminated high-load bottlenecks across concurrent streaming sessions (Server/SQLite, Web client, and Tauri Rust shell) and refined Antigravity (AGY) quota endpoint resolution and primary Gemini usage rings.**

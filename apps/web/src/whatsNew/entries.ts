@@ -22,6 +22,28 @@ import type { WhatsNewEntry } from "./logic";
 
 export const WHATS_NEW_ENTRIES: readonly WhatsNewEntry[] = [
   {
+    version: "1.3.2",
+    date: "Dec 3",
+    features: [
+      {
+        id: "terminal-lotus-uinput-typing",
+        title: "Reliable Vietnamese typing in the terminal with Lotus",
+        description:
+          "Typing Vietnamese with fcitx5-lotus in the terminal no longer doubles or scrambles letters, including in Uinput (Smooth) mode.",
+        details:
+          "The terminal now sends IME text directly from the `input` event and empties xterm's hidden textarea, composes IME commits to NFC, and writes keystrokes through one ordered queue per terminal so an IME Backspace always reaches the shell before its replacement text.",
+      },
+      {
+        id: "ssh-reconnect-ignores-config-forwards",
+        title: "SSH reconnect works regardless of your ssh_config forwards",
+        description:
+          "Remote hosts reconnect even when `~/.ssh/config` declares a `RemoteForward` or `LocalForward` whose port is busy.",
+        details:
+          "Saint's shared-connection control requests now run with `-F /dev/null` and a resolved `ControlPath`, and the fallback tunnel uses a private ControlMaster with `ClearAllForwardings=yes`, so forwards from your ssh config are never sent with Saint's own port forwards.",
+      },
+    ],
+  },
+  {
     version: "1.3.1",
     date: "Dec 3",
     features: [
