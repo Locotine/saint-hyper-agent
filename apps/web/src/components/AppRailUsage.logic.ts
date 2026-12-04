@@ -130,6 +130,21 @@ function pickAntigravityWindowRow(
 }
 
 /**
+ * The account-wide `Weekly` or `5h` row for a provider. Codex/Claude match the exact label
+ * (named model sublimits can share the window's duration); Antigravity prefers its primary
+ * Gemini pool and falls back to the most constrained named pool (`Claude Weekly` / `Claude 5h`).
+ */
+export function pickUsageWindowRow(
+  rows: ReadonlyArray<ProviderUsageDisplayRow>,
+  window: "Weekly" | "5h",
+  provider?: ProviderKind,
+): ProviderUsageDisplayRow | undefined {
+  return provider === "antigravity"
+    ? pickAntigravityWindowRow(rows, window)
+    : rows.find((row) => row.label === window);
+}
+
+/**
  * The rows a rail ring draws, outermost first. Named model/pool sublimits can share the
  * account windows' durations, so account-wide providers (Codex/Claude) pick by exact label.
  * Antigravity prefers its primary Gemini `Weekly` + `5h` pool (matching Claude's two rings)
@@ -144,14 +159,8 @@ export function selectRailUsageRows(
   window: RailUsageWindow,
   provider?: ProviderKind,
 ): ReadonlyArray<ProviderUsageDisplayRow> {
-  const weekly =
-    provider === "antigravity"
-      ? pickAntigravityWindowRow(rows, "Weekly")
-      : rows.find((row) => row.label === "Weekly");
-  const fiveHour =
-    provider === "antigravity"
-      ? pickAntigravityWindowRow(rows, "5h")
-      : rows.find((row) => row.label === "5h");
+  const weekly = pickUsageWindowRow(rows, "Weekly", provider);
+  const fiveHour = pickUsageWindowRow(rows, "5h", provider);
   const preferred =
     window === "both"
       ? [weekly, fiveHour]

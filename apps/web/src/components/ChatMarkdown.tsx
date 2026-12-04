@@ -180,6 +180,11 @@ interface ChatMarkdownProps {
    * (skills, mentions, agents, bare links) render as the shared chips.
    */
   variant?: "assistant" | "user";
+  /**
+   * Assistant variant only: keep single newlines as line breaks (remark-breaks), for
+   * plain-text command output that markdown would otherwise collapse into one paragraph.
+   */
+  preserveLineBreaks?: boolean | undefined;
   /** Mention metadata for chip icon resolution; only used by the user variant. */
   mentionReferences?: ReadonlyArray<ProviderMentionReference> | undefined;
   /**
@@ -1695,6 +1700,7 @@ function ChatMarkdown({
   onTaskToggle,
   knownAbsoluteFilePaths: knownAbsoluteFilePathsProp,
   variant: variantProp,
+  preserveLineBreaks: preserveLineBreaksProp,
   mentionReferences,
   terminalContexts,
   onOpenThread,
@@ -1709,6 +1715,7 @@ function ChatMarkdown({
   const directionMode = directionModeProp ?? "off";
   const usesAutomaticBlockDirection = directionMode === "auto-blocks";
   const parseHtml = parseHtmlProp ?? false;
+  const preserveLineBreaks = preserveLineBreaksProp ?? false;
   const findQuery = findQueryProp ?? "";
   const findActiveRange = findActiveRangeProp ?? null;
   const { resolvedTheme } = useTheme();
@@ -1783,10 +1790,11 @@ function ChatMarkdown({
     }
     const base: MarkdownRemarkPlugins = [
       ...MARKDOWN_REMARK_PLUGINS,
+      ...(preserveLineBreaks ? [remarkBreaks] : []),
       [remarkWikiLinks, { root: wikiLinkRoot ?? cwd }],
     ];
     return hasFindQuery ? [...base, remarkFindableText] : base;
-  }, [composerChipsRemarkPlugin, hasFindQuery, wikiLinkRoot, cwd]);
+  }, [composerChipsRemarkPlugin, hasFindQuery, preserveLineBreaks, wikiLinkRoot, cwd]);
   const rehypePlugins = useMemo<MarkdownRehypePlugins>(() => {
     // Raw HTML is only enabled for authored local-file previews. Sanitize
     // immediately after parsing so scripts, event handlers, and unsafe URL

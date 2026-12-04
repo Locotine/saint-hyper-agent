@@ -407,7 +407,7 @@ export function heatmapIntensity(count: number, sortedActiveCounts: readonly num
   return Math.min(HEATMAP_LEVELS, Math.max(1, level));
 }
 
-function percent1(part: number, total: number): number {
+export function percent1(part: number, total: number): number {
   return total > 0 ? Math.round((part / total) * 1000) / 10 : 0;
 }
 

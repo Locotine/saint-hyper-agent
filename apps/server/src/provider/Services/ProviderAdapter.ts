@@ -15,6 +15,7 @@ import type {
   ProviderForkThreadInput,
   ProviderForkThreadResult,
   ProviderGetContextUsageResult,
+  ProviderGetMcpStatusResult,
   ProviderKind,
   ProviderListAgentsInput,
   ProviderListAgentsResult,
@@ -344,6 +345,12 @@ export interface ProviderAdapterShape<TError> {
   readonly getContextUsage?: (
     threadId: ThreadId,
   ) => Effect.Effect<ProviderGetContextUsageResult, TError>;
+
+  /**
+   * Read MCP server status for a running session when supported. Providers
+   * without live MCP state report the servers Saint configured for the session.
+   */
+  readonly getMcpStatus?: (threadId: ThreadId) => Effect.Effect<ProviderGetMcpStatusResult, TError>;
 
   /** Queue native Claude compaction; terminal events report whether it actually compacted. */
   readonly startClaudeCompaction?: (input: {

@@ -567,6 +567,13 @@ retained as a fallback).
   and resumes them natively via `session/resume`. Import is text-only (images and tool calls stay
   out of scope) and starts a new user message on distinct replayed `messageId`s or assistant
   activity.
+- **App-handled slash commands**: `agy acp` sends `/usage`, `/quota`, `/credits`, `/context`,
+  `/mcp`, `/model`, `/config` and `/help` to the model as chat, so Saint answers them in the app.
+  Each result is a card in the transcript, built from live quota, the thread's context window,
+  the MCP servers Saint passed into the session, and Saint's own count of its Antigravity threads.
+  The card is stored as a `saint.slash-command.result` thread activity, so it survives reload. If
+  one of these commands reaches the server another way (CLI, MCP, queued turn), the adapter
+  refuses it instead of forwarding it to the model.
 
 ### Claude Artifacts, `/design` and `/slides`
 

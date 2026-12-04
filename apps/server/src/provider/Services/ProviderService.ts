@@ -18,6 +18,8 @@ import type {
   ProviderForkThreadResult,
   ProviderGetContextUsageInput,
   ProviderGetContextUsageResult,
+  ProviderGetMcpStatusInput,
+  ProviderGetMcpStatusResult,
   ProviderInterruptTurnInput,
   ProviderKind,
   ModelSelection,
@@ -350,6 +352,13 @@ export interface ProviderServiceShape {
   readonly getContextUsage?: (
     input: ProviderGetContextUsageInput,
   ) => Effect.Effect<ProviderGetContextUsageResult, ProviderServiceError>;
+
+  /**
+   * Inspect MCP server status for an active session without spawning one.
+   */
+  readonly getMcpStatus?: (
+    input: ProviderGetMcpStatusInput,
+  ) => Effect.Effect<ProviderGetMcpStatusResult, ProviderServiceError>;
 
   /**
    * Stop provider event producers, drain the lossless fan-out while subscribers

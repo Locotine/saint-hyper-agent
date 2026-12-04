@@ -313,6 +313,8 @@ import {
   ProviderCompactThreadInput,
   ProviderGetContextUsageInput,
   ProviderGetContextUsageResult,
+  ProviderGetMcpStatusInput,
+  ProviderGetMcpStatusResult,
 } from "./provider";
 import {
   ProviderGetComposerCapabilitiesInput,
@@ -433,6 +435,8 @@ import {
   StatsGetProfileTokenStatsResult,
   StatsGetRecapInput,
   StatsGetRecapResult,
+  ProviderContributions,
+  StatsGetProviderContributionsInput,
 } from "./stats";
 import { WS_METHODS } from "./ws";
 import {
@@ -1749,6 +1753,15 @@ export const WsStatsGetRecapRpc = Rpc.make(WS_METHODS.statsGetRecap, {
   error: WsRpcError,
 });
 
+export const WsStatsGetProviderContributionsRpc = Rpc.make(
+  WS_METHODS.statsGetProviderContributions,
+  {
+    payload: StatsGetProviderContributionsInput,
+    success: ProviderContributions,
+    error: WsRpcError,
+  },
+);
+
 export const WsServerGetDiagnosticsRpc = Rpc.make(WS_METHODS.serverGetDiagnostics, {
   payload: Schema.Struct({}),
   success: ServerDiagnosticsResult,
@@ -1856,6 +1869,12 @@ export const WsProviderCompactThreadRpc = Rpc.make(WS_METHODS.providerCompactThr
 export const WsProviderGetContextUsageRpc = Rpc.make(WS_METHODS.providerGetContextUsage, {
   payload: ProviderGetContextUsageInput,
   success: ProviderGetContextUsageResult,
+  error: WsRpcError,
+});
+
+export const WsProviderGetMcpStatusRpc = Rpc.make(WS_METHODS.providerGetMcpStatus, {
+  payload: ProviderGetMcpStatusInput,
+  success: ProviderGetMcpStatusResult,
   error: WsRpcError,
 });
 
@@ -2324,6 +2343,7 @@ export const WsFeatureRpcGroup = RpcGroup.make(
   WsStatsGetProfileStatsRpc,
   WsStatsGetProfileTokenStatsRpc,
   WsStatsGetRecapRpc,
+  WsStatsGetProviderContributionsRpc,
   WsServerGetDiagnosticsRpc,
   WsServerReadThreadDiagnosticsRpc,
   WsServerPrewarmVoiceRpc,
@@ -2340,6 +2360,7 @@ export const WsFeatureRpcGroup = RpcGroup.make(
   WsProviderGetComposerCapabilitiesRpc,
   WsProviderCompactThreadRpc,
   WsProviderGetContextUsageRpc,
+  WsProviderGetMcpStatusRpc,
   WsProviderListCommandsRpc,
   WsProviderListSkillsRpc,
   WsProviderListSkillsCatalogRpc,

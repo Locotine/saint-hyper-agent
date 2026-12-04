@@ -54,6 +54,11 @@ import {
 } from "./lib/fastModeState";
 import { stripProposedPlanBlocksFromText } from "./proposedPlan";
 import { INLINE_VISUALS_ON } from "./betaFeatures";
+import {
+  APP_SLASH_COMMAND_RESULT_ACTIVITY_KIND,
+  decodeAppSlashCommandResult,
+  type AppSlashCommandResult,
+} from "./lib/appSlashCommandResult";
 
 import type { ChatMessage, ProposedPlan } from "./types";
 
@@ -163,6 +168,8 @@ export interface WorkLogEntry {
   // it as the subagent card (see SubagentRunCard.logic.ts).
   subagentRun?: WorkLogSubagentRun;
   automation?: WorkLogAutomation;
+  // A slash command Saint answered in the app (never sent to the model); renders as its card.
+  slashCommandResult?: AppSlashCommandResult;
   saintThreadCreation?: WorkLogSaintThreadCreation;
   // Deterministic coordinator-monitor rows (worker settled / stuck /
   // batch roll-up) render as compact centered pills in the coordinator
@@ -1235,6 +1242,11 @@ function shouldKeepActivityForWorkLog(
     return true;
   }
 
+  // App-handled slash command results are thread-scoped like automation milestones.
+  if (activity.kind === APP_SLASH_COMMAND_RESULT_ACTIVITY_KIND) {
+    return true;
+  }
+
   // The native subagent cap notice can be budgeted outside any visible turn;
   // it is the only sign that more subagents ran than the thread shows.
   if (activity.kind === "subagent.materialization.capped") {
@@ -1948,6 +1960,12 @@ function toDerivedWorkLogEntry(activity: OrchestrationThreadActivity): DerivedWo
     const automation = extractWorkLogAutomation(payload);
     if (automation) {
       entry.automation = automation;
+    }
+  }
+  if (activity.kind === APP_SLASH_COMMAND_RESULT_ACTIVITY_KIND) {
+    const result = decodeAppSlashCommandResult(activity.payload);
+    if (result) {
+      entry.slashCommandResult = result;
     }
   }
   if (activity.kind === INLINE_VISUAL_ACTIVITY_KIND && INLINE_VISUALS_ON) {

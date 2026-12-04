@@ -17,6 +17,7 @@ import type {
   AgentDefinition,
   HookInput,
   HookJSONOutput,
+  McpServerStatus,
   Options as ClaudeQueryOptions,
   ModelInfo,
   PermissionMode,
@@ -151,6 +152,7 @@ import {
   formatClaudeContextUsageResult,
   snapshotFromClaudeContextUsage,
 } from "../claudeTokenUsage.ts";
+import { formatClaudeMcpStatusResult } from "../claudeMcpStatus.ts";
 import {
   applyClaudeTaskToolResult,
   claudeTrackedTasksPayload,
@@ -667,6 +669,9 @@ interface ClaudeQueryRuntime extends AsyncIterable<SDKMessage> {
   readonly getContextUsage: (options?: {
     readonly detail?: "summary" | "full";
   }) => Promise<SDKControlGetContextUsageResponse>;
+  // Optional so older SDK builds and test doubles without MCP status still
+  // satisfy the runtime; callers report a non-live result when it is absent.
+  readonly mcpServerStatus?: () => Promise<McpServerStatus[]>;
   readonly supportedCommands: () => Promise<SlashCommand[]>;
   readonly supportedModels: () => Promise<ModelInfo[]>;
   readonly supportedAgents: () => Promise<AgentInfo[]>;
@@ -1613,6 +1618,7 @@ const CLAUDE_SETTING_SOURCES = [
   "local",
 ] as const satisfies ReadonlyArray<SettingSource>;
 const CLAUDE_CONTEXT_USAGE_TIMEOUT_MS = 1_000;
+const CLAUDE_MCP_STATUS_TIMEOUT_MS = 2_000;
 // The SDK's interrupt resolves only once the CLI acknowledges it; a wedged CLI
 // would otherwise stall the caller (and the provider command reactor) forever.
 const CLAUDE_INTERRUPT_TIMEOUT = Duration.seconds(10);
@@ -3269,6 +3275,30 @@ function makeClaudeAdapter(options?: ClaudeAdapterLiveOptions) {
           };
         }
         return formatClaudeContextUsageResult(usage);
+      });
+
+    const getMcpStatus: NonNullable<ClaudeAdapterShape["getMcpStatus"]> = (threadId) =>
+      Effect.gen(function* () {
+        const notLive = { supported: true, live: false, servers: [] };
+        const context = sessions.get(threadId);
+        const readStatus = context?.query.mcpServerStatus?.bind(context.query);
+        if (!context || context.stopped || !readStatus) {
+          return notLive;
+        }
+        // A slow or failed control request must not fail the session; the caller
+        // gets a non-live result and can retry.
+        const statuses = yield* Effect.tryPromise({
+          try: () => readStatus(),
+          catch: (cause) => toError(cause, "Failed to read Claude MCP server status."),
+        }).pipe(
+          Effect.timeoutOption(CLAUDE_MCP_STATUS_TIMEOUT_MS),
+          Effect.map(Option.getOrUndefined),
+          Effect.catch(() => Effect.succeed(undefined)),
+        );
+        if (!statuses || !Array.isArray(statuses)) {
+          return notLive;
+        }
+        return formatClaudeMcpStatusResult(statuses);
       });
 
     const emitClaudeCacheObservation = (context: ClaudeSessionContext): Effect.Effect<void> =>
@@ -9347,6 +9377,7 @@ function makeClaudeAdapter(options?: ClaudeAdapterLiveOptions) {
       prepareSessionReplacement,
       getClaudeCacheObservation,
       getContextUsage,
+      getMcpStatus,
       startClaudeCompaction,
       cancelClaudeCompactionDiscovery,
       sendTurn,

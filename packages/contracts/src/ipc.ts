@@ -407,6 +407,8 @@ import type {
   ProviderCompactThreadInput,
   ProviderGetContextUsageInput,
   ProviderGetContextUsageResult,
+  ProviderGetMcpStatusInput,
+  ProviderGetMcpStatusResult,
 } from "./provider";
 import type {
   StatsGetProfileStatsInput,
@@ -415,6 +417,8 @@ import type {
   StatsGetProfileTokenStatsResult,
   StatsGetRecapInput,
   StatsGetRecapResult,
+  ProviderContributions,
+  StatsGetProviderContributionsInput,
 } from "./stats";
 import type { BrowserAnnotationMethods } from "./browserAnnotations";
 import type * as FlowContracts from "./flow";
@@ -1687,6 +1691,9 @@ export interface NativeApi {
       input: StatsGetProfileTokenStatsInput,
     ) => Promise<StatsGetProfileTokenStatsResult>;
     getRecap: (input: StatsGetRecapInput) => Promise<StatsGetRecapResult>;
+    getProviderContributions: (
+      input: StatsGetProviderContributionsInput,
+    ) => Promise<ProviderContributions>;
   };
   provider: {
     getComposerCapabilities: (
@@ -1696,6 +1703,7 @@ export interface NativeApi {
     getContextUsage: (
       input: ProviderGetContextUsageInput,
     ) => Promise<ProviderGetContextUsageResult>;
+    getMcpStatus: (input: ProviderGetMcpStatusInput) => Promise<ProviderGetMcpStatusResult>;
     listCommands: (input: ProviderListCommandsInput) => Promise<ProviderListCommandsResult>;
     listSkills: (input: ProviderListSkillsInput) => Promise<ProviderListSkillsResult>;
     listSkillsCatalog: (input: ProviderSkillsCatalogInput) => Promise<ProviderSkillsCatalogResult>;

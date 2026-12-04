@@ -67,6 +67,7 @@ import { SubagentRunCard } from "./SubagentRunCard";
 import { ConnectedComputerSetupRequiredCard } from "./ComputerSetupRequiredCard";
 import { ComputerControlDeniedCard } from "./ComputerControlDeniedCard";
 import ChatMarkdown from "../ChatMarkdown";
+import { AppSlashCommandResultCard } from "./commandOutput/CommandOutputCard";
 import { DiffStatLabel } from "./DiffStatLabel";
 import { type ExpandedImagePreview } from "./ExpandedImagePreview";
 import { LinkChipIcon } from "../LinkChipIcon";
@@ -768,6 +769,15 @@ export const TimelineWorkEntryRow = memo(function TimelineWorkEntryRow(props: {
   // A turn's subagents fold into one entry that renders as the subagent card.
   if (workEntry.subagentRun) {
     return <SubagentRunCard workEntry={workEntry} />;
+  }
+
+  // A slash command Saint answered in the app renders as its result card.
+  if (workEntry.slashCommandResult) {
+    return (
+      <div className={cn(compact ? "py-0.5" : "py-1")}>
+        <AppSlashCommandResultCard result={workEntry.slashCommandResult} />
+      </div>
+    );
   }
 
   // A created-automation row renders as its own card instead of a tool-call line.

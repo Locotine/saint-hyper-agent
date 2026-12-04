@@ -36,13 +36,13 @@ import {
   selectRailUsageRows,
   toggleRailUsageAccount,
   type RailUsageAccount,
-  type RailUsageRingTone,
 } from "./AppRailUsage.logic";
 import { resolveEnvironmentProviderUsageSummary } from "./chat/environment/EnvironmentUsageSection.logic";
 import { ProviderAccountAvatar, ProviderAccountDot } from "./ProviderAccountMark";
 import { ProviderIcon } from "./ProviderIcon";
 import { useProviderUsageMenuModel } from "./ProviderUsageMenuControl";
 import { ProviderUsagePanelContent } from "./ProviderUsagePanelContent";
+import { USAGE_RING_TONE_CLASS_NAME, UsageRingCircles } from "./UsageRing";
 import { SettingsSegmentedControl } from "./settings/SettingControls";
 import {
   SIDEBAR_HOVER_CARD_POPUP_PROPS,
@@ -54,14 +54,6 @@ import { Popover, PopoverPopup, PopoverTrigger } from "./ui/popover";
 import { PreviewCard, PreviewCardPopup, PreviewCardTrigger } from "./ui/preview-card";
 import { StatusChip } from "./ui/status-chip";
 import { Switch } from "./ui/switch";
-
-// Every ring uses the same scale, so its colour alone says how much is left.
-const RING_TONE_CLASS_NAME: Record<RailUsageRingTone, { stroke: string; dot: string }> = {
-  healthy: { stroke: "stroke-emerald-500", dot: "bg-emerald-500" },
-  fair: { stroke: "stroke-yellow-500", dot: "bg-yellow-500" },
-  low: { stroke: "stroke-orange-500", dot: "bg-orange-500" },
-  critical: { stroke: "stroke-red-500", dot: "bg-red-500" },
-};
 
 // Geometry in px inside the rail's 36px button. Two tracks take a larger box, thinner
 // strokes and a smaller glyph, so the tracks keep a 2.25px gap and the glyph clears the
@@ -106,7 +98,7 @@ function AppRailUsageRing({
   });
   const rings = selectRailUsageRows(model.rows, model.primaryRow, window, provider).map((row) => ({
     row,
-    tone: RING_TONE_CLASS_NAME[railUsageRingTone(row.remainingPercent)],
+    tone: USAGE_RING_TONE_CLASS_NAME[railUsageRingTone(row.remainingPercent)],
   }));
   const ring = rings.length > 1 ? DOUBLE_RING : SINGLE_RING;
   const outerRadius = (ring.size - ring.stroke) / 2;
@@ -143,39 +135,22 @@ function AppRailUsageRing({
           aria-hidden
         >
           {rings.length === 0 ? (
-            <circle
-              cx={ring.size / 2}
-              cy={ring.size / 2}
-              r={outerRadius}
+            <UsageRingCircles
+              size={ring.size}
               strokeWidth={ring.stroke}
-              className="stroke-current opacity-15"
+              radius={outerRadius}
+              percent={0}
             />
           ) : null}
           {rings.map(({ row, tone }, index) => (
-            <g key={row.id}>
-              <circle
-                cx={ring.size / 2}
-                cy={ring.size / 2}
-                r={outerRadius - index * RING_SPACING}
-                strokeWidth={ring.stroke}
-                className="stroke-current opacity-15"
-              />
-              {row.remainingPercent > 0 ? (
-                <circle
-                  cx={ring.size / 2}
-                  cy={ring.size / 2}
-                  r={outerRadius - index * RING_SPACING}
-                  strokeWidth={ring.stroke}
-                  strokeLinecap="round"
-                  pathLength={100}
-                  strokeDasharray={`${row.remainingPercent} 100`}
-                  className={cn(
-                    "transition-[stroke-dasharray] duration-500 motion-reduce:transition-none",
-                    tone.stroke,
-                  )}
-                />
-              ) : null}
-            </g>
+            <UsageRingCircles
+              key={row.id}
+              size={ring.size}
+              strokeWidth={ring.stroke}
+              radius={outerRadius - index * RING_SPACING}
+              percent={row.remainingPercent}
+              strokeClassName={tone.stroke}
+            />
           ))}
         </svg>
         <span className={cn("absolute flex", ring.iconClassName)}>

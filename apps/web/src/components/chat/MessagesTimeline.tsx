@@ -52,6 +52,11 @@ import {
 import { HubWorkItemCards } from "./group/HubWorkItemCard";
 import { AsyncUserInputCard } from "./AsyncUserInputCard";
 import ChatMarkdown from "../ChatMarkdown";
+import { CommandOutputCard } from "./commandOutput/CommandOutputCard";
+import {
+  deriveSlashCommandReplies,
+  resolveAssistantReplyPresentation,
+} from "./commandOutput/commandReplies.logic";
 import {
   SubagentBriefCard,
   SubagentDeliveredNote,
@@ -920,6 +925,10 @@ export const MessagesTimeline = memo(function MessagesTimeline({
     ],
   );
   const rows = useStableRows(rawRows);
+  const slashCommandReplies = useMemo(
+    () => deriveSlashCommandReplies(timelineEntries),
+    [timelineEntries],
+  );
   const canRenderForkSourceDivider = forkSource !== null && onOpenThread !== undefined;
   const forkSourceDivider = useMemo(
     () =>
@@ -2320,6 +2329,16 @@ export const MessagesTimeline = memo(function MessagesTimeline({
         row.message.role === "assistant" &&
         (() => {
           const messageText = resolveAssistantMessageDisplayText(row);
+          // Settled slash-command output renders as its card, or as plain output that keeps
+          // its lines; model prose keeps the normal markdown (see commandReplies.logic.ts).
+          const replyPresentation =
+            messageText !== null && !row.message.streaming && !conversationOnly
+              ? resolveAssistantReplyPresentation(
+                  messageText,
+                  slashCommandReplies.get(row.message.id) ?? null,
+                )
+              : null;
+          const preserveMessageLineBreaks = replyPresentation?.kind === "plain";
           const buildWorkDisplay = (workEntries: WorkLogEntry[], workGroupId: string | null) => {
             const displayEntries = workEntries.filter((entry) => !entry.saintThreadCreation);
             const toolEntries = displayEntries.filter((entry) => entry.tone === "tool");
@@ -2643,6 +2662,10 @@ export const MessagesTimeline = memo(function MessagesTimeline({
                     input={row.message.asyncUserInput}
                     onRespond={onRespondToAsyncUserInput}
                   />
+                ) : messageText !== null && replyPresentation?.kind === "card" ? (
+                  <div data-assistant-message-id={row.message.id}>
+                    <CommandOutputCard output={replyPresentation.output} rawText={messageText} />
+                  </div>
                 ) : messageText !== null ? (
                   <div
                     data-assistant-message-id={row.message.id}
@@ -2663,11 +2686,14 @@ export const MessagesTimeline = memo(function MessagesTimeline({
                                   })),
                                 ),
                               )
-                            : messageText
+                            : replyPresentation?.kind === "plain"
+                              ? replyPresentation.text
+                              : messageText
                         }
                         cwd={markdownCwd}
                         directionMode="auto-blocks"
                         isStreaming={Boolean(row.message.streaming)}
+                        preserveLineBreaks={preserveMessageLineBreaks}
                         style={chatTypographyStyle}
                         onImageExpand={onImageExpand}
                         knownAbsoluteFilePaths={knownAbsoluteFilePaths}

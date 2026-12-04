@@ -7,6 +7,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import type {
   Options as ClaudeQueryOptions,
   HookInput,
+  McpServerStatus,
   ModelInfo,
   PermissionMode,
   PermissionResult,
@@ -104,6 +105,8 @@ class FakeClaudeQuery implements AsyncIterable<SDKMessage> {
   public supportedCommandList: Array<{ name: string; description: string; argumentHint: string }> =
     [];
   public supportedCommandsNeverResolves = false;
+  public mcpServerStatusCalls = 0;
+  public mcpServerStatusResponse: Array<McpServerStatus> | Error | "never" | undefined;
 
   emit(message: SDKMessage): void {
     if (this.done) {
@@ -188,6 +191,15 @@ class FakeClaudeQuery implements AsyncIterable<SDKMessage> {
       throw new Error("Context usage unavailable in this test.");
     }
     return this.contextUsageResponse;
+  };
+
+  readonly mcpServerStatus = async (): Promise<Array<McpServerStatus>> => {
+    this.mcpServerStatusCalls += 1;
+    const response = this.mcpServerStatusResponse;
+    if (response === "never") return new Promise<Array<McpServerStatus>>(() => {});
+    if (response instanceof Error) throw response;
+    if (!response) throw new Error("MCP status unavailable in this test.");
+    return response;
   };
 
   readonly supportedCommands = async (): Promise<
@@ -13504,6 +13516,99 @@ describe("ClaudeAdapterLive forkThread", () => {
       Effect.provideService(Random.Random, makeDeterministicRandomService()),
       Effect.provide(layer),
     );
+  });
+});
+
+describe("Claude MCP status", () => {
+  const startSession = (adapter: ClaudeAdapterShape) =>
+    adapter.startSession({
+      threadId: THREAD_ID,
+      provider: "claudeAgent",
+      runtimeMode: "full-access",
+      modelSelection: { provider: "claudeAgent", model: "claude-sonnet-5" },
+    });
+
+  it.effect("maps the live SDK mcpServerStatus response", () => {
+    const harness = makeHarness();
+    harness.query.mcpServerStatusResponse = [
+      {
+        name: "saint",
+        status: "connected",
+        scope: "dynamic",
+        config: { type: "http", url: "http://127.0.0.1:1/mcp" },
+        tools: [{ name: "saint_tell" }, { name: "saint_ask" }],
+      },
+      {
+        name: "local-files",
+        status: "failed",
+        error: "spawn ENOENT",
+        scope: "project",
+        config: { command: "files-mcp" },
+      },
+      { name: "linear", status: "needs-auth", config: { type: "sse", url: "https://x/sse" } },
+      { name: "   ", status: "connected" },
+    ];
+    return Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+      yield* startSession(adapter);
+      const result = yield* adapter.getMcpStatus!(THREAD_ID);
+      assert.deepEqual(result, {
+        supported: true,
+        live: true,
+        servers: [
+          { name: "saint", status: "connected", toolCount: 2, scope: "dynamic", transport: "http" },
+          {
+            name: "local-files",
+            status: "failed",
+            scope: "project",
+            transport: "stdio",
+            error: "spawn ENOENT",
+          },
+          { name: "linear", status: "needs-auth", transport: "sse" },
+        ],
+      });
+      assert.equal(harness.query.mcpServerStatusCalls, 1);
+    }).pipe(Effect.provide(harness.layer));
+  });
+
+  it.effect(
+    "returns a non-live result when the SDK call fails without stopping the session",
+    () => {
+      const harness = makeHarness();
+      harness.query.mcpServerStatusResponse = new Error("control request failed");
+      return Effect.gen(function* () {
+        const adapter = yield* ClaudeAdapter;
+        yield* startSession(adapter);
+        const result = yield* adapter.getMcpStatus!(THREAD_ID);
+        assert.deepEqual(result, { supported: true, live: false, servers: [] });
+        assert.equal(yield* adapter.hasSession(THREAD_ID), true);
+        assert.equal(harness.query.closeCalls, 0);
+      }).pipe(Effect.provide(harness.layer));
+    },
+  );
+
+  it.effect("times out a stalled SDK call with a non-live result", () => {
+    const harness = makeHarness();
+    harness.query.mcpServerStatusResponse = "never";
+    return Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+      yield* startSession(adapter);
+      const fiber = yield* adapter.getMcpStatus!(THREAD_ID).pipe(Effect.forkChild);
+      yield* TestClock.adjust("3 seconds");
+      const result = yield* Fiber.join(fiber);
+      assert.deepEqual(result, { supported: true, live: false, servers: [] });
+      assert.equal(yield* adapter.hasSession(THREAD_ID), true);
+    }).pipe(Effect.provide(harness.layer));
+  });
+
+  it.effect("returns a non-live result without a session", () => {
+    const harness = makeHarness();
+    return Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+      const result = yield* adapter.getMcpStatus!(THREAD_ID);
+      assert.deepEqual(result, { supported: true, live: false, servers: [] });
+      assert.equal(harness.query.mcpServerStatusCalls, 0);
+    }).pipe(Effect.provide(harness.layer));
   });
 });
 

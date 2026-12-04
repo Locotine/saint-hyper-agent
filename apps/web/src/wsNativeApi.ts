@@ -939,6 +939,8 @@ function buildNativeApi(
       getProfileTokenStats: (input) =>
         transport.request(WS_METHODS.statsGetProfileTokenStats, input),
       getRecap: (input) => transport.request(WS_METHODS.statsGetRecap, input),
+      getProviderContributions: (input) =>
+        transport.request(WS_METHODS.statsGetProviderContributions, input),
     },
     provider: {
       getComposerCapabilities: (input) =>
@@ -948,6 +950,7 @@ function buildNativeApi(
       compactThread: (input) =>
         transport.request(WS_METHODS.providerCompactThread, input, { timeoutMs: null }),
       getContextUsage: (input) => transport.request(WS_METHODS.providerGetContextUsage, input),
+      getMcpStatus: (input) => transport.request(WS_METHODS.providerGetMcpStatus, input),
       listCommands: (input) => transport.request(WS_METHODS.providerListCommands, input),
       listSkills: (input) => transport.request(WS_METHODS.providerListSkills, input),
       listSkillsCatalog: (input) => transport.request(WS_METHODS.providerListSkillsCatalog, input),

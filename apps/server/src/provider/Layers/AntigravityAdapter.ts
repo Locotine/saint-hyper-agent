@@ -71,6 +71,7 @@ import {
   parseAntigravityTokenUsage,
 } from "../antigravityPrintResult.ts";
 import { appendFileAttachmentsPromptBlock } from "../attachmentProjection.ts";
+import { antigravityPrintModeSlashCommandIssue } from "../antigravitySlashGuard.ts";
 import { makeBoundedCallbackIngress } from "../boundedCallbackIngress.ts";
 import { settleConcurrentTeardowns } from "../settleConcurrentTeardowns.ts";
 import {
@@ -2915,6 +2916,21 @@ const makeAntigravityAdapter = (dependencies: AntigravityAdapterDependencies = {
           prompt: normalizedPrompt,
           hasGatewaySessionLease: canBootstrapGateway,
         });
+        // Refuse before any turn state, files, or process exist. agy answers some
+        // of these locally only when the CLI prompt starts with the command; see
+        // antigravitySlashGuard.ts.
+        const slashCommandIssue = antigravityPrintModeSlashCommandIssue(input, {
+          promptForwardedVerbatim:
+            providerPrompt === normalizedPrompt &&
+            antigravityPromptCommandLineIssue(providerPrompt) === null,
+        });
+        if (slashCommandIssue) {
+          return yield* new ProviderAdapterValidationError({
+            provider: PROVIDER,
+            operation: "turn/start",
+            issue: slashCommandIssue,
+          });
+        }
         const turnId = TurnId.makeUnsafe(crypto.randomUUID());
         const modelSelection =
           input.modelSelection?.provider === PROVIDER ? input.modelSelection : undefined;

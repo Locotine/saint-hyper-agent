@@ -45,6 +45,7 @@ import { ServerAuthPolicyLive } from "./auth/Layers/ServerAuthPolicy";
 import { ServerSecretStoreLive } from "./auth/Layers/ServerSecretStore";
 import { SessionCredentialServiceLive } from "./auth/Layers/SessionCredentialService";
 import { ProfileStatsQueryLive } from "./profileStats";
+import { ProviderContributionsQueryLive } from "./providerContributions";
 import { RecapStatsQueryLive } from "./recapStats";
 import { ThreadSearchQueryLive } from "./threadSearch";
 import { ProfileStatsArchiveLive } from "./profileStatsArchive";
@@ -373,6 +374,7 @@ export function makeServerRuntimeServicesLayer(
     ServerEnvironmentLive,
     ProfileStatsQueryLive,
     RecapStatsQueryLive,
+    ProviderContributionsQueryLive,
     ThreadSearchQueryLive,
     authServicesLayer,
     ServerLifecycleEventsLive,

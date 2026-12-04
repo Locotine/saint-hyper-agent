@@ -16,6 +16,8 @@ import {
   ProviderForkThreadInput,
   ProviderGetContextUsageInput,
   type ProviderGetContextUsageResult,
+  ProviderGetMcpStatusInput,
+  type ProviderGetMcpStatusResult,
   ModelSelection,
   RuntimeMode,
   TrimmedNonEmptyString,
@@ -5675,6 +5677,27 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
         return emptyResult;
       });
 
+    const getMcpStatus: NonNullable<ProviderServiceShape["getMcpStatus"]> = (rawInput) =>
+      Effect.gen(function* () {
+        const input = yield* decodeInputOrValidationError({
+          operation: "ProviderService.getMcpStatus",
+          schema: ProviderGetMcpStatusInput,
+          payload: rawInput,
+        });
+        const emptyResult: ProviderGetMcpStatusResult = {
+          supported: false,
+          live: false,
+          servers: [],
+        };
+        for (const adapter of adapters) {
+          if (!adapter.getMcpStatus) continue;
+          const active = yield* adapter.hasSession(input.threadId);
+          if (!active) continue;
+          return yield* adapter.getMcpStatus(input.threadId);
+        }
+        return emptyResult;
+      });
+
     const runStopAll = () =>
       Effect.gen(function* () {
         const stoppedAt = new Date().toISOString();
@@ -5829,6 +5852,7 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
       rollbackConversation,
       compactThread,
       getContextUsage,
+      getMcpStatus,
       closeRuntimeEvents,
       getRuntimeEventPumpHealth: () => Effect.sync(runtimeEventPumpHealth.snapshot),
       // Each access creates a fresh PubSub subscription so that multiple

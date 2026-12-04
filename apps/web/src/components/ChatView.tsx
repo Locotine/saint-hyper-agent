@@ -365,6 +365,11 @@ import {
 import type { ContextMonitorAutoCompactControl } from "./chat/ContextMonitor";
 import type { NestedSessionContextSummary } from "./chat/ContextMonitor.logic";
 import { ContextWindowMeter } from "./chat/ContextWindowMeter";
+import {
+  CommandOutputContext,
+  type CommandOutputContextValue,
+} from "./chat/commandOutput/commandOutputContext";
+import { useAppHandledSlashCommands } from "./chat/useAppHandledSlashCommands";
 import { ExpandedImageOverlay } from "./chat/ExpandedImageOverlay";
 import { ExpandedImagePreview } from "./chat/ExpandedImagePreview";
 import { useExpandedImagePreview } from "./chat/useExpandedImagePreview";
@@ -5412,6 +5417,36 @@ export default function ChatView({
     setComposerDraftPrompt,
   ]);
 
+  const commandOutputContext = useMemo<CommandOutputContextValue>(
+    () => ({
+      threadId: activeThread?.id ?? null,
+      isServerThread,
+      contextWindow: runtimeUsageContextWindow,
+      provider: activeThreadProvider,
+      providerInstanceId: activeThreadProviderInstanceId,
+      onOpenModelPicker: () => handleModelPickerOpenChange(true),
+      onOpenStatus: () => setIsSlashStatusDialogOpen(true),
+    }),
+    [
+      activeThread?.id,
+      isServerThread,
+      runtimeUsageContextWindow,
+      activeThreadProvider,
+      activeThreadProviderInstanceId,
+      handleModelPickerOpenChange,
+      setIsSlashStatusDialogOpen,
+    ],
+  );
+  const handleAppHandledSlashCommand = useAppHandledSlashCommands({
+    activeThread,
+    isServerThread,
+    provider: activeThreadProvider,
+    providerInstanceId: activeThreadProviderInstanceId,
+    contextWindow: runtimeUsageContextWindow,
+    modelLabel: composerFooterModelLabel,
+    clearComposerSlashDraft,
+  });
+
   // Refreshed on every commit, in a layout effect rather than a passive one: the queued
   // dispatcher can run from the same commit's follow-up work, so there must be no window
   // where it sees the previous render's handlers. See `LateComposerSendHandlers`.
@@ -5420,7 +5455,10 @@ export default function ChatView({
       send: onSend,
       submitPlanFollowUp: onSubmitPlanFollowUp,
       advanceActivePendingUserInput: onAdvanceActivePendingUserInput,
-      handleStandaloneSlashCommand,
+      // Saint answers some provider commands in the app before the shared handler runs.
+      handleStandaloneSlashCommand: async (trimmedPrompt: string) =>
+        (await handleAppHandledSlashCommand(trimmedPrompt)) ||
+        handleStandaloneSlashCommand(trimmedPrompt),
     };
   });
 
@@ -7601,7 +7639,9 @@ export default function ChatView({
   );
   return (
     <ChatLinkActionsContext.Provider value={chatLinkActions}>
-      {chatView}
+      <CommandOutputContext.Provider value={commandOutputContext}>
+        {chatView}
+      </CommandOutputContext.Provider>
     </ChatLinkActionsContext.Provider>
   );
 }

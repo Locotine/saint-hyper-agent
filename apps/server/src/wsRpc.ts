@@ -205,6 +205,7 @@ import { ProviderService } from "./provider/Services/ProviderService";
 import { consumeCodexResetCreditEffect, listProviderUsage } from "./providerUsage";
 import { getProviderUsageSnapshot } from "./providerUsageSnapshot";
 import { ProfileStatsQuery } from "./profileStats";
+import { ProviderContributionsQuery } from "./providerContributions";
 import { RecapStatsQuery } from "./recapStats";
 import { ThreadSearchQuery } from "./threadSearch";
 import { redactSensitiveProcessArgs } from "./processArgumentRedaction";
@@ -610,6 +611,7 @@ const makeWsRpcHandlersLayer = () =>
       const githubInbox = yield* GitHubInboxService;
       const profileStatsQuery = yield* ProfileStatsQuery;
       const recapStatsQuery = yield* RecapStatsQuery;
+      const providerContributionsQuery = yield* ProviderContributionsQuery;
       const threadSearchQuery = yield* ThreadSearchQuery;
       const projectionReadModelQuery = yield* ProjectionSnapshotQuery;
       const providerAdapterRegistry = yield* ProviderAdapterRegistry;
@@ -3211,6 +3213,11 @@ const makeWsRpcHandlersLayer = () =>
           ),
         [WS_METHODS.statsGetRecap]: (input) =>
           rpcEffect(recapStatsQuery.getRecap(input), "Failed to load the recap"),
+        [WS_METHODS.statsGetProviderContributions]: (input) =>
+          rpcEffect(
+            providerContributionsQuery.getProviderContributions(input),
+            "Failed to load usage contributions",
+          ),
         [WS_METHODS.serverGetProviderUsageSnapshot]: (input) =>
           rpcEffect(getProviderUsageSnapshot(input), "Failed to load provider usage"),
         [WS_METHODS.serverListProviderUsage]: (input) =>
@@ -3545,6 +3552,17 @@ const makeWsRpcHandlersLayer = () =>
                       agents: [],
                     }),
                 "Failed to inspect context usage",
+              ),
+            ),
+          ),
+        [WS_METHODS.providerGetMcpStatus]: (input) =>
+          requireClientThread(input.threadId).pipe(
+            Effect.andThen(
+              rpcEffect(
+                providerService.getMcpStatus
+                  ? providerService.getMcpStatus(input)
+                  : Effect.succeed({ supported: false, live: false, servers: [] }),
+                "Failed to inspect MCP status",
               ),
             ),
           ),

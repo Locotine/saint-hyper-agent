@@ -28,6 +28,10 @@
       "types": "./src/betaFeatures.ts",
       "import": "./src/betaFeatures.ts"
     },
+    "./antigravitySlashCommands": {
+      "types": "./src/antigravitySlashCommands.ts",
+      "import": "./src/antigravitySlashCommands.ts"
+    },
     "./mcpConnectors": {
       "types": "./src/mcpConnectors.ts",
       "import": "./src/mcpConnectors.ts"

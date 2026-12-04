@@ -217,6 +217,7 @@ import {
 import {
   StatsGetProfileStatsInput,
   StatsGetProfileTokenStatsInput,
+  StatsGetProviderContributionsInput,
   StatsGetRecapInput,
 } from "./stats";
 import {
@@ -229,7 +230,11 @@ import {
   ProviderListSkillsInput,
   ProviderSkillsCatalogInput,
 } from "./providerDiscovery";
-import { ProviderCompactThreadInput, ProviderGetContextUsageInput } from "./provider";
+import {
+  ProviderCompactThreadInput,
+  ProviderGetContextUsageInput,
+  ProviderGetMcpStatusInput,
+} from "./provider";
 import {
   PullRequestActionInput,
   PullRequestCommentInput,
@@ -390,6 +395,7 @@ export const WS_METHODS = {
   statsGetProfileStats: "stats.getProfileStats",
   statsGetProfileTokenStats: "stats.getProfileTokenStats",
   statsGetRecap: "stats.getRecap",
+  statsGetProviderContributions: "stats.getProviderContributions",
   serverGetDiagnostics: "server.getDiagnostics",
   serverReadThreadDiagnostics: "server.readThreadDiagnostics",
   serverPrewarmVoice: "server.prewarmVoice",
@@ -412,6 +418,7 @@ export const WS_METHODS = {
   providerGetComposerCapabilities: "provider.getComposerCapabilities",
   providerCompactThread: "provider.compactThread",
   providerGetContextUsage: "provider.getContextUsage",
+  providerGetMcpStatus: "provider.getMcpStatus",
   providerListCommands: "provider.listCommands",
   providerListSkills: "provider.listSkills",
   providerListSkillsCatalog: "provider.listSkillsCatalog",
@@ -713,6 +720,7 @@ const WebSocketRequestBody = Schema.Union([
   tagRequestBody(WS_METHODS.statsGetProfileStats, StatsGetProfileStatsInput),
   tagRequestBody(WS_METHODS.statsGetProfileTokenStats, StatsGetProfileTokenStatsInput),
   tagRequestBody(WS_METHODS.statsGetRecap, StatsGetRecapInput),
+  tagRequestBody(WS_METHODS.statsGetProviderContributions, StatsGetProviderContributionsInput),
   tagRequestBody(WS_METHODS.serverGetDiagnostics, Schema.Struct({})),
   tagRequestBody(WS_METHODS.serverReadThreadDiagnostics, ServerReadThreadDiagnosticsInput),
   tagRequestBody(WS_METHODS.serverPrewarmVoice, ServerVoicePrewarmInput),
@@ -726,6 +734,7 @@ const WebSocketRequestBody = Schema.Union([
   tagRequestBody(WS_METHODS.providerGetComposerCapabilities, ProviderGetComposerCapabilitiesInput),
   tagRequestBody(WS_METHODS.providerCompactThread, ProviderCompactThreadInput),
   tagRequestBody(WS_METHODS.providerGetContextUsage, ProviderGetContextUsageInput),
+  tagRequestBody(WS_METHODS.providerGetMcpStatus, ProviderGetMcpStatusInput),
   tagRequestBody(WS_METHODS.providerListCommands, ProviderListCommandsInput),
   tagRequestBody(WS_METHODS.providerListSkills, ProviderListSkillsInput),
   tagRequestBody(WS_METHODS.providerListSkillsCatalog, ProviderSkillsCatalogInput),

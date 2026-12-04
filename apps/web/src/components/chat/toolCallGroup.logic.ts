@@ -80,6 +80,7 @@ export function isSummarizableToolCallEntry(entry: WorkLogEntry): boolean {
     !(entry.toolCallId && isReasoningUpdateWorkEntry(entry)) &&
     !entry.saintThreadCreation &&
     !entry.automation &&
+    !entry.slashCommandResult &&
     !entry.subagentAction &&
     !entry.backgroundTask &&
     (entry.subagents?.length ?? 0) === 0

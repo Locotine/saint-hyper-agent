@@ -20,6 +20,7 @@ import {
   type AgentGatewayCredentialsShape,
 } from "../../agentGateway/Services/AgentGatewayCredentials";
 import { AntigravityAdapter } from "../Services/AntigravityAdapter";
+import { ProviderAdapterValidationError } from "../Errors";
 import {
   antigravityPromptCommandLineIssue,
   type AntigravityAdapterDependencies,
@@ -4655,6 +4656,130 @@ describe("Antigravity background task helpers (#752)", () => {
             }).pipe(
               Layer.provideMerge(
                 ServerConfig.layerTest(root, { prefix: "antigravity-background-restart-" }),
+              ),
+              Layer.provideMerge(NodeServices.layer),
+            ),
+          ),
+        ),
+      );
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("Antigravity print mode Saint-handled slash commands", () => {
+  it("refuses commands that would reach the model and forwards agy-local commands verbatim", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "saint-antigravity-slash-guard-"));
+    const deliveredPrompts: string[] = [];
+    let tokenSequence = 0;
+    const credentials: AgentGatewayCredentialsShape = {
+      mcpEndpointUrl: "http://127.0.0.1:3773/mcp",
+      setListeningPort: () => undefined,
+      issueSessionToken: () => `turn-session-${++tokenSequence}`,
+      verifySessionToken: () => null,
+      verifySession: () => null,
+      issueStdioBootstrapToken: (token) => `bootstrap-${token}`,
+      exchangeStdioBootstrapToken: () => null,
+      bindWriteAuthority: () => null,
+      verifyWriteAuthority: () => false,
+      registerInFlightRequest: () => () => undefined,
+      cancelInFlightRequests: () => ({ count: 0, settled: Promise.resolve() }),
+      cancelSessionTurnRequests: () => Promise.resolve(),
+      retireSessionTurn: () => Promise.resolve(),
+      revokeSessionToken: () => undefined,
+      connectionForThread: () => ({
+        url: "http://127.0.0.1:3773/mcp",
+        bearerToken: `turn-session-${++tokenSequence}`,
+      }),
+      stdioProxy: { command: process.execPath, args: ["proxy.mjs"] },
+    };
+    let spawnCount = 0;
+    const spawnProcess = ((_: string, args: readonly string[]) => {
+      spawnCount += 1;
+      const child = new EventEmitter() as ChildProcess;
+      const stdout = new PassThrough();
+      const stderr = new PassThrough();
+      Object.assign(child, {
+        pid: 12_000 + spawnCount,
+        stdout,
+        stderr,
+        killed: false,
+        kill: () => true,
+      });
+      setTimeout(() => {
+        deliveredPrompts.push(args[args.indexOf("-p") + 1]!);
+        child.emit("spawn");
+        stdout.end("done\n");
+        stderr.end();
+        child.emit("close", 0, null);
+      }, 0).unref();
+      return child;
+    }) as NonNullable<AntigravityAdapterDependencies["spawnProcess"]>;
+    try {
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          const adapter = yield* AntigravityAdapter;
+          const threadId = ThreadId.makeUnsafe("thread-antigravity-slash-guard");
+          yield* adapter.startSession({
+            provider: "antigravity",
+            threadId,
+            runtimeMode: "full-access",
+            cwd: root,
+            providerOptions: { antigravity: { binaryPath: "/fake/agy" } },
+          });
+          const waitUntilSettled = Effect.gen(function* () {
+            for (let attempt = 0; attempt < 100; attempt += 1) {
+              const session = (yield* adapter.listSessions()).find(
+                (candidate) => candidate.threadId === threadId,
+              );
+              if (session?.status === "ready") return;
+              yield* Effect.sleep(10);
+            }
+            throw new Error("Antigravity test turn did not settle.");
+          });
+          const expectRefused = (input: string) =>
+            Effect.gen(function* () {
+              const error = yield* adapter.sendTurn({ threadId, input }).pipe(Effect.flip);
+              expect(error).toBeInstanceOf(ProviderAdapterValidationError);
+              if (error instanceof ProviderAdapterValidationError) {
+                expect(error.operation).toBe("turn/start");
+                expect(error.issue).toContain("it is not sent to Antigravity's model");
+              }
+            });
+
+          // The first turn carries Saint's harness policy ahead of the prompt, so agy
+          // would not see a leading slash and the command would reach the model.
+          yield* expectRefused("/usage");
+          yield* expectRefused("/credits");
+          expect(spawnCount).toBe(0);
+
+          yield* adapter.sendTurn({ threadId, input: "why is /usage slow?" });
+          yield* waitUntilSettled;
+          expect(spawnCount).toBe(1);
+          expect(deliveredPrompts[0]).toContain("why is /usage slow?");
+
+          // Verbatim prompts: agy answers these locally, so they are forwarded.
+          yield* adapter.sendTurn({ threadId, input: "/usage" });
+          yield* waitUntilSettled;
+          yield* adapter.sendTurn({ threadId, input: "/MCP list" });
+          yield* waitUntilSettled;
+          expect(deliveredPrompts.slice(1)).toEqual(["/usage", "/MCP list"]);
+
+          // agy has no local /credits, so it is refused even when verbatim.
+          yield* expectRefused("/credits");
+          yield* expectRefused("/credits now please");
+          expect(spawnCount).toBe(3);
+          yield* adapter.stopSession(threadId);
+        }).pipe(
+          Effect.provide(
+            makeAntigravityAdapterLive({
+              ensurePlugin: async () => undefined,
+              spawnProcess,
+            }).pipe(
+              Layer.provide(Layer.succeed(AgentGatewayCredentials, credentials)),
+              Layer.provideMerge(
+                ServerConfig.layerTest(root, { prefix: "antigravity-slash-guard-test-" }),
               ),
               Layer.provideMerge(NodeServices.layer),
             ),

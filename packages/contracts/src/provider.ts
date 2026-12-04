@@ -314,6 +314,44 @@ export const ProviderGetContextUsageResult = Schema.Struct({
 });
 export type ProviderGetContextUsageResult = typeof ProviderGetContextUsageResult.Type;
 
+export const ProviderGetMcpStatusInput = Schema.Struct({
+  threadId: ThreadId,
+});
+export type ProviderGetMcpStatusInput = typeof ProviderGetMcpStatusInput.Type;
+
+/**
+ * Live states come from providers that report MCP connection status
+ * (Claude). `configured` means the server was passed to the provider but the
+ * provider does not report a live connection state for it.
+ */
+export const ProviderMcpServerState = Schema.Literals([
+  "connected",
+  "needs-auth",
+  "failed",
+  "pending",
+  "disabled",
+  "configured",
+]);
+export type ProviderMcpServerState = typeof ProviderMcpServerState.Type;
+
+export const ProviderMcpServerStatus = Schema.Struct({
+  name: TrimmedNonEmptyString,
+  status: ProviderMcpServerState,
+  toolCount: Schema.optional(NonNegativeInt),
+  scope: Schema.optional(Schema.String),
+  /** Server config type, e.g. `stdio`, `http`, `sse`, `sdk`, `claudeai-proxy`. */
+  transport: Schema.optional(Schema.String),
+  error: Schema.optional(Schema.String),
+});
+export type ProviderMcpServerStatus = typeof ProviderMcpServerStatus.Type;
+
+export const ProviderGetMcpStatusResult = Schema.Struct({
+  supported: Schema.Boolean,
+  live: Schema.Boolean,
+  servers: Schema.Array(ProviderMcpServerStatus),
+});
+export type ProviderGetMcpStatusResult = typeof ProviderGetMcpStatusResult.Type;
+
 export const ProviderRespondToRequestInput = Schema.Struct({
   threadId: ThreadId,
   requestId: ApprovalRequestId,

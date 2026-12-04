@@ -253,3 +253,48 @@ export const StatsGetRecapResult = Schema.Struct({
   unavailableProviders: Schema.Array(ProviderKind),
 });
 export type StatsGetRecapResult = typeof StatsGetRecapResult.Type;
+
+// ── Provider contributions ───────────────────────────────────────────
+
+// "What's contributing to your usage" for one provider, computed from Saint's
+// local DB on this machine (for providers whose own usage report is missing).
+// Only work this Saint home ran is visible; other clients on the same account
+// are not. `utcOffsetMinutes` buckets clock hours in the caller's local time.
+export const StatsGetProviderContributionsInput = Schema.Struct({
+  provider: ProviderKind,
+  instanceId: Schema.optional(ProviderInstanceId),
+  utcOffsetMinutes: Schema.Int,
+});
+export type StatsGetProviderContributionsInput = typeof StatsGetProviderContributionsInput.Type;
+
+export const ProviderContributionShare = Schema.Struct({
+  name: TrimmedNonEmptyString,
+  percent: Schema.Number,
+  count: NonNegativeInt,
+});
+export type ProviderContributionShare = typeof ProviderContributionShare.Type;
+
+export const ProviderContributionWindow = Schema.Struct({
+  window: Schema.Literals(["24h", "7d"]),
+  // User prompts (turns) sent to this provider in the window.
+  turnCount: NonNegativeInt,
+  // Distinct threads with at least one such turn in the window.
+  sessionCount: NonNegativeInt,
+  // Share of turns in threads whose turns span 8+ distinct local clock hours.
+  longSessionPercent: Schema.Number,
+  // Share of turns whose latest context-window usage exceeded 150k tokens.
+  highContextPercent: Schema.Number,
+  // Most distinct threads with a turn running in the same 10-minute bucket.
+  peakConcurrentSessions: NonNegativeInt,
+  // Top five each by turn share; percent is of `turnCount`.
+  topProjects: Schema.Array(ProviderContributionShare),
+  topModels: Schema.Array(ProviderContributionShare),
+});
+export type ProviderContributionWindow = typeof ProviderContributionWindow.Type;
+
+export const ProviderContributions = Schema.Struct({
+  generatedAt: IsoDateTime,
+  provider: ProviderKind,
+  windows: Schema.Array(ProviderContributionWindow),
+});
+export type ProviderContributions = typeof ProviderContributions.Type;

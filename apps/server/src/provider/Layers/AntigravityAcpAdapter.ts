@@ -13,6 +13,7 @@ import {
   type ProviderInteractionMode,
   type ProviderListCommandsResult,
   type ProviderListModelsResult,
+  type ProviderMcpServerStatus,
   type ProviderModelDescriptor,
   type ProviderRuntimeEvent,
   type ProviderSession,
@@ -121,9 +122,11 @@ import {
   resolveAntigravityCliBinaryPath,
 } from "../acp/AntigravityAcpSupport.ts";
 import { forkViaAcpRuntime } from "../acp/acpFork.ts";
+import { acpConfiguredMcpServerStatuses } from "../acp/acpMcpStatus.ts";
 import { makeSessionTeardownGate } from "../acp/SessionTeardownGate.ts";
 import { cancelTurnAndWait } from "../acp/TurnCancellation.ts";
 import { appendFileAttachmentsPromptBlock } from "../attachmentProjection.ts";
+import { antigravitySaintHandledSlashCommandIssue } from "../antigravitySlashGuard.ts";
 import {
   type ProviderAdapterError,
   ProviderAdapterProcessError,
@@ -171,6 +174,8 @@ const ANTIGRAVITY_TURN_WATCHDOG_INTERVAL_MS = 15_000;
 const ANTIGRAVITY_NESTED_TASK_IDLE_TIMEOUT_MS = 60 * 60_000;
 const ANTIGRAVITY_CANCEL_GRACE_MS = 5_000;
 const ANTIGRAVITY_ACP_REQUEST_TIMEOUT_MS = 30_000;
+/** Scope reported for MCP servers Saint injects into `agy acp` sessions. */
+const ANTIGRAVITY_MCP_SERVER_SCOPE = "saint";
 const ANTIGRAVITY_STARTUP_REPLAY_MAX_WAIT_MS = 3_000;
 const ANTIGRAVITY_MODEL_DISCOVERY_CACHE_MS = 5 * 60_000;
 const ANTIGRAVITY_MODEL_DISCOVERY_TIMEOUT_MS = 30_000;
@@ -614,6 +619,8 @@ interface AntigravityAcpSessionContext {
   gatewaySessionLease?: AgentGatewaySessionLease;
   gatewayCredentialRetired: boolean;
   gatewayCredentialRenewable: boolean;
+  /** MCP servers Saint passed to `agy acp` for this session (names and transports only). */
+  configuredMcpServers: ReadonlyArray<ProviderMcpServerStatus>;
   readonly threadId: ThreadId;
   readonly lifecycleGeneration?: string;
   session: ProviderSession;
@@ -1154,6 +1161,7 @@ const makeAntigravityAcpAdapter = (options?: AntigravityAcpAdapterLiveOptions) =
               : Effect.sync(gatewaySessionLease.release),
           );
           let ctx!: AntigravityAcpSessionContext;
+          let configuredMcpServers: ReadonlyArray<ProviderMcpServerStatus> = [];
 
           const resumeSessionId = extractAntigravityResumeSessionId(input.resumeCursor);
           const acpNativeLoggers = makeAcpNativeLoggers({
@@ -1192,12 +1200,18 @@ const makeAntigravityAcpAdapter = (options?: AntigravityAcpAdapterLiveOptions) =
             clientInfo: { name: "Saint", version: "0.0.0" },
             ...(agentGatewayCredentials && gatewaySessionLease
               ? {
-                  buildMcpServers: (initializeResult: Acp.InitializeResponse) =>
-                    buildAcpSaintMcpServers({
+                  buildMcpServers: (initializeResult: Acp.InitializeResponse) => {
+                    const mcpServers = buildAcpSaintMcpServers({
                       connection: gatewaySessionLease.connection,
                       initializeResult,
                       stdioProxy: agentGatewayCredentials.stdioProxy,
-                    }),
+                    });
+                    configuredMcpServers = acpConfiguredMcpServerStatuses(
+                      mcpServers,
+                      ANTIGRAVITY_MCP_SERVER_SCOPE,
+                    );
+                    return mcpServers;
+                  },
                 }
               : {}),
             ...acpRuntimeLoggers,
@@ -1375,6 +1389,7 @@ const makeAntigravityAcpAdapter = (options?: AntigravityAcpAdapterLiveOptions) =
             ...(gatewaySessionLease ? { gatewaySessionLease } : {}),
             gatewayCredentialRetired: false,
             gatewayCredentialRenewable: false,
+            configuredMcpServers,
             threadId: input.threadId,
             ...(input.lifecycleGeneration !== undefined
               ? { lifecycleGeneration: input.lifecycleGeneration }
@@ -1842,6 +1857,15 @@ const makeAntigravityAcpAdapter = (options?: AntigravityAcpAdapterLiveOptions) =
 
     const sendTurn: AntigravityAdapterShape["sendTurn"] = (input) =>
       Effect.gen(function* () {
+        // Refuse before any model configuration or prompt work; see antigravitySlashGuard.ts.
+        const slashCommandIssue = antigravitySaintHandledSlashCommandIssue(input);
+        if (slashCommandIssue) {
+          return yield* new ProviderAdapterValidationError({
+            provider: PROVIDER,
+            operation: "turn/start",
+            issue: slashCommandIssue,
+          });
+        }
         const ctx = yield* requireSession(input.threadId);
         if (ctx.turnStarting || ctx.activeTurnId !== undefined) {
           return yield* new ProviderAdapterValidationError({
@@ -2680,6 +2704,17 @@ const makeAntigravityAcpAdapter = (options?: AntigravityAcpAdapterLiveOptions) =
         return ctx !== undefined && !ctx.stopped;
       });
 
+    // `agy acp` does not report MCP connection state, so this lists only the
+    // servers Saint passed into the session, each as `configured`.
+    const getMcpStatus: NonNullable<AntigravityAdapterShape["getMcpStatus"]> = (threadId) =>
+      Effect.sync(() => {
+        const ctx = sessions.get(threadId);
+        if (!ctx || ctx.stopped) {
+          return { supported: true, live: false, servers: [] };
+        }
+        return { supported: true, live: true, servers: [...ctx.configuredMcpServers] };
+      });
+
     const getComposerCapabilities: NonNullable<
       AntigravityAdapterShape["getComposerCapabilities"]
     > = () =>
@@ -2895,14 +2930,20 @@ const makeAntigravityAcpAdapter = (options?: AntigravityAcpAdapterLiveOptions) =
           if (!replacement) {
             return false;
           }
+          let reloadedMcpServers: ReadonlyArray<ProviderMcpServerStatus> | undefined;
           const reloaded = yield* ctx.acp
-            .reloadSession((initializeResult) =>
-              buildAcpSaintMcpServers({
+            .reloadSession((initializeResult) => {
+              const mcpServers = buildAcpSaintMcpServers({
                 connection: replacement.connection,
                 initializeResult,
                 stdioProxy: agentGatewayCredentials.stdioProxy,
-              }),
-            )
+              });
+              reloadedMcpServers = acpConfiguredMcpServerStatuses(
+                mcpServers,
+                ANTIGRAVITY_MCP_SERVER_SCOPE,
+              );
+              return mcpServers;
+            })
             .pipe(
               Effect.timeoutOption(ANTIGRAVITY_ACP_REQUEST_TIMEOUT_MS),
               Effect.map(Option.getOrElse(() => false)),
@@ -2914,6 +2955,9 @@ const makeAntigravityAcpAdapter = (options?: AntigravityAcpAdapterLiveOptions) =
           }
           ctx.gatewaySessionLease = replacement;
           ctx.gatewayCredentialRetired = false;
+          if (reloadedMcpServers) {
+            ctx.configuredMcpServers = reloadedMcpServers;
+          }
           ctx.appliedModelSelectionKeys = new Set();
           ctx.appliedInteractionModeKey = undefined;
           yield* startAgentGatewaySessionLeaseExitWatcher(replacement, ctx.acp.awaitExit);
@@ -2947,6 +2991,7 @@ const makeAntigravityAcpAdapter = (options?: AntigravityAcpAdapterLiveOptions) =
       agentGatewayCredentialRetired,
       listSessions,
       hasSession,
+      getMcpStatus,
       readThread,
       readExternalThread,
       rollbackThread,

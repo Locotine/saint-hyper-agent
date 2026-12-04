@@ -2021,6 +2021,8 @@ function workLogEntryContentEqual(a: WorkLogEntry, b: WorkLogEntry): boolean {
     workLogSubagentsEqual(a.subagents, b.subagents) &&
     workLogSubagentRunsEqual(a.subagentRun, b.subagentRun) &&
     workLogAutomationsEqual(a.automation, b.automation) &&
+    a.slashCommandResult?.capturedAt === b.slashCommandResult?.capturedAt &&
+    a.slashCommandResult?.command === b.slashCommandResult?.command &&
     workLogSaintThreadCreationsEqual(a.saintThreadCreation, b.saintThreadCreation) &&
     workLogLiveActivitiesEqual(a.liveActivity, b.liveActivity) &&
     workLogToolDetailsEqual(a.toolDetails, b.toolDetails) &&

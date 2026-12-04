@@ -10,6 +10,7 @@ import type { AcpParsedSessionEvent } from "../acp/AcpRuntimeModel.ts";
 import type { AcpSessionRuntimeShape } from "../acp/AcpSessionRuntime.ts";
 import { buildAntigravityAcpSpawnInput } from "../acp/AntigravityAcpSupport.ts";
 import { makeFakeAcpSessionRuntime } from "../acp/testing/fakeAcpSessionRuntime.ts";
+import { ProviderAdapterValidationError } from "../Errors.ts";
 import { AntigravityAdapter } from "../Services/AntigravityAdapter.ts";
 import {
   extractAntigravityPlanArtifactMarkdown,
@@ -1616,6 +1617,173 @@ describe("AntigravityAcpAdapter session lifecycle", () => {
 
         yield* Fiber.interrupt(collector);
       }).pipe(Effect.scoped, Effect.provide(testLayer)),
+    );
+  });
+});
+
+const makeAntigravityMcpTestLayer = (options: {
+  readonly promptTexts: string[];
+  readonly mcpCapabilities?: Acp.McpCapabilities;
+}) => {
+  const baseRuntime = makeFakeAcpSessionRuntime({
+    prompt: (payload) =>
+      Effect.sync(() => {
+        options.promptTexts.push(
+          payload.prompt
+            .filter((part): part is { type: "text"; text: string } => part.type === "text")
+            .map((part) => part.text)
+            .join("\n"),
+        );
+        return { stopReason: "end_turn" } as Acp.PromptResponse;
+      }),
+  });
+  const fakeCredentials = {
+    connectionForThread: (threadId: ThreadId) => ({
+      url: "http://127.0.0.1:9999/mcp",
+      bearerToken: `token-${threadId}`,
+      connectors: [{ name: "linear", url: "http://127.0.0.1:9999/connectors/linear" }],
+    }),
+    revokeSessionToken: () => undefined,
+    stdioProxy: { command: "node", args: ["proxy.js"] },
+  };
+  return Effect.promise(
+    () => import("../../agentGateway/Services/AgentGatewayCredentials.ts"),
+  ).pipe(
+    Effect.map(({ AgentGatewayCredentials }) =>
+      makeAntigravityAcpAdapterLive({
+        makeRuntime: (input) =>
+          Effect.succeed({
+            ...baseRuntime,
+            start: () =>
+              Effect.sync(() => {
+                const initializeResult = {
+                  protocolVersion: 1,
+                  agentCapabilities: options.mcpCapabilities
+                    ? { mcpCapabilities: options.mcpCapabilities }
+                    : {},
+                } as Acp.InitializeResponse;
+                // The real runtime builds the servers for `session/new` here.
+                input.buildMcpServers?.(initializeResult);
+                return {
+                  sessionId: "acp-mcp-session",
+                  initializeResult,
+                  sessionSetupResult: {} as Acp.NewSessionResponse,
+                  modelConfigId: undefined,
+                  sessionSetupMethod: "new" as const,
+                };
+              }),
+          }),
+      }).pipe(
+        Layer.provideMerge(Layer.succeed(ServerConfig, TEST_SERVER_CONFIG)),
+        Layer.provideMerge(Layer.succeed(AgentGatewayCredentials, fakeCredentials as never)),
+        Layer.provideMerge(NodeServices.layer),
+      ),
+    ),
+  );
+};
+
+const startAntigravityMcpTestSession = (threadId: ThreadId) =>
+  Effect.gen(function* () {
+    const adapter = yield* AntigravityAdapter;
+    yield* adapter.startSession({
+      threadId,
+      provider: "antigravity",
+      runtimeMode: "full-access",
+      cwd: "/tmp/workspace",
+      modelSelection: { provider: "antigravity", model: "gemini-3.8-flash" },
+    });
+    return adapter;
+  });
+
+describe("AntigravityAcpAdapter MCP status and Saint-handled slash commands", () => {
+  it("reports the HTTP MCP servers Saint passed into the session as configured", async () => {
+    const promptTexts: string[] = [];
+    const layer = await Effect.runPromise(
+      makeAntigravityMcpTestLayer({ promptTexts, mcpCapabilities: { http: true } }),
+    );
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const threadId = ThreadId.makeUnsafe("thread-antigravity-mcp-http");
+        const adapter = yield* AntigravityAdapter;
+        expect(yield* adapter.getMcpStatus!(threadId)).toEqual({
+          supported: true,
+          live: false,
+          servers: [],
+        });
+        yield* startAntigravityMcpTestSession(threadId);
+        const result = yield* adapter.getMcpStatus!(threadId);
+        expect(result).toEqual({
+          supported: true,
+          live: true,
+          servers: [
+            { name: "saint", status: "configured", scope: "saint", transport: "http" },
+            { name: "linear", status: "configured", scope: "saint", transport: "http" },
+          ],
+        });
+        // Bearer tokens and URLs stay out of the status payload.
+        expect(JSON.stringify(result)).not.toContain("token-");
+        expect(JSON.stringify(result)).not.toContain("127.0.0.1");
+
+        yield* adapter.stopSession(threadId);
+        expect(yield* adapter.getMcpStatus!(threadId)).toEqual({
+          supported: true,
+          live: false,
+          servers: [],
+        });
+      }).pipe(Effect.scoped, Effect.provide(layer)),
+    );
+  });
+
+  it("reports the stdio proxy for agents without HTTP MCP support", async () => {
+    const promptTexts: string[] = [];
+    const layer = await Effect.runPromise(makeAntigravityMcpTestLayer({ promptTexts }));
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const threadId = ThreadId.makeUnsafe("thread-antigravity-mcp-stdio");
+        const adapter = yield* startAntigravityMcpTestSession(threadId);
+        expect(yield* adapter.getMcpStatus!(threadId)).toEqual({
+          supported: true,
+          live: true,
+          servers: [{ name: "saint", status: "configured", scope: "saint", transport: "stdio" }],
+        });
+      }).pipe(Effect.scoped, Effect.provide(layer)),
+    );
+  });
+
+  it("refuses Saint-handled slash commands before session/prompt and forwards other text", async () => {
+    const promptTexts: string[] = [];
+    const layer = await Effect.runPromise(makeAntigravityMcpTestLayer({ promptTexts }));
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const threadId = ThreadId.makeUnsafe("thread-antigravity-slash-guard");
+        const adapter = yield* startAntigravityMcpTestSession(threadId);
+        for (const input of [
+          "/usage",
+          "/quota",
+          "/credits",
+          "/context",
+          "/mcp",
+          "/model",
+          "/config",
+          "/help",
+          "  /USAGE  ",
+          "/usage is slow, why?",
+        ]) {
+          const error = yield* adapter.sendTurn({ threadId, input }).pipe(Effect.flip);
+          expect(error).toBeInstanceOf(ProviderAdapterValidationError);
+          if (error instanceof ProviderAdapterValidationError) {
+            expect(error.operation).toBe("turn/start");
+            expect(error.issue).toMatch(
+              /^Saint handles \/[a-z]+ in the app; it is not sent to Antigravity's model\./,
+            );
+          }
+        }
+        expect(promptTexts).toEqual([]);
+
+        yield* adapter.sendTurn({ threadId, input: "why is /usage slow?" });
+        while (promptTexts.length < 1) yield* Effect.sleep(5);
+        expect(promptTexts[0]).toContain("why is /usage slow?");
+      }).pipe(Effect.scoped, Effect.provide(layer)),
     );
   });
 });

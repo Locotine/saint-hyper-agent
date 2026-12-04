@@ -11852,3 +11852,57 @@ claudeIdleStopFence.layer("ProviderServiceLive conditional Claude idle Stop fenc
     }),
   );
 });
+
+const mcpStatusRouting = makeProviderServiceLayer();
+const claudeMcpStatus = vi.fn((_threadId: ThreadId) =>
+  Effect.succeed({
+    supported: true,
+    live: true,
+    servers: [{ name: "saint", status: "connected" as const, toolCount: 3 }],
+  }),
+);
+Object.assign(mcpStatusRouting.claude.adapter, { getMcpStatus: claudeMcpStatus });
+mcpStatusRouting.layer("ProviderService getMcpStatus", (it) => {
+  it.effect("returns the empty unsupported result without a live session", () =>
+    Effect.gen(function* () {
+      const provider = yield* ProviderService;
+      const result = yield* provider.getMcpStatus!({ threadId: asThreadId("mcp-no-session") });
+      assert.deepEqual(result, { supported: false, live: false, servers: [] });
+      assert.equal(claudeMcpStatus.mock.calls.length, 0);
+    }),
+  );
+
+  it.effect("returns the empty result when the session's adapter has no MCP status", () =>
+    Effect.gen(function* () {
+      const provider = yield* ProviderService;
+      const threadId = asThreadId("mcp-codex-session");
+      yield* provider.startSession(threadId, {
+        threadId,
+        provider: "codex",
+        runtimeMode: "full-access",
+      });
+      const result = yield* provider.getMcpStatus!({ threadId });
+      assert.deepEqual(result, { supported: false, live: false, servers: [] });
+      assert.equal(claudeMcpStatus.mock.calls.length, 0);
+    }),
+  );
+
+  it.effect("delegates to the adapter that owns the live session", () =>
+    Effect.gen(function* () {
+      const provider = yield* ProviderService;
+      const threadId = asThreadId("mcp-claude-session");
+      yield* provider.startSession(threadId, {
+        threadId,
+        provider: "claudeAgent",
+        runtimeMode: "full-access",
+      });
+      const result = yield* provider.getMcpStatus!({ threadId });
+      assert.deepEqual(result, {
+        supported: true,
+        live: true,
+        servers: [{ name: "saint", status: "connected", toolCount: 3 }],
+      });
+      assert.deepEqual(claudeMcpStatus.mock.calls, [[threadId]]);
+    }),
+  );
+});
