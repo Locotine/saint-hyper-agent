@@ -4,15 +4,23 @@ import {
   resolveTerminalSelectionActionPosition,
   resolveTerminalSelectionContextMenuItems,
   shouldHandleTerminalSelectionMouseUp,
+  terminalSelectionCopyText,
   terminalSelectionActionDelayForClickCount,
 } from "./terminal/terminalSelectionActions";
 
 describe("resolveTerminalSelectionActionPosition", () => {
-  it("only offers Add to chat when a composer target exists", () => {
-    expect(resolveTerminalSelectionContextMenuItems(false)).toEqual([]);
+  it("always offers Copy, and Add to chat only when a composer target exists", () => {
+    expect(resolveTerminalSelectionContextMenuItems(false)).toEqual([
+      { id: "copy", label: "Copy" },
+    ]);
     expect(resolveTerminalSelectionContextMenuItems(true)).toEqual([
+      { id: "copy", label: "Copy" },
       { id: "add-to-chat", label: "Add to chat" },
     ]);
+  });
+
+  it("drops trailing row padding from copied text", () => {
+    expect(terminalSelectionCopyText("ls -la   \nfoo  bar \t\n")).toBe("ls -la\nfoo  bar\n");
   });
 
   it("prefers the selection rect over the last pointer position", () => {

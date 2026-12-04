@@ -8,8 +8,14 @@ const MULTI_CLICK_SELECTION_ACTION_DELAY_MS = 260;
 
 export function resolveTerminalSelectionContextMenuItems(
   hasComposerTarget: boolean,
-): readonly ContextMenuItem<"add-to-chat">[] {
-  return hasComposerTarget ? [{ id: "add-to-chat", label: "Add to chat" }] : [];
+): readonly ContextMenuItem<"copy" | "add-to-chat">[] {
+  const copy: ContextMenuItem<"copy"> = { id: "copy", label: "Copy" };
+  return hasComposerTarget ? [copy, { id: "add-to-chat", label: "Add to chat" }] : [copy];
+}
+
+/** Terminal selection text as copied: trailing padding spaces on each row are dropped. */
+export function terminalSelectionCopyText(selection: string): string {
+  return selection.replace(/[^\S\n]+$/gm, "");
 }
 
 export function resolveTerminalSelectionActionPosition(options: {

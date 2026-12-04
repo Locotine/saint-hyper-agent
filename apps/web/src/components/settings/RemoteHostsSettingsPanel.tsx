@@ -55,6 +55,12 @@ async function confirmTargetDeletion(hostLabel: string): Promise<boolean> {
   return showConfirmDialogFallback(message);
 }
 
+const FORCE_HOST_ACTIONS: ReadonlySet<RemoteHostPendingAction> = new Set([
+  "disconnect",
+  "stop",
+  "delete",
+]);
+
 const STATUS_DOT_CLASS_BY_TONE: Record<RemoteHostStatusTone, string> = {
   connected: "bg-emerald-500",
   connecting: "bg-amber-500 animate-pulse",
@@ -148,8 +154,9 @@ export function RemoteHostsSettingsPanel(props: { active: boolean }) {
   ) => {
     const current = pendingActionRef.current[targetHost];
     if (current?.action === action) return;
-    // Allow cancelling an in-flight connect/retry, but block other overlapping actions.
-    if (current && action !== "disconnect") return;
+    // Disconnect, stop and delete always win over whatever is running for the host (the
+    // desktop cancels it); only connect/retry/test wait for a free host.
+    if (current && !FORCE_HOST_ACTIONS.has(action)) return;
     const requestId = ++pendingRequestIdRef.current;
     const entry: RemoteHostPendingEntry = { action, requestId };
     pendingActionRef.current = { ...pendingActionRef.current, [targetHost]: entry };
@@ -759,7 +766,7 @@ export function RemoteHostListRow(props: {
               type="button"
               size="xs"
               variant="outline"
-              disabled={busy}
+              disabled={disconnecting || deleting}
               aria-busy={disconnecting}
               onClick={props.onDisconnect}
             >
@@ -819,7 +826,7 @@ export function RemoteHostListRow(props: {
               type="button"
               size="xs"
               variant="destructive-outline"
-              disabled={busy}
+              disabled={stopping || deleting}
               aria-busy={stopping}
               onClick={props.onStop}
             >
@@ -827,8 +834,16 @@ export function RemoteHostListRow(props: {
               <span>Stop server</span>
             </Button>
           ) : null}
-          <Button type="button" size="xs" variant="ghost" disabled={busy} onClick={props.onDelete}>
-            Delete
+          <Button
+            type="button"
+            size="xs"
+            variant="ghost"
+            disabled={deleting}
+            aria-busy={deleting}
+            onClick={props.onDelete}
+          >
+            {deleting ? <Spinner aria-hidden="true" className="size-3 shrink-0" /> : null}
+            <span>Delete</span>
           </Button>
         </div>
       }

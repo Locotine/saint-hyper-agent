@@ -1,5 +1,5 @@
 // FILE: useHostThreadActions.ts
-// Purpose: Starts a thread in a connected host's project (or adds a project on the host first)
+// Purpose: Starts a chat or terminal thread in a connected host's project (or adds a project on the host first)
 //          and opens it in this window, toasting when the host refuses.
 // Layer: Hook
 // Exports: useHostThreadActions
@@ -11,15 +11,26 @@ import { useCallback } from "react";
 
 import { toastManager } from "~/components/ui/toast";
 import { addHostProject, createHostThread } from "~/hosts/hostThreadCreate";
+import { useTerminalStateStore } from "~/terminalStateStore";
 
 export function useHostThreadActions() {
   const navigate = useNavigate();
 
   const startThread = useCallback(
-    async (hostId: HostId, host: string, projectId: ProjectId) => {
+    async (
+      hostId: HostId,
+      host: string,
+      projectId: ProjectId,
+      options?: { readonly entryPoint?: "chat" | "terminal" },
+    ) => {
       try {
-        const threadId = await createHostThread(hostId, projectId);
-        await navigate({ to: "/$threadId", params: { threadId: scopeThread(hostId, threadId) } });
+        const threadId = await createHostThread(hostId, projectId, options);
+        const scoped = scopeThread(hostId, threadId);
+        if (options?.entryPoint === "terminal") {
+          // Same terminal-first page a local "New terminal thread" opens; the terminal runs on the host.
+          useTerminalStateStore.getState().openTerminalThreadPage(scoped, { terminalOnly: true });
+        }
+        await navigate({ to: "/$threadId", params: { threadId: scoped } });
       } catch (error) {
         toastManager.add({
           type: "error",

@@ -13,10 +13,12 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { type TerminalContextSelection } from "~/lib/terminalContext";
 import { useHostId } from "~/hosts/hostScope";
 import { readLocalNativeApi } from "~/nativeApi";
+import { copyTextToClipboard } from "~/hooks/useCopyToClipboard";
 import { cn } from "~/lib/utils";
 import {
   resolveTerminalSelectionActionPosition,
   resolveTerminalSelectionContextMenuItems,
+  terminalSelectionCopyText,
   shouldHandleTerminalSelectionMouseUp,
   terminalSelectionActionDelayForClickCount,
 } from "./terminalSelectionActions";
@@ -381,7 +383,16 @@ export default function TerminalViewport({
     void api.contextMenu
       .show(contextMenuItems, nextAction.position)
       .then((clicked) => {
-        if (requestId !== selectionActionRequestIdRef.current || clicked !== "add-to-chat") {
+        if (requestId !== selectionActionRequestIdRef.current) {
+          return;
+        }
+        if (clicked === "copy") {
+          const selection = terminalRef.current?.getSelection() ?? nextAction.selection.text;
+          void copyTextToClipboard(terminalSelectionCopyText(selection)).catch(() => undefined);
+          terminalRuntimeRegistry.focus(runtimeKey);
+          return;
+        }
+        if (clicked !== "add-to-chat") {
           return;
         }
         const addTerminalContext = onAddTerminalContextRef.current;

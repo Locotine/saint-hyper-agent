@@ -13,6 +13,7 @@ import {
   resolveEditorShortcutCommand,
   isKeyboardShortcutsHelpShortcut,
   isTerminalClearShortcut,
+  isTerminalCopyShortcut,
   resolveShortcutCommand,
   resolveKeybindingForCommand,
   shouldShowThreadJumpHints,
@@ -1271,6 +1272,29 @@ describe("isTerminalClearShortcut", () => {
 
   it("ignores non-keydown events", () => {
     assert.isFalse(isTerminalClearShortcut(event({ type: "keyup", key: "l", ctrlKey: true })));
+  });
+});
+
+describe("isTerminalCopyShortcut", () => {
+  it("matches Ctrl+Shift+C on Linux and Windows, never plain Ctrl+C", () => {
+    assert.isTrue(
+      isTerminalCopyShortcut(event({ key: "C", ctrlKey: true, shiftKey: true }), "Linux"),
+    );
+    assert.isTrue(
+      isTerminalCopyShortcut(event({ key: "C", ctrlKey: true, shiftKey: true }), "Win32"),
+    );
+    assert.isFalse(isTerminalCopyShortcut(event({ key: "c", ctrlKey: true }), "Linux"));
+  });
+
+  it("matches Cmd+C on macOS", () => {
+    assert.isTrue(isTerminalCopyShortcut(event({ key: "c", metaKey: true }), "MacIntel"));
+    assert.isFalse(isTerminalCopyShortcut(event({ key: "c", ctrlKey: true }), "MacIntel"));
+  });
+
+  it("ignores non-keydown events", () => {
+    assert.isFalse(
+      isTerminalCopyShortcut(event({ type: "keyup", key: "c", metaKey: true }), "MacIntel"),
+    );
   });
 });
 

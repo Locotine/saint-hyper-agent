@@ -934,6 +934,25 @@ export function isTerminalClearShortcut(event: ShortcutEventLike): boolean {
   return key === "l" && event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey;
 }
 
+/**
+ * Copy the terminal selection: Ctrl+Shift+C on Linux/Windows (Ctrl+C stays SIGINT), Cmd+C on macOS.
+ */
+export function isTerminalCopyShortcut(
+  event: ShortcutEventLike,
+  platform = navigator.platform,
+): boolean {
+  if (event.type !== undefined && event.type !== "keydown") {
+    return false;
+  }
+  if (event.key.toLowerCase() !== "c" || event.altKey) {
+    return false;
+  }
+  if (isMacPlatform(platform)) {
+    return event.metaKey && !event.ctrlKey && !event.shiftKey;
+  }
+  return event.ctrlKey && event.shiftKey && !event.metaKey;
+}
+
 export function isKeyboardShortcutsHelpShortcut(
   event: ShortcutEventLike,
   platform = navigator.platform,

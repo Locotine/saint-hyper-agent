@@ -2,7 +2,7 @@
 
 ## 1.3.3 — 2026-12-04
 
-**Remote SSH Connect now always goes through: it replaces stale connections, takes over the remote server, and reads host reports behind login-shell output.**
+**Remote SSH Connect now always goes through, Disconnect/Cancel/Stop/Delete act at once, remote projects get terminal threads, and the terminal copies its selection.**
 
 ### Fixed
 
@@ -14,6 +14,12 @@
   - Clicking Connect first ends this desktop's tunnel and shared connection to the host, so a hung or leftover master is replaced (a master on the shared socket is asked to exit) instead of reused.
   - A user Connect replaces a running remote server even when it is newer than this build; background reconnects still never downgrade another desktop's server.
   - A failed user Connect retries once on a fresh connection before reporting the error.
+- **Disconnect, Cancel, Stop server and Delete act at once (`RemoteHostsSettingsPanel.tsx`, `remote_ssh.rs`)**: they stay enabled while a host connects and override whatever is running for it; a shared connection still coming up is ended immediately instead of after its 20 s wait, and is not kept if the host was disconnected meanwhile.
+
+### Added
+
+- **Terminal threads on remote hosts (`RemoteHostsSidebarSection.tsx`, `hostThreadCreate.ts`)**: each project of a connected host has a New terminal thread button that opens a terminal-first thread running on the host.
+- **Copy from the terminal (`apps/web/src/components/terminal/`)**: Ctrl+Shift+C (Linux/Windows) or Cmd+C (macOS) copies the selection, Ctrl+C stays SIGINT; the selection menu offers Copy next to Add to chat.
 
 ## 1.3.2 — 2026-12-03
 

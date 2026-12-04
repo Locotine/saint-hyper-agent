@@ -1858,6 +1858,8 @@ impl RemoteSshManager {
         // Two connects racing on the same host would both start a master; the loser cannot bind
         // the socket and lingers as a plain connection (see remove_stale_control_socket).
         let host = entry.host.as_str();
+        // A disconnect, stop or forget while the master comes up ends the wait at once.
+        let generation = self.generation(host);
         let master_lock = control_master_lock_for(host);
         let _guard = master_lock
             .lock()
@@ -1905,6 +1907,10 @@ impl RemoteSshManager {
                 );
                 return;
             }
+            if self.generation(host) != generation {
+                Self::kill_and_reap(child);
+                return;
+            }
             if answers() {
                 break;
             }
@@ -1934,6 +1940,11 @@ impl RemoteSshManager {
             control_path: Some(socket),
             owns_control_path: false,
         };
+        if self.generation(host) != generation {
+            // Disconnected while it came up: do not leave a login behind.
+            Self::kill_and_reap(master);
+            return;
+        }
         if let Some(prev) = self
             .masters
             .lock()

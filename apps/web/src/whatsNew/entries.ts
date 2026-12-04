@@ -33,6 +33,24 @@ export const WHATS_NEW_ENTRIES: readonly WhatsNewEntry[] = [
         details:
           'Connect now ends this desktop\'s old tunnel and shared connection before probing, replaces a running remote server even when it is newer, and reads host reports even when the login shell prints a terminal title without a newline (fixes "Could not reach the host (ssh exit 0)" on some Macs).',
       },
+      {
+        id: "ssh-host-actions-act-at-once",
+        title: "Disconnect, Cancel, Stop and Delete act at once",
+        description:
+          "Remote host actions no longer wait for a connect in progress: they stay available and take over immediately.",
+      },
+      {
+        id: "remote-terminal-threads",
+        title: "Terminal threads on remote hosts",
+        description:
+          "Each project on a connected host has a New terminal thread button that opens a terminal running on the host.",
+      },
+      {
+        id: "terminal-copy",
+        title: "Copy from the terminal",
+        description:
+          "Select text and press Ctrl+Shift+C (Cmd+C on Mac), or choose Copy from the selection menu. Ctrl+C still stops the running command.",
+      },
     ],
   },
   {

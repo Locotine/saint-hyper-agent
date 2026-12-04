@@ -82,7 +82,11 @@ async function resolveHostModelSelection(
   );
 }
 
-export async function createHostThread(hostId: HostId, projectId: ProjectId): Promise<ThreadId> {
+export async function createHostThread(
+  hostId: HostId,
+  projectId: ProjectId,
+  options?: { readonly entryPoint?: "chat" | "terminal" },
+): Promise<ThreadId> {
   const host = hostHandle(hostId);
   const api = host.requireApi();
   const state = host.store.getState();
@@ -103,7 +107,7 @@ export async function createHostThread(hostId: HostId, projectId: ProjectId): Pr
     commandId: newCommandId(),
     threadId,
     projectId,
-    title: GENERIC_CHAT_THREAD_TITLE,
+    title: options?.entryPoint === "terminal" ? "New terminal" : GENERIC_CHAT_THREAD_TITLE,
     modelSelection,
     runtimeMode: DEFAULT_RUNTIME_MODE,
     interactionMode: DEFAULT_INTERACTION_MODE,

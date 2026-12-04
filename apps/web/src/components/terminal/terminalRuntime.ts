@@ -32,7 +32,13 @@ import { hasOpenDismissibleOverlay } from "~/lib/editableEventTarget";
 import { emitTerminalWorkspaceActivity } from "~/lib/workspaceRefreshBus";
 
 import { openInPreferredEditor } from "../../editorPreferences";
-import { isTerminalClearShortcut, terminalNavigationShortcutData } from "../../keybindings";
+import {
+  isTerminalClearShortcut,
+  isTerminalCopyShortcut,
+  terminalNavigationShortcutData,
+} from "../../keybindings";
+import { copyTextToClipboard } from "~/hooks/useCopyToClipboard";
+import { terminalSelectionCopyText } from "./terminalSelectionActions";
 import {
   collectWrappedTerminalLinkLine,
   extractTerminalLinks,
@@ -987,7 +993,7 @@ export function createRuntimeEntry(config: TerminalRuntimeConfig): TerminalRunti
   const handleCopy = (event: ClipboardEvent) => {
     const selection = terminal.getSelection();
     if (!selection) return;
-    const trimmed = selection.replace(/[^\S\n]+$/gm, "");
+    const trimmed = terminalSelectionCopyText(selection);
     if (trimmed === selection) return;
 
     if (event.clipboardData) {
@@ -1089,6 +1095,18 @@ export function createRuntimeEntry(config: TerminalRuntimeConfig): TerminalRunti
       !event.shiftKey
     ) {
       return true;
+    }
+
+    if (isTerminalCopyShortcut(event)) {
+      // WebKitGTK raises no `copy` event for Ctrl+Shift+C, and a Ctrl+Shift+C reaching xterm
+      // would send ^C to the shell; copy the selection ourselves either way.
+      event.preventDefault();
+      event.stopPropagation();
+      const selection = terminal.getSelection();
+      if (selection) {
+        void copyTextToClipboard(terminalSelectionCopyText(selection)).catch(() => undefined);
+      }
+      return false;
     }
 
     const navigationData = terminalNavigationShortcutData(event);

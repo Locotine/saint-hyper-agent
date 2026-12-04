@@ -43,6 +43,7 @@ import {
   NewThreadIcon,
   RefreshCwIcon,
   ServerIcon,
+  TerminalIcon,
   TrashCanIcon,
 } from "~/lib/icons";
 import { cn } from "~/lib/utils";
@@ -218,7 +219,7 @@ function RemoteProjectRow(props: {
                   "min-w-0 flex-1 pl-4",
                   offline
                     ? null
-                    : "group-hover/project-header:pr-[3.5rem] project-header-focus:pr-[3.5rem]",
+                    : "group-hover/project-header:pr-[5rem] project-header-focus:pr-[5rem]",
                 )}
                 onClick={() => collapsed.toggle(projectCollapseKey)}
                 onContextMenu={(event) => {
@@ -270,6 +271,13 @@ function RemoteProjectRow(props: {
         )}
         {offline ? null : (
           <SidebarSectionToolbar placement="overlay" revealOnHover>
+            <SidebarIconButton
+              icon={TerminalIcon}
+              label={`New terminal thread in ${project.title} on ${host}`}
+              tooltip={`New terminal thread on ${host}`}
+              tooltipSide="top"
+              onClick={() => void startThread(hostId, host, projectId, { entryPoint: "terminal" })}
+            />
             <SidebarIconButton
               icon={NewThreadIcon}
               label={`New thread in ${project.title} on ${host}`}
