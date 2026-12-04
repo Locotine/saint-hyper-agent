@@ -81,6 +81,10 @@ export function createTerminalImeGuard(options: TerminalImeGuardOptions): Termin
   let lastCommittedText = "";
   let lastCompositionEndAt = -Infinity;
   let sawNormalKeyDownSinceEnd = false;
+  // Printable key from the last non-IME keydown. xterm sends it itself (keydown/keypress), but
+  // WebKitGTK + fcitx5/ibus can still fire `insertText` for it (e.g. Space); that echo must not be
+  // sent again. Cleared by the next keydown or the matching input.
+  let xtermHandledKey: string | null = null;
 
   const clearPendingFlush = () => {
     cancelPendingFlush?.();
@@ -111,6 +115,11 @@ export function createTerminalImeGuard(options: TerminalImeGuardOptions): Termin
         if (inputType === "insertFromComposition") return "pass";
         const data = normalizeTerminalImeCommitData(rawData);
         if (data.length === 0) return "suppress";
+        if (xtermHandledKey !== null && data === xtermHandledKey) {
+          xtermHandledKey = null;
+          return "suppress";
+        }
+        xtermHandledKey = null;
         options.onCommit(data);
         return "handled";
       }
@@ -171,10 +180,14 @@ export function createTerminalImeGuard(options: TerminalImeGuardOptions): Termin
     },
 
     shouldSuppressKeyDown: (event: TerminalImeKeyDownEventLike) => {
+      xtermHandledKey = null;
       if (event.isComposing || event.keyCode === 229) {
         return false;
       }
       sawNormalKeyDownSinceEnd = true;
+      const printable =
+        [...event.key].length === 1 && !event.ctrlKey && !event.metaKey && !event.altKey;
+      if (printable) xtermHandledKey = normalizeTerminalImeCommitData(event.key);
       if (
         !event.ctrlKey &&
         !event.metaKey &&
@@ -184,6 +197,7 @@ export function createTerminalImeGuard(options: TerminalImeGuardOptions): Termin
         now() - lastCompositionEndAt <= POST_COMPOSITION_SPACE_DEDUP_MS
       ) {
         lastCommittedText = "";
+        xtermHandledKey = null;
         return true;
       }
       return false;
@@ -212,6 +226,7 @@ export function createTerminalImeGuard(options: TerminalImeGuardOptions): Termin
       composing = false;
       clearPendingFlush();
       lastCommittedText = "";
+      xtermHandledKey = null;
     },
   };
 }

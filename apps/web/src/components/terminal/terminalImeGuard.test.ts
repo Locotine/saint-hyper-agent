@@ -202,4 +202,18 @@ describe("createTerminalImeGuard", () => {
     expect(guard.handleInputEvent({ inputType: "insertText", data: "được" })).toBe("handled");
     expect(committed).toEqual(["được", "được"]);
   });
+
+  it("does not resend a Space xterm already sent from its keydown/keypress", () => {
+    const { guard, committed } = makeGuard();
+    // fcitx5 passes Space through as a real keydown (xterm sends " "), WebKitGTK still fires
+    // insertText " " for it.
+    expect(guard.shouldSuppressKeyDown({ key: " ", keyCode: 32 })).toBe(false);
+    expect(guard.handleInputEvent({ inputType: "insertText", data: " " })).toBe("suppress");
+    // A later IME insertText of the same text is still sent.
+    expect(guard.handleInputEvent({ inputType: "insertText", data: " " })).toBe("handled");
+    // 229 keydowns never mark a key as xterm-handled.
+    expect(guard.shouldSuppressKeyDown({ key: "Process", keyCode: 229 })).toBe(false);
+    expect(guard.handleInputEvent({ inputType: "insertText", data: " " })).toBe("handled");
+    expect(committed).toEqual([" ", " "]);
+  });
 });
