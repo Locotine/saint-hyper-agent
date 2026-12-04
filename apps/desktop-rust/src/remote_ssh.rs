@@ -1041,14 +1041,32 @@ impl RemoteSshManager {
         if force_reconnect && connected {
             self.set_phase(&host, &host_key, &remote_root, "reconnecting", None);
         }
+        // Connect clicked by the user always wins: drop whatever connection this desktop
+        // still holds to the host (a hung master, an old tunnel), so ensure_control_master
+        // also asks any leftover master on the shared socket to exit and starts a fresh one.
+        let user_connect = !force_reconnect;
+        if user_connect {
+            self.drop_host_connection(&host);
+        }
 
-        match self.run_connect(
+        let mut attempt = self.run_connect(
             &entry,
             &remote_root,
             &host_key,
             force_reconnect && connected,
+            user_connect,
             generation,
-        ) {
+        );
+        if user_connect && matches!(&attempt, Err(message) if message != CONNECT_CANCELLED) {
+            if let Err(message) = &attempt {
+                eprintln!(
+                    "[remote-ssh] {host} connect failed, retrying on a new connection: {message}"
+                );
+            }
+            self.drop_host_connection(&host);
+            attempt = self.run_connect(&entry, &remote_root, &host_key, false, true, generation);
+        }
+        match attempt {
             Ok(state) => Ok(state),
             Err(message) => {
                 if let Some(child) = self.tunnels.lock().ok().and_then(|mut t| t.remove(&host)) {
@@ -1072,6 +1090,8 @@ impl RemoteSshManager {
         host_key: &str,
         // A background reconnect keeps its `reconnecting` phase instead of flashing the steps.
         quiet: bool,
+        // Replace a running server even when it is newer than this build (user clicked Connect).
+        take_over: bool,
         generation: u64,
     ) -> Result<DesktopRemoteSshHostState, String> {
         let host = entry.host.as_str();
@@ -1131,12 +1151,20 @@ impl RemoteSshManager {
             .as_ref()
             .filter(|s| scripts::compare_install_versions(&s.version, &identity.version) > 0)
         {
-            // Never downgrade a server another desktop of this account runs: both would keep
-            // restarting each other's version.
-            return Err(format!(
+            // Background reconnects never downgrade a server another desktop of this account
+            // runs (both would keep restarting each other's version); a user's Connect does,
+            // through the start step below, which stops the running server first.
+            if take_over {
+                eprintln!(
+                    "[remote-ssh] {host} replacing the running Saint {} with this computer's {}",
+                    server.version, identity.version
+                );
+            } else {
+                return Err(format!(
                 "{host} already runs Saint {}, newer than this computer's {}. Update Saint on this computer to connect.",
-                server.version, identity.version
-            ));
+                    server.version, identity.version
+                ));
+            }
         }
 
         // Every desktop of the account shares one server. One running the same app version from
@@ -1802,6 +1830,14 @@ impl RemoteSshManager {
             .ok()
             .and_then(|mut masters| masters.get_mut(host).map(SshProcess::is_running))
             .unwrap_or(false)
+    }
+
+    /// Ends this desktop's tunnel and master to `host`, so the next connect starts clean.
+    fn drop_host_connection(&self, host: &str) {
+        if let Some(child) = self.tunnels.lock().ok().and_then(|mut t| t.remove(host)) {
+            Self::kill_and_reap(child);
+        }
+        self.close_master(host);
     }
 
     /// Ends this desktop's master to `host`, which closes every forward it holds.
@@ -2650,7 +2686,14 @@ impl RemoteSshManager {
                         ))
                     })
                 }
-                _ => self.run_connect(&entry, &state.remote_root, &host_key, true, generation),
+                _ => self.run_connect(
+                    &entry,
+                    &state.remote_root,
+                    &host_key,
+                    true,
+                    false,
+                    generation,
+                ),
             };
             match result {
                 Ok(_) => {

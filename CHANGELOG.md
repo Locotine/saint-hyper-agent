@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.3.3 — 2026-12-04
+
+**Remote SSH Connect now always goes through: it replaces stale connections, takes over the remote server, and reads host reports behind login-shell output.**
+
+### Fixed
+
+- **Remote SSH probe behind login-shell output (`apps/desktop-rust/src/remote_ssh_scripts.rs`)**: a login shell that prints bytes without a newline (for example a macOS profile setting the terminal title with `ESC ]0;host BEL`) no longer makes Connect fail with "Could not reach the host (ssh exit 0)"; `SAINT_REMOTE` reports are found anywhere in the line.
+
+### Changed
+
+- **Connect always takes over (`apps/desktop-rust/src/remote_ssh.rs`)**:
+  - Clicking Connect first ends this desktop's tunnel and shared connection to the host, so a hung or leftover master is replaced (a master on the shared socket is asked to exit) instead of reused.
+  - A user Connect replaces a running remote server even when it is newer than this build; background reconnects still never downgrade another desktop's server.
+  - A failed user Connect retries once on a fresh connection before reporting the error.
+
 ## 1.3.2 — 2026-12-03
 
 **Fixed Vietnamese typing with fcitx5-lotus in the integrated terminal on Linux and made SSH remote reconnects immune to forwards declared in the user's `~/.ssh/config`.**

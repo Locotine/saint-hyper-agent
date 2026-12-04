@@ -649,7 +649,13 @@ pub fn stop_script(t: &Target) -> Result<String, String> {
 fn find_report(stdout: &str, kind: &str) -> Option<serde_json::Value> {
     stdout
         .lines()
-        .filter_map(|line| line.trim_end_matches('\r').strip_prefix(REPORT_PREFIX))
+        // Login shells may print bytes without a trailing newline (a macOS profile setting
+        // the terminal title with `ESC ]0;host BEL`), so the report can start mid-line.
+        .filter_map(|line| {
+            let line = line.trim_end_matches('\r');
+            line.rfind(REPORT_PREFIX)
+                .map(|at| &line[at + REPORT_PREFIX.len()..])
+        })
         .filter_map(|json| serde_json::from_str::<serde_json::Value>(json).ok())
         .find(|v| v.get("kind").and_then(|k| k.as_str()) == Some(kind))
 }
@@ -910,6 +916,18 @@ mod tests {
             );
             let _ = std::fs::remove_dir_all(&scratch);
         }
+    }
+
+    #[test]
+    fn parses_report_after_unterminated_shell_output() {
+        let out = "\x1b]0;ADLCsMacStudio.lan\x07SAINT_REMOTE {\"kind\":\"probe\",\"node\":\"v22.23.4\",\"tar\":true,\"installed\":false,\"deps\":true,\"server\":{\"info\":{\"port\":58632,\"version\":\"1.3.2-77bfb758e38d\"},\"token\":\"tok\"}}\r\n";
+        let p = parse_probe(out).unwrap();
+        assert_eq!(p.node_version.as_deref(), Some("v22.23.4"));
+        assert_eq!(p.server.unwrap().port, 58632);
+        assert_eq!(
+            parse_started_port("]0;host\x07SAINT_REMOTE {\"kind\":\"started\",\"port\":5123}"),
+            Some(5123)
+        );
     }
 
     #[test]

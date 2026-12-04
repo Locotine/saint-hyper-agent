@@ -22,6 +22,20 @@ import type { WhatsNewEntry } from "./logic";
 
 export const WHATS_NEW_ENTRIES: readonly WhatsNewEntry[] = [
   {
+    version: "1.3.3",
+    date: "Dec 4",
+    features: [
+      {
+        id: "ssh-connect-always-takes-over",
+        title: "Connect to a remote host always goes through",
+        description:
+          "Clicking Connect replaces stale SSH connections from this computer and takes over the remote Saint server, retrying once if the first try fails.",
+        details:
+          'Connect now ends this desktop\'s old tunnel and shared connection before probing, replaces a running remote server even when it is newer, and reads host reports even when the login shell prints a terminal title without a newline (fixes "Could not reach the host (ssh exit 0)" on some Macs).',
+      },
+    ],
+  },
+  {
     version: "1.3.2",
     date: "Dec 3",
     features: [
