@@ -22,6 +22,30 @@ import type { WhatsNewEntry } from "./logic";
 
 export const WHATS_NEW_ENTRIES: readonly WhatsNewEntry[] = [
   {
+    version: "1.3.4",
+    date: "Dec 4",
+    features: [
+      {
+        id: "terminal-single-space",
+        title: "One Space, one space in the terminal",
+        description:
+          "Pressing Space in the terminal with fcitx5 or ibus on Linux no longer types two spaces.",
+      },
+      {
+        id: "command-output-cards",
+        title: "Slash command results as cards",
+        description:
+          "/usage, /cost, /context, /mcp, /model and /config show their results as readable cards instead of raw text.",
+      },
+      {
+        id: "antigravity-slash-commands",
+        title: "Antigravity slash commands answered by Saint",
+        description:
+          "In Antigravity threads, /usage, /quota, /credits, /context, /mcp, /model, /config and /help are handled by Saint and never sent to the model.",
+      },
+    ],
+  },
+  {
     version: "1.3.3",
     date: "Dec 4",
     features: [

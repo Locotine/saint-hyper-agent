@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.3.4 — 2026-12-04
+
+**One Space in the terminal types one space again, and slash commands like /usage, /context and /mcp render as cards.**
+
+### Fixed
+
+- **Space typed twice in the terminal (`apps/web/src/components/terminal/terminalImeGuard.ts`)**: with fcitx5/ibus on WebKitGTK, a key the IME passes through (Space) was sent by xterm and again from the `insertText` input event that WebKitGTK still fires for it. The input echo of a key xterm already sent is now dropped; IME commits and Uinput replacement text are still sent.
+
+### Added
+
+- **Command-output cards (`apps/web`, `apps/server/src/provider/`)**: Claude `/usage` and `/cost` render as a usage card (Context, 5h and Weekly rings, contributions, top skills/subagents/MCP), `/context` as a ring with category bars, `/mcp` as a live server list, `/model` and `/config` as cards; plain command output keeps line breaks, bullet lists and tab-separated tables.
+- **Saint-handled Antigravity slash commands (`antigravitySlashGuard.ts`)**: `/usage`, `/quota`, `/credits`, `/context`, `/mcp`, `/model`, `/config` and `/help` are answered by Saint and never sent to the model.
+
 ## 1.3.3 — 2026-12-04
 
 **Remote SSH Connect now always goes through, Disconnect/Cancel/Stop/Delete act at once, remote projects get terminal threads, and the terminal copies its selection.**
