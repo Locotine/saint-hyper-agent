@@ -925,10 +925,13 @@ export const MessagesTimeline = memo(function MessagesTimeline({
     ],
   );
   const rows = useStableRows(rawRows);
-  const slashCommandReplies = useMemo(
+  // Rebuilt on every streamed flush; kept identity-stable while unchanged so it does not
+  // change `renderRowContent` (and so `extraData`), which would re-render every mounted row.
+  const derivedSlashCommandReplies = useMemo(
     () => deriveSlashCommandReplies(timelineEntries),
     [timelineEntries],
   );
+  const slashCommandReplies = useStableValue(derivedSlashCommandReplies, mapsEqual);
   const canRenderForkSourceDivider = forkSource !== null && onOpenThread !== undefined;
   const forkSourceDivider = useMemo(
     () =>
