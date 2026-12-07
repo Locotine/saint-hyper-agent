@@ -15,12 +15,18 @@ const harness = vi.hoisted(() => ({
     },
   ],
   threadShells: [] as Array<Record<string, unknown>>,
+  remoteHostIds: [] as string[],
+  remoteThreadShells: {} as Record<string, Array<Record<string, unknown>>>,
+  remoteAliases: {} as Record<string, string>,
   projects: [{ id: "project-1", name: "Project One" }],
   removeDeletedThreadFromClientState: vi.fn(),
   mutateAsync: vi.fn(),
   invalidateQueries: vi.fn(),
   confirm: vi.fn(async (_message: string) => true),
   deleteArchivedThreadsFromClient: vi.fn(async (_input: { threadIds: string[] }) => {}),
+  dispatchCommand: vi.fn(async (_hostId: string, _command: Record<string, unknown>) => ({
+    sequence: 1,
+  })),
 }));
 
 vi.mock("@tanstack/react-query", () => ({
@@ -39,19 +45,89 @@ vi.mock("~/lib/gitReactQuery", () => ({
 }));
 
 vi.mock("~/storeSelectors", () => ({
-  createThreadShellsSelector: () => () => harness.threadShells,
+  createThreadShellsSelector: () => (state: { threadShells: unknown }) => state.threadShells,
 }));
 
-vi.mock("~/store", () => ({
-  useStore: (selector: (store: Record<string, unknown>) => unknown) =>
-    selector({
-      projects: harness.projects,
-      removeDeletedThreadFromClientState: harness.removeDeletedThreadFromClientState,
+function shellsFor(hostId: string) {
+  return hostId === "local" ? harness.threadShells : (harness.remoteThreadShells[hostId] ?? []);
+}
+
+// `useStore` reads the store of the enclosing `HostScope`, like the real host-scoped hook.
+vi.mock("~/store", async () => {
+  const React = await import("react");
+  const HostIdContext = React.createContext("local");
+  return {
+    HostIdContext,
+    useStore: (selector: (store: Record<string, unknown>) => unknown) =>
+      selector({
+        projects: harness.projects,
+        threadShells: shellsFor(React.useContext(HostIdContext)),
+        removeDeletedThreadFromClientState: harness.removeDeletedThreadFromClientState,
+      }),
+  };
+});
+
+vi.mock("~/hosts/hostScope", async () => {
+  const React = await import("react");
+  const { HostIdContext } = (await import("~/store")) as unknown as {
+    HostIdContext: React.Context<string>;
+  };
+  return {
+    HostScope: ({ hostId, children }: { hostId: string; children: React.ReactNode }) =>
+      React.createElement(HostIdContext.Provider, { value: hostId }, children),
+    useHostId: () => React.useContext(HostIdContext),
+  };
+});
+
+vi.mock("~/hosts/hostStores", () => ({
+  useRemoteHostIds: () => harness.remoteHostIds,
+  hostStores: {
+    subscribe: () => () => {},
+    hostIds: () => ["local", ...harness.remoteHostIds],
+    peek: (hostId: string) => ({
+      getState: () => {
+        const shells = shellsFor(hostId);
+        return {
+          threadIds: shells.map((shell) => shell.id),
+          threadShellById: Object.fromEntries(shells.map((shell) => [shell.id, shell])),
+        };
+      },
     }),
+  },
+}));
+
+vi.mock("~/hosts/hostApi", () => ({
+  apiFor: (hostId: string) => ({
+    orchestration: {
+      hostId,
+      getShellSnapshot: async () => ({ threads: shellsFor(hostId) }),
+      dispatchCommand: (command: Record<string, unknown>) =>
+        harness.dispatchCommand(hostId, command),
+    },
+    automation: {
+      list: async () => ({ definitions: [] }),
+    },
+  }),
+}));
+
+vi.mock("~/hooks/useRemoteSshState", () => ({ useRemoteSshState: () => null }));
+
+vi.mock("./remoteHostsSettingsModel", () => ({
+  remoteHostAlias: (_state: unknown, hostId: string) => harness.remoteAliases[hostId] ?? null,
 }));
 
 vi.mock("~/nativeApi", () => {
-  const api = { dialogs: { confirm: harness.confirm }, orchestration: {} };
+  const api = {
+    dialogs: { confirm: harness.confirm },
+    orchestration: {
+      getShellSnapshot: async () => ({ threads: shellsFor("local") }),
+      dispatchCommand: (command: Record<string, unknown>) =>
+        harness.dispatchCommand("local", command),
+    },
+    automation: {
+      list: async () => ({ definitions: [] }),
+    },
+  };
   return { readLocalNativeApi: () => api, ensureLocalNativeApi: () => api };
 });
 
@@ -79,8 +155,12 @@ describe("ConversationStorageSettingsPanels", () => {
   afterEach(() => {
     document.body.innerHTML = "";
     harness.threadShells = [];
+    harness.remoteHostIds = [];
+    harness.remoteThreadShells = {};
+    harness.remoteAliases = {};
     harness.confirm.mockClear();
     harness.deleteArchivedThreadsFromClient.mockClear();
+    harness.dispatchCommand.mockClear();
   });
 
   it("uses one association rule for direct and associated worktree paths", async () => {
@@ -182,7 +262,9 @@ describe("ConversationStorageSettingsPanels", () => {
     ];
 
     const screen = await render(<ArchivedSettingsPanel active />);
-    await expect.element(screen.getByText("2 archived threads")).toBeVisible();
+    await expect.element(screen.getByText("This computer · 2 archived threads")).toBeVisible();
+    expect(document.body.textContent).toContain("Local");
+    expect(document.body.textContent).toContain("Project One");
     await screen.getByRole("button", { name: "Delete all" }).click();
 
     await vi.waitFor(() => expect(harness.deleteArchivedThreadsFromClient).toHaveBeenCalledOnce());
@@ -204,5 +286,87 @@ describe("ConversationStorageSettingsPanels", () => {
 
     await vi.waitFor(() => expect(harness.confirm).toHaveBeenCalledOnce());
     expect(harness.deleteArchivedThreadsFromClient).not.toHaveBeenCalled();
+  });
+  it("lists a connected host's archived threads and deletes them on that host", async () => {
+    harness.remoteHostIds = ["ssh:ac-ubuntu-7"];
+    harness.remoteAliases = { "ssh:ac-ubuntu-7": "ac-ubuntu-7" };
+    harness.remoteThreadShells = {
+      "ssh:ac-ubuntu-7": [
+        thread({ id: "remote-active", title: "Remote active" }),
+        thread({
+          id: "remote-archived",
+          title: "Remote archived",
+          archivedAt: "2026-01-02T00:00:00.000Z",
+        }),
+      ],
+    };
+
+    const screen = await render(<ArchivedSettingsPanel active />);
+    await expect.element(screen.getByText("ac-ubuntu-7 · 1 archived thread")).toBeVisible();
+    expect(document.body.textContent).toContain("Remote · ac-ubuntu-7");
+    expect(document.body.textContent).toContain("Project One");
+    expect(document.body.textContent).toContain("Remote archived");
+    expect(document.body.textContent).not.toContain("Remote active");
+    expect(document.body.textContent).not.toContain("No archived threads");
+
+    await screen.getByRole("button", { name: "Delete all" }).click();
+    await vi.waitFor(() => expect(harness.deleteArchivedThreadsFromClient).toHaveBeenCalledOnce());
+    expect(harness.deleteArchivedThreadsFromClient.mock.calls[0]?.[0]).toMatchObject({
+      api: { hostId: "ssh:ac-ubuntu-7" },
+      threadIds: ["remote-archived"],
+    });
+  });
+
+  it("cleans up inactive threads older than 7 days across local and remote hosts from Archived", async () => {
+    const oldDate = new Date(Date.now() - 10 * 24 * 60 * 60 * 1000).toISOString();
+    const recentDate = new Date(Date.now() - 2 * 24 * 60 * 60 * 1000).toISOString();
+    harness.threadShells = [
+      thread({ id: "local-stale", title: "Local stale", createdAt: oldDate, updatedAt: oldDate }),
+      thread({
+        id: "local-pinned-stale",
+        title: "Local pinned",
+        createdAt: oldDate,
+        updatedAt: oldDate,
+        isPinned: true,
+      }),
+      thread({
+        id: "local-recent",
+        title: "Local recent",
+        createdAt: recentDate,
+        updatedAt: recentDate,
+      }),
+    ];
+    harness.remoteHostIds = ["ssh:ac-ubuntu-7"];
+    harness.remoteAliases = { "ssh:ac-ubuntu-7": "ac-ubuntu-7" };
+    harness.remoteThreadShells = {
+      "ssh:ac-ubuntu-7": [
+        thread({
+          id: "remote-stale",
+          title: "Remote stale",
+          createdAt: oldDate,
+          updatedAt: oldDate,
+        }),
+      ],
+    };
+
+    const screen = await render(<ArchivedSettingsPanel active />);
+    await expect
+      .element(
+        screen.getByText("2 threads older than 7 days ready to archive (1 Local · 1 Remote)."),
+      )
+      .toBeVisible();
+
+    await screen.getByRole("button", { name: "Clean up now" }).click();
+
+    await vi.waitFor(() => expect(harness.dispatchCommand).toHaveBeenCalledTimes(2));
+    expect(harness.confirm).toHaveBeenCalledOnce();
+    expect(harness.dispatchCommand).toHaveBeenCalledWith(
+      "local",
+      expect.objectContaining({ type: "thread.archive", threadId: "local-stale" }),
+    );
+    expect(harness.dispatchCommand).toHaveBeenCalledWith(
+      "ssh:ac-ubuntu-7",
+      expect.objectContaining({ type: "thread.archive", threadId: "remote-stale" }),
+    );
   });
 });

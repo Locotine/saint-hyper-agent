@@ -109,13 +109,13 @@ export function deriveUsageReportRings(input: {
   const fiveHour = limitRing(
     "five-hour",
     "5h",
-    pickUsageWindowRow(liveRows, "5h", provider),
+    pickUsageWindowRow(liveRows, "5h"),
     report?.limits.find((limit) => limit.kind === "session"),
   );
   const weekly = limitRing(
     "weekly",
     "Weekly",
-    pickUsageWindowRow(liveRows, "Weekly", provider),
+    pickUsageWindowRow(liveRows, "Weekly"),
     report?.limits.find((limit) => limit.kind === "weekAll"),
   );
   const extra = (report?.limits ?? [])
@@ -141,7 +141,7 @@ export interface UsageGroupRow {
 
 /**
  * Every account window as a bar, for providers whose models share pooled quotas
- * (Antigravity: the Gemini pool's plain `5h`/`Weekly` and named pools such as `Claude 5h`).
+ * (Antigravity: the Gemini pool's plain `5h`/`Weekly`).
  */
 export function deriveUsageGroupRows(
   provider: ProviderKind,

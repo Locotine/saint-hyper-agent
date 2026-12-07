@@ -832,7 +832,8 @@ function runtimeStopControlReceipt(value: unknown): ProviderRuntimeStopControlRe
     !(
       raw.retiredLifecycleGeneration === undefined ||
       typeof raw.retiredLifecycleGeneration === "string"
-    )
+    ) ||
+    !(raw.settledInPlace === undefined || raw.settledInPlace === true)
   )
     return undefined;
   return {
@@ -843,6 +844,7 @@ function runtimeStopControlReceipt(value: unknown): ProviderRuntimeStopControlRe
     ...(raw.retiredLifecycleGeneration !== undefined
       ? { retiredLifecycleGeneration: raw.retiredLifecycleGeneration }
       : {}),
+    ...(raw.settledInPlace === true ? { settledInPlace: true as const } : {}),
   };
 }
 
@@ -4401,6 +4403,7 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
         let rotationStarted = false;
         let interruptedAdapter: ProviderAdapterShape<ProviderAdapterError> | undefined;
         let interruptedBinding: ProviderRuntimeBinding | undefined;
+        let activeControlReceipt: ProviderRuntimeStopControlReceipt | undefined;
         // Conditional controls use the same deadline, but fail on contention
         // instead of bypassing the lock protecting their observed generation.
         const runInterrupt: typeof lifecycle.runCurrentUrgent =
@@ -4441,7 +4444,11 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
                     operation: "ProviderService.interruptTurn",
                   })
                 : undefined;
-              if (controlReceipt?.retiredLifecycleGeneration !== undefined) return;
+              if (
+                controlReceipt?.retiredLifecycleGeneration !== undefined ||
+                controlReceipt?.settledInPlace === true
+              )
+                return;
               const routed = yield* resolveRoutableSession({
                 threadId: input.threadId,
                 operation: "ProviderService.interruptTurn",
@@ -4494,6 +4501,7 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
               if (controlReceipt !== undefined) {
                 // Write the original target before the irreversible adapter call.
                 yield* persistStopControlTarget(binding, controlReceipt);
+                activeControlReceipt = controlReceipt;
               }
               if (providerTurnId === undefined) {
                 return yield* new ProviderValidationError({
@@ -4603,6 +4611,11 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
             // is blocked, deferred interruption must not skip resolve/delete.
             const fence = yield* acquireProviderInterruptionFence(input.threadId);
             const rotateAfterInterrupt = Effect.gen(function* () {
+              // If interruptActiveTurn returned early for an already-completed
+              // stop receipt, do not renew or tear down a warm replacement turn.
+              if (!rotationStarted) {
+                return;
+              }
               // When the adapter can rotate its Agent Gateway credential in place
               // (keeping the provider child process and any background tasks alive),
               // prefer in-process renewal over tearing down the entire process.
@@ -4622,6 +4635,10 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
                     Option.getOrUndefined(yield* directory.getBinding(input.threadId)) ??
                     interruptedBinding;
                   if (latestBinding) {
+                    const settledControlReceipt =
+                      activeControlReceipt !== undefined
+                        ? { ...activeControlReceipt, settledInPlace: true as const }
+                        : undefined;
                     yield* withBindingWriteLock(
                       input.threadId,
                       directory.upsert({
@@ -4631,6 +4648,9 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
                         runtimePayload: {
                           ...runtimePayloadRecord(latestBinding.runtimePayload),
                           activeTurnId: null,
+                          ...(settledControlReceipt !== undefined
+                            ? { providerStopControlReceipt: settledControlReceipt }
+                            : {}),
                           [AGENT_GATEWAY_CREDENTIAL_ROTATION_REQUIRED]: false,
                           lastRuntimeEvent: "provider.interruptTurnRenewed",
                           lastRuntimeEventAt: new Date().toISOString(),
@@ -5114,6 +5134,7 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
                 turnId: runtimeActiveTurnId(binding.runtimePayload),
                 operation: "ProviderService.stopRuntimeSession",
               });
+              if (controlReceipt?.settledInPlace === true) return;
               if (
                 rawInput.expectedLifecycleGeneration !== undefined ||
                 rawInput.controlRequestId !== undefined

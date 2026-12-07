@@ -3,11 +3,11 @@
 // Layer: Web query invalidation hook
 
 import {
-  PROJECT_WATCH_WORKSPACE_MAX_DIRECTORIES,
   WS_PROJECT_WORKSPACE_WATCH_CAPABILITY,
   type ProjectWorkspaceChangeEvent,
 } from "@saint/contracts";
 import { LOCAL_HOST_ID, parseHostId, type HostId } from "@saint/shared/hostId";
+import { normalizeWorkspaceWatchDirectories } from "@saint/shared/workspaceWatchKey";
 import { useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useSyncExternalStore } from "react";
 
@@ -65,19 +65,6 @@ function invalidateExtraWorkspaceProjectQueries(
   });
 }
 
-function normalizeWatchedDirectories(
-  directories?: ReadonlySet<string> | ReadonlyArray<string>,
-): readonly string[] {
-  if (!directories) return [];
-  const unique = new Set<string>();
-  for (const dir of directories) {
-    const normalized = dir.trim().replace(/^\/+|\/+$/gu, "");
-    if (!normalized || normalized === ".") continue;
-    unique.add(normalized);
-  }
-  return [...unique].toSorted().slice(0, PROJECT_WATCH_WORKSPACE_MAX_DIRECTORIES);
-}
-
 export function useWorkspaceChangeSubscription(input: {
   hostId?: HostId;
   cwd: string | null;
@@ -105,7 +92,7 @@ export function useWorkspaceChangeSubscription(input: {
     readServerHostTransport,
   );
 
-  const normalizedDirs = normalizeWatchedDirectories(input.directories);
+  const normalizedDirs = normalizeWorkspaceWatchDirectories(input.directories);
   const directoriesKey = normalizedDirs.join("\0");
   const stableDirectories = useMemo(
     () => (directoriesKey.length > 0 ? directoriesKey.split("\0") : []),
@@ -162,7 +149,10 @@ export function useWorkspaceChangeSubscription(input: {
           {
             cwd,
             ...(stableDirectories.length > 0 ? { directories: stableDirectories } : {}),
-            ...(watchGit ? { watchGit: true } : {}),
+            // Always send an explicit boolean: servers treat omitted `watchGit` as
+            // `true`, so omitting `false` makes Explorer collide with Git/Diff's
+            // `watchGit: true` stream on both current and older remote servers.
+            watchGit,
           },
           (event: ProjectWorkspaceChangeEvent) => {
             scheduleRefresh({ fullGit: event.gitChanged });

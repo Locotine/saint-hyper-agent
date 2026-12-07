@@ -262,7 +262,7 @@ const ALL_SETTINGS_NAV_ITEMS: readonly SettingsNavItem[] = [
     id: "archived",
     group: "archived",
     label: "Archived threads",
-    description: "Find and restore threads you previously archived.",
+    description: "Find, restore, and clean up archived or inactive threads.",
     icon: "archive",
     eyebrow: "Thread management",
   },

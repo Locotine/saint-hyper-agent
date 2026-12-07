@@ -96,6 +96,8 @@ export interface ProviderRuntimeStopControlReceipt {
   readonly turnId: TurnId | null;
   readonly providerThreadId?: string;
   readonly retiredLifecycleGeneration?: string;
+  /** Set when Stop finished via in-place credential renewal on the same warm generation. */
+  readonly settledInPlace?: true;
 }
 
 /** Internal Stop observation, captured with the runtime under its lifecycle lock. */

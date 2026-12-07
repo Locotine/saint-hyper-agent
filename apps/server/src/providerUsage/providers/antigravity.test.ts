@@ -152,7 +152,7 @@ describe("parseAntigravityQuota", () => {
 });
 
 describe("parseAntigravityQuotaSummary", () => {
-  it("maps the Gemini and third-party pools to 5h and weekly windows", () => {
+  it("maps only the Gemini pool to 5h and weekly windows, ignoring the third-party pool", () => {
     expect(parseAntigravityQuotaSummary(QUOTA_SUMMARY)).toEqual([
       {
         window: "5h",
@@ -163,18 +163,6 @@ describe("parseAntigravityQuotaSummary", () => {
       {
         window: "Weekly",
         usedPercent: 40,
-        resetsAt: "2026-06-04T12:00:00.000Z",
-        windowDurationMins: 10_080,
-      },
-      {
-        window: "Claude 5h",
-        usedPercent: 10,
-        resetsAt: "2026-05-28T17:00:00.000Z",
-        windowDurationMins: 300,
-      },
-      {
-        window: "Claude Weekly",
-        usedPercent: 0,
         resetsAt: "2026-06-04T12:00:00.000Z",
         windowDurationMins: 10_080,
       },
@@ -231,8 +219,9 @@ describe("antigravityUsageFetcher", () => {
       expect(target).toMatch(/^https:\/\/daily-cloudcode-pa\.googleapis\.com\//u);
       const headers = init?.headers as Record<string, string>;
       expect(headers.Authorization).toBe("Bearer ya29-access");
-      // Cloud Code answers consumer accounts with a 403 license error without this agent.
-      expect(headers["User-Agent"]).toBe("antigravity");
+      // Cloud Code gates consumer access and the Gemini 4 `gemini-5h`/`gemini-weekly` summary pool
+      // behind `antigravity/cli/<version>` (bare `antigravity` omits Gemini Models on Ultra).
+      expect(headers["User-Agent"]).toBe("antigravity/cli/1.5.25");
       if (isQuotaSummaryUrl(target)) {
         return jsonResponse(QUOTA_SUMMARY);
       }
@@ -255,12 +244,7 @@ describe("antigravityUsageFetcher", () => {
 
     expect(snapshot.status).toBe("ok");
     expect(snapshot.planName).toBe("Google AI Pro");
-    expect(snapshot.limits.map((limit) => limit.window)).toEqual([
-      "5h",
-      "Weekly",
-      "Claude 5h",
-      "Claude Weekly",
-    ]);
+    expect(snapshot.limits.map((limit) => limit.window)).toEqual(["5h", "Weekly"]);
     expect(snapshot.limits[0]).toMatchObject({ usedPercent: 75, windowDurationMins: 300 });
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
@@ -283,7 +267,7 @@ describe("antigravityUsageFetcher", () => {
 
     expect(snapshot.status).toBe("ok");
     expect(snapshot.planName).toBeUndefined();
-    expect(snapshot.limits).toHaveLength(4);
+    expect(snapshot.limits.map((limit) => limit.window)).toEqual(["5h", "Weekly"]);
   });
 
   it("falls back to legacy per-model quota when the summary RPC is missing", async () => {
@@ -613,12 +597,7 @@ describe("antigravityUsageFetcher", () => {
 
     expect(snapshot.status).toBe("ok");
     expect(snapshot.planName).toBe("Google AI Ultra");
-    expect(snapshot.limits.map((limit) => limit.window)).toEqual([
-      "Pro",
-      "Flash",
-      "Claude 5h",
-      "Claude Weekly",
-    ]);
+    expect(snapshot.limits.map((limit) => limit.window)).toEqual(["Pro", "Flash"]);
   });
 
   it("does not cache null keyring reads and invalidates cached keyring tokens once their expiry passes", async () => {
@@ -786,12 +765,7 @@ describe("antigravityUsageFetcher", () => {
 
     expect(snapshot.status).toBe("ok");
     expect(snapshot.planName).toBe("Google AI Pro");
-    expect(snapshot.limits.map((limit) => limit.window)).toEqual([
-      "5h",
-      "Weekly",
-      "Claude 5h",
-      "Claude Weekly",
-    ]);
+    expect(snapshot.limits.map((limit) => limit.window)).toEqual(["5h", "Weekly"]);
     expect(seenUrls).toEqual([
       "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary",
       "https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary",

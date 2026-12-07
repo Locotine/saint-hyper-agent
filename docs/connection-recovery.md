@@ -9,7 +9,11 @@ liveness, including responses and subscription chunks; a pong queued behind a la
 snapshot therefore does not cause a reconnect. **180 seconds of complete silence**
 starts the existing coalesced reconnect ladder. This exceeds the observed 45–60
 second stalls and bounds half-open connections used by paired remote clients.
-Socket errors and closures still start recovery immediately. A monotonic clock
+When an active unary RPC hits its deadline after **45 seconds or more of complete
+silence** (zero inbound frames or keepalive pongs), the transport starts that same
+coalesced reconnect immediately so dead sockets recover without waiting the rest
+of the 180-second idle silence window and turn settlement runs on the replacement
+socket. Socket errors and closures still start recovery immediately. A monotonic clock
 measures silence; background timer throttling can delay detection.
 Network-online and visibility changes do not shorten that bound: neither proves
 that the server has stopped responding, and a short wake-up timeout would also

@@ -95,6 +95,11 @@ import {
 } from "../Services/OrchestrationEngine.ts";
 
 const ORCHESTRATION_DISPATCH_TIMEOUT_MS = 45_000;
+const ORCHESTRATION_DISPATCH_TIMEOUT_RECOVERY_MS = 5_000;
+// Bounds how long dispatch() waits for an already in-flight worker to finish
+// timeout cleanup before returning OrchestrationCommandTimeoutError (45s + 10s
+// = 55s, safely below the 60s client WebSocket RPC timeout).
+const ORCHESTRATION_DISPATCH_INFLIGHT_GRACE_MS = 10_000;
 const ORCHESTRATION_COMMAND_CONCURRENCY = 4;
 const PROJECTION_RECOVERY_RETRY_DELAYS_MS = [100, 500, 2_000, 10_000, 30_000] as const;
 /** Coalesce/skip full projection rebuilds when large state DBs make repair multi-minute. */
@@ -1487,6 +1492,13 @@ const makeOrchestrationEngine = Effect.gen(function* () {
               envelope.attachmentPrincipal,
               envelope.settleOnly,
             ).pipe(
+              Effect.timeoutOption(`${ORCHESTRATION_DISPATCH_TIMEOUT_RECOVERY_MS} millis`),
+              Effect.flatMap(
+                Option.match({
+                  onNone: () => Effect.fail(error),
+                  onSome: Effect.succeed,
+                }),
+              ),
               Effect.match({
                 onFailure: (resolvedError) => ({ _tag: "Left" as const, left: resolvedError }),
                 onSuccess: (value) => ({ _tag: "Right" as const, right: value }),
@@ -1976,7 +1988,33 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                           commandType: command.type,
                           timeoutMs: ORCHESTRATION_DISPATCH_TIMEOUT_MS,
                         }),
-                        Effect.flatMap(() => Deferred.await(result)),
+                        Effect.flatMap(() =>
+                          Deferred.await(result).pipe(
+                            Effect.timeoutOption(
+                              `${ORCHESTRATION_DISPATCH_INFLIGHT_GRACE_MS} millis`,
+                            ),
+                            Effect.flatMap(
+                              Option.match({
+                                onNone: () =>
+                                  Effect.logWarning(
+                                    "orchestration dispatch timed out waiting for in-flight command settlement",
+                                  ).pipe(
+                                    Effect.annotateLogs({
+                                      commandId: command.commandId,
+                                      commandType: command.type,
+                                      timeoutMs:
+                                        ORCHESTRATION_DISPATCH_TIMEOUT_MS +
+                                        ORCHESTRATION_DISPATCH_INFLIGHT_GRACE_MS,
+                                    }),
+                                    Effect.flatMap(() =>
+                                      Effect.fail(makeCommandTimeoutError(command)),
+                                    ),
+                                  ),
+                                onSome: Effect.succeed,
+                              }),
+                            ),
+                          ),
+                        ),
                       )
                     : Effect.logWarning(
                         "orchestration dispatch timed out before command started",

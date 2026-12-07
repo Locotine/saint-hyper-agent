@@ -150,6 +150,31 @@ export function showAllRailUsageAccountsOnce(
   }
 }
 
+// Archive confirmation used to default to off, and saved settings still carry that `false`.
+// Turn it on once so the hover archive button asks first; switching it off afterwards sticks.
+const ARCHIVE_CONFIRM_DEFAULT_MIGRATION_STORAGE_KEY = "saint:archive-confirm-default:v1";
+
+export function enableArchiveConfirmationOnce(
+  storage: Storage | undefined = globalThis.localStorage,
+) {
+  try {
+    if (!storage || storage.getItem(ARCHIVE_CONFIRM_DEFAULT_MIGRATION_STORAGE_KEY) === "1") return;
+    storage.setItem(ARCHIVE_CONFIRM_DEFAULT_MIGRATION_STORAGE_KEY, "1");
+    const raw = storage.getItem(APP_SETTINGS_STORAGE_KEY);
+    if (!raw) return;
+    const stored: unknown = JSON.parse(raw);
+    if (typeof stored !== "object" || stored === null) return;
+    const record = stored as Record<string, unknown>;
+    if (record.confirmThreadArchive !== false) return;
+    storage.setItem(
+      APP_SETTINGS_STORAGE_KEY,
+      JSON.stringify({ ...record, confirmThreadArchive: true }),
+    );
+  } catch {
+    // Unreadable storage keeps the saved confirmation setting as it is.
+  }
+}
+
 const MAX_CUSTOM_MODEL_COUNT = 32;
 export const MAX_CUSTOM_MODEL_LENGTH = 256;
 export const MIN_CHAT_FONT_SIZE_PX = 11;
@@ -465,7 +490,7 @@ export const AppSettingsSchema = Schema.Struct({
   archiveDeletesOrphanedWorktree: Schema.Boolean.pipe(withDefaults(() => false)),
   // Desktop quit dialog: remember interrupted chats and continue them on the next launch.
   resumeChatsAfterQuit: Schema.Boolean.pipe(withDefaults(() => true)),
-  confirmThreadArchive: Schema.Boolean.pipe(withDefaults(() => false)),
+  confirmThreadArchive: Schema.Boolean.pipe(withDefaults(() => true)),
   confirmTerminalTabClose: Schema.Boolean.pipe(withDefaults(() => true)),
   diffWordWrap: Schema.Boolean.pipe(withDefaults(() => false)),
   showPullRequestDiffColors: Schema.Boolean.pipe(withDefaults(() => true)),

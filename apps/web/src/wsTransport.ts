@@ -99,6 +99,10 @@ import {
 import { RpcRequestQueue, RpcRequestQueueWaitExpiredError } from "./lib/rpcRequestQueue";
 import { buildTimeWsUrl } from "./lib/wsHttpUrl";
 import {
+  normalizeWorkspaceWatchDirectories,
+  projectWorkspaceChangeStreamKey,
+} from "@saint/shared/workspaceWatchKey";
+import {
   classifyWsRequest,
   makeWsRequestCapacityError,
   WS_REQUEST_CLASS_LIMITS,
@@ -142,6 +146,7 @@ type ProjectWorkspaceChangeSubscription = {
 interface FeatureSession {
   readonly id: number;
   failed: boolean;
+  lastServerFrameAt: number | null;
 }
 
 type RecoveryPhase = "ready" | "scheduled" | "recovering" | "tripped";
@@ -170,14 +175,10 @@ function createInitialRecoveryState(): RecoveryState {
   };
 }
 
+export { projectWorkspaceChangeStreamKey };
+
 export function projectFileChangeStreamKey(input: ProjectWatchFileInput): string {
   return `projects.file-change:${input.cwd.length}:${input.cwd}${input.relativePath}`;
-}
-
-export function projectWorkspaceChangeStreamKey(input: ProjectWatchWorkspaceInput): string {
-  const normalizedDirs = [...(input.directories ?? [])].toSorted().join("\0");
-  const watchGit = input.watchGit === true ? "1" : "0";
-  return `projects.workspace-change:${input.cwd.length}:${input.cwd}:${watchGit}:${normalizedDirs}`;
 }
 
 class WsTransportRpcError extends Data.TaggedError("WsTransportRpcError")<{
@@ -467,11 +468,15 @@ export async function negotiateOverHttp(
 // overhead. Open sockets tolerate long stalls but still recover half-open paths.
 const SOCKET_OPEN_TIMEOUT_MS = 90_000;
 const SOCKET_SILENCE_TIMEOUT_MS = 180_000;
+// An active RPC timing out after 45s+ of zero server frames (9+ missed 5s pongs)
+// signals a half-open path rather than a single slow handler on a live socket.
+const SILENT_REQUEST_TIMEOUT_RECOVERY_MS = 45_000;
 const FEATURE_CONNECTION_PROBE_TIMEOUT_MS = 180_000;
 const MAX_STREAM_OVERFLOW_RETRIES = 8;
 
 interface ProtocolLayerHooks {
   readonly onProtocolFailure?: (error: unknown) => void;
+  readonly onServerFrame?: (timestampMs: number) => void;
   readonly openTimeoutMs?: number;
 }
 
@@ -507,7 +512,9 @@ function makeProtocolLayer(url: string, hooks?: ProtocolLayerHooks) {
         yield* socket
           .runRaw(
             (message) => {
-              lastServerFrameAt = performance.now();
+              const now = performance.now();
+              lastServerFrameAt = now;
+              hooks?.onServerFrame?.(now);
               try {
                 const responses = parser.decode(message) as Array<
                   Parameters<Parameters<RpcClient.Protocol["Service"]["run"]>[0]>[0]
@@ -526,7 +533,9 @@ function makeProtocolLayer(url: string, hooks?: ProtocolLayerHooks) {
             },
             {
               onOpen: Effect.sync(() => {
-                lastServerFrameAt = performance.now();
+                const now = performance.now();
+                lastServerFrameAt = now;
+                hooks?.onServerFrame?.(now);
               }),
             },
           )
@@ -728,6 +737,18 @@ const INITIAL_PROJECT_FILE_WATCH_RETRY_MS = 500;
 const MAX_PROJECT_FILE_WATCH_RETRY_MS = 8_000;
 export const MAX_PROJECT_FILE_WATCH_RETRY_ATTEMPTS = 5;
 
+function isProjectWatchStreamKey(key: string): boolean {
+  return key.startsWith("projects.file-change:") || key.startsWith("projects.workspace-change:");
+}
+
+function getProjectWatchBackoffDelayMs(previousAttempts: number): number | null {
+  if (previousAttempts >= MAX_PROJECT_FILE_WATCH_RETRY_ATTEMPTS) return null;
+  return Math.min(
+    INITIAL_PROJECT_FILE_WATCH_RETRY_MS * 2 ** previousAttempts,
+    MAX_PROJECT_FILE_WATCH_RETRY_MS,
+  );
+}
+
 /**
  * A file watcher failure belongs to one optional visible panel, not the whole
  * socket. Retry that subscription with bounded exponential backoff so a
@@ -737,17 +758,15 @@ export function getProjectFileWatchRetryDelayMs(
   cause: Cause.Cause<unknown>,
   previousAttempts: number,
 ): number | null {
-  if (previousAttempts >= MAX_PROJECT_FILE_WATCH_RETRY_ATTEMPTS) return null;
+  const delayMs = getProjectWatchBackoffDelayMs(previousAttempts);
+  if (delayMs === null) return null;
   for (const reason of cause.reasons) {
     if (!Cause.isFailReason(reason)) continue;
     const error = reason.error;
     if (!error || typeof error !== "object") continue;
     const code = "code" in error ? error.code : undefined;
     if (typeof code !== "string" || !PROJECT_WATCH_FAILED_ERROR_CODES.has(code)) continue;
-    return Math.min(
-      INITIAL_PROJECT_FILE_WATCH_RETRY_MS * 2 ** previousAttempts,
-      MAX_PROJECT_FILE_WATCH_RETRY_MS,
-    );
+    return delayMs;
   }
   return null;
 }
@@ -1124,6 +1143,7 @@ export class WsTransport {
     // False while the request still waits for a connection: nothing was written, so a deadline
     // that passes in that wait cannot have applied the command.
     let clientReady = false;
+    let requestSession: FeatureSession | null = null;
     try {
       if (method === ORCHESTRATION_WS_METHODS.unsubscribeShell) {
         this.shellSubscribed = false;
@@ -1207,6 +1227,7 @@ export class WsTransport {
         sendAdmitted = true;
         const client = await awaitWithAbort(this.getClient(), abortScope.signal);
         clientReady = true;
+        requestSession = this.currentFeatureSession;
         if (
           method === ORCHESTRATION_WS_METHODS.settleTurnDispatch &&
           !this.compatibility?.capabilities.includes(WS_TURN_DISPATCH_SETTLEMENT_CAPABILITY)
@@ -1291,6 +1312,26 @@ export class WsTransport {
           cause: error,
         });
       } else if (abortScope.didTimeout()) {
+        if (
+          requestSession !== null &&
+          this.currentFeatureSession === requestSession &&
+          !requestSession.failed &&
+          requestSession.lastServerFrameAt !== null
+        ) {
+          const silentMs = performance.now() - requestSession.lastServerFrameAt;
+          if (silentMs >= SILENT_REQUEST_TIMEOUT_RECOVERY_MS) {
+            this.noteProtocolFailure(
+              requestSession,
+              new RpcClientError.RpcClientError({
+                reason: new Socket.SocketReadError({
+                  cause: new Error(
+                    `WebSocket RPC ${method} timed out after ${requestOptions.timeoutMs}ms with no server frames received for ${Math.round(silentMs)}ms`,
+                  ),
+                }),
+              }),
+            );
+          }
+        }
         failure = new WsTransportRequestInterruptedError({
           message: `WebSocket RPC ${method} timed out after ${requestOptions.timeoutMs}ms. The server did not finish this request in time. ${method === ORCHESTRATION_WS_METHODS.dispatchCommand ? "Check the result before retrying; the command may have been applied." : "Try again when the server responds."}`,
           code: "WS_REQUEST_TIMEOUT",
@@ -1468,11 +1509,17 @@ export class WsTransport {
     input: ProjectWatchWorkspaceInput,
     listener: (event: ProjectWorkspaceChangeEvent) => void,
   ): () => void {
-    const key = projectWorkspaceChangeStreamKey(input);
+    const normalizedDirs = normalizeWorkspaceWatchDirectories(input.directories);
+    const canonicalInput: ProjectWatchWorkspaceInput = {
+      cwd: input.cwd.trim(),
+      ...(normalizedDirs.length > 0 ? { directories: [...normalizedDirs] } : {}),
+      watchGit: input.watchGit !== false,
+    };
+    const key = projectWorkspaceChangeStreamKey(canonicalInput);
     let subscription = this.projectWorkspaceSubscriptions.get(key);
     const isNewSubscription = subscription === undefined;
     if (!subscription) {
-      subscription = { input, listeners: new Set() };
+      subscription = { input: canonicalInput, listeners: new Set() };
       this.projectWorkspaceSubscriptions.set(key, subscription);
     }
     subscription.listeners.add(listener);
@@ -1708,7 +1755,11 @@ export class WsTransport {
     // Reconnects reuse the cached negotiation while the server generation is
     // unchanged, so a reconnect costs exactly one WebSocket handshake.
     const cachedCompatibility = this.compatibility;
-    const featureSession: FeatureSession = { id: ++this.featureSessionCounter, failed: false };
+    const featureSession: FeatureSession = {
+      id: ++this.featureSessionCounter,
+      failed: false,
+      lastServerFrameAt: null,
+    };
     const clientPromise = (async () => {
       const compatibility = cachedCompatibility ?? (await this.negotiateCompatibility());
       if (this.disposed || this.sessionVersion !== sessionVersion) {
@@ -1726,6 +1777,9 @@ export class WsTransport {
             if (this.sessionVersion === sessionVersion) {
               this.noteProtocolFailure(featureSession, error);
             }
+          },
+          onServerFrame: (timestampMs) => {
+            featureSession.lastServerFrameAt = timestampMs;
           },
         }),
       );
@@ -1771,6 +1825,13 @@ export class WsTransport {
     // that reconnect() has detached. New work must join the shared recovery
     // promise instead of briefly reusing that stale socket.
     if (this.reconnectPromise) return this.reconnectPromise;
+    if (this.currentFeatureSession?.failed) {
+      if (this.recovery.phase === "scheduled" && this.recovery.episodeRef !== null) {
+        this.runScheduledRecovery(this.recovery.episodeRef);
+        if (this.reconnectPromise) return this.reconnectPromise;
+      }
+      return this.reconnect();
+    }
     try {
       return await this.clientPromise;
     } catch (error) {
@@ -2654,6 +2715,34 @@ export class WsTransport {
             return;
           }
           if (Exit.isSuccess(exit) && restart) {
+            if (isProjectWatchStreamKey(key)) {
+              // Optional file/workspace watch streams belong to one panel and must never
+              // tear down the entire WebSocket (e.g. if an older remote server's fs.watch
+              // closes cleanly). Retry only this watch stream in place with bounded backoff.
+              const previousWatchAttempts =
+                performance.now() - streamStartedAt >= STABLE_STREAM_LIFETIME_MS
+                  ? 0
+                  : (this.projectFileWatchRetries.get(key) ?? 0);
+              const watchRetryDelayMs = getProjectWatchBackoffDelayMs(previousWatchAttempts);
+              if (watchRetryDelayMs !== null) {
+                this.projectFileWatchRetries.set(key, previousWatchAttempts + 1);
+                this.clearStreamCapacityRetryTimer(key);
+                const timeoutId = window.setTimeout(() => {
+                  if (this.streamCapacityRetryTimers.get(key) !== timeoutId) return;
+                  this.streamCapacityRetryTimers.delete(key);
+                  if (
+                    !this.disposed &&
+                    !this.isRecoveryTripped() &&
+                    this.sessionVersion === streamSessionVersion &&
+                    !this.streamCleanups.has(key)
+                  ) {
+                    restart();
+                  }
+                }, watchRetryDelayMs);
+                this.streamCapacityRetryTimers.set(key, timeoutId);
+              }
+              return;
+            }
             this.scheduleUnexpectedStreamCompletionReconnect(
               key,
               streamSessionVersion,

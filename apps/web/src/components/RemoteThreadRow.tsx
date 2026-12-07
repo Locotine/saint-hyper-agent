@@ -92,6 +92,12 @@ function useHostThreadSummary(hostId: HostId, threadId: string): SidebarThreadSu
   );
 }
 
+/** Asks with this computer's native dialog, whichever host the thread lives on. */
+async function confirmDialog(message: string): Promise<boolean> {
+  const api = apiFor(LOCAL_HOST_ID);
+  return api ? api.dialogs.confirm(message) : window.confirm(message);
+}
+
 /** Confirms, then deletes a thread on its host; leaves the chat first when it is the open one. */
 export async function confirmDeleteHostThread(input: {
   hostId: HostId;
@@ -235,21 +241,28 @@ function RemoteThreadRowBody(props: {
       threadId,
       title: summary.title,
       confirm: settings.confirmThreadDelete,
-      confirmDialog: async (message) => {
-        const api = apiFor(LOCAL_HOST_ID);
-        return api ? api.dialogs.confirm(message) : window.confirm(message);
-      },
+      confirmDialog,
       onDeleted: () => {
         if (isActive) void navigate({ to: "/" });
       },
     });
+  // Same confirmation as this computer's rows (`confirmAndArchiveThread`).
   const archiveThread = () =>
-    void archiveThreadFromClient(hostHandle(hostId).requireApi().orchestration, threadId).then(
-      () => {
+    void (async () => {
+      if (settings.confirmThreadArchive) {
+        const message = [
+          `Archive thread "${summary.title}"?`,
+          "Archived threads are hidden from the sidebar but can be restored later.",
+        ].join("\n");
+        if (!(await confirmDialog(message))) return;
+      }
+      try {
+        await archiveThreadFromClient(hostHandle(hostId).requireApi().orchestration, threadId);
         if (isActive) void navigate({ to: "/" });
-      },
-      (error: unknown) => fail(`Could not archive the thread on ${host}`, error),
-    );
+      } catch (error) {
+        fail(`Could not archive the thread on ${host}`, error);
+      }
+    })();
   const snooze = (until: Date | null) =>
     void dispatchThreadSnoozedUntil(threadId, until?.toISOString() ?? null, apiFor(hostId)).then(
       (confirmed) => {

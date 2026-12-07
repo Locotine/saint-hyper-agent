@@ -57,6 +57,7 @@ import {
   shouldReconnectAfterStreamFailure,
   threadStreamInputsEqual,
   projectFileChangeStreamKey,
+  projectWorkspaceChangeStreamKey,
   WsTransport,
   WsTransportRequestInterruptedError,
   type WsThreadStreamFailure,
@@ -179,6 +180,13 @@ interface WsTransportInternals {
     string,
     { readonly input: { cwd: string; relativePath: string }; readonly listeners: Set<unknown> }
   >;
+  readonly projectWorkspaceSubscriptions: Map<
+    string,
+    {
+      readonly input: { cwd: string; directories?: readonly string[]; watchGit?: boolean };
+      readonly listeners: Set<unknown>;
+    }
+  >;
   readonly projectAgentSubscriptions: Map<string, unknown>;
   shellSubscribed: boolean;
   readonly threadStreamFailureListeners: Set<(failure: WsThreadStreamFailure) => void>;
@@ -215,6 +223,7 @@ interface WsTransportInternals {
     forceRestart?: boolean,
   ): Promise<void>;
   startProjectFileChangeStream(client: unknown, key: string, subscription: unknown): void;
+  startProjectWorkspaceChangeStream(client: unknown, key: string, subscription: unknown): void;
   startProjectAgentEventStream(client: unknown, projectId: string, params: unknown): void;
   stopStream(key: string, options?: { readonly resetCapacityRetry?: boolean }): Promise<void>;
   emitThreadStreamFailure(failure: WsThreadStreamFailure): void;
@@ -254,6 +263,7 @@ function makeBareTransport(): {
     activeThreadStreamInputs: new Map(),
     threadSubscriptions: new Map(),
     projectFileSubscriptions: new Map(),
+    projectWorkspaceSubscriptions: new Map(),
     projectAgentSubscriptions: new Map(),
     threadStreamFailureListeners: new Set(),
     shellStreamFailureListeners: new Set(),
@@ -1325,6 +1335,90 @@ describe("WsTransport", () => {
     await Promise.resolve();
     expect(subscribeFile).not.toHaveBeenCalled();
     expect(internals.projectFileSubscriptions.size).toBe(0);
+  });
+
+  it("shares one workspace-change stream when watchGit is omitted vs true and separates watchGit: false", async () => {
+    const { transport, internals } = makeBareTransport();
+    const client = {};
+    internals.getClient = vi.fn(async () => client);
+    internals.startProjectWorkspaceChangeStream = vi.fn();
+    internals.stopStream = vi.fn(async () => undefined);
+
+    const unsubDefault = transport.subscribeProjectWorkspaceChange(
+      { cwd: "/repo", directories: ["src/"] },
+      vi.fn(),
+    );
+    const unsubGitTrue = transport.subscribeProjectWorkspaceChange(
+      { cwd: "/repo", directories: ["src", "."], watchGit: true },
+      vi.fn(),
+    );
+    const unsubGitFalse = transport.subscribeProjectWorkspaceChange(
+      { cwd: "/repo", directories: ["src"], watchGit: false },
+      vi.fn(),
+    );
+
+    await vi.waitFor(() =>
+      expect(internals.startProjectWorkspaceChangeStream).toHaveBeenCalledTimes(2),
+    );
+    expect(internals.projectWorkspaceSubscriptions.size).toBe(2);
+
+    const gitKey = projectWorkspaceChangeStreamKey({
+      cwd: "/repo",
+      directories: ["src"],
+      watchGit: true,
+    });
+    const noGitKey = projectWorkspaceChangeStreamKey({
+      cwd: "/repo",
+      directories: ["src"],
+      watchGit: false,
+    });
+    expect(internals.projectWorkspaceSubscriptions.get(gitKey)?.input).toEqual({
+      cwd: "/repo",
+      directories: ["src"],
+      watchGit: true,
+    });
+    expect(internals.projectWorkspaceSubscriptions.get(noGitKey)?.input).toEqual({
+      cwd: "/repo",
+      directories: ["src"],
+      watchGit: false,
+    });
+
+    unsubDefault();
+    expect(internals.stopStream).not.toHaveBeenCalled();
+    unsubGitTrue();
+    expect(internals.stopStream).toHaveBeenCalledWith(gitKey);
+    unsubGitFalse();
+    expect(internals.stopStream).toHaveBeenCalledWith(noGitKey);
+    expect(internals.projectWorkspaceSubscriptions.size).toBe(0);
+  });
+
+  it("retries optional project watch streams in place without reconnecting the socket on normal completion", async () => {
+    vi.useFakeTimers();
+    bindWindowTimersToCurrentGlobals();
+    try {
+      const { internals } = makeBareTransport();
+      const key = projectWorkspaceChangeStreamKey({ cwd: "/repo", watchGit: false });
+      const restart = vi.fn();
+      const reconnect = vi.mocked(internals.reconnect);
+
+      for (let attempt = 0; attempt < MAX_PROJECT_FILE_WATCH_RETRY_ATTEMPTS; attempt += 1) {
+        internals.startStream({}, key, Stream.empty, () => undefined, restart);
+        await Promise.resolve();
+        await vi.advanceTimersByTimeAsync(Math.min(500 * 2 ** attempt, 8_000));
+        expect(restart).toHaveBeenCalledTimes(attempt + 1);
+        expect(reconnect).not.toHaveBeenCalled();
+      }
+
+      // Past the bounded retry budget, the optional panel watcher stops instead of
+      // spinning or tearing down unrelated streams on the socket.
+      internals.startStream({}, key, Stream.empty, () => undefined, restart);
+      await Promise.resolve();
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(restart).toHaveBeenCalledTimes(MAX_PROJECT_FILE_WATCH_RETRY_ATTEMPTS);
+      expect(reconnect).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("returns the completed GitHub provisioning result and emits each progress event", async () => {
@@ -3680,6 +3774,133 @@ it("does not poll server runtime status on an open socket that advertises it", a
       .filter((frame) => frame._tag === "Request")
       .map((frame) => frame.tag);
     expect(requestedTags).not.toContain(WS_METHODS.serverGetRuntimeStatus);
+  } finally {
+    await transport.dispose();
+    vi.useRealTimers();
+  }
+});
+
+it("recovers a silent half-open socket immediately when a unary RPC times out and settles turns on the replacement socket", async () => {
+  vi.useFakeTimers({
+    toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date", "performance"],
+  });
+  bindWindowTimersToCurrentGlobals();
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(() =>
+      Promise.resolve(
+        jsonResponse(200, {
+          ...NEGOTIATION_RESULT,
+          capabilities: [WS_TURN_DISPATCH_SETTLEMENT_CAPABILITY],
+        }),
+      ),
+    ),
+  );
+  const transport = new WsTransport("ws://remote.saint.test:3020");
+  try {
+    await vi.waitFor(() => expect(sockets).toHaveLength(1));
+    const socket = sockets[0]!;
+    socket.serveVoidRpc();
+    await vi.waitFor(() => expect(transport.getState()).toBe("open"));
+
+    // Simulate a half-open network path: no frames or pongs come back.
+    socket.onSend = null;
+
+    const command = {
+      type: "thread.turn.start",
+      commandId: "half-open-timeout-send",
+      threadId: "half-open-timeout-thread",
+      message: {
+        messageId: "half-open-timeout-message",
+        role: "user",
+        text: "hello over half-open socket",
+        attachments: [],
+      },
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      createdAt: "2026-12-07T00:00:00.000Z",
+    };
+    const sendPromise = transport.request<{ sequence: number }>(
+      ORCHESTRATION_WS_METHODS.dispatchCommand,
+      { command },
+    );
+
+    // Advance past the 60s RPC deadline (far below the 180s passive silence bound).
+    await vi.advanceTimersByTimeAsync(60_000);
+    await vi.waitFor(() => expect(sockets).toHaveLength(2));
+    expect(socket.readyState).toBe(MockWebSocket.CLOSED);
+
+    // Serve the replacement socket: probe succeeds and settleTurnDispatch returns accepted.
+    const replacement = sockets[1]!;
+    replacement.onSend = (data) => {
+      const frame = JSON.parse(String(data)) as { _tag?: string; id?: string; tag?: string };
+      if (frame._tag === "Ping") {
+        replacement.receive(JSON.stringify({ _tag: "Pong" }));
+      } else if (
+        frame._tag === "Request" &&
+        frame.tag === ORCHESTRATION_WS_METHODS.unsubscribeShell
+      ) {
+        replacement.receive(
+          JSON.stringify({
+            _tag: "Exit",
+            requestId: frame.id,
+            exit: { _tag: "Success", value: null },
+          }),
+        );
+      } else if (
+        frame._tag === "Request" &&
+        frame.tag === ORCHESTRATION_WS_METHODS.settleTurnDispatch
+      ) {
+        replacement.receive(
+          JSON.stringify({
+            _tag: "Exit",
+            requestId: frame.id,
+            exit: { _tag: "Success", value: { status: "accepted", sequence: 99 } },
+          }),
+        );
+      }
+    };
+    replacement.open();
+
+    await expect(sendPromise).resolves.toEqual({ sequence: 99 });
+  } finally {
+    await transport.dispose();
+    vi.useRealTimers();
+  }
+});
+
+it("does not reconnect on an RPC timeout when keepalive pongs prove the socket is still live", async () => {
+  vi.useFakeTimers({
+    toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date", "performance"],
+  });
+  bindWindowTimersToCurrentGlobals();
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(() => Promise.resolve(jsonResponse(200, NEGOTIATION_RESULT))),
+  );
+  const transport = new WsTransport("ws://remote.saint.test:3020");
+  try {
+    await vi.waitFor(() => expect(sockets).toHaveLength(1));
+    const socket = sockets[0]!;
+    socket.serveVoidRpc();
+    await vi.waitFor(() => expect(transport.getState()).toBe("open"));
+
+    // Keep answering pings while leaving one unary RPC unanswered.
+    socket.onSend = (data) => {
+      const frame = JSON.parse(String(data)) as { _tag?: string };
+      if (frame._tag === "Ping") {
+        socket.receive(JSON.stringify({ _tag: "Pong" }));
+      }
+    };
+
+    const verdict = transport
+      .request(WS_METHODS.gitStatus, { cwd: "/tmp/repo" })
+      .catch((error) => error);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(await verdict).toMatchObject({ code: "WS_REQUEST_TIMEOUT" });
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(sockets).toHaveLength(1);
+    expect(socket.readyState).toBe(MockWebSocket.OPEN);
   } finally {
     await transport.dispose();
     vi.useRealTimers();

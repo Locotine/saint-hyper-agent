@@ -222,6 +222,7 @@ import { isLoopbackHost } from "./startupAccess";
 import { TerminalManager } from "./terminal/Services/Manager";
 import { TerminalThreadTitleTracker } from "./terminal/terminalThreadTitleTracker";
 import { resolveOutOfRootFileReference } from "./workspace/outOfRootFileReference";
+import { projectWorkspaceChangeStreamKey } from "@saint/shared/workspaceWatchKey";
 import { clearWorkspaceIndexCache } from "./workspaceEntries";
 import { watchWorkspaceDirectories, watchWorkspaceFile } from "./workspaceFileChanges";
 import { WorkspaceEntries } from "./workspace/Services/WorkspaceEntries";
@@ -2250,10 +2251,7 @@ const makeWsRpcHandlersLayer = () =>
             ),
           ),
         [WS_METHODS.projectsSubscribeWorkspaceChange]: (input, { clientId }) => {
-          const normalizedDirs = [
-            ...new Set((input.directories ?? []).map((dir) => dir.replaceAll("\\", "/"))),
-          ].toSorted();
-          const streamKey = `projects.workspace-change:${input.cwd}\0${normalizedDirs.join("\0")}\0${input.watchGit !== false ? "git" : "nogit"}`;
+          const streamKey = projectWorkspaceChangeStreamKey(input);
           return streamAdmission.guard(
             clientId,
             { key: streamKey },

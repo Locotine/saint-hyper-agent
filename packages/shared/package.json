@@ -288,6 +288,10 @@
       "types": "./src/threadHierarchy.ts",
       "import": "./src/threadHierarchy.ts"
     },
+    "./threadRetention": {
+      "types": "./src/threadRetention.ts",
+      "import": "./src/threadRetention.ts"
+    },
     "./subagents": {
       "types": "./src/subagents.ts",
       "import": "./src/subagents.ts"
@@ -487,6 +491,10 @@
     "./wsRequestClass": {
       "types": "./src/wsRequestClass.ts",
       "import": "./src/wsRequestClass.ts"
+    },
+    "./workspaceWatchKey": {
+      "types": "./src/workspaceWatchKey.ts",
+      "import": "./src/workspaceWatchKey.ts"
     },
     "./remoteServerInstall": {
       "types": "./src/remoteServerInstall.ts",

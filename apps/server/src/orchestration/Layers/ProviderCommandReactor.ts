@@ -6560,6 +6560,18 @@ const make = Effect.gen(function* () {
       // The provider persists the original target before accepting physical
       // control. Retrying a database fault can finish that Stop, never adopt T2.
       if (!isOriginalRuntime && !isOwnRetirement) return;
+      if (replayReceipt.settledInPlace === true) {
+        if (
+          thread.session &&
+          !hasLiveProviderWork(observedRuntime.session ?? undefined) &&
+          (thread.session.activeTurnId === replayReceipt.turnId ||
+            (thread.latestTurn?.turnId === replayReceipt.turnId &&
+              thread.latestTurn.state === "running"))
+        ) {
+          yield* settleInterruptedProviderTurn({ ...input, expectedSession: thread.session });
+        }
+        return;
+      }
       if (
         (replayReceipt.providerThreadId !== undefined || input.turnId !== undefined) &&
         replayReceipt.turnId !== null &&
@@ -6611,6 +6623,7 @@ const make = Effect.gen(function* () {
         input.turnId === unfinishedStop.turnId ||
         isIdleRecoveryRetry) &&
       unfinishedStop.retiredLifecycleGeneration === undefined &&
+      unfinishedStop.settledInPlace !== true &&
       observedRuntime.inheritedLifecycleGeneration !== observedRuntime.lifecycleGeneration
     ) {
       // Explicit Retry Stop continues the original receipt even when terminal
@@ -6656,7 +6669,9 @@ const make = Effect.gen(function* () {
         providerThread?.id === thread.id &&
         observedRuntime.lifecycleGeneration !== null &&
         observedRuntime.inheritedLifecycleGeneration !== observedRuntime.lifecycleGeneration &&
-        (unfinishedStop === undefined || unfinishedStop.retiredLifecycleGeneration !== undefined)
+        (unfinishedStop === undefined ||
+          unfinishedStop.retiredLifecycleGeneration !== undefined ||
+          unfinishedStop.settledInPlace === true)
       ) {
         // A failed local ownership attempt can rewind to an empty generation,
         // or leave an owned idle query. Only explicit Stop for a durable root

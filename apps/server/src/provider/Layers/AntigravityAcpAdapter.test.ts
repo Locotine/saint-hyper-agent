@@ -128,6 +128,9 @@ describe("AntigravityAcpAdapter helpers", () => {
         TurnId.makeUnsafe("turn-1"),
       ),
     ).toBe(true);
+    expect(
+      shouldIgnoreAntigravityInterrupt(TurnId.makeUnsafe("turn-pending"), undefined, true),
+    ).toBe(false);
   });
 });
 
@@ -1619,6 +1622,165 @@ describe("AntigravityAcpAdapter session lifecycle", () => {
       }).pipe(Effect.scoped, Effect.provide(testLayer)),
     );
   });
+
+  it("cancels a turn cleanly when interruptTurn lands while startAntigravityTurn is still awaiting session configuration", async () => {
+    let promptCalls = 0;
+    let cancelCalls = 0;
+    const configEntered = Effect.runSync(Deferred.make<void>());
+    const configGate = Effect.runSync(Deferred.make<void>());
+    const events: Array<ProviderRuntimeEvent> = [];
+
+    const mockRuntime: AcpSessionRuntimeShape = {
+      ...makeFakeAcpSessionRuntime({
+        prompt: () =>
+          Effect.sync(() => {
+            promptCalls += 1;
+            return { stopReason: "end_turn" } as Acp.PromptResponse;
+          }),
+      }),
+      getConfigOptions: Effect.sync(() => [...SAMPLE_CONFIG_OPTIONS]),
+      setConfigOption: (configId, value) =>
+        configId === "model" && value === "gemini-3.8-flash"
+          ? Deferred.succeed(configEntered, undefined).pipe(
+              Effect.andThen(Deferred.await(configGate)),
+              Effect.as({ configOptions: [...SAMPLE_CONFIG_OPTIONS] }),
+            )
+          : Effect.succeed({ configOptions: [...SAMPLE_CONFIG_OPTIONS] }),
+      cancel: Effect.sync(() => {
+        cancelCalls += 1;
+      }),
+    };
+
+    const testLayer = makeAntigravityAcpAdapterLive({
+      makeRuntime: () => Effect.succeed(mockRuntime),
+    }).pipe(
+      Layer.provideMerge(Layer.succeed(ServerConfig, TEST_SERVER_CONFIG)),
+      Layer.provideMerge(NodeServices.layer),
+    );
+
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const adapter = yield* AntigravityAdapter;
+        const collector = yield* Stream.runForEach(adapter.streamEvents, (event) =>
+          Effect.sync(() => {
+            events.push(event);
+          }),
+        ).pipe(Effect.forkChild);
+
+        const threadId = ThreadId.makeUnsafe("thread-antigravity-startup-interrupt");
+        yield* adapter.startSession({
+          provider: "antigravity",
+          threadId,
+          cwd: "/tmp/workspace",
+          runtimeMode: "full-access",
+          modelSelection: { provider: "antigravity", model: "gemini-4-argon" },
+        });
+
+        const sendFiber = yield* adapter
+          .sendTurn({
+            threadId,
+            input: "should be cancelled before prompt",
+            modelSelection: { provider: "antigravity", model: "gemini-3.8-flash" },
+          })
+          .pipe(Effect.forkChild);
+
+        // Wait until sendTurn is inside startAntigravityTurn configuration (turnStarting=true, activeTurnId=undefined).
+        yield* Deferred.await(configEntered);
+        yield* adapter.interruptTurn(threadId, TurnId.makeUnsafe("projected-turn"));
+        yield* Deferred.succeed(configGate, undefined);
+
+        const turn = yield* Fiber.join(sendFiber);
+        while (!events.some((e) => e.type === "turn.completed" && e.turnId === turn.turnId)) {
+          yield* Effect.sleep(10);
+        }
+
+        expect(cancelCalls).toBe(1);
+        expect(promptCalls).toBe(0);
+        const completed = events.find(
+          (e) => e.type === "turn.completed" && e.turnId === turn.turnId,
+        );
+        expect(completed?.type === "turn.completed" ? completed.payload.state : null).toBe(
+          "cancelled",
+        );
+        yield* Fiber.interrupt(collector);
+      }).pipe(Effect.scoped, Effect.provide(testLayer)),
+    );
+  });
+
+  it("bounds renewAgentGatewayCredential instead of waiting 30s when reloadSession stalls", async () => {
+    let cancelSignal: Deferred.Deferred<void> | undefined;
+    let reloadCalls = 0;
+    const mockRuntime: AcpSessionRuntimeShape = {
+      ...makeFakeAcpSessionRuntime({
+        prompt: () =>
+          Effect.gen(function* () {
+            cancelSignal = yield* Deferred.make<void>();
+            yield* Deferred.await(cancelSignal);
+            return { stopReason: "cancelled" } as Acp.PromptResponse;
+          }),
+      }),
+      cancel: Effect.suspend(() =>
+        cancelSignal ? Deferred.succeed(cancelSignal, undefined).pipe(Effect.asVoid) : Effect.void,
+      ),
+      reloadSession: () =>
+        Effect.suspend(() => {
+          reloadCalls += 1;
+          return Effect.never;
+        }),
+    };
+
+    const fakeCredentials = {
+      connectionForThread: (threadId: ThreadId) => ({
+        url: "http://127.0.0.1:9999/mcp",
+        bearerToken: `token-${threadId}`,
+        connectors: [],
+      }),
+      revokeSessionToken: () => undefined,
+      stdioProxy: { command: "node", args: ["proxy.js"] },
+    };
+
+    const { AgentGatewayCredentials } =
+      await import("../../agentGateway/Services/AgentGatewayCredentials.ts");
+    const testLayer = makeAntigravityAcpAdapterLive({
+      makeRuntime: () => Effect.succeed(mockRuntime),
+    }).pipe(
+      Layer.provideMerge(Layer.succeed(ServerConfig, TEST_SERVER_CONFIG)),
+      Layer.provideMerge(Layer.succeed(AgentGatewayCredentials, fakeCredentials as never)),
+      Layer.provideMerge(NodeServices.layer),
+    );
+
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const adapter = yield* AntigravityAdapter;
+        const threadId = ThreadId.makeUnsafe("thread-antigravity-renew-timeout");
+        yield* adapter.startSession({
+          provider: "antigravity",
+          threadId,
+          cwd: "/tmp/workspace",
+          runtimeMode: "full-access",
+          modelSelection: { provider: "antigravity", model: "gemini-3.8-flash" },
+        });
+        const turn = yield* adapter.sendTurn({
+          threadId,
+          input: "interrupt then stall reload",
+          modelSelection: { provider: "antigravity", model: "gemini-3.8-flash" },
+        });
+        while (!cancelSignal) {
+          yield* Effect.sleep(5);
+        }
+        yield* adapter.interruptTurn(threadId, turn.turnId);
+        // Session stayed warm after clean cancel; now reloadSession stalls and must time out at 3s.
+        expect(yield* adapter.hasSession(threadId)).toBe(true);
+        const startedAt = Date.now();
+        const renewed = yield* adapter.renewAgentGatewayCredential!(threadId);
+        const elapsedMs = Date.now() - startedAt;
+        expect(reloadCalls).toBe(1);
+        expect(renewed).toBe(false);
+        expect(elapsedMs).toBeGreaterThanOrEqual(2_500);
+        expect(elapsedMs).toBeLessThan(6_000);
+      }).pipe(Effect.scoped, Effect.provide(testLayer)),
+    );
+  }, 10_000);
 });
 
 const makeAntigravityMcpTestLayer = (options: {

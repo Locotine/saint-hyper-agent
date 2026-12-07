@@ -9,6 +9,7 @@ import {
   type ProjectAgentOverview,
   type ProjectId,
 } from "@saint/contracts";
+import { modelSelectionsEqual } from "@saint/shared/model";
 import { MEMORY_NOTES_DOCUMENT_PREFIX } from "@saint/shared/projectAgent";
 
 import { isDefaultGroupCoordinatorName } from "../../../lib/groupCoordinatorName";
@@ -71,20 +72,7 @@ export const FALLBACK_GROUP_MODEL_SELECTION: ModelSelection = {
   model: "gpt-5-codex",
 };
 
-function modelSelectionFingerprint(selection: ModelSelection): string {
-  return JSON.stringify({
-    provider: selection.provider,
-    // No account means the provider's default one, whose id is the provider's.
-    instanceId: selection.instanceId ?? selection.provider,
-    model: selection.model,
-    options: selection.options ?? null,
-    supportsAutoMode: "supportsAutoMode" in selection ? (selection.supportsAutoMode ?? null) : null,
-  });
-}
-
-export function modelSelectionsEqual(a: ModelSelection, b: ModelSelection): boolean {
-  return modelSelectionFingerprint(a) === modelSelectionFingerprint(b);
-}
+export { modelSelectionsEqual };
 
 /**
  * Provider keys warmed for the group model catalog. While the picker is open

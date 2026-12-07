@@ -14,6 +14,7 @@ import {
   type ProjectWatchWorkspaceInput,
   type ProjectWorkspaceChangeEvent,
 } from "@saint/contracts";
+import { normalizeWorkspaceWatchRelativeDirectory } from "@saint/shared/workspaceWatchKey";
 import { Cause, Duration, Effect, Queue, Stream } from "effect";
 
 import { WorkspacePathOutsideRootError } from "./workspace/Services/WorkspacePaths";
@@ -80,7 +81,18 @@ function watchTargetDirectory(targetPath: string): Stream.Stream<void, Workspace
               Cause.fail(new WorkspaceFileWatchError("watch", targetPath, cause)),
             );
           };
-          const onClose = () => Queue.endUnsafe(queue);
+          const onClose = () => {
+            Queue.failCauseUnsafe(
+              queue,
+              Cause.fail(
+                new WorkspaceFileWatchError(
+                  "watch",
+                  targetPath,
+                  new Error("File watcher closed unexpectedly"),
+                ),
+              ),
+            );
+          };
           watcher.on("error", onError);
           watcher.on("close", onClose);
 
@@ -167,11 +179,6 @@ export function watchWorkspaceFile(
   );
 }
 
-function normalizeRelativeDirectoryPath(raw: string): string {
-  const normalized = raw.replaceAll("\\", "/").replace(/^\/+|\/+$/g, "");
-  return normalized === "." ? "" : normalized;
-}
-
 function parentRelativeDirectory(relativeDir: string): string {
   const slashIndex = relativeDir.lastIndexOf("/");
   return slashIndex === -1 ? "" : relativeDir.slice(0, slashIndex);
@@ -231,7 +238,7 @@ async function resolveWorkspaceWatchTargets(
 
   for (const rawDir of input.directories ?? []) {
     if (directories.length >= PROJECT_WATCH_WORKSPACE_MAX_DIRECTORIES) break;
-    const relativePath = normalizeRelativeDirectoryPath(rawDir);
+    const relativePath = normalizeWorkspaceWatchRelativeDirectory(rawDir);
     if (seenRelative.has(relativePath)) continue;
     seenRelative.add(relativePath);
     const candidateAbs = NodePath.resolve(rootRealPath, relativePath);

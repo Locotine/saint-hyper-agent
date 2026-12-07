@@ -96,7 +96,7 @@ function AppRailUsageRing({
     snapshot,
     hasUsageLines: model.usageLines.length > 0,
   });
-  const rings = selectRailUsageRows(model.rows, model.primaryRow, window, provider).map((row) => ({
+  const rings = selectRailUsageRows(model.rows, model.primaryRow, window).map((row) => ({
     row,
     tone: USAGE_RING_TONE_CLASS_NAME[railUsageRingTone(row.remainingPercent)],
   }));

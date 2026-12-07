@@ -22,6 +22,42 @@ import type { WhatsNewEntry } from "./logic";
 
 export const WHATS_NEW_ENTRIES: readonly WhatsNewEntry[] = [
   {
+    version: "1.3.5",
+    date: "Dec 7",
+    features: [
+      {
+        id: "archive-confirmation",
+        title: "Archive asks first",
+        description:
+          "Archiving a thread from the sidebar, on this computer or a remote host, now asks for confirmation. Turn it off in Settings if you prefer.",
+      },
+      {
+        id: "remote-archived-threads",
+        title: "Archived threads & 7-day cleanup",
+        description:
+          "Clean up inactive threads older than 7 days on demand across Local and Remote hosts in Settings → Archived, where each archived thread clearly shows its project and Local or Remote host.",
+      },
+      {
+        id: "antigravity-gemini-usage",
+        title: "Antigravity usage matches agy",
+        description:
+          "Antigravity usage rings and panels now show only Gemini's 5h and Weekly limits, matching agy CLI.",
+      },
+      {
+        id: "remote-workspace-watch-reconnect-fix",
+        title: "Stable remote threads with Explorer and Git/Diff",
+        description:
+          "Fixed an infinite disconnect/reconnect loop on remote host threads when Explorer and Git or Diff were mounted for the same workspace.",
+      },
+      {
+        id: "antigravity-stop-and-dispatch-timeout-fix",
+        title: "Reliable Antigravity Stop & faster timeout recovery",
+        description:
+          "Fixed Stop on Antigravity (agy) threads silently failing on later turns of a warm session, and fixed 60s dispatchCommand timeouts stranding half-open local or remote connections.",
+      },
+    ],
+  },
+  {
     version: "1.3.4",
     date: "Dec 4",
     features: [

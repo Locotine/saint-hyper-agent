@@ -1,5 +1,28 @@
 # Changelog
 
+## 1.3.5 — 2026-12-07
+
+**Archive asks before it hides a thread, inactive threads older than 7 days can be cleaned up on demand, and archived local and remote threads clearly show their project and host under Settings → Archived.**
+
+### Added
+
+- **On-demand 7-day thread cleanup (`packages/shared/src/threadRetention.ts`, `apps/web/src/lib/threadCleanup.ts`, `ConversationStorageSettingsPanels.tsx`)**: Settings → Archived now includes a **Cleanup** control showing how many inactive threads older than 7 days are ready to archive across Local and connected Remote hosts, with a confirmation breakdown and **Clean up now** action (skipping pinned, snoozed, active, and automation-linked threads, matching the automatic background sweep).
+- **Clear project and Local/Remote labels in Archived (`ConversationStorageSettingsPanels.tsx`)**: every archived thread row, project section, and host group now explicitly displays its project name and a `Local` or `Remote · <host>` badge.
+
+### Fixed
+
+- **Archived remote threads looked deleted (`apps/web/src/components/settings/ConversationStorageSettingsPanels.tsx`)**: Settings → Archived only read this computer's store, so a thread archived on an SSH host vanished. Each connected host's archived threads are now listed under their own `<host> · N archived threads` header, and Restore/Delete act on that host.
+- **Hover archive skipped confirmation (`Sidebar.tsx`, `RemoteThreadRow.tsx`)**: the row archive button archived at once, and remote rows had no archive confirmation at all. Both now ask first when "Archive confirmation" is on.
+- **Antigravity usage missed Gemini 5h/Weekly and showed Claude pools (`apps/server/src/providerUsage/providers/antigravity.ts`, `AppRailUsage.logic.ts`)**: Cloud Code omitted the `Gemini Models` (`gemini-5h`/`gemini-weekly`) summary pool on Gemini 4 / Ultra accounts when called with the bare `antigravity` User-Agent, leaving only `Claude 5h`/`Claude Weekly` (full) or per-model fallbacks. Requests now send the `antigravity/cli/<version>` User-Agent like `agy` and drop third-party (Claude, GPT-OSS) buckets, so Antigravity shows only Gemini `5h` + `Weekly`.
+- **Chat rows re-rendered on every streamed delta (`MessagesTimeline`)**: the slash-command reply map kept a stable identity while streaming.
+- **Single remote thread looping disconnect/reconnect (`packages/shared/src/workspaceWatchKey.ts`, `useWorkspaceChangeSubscription.ts`, `wsTransport.ts`, `wsRpc.ts`, `workspaceFileChanges.ts`)**: Explorer omitted `watchGit` when `false`, so the client kept Explorer (`:0:`) and Git/Diff (`:1:`) as two distinct `projects.workspace-change` streams while the server mapped both to the same `git` admission key, evicting Explorer cleanly (`Exit.succeed`) and triggering an infinite full-WebSocket reconnect loop on any thread with both panes mounted on the same workspace (and unexpected `fs.watch` closes did the same on `projects.file-change`). Client and server now share canonical `projects.workspace-change` keys, Explorer sends explicit `watchGit: false` (fixing older remote servers too), unexpected file-watcher closes fail as `WorkspaceFileWatchError`, and optional project watch streams retry in place with bounded backoff instead of reconnecting the socket.
+- **Antigravity (`agy`) Stop intermittently ignored until force-stop (`ProviderService.ts`, `ProviderCommandReactor.ts`, `AntigravityAcpAdapter.ts`)**: after a first Stop kept a warm Antigravity (or Codex) session alive via in-place gateway credential renewal, `providerStopControlReceipt` stayed unsettled on that lifecycle generation, causing subsequent user Stops on later turns of the same warm session to be silently dropped; Antigravity credential renewal also used a 30s timeout (and 5s cancel grace) that could overrun the 10s interrupt budget, and interrupts during `turnStarting` could be ignored before `session/prompt`. In-place renewed Stop receipts are now marked `settledInPlace: true` (keeping replays idempotent while letting later Stops run normally), Antigravity cancel grace (2.5s) and credential renewal (3s) fit within the 10s interrupt budget, and interrupts during turn startup cancel cleanly before launching `session/prompt`.
+- **Spurious `orchestration.dispatchCommand timed out after 60000ms` during continuous chatting (`wsTransport.ts`, `OrchestrationEngine.ts`, `orchestrationAdmission.ts`, `packages/shared/src/model.ts`)**: half-open local or remote sockets stayed open for the 180s passive silence window after a 60s RPC deadline (stranding retries and `settleTurnDispatch` on the dead socket), in-flight server dispatch cleanup could wait unboundedly past the 45s server budget into the 60s client timeout, and `modelSelectionsEqual` treated empty `{}` vs `undefined` options as unequal, firing an unnecessary normal-lane `thread.meta.update` before sends. Active RPC timeouts after 45s+ of zero server frames now trigger immediate coalesced reconnect (while live sockets receiving pongs stay open), server in-flight settlement is bounded to 55s (< 60s), `modelSelectionsEqual` canonicalizes options and default instances across surfaces, and user thread metadata/mode updates use the `"user"` admission lane.
+
+### Changed
+
+- **Archive confirmation is on by default (`appSettings.ts`)**: a one-time migration turns it on for existing installs; switching it off afterwards sticks.
+
 ## 1.3.4 — 2026-12-04
 
 **One Space in the terminal types one space again, and slash commands like /usage, /context and /mcp render as cards.**

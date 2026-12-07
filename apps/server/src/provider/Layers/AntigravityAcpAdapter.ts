@@ -172,7 +172,8 @@ const ANTIGRAVITY_TURN_IDLE_TIMEOUT_MS = resolveAcpTurnIdleTimeoutMs({
 });
 const ANTIGRAVITY_TURN_WATCHDOG_INTERVAL_MS = 15_000;
 const ANTIGRAVITY_NESTED_TASK_IDLE_TIMEOUT_MS = 60 * 60_000;
-const ANTIGRAVITY_CANCEL_GRACE_MS = 5_000;
+const ANTIGRAVITY_CANCEL_GRACE_MS = 2_500;
+const ANTIGRAVITY_CREDENTIAL_RENEWAL_TIMEOUT_MS = 3_000;
 const ANTIGRAVITY_ACP_REQUEST_TIMEOUT_MS = 30_000;
 /** Scope reported for MCP servers Saint injects into `agy acp` sessions. */
 const ANTIGRAVITY_MCP_SERVER_SCOPE = "saint";
@@ -585,7 +586,11 @@ export function extractAntigravityPlanArtifactMarkdown(
 export function shouldIgnoreAntigravityInterrupt(
   requestedTurnId: TurnId | undefined,
   activeTurnId: TurnId | undefined,
+  turnStarting = false,
 ): boolean {
+  if (turnStarting && activeTurnId === undefined) {
+    return false;
+  }
   return requestedTurnId !== undefined && requestedTurnId !== activeTurnId;
 }
 
@@ -1920,7 +1925,7 @@ const makeAntigravityAcpAdapter = (options?: AntigravityAcpAdapterLiveOptions) =
           ctx.appliedInteractionModeKey !== requestedInteractionModeKey;
 
         let model = ctx.session.model ?? requestedModel;
-        if (needsModelUpdate || needsInteractionModeUpdate) {
+        if (!ctx.pendingTurnInterrupted && (needsModelUpdate || needsInteractionModeUpdate)) {
           const appliedModel = yield* runAntigravityAcpConfigurationAfterReplay({
             runtime: ctx.acp,
             threadId: input.threadId,
@@ -1970,50 +1975,52 @@ const makeAntigravityAcpAdapter = (options?: AntigravityAcpAdapterLiveOptions) =
         refreshBackgroundTaskExpiryTimer(ctx);
 
         const promptParts: Array<Acp.ContentBlock> = [];
-        const promptText = appendFileAttachmentsPromptBlock({
-          text: appendProviderReferencesPromptBlock({
-            text: input.input?.trim()
-              ? withAcpPlanModePrompt({
-                  text: input.input.trim(),
-                  interactionMode,
-                  promptPrefix: ANTIGRAVITY_PLAN_MODE_PROMPT_PREFIX,
-                })
-              : undefined,
-            mentions: input.mentions,
-          }),
-          attachments: input.attachments,
-          attachmentsDir: serverConfig.attachmentsDir,
-          include: "all-files",
-        });
-        if (promptText) {
-          promptParts.push({
-            type: "text",
-            text: promptText,
-          });
-        }
-        promptParts.push(
-          ...(yield* loadProviderPromptImageBlocks({
+        if (!ctx.pendingTurnInterrupted) {
+          const promptText = appendFileAttachmentsPromptBlock({
+            text: appendProviderReferencesPromptBlock({
+              text: input.input?.trim()
+                ? withAcpPlanModePrompt({
+                    text: input.input.trim(),
+                    interactionMode,
+                    promptPrefix: ANTIGRAVITY_PLAN_MODE_PROMPT_PREFIX,
+                  })
+                : undefined,
+              mentions: input.mentions,
+            }),
             attachments: input.attachments,
             attachmentsDir: serverConfig.attachmentsDir,
-            provider: PROVIDER,
-            method: "session/prompt",
-            readFile: fileSystem.readFile,
-          })),
-        );
-
-        if (promptParts.length === 0) {
-          return yield* new ProviderAdapterValidationError({
-            provider: PROVIDER,
-            operation: "turn/start",
-            issue: "A prompt or file attachment is required.",
+            include: "all-files",
           });
-        }
-        const harnessPolicy = takeAntigravitySaintHarnessPolicyTextPart(
-          ctx,
-          agentGatewayCredentials !== undefined,
-        );
-        if (harnessPolicy) {
-          promptParts.unshift(harnessPolicy);
+          if (promptText) {
+            promptParts.push({
+              type: "text",
+              text: promptText,
+            });
+          }
+          promptParts.push(
+            ...(yield* loadProviderPromptImageBlocks({
+              attachments: input.attachments,
+              attachmentsDir: serverConfig.attachmentsDir,
+              provider: PROVIDER,
+              method: "session/prompt",
+              readFile: fileSystem.readFile,
+            })),
+          );
+
+          if (promptParts.length === 0) {
+            return yield* new ProviderAdapterValidationError({
+              provider: PROVIDER,
+              operation: "turn/start",
+              issue: "A prompt or file attachment is required.",
+            });
+          }
+          const harnessPolicy = takeAntigravitySaintHarnessPolicyTextPart(
+            ctx,
+            agentGatewayCredentials !== undefined,
+          );
+          if (harnessPolicy) {
+            promptParts.unshift(harnessPolicy);
+          }
         }
 
         if (ctx.stopped) {
@@ -2058,8 +2065,9 @@ const makeAntigravityAcpAdapter = (options?: AntigravityAcpAdapterLiveOptions) =
           payload: { model },
         });
 
+        const interruptedBeforePrompt = ctx.pendingTurnInterrupted;
         const runPrompt = Effect.suspend(() =>
-          ctx.pendingTurnInterrupted || ctx.stopped
+          interruptedBeforePrompt || ctx.pendingTurnInterrupted || ctx.stopped
             ? Effect.interrupt
             : ctx.acp.prompt({ prompt: promptParts }),
         ).pipe(
@@ -2299,7 +2307,7 @@ const makeAntigravityAcpAdapter = (options?: AntigravityAcpAdapterLiveOptions) =
     const interruptTurn: AntigravityAdapterShape["interruptTurn"] = (threadId, turnId) =>
       Effect.gen(function* () {
         const ctx = yield* requireSession(threadId);
-        if (shouldIgnoreAntigravityInterrupt(turnId, ctx.activeTurnId)) {
+        if (shouldIgnoreAntigravityInterrupt(turnId, ctx.activeTurnId, ctx.turnStarting)) {
           yield* Effect.logWarning("antigravity.acp.stale_interrupt_ignored", {
             threadId,
             requestedTurnId: turnId,
@@ -2332,7 +2340,7 @@ const makeAntigravityAcpAdapter = (options?: AntigravityAcpAdapterLiveOptions) =
             // process if cancellation failed or timed out.
             if (
               cancelResult.prompt === "timedOut" ||
-              (cancelResult.prompt === "notStarted" && cancelResult.cancelRequest === "failed")
+              (cancelResult.prompt === "notStarted" && cancelResult.cancelRequest !== "sent")
             ) {
               yield* stopSessionInternal(ctx, {
                 exitKind: "graceful",
@@ -2945,7 +2953,7 @@ const makeAntigravityAcpAdapter = (options?: AntigravityAcpAdapterLiveOptions) =
               return mcpServers;
             })
             .pipe(
-              Effect.timeoutOption(ANTIGRAVITY_ACP_REQUEST_TIMEOUT_MS),
+              Effect.timeoutOption(ANTIGRAVITY_CREDENTIAL_RENEWAL_TIMEOUT_MS),
               Effect.map(Option.getOrElse(() => false)),
               Effect.catch(() => Effect.succeed(false)),
             );

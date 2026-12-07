@@ -25008,6 +25008,131 @@ describe("ProviderCommandReactor", () => {
     expect(await Effect.runPromise(harness.listSessions())).toEqual([]);
   });
 
+  it("allows a second user Stop on the same warm generation after an in-place-settled Stop receipt", async () => {
+    const harness = await createHarness({
+      threadModelSelection: { provider: "antigravity", model: "gemini-3.8-flash" },
+    });
+    const threadId = ThreadId.makeUnsafe("thread-1");
+    const turn1 = asTurnId("agy-turn-1");
+    const turn2 = asTurnId("agy-turn-2");
+    const createdAt = new Date().toISOString();
+    const warmGeneration = "gen-warm-agy-1";
+
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.session.set",
+        commandId: CommandId.makeUnsafe("agy-second-stop-session"),
+        threadId,
+        session: {
+          threadId,
+          status: "running",
+          providerName: "antigravity",
+          runtimeMode: "full-access",
+          activeTurnId: turn2,
+          lastError: null,
+          updatedAt: createdAt,
+        },
+        createdAt,
+      }),
+    );
+    harness.setRuntimeSessionTurnState({ threadId, status: "running", activeTurnId: turn2 });
+    const runtimeSession = (await Effect.runPromise(harness.listSessions()))[0]!;
+    harness.getRuntimeSessionStopTarget.mockImplementation(() =>
+      Effect.succeed({
+        session: runtimeSession,
+        lifecycleGeneration: warmGeneration,
+        stopControlReceipt: {
+          controlRequestId: "command:agy-stop-1",
+          observedLifecycleGeneration: warmGeneration,
+          turnId: turn1,
+          settledInPlace: true,
+        },
+      }),
+    );
+
+    // User clicks Stop on turn 2 (ChatView omits turnId).
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.turn.interrupt",
+        commandId: CommandId.makeUnsafe("agy-stop-2"),
+        requestedBy: "user",
+        threadId,
+        createdAt,
+      }),
+    );
+    await harness.drain();
+
+    expect(harness.interruptTurn).toHaveBeenCalledTimes(1);
+    expect(harness.interruptTurn).toHaveBeenCalledWith({
+      threadId,
+      turnId: turn2,
+      expectedLifecycleGeneration: warmGeneration,
+      controlRequestId: "command:agy-stop-2",
+    });
+    expect(harness.stopRuntimeSession).not.toHaveBeenCalled();
+  });
+
+  it("does not interrupt a later turn or tear down the warm session when replaying an in-place-settled Stop", async () => {
+    const harness = await createHarness({
+      threadModelSelection: { provider: "antigravity", model: "gemini-3.8-flash" },
+    });
+    const threadId = ThreadId.makeUnsafe("thread-1");
+    const turn1 = asTurnId("agy-replay-turn-1");
+    const turn2 = asTurnId("agy-replay-turn-2");
+    const createdAt = new Date().toISOString();
+    const warmGeneration = "gen-warm-agy-replay";
+
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.session.set",
+        commandId: CommandId.makeUnsafe("agy-replay-session"),
+        threadId,
+        session: {
+          threadId,
+          status: "running",
+          providerName: "antigravity",
+          runtimeMode: "full-access",
+          activeTurnId: turn2,
+          lastError: null,
+          updatedAt: createdAt,
+        },
+        createdAt,
+      }),
+    );
+    harness.setRuntimeSessionTurnState({ threadId, status: "running", activeTurnId: turn2 });
+    const runtimeSession = (await Effect.runPromise(harness.listSessions()))[0]!;
+    harness.getRuntimeSessionStopTarget.mockImplementation(() =>
+      Effect.succeed({
+        session: runtimeSession,
+        lifecycleGeneration: warmGeneration,
+        stopControlReceipt: {
+          controlRequestId: "command:agy-stop-1-replay",
+          observedLifecycleGeneration: warmGeneration,
+          turnId: turn1,
+          settledInPlace: true,
+        },
+      }),
+    );
+
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.turn.interrupt",
+        commandId: CommandId.makeUnsafe("agy-stop-1-replay"),
+        requestedBy: "user",
+        threadId,
+        createdAt,
+      }),
+    );
+    await harness.drain();
+
+    expect(harness.interruptTurn).not.toHaveBeenCalled();
+    expect(harness.stopRuntimeSession).not.toHaveBeenCalled();
+    expect((await readHarnessThread(harness))?.session).toMatchObject({
+      status: "running",
+      activeTurnId: turn2,
+    });
+  });
+
   it("stops only a starting child when its parent runtime is connecting without a turn id", async () => {
     const harness = await createHarness();
     const now = new Date().toISOString();

@@ -106,50 +106,22 @@ export function toggleRailUsageAccount(
   return [...current, instanceId];
 }
 
-function pickAntigravityWindowRow(
-  rows: ReadonlyArray<ProviderUsageDisplayRow>,
-  exactLabel: "Weekly" | "5h",
-): ProviderUsageDisplayRow | undefined {
-  // Prefer the primary Gemini pool ("Weekly" / "5h") so the two concentric Antigravity
-  // rings match Claude's Weekly + 5h rings and `agy`'s primary Gemini quota bars. Fall back
-  // to a named pool (e.g. "Claude Weekly" / "Claude 5h") only when the primary pool is absent.
-  const primary = rows.find((row) => row.label === exactLabel);
-  if (primary) {
-    return primary;
-  }
-  const suffix = ` ${exactLabel}`;
-  const candidates = rows.filter((row) => row.label.endsWith(suffix));
-  if (candidates.length === 0) {
-    return undefined;
-  }
-  return candidates.reduce<ProviderUsageDisplayRow>(
-    (selected, candidate) =>
-      candidate.remainingPercent < selected.remainingPercent ? candidate : selected,
-    candidates[0]!,
-  );
-}
-
 /**
- * The account-wide `Weekly` or `5h` row for a provider. Codex/Claude match the exact label
- * (named model sublimits can share the window's duration); Antigravity prefers its primary
- * Gemini pool and falls back to the most constrained named pool (`Claude Weekly` / `Claude 5h`).
+ * The account-wide `Weekly` or `5h` row for a provider, matched by exact label: named
+ * model/pool sublimits can share the window's duration. Antigravity reports only its
+ * Gemini pool's `5h` + `Weekly`, like `agy`.
  */
 export function pickUsageWindowRow(
   rows: ReadonlyArray<ProviderUsageDisplayRow>,
   window: "Weekly" | "5h",
-  provider?: ProviderKind,
 ): ProviderUsageDisplayRow | undefined {
-  return provider === "antigravity"
-    ? pickAntigravityWindowRow(rows, window)
-    : rows.find((row) => row.label === window);
+  return rows.find((row) => row.label === window);
 }
 
 /**
  * The rows a rail ring draws, outermost first. Named model/pool sublimits can share the
- * account windows' durations, so account-wide providers (Codex/Claude) pick by exact label.
- * Antigravity prefers its primary Gemini `Weekly` + `5h` pool (matching Claude's two rings)
- * and falls back to named third-party pools (`Claude Weekly` / `Claude 5h`) only when the
- * Gemini pool is absent. A provider that does not report the chosen window shows its other
+ * account windows' durations, so every provider picks by exact label (Antigravity's Gemini
+ * pool reports plain `Weekly` + `5h`). A provider that does not report the chosen window shows its other
  * account window, and one with neither keeps its most constrained row, so a chosen provider
  * never loses its ring.
  */
@@ -157,10 +129,9 @@ export function selectRailUsageRows(
   rows: ReadonlyArray<ProviderUsageDisplayRow>,
   primaryRow: ProviderUsageDisplayRow | null,
   window: RailUsageWindow,
-  provider?: ProviderKind,
 ): ReadonlyArray<ProviderUsageDisplayRow> {
-  const weekly = pickUsageWindowRow(rows, "Weekly", provider);
-  const fiveHour = pickUsageWindowRow(rows, "5h", provider);
+  const weekly = pickUsageWindowRow(rows, "Weekly");
+  const fiveHour = pickUsageWindowRow(rows, "5h");
   const preferred =
     window === "both"
       ? [weekly, fiveHour]

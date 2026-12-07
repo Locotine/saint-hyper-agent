@@ -50,6 +50,7 @@ import {
   resolveFollowUpDispatchMode,
   resolveSelectableProviderInstanceId,
   resolveTerminalFontFamilyStack,
+  enableArchiveConfirmationOnce,
   revealHubsRailItemOnce,
   serverSettingsToAppSettings,
   showAllRailUsageAccountsOnce,
@@ -1846,6 +1847,29 @@ describe("revealHubsRailItemOnce", () => {
     );
     revealHubsRailItemOnce(storage);
     expect(readHidden(storage)).toEqual(["kanban", "studio"]);
+  });
+});
+
+const readConfirmArchive = (storage: Storage) =>
+  JSON.parse(storage.getItem("saint:app-settings:v1") ?? "{}").confirmThreadArchive;
+
+describe("enableArchiveConfirmationOnce", () => {
+  it("turns the old saved off default on once, then keeps a later opt-out", () => {
+    const storage = memoryStorage({
+      "saint:app-settings:v1": JSON.stringify({ confirmThreadArchive: false, diffWordWrap: true }),
+    });
+
+    enableArchiveConfirmationOnce(storage);
+    expect(readConfirmArchive(storage)).toBe(true);
+    expect(JSON.parse(storage.getItem("saint:app-settings:v1") ?? "{}").diffWordWrap).toBe(true);
+
+    storage.setItem("saint:app-settings:v1", JSON.stringify({ confirmThreadArchive: false }));
+    enableArchiveConfirmationOnce(storage);
+    expect(readConfirmArchive(storage)).toBe(false);
+  });
+
+  it("defaults fresh settings to asking before archive", () => {
+    expect(Schema.decodeSync(AppSettingsSchema)({}).confirmThreadArchive).toBe(true);
   });
 });
 

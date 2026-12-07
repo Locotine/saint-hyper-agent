@@ -6,7 +6,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { Effect, Stream } from "effect";
 import { afterEach, expect, it, vi } from "vitest";
-import { watchWorkspaceFile } from "./workspaceFileChanges";
+import { watchWorkspaceFile, WorkspaceFileWatchError } from "./workspaceFileChanges";
 
 const { watchMock } = vi.hoisted(() => ({ watchMock: vi.fn() }));
 vi.mock("node:fs", () => ({ watch: watchMock }));
@@ -77,4 +77,33 @@ it("watches only one parent, coalesces a burst at 100ms, and closes on cancellat
   expect(watcher.close).toHaveBeenCalledOnce();
   expect(watcher.listenerCount("error")).toBe(0);
   expect(watcher.listenerCount("close")).toBe(0);
+});
+
+it("fails with WorkspaceFileWatchError instead of completing cleanly when fs.watch closes unexpectedly", async () => {
+  workspaceRoot = await fs.mkdtemp(path.join(os.tmpdir(), "saint-watch-lifecycle-"));
+  await fs.writeFile(path.join(workspaceRoot, "target.ts"), "contents");
+  class TestWatcher extends EventEmitter implements FSWatcher {
+    close = vi.fn();
+    ref(): this {
+      return this;
+    }
+    unref(): this {
+      return this;
+    }
+  }
+  const watcher = new TestWatcher();
+  watchMock.mockReturnValue(watcher);
+
+  const errorPromise = Effect.runPromise(
+    watchWorkspaceFile({ cwd: workspaceRoot, relativePath: "target.ts" }).pipe(
+      Stream.runDrain,
+      Effect.flip,
+    ),
+  );
+  await vi.waitFor(() => expect(watcher.listenerCount("close")).toBe(1));
+  watcher.emit("close");
+
+  const error = await errorPromise;
+  expect(error).toBeInstanceOf(WorkspaceFileWatchError);
+  expect((error as WorkspaceFileWatchError).operation).toBe("watch");
 });

@@ -4961,6 +4961,83 @@ routing.layer("ProviderServiceLive routing", (it) => {
       }),
   );
 
+  it.effect(
+    "marks stopControlReceipt settledInPlace after in-place credential renewal so later Stops on the same warm generation succeed and replays stay inert",
+    () =>
+      Effect.gen(function* () {
+        const provider = yield* ProviderService;
+        routing.antigravity.startSession.mockClear();
+        routing.antigravity.sendTurn.mockClear();
+        routing.antigravity.interruptTurn.mockClear();
+        routing.antigravity.stopSession.mockClear();
+        routing.antigravity.renewAgentGatewayCredential.mockClear();
+        routing.antigravity.renewAgentGatewayCredential.mockImplementation(() =>
+          Effect.succeed(true),
+        );
+
+        const threadId = asThreadId("thread-antigravity-second-stop");
+        yield* provider.startSession(threadId, {
+          provider: "antigravity",
+          threadId,
+          cwd: "/tmp/project",
+          runtimeMode: "full-access",
+        });
+
+        const turn1 = yield* provider.sendTurn({
+          threadId,
+          input: "first turn",
+          attachments: [],
+        });
+        const target1 = yield* provider.getRuntimeSessionStopTarget!({ threadId });
+        assert.isNotNull(target1.lifecycleGeneration);
+
+        yield* provider.interruptTurn({
+          threadId,
+          turnId: turn1.turnId,
+          expectedLifecycleGeneration: target1.lifecycleGeneration,
+          controlRequestId: "stop-1",
+        });
+        assert.equal(routing.antigravity.interruptTurn.mock.calls.length, 1);
+        assert.equal(routing.antigravity.stopSession.mock.calls.length, 0);
+
+        const afterStop1 = yield* provider.getRuntimeSessionStopTarget!({ threadId });
+        assert.equal(afterStop1.lifecycleGeneration, target1.lifecycleGeneration);
+        assert.equal(afterStop1.stopControlReceipt?.controlRequestId, "stop-1");
+        assert.equal(afterStop1.stopControlReceipt?.settledInPlace, true);
+        assert.isUndefined(afterStop1.stopControlReceipt?.retiredLifecycleGeneration);
+
+        // Replaying stop-1 on the already-settled warm session must be an idempotent no-op.
+        yield* provider.interruptTurn({
+          threadId,
+          turnId: turn1.turnId,
+          expectedLifecycleGeneration: target1.lifecycleGeneration,
+          controlRequestId: "stop-1",
+        });
+        assert.equal(routing.antigravity.interruptTurn.mock.calls.length, 1);
+        assert.equal(routing.antigravity.stopSession.mock.calls.length, 0);
+
+        // Start turn 2 on the same warm generation, then Stop #2 must interrupt it cleanly.
+        const turn2 = yield* provider.sendTurn({
+          threadId,
+          input: "second turn on same generation",
+          attachments: [],
+        });
+        yield* provider.interruptTurn({
+          threadId,
+          turnId: turn2.turnId,
+          expectedLifecycleGeneration: target1.lifecycleGeneration,
+          controlRequestId: "stop-2",
+        });
+        assert.equal(routing.antigravity.interruptTurn.mock.calls.length, 2);
+        assert.equal(routing.antigravity.stopSession.mock.calls.length, 0);
+
+        const afterStop2 = yield* provider.getRuntimeSessionStopTarget!({ threadId });
+        assert.equal(afterStop2.lifecycleGeneration, target1.lifecycleGeneration);
+        assert.equal(afterStop2.stopControlReceipt?.controlRequestId, "stop-2");
+        assert.equal(afterStop2.stopControlReceipt?.settledInPlace, true);
+      }),
+  );
+
   for (const mode of ["send", "steer"] as const) {
     for (const cancelled of [false, true]) {
       it.effect(

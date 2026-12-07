@@ -1,3 +1,4 @@
+import { projectWorkspaceChangeStreamKey } from "@saint/shared/workspaceWatchKey";
 import { Deferred, Effect, Fiber, Ref, Stream } from "effect";
 import { describe, expect, it } from "vitest";
 
@@ -238,6 +239,31 @@ describe("WsStreamAdmission", () => {
       yield* Effect.forEach([singleton, replacement, ...threadLeases.slice(1)], admission.release, {
         discard: true,
       });
+      expect(yield* admission.snapshot).toMatchObject({ clients: 0, active: 0 });
+    }).pipe(Effect.runPromise);
+  });
+
+  it("keeps watchGit: false and watchGit: true workspace-change streams distinct on the same client", async () => {
+    await Effect.gen(function* () {
+      const admission = yield* makeWsStreamAdmission();
+      const explorerLease = yield* admission.acquire(1, {
+        key: projectWorkspaceChangeStreamKey({ cwd: "/remote/repo", watchGit: false }),
+      });
+      const gitLease = yield* admission.acquire(1, {
+        key: projectWorkspaceChangeStreamKey({ cwd: "/remote/repo", watchGit: true }),
+      });
+
+      expect(explorerLease.leaseId).not.toBe(gitLease.leaseId);
+      expect(yield* Deferred.isDone(explorerLease.evicted)).toBe(false);
+      expect(yield* admission.snapshot).toMatchObject({
+        clients: 1,
+        active: 2,
+        admittedTotal: 2,
+        replacedDuplicateTotal: 0,
+      });
+
+      yield* admission.release(explorerLease);
+      yield* admission.release(gitLease);
       expect(yield* admission.snapshot).toMatchObject({ clients: 0, active: 0 });
     }).pipe(Effect.runPromise);
   });

@@ -30,6 +30,9 @@ describe("orchestration command admission policy", () => {
   it.each([
     "thread.turn.start",
     "thread.create",
+    "thread.meta.update",
+    "thread.runtime-mode.set",
+    "thread.interaction-mode.set",
     "thread.checkpoint.revert",
     "thread.conversation.rollback",
   ] as const)("prioritizes %s without allowing it to consume lifecycle capacity", (type) => {

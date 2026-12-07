@@ -84,14 +84,14 @@ describe("deriveUsageReportRings", () => {
     expect(rings.primary[2]!.tone).toBe("critical");
   });
 
-  it("falls back to Antigravity's most constrained named pool when the Gemini pool is absent", () => {
+  it("leaves Antigravity's 5h and Weekly empty without the Gemini pool, ignoring named pools", () => {
     const rings = deriveUsageReportRings({
       provider: "antigravity",
       report: null,
       liveRows: [liveRow("Claude Weekly", 40), liveRow("Other Weekly", 25)],
       context: null,
     });
-    expect(rings.primary[2]).toMatchObject({ label: "Weekly", usedPercent: 75, source: "live" });
+    expect(rings.primary[2]).toMatchObject({ label: "Weekly", usedPercent: null, source: "none" });
     expect(rings.primary[1]).toMatchObject({ label: "5h", usedPercent: null, source: "none" });
   });
 

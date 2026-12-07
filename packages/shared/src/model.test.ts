@@ -22,6 +22,7 @@ import {
   hasContextWindowOption,
   hasAutoCompactWindowOption,
   isClaudeUltrathinkPrompt,
+  modelSelectionsEqual,
   normalizeAntigravityModelOptions,
   normalizeClaudeModelOptions,
   resolveNewestKnownClaudeFamilyModel,
@@ -1181,5 +1182,57 @@ describe("isClaudeUltrathinkPrompt", () => {
     expect(isClaudeUltrathinkPrompt("Ultrathink:\nInvestigate")).toBe(true);
     expect(isClaudeUltrathinkPrompt("Think hard about this")).toBe(false);
     expect(isClaudeUltrathinkPrompt(undefined)).toBe(false);
+  });
+});
+
+describe("modelSelectionsEqual", () => {
+  it("treats undefined, empty, undefined-valued, and reordered options as equal", () => {
+    expect(
+      modelSelectionsEqual(
+        { provider: "antigravity", model: "gemini-3.8-flash" },
+        { provider: "antigravity", model: "gemini-3.8-flash", options: {} },
+      ),
+    ).toBe(true);
+    expect(
+      modelSelectionsEqual(
+        { provider: "codex", model: "gpt-5.4", options: { reasoningEffort: undefined } },
+        { provider: "codex", model: "gpt-5.4" },
+      ),
+    ).toBe(true);
+    expect(
+      modelSelectionsEqual(
+        {
+          provider: "codex",
+          model: "gpt-5.4",
+          options: { reasoningEffort: "high", fastMode: true },
+        },
+        {
+          provider: "codex",
+          model: "gpt-5.4",
+          options: { fastMode: true, reasoningEffort: "high" },
+        },
+      ),
+    ).toBe(true);
+    expect(
+      modelSelectionsEqual(
+        { provider: "codex", model: "gpt-5.4", options: { reasoningEffort: "high" } },
+        { provider: "codex", model: "gpt-5.4", options: { reasoningEffort: "low" } },
+      ),
+    ).toBe(false);
+  });
+
+  it("treats implicit and explicit default instanceId as equal and detects custom instances", () => {
+    expect(
+      modelSelectionsEqual(
+        { provider: "codex", model: "gpt-5.4" },
+        { provider: "codex", model: "gpt-5.4", instanceId: "codex" },
+      ),
+    ).toBe(true);
+    expect(
+      modelSelectionsEqual(
+        { provider: "codex", model: "gpt-5.4" },
+        { provider: "codex", model: "gpt-5.4", instanceId: "codex_work" },
+      ),
+    ).toBe(false);
   });
 });

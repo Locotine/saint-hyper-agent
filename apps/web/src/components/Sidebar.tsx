@@ -1349,7 +1349,7 @@ interface SidebarThreadRowActions {
   readonly handleMultiSelectContextMenu: (position: { x: number; y: number }) => Promise<void>;
   readonly clearSelection: () => void;
   readonly toggleThreadPinned: (threadId: ThreadId) => void;
-  readonly archiveThreadWithUndo: (threadId: ThreadId) => Promise<void>;
+  readonly confirmAndArchiveThread: (threadId: ThreadId) => Promise<void>;
   readonly confirmAndDeleteThread: (threadId: ThreadId) => Promise<void>;
   readonly openPrLink: (event: MouseEvent<HTMLElement>, prUrl: string) => void;
 }
@@ -1598,7 +1598,7 @@ const SidebarPinnedThreadRow = memo(function SidebarPinnedThreadRow({
                     <ThreadArchiveActionButton
                       threadId={thread.id}
                       toneClassName="text-muted-foreground/42"
-                      onArchive={() => void actionsRef.current?.archiveThreadWithUndo(thread.id)}
+                      onArchive={() => void actionsRef.current?.confirmAndArchiveThread(thread.id)}
                     />
                     <ThreadDeleteActionButton
                       threadId={thread.id}
@@ -1846,7 +1846,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow({
                     <ThreadArchiveActionButton
                       threadId={thread.id}
                       toneClassName={secondaryMetaClass}
-                      onArchive={() => void actionsRef.current?.archiveThreadWithUndo(thread.id)}
+                      onArchive={() => void actionsRef.current?.confirmAndArchiveThread(thread.id)}
                     />
                     <ThreadDeleteActionButton
                       threadId={thread.id}
@@ -2595,7 +2595,6 @@ export default function Sidebar() {
     deleteThread,
     confirmAndDeleteThread,
     archiveThread,
-    archiveThreadWithUndo,
     confirmAndArchiveThread,
     archiveAllThreadsInProject,
     deleteProjectThreads,
@@ -5681,7 +5680,7 @@ export default function Sidebar() {
       handleMultiSelectContextMenu,
       clearSelection,
       toggleThreadPinned,
-      archiveThreadWithUndo,
+      confirmAndArchiveThread,
       confirmAndDeleteThread,
       openPrLink,
     };
@@ -5785,7 +5784,7 @@ export default function Sidebar() {
         onSetSettled={(settled) => setThreadSettledWithToast(thread.id, settled)}
         onReturnSnoozed={() => setThreadSnoozedUntil(thread.id, null)}
         onTogglePinned={() => toggleThreadPinned(thread.id)}
-        onArchive={() => void archiveThreadWithUndo(thread.id)}
+        onArchive={() => void confirmAndArchiveThread(thread.id)}
         onRename={openRenameThreadDialog}
         onRenamePointerUp={handleThreadRenamePointerUp}
         onContextMenu={(threadId, position) => {
@@ -7631,7 +7630,7 @@ export default function Sidebar() {
                         onSetThreadSettled={setThreadSettledWithToast}
                         onReturnSnoozedThread={(threadId) => setThreadSnoozedUntil(threadId, null)}
                         onToggleThreadPinned={toggleThreadPinned}
-                        onArchiveThread={(threadId) => void archiveThreadWithUndo(threadId)}
+                        onArchiveThread={(threadId) => void confirmAndArchiveThread(threadId)}
                         onMarkThreadRead={markThreadVisited}
                         onRenameThread={openRenameThreadDialog}
                         onThreadRenamePointerUp={handleThreadRenamePointerUp}

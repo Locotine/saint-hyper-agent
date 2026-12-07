@@ -21,7 +21,7 @@ import {
   type ServerProviderAuthStatus,
   type ThreadId as ThreadIdType,
 } from "@saint/contracts";
-import { getDefaultModel, normalizeModelSlug } from "@saint/shared/model";
+import { getDefaultModel, modelSelectionsEqual, normalizeModelSlug } from "@saint/shared/model";
 import { approvalSessionGrantWidensSessionPolicy } from "@saint/shared/approvalSessionGrant";
 import { buildSaintBranchName } from "@saint/shared/git";
 import { isGenericChatThreadTitle } from "@saint/shared/chatThreads";
@@ -223,16 +223,7 @@ export function createRuntimeModePersistenceQueue(
   };
 }
 
-export function modelSelectionsEqual(left: ModelSelection, right: ModelSelection): boolean {
-  return (
-    left.provider === right.provider &&
-    left.model === right.model &&
-    JSON.stringify(left.options ?? null) === JSON.stringify(right.options ?? null) &&
-    (left.provider !== "claudeAgent" ||
-      right.provider !== "claudeAgent" ||
-      left.supportsAutoMode === right.supportsAutoMode)
-  );
-}
+export { modelSelectionsEqual };
 
 /**
  * Runtime-mode validation uses the canonical thread model. Persist a changed

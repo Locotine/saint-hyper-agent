@@ -1103,3 +1103,44 @@ export function applyClaudePromptEffortPrefix(
   }
   return `Ultrathink:\n${trimmed}`;
 }
+
+function canonicalizeModelSelectionValue(value: unknown): unknown {
+  if (value === null || value === undefined || typeof value !== "object") {
+    return value;
+  }
+  if (Array.isArray(value)) {
+    return value.map(canonicalizeModelSelectionValue);
+  }
+  const entries = Object.entries(value as Record<string, unknown>)
+    .filter(([, entryValue]) => entryValue !== undefined)
+    .toSorted(([left], [right]) => left.localeCompare(right));
+  const result: Record<string, unknown> = {};
+  for (const [key, entryValue] of entries) {
+    result[key] = canonicalizeModelSelectionValue(entryValue);
+  }
+  return result;
+}
+
+function normalizedModelSelectionOptionsKey(options: unknown): string {
+  if (options === null || options === undefined || typeof options !== "object") {
+    return "null";
+  }
+  const canonical = canonicalizeModelSelectionValue(options) as Record<string, unknown>;
+  if (Object.keys(canonical).length === 0) {
+    return "null";
+  }
+  return JSON.stringify(canonical);
+}
+
+export function modelSelectionsEqual(left: ModelSelection, right: ModelSelection): boolean {
+  return (
+    left.provider === right.provider &&
+    (left.instanceId ?? left.provider) === (right.instanceId ?? right.provider) &&
+    left.model === right.model &&
+    normalizedModelSelectionOptionsKey(left.options) ===
+      normalizedModelSelectionOptionsKey(right.options) &&
+    (left.provider !== "claudeAgent" ||
+      right.provider !== "claudeAgent" ||
+      (left.supportsAutoMode ?? null) === (right.supportsAutoMode ?? null))
+  );
+}

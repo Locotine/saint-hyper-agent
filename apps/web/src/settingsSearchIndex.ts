@@ -518,8 +518,15 @@ export const SETTINGS_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
     id: "archived:archived-threads",
     section: "archived",
     title: "Archived threads",
-    keywords: "View and restore archived threads. unarchive history",
+    keywords: "View and restore archived threads. unarchive history local remote project",
     target: null,
+  },
+  {
+    id: "archived:clean-up-inactive-threads",
+    section: "archived",
+    title: "Clean up inactive threads",
+    keywords:
+      "Archive threads inactive for more than 7 days across local and remote hosts. cleanup retention sweep old conversations",
   },
 
   // ── Models ────────────────────────────────────────────────────────────────────

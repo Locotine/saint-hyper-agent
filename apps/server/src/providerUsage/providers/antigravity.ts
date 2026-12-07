@@ -59,16 +59,19 @@ const ANTIGRAVITY_OAUTH_CLIENT_ID = [
   "apps.googleusercontent.com",
 ].join(".");
 const ANTIGRAVITY_OAUTH_CLIENT_SECRET = ["GOCSPX", "K58FWR486LdLJ1mLB8sXC4z6qDAf"].join("-");
-// Cloud Code licenses Antigravity quota by client: without this User-Agent, consumer accounts get
-// 403 "You do not have a valid license" from every quota endpoint.
-const CLOUD_CODE_USER_AGENT = "antigravity";
+// Cloud Code licenses Antigravity quota by client and gates the Gemini 4 / Antigravity CLI
+// `Gemini Models` (`gemini-5h`, `gemini-weekly`) summary pool behind `antigravity/cli/<version>`.
+// Bare `antigravity` only receives the third-party `3p-*` pool on Gemini 4 / Ultra accounts;
+// without an `antigravity` prefix, consumer accounts get 403 "You do not have a valid license".
+const CLOUD_CODE_USER_AGENT = "antigravity/cli/1.5.25";
 const REFRESH_BUFFER_MS = 5 * 60 * 1000;
 const MAX_QUOTA_WINDOWS = 4;
 const FIVE_HOUR_WINDOW_MINS = 5 * 60;
 const WEEKLY_WINDOW_MINS = 7 * 24 * 60;
 // retrieveUserQuotaSummary pools: Gemini (Pro + Flash) and third-party (Claude, GPT-OSS), each
-// with a rolling 5-hour and a weekly window. Matched by exact bucket id so a new bucket never
-// silently joins a pool. The Gemini pool keeps the plain labels the usage rings select.
+// with a rolling 5-hour and a weekly window. Saint shows only the Gemini pool's 5h + Weekly,
+// like `agy`; the third-party (`3p-*`) buckets are ignored. Matched by exact bucket id so a new
+// bucket never silently joins a pool.
 const QUOTA_SUMMARY_BUCKETS: ReadonlyArray<{
   bucketId: string;
   window: string;
@@ -76,8 +79,6 @@ const QUOTA_SUMMARY_BUCKETS: ReadonlyArray<{
 }> = [
   { bucketId: "gemini-5h", window: "5h", windowDurationMins: FIVE_HOUR_WINDOW_MINS },
   { bucketId: "gemini-weekly", window: "Weekly", windowDurationMins: WEEKLY_WINDOW_MINS },
-  { bucketId: "3p-5h", window: "Claude 5h", windowDurationMins: FIVE_HOUR_WINDOW_MINS },
-  { bucketId: "3p-weekly", window: "Claude Weekly", windowDurationMins: WEEKLY_WINDOW_MINS },
 ];
 
 type GoogleOAuthClientKind = "antigravity" | "gemini-cli";
@@ -426,6 +427,12 @@ function cloudCodeOriginForClient(client: GoogleOAuthClientKind): string {
   return client === "antigravity" ? DAILY_CLOUD_CODE_ORIGIN : PROD_CLOUD_CODE_ORIGIN;
 }
 
+/** Third-party models (Claude, GPT-OSS) that Antigravity also meters; Saint shows Gemini only. */
+function isThirdPartyQuotaModelId(modelId: string): boolean {
+  const lower = modelId.trim().toLowerCase();
+  return lower.includes("claude") || lower.includes("gpt");
+}
+
 function isInternalQuotaModelId(modelId: string): boolean {
   const lower = modelId.trim().toLowerCase();
   return /^chat_\d+$/u.test(lower) || lower.startsWith("tab_");
@@ -528,7 +535,7 @@ export function parseAntigravityQuota(input: {
       asString(record.modelId ?? record.model_id) ??
       asString(record.displayName ?? record.display_name) ??
       "Quota";
-    if (isInternalQuotaModelId(modelId)) continue;
+    if (isInternalQuotaModelId(modelId) || isThirdPartyQuotaModelId(modelId)) continue;
     const window = quotaWindowLabel(modelId);
     const resetsAt = isoFromString(record.resetTime ?? record.reset_time);
     if (usedPercent === undefined && !resetsAt) continue;

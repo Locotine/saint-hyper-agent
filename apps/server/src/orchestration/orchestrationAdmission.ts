@@ -72,6 +72,9 @@ export function orchestrationCommandLane(
     // so ready turn starts on other keys do not outrank a ready stop.
     case "thread.create":
     case "thread.turn.start":
+    case "thread.meta.update":
+    case "thread.runtime-mode.set":
+    case "thread.interaction-mode.set":
     case "thread.checkpoint.revert":
     case "thread.conversation.rollback":
     case "thread.message.edit-and-resend":

@@ -4,26 +4,47 @@
 // Exports: WorktreesSettingsPanel, ArchivedSettingsPanel
 
 import type { ThreadId } from "@saint/contracts";
+import { LOCAL_HOST_ID } from "@saint/shared/hostId";
 import { pluralize } from "@saint/shared/text";
 import { collectSubagentDescendants } from "@saint/shared/threadHierarchy";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react";
 
+import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
+import { useRemoteSshState } from "~/hooks/useRemoteSshState";
+import { apiFor } from "~/hosts/hostApi";
+import { HostScope, useHostId } from "~/hosts/hostScope";
+import { hostStores, useRemoteHostIds } from "~/hosts/hostStores";
 import { gitRemoveWorktreeMutationOptions } from "~/lib/gitReactQuery";
-import { ArchiveIcon } from "~/lib/icons";
+import { ArchiveIcon, ServerIcon } from "~/lib/icons";
 import { deleteArchivedThreadsFromClient } from "~/lib/archivedThreadDelete";
 import { formatRelativeTime } from "~/lib/relativeTime";
 import { serverQueryKeys, serverWorktreesQueryOptions } from "~/lib/serverReactQuery";
 import { unarchiveThreadFromClient } from "~/lib/threadArchive";
+import {
+  cleanUpInactiveThreadsAcrossHosts,
+  formatCleanupStatusSummary,
+  summarizeCleanupCandidates,
+  THREAD_RETENTION_UNUSED_DAYS,
+  type CleanupHostTarget,
+} from "~/lib/threadCleanup";
 import { cn } from "~/lib/utils";
 import { ensureLocalNativeApi, readLocalNativeApi } from "~/nativeApi";
+import { usePinnedThreadsStore } from "~/pinnedThreadsStore";
 import { SETTINGS_CARD_ROW_DESCRIPTION_CLASS_NAME } from "~/settingsPanelStyles";
 import { useStore } from "~/store";
+import type { AppState } from "~/storeState";
 import { createThreadShellsSelector } from "~/storeSelectors";
 import { formatWorktreePathForDisplay, isThreadAssociatedWithWorktree } from "~/worktreeCleanup";
 import { toastManager } from "../ui/toast";
-import { SettingsEmptyState, SettingsListRow, SettingsSection } from "./SettingsPanelPrimitives";
+import { remoteHostAlias } from "./remoteHostsSettingsModel";
+import {
+  SettingsEmptyState,
+  SettingsListRow,
+  SettingsRow,
+  SettingsSection,
+} from "./SettingsPanelPrimitives";
 
 type ArchivedSortableThread = {
   id: string;
@@ -254,7 +275,211 @@ export function WorktreesSettingsPanel({ active }: { readonly active: boolean })
   );
 }
 
+/** True when the host's store holds at least one archived thread. */
+function hasArchivedThreads(state: AppState): boolean {
+  return (state.threadIds ?? []).some(
+    (threadId) => state.threadShellById?.[threadId]?.archivedAt != null,
+  );
+}
+
+function ArchivedHostBadge({
+  hostLabel,
+  includeHostName = false,
+}: {
+  readonly hostLabel: string | null;
+  readonly includeHostName?: boolean;
+}) {
+  if (hostLabel === null) {
+    return (
+      <Badge variant="secondary" size="sm">
+        Local
+      </Badge>
+    );
+  }
+  return (
+    <Badge variant="info" size="sm">
+      <ServerIcon aria-hidden className="size-3" />
+      <span>{includeHostName ? `Remote · ${hostLabel}` : "Remote"}</span>
+    </Badge>
+  );
+}
+
 export function ArchivedSettingsPanel({ active }: { readonly active: boolean }) {
+  const remoteHostIds = useRemoteHostIds();
+  const remoteSshState = useRemoteSshState();
+  const pinnedScopedIds = usePinnedThreadsStore((store) => store.pinnedThreadIds);
+  const [evaluationNowMs, setEvaluationNowMs] = useState(() => Date.now());
+  const [isCleaningUp, setIsCleaningUp] = useState(false);
+
+  useEffect(() => {
+    if (active) {
+      setEvaluationNowMs(Date.now());
+    }
+  }, [active]);
+
+  const overviewKey = useSyncExternalStore(hostStores.subscribe, () => {
+    const hostIds = hostStores.hostIds();
+    const hosts = hostIds.map((hostId) => ({
+      hostId,
+      state: hostStores.peek(hostId)?.getState(),
+    }));
+    const hasArchived = hosts.some(
+      (host) => host.state !== undefined && hasArchivedThreads(host.state),
+    );
+    const cleanup = summarizeCleanupCandidates({
+      hosts,
+      pinnedScopedIds,
+      nowMs: evaluationNowMs,
+    });
+    return `${hasArchived ? 1 : 0}:${cleanup.localCount}:${cleanup.remoteCount}`;
+  });
+  const [hasArchivedFlag, localCleanupCountRaw, remoteCleanupCountRaw] = overviewKey.split(":");
+  const hasArchived = hasArchivedFlag === "1";
+  const localCleanupCount = Number(localCleanupCountRaw ?? 0);
+  const remoteCleanupCount = Number(remoteCleanupCountRaw ?? 0);
+  const cleanupSummary = useMemo(
+    () => ({
+      totalCount: localCleanupCount + remoteCleanupCount,
+      localCount: localCleanupCount,
+      remoteCount: remoteCleanupCount,
+      byHost: [],
+    }),
+    [localCleanupCount, remoteCleanupCount],
+  );
+
+  const cleanUpInactiveThreads = useCallback(async () => {
+    const localApi = readLocalNativeApi();
+    if (!localApi) return;
+    const hostTargets: CleanupHostTarget[] = [
+      {
+        hostId: LOCAL_HOST_ID,
+        label: "This computer",
+        isRemote: false,
+        api: apiFor(LOCAL_HOST_ID) ?? localApi,
+        fallbackState: hostStores.peek(LOCAL_HOST_ID)?.getState(),
+      },
+      ...remoteHostIds.map((hostId) => ({
+        hostId,
+        label: remoteHostAlias(remoteSshState, hostId) ?? "Remote host",
+        isRemote: true,
+        api: apiFor(hostId),
+        fallbackState: hostStores.peek(hostId)?.getState(),
+      })),
+    ];
+
+    setIsCleaningUp(true);
+    try {
+      const result = await cleanUpInactiveThreadsAcrossHosts({
+        hosts: hostTargets,
+        pinnedScopedIds,
+        nowMs: Date.now(),
+        confirmDialog: (message) => localApi.dialogs.confirm(message),
+      });
+      setEvaluationNowMs(Date.now());
+
+      if (result.status === "cancelled") return;
+      if (result.status === "nothing-to-clean") {
+        toastManager.add({
+          type: result.failedHosts.length > 0 ? "warning" : "info",
+          title:
+            result.failedHosts.length > 0
+              ? "Cleanup could not reach some hosts"
+              : "Nothing to clean up",
+          description:
+            result.failedHosts.length > 0
+              ? result.failedHosts.map((entry) => `${entry.hostLabel}: ${entry.error}`).join(" · ")
+              : `No inactive threads older than ${THREAD_RETENTION_UNUSED_DAYS} days were found.`,
+        });
+        return;
+      }
+
+      const summaryParts = result.hostResults
+        .filter((entry) => entry.archivedCount > 0)
+        .map((entry) =>
+          entry.isRemote
+            ? `${entry.archivedCount} on Remote (${entry.hostLabel})`
+            : `${entry.archivedCount} on Local`,
+        );
+      if (result.archivedCount > 0) {
+        toastManager.add({
+          type: result.failedHosts.length > 0 ? "warning" : "success",
+          title: `Archived ${result.archivedCount} inactive ${pluralize(result.archivedCount, "thread")}`,
+          description:
+            result.failedHosts.length > 0
+              ? `${summaryParts.join(" · ")}. Failed: ${result.failedHosts.map((entry) => `${entry.hostLabel} (${entry.error})`).join(", ")}.`
+              : `${summaryParts.join(" · ")}. You can restore them anytime below.`,
+        });
+      } else if (result.failedHosts.length > 0) {
+        toastManager.add({
+          type: "error",
+          title: "Could not clean up inactive threads",
+          description: result.failedHosts
+            .map((entry) => `${entry.hostLabel}: ${entry.error}`)
+            .join(" · "),
+        });
+      }
+    } catch (error) {
+      toastManager.add({
+        type: "error",
+        title: "Could not clean up inactive threads",
+        description: error instanceof Error ? error.message : "Unable to clean up threads.",
+      });
+    } finally {
+      setIsCleaningUp(false);
+    }
+  }, [pinnedScopedIds, remoteHostIds, remoteSshState]);
+
+  if (!active) return null;
+
+  return (
+    <div className="space-y-6">
+      <SettingsSection title="Cleanup">
+        <SettingsRow
+          title="Clean up inactive threads"
+          description={`Move threads inactive for more than ${THREAD_RETENTION_UNUSED_DAYS} days to Archived. Pinned, snoozed, active, and automation-linked threads are kept. Saint also runs this automatically in the background.`}
+          status={formatCleanupStatusSummary(cleanupSummary)}
+          control={
+            <Button
+              size="xs"
+              variant="outline"
+              disabled={isCleaningUp || cleanupSummary.totalCount === 0}
+              onClick={() => void cleanUpInactiveThreads()}
+            >
+              {isCleaningUp ? "Cleaning up…" : "Clean up now"}
+            </Button>
+          }
+        />
+      </SettingsSection>
+      {!hasArchived ? (
+        <SettingsEmptyState>
+          <div className="mx-auto mb-3 flex size-11 items-center justify-center rounded-full border border-border/70 bg-background/70 text-muted-foreground">
+            <ArchiveIcon className="size-5" />
+          </div>
+          <div className="text-ui-lg font-medium text-foreground">No archived threads</div>
+          <div className="mt-1 text-ui leading-snug text-muted-foreground">
+            Archived threads will appear here and can be restored to the sidebar.
+          </div>
+        </SettingsEmptyState>
+      ) : (
+        <>
+          <HostArchivedThreads hostLabel={null} />
+          {/* Connected hosts' archived threads live in their own stores; each list acts on its host. */}
+          {remoteHostIds.map((hostId) => (
+            <HostScope key={hostId} hostId={hostId}>
+              <HostArchivedThreads
+                hostLabel={remoteHostAlias(remoteSshState, hostId) ?? "Remote host"}
+              />
+            </HostScope>
+          ))}
+        </>
+      )}
+    </div>
+  );
+}
+
+/** One host's archived threads: this computer outside a `HostScope`, otherwise the scoped host. */
+function HostArchivedThreads({ hostLabel }: { readonly hostLabel: string | null }) {
+  const hostId = useHostId();
   const removeDeletedThreadFromClientState = useStore(
     (store) => store.removeDeletedThreadFromClientState,
   );
@@ -291,24 +516,27 @@ export function ArchivedSettingsPanel({ active }: { readonly active: boolean }) 
     return groups.filter((group) => group.threads.length > 0);
   }, [projects, threadShells]);
 
-  const unarchiveThread = useCallback(async (threadId: ThreadId) => {
-    const api = readLocalNativeApi();
-    if (!api) return;
-    try {
-      await unarchiveThreadFromClient(api.orchestration, threadId);
-      toastManager.add({
-        type: "success",
-        title: "Thread restored",
-        description: "The thread has been moved back to the sidebar.",
-      });
-    } catch (error) {
-      toastManager.add({
-        type: "error",
-        title: "Could not restore thread",
-        description: error instanceof Error ? error.message : "Unable to restore the thread.",
-      });
-    }
-  }, []);
+  const unarchiveThread = useCallback(
+    async (threadId: ThreadId) => {
+      const hostApi = apiFor(hostId);
+      if (!hostApi) return;
+      try {
+        await unarchiveThreadFromClient(hostApi.orchestration, threadId);
+        toastManager.add({
+          type: "success",
+          title: "Thread restored",
+          description: "The thread has been moved back to the sidebar.",
+        });
+      } catch (error) {
+        toastManager.add({
+          type: "error",
+          title: "Could not restore thread",
+          description: error instanceof Error ? error.message : "Unable to restore the thread.",
+        });
+      }
+    },
+    [hostId],
+  );
 
   // Subagent threads are hidden from this list and unreachable without their
   // parent, so deleting the parent removes the whole subtree. Children go
@@ -326,14 +554,15 @@ export function ArchivedSettingsPanel({ active }: { readonly active: boolean }) 
   const deleteArchivedThread = useCallback(
     async (threadId: ThreadId, threadTitle: string) => {
       const api = readLocalNativeApi();
-      if (!api) return;
+      const hostApi = apiFor(hostId);
+      if (!api || !hostApi) return;
       const confirmed = await api.dialogs.confirm(
         `Permanently delete "${threadTitle}"?\n\nThis will remove the thread and its conversation history forever.`,
       );
       if (!confirmed) return;
       try {
         await deleteArchivedThreadsFromClient({
-          api: api.orchestration,
+          api: hostApi.orchestration,
           threadIds: collectSubtreeDeletionOrder(threadId),
           removeDeletedThreadFromClientState,
         });
@@ -350,7 +579,7 @@ export function ArchivedSettingsPanel({ active }: { readonly active: boolean }) 
         });
       }
     },
-    [collectSubtreeDeletionOrder, removeDeletedThreadFromClientState],
+    [collectSubtreeDeletionOrder, hostId, removeDeletedThreadFromClientState],
   );
 
   const archivedThreadCount = archivedGroups.reduce(
@@ -360,19 +589,21 @@ export function ArchivedSettingsPanel({ active }: { readonly active: boolean }) 
   const [isDeletingAll, setIsDeletingAll] = useState(false);
   const deleteAllArchivedThreads = useCallback(async () => {
     const api = readLocalNativeApi();
-    if (!api) return;
+    const hostApi = apiFor(hostId);
+    if (!api || !hostApi) return;
     const rootThreadIds = archivedGroups.flatMap((group) =>
       group.threads.map((thread) => thread.id),
     );
     if (rootThreadIds.length === 0) return;
+    const hostQualifier = hostLabel ? ` on ${hostLabel}` : "";
     const confirmed = await api.dialogs.confirm(
-      `Permanently delete all ${rootThreadIds.length} archived ${pluralize(rootThreadIds.length, "thread")}?\n\nThis will remove them and their conversation history forever.`,
+      `Permanently delete all ${rootThreadIds.length} archived ${pluralize(rootThreadIds.length, "thread")}${hostQualifier}?\n\nThis will remove them and their conversation history forever.`,
     );
     if (!confirmed) return;
     setIsDeletingAll(true);
     try {
       await deleteArchivedThreadsFromClient({
-        api: api.orchestration,
+        api: hostApi.orchestration,
         threadIds: rootThreadIds.flatMap(collectSubtreeDeletionOrder),
         removeDeletedThreadFromClientState,
       });
@@ -390,7 +621,13 @@ export function ArchivedSettingsPanel({ active }: { readonly active: boolean }) 
     } finally {
       setIsDeletingAll(false);
     }
-  }, [archivedGroups, collectSubtreeDeletionOrder, removeDeletedThreadFromClientState]);
+  }, [
+    archivedGroups,
+    collectSubtreeDeletionOrder,
+    hostId,
+    hostLabel,
+    removeDeletedThreadFromClientState,
+  ]);
 
   const handleContextMenu = useCallback(
     async (threadId: ThreadId, threadTitle: string, position: { x: number; y: number }) => {
@@ -412,28 +649,18 @@ export function ArchivedSettingsPanel({ active }: { readonly active: boolean }) 
     [deleteArchivedThread, unarchiveThread],
   );
 
-  if (!active) return null;
-
-  if (archivedGroups.length === 0) {
-    return (
-      <SettingsEmptyState>
-        <div className="mx-auto mb-3 flex size-11 items-center justify-center rounded-full border border-border/70 bg-background/70 text-muted-foreground">
-          <ArchiveIcon className="size-5" />
-        </div>
-        <div className="text-ui-lg font-medium text-foreground">No archived threads</div>
-        <div className="mt-1 text-ui leading-snug text-muted-foreground">
-          Archived threads will appear here and can be restored to the sidebar.
-        </div>
-      </SettingsEmptyState>
-    );
-  }
+  if (archivedGroups.length === 0) return null;
 
   return (
     <div className="space-y-6">
       <div className="flex items-center justify-between gap-2">
-        <span className="text-ui-sm text-muted-foreground">
-          {archivedThreadCount} archived {pluralize(archivedThreadCount, "thread")}
-        </span>
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
+          <ArchivedHostBadge hostLabel={hostLabel} />
+          <span className="text-ui-sm text-muted-foreground">
+            {hostLabel ?? "This computer"} · {archivedThreadCount} archived{" "}
+            {pluralize(archivedThreadCount, "thread")}
+          </span>
+        </div>
         <Button
           size="xs"
           variant="destructive"
@@ -443,45 +670,57 @@ export function ArchivedSettingsPanel({ active }: { readonly active: boolean }) 
           Delete all
         </Button>
       </div>
-      {archivedGroups.map(({ project, threads }) => (
-        <SettingsSection
-          key={project?.id ?? "unknown-project"}
-          title={project?.name ?? "Unknown project"}
-        >
-          {threads.map((thread) => (
-            <SettingsListRow
-              key={thread.id}
-              title={thread.title}
-              description={`Archived ${formatRelativeTime(thread.archivedAt ?? thread.createdAt)}`}
-              onContextMenu={(event) => {
-                event.preventDefault();
-                void handleContextMenu(thread.id, thread.title, {
-                  x: event.clientX,
-                  y: event.clientY,
-                });
-              }}
-              actions={
-                <>
-                  <Button
-                    size="xs"
-                    variant="outline"
-                    onClick={() => void unarchiveThread(thread.id)}
-                  >
-                    Restore
-                  </Button>
-                  <Button
-                    size="xs"
-                    variant="destructive"
-                    onClick={() => void deleteArchivedThread(thread.id, thread.title)}
-                  >
-                    Delete
-                  </Button>
-                </>
-              }
-            />
-          ))}
-        </SettingsSection>
-      ))}
+      {archivedGroups.map(({ project, threads }) => {
+        const projectName = project?.name ?? "Unknown project";
+        return (
+          <SettingsSection
+            key={project?.id ?? "unknown-project"}
+            title={projectName}
+            action={<ArchivedHostBadge hostLabel={hostLabel} includeHostName />}
+          >
+            {threads.map((thread) => (
+              <SettingsListRow
+                key={thread.id}
+                title={thread.title}
+                description={
+                  <span className="flex flex-wrap items-center gap-x-1.5 gap-y-1">
+                    <span>{projectName}</span>
+                    <span aria-hidden>·</span>
+                    <ArchivedHostBadge hostLabel={hostLabel} includeHostName />
+                    <span aria-hidden>·</span>
+                    <span>{`Archived ${formatRelativeTime(thread.archivedAt ?? thread.createdAt)}`}</span>
+                  </span>
+                }
+                onContextMenu={(event) => {
+                  event.preventDefault();
+                  void handleContextMenu(thread.id, thread.title, {
+                    x: event.clientX,
+                    y: event.clientY,
+                  });
+                }}
+                actions={
+                  <>
+                    <Button
+                      size="xs"
+                      variant="outline"
+                      onClick={() => void unarchiveThread(thread.id)}
+                    >
+                      Restore
+                    </Button>
+                    <Button
+                      size="xs"
+                      variant="destructive"
+                      onClick={() => void deleteArchivedThread(thread.id, thread.title)}
+                    >
+                      Delete
+                    </Button>
+                  </>
+                }
+              />
+            ))}
+          </SettingsSection>
+        );
+      })}
     </div>
   );
 }

@@ -140,49 +140,26 @@ describe("selectRailUsageRows", () => {
     expect(labels([], null, "both")).toEqual([]);
   });
 
-  it("prefers primary Weekly + 5h rings for Antigravity and falls back to named pools when Gemini pool is absent", () => {
+  it("draws only Antigravity's Gemini Weekly + 5h pool and ignores the Claude pools", () => {
     const agyRows = deriveProviderUsageDisplayRows([
       {
         provider: "antigravity",
         updatedAt: "2026-10-02T12:00:00.000Z",
         limits: [
+          { window: "Claude 5h", usedPercent: 90, windowDurationMins: 300 },
           { window: "5h", usedPercent: 32, windowDurationMins: 300 },
           { window: "Weekly", usedPercent: 13, windowDurationMins: 10_080 },
-          { window: "Claude 5h", usedPercent: 0, windowDurationMins: 300 },
-          { window: "Claude Weekly", usedPercent: 99, windowDurationMins: 10_080 },
         ],
       },
     ]);
     expect(
-      selectRailUsageRows(agyRows, null, "both", "antigravity").map((row) => ({
+      selectRailUsageRows(agyRows, null, "both").map((row) => ({
         label: row.label,
         remainingPercent: row.remainingPercent,
       })),
     ).toEqual([
       { label: "Weekly", remainingPercent: 87 },
       { label: "5h", remainingPercent: 68 },
-    ]);
-
-    const thirdPartyOnlyRows = deriveProviderUsageDisplayRows([
-      {
-        provider: "antigravity",
-        updatedAt: "2026-10-02T12:00:00.000Z",
-        limits: [
-          { window: "Pro", usedPercent: 0 },
-          { window: "Flash", usedPercent: 0 },
-          { window: "Claude 5h", usedPercent: 75, windowDurationMins: 300 },
-          { window: "Claude Weekly", usedPercent: 40, windowDurationMins: 10_080 },
-        ],
-      },
-    ]);
-    expect(
-      selectRailUsageRows(thirdPartyOnlyRows, null, "both", "antigravity").map((row) => ({
-        label: row.label,
-        remainingPercent: row.remainingPercent,
-      })),
-    ).toEqual([
-      { label: "Claude Weekly", remainingPercent: 60 },
-      { label: "Claude 5h", remainingPercent: 25 },
     ]);
   });
 });
