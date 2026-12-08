@@ -382,6 +382,12 @@ import {
 import { ProjectPicker } from "./chat/ProjectPicker";
 import { useHostThreadActions } from "../hooks/useHostThreadActions";
 import { useRemoteHostAlias } from "../hooks/useRemoteSshState";
+import {
+  isRemoteForwardableLoopbackUrl,
+  remoteServerForwarder,
+  resolveRemoteBrowserUrl,
+} from "../lib/remoteServerForward";
+import { readLocalNativeApi } from "../nativeApi";
 import { ProviderHealthBanner } from "./chat/ProviderHealthBanner";
 import { resolveProviderModelLabel } from "./chat/ProviderModelPicker";
 import {
@@ -682,7 +688,8 @@ export default function ChatView({
   const navigate = useNavigate();
   const { startThread: startHostThread, startThreadInNewProject: startHostThreadInNewProject } =
     useHostThreadActions();
-  const chatHostAlias = useRemoteHostAlias(chatHost.hostId) ?? "the host";
+  const remoteHostAliasValue = useRemoteHostAlias(chatHost.hostId);
+  const chatHostAlias = remoteHostAliasValue ?? "the host";
   const hostThreadPicker = useMemo(
     () => ({ start: startHostThread, startInNewProject: startHostThreadInNewProject }),
     [startHostThread, startHostThreadInNewProject],
@@ -2898,32 +2905,76 @@ export default function ChatView({
       },
     });
   }, [browserOpen, chatHost, navigate, onToggleBrowserPanel, threadId]);
-  const openBrowserUrl = useCallback(
-    (url: string) => {
-      const api = chatHost.api();
-      void api?.browser.open({ threadId, initialUrl: url }).catch((error) => {
+  const resolveRemoteChatUrl = useCallback(
+    async (url: string): Promise<string | null> => {
+      if (!isRemoteHost || !isRemoteForwardableLoopbackUrl(url)) {
+        return url;
+      }
+      const forwarder = remoteServerForwarder(remoteHostAliasValue);
+      if (!forwarder) {
         toastManager.add({
           type: "error",
-          title: "Could not open repository",
-          description:
-            error instanceof Error ? error.message : "The in-app browser could not open GitHub.",
+          title: "Could not forward the server's port",
+          description: "SSH port forwarding is unavailable in this window.",
         });
-      });
-      if (onOpenBrowserUrl) {
-        onOpenBrowserUrl(url);
-        return;
+        return null;
       }
-      void navigate({
-        to: "/$threadId",
-        params: { threadId: threadRouteParam(chatHost.hostId, threadId) },
-        replace: true,
-        search: (previous) => ({
-          ...stripDiffSearchParams(previous),
-          panel: "browser",
-        }),
+      try {
+        return await resolveRemoteBrowserUrl(url, forwarder);
+      } catch (error) {
+        toastManager.add({
+          type: "error",
+          title: "Could not forward the server's port",
+          description: error instanceof Error ? error.message : String(error),
+        });
+        return null;
+      }
+    },
+    [isRemoteHost, remoteHostAliasValue],
+  );
+  const openRemoteExternalUrl = useCallback(
+    (url: string) => {
+      void resolveRemoteChatUrl(url).then((targetUrl) => {
+        if (targetUrl) {
+          openExternalLink(targetUrl);
+        }
       });
     },
-    [chatHost, navigate, onOpenBrowserUrl, threadId],
+    [resolveRemoteChatUrl],
+  );
+  const openBrowserUrl = useCallback(
+    (url: string) => {
+      const api = readLocalNativeApi() ?? chatHost.api();
+      const openResolved = async () => {
+        const targetUrl = await resolveRemoteChatUrl(url);
+        if (!targetUrl) {
+          return;
+        }
+        void api?.browser.open({ threadId, initialUrl: targetUrl }).catch((error) => {
+          toastManager.add({
+            type: "error",
+            title: "Could not open browser",
+            description:
+              error instanceof Error ? error.message : "The in-app browser could not open the URL.",
+          });
+        });
+        if (onOpenBrowserUrl) {
+          onOpenBrowserUrl(targetUrl);
+          return;
+        }
+        void navigate({
+          to: "/$threadId",
+          params: { threadId: threadRouteParam(chatHost.hostId, threadId) },
+          replace: true,
+          search: (previous) => ({
+            ...stripDiffSearchParams(previous),
+            panel: "browser",
+          }),
+        });
+      };
+      void openResolved();
+    },
+    [chatHost, navigate, onOpenBrowserUrl, resolveRemoteChatUrl, threadId],
   );
   // Chat links offer the built-in review view only for repositories this project owns,
   // matching the Environment panel; any other pull request or issue falls back to the in-app
@@ -2936,7 +2987,11 @@ export default function ChatView({
   // meant for the in-app browser open externally.
   const sidechatHostThreadId = hideHeader ? (activeThread?.sidechatSourceThreadId ?? null) : null;
   const opensPullRequestInCodeReview = hideHeader && standaloneSidechatContext !== null;
-  const openLinkInBrowser = hideHeader ? openExternalLink : openBrowserUrl;
+  const openLinkInBrowser = hideHeader
+    ? isRemoteHost
+      ? openRemoteExternalUrl
+      : openExternalLink
+    : openBrowserUrl;
   const openGitHubItemLink = (url: string) => {
     const item = parseGitHubItemUrl(url);
     if (!item || !activeProjectId) {
@@ -2983,6 +3038,7 @@ export default function ChatView({
   };
   const chatLinkActions: ChatLinkActions = {
     openInBrowserPanel: openLinkInBrowser,
+    ...(isRemoteHost ? { openExternalUrl: openRemoteExternalUrl } : {}),
     openGitHubItem: openGitHubItemLink,
     githubLinkOpenTarget: settings.githubLinkOpenTarget,
   };
@@ -3700,6 +3756,7 @@ export default function ChatView({
   // chips) keeps the block layout.
   const composerSingleRow = useComposerSingleRow({
     formRef: composerFormRef,
+    editorKey: threadId,
     prompt,
     eligible:
       !isCenteredEmptyLanding &&

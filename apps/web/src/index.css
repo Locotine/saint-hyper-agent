@@ -1707,6 +1707,22 @@ label:has(> select#reasoning-effort) select {
   opacity: 0;
 }
 
+.local-video-preview {
+  background: color-mix(in srgb, var(--background) 92%, var(--foreground));
+}
+
+.local-video-preview__video {
+  display: block;
+  max-width: 100%;
+  border-radius: 0.35rem;
+  background: #000;
+  box-shadow: 0 1px 16px -10px color-mix(in srgb, var(--foreground) 45%, transparent);
+}
+
+.local-video-preview[data-status="loading"] .local-video-preview__video {
+  opacity: 0;
+}
+
 .local-image-preview__skeleton {
   position: absolute;
   inset: 0;

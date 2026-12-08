@@ -7,6 +7,7 @@
 
 import { useHostId } from "~/hosts/hostScope";
 import type { ProjectEntry, ProjectFileSystemEntry } from "@saint/contracts";
+import { isSupportedLocalPreviewFilePath } from "@saint/shared/localPreviewFiles";
 import {
   isLocalAbsolutePath,
   joinWorkspaceRelativePath,
@@ -231,6 +232,9 @@ export function useExplorerEntryPrefetch(cwd: string | null) {
           hostId,
         }),
       );
+      return;
+    }
+    if (isSupportedLocalPreviewFilePath(entry.path)) {
       return;
     }
     void queryClient.prefetchQuery(

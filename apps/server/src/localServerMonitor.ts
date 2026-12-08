@@ -5,6 +5,7 @@
 // Depends on: node child_process lsof/ps output and shared server contract shapes.
 
 import { execFile } from "node:child_process";
+import fs from "node:fs/promises";
 import path from "node:path";
 
 import type {
@@ -222,6 +223,55 @@ export function parseLsofTcpListenOutput(output: string): ParsedLsofListener[] {
     });
   }
 
+  return listeners;
+}
+
+// Parses `ss -H -l -t -n -p` lines on Linux hosts where `lsof` is absent.
+// Example line:
+//   LISTEN 0 511 [::1]:5173 [::]:* users:(("node",pid=12345,fd=21))
+export function parseLinuxSsTcpListenOutput(output: string): ParsedLsofListener[] {
+  const listeners: ParsedLsofListener[] = [];
+  for (const rawLine of output.split(/\r?\n/g)) {
+    const line = rawLine.trim();
+    if (!line) {
+      continue;
+    }
+    const columns = line.split(/\s+/);
+    if (columns.length < 5) {
+      continue;
+    }
+    const state = columns[0]?.toUpperCase();
+    if (state !== "LISTEN") {
+      continue;
+    }
+    const rawLocalAddress = columns[3] ?? "";
+    const usersIndex = line.indexOf("users:(");
+    if (!rawLocalAddress || usersIndex < 0) {
+      continue;
+    }
+    // Strip Linux interface scope suffix (e.g. `127.0.0.53%lo:53` or `[fe80::1%eth0]:8080`).
+    const normalizedAddress = rawLocalAddress.replace(/%[^:\]]+/g, "");
+    const endpoint = parseLsofEndpoint(normalizedAddress, "tcp");
+    if (!endpoint) {
+      continue;
+    }
+    const usersSegment = line.slice(usersIndex);
+    const seenPids = new Set<number>();
+    for (const match of usersSegment.matchAll(/\("([^"]*)",pid=(\d+)(?:,fd=\d+)?\)/g)) {
+      const command = match[1]?.trim() || "unknown";
+      const pid = Number(match[2]);
+      if (!Number.isInteger(pid) || pid <= 0 || seenPids.has(pid)) {
+        continue;
+      }
+      seenPids.add(pid);
+      listeners.push({
+        pid,
+        command,
+        protocol: "tcp",
+        ...endpoint,
+      });
+    }
+  }
   return listeners;
 }
 
@@ -886,7 +936,13 @@ async function readLsofListeners(): Promise<ParsedLsofListener[]> {
   const output = await execFileText("lsof", ["-nP", "-iTCP", "-sTCP:LISTEN", "-F", "pcPn"]).catch(
     () => "",
   );
-  return parseLsofTcpListenOutput(output);
+  const listeners = parseLsofTcpListenOutput(output);
+  if (listeners.length > 0 || process.platform !== "linux") {
+    return listeners;
+  }
+  // Minimal Linux servers/containers often ship `ss` (iproute2) without `lsof`.
+  const ssOutput = await execFileText("ss", ["-H", "-l", "-t", "-n", "-p"]).catch(() => "");
+  return parseLinuxSsTcpListenOutput(ssOutput);
 }
 
 async function readProcessInfoBatch(
@@ -918,7 +974,23 @@ async function readProcessCwdBatch(pids: readonly number[]): Promise<Map<number,
   const output = await execFileText("lsof", ["-a", "-d", "cwd", "-Fn", "-p", pids.join(",")]).catch(
     () => "",
   );
-  return parseLsofCwdOutput(output);
+  const cwdByPid = parseLsofCwdOutput(output);
+  if (process.platform !== "linux") {
+    return cwdByPid;
+  }
+  const missingPids = pids.filter((pid) => !cwdByPid.has(pid));
+  if (missingPids.length === 0) {
+    return cwdByPid;
+  }
+  await Promise.all(
+    missingPids.map(async (pid) => {
+      const cwd = await fs.readlink(`/proc/${pid}/cwd`).catch(() => "");
+      if (cwd.length > 0) {
+        cwdByPid.set(pid, cwd);
+      }
+    }),
+  );
+  return cwdByPid;
 }
 
 async function readProcessInfoWithAncestors(

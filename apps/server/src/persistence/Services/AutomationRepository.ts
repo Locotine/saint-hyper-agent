@@ -186,6 +186,8 @@ export const MarkAutomationRunFailedInput = Schema.Struct({
   id: AutomationRunId,
   error: Schema.String,
   finishedAt: Schema.String,
+  /** Clear pre-assigned planned threadId when failure happened before thread.create succeeded. */
+  clearThreadId: Schema.optional(Schema.Boolean),
 });
 export type MarkAutomationRunFailedInput = typeof MarkAutomationRunFailedInput.Type;
 
@@ -228,6 +230,8 @@ export const MarkAutomationRunInterruptedInput = Schema.Struct({
   id: AutomationRunId,
   turnId: Schema.NullOr(TurnId),
   finishedAt: Schema.String,
+  /** Clear pre-assigned planned threadId when recovery finds no durable thread. */
+  clearThreadId: Schema.optional(Schema.Boolean),
 });
 export type MarkAutomationRunInterruptedInput = typeof MarkAutomationRunInterruptedInput.Type;
 

@@ -298,6 +298,28 @@ describe("resolveAllowedLocalPreviewFile", () => {
     assert.equal(result?.path, realpathSync(imagePath));
   });
 
+  it("allows videos inside a workspace and temp-dir roots", async () => {
+    const workspace = makeTempDir("saint-video-workspace-");
+    const workspaceVideo = path.join(workspace, "demo.mp4");
+    writeFileSync(workspaceVideo, Buffer.from("00000018ftypmp42"));
+
+    const inWorkspace = await resolveAllowedLocalPreviewFile({
+      requestedPath: "demo.mp4",
+      cwd: workspace,
+    });
+    assert.equal(inWorkspace?.path, realpathSync(workspaceVideo));
+    assert.equal(inWorkspace?.fileName, "demo.mp4");
+
+    const tmpVideo = path.join(workspace, "smoke-r1b.webm");
+    writeFileSync(tmpVideo, Buffer.from("1a45dfa3"));
+    const inTemp = await resolveAllowedLocalPreviewFile({
+      requestedPath: tmpVideo,
+      cwd: null,
+    });
+    assert.equal(inTemp?.path, realpathSync(tmpVideo));
+    assert.equal(inTemp?.fileName, "smoke-r1b.webm");
+  });
+
   it("rejects unsupported paths", async () => {
     const result = await resolveAllowedLocalPreviewFile({
       requestedPath: "/etc/hosts",

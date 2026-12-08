@@ -16,14 +16,23 @@ function ComposerRow({
   onOpenPlan = () => {},
   prompt = "hello",
   containerWidth = 600,
+  editorMountKey = "thread-1",
+  passEditorKey = true,
 }: {
   onOpenPlan?: () => void;
   prompt?: string;
   containerWidth?: number;
+  editorMountKey?: string;
+  passEditorKey?: boolean;
 }) {
   const formRef = useRef<HTMLFormElement>(null);
   const [recording, setRecording] = useState(false);
-  const row = useComposerSingleRow({ formRef, eligible: true, prompt });
+  const row = useComposerSingleRow({
+    formRef,
+    eligible: true,
+    prompt,
+    ...(passEditorKey ? { editorKey: editorMountKey } : {}),
+  });
   const { overlayRef, overlayBottomClearancePx } = useComposerOverlayHeight();
   return (
     <div style={{ paddingTop: 200, width: containerWidth }}>
@@ -39,7 +48,11 @@ function ComposerRow({
               className={row ? COMPOSER_SINGLE_ROW_EDITOR_CLASS_NAME : ""}
               style={recording ? { display: "none" } : undefined}
             >
-              <div data-testid="composer-editor" style={{ lineHeight: "24px" }}>
+              <div
+                key={editorMountKey}
+                data-testid="composer-editor"
+                style={{ lineHeight: "24px", whiteSpace: "pre-wrap" }}
+              >
                 <p>{prompt}</p>
               </div>
             </div>
@@ -150,4 +163,56 @@ it("expands to block layout without oscillating when prompt width exceeds the si
   } finally {
     observer.disconnect();
   }
+});
+
+it("keeps expanding to block layout after switching threads remounts the editor", async () => {
+  const screen = await render(
+    <ComposerRow editorMountKey="thread-a" prompt="hi" containerWidth={600} />,
+  );
+  await expect.element(page.getByTestId("row-form")).toHaveAttribute("data-layout", "row");
+
+  // Switch to another thread: the keyed editor remounts inside the same persistent form.
+  await screen.rerender(<ComposerRow editorMountKey="thread-b" prompt="" containerWidth={600} />);
+  await expect.element(page.getByTestId("row-form")).toHaveAttribute("data-layout", "row");
+
+  // A multi-line draft in the new thread must immediately expand to block layout.
+  await screen.rerender(
+    <ComposerRow
+      editorMountKey="thread-b"
+      prompt={"- line 1\n- line 2\n- line 3"}
+      containerWidth={600}
+    />,
+  );
+  await expect.element(page.getByTestId("row-form")).toHaveAttribute("data-layout", "block");
+
+  // Returning to a single short line collapses back cleanly.
+  await screen.rerender(<ComposerRow editorMountKey="thread-b" prompt="ok" containerWidth={600} />);
+  await expect.element(page.getByTestId("row-form")).toHaveAttribute("data-layout", "row");
+
+  // A long single wrapped line (no newline) in the new thread must also expand to block layout.
+  await screen.rerender(
+    <ComposerRow
+      editorMountKey="thread-b"
+      prompt="This is a long single-line draft without newlines that wraps beyond the single-row slot width"
+      containerWidth={600}
+    />,
+  );
+  await expect.element(page.getByTestId("row-form")).toHaveAttribute("data-layout", "block");
+});
+
+it("self-heals when the editor DOM node remounts without an editorKey change", async () => {
+  const screen = await render(
+    <ComposerRow editorMountKey="mount-1" passEditorKey={false} prompt="hi" containerWidth={600} />,
+  );
+  await expect.element(page.getByTestId("row-form")).toHaveAttribute("data-layout", "row");
+
+  await screen.rerender(
+    <ComposerRow
+      editorMountKey="mount-2"
+      passEditorKey={false}
+      prompt="This is a long single-line draft without newlines that wraps beyond the single-row slot width"
+      containerWidth={600}
+    />,
+  );
+  await expect.element(page.getByTestId("row-form")).toHaveAttribute("data-layout", "block");
 });

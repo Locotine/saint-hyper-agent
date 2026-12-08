@@ -253,6 +253,7 @@ import {
 } from "./wsConnectionSessions";
 import { guardClientPaths } from "./clientPathAccess";
 import { clientScopeFromUpgrade, CurrentClientScope } from "./clientScope";
+import { resolveScratchWorkspacesRoot } from "./scratchWorkspaces";
 import {
   clientMayRunCommand,
   projectOwner,
@@ -4261,6 +4262,7 @@ const makeWsRpcHandlersLayer = () =>
       return guardClientPaths(handlers, {
         readModel: orchestrationEngine.getReadModel(),
         worktreesDir: config.worktreesDir,
+        scratchWorkspacesRoot: resolveScratchWorkspacesRoot(),
         denied: () => new WsRpcError({ message: "That folder does not belong to this computer." }),
       });
     }),

@@ -57,6 +57,7 @@ import { MAX_SYNTAX_HIGHLIGHT_INPUT_CHARS } from "../lib/syntaxHighlightingLimit
 import { getFileIconName, pathLooksLikeKnownFile } from "../file-icons";
 import { CentralIcon } from "~/lib/central-icons";
 import { isLocalImageMarkdownSrc } from "../lib/localImageUrls";
+import { isRemoteForwardableLoopbackUrl } from "../lib/remoteServerForward";
 import { repairMarkdownTableDelimiters } from "../lib/markdownTableRepair";
 import { showFileReferenceContextMenu } from "../lib/fileReferenceContextMenu";
 import {
@@ -1419,9 +1420,18 @@ const MARKDOWN_COMPONENTS: Components = {
                 onClick: (event: React.MouseEvent) => {
                   if (event.metaKey || event.ctrlKey) return;
                   const openGitHubItem = resolveGitHubItemClickOpener(restoredHref, linkActions);
-                  if (!openGitHubItem) return;
-                  event.preventDefault();
-                  openGitHubItem(restoredHref);
+                  if (openGitHubItem) {
+                    event.preventDefault();
+                    openGitHubItem(restoredHref);
+                    return;
+                  }
+                  if (
+                    linkActions?.openExternalUrl &&
+                    isRemoteForwardableLoopbackUrl(restoredHref)
+                  ) {
+                    event.preventDefault();
+                    linkActions.openExternalUrl(restoredHref);
+                  }
                 },
                 onContextMenu: (event: React.MouseEvent) => {
                   event.preventDefault();

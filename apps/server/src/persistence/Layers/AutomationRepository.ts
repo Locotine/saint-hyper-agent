@@ -1022,11 +1022,12 @@ const makeAutomationRepository = Effect.gen(function* () {
   const markRunFailedRow = SqlSchema.findAll({
     Request: MarkAutomationRunFailedInput,
     Result: Schema.Struct({ id: AutomationRun.fields.id }),
-    execute: ({ id, error, finishedAt }) =>
+    execute: ({ id, error, finishedAt, clearThreadId }) =>
       sql`
         UPDATE automation_runs
         SET status = 'failed',
             error = ${error},
+            thread_id = CASE WHEN ${clearThreadId ? 1 : 0} = 1 THEN NULL ELSE thread_id END,
             finished_at = ${finishedAt},
             updated_at = ${finishedAt},
             deferred_until = NULL,
@@ -1131,11 +1132,12 @@ const makeAutomationRepository = Effect.gen(function* () {
 
   const markRunInterruptedRow = SqlSchema.void({
     Request: MarkAutomationRunInterruptedInput,
-    execute: ({ id, turnId, finishedAt }) =>
+    execute: ({ id, turnId, finishedAt, clearThreadId }) =>
       sql`
         UPDATE automation_runs
         SET status = 'interrupted',
             turn_id = COALESCE(${turnId}, turn_id),
+            thread_id = CASE WHEN ${clearThreadId ? 1 : 0} = 1 THEN NULL ELSE thread_id END,
             finished_at = ${finishedAt},
             updated_at = ${finishedAt},
             deferred_until = NULL,

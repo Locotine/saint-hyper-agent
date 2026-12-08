@@ -221,8 +221,10 @@ impl Drop for SshProcess {
     }
 }
 
-/// (host, remote port) to the local port and the tunnel holding it, if not the master.
-type PortForwards = HashMap<(String, u16), (u16, Option<SshProcess>)>;
+/// (host, remote port) to (local port, remote target host, optional dedicated tunnel).
+type PortForwards = HashMap<(String, u16), (u16, &'static str, Option<SshProcess>)>;
+
+const REMOTE_LOOPBACK_TARGETS: [&str; 2] = ["127.0.0.1", "[::1]"];
 
 pub struct RemoteSshManager {
     paths: SaintPaths,
@@ -1722,9 +1724,10 @@ impl RemoteSshManager {
     /// OpenSSH). ClearAllForwardings would drop its own `-L` too, so config forwards still
     /// load; ExitOnForwardFailure=no keeps one whose port is taken from ending the tunnel (our
     /// own forward is proven by `ready`).
-    fn plain_tunnel_args(
+    fn plain_tunnel_args_to(
         entry: &DesktopRemoteSshSavedHost,
         local_port: u16,
+        remote_host: &str,
         remote_port: u16,
     ) -> Vec<String> {
         let mut args: Vec<String> = SSH_BASE_OPTIONS.iter().map(|s| s.to_string()).collect();
@@ -1738,15 +1741,15 @@ impl RemoteSshManager {
             "ExitOnForwardFailure=no".to_string(),
             "-N".to_string(),
             "-L".to_string(),
-            Self::forward_spec(local_port, remote_port),
+            Self::forward_spec_for_host(local_port, remote_host, remote_port),
             "--".to_string(),
             entry.host.clone(),
         ]);
         args
     }
 
-    fn forward_spec(local_port: u16, remote_port: u16) -> String {
-        format!("127.0.0.1:{local_port}:127.0.0.1:{remote_port}")
+    fn forward_spec_for_host(local_port: u16, remote_host: &str, remote_port: u16) -> String {
+        format!("127.0.0.1:{local_port}:{remote_host}:{remote_port}")
     }
 
     /// Runs a short control request against the host's master (its stored socket, else one
@@ -1955,7 +1958,7 @@ impl RemoteSshManager {
         }
     }
 
-    /// Adds `-L local → remote` to the host's master and waits until `ready(local)` holds.
+    /// Adds `-L local → 127.0.0.1:remote` to the host's master and waits until `ready(local)` holds.
     fn forward_via_master(
         &self,
         entry: &DesktopRemoteSshSavedHost,
@@ -1963,7 +1966,19 @@ impl RemoteSshManager {
         remote_port: u16,
         ready: impl Fn(u16) -> bool,
     ) -> Result<(), String> {
-        let spec = Self::forward_spec(local_port, remote_port);
+        self.forward_via_master_to(entry, local_port, "127.0.0.1", remote_port, ready)
+    }
+
+    /// Adds `-L local → remote_host:remote` to the host's master and waits until `ready(local)` holds.
+    fn forward_via_master_to(
+        &self,
+        entry: &DesktopRemoteSshSavedHost,
+        local_port: u16,
+        remote_host: &str,
+        remote_port: u16,
+        ready: impl Fn(u16) -> bool,
+    ) -> Result<(), String> {
+        let spec = Self::forward_spec_for_host(local_port, remote_host, remote_port);
         if let Err(error) = self.control_request(entry, &["-O", "forward", "-L", &spec]) {
             self.log_forward_failure(&entry.host, local_port, remote_port, &error);
             return Err(format!(
@@ -1975,14 +1990,14 @@ impl RemoteSshManager {
         let generation = self.generation(&entry.host);
         loop {
             if self.generation(&entry.host) != generation {
-                self.cancel_master_forward(entry, local_port, remote_port);
+                self.cancel_master_forward_to(entry, local_port, remote_host, remote_port);
                 return Err(CONNECT_CANCELLED.to_string());
             }
             if ready(local_port) {
                 return Ok(());
             }
             if !self.master_alive(&entry.host) || Instant::now() >= deadline {
-                self.cancel_master_forward(entry, local_port, remote_port);
+                self.cancel_master_forward_to(entry, local_port, remote_host, remote_port);
                 return Err(format!(
                     "The SSH tunnel to {} did not reach the remote server.",
                     entry.host
@@ -1992,17 +2007,28 @@ impl RemoteSshManager {
         }
     }
 
-    /// Drops one `-L` from the host's master; a no-op when there is no master.
+    /// Drops one `-L` (IPv4 loopback target) from the host's master; a no-op when there is no master.
     fn cancel_master_forward(
         &self,
         entry: &DesktopRemoteSshSavedHost,
         local_port: u16,
         remote_port: u16,
     ) {
+        self.cancel_master_forward_to(entry, local_port, "127.0.0.1", remote_port);
+    }
+
+    /// Drops one `-L` for `remote_host` from the host's master; a no-op when there is no master.
+    fn cancel_master_forward_to(
+        &self,
+        entry: &DesktopRemoteSshSavedHost,
+        local_port: u16,
+        remote_host: &str,
+        remote_port: u16,
+    ) {
         if !self.master_alive(&entry.host) {
             return;
         }
-        let spec = Self::forward_spec(local_port, remote_port);
+        let spec = Self::forward_spec_for_host(local_port, remote_host, remote_port);
         let _ = self.control_request(entry, &["-O", "cancel", "-L", &spec]);
     }
 
@@ -2159,19 +2185,36 @@ impl RemoteSshManager {
         remote_port: u16,
         ready: impl Fn(u16) -> bool,
     ) -> Result<SshProcess, String> {
+        self.open_tunnel_to(entry, local_port, "127.0.0.1", remote_port, ready)
+    }
+
+    fn open_tunnel_to(
+        &self,
+        entry: &DesktopRemoteSshSavedHost,
+        local_port: u16,
+        remote_host: &str,
+        remote_port: u16,
+        ready: impl Fn(u16) -> bool,
+    ) -> Result<SshProcess, String> {
         let deadline = Instant::now() + Duration::from_secs(30);
         let generation = self.generation(&entry.host);
         let mut tunnel = match self.control_dir() {
-            Some(dir) => self.start_private_master(
+            Some(dir) => self.start_private_master_to(
                 entry,
                 &dir,
                 local_port,
+                remote_host,
                 remote_port,
                 deadline,
                 generation,
             )?,
             None => Self::ssh_program()
-                .args(Self::plain_tunnel_args(entry, local_port, remote_port))
+                .args(Self::plain_tunnel_args_to(
+                    entry,
+                    local_port,
+                    remote_host,
+                    remote_port,
+                ))
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::piped())
@@ -2224,11 +2267,12 @@ impl RemoteSshManager {
     /// Starts a master of the tunnel's own on a fresh socket in Saint's `ssh` directory (hex
     /// named, so a leftover is still cleaned like a shared one) and adds the `-L` to it. The
     /// returned process ends the master and removes the socket when dropped.
-    fn start_private_master(
+    fn start_private_master_to(
         &self,
         entry: &DesktopRemoteSshSavedHost,
         dir: &Path,
         local_port: u16,
+        remote_host: &str,
         remote_port: u16,
         deadline: Instant,
         generation: u64,
@@ -2265,7 +2309,7 @@ impl RemoteSshManager {
             }
             std::thread::sleep(Duration::from_millis(200));
         }
-        let spec = Self::forward_spec(local_port, remote_port);
+        let spec = Self::forward_spec_for_host(local_port, remote_host, remote_port);
         if let Err(error) = Self::control_request_at(&socket, host, &["-O", "forward", "-L", &spec])
         {
             self.log_forward_failure(host, local_port, remote_port, &error);
@@ -2860,14 +2904,14 @@ impl RemoteSshManager {
         let key_tuple = (host_name, remote_port);
         let alive = match forwards.get_mut(&key_tuple) {
             None => false,
-            Some((_, Some(child))) => matches!(child.try_wait(), Ok(None)),
+            Some((_, _, Some(child))) => matches!(child.try_wait(), Ok(None)),
             // Held by the master: alive exactly as long as the host's one connection is.
-            Some((_, None)) => self.master_alive(&key_tuple.0),
+            Some((_, _, None)) => self.master_alive(&key_tuple.0),
         };
         if alive {
-            forwards.get(&key_tuple).map(|(port, _)| *port)
+            forwards.get(&key_tuple).map(|(port, _, _)| *port)
         } else {
-            if let Some((_, Some(child))) = forwards.remove(&key_tuple) {
+            if let Some((_, _, Some(child))) = forwards.remove(&key_tuple) {
                 Self::kill_and_reap(child);
             }
             None
@@ -3065,7 +3109,8 @@ impl RemoteSshManager {
     }
 
     /// Forwards a connected host's loopback `remote_port` to a free local port and returns its
-    /// URL; a live forward of the same (host, port) is reused.
+    /// URL; a live forward of the same (host, port) is reused. Tries IPv4 `127.0.0.1` first and
+    /// falls back to IPv6 `[::1]` so dev servers bound only to IPv6 loopback remain reachable.
     pub fn forward_port(&self, host: &str, remote_port: u16) -> Result<String, String> {
         let host = host.trim();
         if !Self::is_valid_ssh_target(host) || remote_port == 0 {
@@ -3084,36 +3129,80 @@ impl RemoteSshManager {
             .and_then(|g| g.iter().find(|h| h.host == host).cloned())
             .ok_or_else(|| format!("{host} is not a saved SSH host."))?;
         let generation = self.generation(host);
-        let local_port = Self::reserve_local_port();
         // ssh listens on the local port once authenticated.
         let accepts = |port| {
             let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
             std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(2)).is_ok()
         };
-        // Over the host's master when there is one, so the forward adds no login of its own.
-        let child = if self.master_alive(host) {
-            self.forward_via_master(&entry, local_port, remote_port, accepts)?;
-            None
-        } else {
-            Some(self.open_tunnel(&entry, local_port, remote_port, accepts)?)
-        };
-        let discard = |child: Option<SshProcess>| match child {
-            Some(child) => Self::kill_and_reap(child),
-            None => self.cancel_master_forward(&entry, local_port, remote_port),
-        };
-        // ssh accepts on the local port whatever the remote side does; prove the dev server does.
-        if !Self::forward_reaches_server(local_port, Duration::from_millis(1500)) {
-            discard(child);
-            return Err(format!(
-                "Nothing on {host} accepts connections on port {remote_port}. Start the server, then try again."
-            ));
+
+        let mut last_tunnel_error: Option<String> = None;
+        for remote_host in REMOTE_LOOPBACK_TARGETS {
+            if self.generation(host) != generation {
+                return Err(CONNECT_CANCELLED.to_string());
+            }
+            let local_port = Self::reserve_local_port();
+            // Over the host's master when there is one, falling back to a dedicated tunnel if
+            // the shared master rejects `-O forward` (e.g. stale control socket).
+            let child = if self.master_alive(host) {
+                match self.forward_via_master_to(&entry, local_port, remote_host, remote_port, accepts)
+                {
+                    Ok(()) => None,
+                    Err(err) if err == CONNECT_CANCELLED => return Err(err),
+                    Err(_) => match self.open_tunnel_to(
+                        &entry,
+                        local_port,
+                        remote_host,
+                        remote_port,
+                        accepts,
+                    ) {
+                        Ok(tunnel) => Some(tunnel),
+                        Err(err) if err == CONNECT_CANCELLED => return Err(err),
+                        Err(err) => {
+                            last_tunnel_error = Some(err);
+                            continue;
+                        }
+                    },
+                }
+            } else {
+                match self.open_tunnel_to(&entry, local_port, remote_host, remote_port, accepts) {
+                    Ok(tunnel) => Some(tunnel),
+                    Err(err) if err == CONNECT_CANCELLED => return Err(err),
+                    Err(err) => {
+                        last_tunnel_error = Some(err);
+                        continue;
+                    }
+                }
+            };
+            let discard = |child: Option<SshProcess>| match child {
+                Some(child) => Self::kill_and_reap(child),
+                None => self.cancel_master_forward_to(&entry, local_port, remote_host, remote_port),
+            };
+            // ssh accepts on the local port whatever the remote side does; prove the dev server does.
+            if !Self::forward_reaches_server(local_port, Duration::from_millis(1500)) {
+                discard(child);
+                continue;
+            }
+            // A concurrent request for the same port may have finished first; keep its forward.
+            if let Some(url) = self.live_forward_url(host, remote_port) {
+                discard(child);
+                return Ok(url);
+            }
+            return self.record_forward(
+                &entry,
+                remote_port,
+                remote_host,
+                generation,
+                local_port,
+                child,
+            );
         }
-        // A concurrent request for the same port may have finished first; keep its forward.
-        if let Some(url) = self.live_forward_url(host, remote_port) {
-            discard(child);
-            return Ok(url);
+
+        if let Some(err) = last_tunnel_error {
+            return Err(err);
         }
-        self.record_forward(&entry, remote_port, generation, local_port, child)
+        Err(format!(
+            "Nothing on {host} accepts connections on port {remote_port}. Start the server, then try again."
+        ))
     }
 
     /// Keeps a finished forward unless its host was disconnected or renamed since `generation`.
@@ -3121,6 +3210,7 @@ impl RemoteSshManager {
         &self,
         entry: &DesktopRemoteSshSavedHost,
         remote_port: u16,
+        remote_host: &'static str,
         generation: u64,
         local_port: u16,
         child: Option<SshProcess>,
@@ -3128,7 +3218,7 @@ impl RemoteSshManager {
         let host = entry.host.as_str();
         let discard = |child: Option<SshProcess>| match child {
             Some(child) => Self::kill_and_reap(child),
-            None => self.cancel_master_forward(entry, local_port, remote_port),
+            None => self.cancel_master_forward_to(entry, local_port, remote_host, remote_port),
         };
         let Ok(mut forwards) = self.port_forwards.lock() else {
             discard(child);
@@ -3141,7 +3231,10 @@ impl RemoteSshManager {
             discard(child);
             return Err(CONNECT_CANCELLED.to_string());
         }
-        forwards.insert((host.to_string(), remote_port), (local_port, child));
+        forwards.insert(
+            (host.to_string(), remote_port),
+            (local_port, remote_host, child),
+        );
         Ok(Self::forward_url(local_port))
     }
 
@@ -3171,7 +3264,7 @@ impl RemoteSshManager {
     fn live_forward_url(&self, host: &str, remote_port: u16) -> Option<String> {
         let mut forwards = self.port_forwards.lock().ok()?;
         let key = (host.to_string(), remote_port);
-        let (local_port, child) = forwards.get_mut(&key)?;
+        let (local_port, _, child) = forwards.get_mut(&key)?;
         let alive = match child {
             Some(child) => matches!(child.try_wait(), Ok(None)),
             // Held by the master: alive exactly as long as the host's one connection is.
@@ -3180,7 +3273,7 @@ impl RemoteSshManager {
         if alive {
             return Some(Self::forward_url(*local_port));
         }
-        if let Some((_, Some(child))) = forwards.remove(&key) {
+        if let Some((_, _, Some(child))) = forwards.remove(&key) {
             Self::kill_and_reap(child);
         }
         None
@@ -3188,7 +3281,7 @@ impl RemoteSshManager {
 
     /// Closes the port forwards of `host`, or of every host when None.
     fn close_port_forwards(&self, host: Option<&str>) {
-        let closed: Vec<(String, u16, u16, Option<SshProcess>)> = self
+        let closed: Vec<(String, u16, u16, &'static str, Option<SshProcess>)> = self
             .port_forwards
             .lock()
             .ok()
@@ -3200,13 +3293,13 @@ impl RemoteSshManager {
                     .collect();
                 keys.into_iter()
                     .filter_map(|(h, remote)| {
-                        let (local, child) = forwards.remove(&(h.clone(), remote))?;
-                        Some((h, remote, local, child))
+                        let (local, remote_host, child) = forwards.remove(&(h.clone(), remote))?;
+                        Some((h, remote, local, remote_host, child))
                     })
                     .collect()
             })
             .unwrap_or_default();
-        for (host, remote_port, local_port, child) in closed {
+        for (host, remote_port, local_port, remote_host, child) in closed {
             match child {
                 Some(child) => Self::kill_and_reap(child),
                 None => {
@@ -3216,7 +3309,7 @@ impl RemoteSshManager {
                         .ok()
                         .and_then(|g| g.iter().find(|h| h.host == host).cloned());
                     if let Some(entry) = entry {
-                        self.cancel_master_forward(&entry, local_port, remote_port);
+                        self.cancel_master_forward_to(&entry, local_port, remote_host, remote_port);
                     }
                 }
             }
@@ -3520,16 +3613,28 @@ mod tests {
             let mut forwards = manager.port_forwards.lock().unwrap();
             forwards.insert(
                 ("devbox".to_string(), 5173),
-                (41001, Some(sleep("30").into())),
+                (41001, "127.0.0.1", Some(sleep("30").into())),
             );
-            forwards.insert(("devbox".to_string(), 3000), (41002, Some(exited.into())));
+            forwards.insert(
+                ("devbox".to_string(), 3000),
+                (41002, "[::1]", Some(exited.into())),
+            );
             forwards.insert(
                 ("other".to_string(), 5173),
-                (41003, Some(sleep("30").into())),
+                (41003, "127.0.0.1", Some(sleep("30").into())),
             );
             // Held by a master that is not running: as dead as an exited tunnel.
-            forwards.insert(("devbox".to_string(), 8080), (41004, None));
+            forwards.insert(("devbox".to_string(), 8080), (41004, "127.0.0.1", None));
         }
+
+        assert_eq!(
+            RemoteSshManager::forward_spec_for_host(41001, "127.0.0.1", 5173),
+            "127.0.0.1:41001:127.0.0.1:5173"
+        );
+        assert_eq!(
+            RemoteSshManager::forward_spec_for_host(41002, "[::1]", 3000),
+            "127.0.0.1:41002:[::1]:3000"
+        );
 
         assert_eq!(
             manager.live_forward_url("devbox", 5173).as_deref(),
@@ -3629,6 +3734,7 @@ mod tests {
             manager.record_forward(
                 &entry("devbox"),
                 5173,
+                "127.0.0.1",
                 generation,
                 41001,
                 Some(sleep().into())
@@ -3643,6 +3749,7 @@ mod tests {
                 .record_forward(
                     &entry("devbox-renamed"),
                     5173,
+                    "127.0.0.1",
                     generation,
                     41002,
                     Some(sleep().into())
@@ -4013,7 +4120,7 @@ mod tests {
     #[test]
     fn plain_tunnels_survive_a_failed_config_forward() {
         let entry = entry_with_connection_options();
-        let args = RemoteSshManager::plain_tunnel_args(&entry, 41001, 3773);
+        let args = RemoteSshManager::plain_tunnel_args_to(&entry, 41001, "127.0.0.1", 3773);
         let has_option = |value: &str| args.windows(2).any(|w| w[0] == "-o" && w[1] == value);
         assert!(has_option("ExitOnForwardFailure=no"));
         assert!(has_option("ControlPath=none"));
@@ -4024,6 +4131,11 @@ mod tests {
             .windows(2)
             .any(|w| w == ["-L", "127.0.0.1:41001:127.0.0.1:3773"]));
         assert_eq!(&args[args.len() - 2..], ["--", "devbox"]);
+
+        let ipv6_args = RemoteSshManager::plain_tunnel_args_to(&entry, 41002, "[::1]", 5173);
+        assert!(ipv6_args
+            .windows(2)
+            .any(|w| w == ["-L", "127.0.0.1:41002:[::1]:5173"]));
     }
 
     #[test]

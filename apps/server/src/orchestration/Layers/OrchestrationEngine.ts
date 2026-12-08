@@ -144,6 +144,57 @@ function withCreatorClient(
     : command;
 }
 
+const DISK_FULL_CAUSE_PATTERN =
+  /database or disk is full|\bSQLITE_FULL\b|\bENOSPC\b|no space left on device/iu;
+const DATABASE_BUSY_CAUSE_PATTERN = /\bSQLITE_BUSY\b|database is locked/iu;
+
+function collectErrorChainMessages(root: unknown): string {
+  const parts: string[] = [];
+  const seen = new Set<unknown>();
+  let current: unknown = root;
+  for (let depth = 0; depth < 8 && current !== undefined && current !== null; depth += 1) {
+    if (seen.has(current)) break;
+    seen.add(current);
+    if (typeof current === "string") {
+      parts.push(current);
+      break;
+    }
+    if (current instanceof Error) {
+      if (current.message) parts.push(current.message);
+      current = current.cause;
+      continue;
+    }
+    if (typeof current === "object") {
+      const record = current as { readonly message?: unknown; readonly cause?: unknown };
+      if (typeof record.message === "string" && record.message.length > 0) {
+        parts.push(record.message);
+      }
+      current = record.cause;
+      continue;
+    }
+    parts.push(String(current));
+    break;
+  }
+  return parts.join("\n");
+}
+
+/**
+ * Translates well-known infrastructure failures (such as an out-of-disk SQLite error)
+ * into an actionable message instead of a generic worker-crash notice.
+ */
+export function describeOrchestrationUnexpectedCause(
+  cause: Cause.Cause<unknown>,
+): string | undefined {
+  const combined = `${collectErrorChainMessages(Cause.squash(cause))}\n${Cause.pretty(cause)}`;
+  if (DISK_FULL_CAUSE_PATTERN.test(combined)) {
+    return "Disk is full: SQLite could not write to the Saint database. Free up disk space in your Saint home directory and try again.";
+  }
+  if (DATABASE_BUSY_CAUSE_PATTERN.test(combined)) {
+    return "The Saint database is temporarily busy. Please try again.";
+  }
+  return undefined;
+}
+
 function commandToAggregateRef(command: OrchestrationCommand): {
   readonly aggregateKind: "space" | "project" | "thread";
   readonly aggregateId: SpaceId | ProjectId | ThreadId;
@@ -1371,7 +1422,8 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                   Effect.fail(
                     makeCommandInternalError(
                       envelope.command,
-                      "The command hit an unexpected internal error before it could be saved.",
+                      describeOrchestrationUnexpectedCause(cause) ??
+                        "The command hit an unexpected internal error before it could be saved.",
                     ),
                   ),
                 ),
@@ -1580,7 +1632,10 @@ const makeOrchestrationEngine = Effect.gen(function* () {
           yield* Deferred.fail(
             envelope.result,
             Schema.is(OrchestrationCommandTimeoutError)(resolvedError)
-              ? makeCommandInternalError(envelope.command)
+              ? makeCommandInternalError(
+                  envelope.command,
+                  describeOrchestrationUnexpectedCause(cause),
+                )
               : resolvedError,
           );
         });
@@ -1635,7 +1690,13 @@ const makeOrchestrationEngine = Effect.gen(function* () {
             cause: Cause.pretty(cause),
           }),
           Effect.andThen(
-            Deferred.fail(envelope.result, makeCommandInternalError(envelope.command)),
+            Deferred.fail(
+              envelope.result,
+              makeCommandInternalError(
+                envelope.command,
+                describeOrchestrationUnexpectedCause(cause),
+              ),
+            ),
           ),
           Effect.asVoid,
         );

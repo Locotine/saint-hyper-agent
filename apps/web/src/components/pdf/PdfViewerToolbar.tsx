@@ -5,12 +5,15 @@
 // Layer: Web PDF viewer chrome
 // Exports: PdfViewerToolbar
 
+import { LOCAL_HOST_ID } from "@saint/shared/hostId";
 import { useState } from "react";
 
+import { useHostId } from "~/hosts/hostScope";
 import {
   ChevronDownIcon,
   ChevronLeftIcon,
   ChevronRightIcon,
+  DownloadIcon,
   MinusIcon,
   PlusIcon,
   RefreshCwIcon,
@@ -41,6 +44,7 @@ interface PdfViewerToolbarProps {
   onFitPage: () => void;
   openInTarget: string | null;
   onReload?: (() => void) | undefined;
+  onDownload?: (() => void) | undefined;
 }
 
 function zoomSelectionValue(mode: PdfZoomMode, scale: number): string {
@@ -54,6 +58,8 @@ function zoomSelectionValue(mode: PdfZoomMode, scale: number): string {
 }
 
 export const PdfViewerToolbar = function PdfViewerToolbar(props: PdfViewerToolbarProps) {
+  const hostId = useHostId();
+  const isRemoteHost = hostId !== LOCAL_HOST_ID;
   const selectionValue = zoomSelectionValue(props.zoomMode, props.scale);
 
   return (
@@ -153,11 +159,24 @@ export const PdfViewerToolbar = function PdfViewerToolbar(props: PdfViewerToolba
             <RefreshCwIcon aria-hidden="true" className="size-3.5" />
           </ChatHeaderIconButton>
         ) : null}
-        <OpenInPicker
-          openInTarget={props.openInTarget}
-          labelMode="always"
-          defaultEditor="system-default"
-        />
+        {isRemoteHost ? (
+          props.onDownload ? (
+            <ChatHeaderIconButton
+              label="Download PDF"
+              title="Download PDF"
+              tone="plain"
+              onClick={props.onDownload}
+            >
+              <DownloadIcon aria-hidden="true" className="size-3.5" />
+            </ChatHeaderIconButton>
+          ) : null
+        ) : (
+          <OpenInPicker
+            openInTarget={props.openInTarget}
+            labelMode="always"
+            defaultEditor="system-default"
+          />
+        )}
       </div>
     </div>
   );

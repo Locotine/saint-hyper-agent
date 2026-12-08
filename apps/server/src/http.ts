@@ -82,7 +82,11 @@ import { HTML_PREVIEW_ROUTE_PATH } from "@saint/shared/localPreviewFiles";
 import type { ProjectFaviconResolverShape } from "./project/Services/ProjectFaviconResolver";
 import { resolveScratchWorkspacesRoot } from "./scratchWorkspaces.ts";
 import { ProjectFaviconResolver } from "./project/Services/ProjectFaviconResolver";
-import { clientMayUsePathAsync } from "./clientPathAccess";
+import {
+  clientMayCreatePreviewGrantAsync,
+  clientMayUsePathAsync,
+  isOwnedByAnotherClientAsync,
+} from "./clientPathAccess";
 import { clientScopeFromUpgrade } from "./clientScope";
 import { projectOwner, threadOwner } from "./orchestration/clientOwnership";
 import { OrchestrationEngineService } from "./orchestration/Services/OrchestrationEngine";
@@ -1106,23 +1110,122 @@ function attachmentContentDisposition(fileName: string): string {
   return `attachment; filename*=UTF-8''${encoded}`;
 }
 
+const PREVIEW_VIDEO_MIME_BY_EXTENSION: Readonly<Record<string, string>> = {
+  ".m4v": "video/mp4",
+  ".mkv": "video/x-matroska",
+  ".mov": "video/quicktime",
+  ".mp4": "video/mp4",
+  ".ogv": "video/ogg",
+  ".webm": "video/webm",
+};
+
+function resolveStreamedContentType(filePath: string): string {
+  const ext = nodePath.extname(filePath).toLowerCase();
+  return (
+    PREVIEW_VIDEO_MIME_BY_EXTENSION[ext] ?? Mime.getType(filePath) ?? "application/octet-stream"
+  );
+}
+
+export type ParsedHttpByteRange =
+  | { readonly kind: "none" }
+  | { readonly kind: "unsatisfiable" }
+  | { readonly kind: "range"; readonly start: number; readonly end: number };
+
+/**
+ * Parses a single RFC 9110 `bytes=...` HTTP Range header for a resource of `sizeBytes`.
+ * Multi-range and non-byte ranges return `{ kind: "none" }` so callers fall back to `200 OK`.
+ */
+export function parseHttpByteRange(
+  rangeHeader: string | undefined,
+  sizeBytes: number,
+): ParsedHttpByteRange {
+  if (!rangeHeader) return { kind: "none" };
+  const trimmed = rangeHeader.trim();
+  const match = /^bytes=([^,]+)$/iu.exec(trimmed);
+  if (!match) return { kind: "none" };
+  const spec = match[1]?.trim() ?? "";
+  const dash = spec.indexOf("-");
+  if (dash < 0) return { kind: "none" };
+  const startRaw = spec.slice(0, dash).trim();
+  const endRaw = spec.slice(dash + 1).trim();
+  if (sizeBytes <= 0) {
+    return { kind: "unsatisfiable" };
+  }
+  if (startRaw.length === 0) {
+    if (!/^\d+$/.test(endRaw)) return { kind: "none" };
+    const suffixLength = Number(endRaw);
+    if (!Number.isSafeInteger(suffixLength) || suffixLength <= 0) {
+      return { kind: "unsatisfiable" };
+    }
+    const start = Math.max(0, sizeBytes - suffixLength);
+    return { kind: "range", start, end: sizeBytes - 1 };
+  }
+  if (!/^\d+$/.test(startRaw) || (endRaw.length > 0 && !/^\d+$/.test(endRaw))) {
+    return { kind: "none" };
+  }
+  const start = Number(startRaw);
+  if (!Number.isSafeInteger(start) || start >= sizeBytes) {
+    return { kind: "unsatisfiable" };
+  }
+  const parsedEnd = endRaw.length > 0 ? Number(endRaw) : sizeBytes - 1;
+  if (!Number.isSafeInteger(parsedEnd) || parsedEnd < start) {
+    return { kind: "unsatisfiable" };
+  }
+  const end = Math.min(parsedEnd, sizeBytes - 1);
+  return { kind: "range", start, end };
+}
+
 // Streams a disk file as the response body instead of buffering it in memory:
-// preview files can be large (PDFs especially), and a full-file buffer per
+// preview files can be large (PDFs and videos especially), and a full-file buffer per
 // request is an easy way to balloon server memory under concurrent loads.
-// Callers must have stat'ed the file already — an unreadable file after that
-// point aborts the connection mid-stream, which clients surface as a failed
-// load (the same outcome the buffered 404 produced, minus the status code).
+// Supports single byte ranges (`206 Partial Content`) so HTML5 `<video>` playback
+// and scrubbing work in WebKit, Safari, and Chromium over both local and SSH tunnels.
 function streamedFileResponse(input: {
   readonly fileSystem: FileSystem.FileSystem;
   readonly path: string;
   readonly sizeBytes: number;
   readonly headers: Record<string, string>;
+  readonly rangeHeader?: string | undefined;
 }): HttpServerResponse.HttpServerResponse {
+  const contentType = resolveStreamedContentType(input.path);
+  const parsedRange = parseHttpByteRange(input.rangeHeader, input.sizeBytes);
+  if (parsedRange.kind === "unsatisfiable") {
+    return HttpServerResponse.empty({
+      status: 416,
+      headers: {
+        ...input.headers,
+        "Accept-Ranges": "bytes",
+        "Content-Range": `bytes */${input.sizeBytes}`,
+      },
+    });
+  }
+  if (parsedRange.kind === "range") {
+    const length = parsedRange.end - parsedRange.start + 1;
+    return HttpServerResponse.stream(
+      input.fileSystem.stream(input.path, {
+        offset: parsedRange.start,
+        bytesToRead: length,
+      }),
+      {
+        status: 206,
+        contentType,
+        contentLength: length,
+        headers: {
+          ...input.headers,
+          "Accept-Ranges": "bytes",
+          "Content-Range": `bytes ${parsedRange.start}-${parsedRange.end}/${input.sizeBytes}`,
+        },
+      },
+    );
+  }
   return HttpServerResponse.stream(input.fileSystem.stream(input.path), {
     status: 200,
-    contentType: Mime.getType(input.path) ?? "application/octet-stream",
+    contentType,
     contentLength: input.sizeBytes,
-    headers: input.headers,
+    headers: {
+      ...input.headers,
+      "Accept-Ranges": "bytes",
+    },
   });
 }
 
@@ -1175,23 +1278,43 @@ export const localImageEffectRouteLayer = HttpRouter.add(
       ...liveCodexHomePaths,
     ];
 
-    // The file itself may sit in a shared place (generated images, scratch, a grant), but the
-    // project folder the request names must be the caller's own.
+    // The file itself may sit in a shared place (generated images, scratch, temp, a grant),
+    // but any workspace `cwd` named must belong to this desktop (unless an absolute allowlisted
+    // preview path is being served), and the resolved file must never belong to another client.
+    const requestedPathParam = url.searchParams.get("path");
     const imageCwd = url.searchParams.get("cwd");
-    const imageDenied = imageCwd
-      ? yield* clientAccessDenied(
-          url,
-          localPreviewCorsHeaders({ config, request, url }),
-          mayUsePath(imageCwd),
-        )
-      : null;
+    const scratchWorkspacesRoot = resolveScratchWorkspacesRoot();
+    const previewCorsHeaders = localPreviewCorsHeaders({ config, request, url });
+    const imageDenied = yield* clientAccessDenied(
+      url,
+      previewCorsHeaders,
+      async ({ readModel, scope, worktreesDir }) => {
+        if (
+          requestedPathParam &&
+          nodePath.isAbsolute(requestedPathParam) &&
+          (await clientMayCreatePreviewGrantAsync(
+            readModel,
+            scope,
+            worktreesDir,
+            requestedPathParam,
+            { scratchWorkspacesRoot },
+          ))
+        ) {
+          return true;
+        }
+        if (imageCwd) {
+          return clientMayUsePathAsync(readModel, scope, worktreesDir, imageCwd);
+        }
+        return true;
+      },
+    );
     if (imageDenied) return imageDenied;
     const previewFile = yield* Effect.promise(() =>
       resolveAllowedLocalPreviewFile({
-        requestedPath: url.searchParams.get("path"),
-        cwd: url.searchParams.get("cwd"),
+        requestedPath: requestedPathParam,
+        cwd: imageCwd,
         codexHomePaths,
-        scratchWorkspacesRoot: resolveScratchWorkspacesRoot(),
+        scratchWorkspacesRoot,
         allowAbsoluteLocalPreviewFile: true,
         previewGrant: url.searchParams.get("grant"),
       }).catch(() => null),
@@ -1199,9 +1322,16 @@ export const localImageEffectRouteLayer = HttpRouter.add(
     if (!previewFile) {
       return HttpServerResponse.text("Not Found", {
         status: 404,
-        headers: localPreviewCorsHeaders({ config, request, url }),
+        headers: previewCorsHeaders,
       });
     }
+    const resolvedPreviewDenied = yield* clientAccessDenied(
+      url,
+      previewCorsHeaders,
+      async ({ readModel, scope }) =>
+        !(await isOwnedByAnotherClientAsync(readModel, scope, previewFile.path)),
+    );
+    if (resolvedPreviewDenied) return resolvedPreviewDenied;
 
     // Stream (don't use HttpServerResponse.file, which depends on
     // Etag.Generator/Path services and was failing with a 500 here).
@@ -1212,13 +1342,14 @@ export const localImageEffectRouteLayer = HttpRouter.add(
       fileSystem,
       path: previewFile.path,
       sizeBytes: previewFile.sizeBytes,
+      rangeHeader: isDownload ? undefined : request.headers.range,
       headers: {
         "Cache-Control": "private, max-age=60",
         // The PDF viewer fetches bytes from either the desktop app origin or
         // the configured Vite dev origin. Reflect only those trusted origins:
         // auth-token-less local servers must not expose workspace files to any
         // random web page that can guess path/cwd query params.
-        ...localPreviewCorsHeaders({ config, request, url }),
+        ...previewCorsHeaders,
         // PDFs render in an unsandboxed same-origin iframe; never let the
         // browser second-guess the declared content type.
         "X-Content-Type-Options": "nosniff",

@@ -24,9 +24,16 @@ import type { TerminalSessionSnapshot } from "@saint/contracts";
 import { Terminal } from "@xterm/xterm";
 
 import { LOCAL_HOST_ID } from "@saint/shared/hostId";
+import { remoteHostAlias } from "~/components/settings/remoteHostsSettingsModel";
+import { readRemoteSshSnapshot } from "~/hooks/useRemoteSshState";
 import { apiFor } from "~/hosts/hostApi";
 import { hostConnections } from "~/hosts/hostConnectionRegistry";
 import { readLocalNativeApi } from "~/nativeApi";
+import {
+  isRemoteForwardableLoopbackUrl,
+  remoteServerForwarder,
+  resolveRemoteBrowserUrl,
+} from "~/lib/remoteServerForward";
 import { suppressQueryResponses } from "~/lib/suppressQueryResponses";
 import { hasOpenDismissibleOverlay } from "~/lib/editableEventTarget";
 import { emitTerminalWorkspaceActivity } from "~/lib/workspaceRefreshBus";
@@ -1158,7 +1165,23 @@ export function createRuntimeEntry(config: TerminalRuntimeConfig): TerminalRunti
               if (!api) return;
 
               if (match.kind === "url") {
-                void api.shell.openExternal(match.text).catch((error) => {
+                const localApi = readLocalNativeApi() ?? api;
+                const openTerminalUrl = async () => {
+                  let targetUrl = match.text;
+                  if (
+                    entry.hostId !== LOCAL_HOST_ID &&
+                    isRemoteForwardableLoopbackUrl(match.text)
+                  ) {
+                    const alias = remoteHostAlias(readRemoteSshSnapshot(), entry.hostId);
+                    const forwarder = remoteServerForwarder(alias);
+                    if (!forwarder) {
+                      throw new Error("SSH port forwarding is unavailable in this window.");
+                    }
+                    targetUrl = await resolveRemoteBrowserUrl(match.text, forwarder);
+                  }
+                  await localApi.shell.openExternal(targetUrl);
+                };
+                void openTerminalUrl().catch((error) => {
                   writeSystemMessage(terminal, describeErrorMessage(error, "Unable to open link"));
                 });
                 return;

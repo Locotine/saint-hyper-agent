@@ -55,7 +55,11 @@ import {
   NATIVE_SURFACE_OCCLUSION_SYNC_EVENT,
 } from "~/lib/nativeSurfaceOcclusion";
 import { serverLocalServersQueryOptions } from "~/lib/serverReactQuery";
-import { remoteServerForwarder } from "~/lib/remoteServerForward";
+import {
+  isRemoteForwardableLoopbackUrl,
+  remoteServerForwarder,
+  resolveRemoteBrowserUrl,
+} from "~/lib/remoteServerForward";
 import { useRemoteSshState } from "~/hooks/useRemoteSshState";
 import { remoteHostAlias } from "./settings/remoteHostsSettingsModel";
 import { cn, isMacNavigatorPlatform } from "~/lib/utils";
@@ -1391,34 +1395,75 @@ export function BrowserPanel({
     browserPageError,
   ]);
 
+  const resolveRemoteNavUrl = useCallback(
+    async (rawUrl: string): Promise<string | null> => {
+      if (!isRemoteChat || !isRemoteForwardableLoopbackUrl(rawUrl)) {
+        return rawUrl;
+      }
+      if (!openRemoteServer) {
+        toastManager.add({
+          type: "error",
+          title: "Could not forward the server's port",
+          description: "SSH port forwarding is unavailable in this window.",
+        });
+        return null;
+      }
+      try {
+        return await resolveRemoteBrowserUrl(rawUrl, openRemoteServer);
+      } catch (error) {
+        toastManager.add({
+          type: "error",
+          title: "Could not forward the server's port",
+          description: error instanceof Error ? error.message : String(error),
+        });
+        return null;
+      }
+    },
+    [isRemoteChat, openRemoteServer],
+  );
+
   const onSubmitAddress = useCallback(() => {
     if (!ensureLiveRuntime()) {
       return;
     }
-    if (!api || !activeTab) {
+    if (!api) {
       return;
     }
     isAddressEditingRef.current = false;
     setIsAddressFocused(false);
     const normalizedAddress = normalizeBrowserAddressInput(addressValue);
-    addressDraftsByTabIdRef.current.set(activeTab.id, normalizedAddress);
+    if (activeTab) {
+      addressDraftsByTabIdRef.current.set(activeTab.id, normalizedAddress);
+    }
     setAddressValue(normalizedAddress);
-    void runBrowserAction(() =>
-      api.browser.navigate({
-        threadId,
-        tabId: activeTab.id,
-        url: normalizedAddress,
-      }),
-    ).then((state) => {
-      if (state) {
-        upsertThreadState(state);
+    void resolveRemoteNavUrl(normalizedAddress).then((resolvedUrl) => {
+      if (!resolvedUrl) {
+        return;
       }
+      if (resolvedUrl !== normalizedAddress) {
+        if (activeTab) {
+          addressDraftsByTabIdRef.current.set(activeTab.id, resolvedUrl);
+        }
+        setAddressValue(resolvedUrl);
+      }
+      void runBrowserAction(() =>
+        api.browser.navigate({
+          threadId,
+          ...(activeTab ? { tabId: activeTab.id } : {}),
+          url: resolvedUrl,
+        }),
+      ).then((state) => {
+        if (state) {
+          upsertThreadState(state);
+        }
+      });
     });
   }, [
     activeTab,
     addressValue,
     api,
     ensureLiveRuntime,
+    resolveRemoteNavUrl,
     runBrowserAction,
     threadId,
     upsertThreadState,
@@ -1480,19 +1525,39 @@ export function BrowserPanel({
         addressDraftsByTabIdRef.current.set(activeTab.id, suggestion.url);
       }
 
-      void runBrowserAction(() =>
-        api.browser.navigate({
-          threadId,
-          url: suggestion.url,
-          ...(activeTab ? { tabId: activeTab.id } : {}),
-        }),
-      ).then((state) => {
-        if (state) {
-          upsertThreadState(state);
+      void resolveRemoteNavUrl(suggestion.url).then((resolvedUrl) => {
+        if (!resolvedUrl) {
+          return;
         }
+        if (resolvedUrl !== suggestion.url) {
+          setAddressValue(resolvedUrl);
+          if (activeTab) {
+            addressDraftsByTabIdRef.current.set(activeTab.id, resolvedUrl);
+          }
+        }
+        void runBrowserAction(() =>
+          api.browser.navigate({
+            threadId,
+            url: resolvedUrl,
+            ...(activeTab ? { tabId: activeTab.id } : {}),
+          }),
+        ).then((state) => {
+          if (state) {
+            upsertThreadState(state);
+          }
+        });
       });
     },
-    [activeTab, api, ensureLiveRuntime, onSelectTab, runBrowserAction, threadId, upsertThreadState],
+    [
+      activeTab,
+      api,
+      ensureLiveRuntime,
+      onSelectTab,
+      resolveRemoteNavUrl,
+      runBrowserAction,
+      threadId,
+      upsertThreadState,
+    ],
   );
 
   const onOpenLocalServer = useCallback(

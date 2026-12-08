@@ -188,12 +188,20 @@ export function useExplorerEntryActions(input: {
     }));
 
   const refreshDirectory = (directory: string) =>
-    queryClient.invalidateQueries({
-      queryKey: withHostKey(
-        projectQueryKeys.listDirectories(workspaceRoot, directory || null, true),
-        hostId,
-      ),
-    });
+    Promise.all([
+      queryClient.invalidateQueries({
+        queryKey: withHostKey(
+          projectQueryKeys.listDirectories(workspaceRoot, directory || null, true, false),
+          hostId,
+        ),
+      }),
+      queryClient.invalidateQueries({
+        queryKey: withHostKey(
+          projectQueryKeys.listDirectories(workspaceRoot, directory || null, true, true),
+          hostId,
+        ),
+      }),
+    ]);
 
   const deleteEntry = async (entry: Pick<ProjectFileSystemEntry, "path" | "kind">) => {
     if (!workspaceRoot) return;

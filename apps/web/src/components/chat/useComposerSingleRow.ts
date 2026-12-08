@@ -96,11 +96,15 @@ export interface ComposerSingleRowDecision {
  * the narrow row slot can never immediately bounce back to row mode once unwrapped in the
  * wider block slot.
  */
+function hasLineBreak(prompt: string): boolean {
+  return prompt.includes("\n") || prompt.includes("\r");
+}
+
 export function resolveComposerSingleRowDecision(
   input: ComposerSingleRowDecisionInput,
 ): ComposerSingleRowDecision {
   const { prompt, singleRow, surfaceWidth, slotWidth, lineWidth, lastOverflow } = input;
-  if (prompt.includes("\n")) {
+  if (hasLineBreak(prompt)) {
     return { fits: false, nextLastOverflow: null };
   }
 
@@ -154,7 +158,14 @@ function measureDraftLineWidth(editor: HTMLElement): number {
   const range = document.createRange();
   range.selectNodeContents(line);
   const rect = range.getBoundingClientRect();
-  const lineHeight = Number.parseFloat(getComputedStyle(editor).lineHeight);
+  const computedStyle = getComputedStyle(editor);
+  const parsedLineHeight = Number.parseFloat(computedStyle.lineHeight);
+  const parsedFontSize = Number.parseFloat(computedStyle.fontSize);
+  const lineHeight = Number.isFinite(parsedLineHeight)
+    ? parsedLineHeight
+    : Number.isFinite(parsedFontSize)
+      ? parsedFontSize * 1.2
+      : Number.NaN;
   if (Number.isFinite(lineHeight) && rect.height > lineHeight * 1.5) {
     return Number.POSITIVE_INFINITY;
   }
@@ -177,10 +188,14 @@ export function useComposerSingleRow(input: {
   formRef: RefObject<HTMLFormElement | null>;
   eligible: boolean;
   prompt: string;
+  /** Identity of the mounted editor instance (e.g. threadId when the editor is keyed per thread). */
+  editorKey?: string;
 }): boolean {
-  const { formRef, eligible, prompt } = input;
-  const [fits, setFits] = useState(true);
-  const singleRow = eligible && fits;
+  const { formRef, eligible, prompt, editorKey } = input;
+  const [fits, setFits] = useState(() => !hasLineBreak(prompt));
+  // Any prompt containing a line break can never fit in single-row pill layout, even for one
+  // render frame or before DOM layout measurement runs (e.g. hidden keep-alive panes).
+  const singleRow = eligible && !hasLineBreak(prompt) && fits;
   // Surface width minus editor content width while the row shows: controls + gutters beside the slot.
   const rowChromeWidthRef = useRef<number | null>(null);
   const lastOverflowRef = useRef<{ readonly prompt: string; readonly surfaceWidth: number } | null>(
@@ -197,33 +212,60 @@ export function useComposerSingleRow(input: {
   }, [fits, prompt, singleRow]);
 
   // Keep a single persistent ResizeObserver across keystrokes instead of disconnecting
-  // and reconstructing the observer on every typed character.
+  // and reconstructing the observer on every typed character. Re-bind when `editorKey`
+  // changes (e.g. switching threads remounts the keyed editor) and self-heal if the
+  // observed editor/surface node is ever detached from the DOM.
   useLayoutEffect(() => {
+    lastOverflowRef.current = null;
+    oscillationRef.current = createComposerSingleRowOscillationState(latestStateRef.current.prompt);
     if (!eligible) {
-      lastOverflowRef.current = null;
-      oscillationRef.current = createComposerSingleRowOscillationState(
-        latestStateRef.current.prompt,
-      );
       syncRef.current = () => undefined;
       return;
     }
-    const editor = formRef.current?.querySelector<HTMLElement>(EDITOR_SELECTOR);
-    const surface = editor?.closest<HTMLElement>(SURFACE_SELECTOR);
-    if (!editor || !surface) {
-      syncRef.current = () => undefined;
-      return;
-    }
+
+    let observedEditor: HTMLElement | null = null;
+    let observedSurface: HTMLElement | null = null;
+    const observer =
+      typeof ResizeObserver === "undefined" ? null : new ResizeObserver(() => sync());
+
+    const resolveLiveElements = () => {
+      const nextEditor =
+        observedEditor && observedEditor.isConnected
+          ? observedEditor
+          : (formRef.current?.querySelector<HTMLElement>(EDITOR_SELECTOR) ?? null);
+      const nextSurface =
+        observedSurface && observedSurface.isConnected
+          ? observedSurface
+          : (nextEditor?.closest<HTMLElement>(SURFACE_SELECTOR) ?? null);
+
+      if (nextEditor !== observedEditor) {
+        if (observedEditor) observer?.unobserve(observedEditor);
+        observedEditor = nextEditor;
+        if (observedEditor) observer?.observe(observedEditor);
+      }
+      if (nextSurface !== observedSurface) {
+        if (observedSurface) observer?.unobserve(observedSurface);
+        observedSurface = nextSurface;
+        if (observedSurface) observer?.observe(observedSurface);
+      }
+      return { editor: observedEditor, surface: observedSurface };
+    };
+
     const sync = () => {
       const {
         prompt: currentPrompt,
         fits: currentFits,
         singleRow: currentSingleRow,
       } = latestStateRef.current;
-      // Fast path: once latched in multi-line mode on a prompt with a newline, avoid
-      // synchronous DOM layout reads until the newline is removed or the container widens.
-      if (!currentSingleRow && currentPrompt.includes("\n")) {
+      // Fast path: any line break always requires block layout regardless of DOM visibility
+      // or editor width, so clear latches and keep `fits` false without forcing layout reads.
+      if (hasLineBreak(currentPrompt)) {
+        lastOverflowRef.current = null;
+        setFits((current) => (current ? false : current));
         return;
       }
+      const { editor, surface } = resolveLiveElements();
+      if (!editor || !surface) return;
       // Fractional widths: rounded clientWidth would leave a sub-pixel band where the row
       // wraps while the block measures the same line as fitting.
       const surfaceWidth = surface.getBoundingClientRect().width;
@@ -237,9 +279,7 @@ export function useComposerSingleRow(input: {
       const rowChromeWidth =
         rowChromeWidthRef.current ?? surfaceWidth * UNMEASURED_ROW_CHROME_SHARE;
       const slotWidth = surfaceWidth - rowChromeWidth;
-      const lineWidth = currentPrompt.includes("\n")
-        ? Number.POSITIVE_INFINITY
-        : measureDraftLineWidth(editor);
+      const lineWidth = measureDraftLineWidth(editor);
       const decision = resolveComposerSingleRowDecision({
         prompt: currentPrompt,
         singleRow: currentSingleRow,
@@ -263,15 +303,11 @@ export function useComposerSingleRow(input: {
     };
     syncRef.current = sync;
     sync();
-    if (typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(sync);
-    observer.observe(editor);
-    observer.observe(surface);
     return () => {
-      observer.disconnect();
+      observer?.disconnect();
       syncRef.current = () => undefined;
     };
-  }, [eligible, formRef]);
+  }, [editorKey, eligible, formRef]);
 
   useLayoutEffect(() => {
     if (!eligible) return;

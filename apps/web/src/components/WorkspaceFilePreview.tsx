@@ -10,6 +10,7 @@ import {
   isHtmlPreviewablePath,
   isSupportedLocalImagePath,
   isSupportedLocalPdfPath,
+  isSupportedLocalVideoPath,
   lowerCaseExtensionOf,
 } from "@saint/shared/localPreviewFiles";
 import {
@@ -67,6 +68,10 @@ import {
   highlightCodeToHtmlWithFallback,
 } from "~/lib/syntaxHighlighting";
 import { cn } from "~/lib/utils";
+import { useRemoteHostAlias } from "~/hooks/useRemoteSshState";
+import { downloadUrlAsBlob } from "~/lib/browserDownload";
+import { buildLocalImageUrlOrNull, localImageFileName } from "~/lib/localImageUrls";
+import { downloadWorkspaceFiles } from "~/lib/workspaceDownload";
 import { resolveWorkspaceFileEditorReadOnlyReason } from "~/lib/workspaceFileEditor";
 import { readLocalNativeApi } from "~/nativeApi";
 import { apiFor, useHostId } from "~/hosts/hostScope";
@@ -79,9 +84,11 @@ import { WorkspaceFilePreviewHeader } from "./chat/WorkspaceFilePreviewHeader";
 import { TranscriptSelectionAction } from "./chat/TranscriptSelectionAction";
 import { useCodeSelectionAction } from "./chat/useCodeSelectionAction";
 import { LocalImagePreview } from "./LocalImagePreview";
+import { LocalVideoPreview } from "./LocalVideoPreview";
 import { HtmlFilePreview } from "./HtmlFilePreview";
 import { PdfFilePreview } from "./PdfFilePreview";
 import { Skeleton } from "./ui/skeleton";
+import { toastManager } from "./ui/toast";
 import { CodeEditorPane } from "./codeEditor/CodeEditorPane";
 import { useCodeEditorSaveKeyDownHandler } from "./codeEditor/editorSaveShortcut";
 
@@ -501,11 +508,13 @@ export function WorkspaceFilePreview(props: WorkspaceFilePreviewProps) {
   const filePath = relocatedFullPath ?? requestedFilePath;
   const markdownPreviewDefault = props.markdownPreviewDefault ?? false;
   const fileIsImage = filePath !== null && isSupportedLocalImagePath(filePath);
+  const fileIsVideo = filePath !== null && isSupportedLocalVideoPath(filePath);
   const fileIsPdf = filePath !== null && isSupportedLocalPdfPath(filePath);
+  const fileIsBinaryPreview = fileIsImage || fileIsVideo || fileIsPdf;
   const fileIsLocalAbsolute = filePath !== null && isLocalAbsolutePath(filePath);
   const fileIsWorkspaceRelative = filePath !== null && isWorkspaceRelativePathSafe(filePath);
   const fileIsScratchBinaryPreview =
-    filePath !== null && (fileIsImage || fileIsPdf) && isScratchWorkspacePath(filePath);
+    filePath !== null && fileIsBinaryPreview && isScratchWorkspacePath(filePath);
   const fileNeedsLocalPreviewGrant =
     filePath !== null && fileIsLocalAbsolute && !fileIsScratchBinaryPreview;
   const fileIsMarkdown = filePath !== null && isMarkdownPreviewablePath(filePath);
@@ -519,6 +528,7 @@ export function WorkspaceFilePreview(props: WorkspaceFilePreviewProps) {
     ReadonlyMap<string, boolean>
   >(() => new Map());
   const hostId = useHostId();
+  const hostAlias = useRemoteHostAlias(hostId);
   const markdownPreviewKey = `${workspaceRoot ?? ""}\0${filePath ?? ""}`;
   const markdownPreviewEnabled =
     props.markdownPreviewEnabled ??
@@ -545,13 +555,12 @@ export function WorkspaceFilePreview(props: WorkspaceFilePreviewProps) {
       cwd: props.workspaceRoot,
       relativePath: filePath,
       previewGrant: localPreviewGrant,
-      // Images and PDFs are binary: they stream through the local-image HTTP
+      // Images, videos and PDFs are binary: they stream through the local-image HTTP
       // route instead of the text file-read RPC.
       enabled:
         liveRevalidationEnabled &&
         filePath !== null &&
-        !fileIsImage &&
-        !fileIsPdf &&
+        !fileIsBinaryPreview &&
         !showHtmlPreview &&
         (fileNeedsLocalPreviewGrant ? localPreviewGrant !== null : props.workspaceRoot !== null),
     }),
@@ -562,7 +571,7 @@ export function WorkspaceFilePreview(props: WorkspaceFilePreviewProps) {
       : null;
   const watchedWorkspaceRelativePath =
     resolvedWorkspaceRelativePath ??
-    ((fileIsImage || fileIsPdf) &&
+    (fileIsBinaryPreview &&
     workspaceRoot &&
     requestedFilePath &&
     isWorkspaceRelativePathSafe(requestedFilePath)
@@ -582,7 +591,7 @@ export function WorkspaceFilePreview(props: WorkspaceFilePreviewProps) {
       // them stale until the window regains focus. Only active variants are
       // re-read, so an idle workspace costs nothing here.
       void refreshGitAfterFileWrite(queryClient, workspaceRoot, hostId);
-      if (fileIsImage || fileIsPdf) {
+      if (fileIsBinaryPreview) {
         setBinaryPreviewReloading(true);
         setBinaryPreviewRevision((current) => current + 1);
       }
@@ -595,8 +604,7 @@ export function WorkspaceFilePreview(props: WorkspaceFilePreviewProps) {
     },
     [
       hostId,
-      fileIsImage,
-      fileIsPdf,
+      fileIsBinaryPreview,
       queryClient,
       relocationRequestKey,
       requestedFilePath,
@@ -718,7 +726,7 @@ export function WorkspaceFilePreview(props: WorkspaceFilePreviewProps) {
       setBinaryPreviewRevision((current) => current + 1);
       return;
     }
-    if (fileIsImage || fileIsPdf) {
+    if (fileIsBinaryPreview) {
       setBinaryPreviewReloading(true);
       setBinaryPreviewRevision((current) => current + 1);
       return;
@@ -728,7 +736,66 @@ export function WorkspaceFilePreview(props: WorkspaceFilePreviewProps) {
       relativePath: filePath,
       hostId,
     });
-  }, [fileIsImage, fileIsPdf, filePath, hostId, queryClient, showHtmlPreview, workspaceRoot]);
+  }, [fileIsBinaryPreview, filePath, hostId, queryClient, showHtmlPreview, workspaceRoot]);
+
+  const handleFileDownload = useCallback(() => {
+    if (!filePath) return;
+    if (fileIsBinaryPreview) {
+      const downloadUrl = buildLocalImageUrlOrNull({
+        src: filePath,
+        cwd: workspaceRoot ?? undefined,
+        download: true,
+        grant: localPreviewGrant,
+        hostId,
+      });
+      if (!downloadUrl) {
+        toastManager.add({
+          type: "error",
+          title: "Could not download file",
+          description: "This host is not connected.",
+        });
+        return;
+      }
+      void downloadUrlAsBlob({
+        url: downloadUrl,
+        filename: localImageFileName(filePath) || basenameOfPath(filePath),
+      }).catch((error: unknown) => {
+        toastManager.add({
+          type: "error",
+          title: "Could not download file",
+          description: error instanceof Error ? error.message : String(error),
+        });
+      });
+      return;
+    }
+    if (!workspaceRoot || !isWorkspaceRelativePathSafe(filePath)) return;
+    void downloadWorkspaceFiles({
+      host: hostAlias,
+      hostId,
+      cwd: workspaceRoot,
+      entries: [{ path: filePath, kind: "file" }],
+    })
+      .then((result) => {
+        for (const failure of result?.failures ?? []) {
+          toastManager.add({
+            type: "error",
+            title: `Could not download ${failure.fileName}`,
+            description: failure.message,
+          });
+        }
+      })
+      .catch((error: unknown) => {
+        toastManager.add({
+          type: "error",
+          title: "Could not download file",
+          description: error instanceof Error ? error.message : String(error),
+        });
+      });
+  }, [fileIsBinaryPreview, filePath, hostAlias, hostId, localPreviewGrant, workspaceRoot]);
+
+  const canDownloadCurrentFile =
+    filePath !== null &&
+    (fileIsBinaryPreview || (workspaceRoot !== null && isWorkspaceRelativePathSafe(filePath)));
 
   const handleEditBufferReload = editor.reloadFromDisk;
   // Wait for the file read before asking for the working-tree diff: while the
@@ -738,8 +805,7 @@ export function WorkspaceFilePreview(props: WorkspaceFilePreviewProps) {
     props.workspaceRoot !== null &&
     resolvedWorkspaceRelativePath !== null &&
     fileQuery.data !== undefined &&
-    !fileIsImage &&
-    !fileIsPdf &&
+    !fileIsBinaryPreview &&
     !showMarkdownPreview &&
     editableDocument === null;
   const workingTreeDiffQuery = useQuery(
@@ -916,8 +982,7 @@ export function WorkspaceFilePreview(props: WorkspaceFilePreviewProps) {
   const editFile =
     onEditFile &&
     canToggleTasks &&
-    !fileIsImage &&
-    !fileIsPdf &&
+    !fileIsBinaryPreview &&
     filePath !== null &&
     fileQuery.data !== undefined &&
     resolveWorkspaceFileEditorReadOnlyReason(fileQuery.data) === null
@@ -975,6 +1040,7 @@ export function WorkspaceFilePreview(props: WorkspaceFilePreviewProps) {
         previewGrant={localPreviewGrant}
         cacheKey={binaryPreviewRevision}
         onReload={handleFileReload}
+        onDownload={handleFileDownload}
         openInTarget={openInTarget}
         onPreviewReady={handleBinaryPreviewReady}
         onPreviewError={handleBinaryPreviewError}
@@ -1000,7 +1066,9 @@ export function WorkspaceFilePreview(props: WorkspaceFilePreviewProps) {
         onMarkdownPreviewChange={handleMarkdownPreviewChange}
         onReferenceInChat={onReferenceInChat}
         onAskWhyInChat={onAskWhyInChat}
-        contentsForCopy={fileIsImage || fileQuery.data === undefined ? null : displayedFileContents}
+        contentsForCopy={
+          fileIsBinaryPreview || fileQuery.data === undefined ? null : displayedFileContents
+        }
         truncated={fileQuery.data?.truncated ?? false}
         onEditFile={editFile}
         dirty={editBufferDirty}
@@ -1017,8 +1085,9 @@ export function WorkspaceFilePreview(props: WorkspaceFilePreviewProps) {
         }
         onSave={activeEditBuffer ? editor.save : undefined}
         readOnlyReason={readOnlyReason}
-        reloading={fileIsImage || fileIsPdf ? binaryPreviewReloading : fileQuery.isFetching}
+        reloading={fileIsBinaryPreview ? binaryPreviewReloading : fileQuery.isFetching}
         onReload={workspaceRoot && filePath ? handleFileReload : undefined}
+        onDownload={canDownloadCurrentFile ? handleFileDownload : undefined}
       />
       {activeEditBuffer?.error ? (
         <div
@@ -1099,6 +1168,24 @@ export function WorkspaceFilePreview(props: WorkspaceFilePreviewProps) {
             alt={basenameOfPath(filePath)}
             className="min-h-full"
             imageClassName="max-h-[calc(100vh-13rem)]"
+            onPreviewReady={handleBinaryPreviewReady}
+            onPreviewError={handleBinaryPreviewError}
+          />
+        </div>
+      ) : fileIsVideo ? (
+        <div
+          className="editor-file-viewer min-h-0 flex-1 overflow-auto"
+          onContextMenu={handleContentsContextMenu}
+        >
+          <LocalVideoPreview
+            key={binaryPreviewKey}
+            src={filePath}
+            cwd={props.workspaceRoot}
+            previewGrant={localPreviewGrant}
+            cacheKey={binaryPreviewRevision}
+            title={basenameOfPath(filePath)}
+            className="min-h-full"
+            videoClassName="max-h-[calc(100vh-13rem)]"
             onPreviewReady={handleBinaryPreviewReady}
             onPreviewError={handleBinaryPreviewError}
           />

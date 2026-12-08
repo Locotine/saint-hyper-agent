@@ -11,6 +11,7 @@ import {
   extractLocalServerPageTitle,
   isIgnoredLocalServerProcess,
   detectDevServerKindFromText,
+  parseLinuxSsTcpListenOutput,
   parseProcessInfo,
   parseLsofCwdOutput,
   parseLsofTcpListenOutput,
@@ -491,5 +492,30 @@ describe("localServerMonitor", () => {
 
     expect(servers).toHaveLength(1);
     expect(servers[0]?.cwd).toBe("/Users/dev/monorepo");
+  });
+
+  it("parses Linux `ss -H -l -t -n -p` listeners across IPv4, IPv6, wildcards, and scoped addresses", () => {
+    const output = [
+      'LISTEN 0 511 127.0.0.1:5173 0.0.0.0:* users:(("node",pid=101,fd=21))',
+      'LISTEN 0 511 [::1]:3000 [::]:* users:(("bun",pid=202,fd=18),("bun",pid=203,fd=19))',
+      'LISTEN 0 128 *:8080 *:* users:(("python3",pid=303,fd=4))',
+      'LISTEN 0 511 127.0.0.53%lo:53 0.0.0.0:* users:(("systemd-resolve",pid=404,fd=13))',
+      'ESTAB 0 0 127.0.0.1:5173 127.0.0.1:54321 users:(("node",pid=101,fd=22))',
+    ].join("\n");
+
+    expect(parseLinuxSsTcpListenOutput(output)).toEqual([
+      { pid: 101, command: "node", protocol: "tcp", host: "127.0.0.1", port: 5173, family: "tcp4" },
+      { pid: 202, command: "bun", protocol: "tcp", host: "::1", port: 3000, family: "tcp6" },
+      { pid: 203, command: "bun", protocol: "tcp", host: "::1", port: 3000, family: "tcp6" },
+      { pid: 303, command: "python3", protocol: "tcp", host: "*", port: 8080, family: "tcp" },
+      {
+        pid: 404,
+        command: "systemd-resolve",
+        protocol: "tcp",
+        host: "127.0.0.53",
+        port: 53,
+        family: "tcp4",
+      },
+    ]);
   });
 });

@@ -28,6 +28,7 @@ import {
   attachmentsEffectRouteLayer,
   htmlPreviewEffectRouteLayer,
   localImageEffectRouteLayer,
+  parseHttpByteRange,
 } from "./http";
 import { createHtmlPreviewGrant } from "./htmlPreviewFiles";
 import { createLocalPreviewGrant } from "./localImageFiles";
@@ -610,6 +611,45 @@ describe("localImageEffectRouteLayer", () => {
       const params = new URLSearchParams({ path: ghostPath, cwd: workspace });
       const response = await fetch(`${origin}/api/local-image?${params}`);
       expect(response.status).toBe(404);
+    });
+  });
+
+  it("streams workspace videos with video/mp4 MIME and HTTP byte-range (206/416) support", async () => {
+    const workspace = makeTempDir("saint-effect-video-");
+    const videoPath = path.join(workspace, "recording.mp4");
+    const payload = Buffer.from("0123456789abcdef");
+    writeFileSync(videoPath, payload);
+    const config = makeServerConfig({ cwd: workspace });
+
+    expect(parseHttpByteRange("bytes=0-3", 16)).toEqual({ kind: "range", start: 0, end: 3 });
+    expect(parseHttpByteRange("bytes=10-", 16)).toEqual({ kind: "range", start: 10, end: 15 });
+    expect(parseHttpByteRange("bytes=-4", 16)).toEqual({ kind: "range", start: 12, end: 15 });
+    expect(parseHttpByteRange("bytes=16-20", 16)).toEqual({ kind: "unsatisfiable" });
+    expect(parseHttpByteRange(undefined, 16)).toEqual({ kind: "none" });
+
+    await withEffectServer(config, localImageEffectRouteLayer, async (origin) => {
+      const params = new URLSearchParams({ path: "recording.mp4", cwd: workspace });
+      const fullResponse = await fetch(`${origin}/api/local-image?${params}`);
+      expect(fullResponse.status).toBe(200);
+      expect(fullResponse.headers.get("content-type")).toBe("video/mp4");
+      expect(fullResponse.headers.get("accept-ranges")).toBe("bytes");
+      expect(Buffer.from(await fullResponse.arrayBuffer())).toEqual(payload);
+
+      const rangeResponse = await fetch(`${origin}/api/local-image?${params}`, {
+        headers: { Range: "bytes=4-9" },
+      });
+      expect(rangeResponse.status).toBe(206);
+      expect(rangeResponse.headers.get("content-type")).toBe("video/mp4");
+      expect(rangeResponse.headers.get("accept-ranges")).toBe("bytes");
+      expect(rangeResponse.headers.get("content-range")).toBe("bytes 4-9/16");
+      expect(rangeResponse.headers.get("content-length")).toBe("6");
+      expect(Buffer.from(await rangeResponse.arrayBuffer())).toEqual(Buffer.from("456789"));
+
+      const invalidRangeResponse = await fetch(`${origin}/api/local-image?${params}`, {
+        headers: { Range: "bytes=100-200" },
+      });
+      expect(invalidRangeResponse.status).toBe(416);
+      expect(invalidRangeResponse.headers.get("content-range")).toBe("bytes */16");
     });
   });
 });

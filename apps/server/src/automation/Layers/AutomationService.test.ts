@@ -78,6 +78,7 @@ let gitMode: "nonRepo" | "worktree" = "nonRepo";
 let gitStatusHook: ((cwd: string) => Effect.Effect<void>) | null = null;
 let createWorktreeHook: ((input: GitCreateDetachedWorktreeInput) => Effect.Effect<void>) | null =
   null;
+let createWorktreeFailure: Error | null = null;
 // Configurable thread shell returned by the ProjectionSnapshotQuery mock; reconcile
 // tests set it to drive the run's latest-turn outcome.
 let threadShell: Option.Option<OrchestrationThreadShell> = Option.none();
@@ -143,6 +144,7 @@ function resetHarness() {
   gitMode = "nonRepo";
   gitStatusHook = null;
   createWorktreeHook = null;
+  createWorktreeFailure = null;
   threadShell = Option.none();
   threadDetail = Option.none();
   completionEvaluation = {
@@ -572,6 +574,9 @@ const gitCore = {
       createdWorktrees.push(input);
       if (createWorktreeHook) {
         yield* createWorktreeHook(input);
+      }
+      if (createWorktreeFailure) {
+        return yield* Effect.fail(createWorktreeFailure);
       }
       return {
         worktree: {
@@ -1776,6 +1781,70 @@ layer("AutomationService", (it) => {
       assert.strictEqual(failedRun?.status, "failed");
       assert.isNotNull(failedRun?.threadId ?? null);
     }),
+  );
+
+  it.effect(
+    "clears the planned threadId and preserves root cause when dispatch fails before thread creation",
+    () =>
+      Effect.gen(function* () {
+        resetHarness();
+        gitMode = "worktree";
+        createWorktreeFailure = new Error(
+          "git worktree add failed: fatal: invalid reference: HEAD",
+        );
+        const service = yield* AutomationService;
+        const repository = yield* AutomationRepository;
+        const automationId = AutomationId.makeUnsafe("automation-worktree-failure-clears-thread");
+
+        yield* repository.createDefinition({
+          id: automationId,
+          input: {
+            ...createInput("worktree"),
+            schedule: { type: "interval", everySeconds: 300 },
+          },
+          now: "2026-06-16T10:00:00.000Z",
+        });
+
+        const results = yield* service.runDueOnce({
+          now: "2026-06-16T10:00:00.000Z",
+          limit: 10,
+          leaseOwnerId: "test-scheduler",
+        });
+
+        const failedRun = results.find((entry) => entry.run.automationId === automationId)?.run;
+        assert.strictEqual(failedRun?.status, "failed");
+        assert.strictEqual(failedRun?.threadId, null);
+        assert.match(failedRun?.error ?? "", /Failed to create automation worktree/);
+        assert.match(failedRun?.error ?? "", /fatal: invalid reference: HEAD/);
+        assert.strictEqual(
+          dispatchedCommands.some((command) => command.type === "thread.create"),
+          false,
+        );
+      }),
+  );
+
+  it.effect(
+    "clears the planned threadId and surfaces worktree failure cause when auto fallback is unacknowledged",
+    () =>
+      Effect.gen(function* () {
+        resetHarness();
+        gitMode = "worktree";
+        createWorktreeFailure = new Error("fatal: lock file exists");
+        const service = yield* AutomationService;
+        const created = yield* service.create(createInput("auto"));
+
+        const error = yield* service.runNow({ automationId: created.id }).pipe(Effect.flip);
+
+        assert.match(error.message, /local checkout fallback/);
+        assert.match(error.message, /fatal: lock file exists/);
+        const failedRun = (yield* service.list({ projectId })).runs.find(
+          (entry) => entry.automationId === created.id,
+        );
+        assert.strictEqual(failedRun?.status, "failed");
+        assert.strictEqual(failedRun?.threadId, null);
+        assert.match(failedRun?.error ?? "", /local checkout fallback/);
+        assert.match(failedRun?.error ?? "", /fatal: lock file exists/);
+      }),
   );
 
   it.effect("does not dispatch a run cancelled while resolving the environment", () =>
@@ -6179,6 +6248,53 @@ layer("AutomationService", (it) => {
         }),
         0,
       );
+    }),
+  );
+
+  it.effect("clears phantom threadId during recovery when the planned thread does not exist", () =>
+    Effect.gen(function* () {
+      resetHarness();
+      const service = yield* AutomationService;
+      const repository = yield* AutomationRepository;
+      const automationId = AutomationId.makeUnsafe("automation-recovery-no-thread");
+
+      threadShell = Option.none();
+      yield* repository.createDefinition({
+        id: automationId,
+        input: {
+          ...createInput("worktree"),
+          schedule: { type: "interval", everySeconds: 300 },
+        },
+        now: "2026-06-16T10:00:00.000Z",
+      });
+      yield* repository.createRun({
+        id: AutomationRunId.makeUnsafe("run-recovery-no-thread"),
+        automationId,
+        projectId,
+        threadId: ThreadId.makeUnsafe("automation:run-recovery-no-thread:thread"),
+        messageId: MessageId.makeUnsafe("message-recovery-no-thread"),
+        threadCreateCommandId: CommandId.makeUnsafe("cmd-create-recovery-no-thread"),
+        turnStartCommandId: CommandId.makeUnsafe("cmd-turn-recovery-no-thread"),
+        trigger: { type: "scheduled" },
+        scheduledFor: "2026-06-16T10:00:00.000Z",
+        permissionSnapshot: {
+          provider: "codex",
+          modelSelection: { provider: "codex", model: "gpt-5-codex" },
+          runtimeMode: "approval-required",
+          interactionMode: "default",
+          worktreeMode: "worktree",
+          allowedCapabilities: ["send-turn"],
+          createdAt: "2026-06-16T10:00:00.000Z",
+        },
+        now: "2026-06-16T10:00:00.000Z",
+      });
+
+      yield* service.recoverPendingRuns();
+
+      const reloaded = yield* service.list({ projectId });
+      const interrupted = reloaded.runs.find((entry) => entry.automationId === automationId);
+      assert.strictEqual(interrupted?.status, "interrupted");
+      assert.strictEqual(interrupted?.threadId, null);
     }),
   );
 

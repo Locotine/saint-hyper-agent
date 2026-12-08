@@ -19,6 +19,8 @@ import { readLocalNativeApi } from "~/nativeApi";
 export interface ChatLinkActions {
   /** Opens the URL in the thread's in-app browser panel. */
   readonly openInBrowserPanel: (url: string) => void;
+  /** Opens a link externally (on remote hosts, forwards loopback dev-server URLs over SSH first). */
+  readonly openExternalUrl?: ((url: string) => void) | undefined;
   /** Opens a GitHub pull-request or issue URL in the built-in review view. */
   readonly openGitHubItem?: ((url: string) => void) | undefined;
   /** The user's setting for a plain click on a pull request or issue link. */
@@ -108,7 +110,11 @@ export async function showLinkContextMenu(input: {
     return;
   }
   if (clicked === "open-external") {
-    openExternalLink(url);
+    if (actions?.openExternalUrl) {
+      actions.openExternalUrl(url);
+    } else {
+      openExternalLink(url);
+    }
     return;
   }
   if (clicked === "copy-link") {

@@ -11,6 +11,7 @@ import { CurrentClientScope } from "./clientScope.ts";
 
 import {
   CLIENT_PATH_FIELDS,
+  clientMayCreatePreviewGrantAsync,
   clientMayUsePath,
   clientMayUsePathAsync,
   clientRoots,
@@ -19,6 +20,7 @@ import {
   isPathWithinRoots,
   isRealPathWithin,
 } from "./clientPathAccess.ts";
+import { createLocalPreviewGrant } from "./localImageFiles.ts";
 
 describe("clientPathAccess", () => {
   it("matches the root and its children only", () => {
@@ -191,5 +193,127 @@ describe("guardClientPaths", () => {
     expect((await as(null, read))._tag).toBe("Success");
     const list = handlers[WS_METHODS.projectsListDirectories]({ cwd: "/anywhere" }) as never;
     expect((await as("bob-00000002", list))._tag).toBe("Success");
+  });
+
+  it("allows preview grants for temp, scratch, and project git-root files while blocking /etc and other clients", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "saint-client-preview-"));
+    try {
+      const repoRoot = path.join(tmp, "repo");
+      const subProject = path.join(repoRoot, "apps", "web");
+      const bobProject = path.join(tmp, "bob-project");
+      const scratchRoot = path.join(tmp, "scratch");
+      fs.mkdirSync(path.join(repoRoot, ".git"), { recursive: true });
+      fs.mkdirSync(subProject, { recursive: true });
+      fs.mkdirSync(bobProject, { recursive: true });
+      fs.mkdirSync(scratchRoot, { recursive: true });
+
+      const tmpScreenshot = path.join(tmp, "smoke-r1b-step4.png");
+      const scratchVideo = path.join(scratchRoot, "demo.mp4");
+      const repoScreenshot = path.join(repoRoot, "root-shot.png");
+      const bobSecret = path.join(bobProject, "secret.png");
+      fs.writeFileSync(tmpScreenshot, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+      fs.writeFileSync(scratchVideo, Buffer.from("mp4-bytes"));
+      fs.writeFileSync(repoScreenshot, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+      fs.writeFileSync(bobSecret, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+
+      const model = {
+        projects: [
+          {
+            id: "p1",
+            workspaceRoot: subProject,
+            additionalFolders: [],
+            ownerClientId: "alice-00000001",
+          },
+          {
+            id: "p2",
+            workspaceRoot: bobProject,
+            additionalFolders: [],
+            ownerClientId: "bob-00000002",
+          },
+        ],
+        threads: [],
+      } as never;
+
+      expect(
+        await clientMayCreatePreviewGrantAsync(model, "alice-00000001", "/wt", tmpScreenshot, {
+          scratchWorkspacesRoot: scratchRoot,
+        }),
+      ).toBe(true);
+      expect(
+        await clientMayCreatePreviewGrantAsync(model, "alice-00000001", "/wt", scratchVideo, {
+          scratchWorkspacesRoot: scratchRoot,
+        }),
+      ).toBe(true);
+      expect(
+        await clientMayCreatePreviewGrantAsync(model, "alice-00000001", "/wt", repoScreenshot, {
+          scratchWorkspacesRoot: scratchRoot,
+        }),
+      ).toBe(true);
+      expect(
+        await clientMayCreatePreviewGrantAsync(model, "alice-00000001", "/wt", bobSecret, {
+          scratchWorkspacesRoot: scratchRoot,
+        }),
+      ).toBe(false);
+      expect(
+        await clientMayCreatePreviewGrantAsync(model, "alice-00000001", "/wt", "/etc/hosts", {
+          scratchWorkspacesRoot: scratchRoot,
+        }),
+      ).toBe(false);
+
+      const previewHandlers = guardClientPaths(
+        {
+          [WS_METHODS.projectsCreateLocalFilePreviewGrant]: (_input: { path: string }) =>
+            Effect.succeed("granted"),
+          [WS_METHODS.projectsReadFile]: (_input: {
+            cwd: string;
+            relativePath: string;
+            previewGrant?: string;
+          }) => Effect.succeed("read"),
+        },
+        {
+          readModel: Effect.succeed(model),
+          worktreesDir: "/wt",
+          scratchWorkspacesRoot: scratchRoot,
+          denied: () => "denied",
+        },
+      );
+
+      expect(
+        (
+          await as(
+            "alice-00000001",
+            previewHandlers[WS_METHODS.projectsCreateLocalFilePreviewGrant]({
+              path: tmpScreenshot,
+            }) as never,
+          )
+        )._tag,
+      ).toBe("Success");
+      expect(
+        (
+          await as(
+            "alice-00000001",
+            previewHandlers[WS_METHODS.projectsCreateLocalFilePreviewGrant]({
+              path: bobSecret,
+            }) as never,
+          )
+        )._tag,
+      ).toBe("Failure");
+
+      const grant = await createLocalPreviewGrant({ requestedPath: tmpScreenshot });
+      expect(
+        (
+          await as(
+            "alice-00000001",
+            previewHandlers[WS_METHODS.projectsReadFile]({
+              cwd: "/",
+              relativePath: tmpScreenshot,
+              previewGrant: grant.grant,
+            }) as never,
+          )
+        )._tag,
+      ).toBe("Success");
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
   });
 });

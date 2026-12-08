@@ -9,8 +9,15 @@ import nodePath from "node:path";
 import { Effect, Stream } from "effect";
 
 import { WS_METHODS, type OrchestrationReadModel } from "@saint/contracts";
+import { SCRATCH_WORKSPACES_DIRNAME } from "@saint/shared/threadWorkspace";
 
+import { resolveCodexGeneratedImageHomes } from "./codexGeneratedImages.ts";
 import { CurrentClientScope, type ClientScope } from "./clientScope.ts";
+import {
+  findGitRoot,
+  resolveLocalPreviewGrantRealPath,
+  temporaryDirectoryRoots,
+} from "./localImageFiles.ts";
 
 const caseFold = (value: string) => (process.platform === "win32" ? value.toLowerCase() : value);
 
@@ -191,6 +198,116 @@ export async function clientMayUsePathAsync(
   return true;
 }
 
+/** Project folders and thread worktrees owned by clients other than `scope`. */
+export function otherClientsRoots(
+  readModel: Pick<OrchestrationReadModel, "projects" | "threads">,
+  scope: Exclude<ClientScope, null>,
+): string[] {
+  const roots: string[] = [];
+  const otherProjects = new Set<string>();
+  for (const project of readModel.projects) {
+    const owner = project.ownerClientId ?? null;
+    if (owner === null || owner === scope) continue;
+    otherProjects.add(project.id);
+    roots.push(project.workspaceRoot, ...(project.additionalFolders ?? []));
+  }
+  for (const thread of readModel.threads) {
+    if (!otherProjects.has(thread.projectId)) continue;
+    for (const path of [
+      thread.worktreePath,
+      thread.workingDirectory,
+      thread.associatedWorktreePath,
+    ]) {
+      if (path) roots.push(path);
+    }
+  }
+  return roots;
+}
+
+/** True when `candidate` resolves inside another client's project or worktree. */
+export async function isOwnedByAnotherClientAsync(
+  readModel: Pick<OrchestrationReadModel, "projects" | "threads">,
+  scope: Exclude<ClientScope, null>,
+  candidate: string,
+  reserved: ReadonlyMap<string, string> = new Map(),
+): Promise<boolean> {
+  if (!nodePath.isAbsolute(candidate)) return false;
+  const canonicalCandidate = await canonicalizePathAsync(candidate);
+  for (const root of otherClientsRoots(readModel, scope)) {
+    const canonicalRoot = await canonicalizePathAsync(root);
+    if (isPathWithin(canonicalRoot, canonicalCandidate)) return true;
+  }
+  for (const [path, creator] of reserved) {
+    if (creator === scope) continue;
+    const canonicalReserved = await canonicalizePathAsync(path);
+    if (isPathWithin(canonicalReserved, canonicalCandidate)) return true;
+  }
+  return false;
+}
+
+/**
+ * Whether `scope` may create a read-only local preview grant for `candidate`.
+ *
+ * Allows everything `clientMayUsePathAsync` permits, plus server temp dirs
+ * (`/tmp`, `os.tmpdir()`), Saint scratch workspaces, and the enclosing git root
+ * of one of this client's own projects — while still refusing `/etc` and any
+ * folder owned by another client.
+ */
+export async function clientMayCreatePreviewGrantAsync(
+  readModel: Pick<OrchestrationReadModel, "projects" | "threads">,
+  scope: Exclude<ClientScope, null>,
+  worktreesDir: string,
+  candidate: string,
+  options: {
+    readonly scratchWorkspacesRoot?: string | undefined;
+    readonly reserved?: ReadonlyMap<string, string> | undefined;
+  } = {},
+): Promise<boolean> {
+  const reserved = options.reserved ?? new Map<string, string>();
+  if (await clientMayUsePathAsync(readModel, scope, worktreesDir, candidate, reserved)) {
+    return true;
+  }
+  if (!nodePath.isAbsolute(candidate)) return false;
+  if (await isOwnedByAnotherClientAsync(readModel, scope, candidate, reserved)) {
+    return false;
+  }
+  const canonicalCandidate = await canonicalizePathAsync(candidate);
+
+  const tempRoots = await temporaryDirectoryRoots();
+  const previewRoots: string[] = [...tempRoots];
+  if (options.scratchWorkspacesRoot) {
+    previewRoots.push(options.scratchWorkspacesRoot);
+  }
+  for (const tempRoot of tempRoots) {
+    previewRoots.push(nodePath.join(tempRoot, SCRATCH_WORKSPACES_DIRNAME));
+  }
+  for (const codexHome of resolveCodexGeneratedImageHomes()) {
+    previewRoots.push(nodePath.join(codexHome, "generated_images"));
+  }
+  for (const root of previewRoots) {
+    const canonicalRoot = await canonicalizePathAsync(root);
+    if (isPathWithin(canonicalRoot, canonicalCandidate)) {
+      return true;
+    }
+  }
+
+  // Monorepo subfolder projects may preview files (e.g. screenshots or docs) at their own git root.
+  const ownedGitRoots = new Set<string>();
+  for (const project of readModel.projects) {
+    if ((project.ownerClientId ?? null) !== scope) continue;
+    const gitRoot = await findGitRoot(project.workspaceRoot);
+    if (gitRoot) ownedGitRoots.add(gitRoot);
+  }
+  for (const gitRoot of ownedGitRoots) {
+    const canonicalGitRoot = await canonicalizePathAsync(gitRoot);
+    if (isPathWithin(canonicalGitRoot, canonicalCandidate)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
 /** Whether `scope` may read, write or run git at `candidate`. */
 export function clientMayUsePath(
   readModel: Pick<OrchestrationReadModel, "projects" | "threads">,
@@ -281,6 +398,7 @@ export function guardClientPaths<H extends object, E>(
   deps: {
     readonly readModel: Effect.Effect<Pick<OrchestrationReadModel, "projects" | "threads">>;
     readonly worktreesDir: string;
+    readonly scratchWorkspacesRoot?: string | undefined;
     readonly denied: () => E;
   },
 ): H {
@@ -296,11 +414,47 @@ export function guardClientPaths<H extends object, E>(
       const scope = yield* CurrentClientScope;
       if (scope === null) return;
       const readModel = yield* deps.readModel;
+      if (
+        method === WS_METHODS.projectsReadFile &&
+        typeof input.previewGrant === "string" &&
+        input.previewGrant.length > 0 &&
+        typeof input.relativePath === "string" &&
+        nodePath.isAbsolute(input.relativePath)
+      ) {
+        const grantedRealPath = resolveLocalPreviewGrantRealPath({ token: input.previewGrant });
+        if (grantedRealPath !== null) {
+          const requestedCanonical = yield* Effect.promise(() =>
+            canonicalizePathAsync(input.relativePath as string),
+          );
+          if (
+            requestedCanonical === grantedRealPath &&
+            (yield* Effect.promise(() =>
+              clientMayCreatePreviewGrantAsync(
+                readModel,
+                scope,
+                deps.worktreesDir,
+                grantedRealPath,
+                {
+                  scratchWorkspacesRoot: deps.scratchWorkspacesRoot,
+                  reserved,
+                },
+              ),
+            ))
+          ) {
+            return;
+          }
+        }
+      }
       for (const field of CLIENT_PATH_FIELDS[method] ?? []) {
         const value = input[field];
         if (typeof value !== "string" || value.length === 0) continue;
         const allowed = yield* Effect.promise(() =>
-          clientMayUsePathAsync(readModel, scope, deps.worktreesDir, value, reserved),
+          method === WS_METHODS.projectsCreateLocalFilePreviewGrant
+            ? clientMayCreatePreviewGrantAsync(readModel, scope, deps.worktreesDir, value, {
+                scratchWorkspacesRoot: deps.scratchWorkspacesRoot,
+                reserved,
+              })
+            : clientMayUsePathAsync(readModel, scope, deps.worktreesDir, value, reserved),
         );
         if (!allowed) {
           return yield* Effect.fail(deps.denied());

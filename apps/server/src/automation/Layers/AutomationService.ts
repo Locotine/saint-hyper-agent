@@ -312,6 +312,21 @@ function recoveryErrorMessage(error: unknown): string {
   return errorMessage(current);
 }
 
+/**
+ * Keeps both the high-level AutomationServiceError message and the underlying root cause
+ * (e.g. git/provider/orchestration detail) so failed runs surface actionable diagnostics
+ * instead of only a generic wrapper like "Failed to create automation worktree.".
+ */
+function detailedErrorMessage(error: unknown): string {
+  const outer = errorMessage(error).trim();
+  const root = recoveryErrorMessage(error).trim();
+  if (root.length === 0 || root === outer || outer.toLowerCase().includes(root.toLowerCase())) {
+    return outer;
+  }
+  const normalizedOuter = outer.replace(/[.:\s]+$/u, "");
+  return redactSecrets(`${normalizedOuter}: ${root}`).slice(0, AUTOMATION_ERROR_MAX_CHARS);
+}
+
 function resultSummary(value: string | null | undefined, fallback?: string): string | null {
   return automationRunResultSummary(value, fallback);
 }
@@ -1126,14 +1141,19 @@ export const AutomationServiceLive = Layer.effect(
       project: OrchestrationProjectShell,
       beforeWorktreeCreate: () => Effect.Effect<void, AutomationServiceError> = () => Effect.void,
     ): Effect.Effect<ThreadEnvironment, AutomationServiceError> => {
-      const requireLocalCheckoutAcknowledgement = () =>
+      const requireLocalCheckoutAcknowledgement = (fallbackReason?: string) =>
         definition.acknowledgedRisks.includes("local-checkout")
           ? Effect.void
           : Effect.fail(
               new AutomationServiceError({
-                message: "Automation local checkout fallback requires an explicit acknowledgement.",
+                message: fallbackReason
+                  ? `Automation local checkout fallback requires an explicit acknowledgement (${fallbackReason}).`
+                  : "Automation local checkout fallback requires an explicit acknowledgement.",
               }),
             );
+
+      const fallbackToLocalCheckout = (reason: string) =>
+        requireLocalCheckoutAcknowledgement(reason).pipe(Effect.as(localThreadEnvironment));
 
       if (definition.worktreeMode === "local") {
         return requireLocalCheckoutAcknowledgement().pipe(Effect.as(localThreadEnvironment));
@@ -1141,49 +1161,55 @@ export const AutomationServiceLive = Layer.effect(
 
       return git.statusDetails(project.workspaceRoot).pipe(
         Effect.mapError(toServiceError("Failed to inspect project Git status.")),
-        Effect.flatMap((status) => {
-          if (!status.isRepo) {
-            return definition.worktreeMode === "worktree"
-              ? Effect.fail(
-                  new AutomationServiceError({
-                    message:
-                      "Automation requires a Git worktree, but the project is not a Git repository.",
-                  }),
-                )
-              : requireLocalCheckoutAcknowledgement().pipe(Effect.as(localThreadEnvironment));
-          }
+        Effect.matchEffect({
+          onFailure: (error) =>
+            definition.worktreeMode === "auto"
+              ? fallbackToLocalCheckout(detailedErrorMessage(error))
+              : Effect.fail(error),
+          onSuccess: (status) => {
+            if (!status.isRepo) {
+              return definition.worktreeMode === "worktree"
+                ? Effect.fail(
+                    new AutomationServiceError({
+                      message:
+                        "Automation requires a Git worktree, but the project is not a Git repository.",
+                    }),
+                  )
+                : fallbackToLocalCheckout("project is not a Git repository");
+            }
 
-          return beforeWorktreeCreate().pipe(
-            Effect.flatMap(() =>
-              git
-                .createDetachedWorktree({
-                  cwd: project.workspaceRoot,
-                  ref: "HEAD",
-                  path: null,
-                  copyChangesFrom: project.workspaceRoot,
-                  newBranch: buildTemporaryWorktreeBranchName(),
-                })
-                .pipe(
-                  Effect.mapError(toServiceError("Failed to create automation worktree.")),
-                  Effect.map(
-                    (result): ThreadEnvironment => ({
-                      envMode: "worktree",
-                      branch: result.worktree.branch,
-                      worktreePath: result.worktree.path,
-                      associatedWorktreePath: result.worktree.path,
-                      associatedWorktreeBranch: result.worktree.branch,
-                      associatedWorktreeRef: result.worktree.ref,
+            return beforeWorktreeCreate().pipe(
+              Effect.flatMap(() =>
+                git
+                  .createDetachedWorktree({
+                    cwd: project.workspaceRoot,
+                    ref: "HEAD",
+                    path: null,
+                    copyChangesFrom: project.workspaceRoot,
+                    newBranch: buildTemporaryWorktreeBranchName(),
+                  })
+                  .pipe(
+                    Effect.mapError(toServiceError("Failed to create automation worktree.")),
+                    Effect.matchEffect({
+                      onFailure: (error) =>
+                        definition.worktreeMode === "auto"
+                          ? fallbackToLocalCheckout(detailedErrorMessage(error))
+                          : Effect.fail(error),
+                      onSuccess: (result): Effect.Effect<ThreadEnvironment> =>
+                        Effect.succeed({
+                          envMode: "worktree",
+                          branch: result.worktree.branch,
+                          worktreePath: result.worktree.path,
+                          associatedWorktreePath: result.worktree.path,
+                          associatedWorktreeBranch: result.worktree.branch,
+                          associatedWorktreeRef: result.worktree.ref,
+                        }),
                     }),
                   ),
-                ),
-            ),
-          );
+              ),
+            );
+          },
         }),
-        Effect.catch((error) =>
-          definition.worktreeMode === "auto"
-            ? requireLocalCheckoutAcknowledgement().pipe(Effect.as(localThreadEnvironment))
-            : Effect.fail(error),
-        ),
       );
     };
 
@@ -1245,6 +1271,11 @@ export const AutomationServiceLive = Layer.effect(
       if (!isAutomationAvailable(definition)) {
         return Effect.fail(new AutomationServiceError({ message: GROUPS_BETA_ONLY_MESSAGE }));
       }
+      // Track whether a durable thread actually exists in orchestration. Pending runs
+      // carry a pre-planned threadId before dispatch; if dispatch fails prior to
+      // thread.create succeeding, clear that phantom threadId so clicking the failed
+      // run does not navigate to a nonexistent thread and bounce to Home.
+      let hasDurableThread = automationContinuationThreadId(definition) !== null;
       return Effect.gen(function* () {
         const plannedIds = deriveAutomationRunIds(run.id);
         // Read the thread from the definition rather than the run: a dedicated automation can
@@ -1277,6 +1308,9 @@ export const AutomationServiceLive = Layer.effect(
             .getThreadShellById(continuationThreadId)
             .pipe(Effect.mapError(toServiceError("Failed to load coordinator access mode.")));
           if (Option.isNone(thread) || thread.value.projectId !== definition.projectId) {
+            if (Option.isNone(thread)) {
+              hasDurableThread = false;
+            }
             return yield* Effect.fail(
               new AutomationServiceError({
                 message: "Coordinator thread was not found in the automation project.",
@@ -1531,6 +1565,7 @@ export const AutomationServiceLive = Layer.effect(
               }).pipe(Effect.flatMap(() => Effect.fail(error))),
             ),
           );
+        hasDurableThread = true;
 
         // Claim the thread before the turn starts, so a run dispatched while this one is
         // still working already sees the thread and continues it instead of opening another.
@@ -1578,12 +1613,13 @@ export const AutomationServiceLive = Layer.effect(
         Effect.catch((error) =>
           Effect.gen(function* () {
             const failedAt = isoNow();
-            const summary = errorMessage(error);
+            const summary = detailedErrorMessage(error);
             const failedResult = yield* automationRepository
               .markRunFailed({
                 id: run.id,
                 error: summary,
                 finishedAt: failedAt,
+                clearThreadId: !hasDurableThread,
               })
               .pipe(Effect.mapError(toServiceError("Failed to update automation run.")));
             if (!failedResult.transitioned) {
@@ -1735,24 +1771,35 @@ export const AutomationServiceLive = Layer.effect(
 
     // Recovery may find a durable run + thread without the queued turn row; retire it so
     // future heartbeat ticks and scheduled occurrences are not blocked forever.
-    const interruptRunForRecovery = (run: AutomationRun, now: string) =>
-      automationRepository.markRunInterrupted({ id: run.id, turnId: null, finishedAt: now }).pipe(
-        Effect.flatMap((interrupted) =>
-          interrupted.status !== "interrupted"
-            ? Effect.succeed(interrupted)
-            : automationRepository
-                .markRunResult({
-                  id: interrupted.id,
-                  result: resultForRunStatus("interrupted", {
-                    summary: "Automation run was interrupted during recovery.",
-                    now,
-                  }),
-                  updatedAt: now,
-                })
-                .pipe(Effect.orElseSucceed(() => interrupted)),
-        ),
-        Effect.tap((updated) => publish({ type: "run-upserted", run: updated })),
-      );
+    const interruptRunForRecovery = (
+      run: AutomationRun,
+      now: string,
+      options?: { readonly clearThreadId?: boolean },
+    ) =>
+      automationRepository
+        .markRunInterrupted({
+          id: run.id,
+          turnId: null,
+          finishedAt: now,
+          ...(options?.clearThreadId ? { clearThreadId: true } : {}),
+        })
+        .pipe(
+          Effect.flatMap((interrupted) =>
+            interrupted.status !== "interrupted"
+              ? Effect.succeed(interrupted)
+              : automationRepository
+                  .markRunResult({
+                    id: interrupted.id,
+                    result: resultForRunStatus("interrupted", {
+                      summary: "Automation run was interrupted during recovery.",
+                      now,
+                    }),
+                    updatedAt: now,
+                  })
+                  .pipe(Effect.orElseSucceed(() => interrupted)),
+          ),
+          Effect.tap((updated) => publish({ type: "run-upserted", run: updated })),
+        );
 
     // Stop checks must only evaluate evidence from the just-finished heartbeat turn.
     const findRunCompletionMessages = (input: {
@@ -2668,7 +2715,7 @@ export const AutomationServiceLive = Layer.effect(
         Effect.mapError(toServiceError("Failed to load automation thread state.")),
         Effect.flatMap((shellOption) =>
           Option.isNone(shellOption)
-            ? interruptRunForRecovery(run, now).pipe(
+            ? interruptRunForRecovery(run, now, { clearThreadId: true }).pipe(
                 Effect.mapError(toServiceError("Failed to recover automation run.")),
                 Effect.asVoid,
               )

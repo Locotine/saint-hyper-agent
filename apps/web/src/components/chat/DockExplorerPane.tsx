@@ -130,7 +130,7 @@ export const DockExplorerPane = function DockExplorerPane(props: {
   const selectionRequestRef = useRef(0);
   const handleSelectFile = (path: string) => {
     const request = ++selectionRequestRef.current;
-    void flushWorkspaceEditors(queryClient, effectiveWorkspaceRoot).then((saved) => {
+    void flushWorkspaceEditors(queryClient, effectiveWorkspaceRoot, hostId).then((saved) => {
       if (saved && request === selectionRequestRef.current) {
         useDockExplorerBrowseStore.getState().selectFile(props.threadId, path);
       }
@@ -147,7 +147,7 @@ export const DockExplorerPane = function DockExplorerPane(props: {
 
   const handleCloseTabInGroup = (groupId: string, path: string) => {
     // A dirty buffer is saved first, like switching files.
-    void flushWorkspaceEditors(queryClient, effectiveWorkspaceRoot).then((saved) => {
+    void flushWorkspaceEditors(queryClient, effectiveWorkspaceRoot, hostId).then((saved) => {
       if (saved) handleSetSplitLayout((current) => closeFileInSplitGroup(current, groupId, path));
     });
   };
@@ -162,7 +162,7 @@ export const DockExplorerPane = function DockExplorerPane(props: {
 
   const handleNavigateRoot = (nextRoot: string) => {
     if (!effectiveWorkspaceRoot) return;
-    void flushWorkspaceEditors(queryClient, effectiveWorkspaceRoot).then((saved) => {
+    void flushWorkspaceEditors(queryClient, effectiveWorkspaceRoot, hostId).then((saved) => {
       if (saved) {
         useDockExplorerBrowseStore
           .getState()
@@ -172,7 +172,7 @@ export const DockExplorerPane = function DockExplorerPane(props: {
   };
 
   const handleNavigateBack = () => {
-    void flushWorkspaceEditors(queryClient, effectiveWorkspaceRoot).then((saved) => {
+    void flushWorkspaceEditors(queryClient, effectiveWorkspaceRoot, hostId).then((saved) => {
       if (saved) {
         useDockExplorerBrowseStore.getState().navigateBackRoot(props.threadId, props.workspaceRoot);
       }
@@ -180,7 +180,7 @@ export const DockExplorerPane = function DockExplorerPane(props: {
   };
 
   const handleResetRoot = () => {
-    void flushWorkspaceEditors(queryClient, effectiveWorkspaceRoot).then((saved) => {
+    void flushWorkspaceEditors(queryClient, effectiveWorkspaceRoot, hostId).then((saved) => {
       if (saved) {
         useDockExplorerBrowseStore.getState().resetRoot(props.threadId);
       }

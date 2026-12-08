@@ -164,7 +164,9 @@ export class WorkspaceEditorSession {
             });
             // Git latency or refresh failure must never change a successful save
             // into a failed write. Existing refresh queues serialize detail reads.
-            void refreshGitAfterFileWrite(this.client, this.cwd).catch(() => undefined);
+            void refreshGitAfterFileWrite(this.client, this.cwd, this.hostId).catch(
+              () => undefined,
+            );
             guarded = true;
           } catch (error) {
             this.dispatch({
@@ -282,9 +284,13 @@ export function hasUnsavedWorkspaceEditors(client: QueryClient, cwd?: string | n
 export async function flushWorkspaceEditors(
   client: QueryClient,
   cwd?: string | null,
+  hostId?: HostId,
 ): Promise<boolean> {
   const pending = [...(sessions.get(client)?.values() ?? [])].filter(
-    (session) => (cwd == null || session.cwd === cwd) && (session.dirty || session.saving),
+    (session) =>
+      (cwd == null || session.cwd === cwd) &&
+      (hostId === undefined || session.hostId === hostId) &&
+      (session.dirty || session.saving),
   );
   const results = await Promise.all(
     pending.map((session) =>

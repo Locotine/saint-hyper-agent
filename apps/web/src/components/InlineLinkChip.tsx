@@ -48,6 +48,10 @@ export function InlineLinkChip({
       openGitHubItem(url);
       return;
     }
+    if (linkActions?.openExternalUrl) {
+      linkActions.openExternalUrl(url);
+      return;
+    }
     openExternalLink(url);
   };
 

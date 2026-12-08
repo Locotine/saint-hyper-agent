@@ -96,16 +96,22 @@ describe("resolveComposerSingleRowDecision", () => {
   });
 
   it("always uses block mode for multi-line prompts", () => {
-    const decision = resolveComposerSingleRowDecision({
-      prompt: "https://github.com/elementalsouls/Claude-BugHunter\nkéo repo này",
-      singleRow: true,
-      surfaceWidth: 640,
-      slotWidth: 470,
-      lineWidth: 100,
-      lastOverflow: null,
-    });
-    expect(decision.fits).toBe(false);
-    expect(decision.nextLastOverflow).toBeNull();
+    for (const prompt of [
+      "https://github.com/elementalsouls/Claude-BugHunter\nkéo repo này",
+      "line 1\r\nline 2",
+      "line 1\rline 2",
+    ]) {
+      const decision = resolveComposerSingleRowDecision({
+        prompt,
+        singleRow: true,
+        surfaceWidth: 640,
+        slotWidth: 470,
+        lineWidth: 100,
+        lastOverflow: null,
+      });
+      expect(decision.fits).toBe(false);
+      expect(decision.nextLastOverflow).toBeNull();
+    }
   });
 });
 

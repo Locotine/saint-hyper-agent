@@ -2137,8 +2137,20 @@ fn desktop_browser_open(
     state: State<'_, Arc<DesktopSharedState>>,
     input: BrowserOpenInput,
 ) -> ThreadBrowserState {
+    let had_tabs = !state.browser.get_state(&input.thread_id).tabs.is_empty();
+    let has_initial_url = input
+        .initial_url
+        .as_deref()
+        .is_some_and(|raw| !raw.trim().is_empty());
     let next = state.browser.open(input);
     emit_window_event(&webview, "desktop:browser-state", &next);
+    if had_tabs && has_initial_url {
+        if let Some(active_id) = next.active_tab_id.as_deref() {
+            if let Some(url) = state.browser.tab_url(&next.thread_id, active_id) {
+                state.browser.navigate_native_webview(&app, active_id, &url);
+            }
+        }
+    }
     state.browser.sync_native_webviews(&app);
     next
 }

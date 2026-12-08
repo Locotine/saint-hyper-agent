@@ -652,6 +652,49 @@ export const teardownAcpChildProcess = (
     }).pipe(Effect.orDie);
   });
 
+const ACP_CONNECTION_CLOSED_PATTERN =
+  /acp connection closed|connection closed|broken pipe|\bepipe\b/iu;
+const ACP_STDERR_ANSI_PATTERN = /\u001b\[[0-9;]*[a-zA-Z]/gu;
+const ACP_STDERR_TAIL_MAX_LINES = 8;
+const ACP_STDERR_LINE_MAX_CHARS = 256;
+const ACP_STDERR_SNIPPET_MAX_CHARS = 300;
+const ACP_EXIT_DIAGNOSTIC_GRACE_MS = 150;
+
+export function formatAcpConnectionClosedDetail(input: {
+  readonly baseMessage: string;
+  readonly exitCode?: number | undefined;
+  readonly stderrTail: readonly string[];
+}): string {
+  const baseMessage = input.baseMessage.trim() || "ACP connection closed";
+  if (!ACP_CONNECTION_CLOSED_PATTERN.test(baseMessage)) {
+    return baseMessage;
+  }
+  const cleanedLines = input.stderrTail
+    .map((line) => line.replace(ACP_STDERR_ANSI_PATTERN, "").replace(/\s+/gu, " ").trim())
+    .filter((line) => line.length > 0);
+  const rawSnippet = cleanedLines.slice(-2).join(" | ");
+  const stderrSnippet =
+    rawSnippet.length > ACP_STDERR_SNIPPET_MAX_CHARS
+      ? `${rawSnippet.slice(0, ACP_STDERR_SNIPPET_MAX_CHARS - 1)}…`
+      : rawSnippet;
+  if (input.exitCode !== undefined && stderrSnippet.length > 0) {
+    return `${baseMessage} (process exited with code ${input.exitCode}: ${stderrSnippet})`;
+  }
+  if (input.exitCode !== undefined) {
+    return `${baseMessage} (process exited with code ${input.exitCode})`;
+  }
+  if (stderrSnippet.length > 0) {
+    return `${baseMessage} (${stderrSnippet})`;
+  }
+  return baseMessage;
+}
+
+interface AcpChildDiagnostics {
+  readonly getExitCode: () => number | undefined;
+  readonly waitBriefExitCode: () => Effect.Effect<number | undefined>;
+  readonly getStderrTail: () => readonly string[];
+}
+
 function officialSdkError(acpSdk: AcpSdkModule, error: unknown): AcpErrors.AcpError {
   return error instanceof acpSdk.RequestError
     ? new AcpErrors.AcpRequestError({
@@ -669,6 +712,7 @@ const makeOfficialSdkClient = Effect.fnUntraced(function* (
   child: ChildProcessSpawner.ChildProcessHandle,
   runtimeScope: Scope.Scope,
   options: Pick<AcpSessionRuntimeOptions, "normalizeIncomingMessage" | "protocolLogging">,
+  childDiagnostics?: AcpChildDiagnostics,
 ) {
   // The ACP SDK is only needed once a provider process is actually spawned, so
   // it is imported here instead of at module scope (see AcpSdk.ts).
@@ -864,7 +908,36 @@ const makeOfficialSdkClient = Effect.fnUntraced(function* (
     Effect.tryPromise({
       try: thunk,
       catch: (error) => officialSdkError(acpSdk, transportFailure ?? error),
-    });
+    }).pipe(
+      Effect.catch((error) => {
+        if (
+          !childDiagnostics ||
+          transportFailure !== undefined ||
+          !(error instanceof AcpErrors.AcpTransportError) ||
+          !ACP_CONNECTION_CLOSED_PATTERN.test(error.detail)
+        ) {
+          return Effect.fail(error);
+        }
+        return Effect.gen(function* () {
+          let exitCode = childDiagnostics.getExitCode();
+          if (exitCode === undefined && childDiagnostics.getStderrTail().length === 0) {
+            exitCode = yield* childDiagnostics.waitBriefExitCode();
+          }
+          const detail = formatAcpConnectionClosedDetail({
+            baseMessage: error.detail,
+            exitCode,
+            stderrTail: childDiagnostics.getStderrTail(),
+          });
+          if (detail === error.detail) {
+            return yield* error;
+          }
+          return yield* new AcpErrors.AcpTransportError({
+            detail,
+            cause: error.cause,
+          });
+        });
+      }),
+    );
   const request = <Method extends Acp.AgentRequestMethod>(
     method: Method,
     payload: Acp.AgentRequestParamsByMethod[Method],
@@ -1545,13 +1618,56 @@ const makeAcpSessionRuntime = (
     // prompt/fork waiter before waiting for the child process to exit.
     yield* Effect.addFinalizer(() => loadReplayGate?.release ?? Effect.void);
 
-    // Always drain the child's stderr (an unread pipe eventually fills and
-    // blocks the child's writes) and forward lines to the provider tap.
-    yield* runAcpChildStderrTap(child.stderr, options.onChildStderrLine).pipe(
+    const stderrTail: string[] = [];
+    let childExitCode: number | undefined;
+    yield* child.exitCode.pipe(
+      Effect.tap((code) =>
+        Effect.sync(() => {
+          const numeric = Number(code);
+          if (Number.isFinite(numeric)) {
+            childExitCode = numeric;
+          }
+        }),
+      ),
+      Effect.ignore,
       Effect.forkIn(runtimeScope),
     );
 
-    const acp = yield* makeOfficialSdkClient(child, runtimeScope, options);
+    // Always drain the child's stderr (an unread pipe eventually fills and
+    // blocks the child's writes) and forward lines to the provider tap.
+    yield* runAcpChildStderrTap(child.stderr, (line) => {
+      const trimmed = line.trim();
+      if (trimmed.length > 0) {
+        stderrTail.push(
+          trimmed.length > ACP_STDERR_LINE_MAX_CHARS
+            ? trimmed.slice(0, ACP_STDERR_LINE_MAX_CHARS)
+            : trimmed,
+        );
+        if (stderrTail.length > ACP_STDERR_TAIL_MAX_LINES) {
+          stderrTail.shift();
+        }
+      }
+      options.onChildStderrLine?.(line);
+    }).pipe(Effect.forkIn(runtimeScope));
+
+    const acp = yield* makeOfficialSdkClient(child, runtimeScope, options, {
+      getExitCode: () => childExitCode,
+      waitBriefExitCode: () =>
+        child.exitCode.pipe(
+          Effect.map((code) => {
+            const numeric = Number(code);
+            if (Number.isFinite(numeric)) {
+              childExitCode = numeric;
+              return numeric;
+            }
+            return childExitCode;
+          }),
+          Effect.timeoutOption(`${ACP_EXIT_DIAGNOSTIC_GRACE_MS} millis`),
+          Effect.map((outcome) => (Option.isSome(outcome) ? outcome.value : childExitCode)),
+          Effect.catch(() => Effect.succeed(childExitCode)),
+        ),
+      getStderrTail: () => stderrTail,
+    });
 
     const resolveConfigOptionUpdateWaiters = (
       configOptions: ReadonlyArray<Acp.SessionConfigOption>,

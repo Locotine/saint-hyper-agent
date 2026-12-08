@@ -828,6 +828,28 @@ layer("AutomationRepository", (it) => {
         }),
       );
       assert.strictEqual(definitionAfterFailure.consecutiveFailureCount, 1);
+      assert.strictEqual(failed.threadId, ThreadId.makeUnsafe("thread-marks-failed"));
+
+      // Clearing a pre-planned phantom threadId nulls thread_id on failure and recovery interrupt.
+      yield* seedRun("failed-clear-thread");
+      const clearedFailure = yield* repository.markRunFailed({
+        id: AutomationRunId.makeUnsafe("run-marks-failed-clear-thread"),
+        error: "worktree failed",
+        finishedAt: "2026-06-16T10:15:00.000Z",
+        clearThreadId: true,
+      });
+      assert.strictEqual(clearedFailure.run.status, "failed");
+      assert.strictEqual(clearedFailure.run.threadId, null);
+
+      yield* seedRun("interrupted-clear-thread");
+      const clearedInterrupted = yield* repository.markRunInterrupted({
+        id: AutomationRunId.makeUnsafe("run-marks-interrupted-clear-thread"),
+        turnId: null,
+        finishedAt: "2026-06-16T10:16:00.000Z",
+        clearThreadId: true,
+      });
+      assert.strictEqual(clearedInterrupted.status, "interrupted");
+      assert.strictEqual(clearedInterrupted.threadId, null);
     }),
   );
 

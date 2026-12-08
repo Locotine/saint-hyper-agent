@@ -40,6 +40,7 @@ export function PdfFilePreview(props: {
   openInTarget: string | null;
   className?: string;
   onReload?: (() => void) | undefined;
+  onDownload?: (() => void) | undefined;
   onPreviewReady?: (() => void) | undefined;
   onPreviewError?: (() => void) | undefined;
 }) {
@@ -106,6 +107,7 @@ export function PdfFilePreview(props: {
           onFitPage={zoom.onFitPage}
           openInTarget={props.openInTarget}
           onReload={props.onReload}
+          onDownload={props.onDownload}
         />
         <div ref={setScrollRoot} className="pdf-viewer-scroll min-h-0 flex-1 overflow-auto">
           {containerSize

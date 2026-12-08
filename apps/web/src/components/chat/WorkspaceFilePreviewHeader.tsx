@@ -13,16 +13,19 @@
 // Layer: Chat/editor file-preview UI
 // Exports: WorkspaceFilePreviewHeader
 
+import { LOCAL_HOST_ID } from "@saint/shared/hostId";
 import { isWorkspaceRelativePathSafe, joinWorkspaceRelativePath } from "@saint/shared/path";
 import { Fragment, useLayoutEffect, useRef, useState } from "react";
 
 import { basenameOfPath } from "~/file-icons";
 import { useCopyFileContentsToClipboard, useCopyPathToClipboard } from "~/hooks/useCopyToClipboard";
+import { useHostId } from "~/hosts/hostScope";
 import type { ChatFileReference } from "~/lib/chatReferences";
 import {
   ChevronRightIcon,
   CodeIcon,
   CopyIcon,
+  DownloadIcon,
   EllipsisIcon,
   EyeOpenIcon,
   PencilIcon,
@@ -68,6 +71,8 @@ interface WorkspaceFilePreviewHeaderProps {
   /** Re-fetches the current file without discarding a dirty edit buffer. */
   onReload?: (() => void) | undefined;
   reloading?: boolean;
+  /** Downloads the currently previewed file onto this computer. */
+  onDownload?: (() => void) | undefined;
 }
 
 // Source (raw file, where selecting text yields a precise line/column chat
@@ -243,6 +248,8 @@ export const WorkspaceFilePreviewHeader = function WorkspaceFilePreviewHeader(
   props: WorkspaceFilePreviewHeaderProps,
 ) {
   const { filePath, workspaceRoot } = props;
+  const hostId = useHostId();
+  const isRemoteHost = hostId !== LOCAL_HOST_ID;
 
   // Out-of-workspace previews (e.g. a session's scratch directory under the
   // OS temp dir) arrive as absolute paths; everything in-workspace is relative.
@@ -392,6 +399,12 @@ export const WorkspaceFilePreviewHeader = function WorkspaceFilePreviewHeader(
               <CopyIcon className="size-3.5 shrink-0 text-muted-foreground" />
               <span>Copy path</span>
             </MenuItem>
+            {props.onDownload ? (
+              <MenuItem onClick={props.onDownload}>
+                <DownloadIcon className="size-3.5 shrink-0 text-muted-foreground" />
+                <span>Download</span>
+              </MenuItem>
+            ) : null}
             {canCopyContents ? (
               <MenuItem
                 onClick={() =>
@@ -412,10 +425,23 @@ export const WorkspaceFilePreviewHeader = function WorkspaceFilePreviewHeader(
           </ComposerPickerMenuPopup>
         </Menu>
 
-        {/* Responsive (default) mode: the "Open" label rides the same
-            `header-actions` container declared on this header, so it shows on a
-            wide pane and collapses to the editor icon when the pane is narrow. */}
-        <OpenInPicker openInTarget={openInTarget} />
+        {isRemoteHost ? (
+          props.onDownload ? (
+            <ChatHeaderIconButton
+              label="Download file"
+              title="Download file"
+              tone="plain"
+              onClick={props.onDownload}
+            >
+              <DownloadIcon aria-hidden="true" className="size-3.5" />
+            </ChatHeaderIconButton>
+          ) : null
+        ) : (
+          /* Responsive (default) mode: the "Open" label rides the same
+             `header-actions` container declared on this header, so it shows on a
+             wide pane and collapses to the editor icon when the pane is narrow. */
+          <OpenInPicker openInTarget={openInTarget} />
+        )}
       </div>
     </div>
   );

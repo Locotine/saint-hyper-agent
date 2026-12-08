@@ -42,6 +42,8 @@ import {
 } from "~/components/automation/automationInlineFields";
 import { AutomationProposalActions } from "~/components/automation/AutomationProposalActions";
 import { AutomationRiskConfirmPopover } from "~/components/automation/AutomationRiskConfirmPopover";
+import { AutomationRunRow } from "~/components/automation/AutomationRunRow";
+import { formatRunTimestamp } from "~/components/automation/automationRunDisplay";
 import {
   CHAT_SURFACE_HEADER_DIVIDER_CLASS_NAME,
   CHAT_SURFACE_HEADER_HEIGHT_CLASS,
@@ -81,18 +83,10 @@ import {
   AutomationModelPicker,
   automationIntervalPresetOptions,
   automationTargetThreads,
-  canCancelAutomationRun,
   datetimeLocalFromIso,
-  formatRelativeTime,
   isoFromDatetimeLocal,
-  isRowInteractiveEventTarget,
-  isTriageRun,
   maxIterationOptions,
   providerOptionsForAutomationModelSelection,
-  runResultSummary,
-  runResultTitle,
-  runStatusLabel,
-  RunStatusIndicator,
   SCHEDULE_KIND_OPTIONS,
   scheduleFromKind,
   scheduleKindFromSchedule,
@@ -118,35 +112,6 @@ const trimDraft = (value: string) => value.trim();
 
 function lastFinishedRun(runs: readonly AutomationRun[]): AutomationRun | null {
   return runs.find((run) => run.finishedAt != null || run.startedAt != null) ?? null;
-}
-
-function startOfDay(date: Date): number {
-  return new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime();
-}
-
-const RUN_TIME_FORMATTER = new Intl.DateTimeFormat(undefined, {
-  hour: "2-digit",
-  minute: "2-digit",
-});
-const RUN_DATE_TIME_FORMATTER = new Intl.DateTimeFormat(undefined, {
-  day: "numeric",
-  month: "short",
-  year: "numeric",
-  hour: "2-digit",
-  minute: "2-digit",
-});
-
-// Reference-style absolute timestamp: "Today at 09:00", "Tomorrow at 12:30", "5 May 2026, 09:05".
-function formatRunTimestamp(value: string | null): string {
-  if (!value) return "—";
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return value;
-  const time = RUN_TIME_FORMATTER.format(date);
-  const dayDelta = Math.round((startOfDay(date) - startOfDay(new Date())) / 86_400_000);
-  if (dayDelta === 0) return `Today at ${time}`;
-  if (dayDelta === 1) return `Tomorrow at ${time}`;
-  if (dayDelta === -1) return `Yesterday at ${time}`;
-  return RUN_DATE_TIME_FORMATTER.format(date);
 }
 
 // Presentation for the Status pill: maps the shared lifecycle state to a label and dot color.
@@ -194,6 +159,7 @@ function AutomationDetailView() {
     useDesktopTopBarWindowControlsGutterClassName();
   const projects = useStore((state) => state.projects);
   const threads = useStore(selectAllThreads);
+  const threadShellById = useStore((state) => state.threadShellById);
   // Risky inline edits (local checkout, mode changes that claim or release a thread) are
   // held here and only patched once confirmed through the anchored popover.
   const [pendingWorktreeChange, setPendingWorktreeChange] = useState<AutomationWorktreeMode | null>(
@@ -599,6 +565,11 @@ function AutomationDetailView() {
                   <div className="mx-1.5 mt-1.5 flex flex-col gap-2 rounded-md border border-border bg-foreground/[0.03] p-2.5">
                     <div className="space-y-0.5">
                       <p className="text-ui leading-snug text-foreground">{stoppedExplanation}</p>
+                      {stoppedAfterFailures && lastRun?.error ? (
+                        <p className="select-text whitespace-pre-wrap break-words text-ui-sm leading-snug text-destructive">
+                          {lastRun.error}
+                        </p>
+                      ) : null}
                       {definition.disabledAt ? (
                         <p className="text-ui-sm text-muted-foreground">
                           {formatRunTimestamp(definition.disabledAt)}
@@ -1000,18 +971,28 @@ function AutomationDetailView() {
                   </div>
                 ) : (
                   <div className="flex flex-col gap-0.5">
-                    {runs.map((run) => (
-                      <RunRow
-                        key={run.id}
-                        run={run}
-                        onOpen={(threadId) =>
-                          void navigate({ to: "/$threadId", params: { threadId } })
-                        }
-                        onCancel={() => cancelRunMutation.mutate(run)}
-                        onMarkRead={(unread) => markRunReadMutation.mutate({ run, unread })}
-                        onArchive={(archived) => archiveRunMutation.mutate({ run, archived })}
-                      />
-                    ))}
+                    {runs.map((run, index) => {
+                      const threadAvailable =
+                        run.threadId != null && Boolean(threadShellById?.[run.threadId]);
+                      return (
+                        <AutomationRunRow
+                          key={run.id}
+                          run={run}
+                          threadAvailable={threadAvailable}
+                          defaultExpanded={
+                            index === 0 &&
+                            !threadAvailable &&
+                            (run.status === "failed" || run.status === "interrupted")
+                          }
+                          onOpen={(threadId) =>
+                            void navigate({ to: "/$threadId", params: { threadId } })
+                          }
+                          onCancel={() => cancelRunMutation.mutate(run)}
+                          onMarkRead={(unread) => markRunReadMutation.mutate({ run, unread })}
+                          onArchive={(archived) => archiveRunMutation.mutate({ run, archived })}
+                        />
+                      );
+                    })}
                   </div>
                 )}
               </DetailGroup>
@@ -1169,110 +1150,5 @@ function ModelOptionRows({
         );
       })}
     </>
-  );
-}
-
-function RunRow({
-  run,
-  onOpen,
-  onCancel,
-  onMarkRead,
-  onArchive,
-}: {
-  readonly run: AutomationRun;
-  readonly onOpen: (threadId: NonNullable<AutomationRun["threadId"]>) => void;
-  readonly onCancel: () => void;
-  readonly onMarkRead: (unread: boolean) => void;
-  readonly onArchive: (archived: boolean) => void;
-}) {
-  const active = canCancelAutomationRun(run);
-  const archived = run.result?.archivedAt !== null && run.result?.archivedAt !== undefined;
-  const triageActionable = run.result !== null || isTriageRun(run);
-  const unread = run.result ? run.result.unread : triageActionable;
-  const openable = run.threadId != null;
-  const open = () => {
-    if (run.threadId) {
-      onOpen(run.threadId as NonNullable<AutomationRun["threadId"]>);
-    }
-  };
-  const resultTitle = runResultTitle(run);
-  return (
-    // The whole row opens its thread (the run's chat history); inline actions stop
-    // propagation so they don't also navigate.
-    <div
-      role={openable ? "button" : undefined}
-      tabIndex={openable ? 0 : undefined}
-      onClick={openable ? open : undefined}
-      onKeyDown={
-        openable
-          ? (event) => {
-              if (isRowInteractiveEventTarget(event.target, event.currentTarget)) {
-                return;
-              }
-              if (event.key === "Enter" || event.key === " ") {
-                event.preventDefault();
-                open();
-              }
-            }
-          : undefined
-      }
-      className={cn(
-        "group flex items-center gap-2 rounded-md px-1.5 py-1.5 text-ui leading-snug transition-colors",
-        openable ? "cursor-pointer hover:bg-foreground/[0.03]" : undefined,
-      )}
-    >
-      <RunStatusIndicator status={run.status} />
-      <div className="min-w-0 flex-1 truncate">
-        <span className="text-foreground/90">{runStatusLabel(run.status)}</span>
-        {resultTitle ? <span className="text-foreground/90"> · {resultTitle}</span> : null}
-        <span className="text-muted-foreground"> · {runResultSummary(run)}</span>
-      </div>
-      {triageActionable ? (
-        <div className="flex shrink-0 items-center gap-1.5 opacity-0 transition-opacity focus-within:opacity-100 group-hover:opacity-100">
-          <button
-            type="button"
-            onClick={(event) => {
-              event.stopPropagation();
-              onMarkRead(!unread);
-            }}
-            className="text-muted-foreground transition-colors hover:text-foreground"
-          >
-            {unread ? "Read" : "Unread"}
-          </button>
-          <button
-            type="button"
-            onClick={(event) => {
-              event.stopPropagation();
-              onArchive(!archived);
-            }}
-            title={
-              run.permissionSnapshot.worktreeMode === "local"
-                ? undefined
-                : "Archiving does not remove generated worktrees or branches."
-            }
-            className="text-muted-foreground transition-colors hover:text-foreground"
-          >
-            {archived ? "Unarchive" : "Archive"}
-          </button>
-        </div>
-      ) : null}
-      {active ? (
-        <Button
-          type="button"
-          size="icon-chip"
-          variant="ghost"
-          aria-label="Cancel run"
-          onClick={(event) => {
-            event.stopPropagation();
-            onCancel();
-          }}
-        >
-          <CentralIcon name="stop" className="size-3.5" />
-        </Button>
-      ) : null}
-      <span className="shrink-0 tabular-nums text-muted-foreground">
-        {formatRelativeTime(run.finishedAt ?? run.startedAt ?? run.scheduledFor)}
-      </span>
-    </div>
   );
 }

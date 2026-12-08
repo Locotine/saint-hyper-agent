@@ -95,7 +95,7 @@ export function useWorkspaceFileEditor(input: UseWorkspaceFileEditorInput) {
       relativePath: input.filePath,
       hostId,
     });
-    void refreshGitAfterFileWrite(client, input.cwd).catch(() => undefined);
+    void refreshGitAfterFileWrite(client, input.cwd, hostId).catch(() => undefined);
   }, [client, hostId, input.cwd, input.filePath]);
   useProjectFileChangeSubscription({
     hostId,

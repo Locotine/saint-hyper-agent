@@ -1,14 +1,59 @@
 // FILE: remoteServerForward.ts
 // Purpose: Opens a remote host's dev server on this computer through the desktop's SSH port
-//          forward (Tauri only).
+//          forward (Tauri only), and detects remote loopback URLs typed or clicked in the UI.
 // Layer: Web platform bridge
-// Exports: remoteServerForwarder
+// Exports: remoteServerForwarder, isRemoteForwardableLoopbackUrl, resolveRemoteBrowserUrl,
+//          resetForwardedLocalOriginsForTests
 
 import type { DesktopBridge } from "@saint/contracts";
 
 import { remoteSshBridge } from "./devLoopbackHosts";
+import { isLoopbackHostname } from "./loopbackHostname";
 
 type ForwardPort = NonNullable<NonNullable<DesktopBridge["remoteSsh"]>["forwardPort"]>;
+
+// Tracks local origins already created by SSH port forwarding (e.g. `http://127.0.0.1:49812`)
+// so navigating within a forwarded origin never tries to re-forward the ephemeral local port.
+const forwardedLocalOrigins = new Set<string>();
+
+export function resetForwardedLocalOriginsForTests(): void {
+  forwardedLocalOrigins.clear();
+}
+
+/**
+ * True when `rawUrl` targets a loopback/wildcard dev-server address (`localhost`, `*.localhost`,
+ * `127.0.0.1`, `[::1]`, `0.0.0.0`) that has not already been rewritten to a local SSH-forwarded
+ * origin.
+ */
+export function isRemoteForwardableLoopbackUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return false;
+    }
+    if (forwardedLocalOrigins.has(parsed.origin)) {
+      return false;
+    }
+    const hostname = parsed.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+    return hostname === "0.0.0.0" || isLoopbackHostname(hostname);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Forwards `rawUrl` over SSH when it points at a remote loopback dev server; non-loopback URLs
+ * and already-forwarded local origins pass straight through unchanged.
+ */
+export async function resolveRemoteBrowserUrl(
+  rawUrl: string,
+  forwarder: ((url: string) => Promise<string>) | null,
+): Promise<string> {
+  if (!forwarder || !isRemoteForwardableLoopbackUrl(rawUrl)) {
+    return rawUrl;
+  }
+  return forwarder(rawUrl);
+}
 
 /**
  * A function that forwards a server URL listed by the SSH host `host` and resolves to the local
@@ -34,6 +79,7 @@ export function remoteServerForwarder(
       const suffix = target.pathname.startsWith("/") ? target.pathname : `/${target.pathname}`;
       target.pathname = `${basePrefix}${suffix}`;
     }
+    forwardedLocalOrigins.add(target.origin);
     return target.toString();
   };
 }

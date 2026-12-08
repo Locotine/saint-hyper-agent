@@ -13,6 +13,7 @@ import {
   LOCAL_IMAGE_ROUTE_PATH,
   isSupportedLocalImagePath,
   isSupportedLocalPreviewFilePath,
+  isSupportedLocalVideoPath,
 } from "@saint/shared/localPreviewFiles";
 import { SCRATCH_WORKSPACES_DIRNAME } from "@saint/shared/threadWorkspace";
 
@@ -85,7 +86,7 @@ async function realpathOrNull(candidate: string | undefined): Promise<string | n
   }
 }
 
-async function findGitRoot(startPath: string): Promise<string | null> {
+export async function findGitRoot(startPath: string): Promise<string | null> {
   let current = path.resolve(startPath);
   while (true) {
     try {
@@ -105,7 +106,7 @@ async function findGitRoot(startPath: string): Promise<string | null> {
   }
 }
 
-async function temporaryDirectoryRoots(): Promise<string[]> {
+export async function temporaryDirectoryRoots(): Promise<string[]> {
   const candidates = [
     os.tmpdir(),
     process.env.TMPDIR,
@@ -196,9 +197,18 @@ export async function resolveAllowedLocalPreviewFile(input: {
     return resolved;
   }
 
-  // The generated-image and temp-dir roots exist for agent-produced images in
-  // chat markdown; keep them image-only so they never serve documents.
-  if (!isSupportedLocalImagePath(realFilePath)) {
+  // Temp-dir roots serve agent-produced images and videos (e.g. Playwright screenshots
+  // and screen recordings in /tmp), while Codex generated_images stays image-only.
+  // Documents/PDFs outside workspace/scratch still require an explicit preview grant.
+  const isImage = isSupportedLocalImagePath(realFilePath);
+  const isVideo = isSupportedLocalVideoPath(realFilePath);
+  if (!isImage && !isVideo) {
+    return null;
+  }
+  if (tempRoots.some((root) => isPathInside(realFilePath, root))) {
+    return resolved;
+  }
+  if (!isImage) {
     return null;
   }
   // A provided empty array means settings/live sessions intentionally allow no Codex homes.
@@ -224,9 +234,7 @@ export async function resolveAllowedLocalPreviewFile(input: {
       },
     ),
   ).then((roots) => roots.filter((root): root is string => root !== null));
-  const allowed =
-    generatedImagesRoots.some((root) => isPathInside(realFilePath, root)) ||
-    tempRoots.some((root) => isPathInside(realFilePath, root));
+  const allowed = generatedImagesRoots.some((root) => isPathInside(realFilePath, root));
   return allowed ? resolved : null;
 }
 
