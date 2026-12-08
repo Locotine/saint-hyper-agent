@@ -11,6 +11,8 @@ import { formatModelDisplayName } from "@saint/shared/model";
 import type { MouseEvent } from "react";
 
 import { ProviderIcon } from "~/components/ProviderIcon";
+import { IconButton } from "~/components/ui/icon-button";
+import { TrashCanIcon } from "~/lib/icons";
 import { cn } from "~/lib/utils";
 import { readLocalNativeApi } from "../../nativeApi";
 import { SIDEBAR_ROW_ACTIVE_CLASS_NAME } from "../../sidebarRowStyles";
@@ -94,7 +96,7 @@ export function TaskListItem({
       onClick={onSelect}
       onContextMenu={handleContextMenu}
       className={cn(
-        "flex min-h-10.5 cursor-default items-center gap-3 rounded-xl px-3 transition-colors",
+        "group/task-row flex min-h-10.5 cursor-default items-center gap-3 rounded-xl px-3 transition-colors",
         selected ? SIDEBAR_ROW_ACTIVE_CLASS_NAME : ELEVATED_HOVER_SURFACE_CLASS_NAME,
       )}
     >
@@ -128,6 +130,19 @@ export function TaskListItem({
           <ProviderIcon provider={agent.provider} className="size-3.5 opacity-80" />
         </span>
       ) : null}
+      <IconButton
+        label={`Delete task: ${todo.title}`}
+        tooltip="Delete task"
+        size="icon-xs"
+        variant="ghost"
+        className="shrink-0 text-muted-foreground opacity-0 transition-opacity hover:text-destructive focus-visible:opacity-100 group-hover/task-row:opacity-100 group-focus-within/task-row:opacity-100 pointer-coarse:opacity-100"
+        onClick={(event) => {
+          event.stopPropagation();
+          onDelete();
+        }}
+      >
+        <TrashCanIcon className="size-3.5" />
+      </IconButton>
     </div>
   );
 }

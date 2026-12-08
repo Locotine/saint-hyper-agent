@@ -4019,7 +4019,7 @@ describe("ChatView transcript geometry (full app)", () => {
     }
   });
 
-  it("opens a new chat from the rail's Home button instead of the last thread", async () => {
+  it("returns to the last thread from the rail's Home button after switching tabs", async () => {
     const mounted = await mountChatView({
       viewport: DEFAULT_VIEWPORT,
       snapshot: withHomeChatProject(
@@ -4041,20 +4041,21 @@ describe("ChatView transcript geometry (full app)", () => {
       await waitForURL(
         mounted.router,
         (path) => path === `/${THREAD_ID}`,
-        "The saved thread should be open before Home is pressed.",
+        "The saved thread should be open before switching tabs.",
       );
-      await page
-        .getByRole("navigation", { name: "Primary" })
-        .getByRole("button", { name: "Home", exact: true })
-        .click();
-      await vi.waitFor(() => {
-        const nextId = mounted.router.state.location.pathname.slice(1) as ThreadId;
-        expect(nextId).not.toBe("");
-        expect(nextId).not.toBe(THREAD_ID);
-        expect(
-          useComposerDraftStore.getState().getDraftThread(scopeLocalThread(nextId))?.projectId,
-        ).toBe(HOME_PROJECT_ID);
-      });
+      const rail = page.getByRole("navigation", { name: "Primary" });
+      await rail.getByRole("button", { name: "Settings", exact: true }).click();
+      await waitForURL(
+        mounted.router,
+        (path) => path.startsWith("/settings"),
+        "Settings should open before returning Home.",
+      );
+      await rail.getByRole("button", { name: "Home", exact: true }).click();
+      await waitForURL(
+        mounted.router,
+        (path) => path === `/${THREAD_ID}`,
+        "Home should return to the last visited thread instead of opening an empty Void chat.",
+      );
     } finally {
       await mounted.cleanup();
       setOpenTabs([]);

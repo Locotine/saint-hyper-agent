@@ -11,6 +11,7 @@ import { useNavigate } from "@tanstack/react-router";
 import { startTransition, useCallback, useEffect, useMemo, useState } from "react";
 
 import type { SidebarThreadSortOrder } from "../appSettings";
+import { isHomeChatContainerProject } from "../lib/chatProjects";
 import { spaceKey, toSpaceIconName } from "../lib/spaceGrouping";
 import { resolveSpaceSelectionTarget } from "../lib/spaceNavigation";
 import {
@@ -166,11 +167,18 @@ export function useSpacesController(input: {
       isOnKanban && routeProjectId ? (projectById.get(routeProjectId) ?? null) : activeRouteProject;
     if (routeThreadId && isOrdinarySpaceProject(currentRouteSpaceProject, workspacePaths)) {
       rememberSpaceThread(currentRouteSpaceProject.spaceId ?? null, routeThreadId);
+    } else if (
+      routeThreadId &&
+      activeSpaceId === null &&
+      isHomeChatContainerProject(currentRouteSpaceProject, workspacePaths)
+    ) {
+      rememberSpaceThread(null, routeThreadId);
     } else if (isOnKanban && isOrdinarySpaceProject(currentRouteSpaceProject, workspacePaths)) {
       rememberSpaceProject(currentRouteSpaceProject.spaceId ?? null, currentRouteSpaceProject.id);
     }
   }, [
     activeRouteProject,
+    activeSpaceId,
     isOnKanban,
     projectById,
     rememberSpaceProject,

@@ -10,11 +10,13 @@ import {
   type FlowNodeRun,
   type FlowNodeSpec,
   type FlowSpec,
+  type ModelSelection,
 } from "@saint/contracts";
 import { flowNodeDepths } from "@saint/shared/flowSpec";
+import { getDefaultModel } from "@saint/shared/model";
 
 export const FLOW_NODE_WIDTH = 200;
-export const FLOW_NODE_HEIGHT = 64;
+export const FLOW_NODE_HEIGHT = 76;
 const COLUMN_GAP = 72;
 const ROW_GAP = 28;
 const PADDING = 24;
@@ -148,6 +150,56 @@ export function updateFlowNode(
     ...spec,
     nodes: spec.nodes.map((node) => (node.id === nodeId ? { ...node, ...patch } : node)),
     edges: spec.edges.map((edge) => ({ ...edge, from: rename(edge.from), to: rename(edge.to) })),
+  };
+}
+
+/** Resolves a step's explicit model override into a ModelSelection, or null if inheriting default. */
+export function flowNodeModelSelection(
+  node: Pick<FlowNodeSpec, "provider" | "instanceId" | "model" | "options">,
+  fallbackProvider: ModelSelection["provider"] = "codex",
+): ModelSelection | null {
+  if (!node.provider && !node.model && !node.instanceId) return null;
+  const provider = node.provider ?? fallbackProvider;
+  const model = node.model ?? getDefaultModel(provider);
+  return {
+    provider,
+    model,
+    ...(node.instanceId !== undefined ? { instanceId: node.instanceId } : {}),
+    ...(node.options !== undefined ? { options: node.options } : {}),
+  } as ModelSelection;
+}
+
+/** Sets or clears a step's explicit provider/model override while keeping YAML keys clean. */
+export function setFlowNodeModel(
+  spec: FlowSpec,
+  nodeId: string,
+  selection: ModelSelection | null,
+): FlowSpec {
+  return {
+    ...spec,
+    nodes: spec.nodes.map((node) => {
+      if (node.id !== nodeId) return node;
+      const {
+        provider: _provider,
+        instanceId: _instanceId,
+        model: _model,
+        options: _options,
+        ...rest
+      } = node;
+      if (selection === null) return rest;
+      const optionEntries = selection.options
+        ? Object.entries(selection.options).filter(([, value]) => value !== undefined)
+        : [];
+      return {
+        ...rest,
+        provider: selection.provider,
+        model: selection.model,
+        ...(selection.instanceId !== undefined && selection.instanceId !== selection.provider
+          ? { instanceId: selection.instanceId }
+          : {}),
+        ...(optionEntries.length > 0 ? { options: Object.fromEntries(optionEntries) } : {}),
+      };
+    }),
   };
 }
 

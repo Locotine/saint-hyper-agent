@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   createTauriDesktopBridge,
+  installWindowDragRegionHandler,
+  isWindowDragRegionPath,
   parseBinaryComputerPreviewFrame,
   parseBrowserAnnotationEvent,
   parseBrowserOpenPanelRequest,
@@ -459,5 +461,149 @@ describe("createTauriDesktopBridge", () => {
     expect(callbacks.has(100)).toBe(false);
     expect(unregisteredIds).toEqual([100]);
     unsub();
+  });
+});
+
+function createFakeElement(input: {
+  tagName?: string;
+  classes?: readonly string[];
+  attrs?: Readonly<Record<string, string>>;
+  parent?: EventTarget | null;
+}) {
+  const classes = [...(input.classes ?? [])];
+  const attrs = new Map(Object.entries(input.attrs ?? {}));
+  return {
+    nodeType: 1,
+    tagName: (input.tagName ?? "DIV").toUpperCase(),
+    parentNode: input.parent ?? null,
+    classList: {
+      length: classes.length,
+      contains: (token: string) => classes.includes(token),
+      item: (index: number) => classes[index] ?? null,
+    },
+    getAttribute: (name: string) => attrs.get(name) ?? null,
+    hasAttribute: (name: string) => attrs.has(name),
+    style: {
+      getPropertyValue: () => "",
+    },
+  } as unknown as EventTarget;
+}
+
+describe("window drag-region bridge", () => {
+  it("recognizes empty header space inside .drag-region and excludes interactive/no-drag descendants", () => {
+    const header = createFakeElement({ tagName: "DIV", classes: ["drag-region"] });
+    const nav = createFakeElement({ tagName: "NAV", parent: header });
+    const tabStrip = createFakeElement({
+      tagName: "DIV",
+      classes: ["surface-content-tabs"],
+      parent: nav,
+    });
+    const tabChip = createFakeElement({
+      tagName: "DIV",
+      classes: ["[-webkit-app-region:no-drag]"],
+      attrs: { "data-surface-tab": "" },
+      parent: tabStrip,
+    });
+    const button = createFakeElement({ tagName: "BUTTON", parent: header });
+    const explicitTauriDrag = createFakeElement({
+      tagName: "DIV",
+      attrs: { "data-tauri-drag-region": "" },
+      parent: header,
+    });
+    const plainDiv = createFakeElement({ tagName: "DIV" });
+
+    expect(isWindowDragRegionPath([nav, header])).toBe(true);
+    expect(isWindowDragRegionPath([header])).toBe(true);
+    expect(isWindowDragRegionPath([tabChip, tabStrip, nav, header])).toBe(false);
+    expect(isWindowDragRegionPath([tabStrip, nav, header])).toBe(false);
+    expect(isWindowDragRegionPath([button, header])).toBe(false);
+    expect(isWindowDragRegionPath([explicitTauriDrag, header])).toBe(false);
+    expect(isWindowDragRegionPath([plainDiv])).toBe(false);
+  });
+
+  it("starts native dragging on primary mousedown and follows macOS double-click zoom rules", () => {
+    const { adapter, invoke } = createMockAdapter();
+    const listeners = new Map<string, Set<EventListener>>();
+    const target: {
+      addEventListener: (type: string, listener: EventListener) => void;
+      removeEventListener: (type: string, listener: EventListener) => void;
+    } = {
+      addEventListener: (type: string, listener: EventListener) => {
+        const set = listeners.get(type) ?? new Set<EventListener>();
+        set.add(listener);
+        listeners.set(type, set);
+      },
+      removeEventListener: (type: string, listener: EventListener) => {
+        listeners.get(type)?.delete(listener);
+      },
+    };
+    const dispatch = (
+      type: "mousedown" | "mouseup",
+      path: readonly EventTarget[],
+      overrides: Partial<{
+        button: number;
+        detail: number;
+        clientX: number;
+        clientY: number;
+        metaKey: boolean;
+        defaultPrevented: boolean;
+      }> = {},
+    ) => {
+      const preventDefault = vi.fn();
+      const stopImmediatePropagation = vi.fn();
+      const event = {
+        button: 0,
+        detail: 1,
+        clientX: 400,
+        clientY: 20,
+        altKey: false,
+        ctrlKey: false,
+        metaKey: false,
+        shiftKey: false,
+        defaultPrevented: false,
+        target: path[0] ?? null,
+        composedPath: () => [...path],
+        preventDefault,
+        stopImmediatePropagation,
+        ...overrides,
+      } as unknown as Event;
+      for (const listener of listeners.get(type) ?? []) {
+        listener(event);
+      }
+      return { preventDefault, stopImmediatePropagation };
+    };
+
+    const header = createFakeElement({ tagName: "DIV", classes: ["drag-region"] });
+    const nav = createFakeElement({ tagName: "NAV", parent: header });
+    const button = createFakeElement({ tagName: "BUTTON", parent: header });
+
+    const cleanup = installWindowDragRegionHandler(adapter, { platform: "macos", target });
+
+    const single = dispatch("mousedown", [nav, header], { detail: 1 });
+    expect(invoke).toHaveBeenCalledTimes(1);
+    expect(invoke).toHaveBeenLastCalledWith("desktop_window_start_dragging");
+    expect(single.preventDefault).toHaveBeenCalledTimes(1);
+    expect(single.stopImmediatePropagation).toHaveBeenCalledTimes(1);
+
+    // Interactive children and modified/secondary clicks do not start dragging.
+    dispatch("mousedown", [button, header], { detail: 1 });
+    dispatch("mousedown", [nav, header], { button: 2, detail: 1 });
+    dispatch("mousedown", [nav, header], { metaKey: true, detail: 1 });
+    expect(invoke).toHaveBeenCalledTimes(1);
+
+    // macOS double-click zooms on stationary mouseup, not if dragged away.
+    dispatch("mousedown", [nav, header], { detail: 2, clientX: 400, clientY: 20 });
+    expect(invoke).toHaveBeenCalledTimes(1);
+    dispatch("mouseup", [nav, header], { detail: 2, clientX: 410, clientY: 20 });
+    expect(invoke).toHaveBeenCalledTimes(1);
+
+    dispatch("mousedown", [nav, header], { detail: 2, clientX: 400, clientY: 20 });
+    dispatch("mouseup", [nav, header], { detail: 2, clientX: 400, clientY: 20 });
+    expect(invoke).toHaveBeenCalledTimes(2);
+    expect(invoke).toHaveBeenLastCalledWith("desktop_window_toggle_maximize");
+
+    cleanup();
+    dispatch("mousedown", [nav, header], { detail: 1 });
+    expect(invoke).toHaveBeenCalledTimes(2);
   });
 });

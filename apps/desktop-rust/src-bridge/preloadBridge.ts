@@ -18,6 +18,7 @@ import type {
 export interface TauriBootstrapConfig {
   readonly wsUrl: string | null;
   readonly zoomFactor: number;
+  readonly platform?: string | undefined;
   readonly windowTranslucency?: DesktopWindowTranslucency | undefined;
   readonly remoteSshEnabled?: boolean | undefined;
   readonly storageMigrationSnapshot?: SaintStorageSnapshot | null | undefined;
@@ -832,6 +833,206 @@ export function installNativeFileDragReplay(adapter: TauriRuntimeAdapter): void 
   });
 }
 
+const DRAG_REGION_BLOCKING_TAGS = new Set([
+  "A",
+  "BUTTON",
+  "INPUT",
+  "LABEL",
+  "SELECT",
+  "SUMMARY",
+  "TEXTAREA",
+]);
+
+const DRAG_REGION_BLOCKING_ROLES = new Set([
+  "button",
+  "checkbox",
+  "combobox",
+  "link",
+  "listbox",
+  "menuitem",
+  "option",
+  "radio",
+  "slider",
+  "switch",
+  "tab",
+  "textbox",
+]);
+
+function isElementLike(value: unknown): value is Element {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    "nodeType" in value &&
+    (value as { nodeType: unknown }).nodeType === 1 &&
+    "tagName" in value &&
+    "getAttribute" in value
+  );
+}
+
+function hasNoDragClass(el: Element): boolean {
+  const classList = el.classList;
+  if (!classList) return false;
+  if (classList.contains("surface-content-tabs")) return true;
+  for (let index = 0; index < classList.length; index += 1) {
+    const token = classList.item(index);
+    if (token && token.includes("no-drag")) return true;
+  }
+  return false;
+}
+
+function isBlockingDragElement(el: Element): boolean {
+  if (DRAG_REGION_BLOCKING_TAGS.has(el.tagName.toUpperCase())) return true;
+  const contentEditable = el.getAttribute("contenteditable");
+  if (contentEditable !== null && contentEditable !== "false") return true;
+  const tabIndex = el.getAttribute("tabindex");
+  if (tabIndex !== null && tabIndex !== "-1") return true;
+  const role = el.getAttribute("role");
+  if (role !== null && DRAG_REGION_BLOCKING_ROLES.has(role.toLowerCase())) return true;
+  if (el.hasAttribute("data-surface-tab") || el.hasAttribute("data-no-drag")) return true;
+  if (hasNoDragClass(el)) return true;
+  const inlineStyle = (el as HTMLElement).style;
+  if (
+    inlineStyle &&
+    typeof inlineStyle.getPropertyValue === "function" &&
+    inlineStyle.getPropertyValue("-webkit-app-region").trim() === "no-drag"
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function resolveEventPath(event: {
+  composedPath?: () => EventTarget[];
+  target: EventTarget | null;
+}): EventTarget[] {
+  if (typeof event.composedPath === "function") {
+    const path = event.composedPath();
+    if (path.length > 0) return path;
+  }
+  const path: EventTarget[] = [];
+  let current: Node | null =
+    event.target && typeof event.target === "object" && "nodeType" in event.target
+      ? (event.target as Node)
+      : null;
+  while (current) {
+    path.push(current);
+    current = current.parentNode;
+  }
+  return path;
+}
+
+/**
+ * Mirrors Electron's `.drag-region` CSS rules (`apps/web/src/index.css`) for Tauri WebViews
+ * (WKWebView / WebKitGTK / WebView2), where `-webkit-app-region: drag` is ignored or dropped
+ * after focus changes on macOS Overlay titlebars.
+ */
+export function isWindowDragRegionPath(path: ReadonlyArray<EventTarget>): boolean {
+  for (const node of path) {
+    if (!isElementLike(node)) continue;
+    // Let Tauri's own drag script own explicit `data-tauri-drag-region` elements so we never
+    // trigger a duplicate start_dragging/toggle_maximize call.
+    if (node.hasAttribute("data-tauri-drag-region")) return false;
+    if (isBlockingDragElement(node)) return false;
+    if (node.classList?.contains("drag-region")) return true;
+  }
+  return false;
+}
+
+function isMacOsPlatform(platformOverride?: string): boolean {
+  if (platformOverride) {
+    const normalized = platformOverride.toLowerCase();
+    return normalized === "macos" || normalized === "darwin";
+  }
+  if (typeof navigator === "undefined") return false;
+  return /mac/i.test(navigator.platform || navigator.userAgent || "");
+}
+
+/**
+ * Bridges `.drag-region` mousedown/double-click gestures to native Tauri window dragging so
+ * frameless/overlay titlebars remain draggable across focus changes (e.g. macOS Cmd+Tab).
+ */
+export interface DragRegionEventTarget {
+  addEventListener(type: string, listener: EventListener): void;
+  removeEventListener(type: string, listener: EventListener): void;
+}
+
+export function installWindowDragRegionHandler(
+  adapter: TauriRuntimeAdapter,
+  options?: {
+    readonly platform?: string | undefined;
+    readonly target?: DragRegionEventTarget | undefined;
+  },
+): () => void {
+  const eventTarget = options?.target ?? (typeof document !== "undefined" ? document : null);
+  if (!eventTarget) return () => {};
+
+  const isMac = isMacOsPlatform(options?.platform);
+  let macDoubleClickPoint: { readonly x: number; readonly y: number } | null = null;
+
+  const handleMouseDown = (rawEvent: Event) => {
+    const event = rawEvent as MouseEvent;
+    macDoubleClickPoint = null;
+    if (
+      event.defaultPrevented ||
+      event.button !== 0 ||
+      event.altKey ||
+      event.ctrlKey ||
+      event.metaKey ||
+      event.shiftKey ||
+      (event.detail !== 1 && event.detail !== 2)
+    ) {
+      return;
+    }
+    if (!isWindowDragRegionPath(resolveEventPath(event))) {
+      return;
+    }
+
+    // Match macOS native titlebar zoom behavior (Tauri issue #8306): maximize on mouseup only
+    // when the pointer did not move between double-click mousedown and mouseup.
+    if (isMac && event.detail === 2) {
+      macDoubleClickPoint = { x: event.clientX, y: event.clientY };
+      return;
+    }
+
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    const command =
+      event.detail === 2 ? "desktop_window_toggle_maximize" : "desktop_window_start_dragging";
+    void adapter.invoke(command).catch(() => undefined);
+  };
+
+  const handleMouseUp = (rawEvent: Event) => {
+    if (!isMac || macDoubleClickPoint === null) return;
+    const origin = macDoubleClickPoint;
+    macDoubleClickPoint = null;
+    const event = rawEvent as MouseEvent;
+    if (
+      event.button !== 0 ||
+      event.detail !== 2 ||
+      event.clientX !== origin.x ||
+      event.clientY !== origin.y
+    ) {
+      return;
+    }
+    if (!isWindowDragRegionPath(resolveEventPath(event))) {
+      return;
+    }
+    void adapter.invoke("desktop_window_toggle_maximize").catch(() => undefined);
+  };
+
+  eventTarget.addEventListener("mousedown", handleMouseDown);
+  if (isMac) {
+    eventTarget.addEventListener("mouseup", handleMouseUp);
+  }
+
+  return () => {
+    eventTarget.removeEventListener("mousedown", handleMouseDown);
+    if (isMac) {
+      eventTarget.removeEventListener("mouseup", handleMouseUp);
+    }
+  };
+}
+
 if (typeof window !== "undefined" && !window.desktopBridge) {
   const boot = window.__SAINT_TAURI_BOOT__ ?? {
     wsUrl: null,
@@ -840,4 +1041,5 @@ if (typeof window !== "undefined" && !window.desktopBridge) {
   const adapter = createDefaultTauriAdapter();
   window.desktopBridge = createTauriDesktopBridge(boot, adapter);
   installNativeFileDragReplay(adapter);
+  installWindowDragRegionHandler(adapter, { platform: boot.platform });
 }

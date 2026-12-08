@@ -6,8 +6,10 @@
 // Exports: FlowCanvas, FLOW_NODE_STATUS_LABEL, flowNodeStatusClassName
 
 import type { FlowNodeRun, FlowNodeStatus, FlowSpec } from "@saint/contracts";
+import { formatModelDisplayName } from "@saint/shared/model";
 import { useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 
+import { ProviderIcon } from "~/components/ProviderIcon";
 import { StatusChip } from "~/components/ui/status-chip";
 import { cn } from "~/lib/utils";
 import { GLASS_RAISED_SURFACE_CLASS_NAME } from "~/surfaceStyles";
@@ -189,6 +191,11 @@ export function FlowCanvas({
           const run = nodeRuns.get(node.id);
           const selected = selection?.kind === "node" && selection.id === node.id;
           const live = run?.status === "running" || run?.status === "gating";
+          const modelProvider = run?.modelOverride?.provider ?? node.provider ?? null;
+          const modelSlug = run?.modelOverride?.model ?? node.model ?? null;
+          const modelLabel = modelSlug
+            ? (formatModelDisplayName(modelSlug) ?? modelSlug)
+            : modelProvider;
           return (
             <div
               key={node.id}
@@ -244,6 +251,14 @@ export function FlowCanvas({
                     {run ? ` · ${FLOW_NODE_STATUS_LABEL[run.status]}` : ""}
                   </span>
                 </StatusChip>
+                {modelLabel ? (
+                  <span className="flex min-w-0 items-center gap-1 text-ui-xs text-muted-foreground">
+                    {modelProvider ? (
+                      <ProviderIcon provider={modelProvider} className="size-3 shrink-0" />
+                    ) : null}
+                    <span className="truncate">{modelLabel}</span>
+                  </span>
+                ) : null}
               </button>
               {editable ? (
                 <span

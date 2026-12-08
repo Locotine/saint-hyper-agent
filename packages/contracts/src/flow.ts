@@ -15,6 +15,7 @@ import {
   TrimmedNonEmptyString,
 } from "./baseSchemas";
 import { ModelSelection, ProviderKind, RuntimeMode } from "./orchestration";
+import { ProviderInstanceId } from "./providerInstance";
 
 export const FLOW_SPEC_VERSION = "flow-v1";
 export const FLOW_NODE_ID_PATTERN = /^[a-z0-9][a-z0-9_-]{0,63}$/;
@@ -63,6 +64,7 @@ export const FlowNodeSpec = Schema.Struct({
   role: TrimmedNonEmptyString.check(Schema.isMaxLength(80)),
   prompt: TrimmedNonEmptyString.check(Schema.isMaxLength(20_000)),
   provider: Schema.optional(ProviderKind),
+  instanceId: Schema.optional(ProviderInstanceId),
   model: Schema.optional(TrimmedNonEmptyString),
   options: Schema.optional(Schema.Record(Schema.String, Schema.Unknown)),
   mode: Schema.optional(FlowNodeMode),
@@ -287,6 +289,7 @@ export const FlowStartRpcInput = Schema.Struct({
   template: Schema.optional(TrimmedNonEmptyString),
   goal: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(4_000))),
   gateCmd: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(2_000))),
+  nodeModels: Schema.optional(Schema.Record(FlowNodeKey, ModelSelection)),
   spec: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(100_000))),
   modelSelection: ModelSelection,
   runtimeMode: RuntimeMode,
@@ -320,10 +323,17 @@ export const FlowActionResult = Schema.Struct({ view: Schema.NullOr(FlowRunView)
 export const FlowKillAllInput = Schema.Struct({});
 export const FlowKillAllResult = Schema.Struct({ cancelled: NonNegativeInt });
 
+export const FlowTemplateNodeSummary = Schema.Struct({
+  id: FlowNodeKey,
+  role: TrimmedNonEmptyString,
+});
+export type FlowTemplateNodeSummary = typeof FlowTemplateNodeSummary.Type;
+
 export const FlowTemplateSummary = Schema.Struct({
   id: TrimmedNonEmptyString,
   title: TrimmedNonEmptyString,
   description: Schema.String,
+  nodes: Schema.optional(Schema.Array(FlowTemplateNodeSummary)),
 });
 export const FlowTemplatesInput = Schema.Struct({});
 export const FlowTemplatesResult = Schema.Struct({ templates: Schema.Array(FlowTemplateSummary) });

@@ -1295,6 +1295,11 @@ fn desktop_show_in_folder(path: String) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn desktop_window_start_dragging(webview: tauri::Webview) -> Result<(), String> {
+    webview.window().start_dragging().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 fn desktop_window_minimize(webview: tauri::Webview) -> Result<(), String> {
     let window = webview.window();
     window.minimize().map_err(|e| e.to_string())
@@ -2418,6 +2423,7 @@ fn build_initialization_script(state: &DesktopSharedState) -> String {
     let boot_json = serde_json::json!({
         "wsUrl": state.current_ws_url(),
         "zoomFactor": 1.0,
+        "platform": std::env::consts::OS,
         "windowTranslucency": resolve_window_translucency(),
         "remoteSshEnabled": true,
         "storageMigrationSnapshot": snapshot,
@@ -2825,6 +2831,7 @@ pub fn run() {
             desktop_quit_confirmation_response,
             desktop_open_external,
             desktop_show_in_folder,
+            desktop_window_start_dragging,
             desktop_window_minimize,
             desktop_window_toggle_maximize,
             desktop_window_close,

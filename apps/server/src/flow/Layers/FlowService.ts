@@ -94,9 +94,11 @@ const validateNodeModelSelection = (spec: FlowNodeSpec, runSelection?: ModelSele
       : spec.options;
     const decoded = yield* decodeModelSelection({
       provider: targetProvider,
-      ...(keepRunSelection && runSelection.instanceId !== undefined
-        ? { instanceId: runSelection.instanceId }
-        : {}),
+      ...(spec.instanceId !== undefined
+        ? { instanceId: spec.instanceId }
+        : keepRunSelection && runSelection.instanceId !== undefined
+          ? { instanceId: runSelection.instanceId }
+          : {}),
       model: requestedModel,
       ...(mergedOptions !== undefined ? { options: mergedOptions } : {}),
     }).pipe(
@@ -246,7 +248,7 @@ const make = Effect.gen(function* () {
   const nodeModelSelection = (run: FlowRun, spec: FlowNodeSpec, node: FlowNodeRun) =>
     (node.modelOverride
       ? Effect.succeed(node.modelOverride)
-      : spec.provider || spec.model || spec.options
+      : spec.provider || spec.instanceId || spec.model || spec.options
         ? validateNodeModelSelection(spec, run.modelSelection)
         : Effect.succeed(run.modelSelection)
     ).pipe(Effect.flatMap(withClaudeAutoMode));
@@ -522,7 +524,7 @@ const make = Effect.gen(function* () {
           updatedAt: now,
         }));
         for (const nodeSpec of spec.nodes) {
-          if (nodeSpec.provider || nodeSpec.model || nodeSpec.options) {
+          if (nodeSpec.provider || nodeSpec.instanceId || nodeSpec.model || nodeSpec.options) {
             yield* validateNodeModelSelection(nodeSpec, run.modelSelection);
           }
         }

@@ -4,7 +4,7 @@
 // Layer: Web flow view
 // Exports: FlowsIndexView, FlowTemplateStarter
 
-import type { FlowRun, ProjectId } from "@saint/contracts";
+import type { FlowRun, ModelSelection, ProjectId } from "@saint/contracts";
 import { useQuery } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { useState } from "react";
@@ -26,7 +26,8 @@ import {
 import { ChevronDownIcon } from "~/lib/icons";
 import { cn } from "~/lib/utils";
 import { useStore } from "~/store";
-import { useStartFlow } from "./useStartFlow";
+import { FlowStepModelPicker } from "./FlowStepModelPicker";
+import { resolveFlowDefaultModelSelection, useStartFlow } from "./useStartFlow";
 
 const RUN_TONE: Record<FlowRun["status"], string> = {
   running: "text-info-foreground",
@@ -39,7 +40,11 @@ const RUN_TONE: Record<FlowRun["status"], string> = {
 export function FlowsIndexView() {
   const navigate = useNavigate();
   const projects = useStore((state) => state.projects);
-  const [projectId, setProjectId] = useState<ProjectId | null>(projects[0]?.id ?? null);
+  const [selectedProjectId, setSelectedProjectId] = useState<ProjectId | null>(null);
+  const projectId =
+    selectedProjectId && projects.some((project) => project.id === selectedProjectId)
+      ? selectedProjectId
+      : (projects[0]?.id ?? null);
   const runs = useQuery(flowListQueryOptions());
   const specs = useQuery(flowSpecsQueryOptions(projectId));
   const projectName = (id: ProjectId) => projects.find((project) => project.id === id)?.name ?? "";
@@ -54,7 +59,7 @@ export function FlowsIndexView() {
           <ProjectMenuPicker
             projectOptions={projects.map((project) => ({ id: project.id, name: project.name }))}
             selectedProjectId={projectId}
-            onProjectIdChange={setProjectId}
+            onProjectIdChange={setSelectedProjectId}
             trigger={
               <Button
                 size="xs"
@@ -70,28 +75,30 @@ export function FlowsIndexView() {
             </span>
             <ChevronDownIcon aria-hidden className="size-3 shrink-0 opacity-60" />
           </ProjectMenuPicker>
-          <Button
-            size="xs"
-            className="ml-auto"
-            disabled={!projectId}
-            onClick={() =>
-              void navigate({
-                to: "/flows/$flowId",
-                params: { flowId: "new" },
-                search: { projectId: projectId ?? undefined },
-              })
-            }
-          >
-            New flow
-          </Button>
         </RouteSurfaceHeader>
         <div className="min-h-0 flex-1 overflow-y-auto">
           <div className="mx-auto flex w-full max-w-[44rem] flex-col gap-7 px-6 pt-10 pb-20">
-            <header className="flex flex-col gap-1">
-              <h1 className="text-2xl font-semibold tracking-tight text-foreground">Flows</h1>
-              <p className="text-ui text-muted-foreground">
-                Steps run by agents in order, each checked by a gate before the next starts.
-              </p>
+            <header className="flex items-start justify-between gap-4">
+              <div className="flex flex-col gap-1">
+                <h1 className="text-2xl font-semibold tracking-tight text-foreground">Flows</h1>
+                <p className="text-ui text-muted-foreground">
+                  Steps run by agents in order, each checked by a gate before the next starts.
+                </p>
+              </div>
+              <Button
+                size="sm"
+                className="shrink-0"
+                disabled={!projectId}
+                onClick={() =>
+                  void navigate({
+                    to: "/flows/$flowId",
+                    params: { flowId: "new" },
+                    search: { projectId: projectId ?? undefined },
+                  })
+                }
+              >
+                New flow
+              </Button>
             </header>
 
             {projectId ? (
@@ -178,14 +185,36 @@ export function FlowTemplateStarter({
 }) {
   const templates = useQuery(flowTemplatesQueryOptions());
   const startFlow = useStartFlow();
+  const project = useStore((state) =>
+    state.projects.find((candidate) => candidate.id === projectId),
+  );
   const [templateId, setTemplateId] = useState<string | null>(null);
   const [goal, setGoal] = useState("");
   const [gateCmd, setGateCmd] = useState("");
+  const [nodeModelsByTemplate, setNodeModelsByTemplate] = useState<
+    Record<string, Record<string, ModelSelection>>
+  >({});
   const list = templates.data?.templates ?? [];
   const selected = list.find((template) => template.id === templateId) ?? list[0];
   if (!selected) return null;
+
+  const defaultSelection = resolveFlowDefaultModelSelection(project);
+  const selectedNodeModels = nodeModelsByTemplate[selected.id] ?? {};
+  const templateNodes = selected.nodes ?? [];
+  const setNodeModel = (nodeId: string, next: ModelSelection | null) => {
+    setNodeModelsByTemplate((current) => {
+      const existing = { ...(current[selected.id] ?? {}) };
+      if (next === null) {
+        delete existing[nodeId];
+      } else {
+        existing[nodeId] = next;
+      }
+      return { ...current, [selected.id]: existing };
+    });
+  };
+
   return (
-    <section aria-label="Start from a template" className="flex flex-col gap-2">
+    <section aria-label="Start from a template" className="flex flex-col gap-3">
       <ButtonGroup label="Templates" className="flex-wrap [&_button]:!w-auto [&_button]:px-3">
         {list.map((template) => (
           <Button
@@ -201,17 +230,51 @@ export function FlowTemplateStarter({
         ))}
       </ButtonGroup>
       <p className="text-ui-sm text-muted-foreground">{selected.description}</p>
+      {templateNodes.length > 0 ? (
+        <div
+          aria-label="Agent models"
+          className="flex flex-col gap-1.5 rounded-xl border border-border/60 bg-card/40 px-3 py-2.5"
+        >
+          <span className="text-ui-xs font-medium text-muted-foreground">Agent models</span>
+          <div className="flex flex-col gap-1.5">
+            {templateNodes.map((node) => (
+              <div
+                key={node.id}
+                className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1"
+              >
+                <span className="min-w-0 truncate text-ui-sm font-medium text-foreground">
+                  {node.role}
+                </span>
+                <FlowStepModelPicker
+                  compact
+                  selection={selectedNodeModels[node.id] ?? null}
+                  defaultSelection={defaultSelection}
+                  projectCwd={project?.cwd ?? ""}
+                  disabled={startFlow.isPending}
+                  onChange={(next) => setNodeModel(node.id, next)}
+                />
+              </div>
+            ))}
+          </div>
+        </div>
+      ) : null}
       <form
         className="flex flex-col gap-2 sm:flex-row"
         onSubmit={(event) => {
           event.preventDefault();
           if (!goal.trim()) return;
+          const activeNodeModels = Object.fromEntries(
+            templateNodes
+              .filter((node) => selectedNodeModels[node.id] !== undefined)
+              .map((node) => [node.id, selectedNodeModels[node.id]!]),
+          );
           startFlow.mutate(
             {
               projectId,
               template: selected.id,
               goal: goal.trim(),
               ...(gateCmd.trim() ? { gateCmd: gateCmd.trim() } : {}),
+              ...(Object.keys(activeNodeModels).length > 0 ? { nodeModels: activeNodeModels } : {}),
             },
             { onSuccess: (view) => onStarted(view.run.id) },
           );

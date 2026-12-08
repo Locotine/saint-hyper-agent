@@ -11,13 +11,16 @@ import type {
   FlowRunView,
   FlowSpec,
   LedgerHandle,
+  ModelSelection,
   ProjectId,
 } from "@saint/contracts";
 import { parseFlowSpecYaml, stringifyFlowSpecYaml } from "@saint/shared/flowSpec";
+import { formatModelDisplayName } from "@saint/shared/model";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { useState } from "react";
 
+import { ProviderIcon } from "~/components/ProviderIcon";
 import { RouteInsetSurface } from "~/components/RouteInsetSurface";
 import { RouteSurface, RouteSurfaceHeader } from "~/components/RouteSurface";
 import { Badge } from "~/components/ui/badge";
@@ -37,6 +40,7 @@ import {
 } from "~/lib/flowQueryOptions";
 import { cn } from "~/lib/utils";
 import { ensureLocalNativeApi } from "~/nativeApi";
+import { useStore } from "~/store";
 import {
   FLOW_NODE_STATUS_LABEL,
   FlowCanvas,
@@ -48,13 +52,16 @@ import {
   blankFlowSpec,
   connectFlowNodes,
   edgeKey,
+  flowNodeModelSelection,
   removeFlowEdge,
   removeFlowNode,
+  setFlowNodeModel,
   updateFlowEdge,
   updateFlowNode,
 } from "./flowCanvas.logic";
 import { FlowMissionControl } from "./FlowMissionControl";
-import { useStartFlow } from "./useStartFlow";
+import { FlowStepModelPicker } from "./FlowStepModelPicker";
+import { resolveFlowDefaultModelSelection, useStartFlow } from "./useStartFlow";
 
 interface Draft {
   readonly spec: FlowSpec;
@@ -126,6 +133,13 @@ export function FlowView({
   const editing = draft !== null;
   const spec = draft?.spec ?? view?.run.spec ?? null;
   const flowProjectId = view?.run.projectId ?? projectId;
+  const projects = useStore((state) => state.projects);
+  const flowProject = flowProjectId
+    ? projects.find((candidate) => candidate.id === flowProjectId)
+    : undefined;
+  const defaultModelSelection =
+    view?.run.modelSelection ?? resolveFlowDefaultModelSelection(flowProject);
+  const flowProjectCwd = flowProject?.cwd ?? "";
 
   if (!spec) {
     return (
@@ -254,6 +268,8 @@ export function FlowView({
                 <DraftInspector
                   spec={spec}
                   selection={selection}
+                  defaultModelSelection={defaultModelSelection}
+                  projectCwd={flowProjectCwd}
                   onChange={setSpec}
                   onSelect={setSelection}
                 />
@@ -403,11 +419,15 @@ function Field({ label, children }: { label: string; children: React.ReactNode }
 function DraftInspector({
   spec,
   selection,
+  defaultModelSelection,
+  projectCwd,
   onChange,
   onSelect,
 }: {
   spec: FlowSpec;
   selection: FlowCanvasSelection;
+  defaultModelSelection: ModelSelection;
+  projectCwd: string;
   onChange: (spec: FlowSpec | null) => void;
   onSelect: (selection: FlowCanvasSelection) => void;
 }) {
@@ -494,6 +514,16 @@ function DraftInspector({
           onChange={(event) => event.target.value.trim() && patch({ role: event.target.value })}
         />
       </Field>
+      <div className="flex flex-col gap-1">
+        <span className="text-ui-sm text-muted-foreground">Model</span>
+        <FlowStepModelPicker
+          compact
+          selection={flowNodeModelSelection(node, defaultModelSelection.provider)}
+          defaultSelection={defaultModelSelection}
+          projectCwd={projectCwd}
+          onChange={(next) => onChange(setFlowNodeModel(spec, node.id, next))}
+        />
+      </div>
       <Field label="Prompt">
         <Textarea
           size="sm"
@@ -606,6 +636,10 @@ function RunInspector({ view, selection }: { view: FlowRunView; selection: FlowC
   const nodeAction = (kind: FlowActionInput["action"]) => () =>
     action.mutate({ action: kind, nodeId: node.nodeId });
   const gate = node.lastGate ?? null;
+  const effectiveModel =
+    node.modelOverride ??
+    flowNodeModelSelection(nodeSpec, view.run.modelSelection.provider) ??
+    view.run.modelSelection;
   return (
     <>
       <div className="flex flex-col gap-1">
@@ -616,6 +650,12 @@ function RunInspector({ view, selection }: { view: FlowRunView; selection: FlowC
         >
           {node.nodeId} · {FLOW_NODE_STATUS_LABEL[node.status]} · attempt {node.attempts}
         </StatusChip>
+        <p className="flex items-center gap-1.5 text-ui-sm text-muted-foreground">
+          <ProviderIcon provider={effectiveModel.provider} className="size-3.5 shrink-0" />
+          <span className="truncate">
+            {formatModelDisplayName(effectiveModel.model) ?? effectiveModel.model}
+          </span>
+        </p>
         {node.statusReason ? (
           <p className="text-ui-sm text-muted-foreground">{node.statusReason}</p>
         ) : null}

@@ -6,8 +6,10 @@
 import type {
   FlowActionInput,
   FlowRunId,
+  FlowSpec,
   FlowStartRpcInput,
   LedgerHandle,
+  ModelSelection,
   ProjectId,
 } from "@saint/contracts";
 import { Effect } from "effect";
@@ -17,6 +19,32 @@ import { FLOW_TEMPLATES, findFlowTemplate } from "./flowTemplates.ts";
 import { FlowServiceError, type FlowServiceShape } from "./Services/FlowService.ts";
 
 const USER = "user";
+
+export function applyTemplateNodeModels(
+  spec: FlowSpec,
+  nodeModels: Readonly<Record<string, ModelSelection>> | undefined,
+): FlowSpec {
+  if (!nodeModels || Object.keys(nodeModels).length === 0) return spec;
+  return {
+    ...spec,
+    nodes: spec.nodes.map((node) => {
+      const selection = nodeModels[node.id];
+      if (!selection) return node;
+      const optionEntries = selection.options
+        ? Object.entries(selection.options).filter(([, value]) => value !== undefined)
+        : [];
+      return {
+        ...node,
+        provider: selection.provider,
+        model: selection.model,
+        ...(selection.instanceId !== undefined && selection.instanceId !== selection.provider
+          ? { instanceId: selection.instanceId }
+          : {}),
+        ...(optionEntries.length > 0 ? { options: Object.fromEntries(optionEntries) } : {}),
+      };
+    }),
+  };
+}
 
 export function handleFlowRpc(input: {
   readonly flows: FlowServiceShape;
@@ -82,10 +110,13 @@ export function handleFlowRpc(input: {
         const template = request.template ? findFlowTemplate(request.template) : undefined;
         if (!template || !request.goal)
           return yield* fail("Pick a template and describe the goal.");
-        spec = template.build({
-          goal: request.goal,
-          ...(request.gateCmd ? { gateCmd: request.gateCmd } : {}),
-        });
+        spec = applyTemplateNodeModels(
+          template.build({
+            goal: request.goal,
+            ...(request.gateCmd ? { gateCmd: request.gateCmd } : {}),
+          }),
+          request.nodeModels,
+        );
       }
       return yield* flows.start({
         projectId: request.projectId,
@@ -107,7 +138,12 @@ export function handleFlowRpc(input: {
     killAll: () => flows.killAll(USER).pipe(Effect.map((cancelled) => ({ cancelled }))),
     templates: () =>
       Effect.succeed({
-        templates: FLOW_TEMPLATES.map(({ id, title, description }) => ({ id, title, description })),
+        templates: FLOW_TEMPLATES.map((template) => ({
+          id: template.id,
+          title: template.title,
+          description: template.description,
+          nodes: template.build({ goal: "preview" }).nodes.map(({ id, role }) => ({ id, role })),
+        })),
       }),
     saveSpec: (request: { readonly projectId: ProjectId; readonly yaml: string }) =>
       flows.saveSpec({ ...request, by: USER }),

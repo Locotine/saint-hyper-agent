@@ -317,6 +317,38 @@ describe("resolveSpaceSelectionTarget", () => {
       }),
     ).toEqual({ kind: "thread", threadId: parent.id });
   });
+
+  it("restores Chats container threads when returning to Void with no ordinary projects", () => {
+    const homeThread = thread({ id: "thread-home", projectId: "project-home" });
+    const newerHomeThread = thread({ id: "thread-home-newer", projectId: "project-home" });
+    const homeOnlyProjects = new Map([[homeChatContainer.id, homeChatContainer]]);
+
+    expect(
+      resolveSpaceSelectionTarget({
+        spaceId: null,
+        projects: [],
+        projectById: homeOnlyProjects,
+        threads: [homeThread, newerHomeThread],
+        rememberedThreadId: homeThread.id,
+        rememberedProjectId: null,
+        paths,
+        sortThreads: (threads) => threads,
+      }),
+    ).toEqual({ kind: "thread", threadId: homeThread.id });
+
+    expect(
+      resolveSpaceSelectionTarget({
+        spaceId: null,
+        projects: [],
+        projectById: homeOnlyProjects,
+        threads: [newerHomeThread, homeThread],
+        rememberedThreadId: null,
+        rememberedProjectId: null,
+        paths,
+        sortThreads: (threads) => threads,
+      }),
+    ).toEqual({ kind: "thread", threadId: newerHomeThread.id });
+  });
 });
 
 describe("isThreadReachableFromSpace", () => {

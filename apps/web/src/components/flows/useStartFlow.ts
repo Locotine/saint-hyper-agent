@@ -17,16 +17,24 @@ export type StartFlowInput = Omit<FlowStartRpcInput, "modelSelection" | "runtime
   readonly projectId: ProjectId;
 };
 
+export function resolveFlowDefaultModelSelection(
+  project: { readonly defaultModelSelection: ModelSelection | null } | null | undefined,
+): ModelSelection {
+  return (
+    project?.defaultModelSelection ?? {
+      provider: "codex",
+      model: getDefaultModel("codex"),
+    }
+  );
+}
+
 export function useStartFlow() {
   const queryClient = useQueryClient();
   const projects = useStore((state) => state.projects);
   return useMutation({
     mutationFn: (input: StartFlowInput) => {
       const project = projects.find((candidate) => candidate.id === input.projectId);
-      const modelSelection: ModelSelection = project?.defaultModelSelection ?? {
-        provider: "codex",
-        model: getDefaultModel("codex"),
-      };
+      const modelSelection = resolveFlowDefaultModelSelection(project);
       return ensureLocalNativeApi().flows.start({ ...input, modelSelection, runtimeMode: "auto" });
     },
     onSuccess: (view) => {

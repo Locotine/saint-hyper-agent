@@ -11,7 +11,7 @@ import type { ProjectId, Todo, TodoUpdateInput } from "@saint/contracts";
 import { useEffect, useRef } from "react";
 
 import { IconButton } from "~/components/ui/icon-button";
-import { XIcon } from "~/lib/icons";
+import { TrashCanIcon, XIcon } from "~/lib/icons";
 import { cn } from "~/lib/utils";
 import { RAISED_SURFACE_CHROME_CLASS_NAME } from "../chat/composerPickerStyles";
 import { TaskAgentPanel } from "./TaskAgentPanel";
@@ -38,6 +38,7 @@ export function TaskCard({
   now,
   onUpdate,
   onUpdateAsync,
+  onDelete,
   onClose,
   autoFocusNotes = false,
   className,
@@ -49,6 +50,7 @@ export function TaskCard({
   now: Date;
   onUpdate: (input: TodoUpdateInput) => void;
   onUpdateAsync: (input: TodoUpdateInput) => Promise<unknown>;
+  onDelete?: () => void;
   onClose: () => void;
   /** Opens with the cursor in the note (a task just added with Tab). */
   autoFocusNotes?: boolean;
@@ -95,15 +97,29 @@ export function TaskCard({
         onUpdate={saveText}
         autoFocusNotes={autoFocusNotes}
         trailing={
-          <IconButton
-            label="Close"
-            size="icon-xs"
-            variant="ghost"
-            className="-mr-1 shrink-0 text-muted-foreground"
-            onClick={onClose}
-          >
-            <XIcon className="size-3.5" />
-          </IconButton>
+          <div className="-mr-1 flex shrink-0 items-center gap-0.5">
+            {onDelete ? (
+              <IconButton
+                label="Delete task"
+                tooltip="Delete task"
+                size="icon-xs"
+                variant="ghost"
+                className="shrink-0 text-muted-foreground hover:text-destructive"
+                onClick={onDelete}
+              >
+                <TrashCanIcon className="size-3.5" />
+              </IconButton>
+            ) : null}
+            <IconButton
+              label="Close"
+              size="icon-xs"
+              variant="ghost"
+              className="shrink-0 text-muted-foreground"
+              onClick={onClose}
+            >
+              <XIcon className="size-3.5" />
+            </IconButton>
+          </div>
         }
       />
 

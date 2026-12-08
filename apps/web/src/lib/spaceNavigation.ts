@@ -8,6 +8,7 @@
 
 import type { ProjectId, SpaceId, ThreadId } from "@saint/contracts";
 
+import { isHomeChatContainerProject } from "~/lib/chatProjects";
 import type { ServerWorkspacePaths } from "~/lib/serverWorkspacePaths";
 import { isOrdinarySpaceProject } from "~/lib/spaces";
 import type { Project, SidebarThreadSummary } from "~/types";
@@ -67,11 +68,15 @@ export function resolveSpaceSelectionTarget(input: {
 }): SpaceSelectionTarget {
   const { paths, projectById, projects, rememberedProjectId, rememberedThreadId, spaceId } = input;
 
+  const isThreadInTargetSpace = (project: Project | null | undefined): boolean =>
+    isProjectInSpace(project, spaceId, paths) ||
+    (spaceId === null && isHomeChatContainerProject(project, paths));
+
   const availableThreads = input.threads.filter(
     (thread) =>
       thread.archivedAt == null &&
       !isSidechatThread(thread) &&
-      isProjectInSpace(projectById.get(thread.projectId), spaceId, paths),
+      isThreadInTargetSpace(projectById.get(thread.projectId)),
   );
 
   const rememberedThread = rememberedThreadId
@@ -91,7 +96,15 @@ export function resolveSpaceSelectionTarget(input: {
     return { kind: "project", projectId: rememberedProject.id };
   }
 
-  const targetThread = input.sortThreads(availableThreads)[0];
+  const ordinarySpaceThreads =
+    spaceId === null
+      ? availableThreads.filter((thread) =>
+          isProjectInSpace(projectById.get(thread.projectId), null, paths),
+        )
+      : availableThreads;
+  const targetThread = input.sortThreads(
+    ordinarySpaceThreads.length > 0 ? ordinarySpaceThreads : availableThreads,
+  )[0];
   if (targetThread) {
     return { kind: "thread", threadId: targetThread.id };
   }

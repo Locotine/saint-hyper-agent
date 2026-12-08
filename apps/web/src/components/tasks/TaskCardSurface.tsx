@@ -112,6 +112,7 @@ export function TaskCardSurface({
           now={now}
           onUpdate={(input) => mutations.updateTodo(input)}
           onUpdateAsync={mutations.updateTodoAsync}
+          onDelete={() => selection.removeTask(selectedRow.todo.id)}
           onClose={() => selection.select(null)}
           autoFocusNotes={selection.autoFocusNotes}
           className="absolute top-4 right-4 max-h-[calc(100%-2rem)] w-[min(22rem,calc(100%-2rem))]"

@@ -1,3 +1,4 @@
+import { parseFlowSpecYaml, stringifyFlowSpecYaml } from "@saint/shared/flowSpec";
 import type { FlowNodeRun, FlowSpec } from "@saint/contracts";
 import { describe, expect, it } from "vitest";
 
@@ -5,8 +6,10 @@ import {
   blankFlowSpec,
   connectFlowNodes,
   flowEdgeState,
+  flowNodeModelSelection,
   layoutFlow,
   removeFlowNode,
+  setFlowNodeModel,
   updateFlowNode,
 } from "./flowCanvas.logic";
 
@@ -97,5 +100,37 @@ describe("spec edits", () => {
     expect(renamed.edges).toEqual([{ from: "design", to: "build" }]);
     expect(updateFlowNode(blankFlowSpec(), "plan", { id: "build" })).toBeNull();
     expect(removeFlowNode(renamed, "build").edges).toEqual([]);
+  });
+
+  it("sets and clears per-step models cleanly across YAML round-trips", () => {
+    const base = blankFlowSpec();
+    expect(flowNodeModelSelection(base.nodes[0]!)).toBeNull();
+
+    const withOverride = setFlowNodeModel(base, "plan", {
+      provider: "claudeAgent",
+      model: "claude-opus-4-6",
+      instanceId: "claude-work",
+    });
+    expect(flowNodeModelSelection(withOverride.nodes[0]!)).toEqual({
+      provider: "claudeAgent",
+      model: "claude-opus-4-6",
+      instanceId: "claude-work",
+    });
+
+    const parsed = parseFlowSpecYaml(stringifyFlowSpecYaml(withOverride));
+    expect(parsed._tag).toBe("ok");
+    if (parsed._tag === "ok") {
+      expect(parsed.spec.nodes[0]).toMatchObject({
+        provider: "claudeAgent",
+        model: "claude-opus-4-6",
+        instanceId: "claude-work",
+      });
+    }
+
+    const cleared = setFlowNodeModel(withOverride, "plan", null);
+    expect(flowNodeModelSelection(cleared.nodes[0]!)).toBeNull();
+    expect("provider" in cleared.nodes[0]!).toBe(false);
+    expect("model" in cleared.nodes[0]!).toBe(false);
+    expect("instanceId" in cleared.nodes[0]!).toBe(false);
   });
 });
