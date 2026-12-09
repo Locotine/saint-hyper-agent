@@ -12,13 +12,17 @@ import { downloadUrlAsBlob } from "~/lib/browserDownload";
 import { projectLocalPreviewGrantQueryOptions } from "~/lib/projectReactQuery";
 import { GeneratedMarkdownImage } from "./GeneratedMarkdownImage";
 
-vi.mock("~/lib/browserDownload", () => ({
-  downloadUrlAsBlob: vi.fn(async ({ url }: { url: string }) => {
-    const response = await fetch(url);
-    if (!response.ok) throw new Error(`Download failed: ${response.status}`);
-    expect((await response.arrayBuffer()).byteLength).toBeGreaterThan(0);
-  }),
-}));
+vi.mock("~/lib/browserDownload", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("~/lib/browserDownload")>();
+  return {
+    ...actual,
+    downloadUrlAsBlob: vi.fn(async ({ url }: { url: string }) => {
+      const response = await fetch(url);
+      if (!response.ok) throw new Error(`Download failed: ${response.status}`);
+      expect((await response.arrayBuffer()).byteLength).toBeGreaterThan(0);
+    }),
+  };
+});
 
 // Use screenshot-sized bytes so the owner tests exercise actual preview geometry.
 const canvas = new OffscreenCanvas(1024, 256);
