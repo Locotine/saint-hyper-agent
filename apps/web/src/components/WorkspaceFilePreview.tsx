@@ -6,8 +6,10 @@
 // Exports: WorkspaceFilePreview, isMarkdownPreviewablePath
 
 import type { ProjectFileChangeEvent, ProjectReadFileResult } from "@saint/contracts";
+import { LOCAL_HOST_ID } from "@saint/shared/hostId";
 import {
   isHtmlPreviewablePath,
+  isMermaidPreviewablePath,
   isSupportedLocalImagePath,
   isSupportedLocalPdfPath,
   isSupportedLocalVideoPath,
@@ -86,6 +88,7 @@ import { useCodeSelectionAction } from "./chat/useCodeSelectionAction";
 import { LocalImagePreview } from "./LocalImagePreview";
 import { LocalVideoPreview } from "./LocalVideoPreview";
 import { HtmlFilePreview } from "./HtmlFilePreview";
+import { MermaidDiagram } from "./MermaidDiagram";
 import { PdfFilePreview } from "./PdfFilePreview";
 import { Skeleton } from "./ui/skeleton";
 import { toastManager } from "./ui/toast";
@@ -519,6 +522,7 @@ export function WorkspaceFilePreview(props: WorkspaceFilePreviewProps) {
     filePath !== null && fileIsLocalAbsolute && !fileIsScratchBinaryPreview;
   const fileIsMarkdown = filePath !== null && isMarkdownPreviewablePath(filePath);
   const fileIsHtml = filePath !== null && isHtmlPreviewablePath(filePath);
+  const fileIsMermaid = filePath !== null && isMermaidPreviewablePath(filePath);
   // Per-file overrides of the markdown-preview default, keyed like the
   // relocation request so each file remembers its own view mode for the
   // surface's lifetime. Deriving (instead of syncing state in an effect)
@@ -533,10 +537,11 @@ export function WorkspaceFilePreview(props: WorkspaceFilePreviewProps) {
   const markdownPreviewEnabled =
     props.markdownPreviewEnabled ??
     markdownPreviewOverrides.get(markdownPreviewKey) ??
-    // HTML opens rendered; Source stays one click away.
-    (fileIsHtml || markdownPreviewDefault);
+    // HTML and standalone Mermaid files open rendered; Source stays one click away.
+    (fileIsHtml || fileIsMermaid || markdownPreviewDefault);
   // The rendered page streams from the server, so the text read is skipped.
   const showHtmlPreview = fileIsHtml && markdownPreviewEnabled;
+  const showMermaidPreview = fileIsMermaid && markdownPreviewEnabled;
   const localPreviewGrantQuery = useQuery(
     projectLocalPreviewGrantQueryOptions({
       hostId,
@@ -712,7 +717,7 @@ export function WorkspaceFilePreview(props: WorkspaceFilePreviewProps) {
   const lineCount =
     displayedFileContents.length === 0 ? 0 : displayedFileContents.split("\n").length;
   const readOnlyReason =
-    !props.editable || showMarkdownPreview || fileQuery.data === undefined
+    !props.editable || showMarkdownPreview || showMermaidPreview || fileQuery.data === undefined
       ? null
       : !fileIsWorkspaceRelative
         ? "Only files inside the project can be edited."
@@ -740,7 +745,16 @@ export function WorkspaceFilePreview(props: WorkspaceFilePreviewProps) {
 
   const handleFileDownload = useCallback(() => {
     if (!filePath) return;
-    if (fileIsBinaryPreview) {
+    // Prefer the native remote Save dialog whenever this file lives inside a connected
+    // remote workspace (including images, videos, and PDFs) instead of blob `<a download>`.
+    const useNativeRemoteDownload =
+      hostId !== LOCAL_HOST_ID &&
+      hostAlias !== null &&
+      workspaceRoot !== null &&
+      isWorkspaceRelativePathSafe(filePath) &&
+      typeof window !== "undefined" &&
+      typeof window.desktopBridge?.remoteSsh?.downloadFiles === "function";
+    if (fileIsBinaryPreview && !useNativeRemoteDownload) {
       const downloadUrl = buildLocalImageUrlOrNull({
         src: filePath,
         cwd: workspaceRoot ?? undefined,
@@ -807,6 +821,7 @@ export function WorkspaceFilePreview(props: WorkspaceFilePreviewProps) {
     fileQuery.data !== undefined &&
     !fileIsBinaryPreview &&
     !showMarkdownPreview &&
+    !showMermaidPreview &&
     editableDocument === null;
   const workingTreeDiffQuery = useQuery(
     gitWorkingTreeDiffQueryOptions({
@@ -836,7 +851,10 @@ export function WorkspaceFilePreview(props: WorkspaceFilePreviewProps) {
     }
   };
   const previewSelectionAction = useCodeSelectionAction({
-    enabled: Boolean(onReferenceInChat && filePath) && (showMarkdownPreview || !editableDocument),
+    enabled:
+      Boolean(onReferenceInChat && filePath) &&
+      !showMermaidPreview &&
+      (showMarkdownPreview || !editableDocument),
     readSelection: readPreviewSelection,
     onCommit: commitPreviewSelection,
   });
@@ -845,7 +863,10 @@ export function WorkspaceFilePreview(props: WorkspaceFilePreviewProps) {
   // `.line` resolves to an exact line number (the rendered-markdown view
   // restructures the source and cannot map a row back to a file line).
   const lineCommentingEnabled =
-    Boolean(onCommentInChat && filePath) && !showMarkdownPreview && !editableDocument;
+    Boolean(onCommentInChat && filePath) &&
+    !showMarkdownPreview &&
+    !showMermaidPreview &&
+    !editableDocument;
   const lineCommenting = useFileLineCommenting({
     enabled: lineCommentingEnabled,
     resetKey: filePath,
@@ -1061,8 +1082,8 @@ export function WorkspaceFilePreview(props: WorkspaceFilePreviewProps) {
       <WorkspaceFilePreviewHeader
         workspaceRoot={props.workspaceRoot}
         filePath={filePath}
-        isMarkdown={fileIsMarkdown || fileIsHtml}
-        markdownPreviewEnabled={showMarkdownPreview || showHtmlPreview}
+        isMarkdown={fileIsMarkdown || fileIsHtml || fileIsMermaid}
+        markdownPreviewEnabled={showMarkdownPreview || showHtmlPreview || showMermaidPreview}
         onMarkdownPreviewChange={handleMarkdownPreviewChange}
         onReferenceInChat={onReferenceInChat}
         onAskWhyInChat={onAskWhyInChat}
@@ -1210,7 +1231,7 @@ export function WorkspaceFilePreview(props: WorkspaceFilePreviewProps) {
               contents={activeEditBuffer.contents}
               version={editor.state.version}
               onReferenceInChat={props.onReferenceInChat}
-              hidden={showMarkdownPreview}
+              hidden={showMarkdownPreview || showMermaidPreview}
               theme={resolvedTheme}
               saving={activeEditBuffer.saving}
               invalid={activeEditBuffer.error !== null}
@@ -1220,7 +1241,16 @@ export function WorkspaceFilePreview(props: WorkspaceFilePreviewProps) {
               }}
             />
           ) : null}
-          {!activeEditBuffer || !editableDocument || showMarkdownPreview ? (
+          {showMermaidPreview ? (
+            <div className="flex min-h-0 flex-1 flex-col" onContextMenu={handleContentsContextMenu}>
+              <MermaidDiagram
+                key={`${hostId}\0${workspaceRoot ?? ""}\0${filePath}`}
+                variant="file"
+                code={displayedFileContents}
+                fileName={basenameOfPath(filePath)}
+              />
+            </div>
+          ) : !activeEditBuffer || !editableDocument || showMarkdownPreview ? (
             <div
               ref={contentsRef}
               className={cn(

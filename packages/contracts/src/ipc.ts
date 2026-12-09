@@ -1328,6 +1328,8 @@ export interface DesktopBridge {
   notifications: {
     isSupported: () => Promise<boolean>;
     show: (input: DesktopNotificationInput) => Promise<boolean>;
+    /** Sets the OS app icon badge count (`0` clears it) across macOS, Windows, and Linux. */
+    setBadgeCount?: (count: number) => Promise<boolean>;
   };
   appSnap: {
     captureCurrentApp: (requestId: string) => Promise<DesktopAppSnapCapture>;

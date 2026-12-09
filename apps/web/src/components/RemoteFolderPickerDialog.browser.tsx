@@ -7,7 +7,11 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { render } from "vitest-browser-react";
 
 import { pickRemoteFolder, useRemoteFolderPickerStore } from "../remoteFolderPickerStore";
-import { RemoteFolderPickerDialog } from "./RemoteFolderPickerDialog";
+import {
+  parentRemotePickerDirectory,
+  remotePickerBrowsePath,
+  RemoteFolderPickerDialog,
+} from "./RemoteFolderPickerDialog";
 
 const LISTINGS: Record<string, FilesystemBrowseResult> = {
   "~/": {
@@ -95,5 +99,19 @@ describe("RemoteFolderPickerDialog", () => {
 
     await page.getByRole("button", { name: "Cancel" }).click();
     await expect(picked).resolves.toBeNull();
+  });
+
+  it("handles Windows drive and backslash paths in folder picker helpers", () => {
+    expect(remotePickerBrowsePath("~")).toBe("~/");
+    expect(remotePickerBrowsePath("/home/pt")).toBe("/home/pt/");
+    expect(remotePickerBrowsePath("C:\\Users\\dev")).toBe("C:\\Users\\dev\\");
+    expect(remotePickerBrowsePath("C:\\")).toBe("C:\\");
+    expect(remotePickerBrowsePath("C:")).toBe("C:\\");
+
+    expect(parentRemotePickerDirectory("C:\\Users\\dev")).toBe("C:\\Users");
+    expect(parentRemotePickerDirectory("C:\\Users")).toBe("C:\\");
+    expect(parentRemotePickerDirectory("C:\\")).toBeNull();
+    expect(parentRemotePickerDirectory("/home/pt")).toBe("/home");
+    expect(parentRemotePickerDirectory("/")).toBeNull();
   });
 });

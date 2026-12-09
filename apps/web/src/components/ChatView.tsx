@@ -4426,6 +4426,14 @@ export default function ChatView({
     appendReferenceText: (referenceText) =>
       appendComposerPromptText(threadId, referenceText, chatHost.hostId),
     appendPathMentions: (paths) => {
+      if (isRemoteHost) {
+        toastManager.add({
+          type: "info",
+          title: "Local folders cannot be referenced on a remote host",
+          description: "Drop folders into the Explorer panel to upload them to this host.",
+        });
+        return;
+      }
       for (const absolutePath of paths) {
         appendComposerPromptText(
           threadId,

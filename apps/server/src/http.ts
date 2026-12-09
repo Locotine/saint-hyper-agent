@@ -1077,6 +1077,7 @@ export const editorIconEffectRouteLayer = HttpRouter.add(
     if (!url) return HttpServerResponse.text("Bad Request", { status: 400 });
 
     const config = yield* ServerConfig;
+    const corsHeaders = localPreviewCorsHeaders({ config, request, url });
     if (!isLegacyTokenAuthorized({ config, url })) {
       yield* requireAuthenticatedRequest;
     }
@@ -1087,7 +1088,7 @@ export const editorIconEffectRouteLayer = HttpRouter.add(
       serverConfig: config,
       fileSystem,
     });
-    return toEffectHttpResponse(payload);
+    return HttpServerResponse.setHeaders(toEffectHttpResponse(payload), corsHeaders);
   }).pipe(Effect.catchTag("AuthError", (error) => Effect.succeed(authErrorResponse(error)))),
 );
 
@@ -1858,6 +1859,7 @@ export const attachmentsEffectRouteLayer = HttpRouter.add(
     if (!url) return HttpServerResponse.text("Bad Request", { status: 400 });
 
     const config = yield* ServerConfig;
+    const corsHeaders = localPreviewCorsHeaders({ config, request, url });
     // Desktop image tags cannot attach Authorization headers; preserve the same
     // startup token rule that the WebSocket route already accepts.
     if (!isLegacyTokenAuthorized({ config, url })) {
@@ -1867,7 +1869,10 @@ export const attachmentsEffectRouteLayer = HttpRouter.add(
     const rawRelativePath = url.pathname.slice(ATTACHMENTS_ROUTE_PREFIX.length);
     const normalizedRelativePath = normalizeAttachmentRelativePath(rawRelativePath);
     if (!normalizedRelativePath) {
-      return HttpServerResponse.text("Invalid attachment path", { status: 400 });
+      return HttpServerResponse.text("Invalid attachment path", {
+        status: 400,
+        headers: corsHeaders,
+      });
     }
     if (
       normalizedRelativePath.startsWith("objects/") ||
@@ -1877,7 +1882,7 @@ export const attachmentsEffectRouteLayer = HttpRouter.add(
       // Case-insensitive: the attachments root may sit on a case-insensitive volume.
       normalizedRelativePath.toLowerCase().startsWith(`${INLINE_VISUALS_DIRECTORY}/`)
     ) {
-      return HttpServerResponse.text("Not Found", { status: 404 });
+      return HttpServerResponse.text("Not Found", { status: 404, headers: corsHeaders });
     }
 
     const isIdLookup =
@@ -1907,12 +1912,13 @@ export const attachmentsEffectRouteLayer = HttpRouter.add(
     if (!filePath) {
       return HttpServerResponse.text(isIdLookup ? "Not Found" : "Invalid attachment path", {
         status: isIdLookup ? 404 : 400,
+        headers: corsHeaders,
       });
     }
 
     // On a shared server the attachment must belong to a thread of the caller's desktop: a managed
     // blob names its thread; an older file is named `<thread segment>-<uuid>.<ext>`.
-    const attachmentDenied = yield* clientAccessDenied(url, undefined, ({ readModel, scope }) =>
+    const attachmentDenied = yield* clientAccessDenied(url, corsHeaders, ({ readModel, scope }) =>
       Option.isSome(managedBlob)
         ? mayUseThread(managedBlob.value.ownerThreadId)({ readModel, scope, worktreesDir: "" })
         : readModel.threads.some(
@@ -1929,14 +1935,14 @@ export const attachmentsEffectRouteLayer = HttpRouter.add(
       .stat(filePath)
       .pipe(Effect.catch(() => Effect.succeed(null)));
     if (!fileInfo || fileInfo.type !== "File") {
-      return HttpServerResponse.text("Not Found", { status: 404 });
+      return HttpServerResponse.text("Not Found", { status: 404, headers: corsHeaders });
     }
     if (
       Option.isSome(managedBlob) &&
       managedBlob.value.sizeBytes !== null &&
       Number(fileInfo.size) !== managedBlob.value.sizeBytes
     ) {
-      return HttpServerResponse.text("Not Found", { status: 404 });
+      return HttpServerResponse.text("Not Found", { status: 404, headers: corsHeaders });
     }
 
     // Mirror local-image serving instead of using HttpServerResponse.file; the Effect
@@ -1948,7 +1954,10 @@ export const attachmentsEffectRouteLayer = HttpRouter.add(
       // Attachment access is session/token gated and attachments are mutable
       // lifecycle resources: deletion or session revocation must take effect on
       // the next request, including when a shared proxy is present.
-      headers: attachmentSecurityHeaders(filePath),
+      headers: {
+        ...attachmentSecurityHeaders(filePath),
+        ...corsHeaders,
+      },
     });
   }).pipe(Effect.catchTag("AuthError", (error) => Effect.succeed(authErrorResponse(error)))),
 );

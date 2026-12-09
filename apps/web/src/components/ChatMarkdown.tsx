@@ -71,6 +71,7 @@ import { useStableValue } from "../hooks/useStableValue";
 import { useThrottledStreamingValue } from "../hooks/useThrottledStreamingValue";
 import { openWorkspaceFileReference, useWorkspaceFileOpener } from "../lib/workspaceFileOpener";
 import { useQuery } from "@tanstack/react-query";
+import { LOCAL_HOST_ID } from "@saint/shared/hostId";
 import { useHostId } from "~/hosts/hostScope";
 import { projectResolveWorkspaceFileReferenceQueryOptions } from "../lib/projectReactQuery";
 import {
@@ -80,6 +81,8 @@ import {
   rewriteMarkdownFileUriHref,
 } from "../markdown-links";
 import type { ExpandedImagePreview } from "./chat/ExpandedImagePreview";
+import { isMermaidLanguage } from "~/lib/mermaid";
+import { MermaidDiagram } from "./MermaidDiagram";
 import { GeneratedMarkdownImage } from "./chat/GeneratedMarkdownImage";
 import { TerminalContextInlineChip } from "./chat/TerminalContextInlineChip";
 import type { ParsedTerminalContextEntry } from "../lib/terminalContext";
@@ -990,9 +993,11 @@ function OpenableFileChip(props: {
   label?: ReactNode;
   href?: string;
 }) {
+  const hostId = useHostId();
+  const isRemoteHost = hostId !== LOCAL_HOST_ID;
   const opener = useWorkspaceFileOpener();
   const chipPath = props.targetPath.replace(MARKDOWN_LINK_POSITION_SUFFIX_PATTERN, "");
-  const revealPath = isLocalAbsolutePath(chipPath) ? chipPath : undefined;
+  const revealPath = !isRemoteHost && isLocalAbsolutePath(chipPath) ? chipPath : undefined;
   return (
     <InlineMentionChip
       path={chipPath}
@@ -1001,8 +1006,8 @@ function OpenableFileChip(props: {
       onActivate={(event) => {
         event.preventDefault();
         event.stopPropagation();
-        const forceExternalEditor = event.metaKey || event.ctrlKey;
-        openWorkspaceFileReference(forceExternalEditor ? null : opener, props.targetPath);
+        const forceExternalEditor = !isRemoteHost && (event.metaKey || event.ctrlKey);
+        openWorkspaceFileReference(forceExternalEditor ? null : opener, props.targetPath, hostId);
       }}
       onContextMenu={(event) => {
         event.preventDefault();
@@ -1500,27 +1505,42 @@ const MARKDOWN_COMPONENTS: Components = {
       </pre>
     );
 
+    const highlightedCode =
+      code.length > MAX_SYNTAX_HIGHLIGHT_INPUT_CHARS ? (
+        highlightedFallback
+      ) : (
+        <CodeHighlightErrorBoundary fallback={highlightedFallback}>
+          <Suspense fallback={highlightedFallback}>
+            <SuspenseShikiCodeBlock
+              language={fence.language}
+              code={code}
+              themeName={diffThemeName}
+              isStreaming={isStreaming}
+              sourceOffset={sourceOffset}
+            />
+          </Suspense>
+        </CodeHighlightErrorBoundary>
+      );
+
+    if (isMermaidLanguage(fence.language)) {
+      return (
+        <MermaidDiagram
+          variant="block"
+          code={code}
+          isStreaming={isStreaming}
+          direction={usesAutomaticBlockDirection ? "ltr" : undefined}
+          codeFallback={highlightedCode}
+        />
+      );
+    }
+
     return (
       <MarkdownCodeBlock
         code={code}
         fence={fence}
         direction={usesAutomaticBlockDirection ? "ltr" : undefined}
       >
-        {code.length > MAX_SYNTAX_HIGHLIGHT_INPUT_CHARS ? (
-          highlightedFallback
-        ) : (
-          <CodeHighlightErrorBoundary fallback={highlightedFallback}>
-            <Suspense fallback={highlightedFallback}>
-              <SuspenseShikiCodeBlock
-                language={fence.language}
-                code={code}
-                themeName={diffThemeName}
-                isStreaming={isStreaming}
-                sourceOffset={sourceOffset}
-              />
-            </Suspense>
-          </CodeHighlightErrorBoundary>
-        )}
+        {highlightedCode}
       </MarkdownCodeBlock>
     );
   },

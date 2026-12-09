@@ -574,6 +574,10 @@ export function createTauriDesktopBridge(
     notifications: {
       isSupported: () => adapter.invoke("desktop_notifications_is_supported"),
       show: (input) => adapter.invoke("desktop_notifications_show", { input }),
+      setBadgeCount: (count) =>
+        adapter.invoke("desktop_notifications_set_badge_count", {
+          count: Math.max(0, Math.floor(count)),
+        }),
     },
     appSnap: {
       captureCurrentApp: async (requestId) =>
@@ -707,11 +711,20 @@ interface NativeDragFile {
   readonly isDirectory: boolean;
 }
 
+interface NativeDroppedDirectoryEntry {
+  readonly path: string;
+  readonly name: string;
+  readonly isDirectory: boolean;
+  readonly isFile: boolean;
+}
+
 interface NativeDragPayload {
   readonly type: "enter" | "over" | "drop" | "leave";
   readonly files?: readonly NativeDragFile[];
   readonly x?: number;
   readonly y?: number;
+  /** True only when coordinates come from a physical-pixel backend (Windows WebView2). */
+  readonly physicalCoords?: boolean;
 }
 
 const DROP_MIME_BY_EXTENSION: Record<string, string> = {
@@ -727,30 +740,135 @@ const DROP_MIME_BY_EXTENSION: Record<string, string> = {
   json: "application/json",
 };
 
-function droppedFile(entry: NativeDragFile, bytes: BlobPart[]): File {
+function decodeBase64ToBytes(base64: string): Uint8Array<ArrayBuffer> {
+  const binary = atob(base64);
+  const bytes = new Uint8Array(new ArrayBuffer(binary.length));
+  for (let index = 0; index < binary.length; index += 1) {
+    bytes[index] = binary.charCodeAt(index);
+  }
+  return bytes;
+}
+
+function droppedFile(
+  entry: NativeDragFile,
+  bytes: BlobPart[],
+  options?: { readonly readError?: string | undefined },
+): File {
   const name = entry.path.split(/[\\/]/).pop() || entry.path;
   const extension = name.includes(".") ? (name.split(".").pop() ?? "").toLowerCase() : "";
   const type = entry.isDirectory ? "" : (DROP_MIME_BY_EXTENSION[extension] ?? "");
   const file = new File(bytes, name, { type });
   // The bridge's getPathForFile reads this, as Electron's File.path did.
   Object.defineProperty(file, "path", { value: entry.path });
+  if (entry.isDirectory) {
+    Object.defineProperty(file, "__saintDropIsDirectory", { value: true });
+  }
+  if (options?.readError) {
+    Object.defineProperty(file, "__saintDropReadError", { value: options.readError });
+  }
   return file;
 }
 
-function dragDataTransfer(entries: readonly NativeDragFile[], files: readonly File[]) {
+function createSyntheticFileSystemEntry(
+  adapter: TauriRuntimeAdapter,
+  entry: { readonly path: string; readonly name: string; readonly isDirectory: boolean },
+  preloadedFile?: File,
+) {
+  if (entry.isDirectory) {
+    return {
+      isDirectory: true,
+      isFile: false,
+      name: entry.name,
+      createReader: () => {
+        let exhausted = false;
+        return {
+          readEntries: (success: (entries: unknown[]) => void, error?: (err: unknown) => void) => {
+            if (exhausted) {
+              success([]);
+              return;
+            }
+            exhausted = true;
+            void adapter
+              .invoke<NativeDroppedDirectoryEntry[]>("desktop_list_dropped_directory", {
+                path: entry.path,
+              })
+              .then((children) => {
+                success(
+                  (Array.isArray(children) ? children : []).map((child) =>
+                    createSyntheticFileSystemEntry(adapter, {
+                      path: child.path,
+                      name: child.name,
+                      isDirectory: child.isDirectory,
+                    }),
+                  ),
+                );
+              })
+              .catch((err: unknown) => {
+                error?.(err instanceof Error ? err : new Error(String(err)));
+              });
+          },
+        };
+      },
+    };
+  }
+  return {
+    isDirectory: false,
+    isFile: true,
+    name: entry.name,
+    file: (success: (file: File) => void, error?: (err: unknown) => void) => {
+      if (preloadedFile) {
+        const readError = (preloadedFile as File & { __saintDropReadError?: string })
+          .__saintDropReadError;
+        if (readError) {
+          error?.(new Error(readError));
+          return;
+        }
+        success(preloadedFile);
+        return;
+      }
+      void adapter
+        .invoke<string>("desktop_read_dropped_file", { path: entry.path })
+        .then((base64) => {
+          success(
+            droppedFile({ path: entry.path, isDirectory: false }, [decodeBase64ToBytes(base64)]),
+          );
+        })
+        .catch((err: unknown) => {
+          error?.(err instanceof Error ? err : new Error(String(err)));
+        });
+    },
+  };
+}
+
+function dragDataTransfer(
+  adapter: TauriRuntimeAdapter,
+  entries: readonly NativeDragFile[],
+  files: readonly File[],
+  isDropEvent: boolean,
+) {
   return {
     types: ["Files"],
     files,
-    items: files.map((file, index) => ({
-      kind: "file",
-      type: file.type,
-      getAsFile: () => file,
-      webkitGetAsEntry: () => ({
-        isDirectory: entries[index]?.isDirectory === true,
-        isFile: entries[index]?.isDirectory !== true,
-        name: file.name,
-      }),
-    })),
+    items: files.map((file, index) => {
+      const entry = entries[index];
+      return {
+        kind: "file",
+        type: file.type,
+        getAsFile: () => file,
+        webkitGetAsEntry: () =>
+          entry
+            ? createSyntheticFileSystemEntry(
+                adapter,
+                { path: entry.path, name: file.name, isDirectory: entry.isDirectory },
+                isDropEvent && !entry.isDirectory ? file : undefined,
+              )
+            : {
+                isDirectory: false,
+                isFile: true,
+                name: file.name,
+              },
+      };
+    }),
     dropEffect: "none",
     effectAllowed: "all",
     getData: () => "",
@@ -770,7 +888,9 @@ export function installNativeFileDragReplay(adapter: TauriRuntimeAdapter): void 
   let target: Element | null = null;
 
   const pointAt = (payload: NativeDragPayload) => {
-    const ratio = window.devicePixelRatio || 1;
+    // Only Windows WebView2 delivers physical pixels; macOS WKWebView and Linux WebKitGTK
+    // already emit logical coordinates in CSS pixels.
+    const ratio = payload.physicalCoords ? window.devicePixelRatio || 1 : 1;
     const clientX = (payload.x ?? 0) / ratio;
     const clientY = (payload.y ?? 0) / ratio;
     return { clientX, clientY, element: document.elementFromPoint(clientX, clientY) };
@@ -781,10 +901,13 @@ export function installNativeFileDragReplay(adapter: TauriRuntimeAdapter): void 
     files: readonly File[],
     point: { clientX: number; clientY: number },
     relatedTarget: Element | null = null,
+    isDropEvent = false,
   ): void => {
     if (!element) return;
     const event = new MouseEvent(type, { bubbles: true, cancelable: true, ...point });
-    Object.defineProperty(event, "dataTransfer", { value: dragDataTransfer(entries, files) });
+    Object.defineProperty(event, "dataTransfer", {
+      value: dragDataTransfer(adapter, entries, files, isDropEvent),
+    });
     Object.defineProperty(event, "relatedTarget", { value: relatedTarget });
     element.dispatchEvent(event);
   };
@@ -812,15 +935,19 @@ export function installNativeFileDragReplay(adapter: TauriRuntimeAdapter): void 
             const base64 = await adapter.invoke<string>("desktop_read_dropped_file", {
               path: entry.path,
             });
-            const bytes = Uint8Array.from(atob(base64), (char) => char.charCodeAt(0));
-            return droppedFile(entry, [bytes]);
-          } catch {
-            // Large files exceed the inline IPC cap; keep path metadata intact without OOM.
-            return droppedFile(entry, []);
+            return droppedFile(entry, [decodeBase64ToBytes(base64)]);
+          } catch (error: unknown) {
+            // Keep path metadata intact for path-mention flows, while marking the read error
+            // so upload handlers report it instead of silently writing a 0-byte file.
+            const readError =
+              error instanceof Error
+                ? error.message
+                : String(error || "Could not read dropped file.");
+            return droppedFile(entry, [], { readError });
           }
         }),
       )
-        .then((files) => fire(dropTarget, "drop", files, point))
+        .then((files) => fire(dropTarget, "drop", files, point, null, true))
         .catch((error: unknown) => console.error("[saint] file drop failed", error));
       return;
     }

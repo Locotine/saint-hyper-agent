@@ -1,5 +1,52 @@
 # Changelog
 
+## 1.3.8 — 2026-12-09
+
+**Mermaid diagram previews across local and remote files, cross-OS app icon notification badges, macOS Dock running indicator and borderless icon refresh, and comprehensive macOS & Windows Remote Host fixes.**
+
+### Added
+
+- **Mermaid diagram preview for local and remote files (`packages/shared/src/localPreviewFiles.ts`, `apps/web/src/lib/mermaid.ts`, `MermaidDiagram.tsx`, `WorkspaceFilePreview.tsx`, `ChatMarkdown.tsx`)**: standalone `.mmd` and `.mermaid` files open in rendered Preview mode by default on both local and remote SSH hosts (with `Source ↔ Preview` toggle, zoom `25%–300%`, Ctrl/Cmd+Wheel zoom, drag-to-pan, `.svg` export, copy source, and live edit-buffer updates). Fenced ` ```mermaid ` and ` ```mmd ` blocks inside Markdown files and chat transcripts render via lazy-loaded `mermaid@12.4.1` with strict DOM SVG sanitization and syntax-error source fallbacks.
+- **Cross-OS app icon notification badges (`apps/desktop-rust/src/badge.rs`, `preloadBridge.ts`, `packages/contracts/src/ipc.ts`, `apps/web/src/notifications/appBadge.ts`, `taskCompletion.tsx`)**: completed and attention-needed threads (local and remote SSH hosts) update the OS app icon badge on macOS (Dock badge label `1–99+`), Windows (32×32 RGBA taskbar overlay icon), Linux (Unity/launcher count + composited window icon fallback), and web/PWA (`navigator.setAppBadge`), clearing automatically as each thread is viewed in a focused window.
+
+### Changed
+
+- **Borderless scaled app icons (`apps/desktop-rust/icons/*`, `assets/prod/*`, `apps/web/public/favicon*`)**: removed the outer black square frame from the Saint app logo and scaled the inner metallic shield+crown tile to native proportions (824×824 Apple HIG squircle on transparent 1024×1024 canvas for `icon.icns`; 984×984 transparent squircle for `icon.ico`, Linux PNGs, and web favicons).
+- **macOS Dock running indicator & hide-to-Dock lifecycle (`apps/desktop-rust/Info.plist`, `apps/desktop-rust/src/lib.rs`)**: explicitly sets `LSUIElement=false`, `LSBackgroundOnly=false`, `ActivationPolicy::Regular`, and `set_dock_visibility(true)` so macOS always renders the native running dot underneath Saint's Dock icon; closing the window (`×` / `Cmd+W`) on macOS hides to the Dock keeping threads and badges alive (`RunEvent::Reopen` restores on Dock click), while `Cmd+Q` / Quit runs the graceful quit confirmation.
+
+### Fixed
+
+- **macOS & Windows Remote SSH Host parity (`apps/desktop-rust/src/lib.rs`, `remote_ssh.rs`, `remote_ssh_scripts.rs`, `preloadBridge.ts`, `apps/server/src/http.ts`, `localServerMonitor.ts`, `WorkspaceFileSystem.ts`, `workspaceEntries.ts`, `NodePTY.ts`, `apps/web`)**: fixed OS drag-and-drop & recursive folder uploads on macOS/Windows (`disable_drag_drop_handler()` + `webkitGetAsEntry`), macOS WKWebView `on_download` + async `revokeObjectURL` + native remote Save dialog, Windows NTFS download filename sanitization, macOS SSH `ControlPath` 86-byte socket limit with `/tmp` fallback and login-shell `PATH`, Windows `System32\OpenSSH\ssh.exe` resolution + `icacls` key permissions, `~/.ssh/config` `Include`/tabs/`Host=`, macOS `Info.plist` ATS `NSAllowsLocalNetworking`, Windows `localServerMonitor` (`netstat`/`wmic`), symlink directory browsing, NFC/NFD + `noClobber` upload handling, HTTP CORS preflight/download headers, and Windows remote path handling in `RemoteFolderPickerDialog`.
+
+## 1.3.7 — 2026-12-08
+
+**Native video previews in Explorer, resilient remote SSH browser forwarding, remote Explorer media parity, and automation/composer fixes.**
+
+### Added
+
+- **Native video preview (`.mp4`, `.webm`, `.mov`, `.m4v`, `.mkv`, `.ogv`)** in Explorer via `LocalVideoPreview` with HTTP `206 Partial Content` / `416 Range` streaming in `/api/local-image`.
+- **Linux `ss` + `/proc/<pid>/cwd` fallback** in `localServerMonitor` when `lsof` is absent on minimal remote hosts.
+
+### Fixed
+
+- **Remote SSH Browser panel & link forwarding**: IPv4 `127.0.0.1` then IPv6 `[::1]` with dedicated-tunnel fallback when the shared ControlMaster rejects `-O forward`; automatic forwarding of loopback URLs clicked in chat, markdown, chips, sidechats, or remote terminals.
+- **Remote Explorer media previews & local parity**: client-scoped preview grants for `/tmp`, scratch workspaces, Codex images, and enclosing git roots; hid local-only Open-in-editor and added Download actions on remote previews.
+- **Automation runs, multiline composer, and error diagnostics**: failed threadless automation runs stay inline without redirecting Home; multiline composer re-measures cleanly on thread switch; surfaced actionable `SQLITE_FULL`/`ENOSPC`/busy diagnostics and ACP stderr tails.
+
+## 1.3.6 — 2026-12-08
+
+**Per-agent model selection in Flows, direct task delete actions, Void/Home thread restore, and macOS header dragging.**
+
+### Added
+
+- **Per-agent model selection in Flows** with two-way YAML sync and model labels on Flow Canvas and Run Inspector.
+- **Direct task delete buttons** on `TaskListItem` rows and `TaskCard` headers in Tasks and Inbox.
+
+### Fixed
+
+- **Void/Home rail navigation** preserves active threads instead of resetting to an empty chat when returning from Flows, Tasks, or Settings.
+- **macOS Tauri window dragging** in empty `.drag-region` header space after `Cmd+Tab` focus switches via `desktop_window_start_dragging`.
+
 ## 1.3.5 — 2026-12-07
 
 **Archive asks before it hides a thread, inactive threads older than 7 days can be cleaned up on demand, and archived local and remote threads clearly show their project and host under Settings → Archived.**

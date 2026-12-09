@@ -13,6 +13,7 @@ const mocks = vi.hoisted(() => ({
   upload: vi.fn(),
   toast: vi.fn(),
   invalidate: vi.fn(() => Promise.resolve()),
+  createEntry: vi.fn(() => Promise.resolve({ relativePath: "docs/empty" })),
 }));
 
 vi.mock("react", async (importOriginal) => ({
@@ -21,6 +22,9 @@ vi.mock("react", async (importOriginal) => ({
 }));
 vi.mock("@tanstack/react-query", () => ({
   useQueryClient: () => ({ invalidateQueries: mocks.invalidate }),
+}));
+vi.mock("~/hosts/hostScope", () => ({
+  apiFor: () => ({ projects: { createEntry: mocks.createEntry } }),
 }));
 vi.mock("~/lib/workspaceUpload", () => ({ uploadFilesToWorkspace: mocks.upload }));
 vi.mock("../ui/toast", () => ({ toastManager: { add: mocks.toast } }));
@@ -125,6 +129,67 @@ describe("useExplorerFileDrop", () => {
 
   it("has no handlers without a workspace", () => {
     expect(useExplorerFileDrop(null, vi.fn(), LOCAL_HOST_ID).handlers).toEqual({});
+  });
+
+  it("uploads nested folder trees recursively and creates empty dropped folders", async () => {
+    const hostId = sshHostId("a1b2c3d4");
+    const nestedFile = new File(["body"], "a.ts", { type: "text/plain" });
+    mocks.upload.mockResolvedValue({ uploaded: ["docs/pkg/sub/a.ts"], failures: [] });
+
+    const dirEntry = (name: string, children: unknown[]) => ({
+      isDirectory: true,
+      isFile: false,
+      name,
+      createReader: () => {
+        let done = false;
+        return {
+          readEntries: (cb: (entries: unknown[]) => void) => {
+            if (done) {
+              cb([]);
+              return;
+            }
+            done = true;
+            cb(children);
+          },
+        };
+      },
+    });
+    const fileEntry = (name: string, file: File) => ({
+      isDirectory: false,
+      isFile: true,
+      name,
+      file: (cb: (f: File) => void) => cb(file),
+    });
+
+    const folderRoot = dirEntry("pkg", [
+      dirEntry("sub", [fileEntry("a.ts", nestedFile)]),
+      dirEntry("empty", []),
+    ]);
+
+    const { handlers } = useExplorerFileDrop("/repo", vi.fn(), hostId);
+    const event = dropEvent(["Files"], {}, []);
+    (event.dataTransfer as unknown as { items: unknown[] }).items = [
+      { kind: "file", webkitGetAsEntry: () => folderRoot },
+    ];
+
+    handlers.onDrop!(event);
+    await vi.waitFor(() => expect(mocks.toast).toHaveBeenCalled());
+
+    expect(mocks.createEntry).toHaveBeenCalledWith({
+      cwd: "/repo",
+      relativePath: "docs/pkg/empty",
+      kind: "directory",
+    });
+    expect(mocks.upload).toHaveBeenCalledWith({
+      cwd: "/repo",
+      directory: "docs",
+      files: [nestedFile],
+      entries: [{ file: nestedFile, directory: "docs/pkg/sub" }],
+      hostId,
+    });
+    expect(mocks.toast).toHaveBeenCalledWith(
+      expect.objectContaining({ type: "success", title: "Uploaded 2 items to docs/" }),
+    );
   });
 });
 

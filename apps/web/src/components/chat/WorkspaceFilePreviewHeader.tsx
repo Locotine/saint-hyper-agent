@@ -45,7 +45,7 @@ import {
 interface WorkspaceFilePreviewHeaderProps {
   workspaceRoot: string | null;
   filePath: string;
-  /** Markdown and HTML files get an inline Source/Preview segmented switcher. */
+  /** Markdown, HTML, and Mermaid files get an inline Source/Preview segmented switcher. */
   isMarkdown: boolean;
   /** True while the rendered preview is shown; false for the source view. */
   markdownPreviewEnabled: boolean;

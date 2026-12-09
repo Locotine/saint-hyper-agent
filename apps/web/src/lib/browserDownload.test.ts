@@ -50,6 +50,7 @@ describe("browserDownload", () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     Object.defineProperty(globalThis, "document", {
       configurable: true,
       value: originalDocument,
@@ -59,7 +60,8 @@ describe("browserDownload", () => {
     URL.revokeObjectURL = originalRevokeObjectUrl;
   });
 
-  it("falls back to the caller filename when Content-Disposition is absent", async () => {
+  it("falls back to the caller filename when Content-Disposition is absent and defers blob revocation", async () => {
+    vi.useFakeTimers();
     globalThis.fetch = vi.fn(() => Promise.resolve(new Response("<svg />", { status: 200 })));
 
     await downloadUrlAsBlob({
@@ -76,6 +78,9 @@ describe("browserDownload", () => {
     expect(appended).toEqual([link]);
     expect(click).toHaveBeenCalledTimes(1);
     expect(link.remove).toHaveBeenCalledTimes(1);
+    // Deferred so macOS WKWebView / Safari can start reading the blob URL asynchronously.
+    expect(URL.revokeObjectURL).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(60_000);
     expect(URL.revokeObjectURL).toHaveBeenCalledWith("blob:download");
   });
 

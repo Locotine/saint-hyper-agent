@@ -7,6 +7,7 @@
 import { useState } from "react";
 import { LOCAL_HOST_ID } from "@saint/shared/hostId";
 
+import { useRemoteHostAlias } from "~/hooks/useRemoteSshState";
 import { useHostId } from "~/hosts/hostScope";
 import { DownloadIcon, Loader2Icon, ServerIcon, TriangleAlertIcon } from "~/lib/icons";
 import { buildLocalImageUrlOrNull, localImageFileName } from "~/lib/localImageUrls";
@@ -27,6 +28,7 @@ export function LocalVideoPreview(props: {
   onPreviewError?: (() => void) | undefined;
 }) {
   const hostId = useHostId();
+  const hostAlias = useRemoteHostAlias(hostId);
   // Subscribe to host connection changes so offline remote videos load automatically on reconnect.
   const hostExplicitUrl = useHostExplicitUrl(hostId);
   const rawPreviewUrl = buildLocalImageUrlOrNull({
@@ -79,6 +81,12 @@ export function LocalVideoPreview(props: {
     downloadUrl,
     downloadName,
     errorTitle: "Could not download video",
+    remoteWorkspaceTarget: {
+      hostId,
+      hostAlias,
+      cwd: props.cwd,
+      relativePath: props.src,
+    },
   });
 
   if (load.status === "offline") {

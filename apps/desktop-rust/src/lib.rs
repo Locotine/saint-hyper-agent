@@ -5,6 +5,7 @@
 
 mod appsnap;
 mod backend;
+mod badge;
 mod browser;
 mod cua_host;
 mod electron_storage;
@@ -591,9 +592,47 @@ async fn desktop_context_menu(
     Ok(selected)
 }
 
-// Paths of the OS drag in progress: the page may read only these files.
+// Paths of the OS drag in progress: the page may read only these files (or entries inside dropped folders).
 static DROPPED_PATHS: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
 
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DroppedDirectoryEntry {
+    path: String,
+    name: String,
+    is_directory: bool,
+    is_file: bool,
+}
+
+fn resolve_dropped_path(candidate: &std::path::Path) -> Result<PathBuf, String> {
+    let roots = DROPPED_PATHS
+        .lock()
+        .map(|guard| guard.clone())
+        .unwrap_or_default();
+    resolve_dropped_path_against(candidate, &roots)
+}
+
+fn resolve_dropped_path_against(
+    candidate: &std::path::Path,
+    roots: &[PathBuf],
+) -> Result<PathBuf, String> {
+    let canonical_candidate =
+        std::fs::canonicalize(candidate).map_err(|_| "not a dropped file".to_string())?;
+    for root in roots {
+        let Ok(canonical_root) = std::fs::canonicalize(root) else {
+            continue;
+        };
+        if canonical_candidate == canonical_root {
+            return Ok(canonical_candidate);
+        }
+        if canonical_root.is_dir() && canonical_candidate.starts_with(&canonical_root) {
+            return Ok(canonical_candidate);
+        }
+    }
+    Err("not a dropped file".into())
+}
+
+#[cfg(any(target_os = "linux", test))]
 fn forward_file_drag(app: &tauri::AppHandle, drag: &tauri::DragDropEvent) {
     let describe = |paths: &[PathBuf]| -> Vec<serde_json::Value> {
         paths
@@ -601,21 +640,45 @@ fn forward_file_drag(app: &tauri::AppHandle, drag: &tauri::DragDropEvent) {
             .map(|p| serde_json::json!({ "path": p.to_string_lossy(), "isDirectory": p.is_dir() }))
             .collect()
     };
+    let physical_coords = cfg!(target_os = "windows");
     let payload = match drag {
         tauri::DragDropEvent::Enter { paths, position } => {
+            if paths.is_empty() {
+                return;
+            }
             if let Ok(mut guard) = DROPPED_PATHS.lock() {
                 *guard = paths.clone();
             }
-            serde_json::json!({ "type": "enter", "files": describe(paths), "x": position.x, "y": position.y })
+            serde_json::json!({
+                "type": "enter",
+                "files": describe(paths),
+                "x": position.x,
+                "y": position.y,
+                "physicalCoords": physical_coords,
+            })
         }
         tauri::DragDropEvent::Over { position } => {
-            serde_json::json!({ "type": "over", "x": position.x, "y": position.y })
+            serde_json::json!({
+                "type": "over",
+                "x": position.x,
+                "y": position.y,
+                "physicalCoords": physical_coords,
+            })
         }
         tauri::DragDropEvent::Drop { paths, position } => {
+            if paths.is_empty() {
+                return;
+            }
             if let Ok(mut guard) = DROPPED_PATHS.lock() {
                 *guard = paths.clone();
             }
-            serde_json::json!({ "type": "drop", "files": describe(paths), "x": position.x, "y": position.y })
+            serde_json::json!({
+                "type": "drop",
+                "files": describe(paths),
+                "x": position.x,
+                "y": position.y,
+                "physicalCoords": physical_coords,
+            })
         }
         tauri::DragDropEvent::Leave => serde_json::json!({ "type": "leave" }),
         _ => return,
@@ -623,23 +686,23 @@ fn forward_file_drag(app: &tauri::AppHandle, drag: &tauri::DragDropEvent) {
     emit_app_event(app, "desktop:file-drag", &payload);
 }
 
-// Bytes of one file from the last OS drop, base64; refuses any other path or oversized files.
+// Bytes of one file from the last OS drop (including inside a dropped folder), base64;
+// refuses any other path or oversized files.
 #[tauri::command]
 fn desktop_read_dropped_file(path: String) -> Result<String, String> {
     use base64::Engine as _;
-    let path = PathBuf::from(path);
-    let allowed = DROPPED_PATHS.lock().map(|g| g.contains(&path)).unwrap_or(false);
-    if !allowed {
-        return Err("not a dropped file".into());
+    let resolved = resolve_dropped_path(&PathBuf::from(path))?;
+    let metadata = std::fs::metadata(&resolved).map_err(|e| e.to_string())?;
+    if !metadata.is_file() {
+        return Err("dropped path is not a regular file".into());
     }
-    let metadata = std::fs::metadata(&path).map_err(|e| e.to_string())?;
     if metadata.len() > MAX_DROPPED_FILE_BYTES {
         return Err(format!(
             "dropped file exceeds maximum inline size ({} MB)",
             MAX_DROPPED_FILE_BYTES / (1024 * 1024)
         ));
     }
-    let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
+    let bytes = std::fs::read(&resolved).map_err(|e| e.to_string())?;
     if bytes.len() as u64 > MAX_DROPPED_FILE_BYTES {
         return Err(format!(
             "dropped file exceeds maximum inline size ({} MB)",
@@ -647,6 +710,75 @@ fn desktop_read_dropped_file(path: String) -> Result<String, String> {
         ));
     }
     Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
+}
+
+// Lists direct children of one directory from the last OS drop, refusing symlink escapes.
+#[tauri::command]
+fn desktop_list_dropped_directory(path: String) -> Result<Vec<DroppedDirectoryEntry>, String> {
+    let resolved = resolve_dropped_path(&PathBuf::from(path))?;
+    if !resolved.is_dir() {
+        return Err("dropped path is not a directory".into());
+    }
+    let read_dir = std::fs::read_dir(&resolved).map_err(|e| e.to_string())?;
+    let mut entries = Vec::new();
+    for entry in read_dir {
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let entry_path = entry.path();
+        let Ok(canonical_child) = resolve_dropped_path(&entry_path) else {
+            continue;
+        };
+        let Ok(metadata) = std::fs::metadata(&canonical_child) else {
+            continue;
+        };
+        let is_directory = metadata.is_dir();
+        let is_file = metadata.is_file();
+        if !is_directory && !is_file {
+            continue;
+        }
+        entries.push(DroppedDirectoryEntry {
+            path: canonical_child.to_string_lossy().into_owned(),
+            name: entry.file_name().to_string_lossy().into_owned(),
+            is_directory,
+            is_file,
+        });
+    }
+    entries.sort_by(|left, right| left.name.cmp(&right.name));
+    Ok(entries)
+}
+
+/// Keeps webview `<a download>` saves inside the user's Downloads directory under a safe file name.
+/// Without an `on_download` handler, Wry on macOS cancels every `<a download>` navigation.
+pub(crate) fn sanitize_webview_download_destination(destination: &mut PathBuf) -> bool {
+    let Some(downloads_dir) = dirs::download_dir().or_else(dirs::home_dir) else {
+        return false;
+    };
+    let raw_name = destination
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let safe_name = crate::remote_ssh::sanitize_download_file_name_for_platform(
+        &raw_name,
+        cfg!(target_os = "windows"),
+    );
+    let safe_name = if safe_name.is_empty() {
+        "download".to_string()
+    } else {
+        safe_name
+    };
+    let (stem, ext) = match safe_name.rfind('.') {
+        Some(dot) if dot > 0 => (&safe_name[..dot], &safe_name[dot..]),
+        _ => (safe_name.as_str(), ""),
+    };
+    let mut candidate = downloads_dir.join(&safe_name);
+    let mut counter = 1u32;
+    while candidate.exists() && counter <= 999 {
+        candidate = downloads_dir.join(format!("{stem} ({counter}){ext}"));
+        counter += 1;
+    }
+    *destination = candidate;
+    true
 }
 
 const CLIPBOARD_IO_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1_500);
@@ -1189,6 +1321,75 @@ fn desktop_set_menu_shortcuts(
     install_app_menu(&app_handle, &resolved);
 }
 
+/// On macOS, clicking the red close button (or Cmd+W) hides the main window and
+/// keeps Saint running in the Dock (with the native running dot indicator) until
+/// the user explicitly quits with Cmd+Q / Dock Quit. Windows and Linux exit on close.
+fn should_hide_main_window_on_close(platform: &str, quit_allowed: bool) -> bool {
+    platform == "macos" && !quit_allowed
+}
+
+fn initiate_quit_confirmation(
+    window: &tauri::WebviewWindow,
+    app: &tauri::AppHandle,
+    state: &Arc<DesktopSharedState>,
+) {
+    let request_id = uuid::Uuid::new_v4().to_string();
+    if let Ok(mut guard) = state.pending_quit_request_id.lock() {
+        *guard = Some(request_id.clone());
+    }
+    if let Ok(mut guard) = state.awaiting_quit_ready_id.lock() {
+        *guard = Some(request_id.clone());
+    }
+    emit_window_event(
+        window.as_ref(),
+        "desktop:quit-confirmation-request",
+        &DesktopQuitConfirmationRequest {
+            request_id: request_id.clone(),
+            // The window is open, so the renderer shows its own dialog.
+            presentation: "in-app".to_string(),
+        },
+    );
+    let state_timeout = Arc::clone(state);
+    let app_timeout = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        // Only force-close if the renderer never acknowledged `Ready` within 3s.
+        let still_awaiting_ready = state_timeout
+            .awaiting_quit_ready_id
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .map(|id| id == request_id)
+            .unwrap_or(false);
+        if still_awaiting_ready {
+            if let Ok(mut guard) = state_timeout.awaiting_quit_ready_id.lock() {
+                if guard.as_deref() == Some(request_id.as_str()) {
+                    *guard = None;
+                }
+            }
+            if let Ok(mut guard) = state_timeout.pending_quit_request_id.lock() {
+                if guard.as_deref() == Some(request_id.as_str()) {
+                    *guard = None;
+                }
+            }
+            state_timeout.quit_allowed.store(true, Ordering::SeqCst);
+            if let Some(win) = app_timeout.get_webview_window("main") {
+                let _ = badge::apply_app_badge_count(&win, 0);
+                #[cfg(target_os = "macos")]
+                {
+                    app_timeout.exit(0);
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let _ = win.close();
+                }
+            } else {
+                app_timeout.exit(0);
+            }
+        }
+    });
+}
+
 #[tauri::command]
 fn desktop_quit_confirmation_response(
     app: tauri::AppHandle,
@@ -1249,7 +1450,15 @@ fn desktop_quit_confirmation_response(
     if allow_quit {
         state.quit_allowed.store(true, Ordering::SeqCst);
         if let Some(window) = app.get_webview_window("main") {
-            let _ = window.close();
+            let _ = badge::apply_app_badge_count(&window, 0);
+            #[cfg(target_os = "macos")]
+            {
+                app.exit(0);
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = window.close();
+            }
         } else {
             app.exit(0);
         }
@@ -1777,6 +1986,14 @@ fn desktop_notifications_show(
 }
 
 #[tauri::command]
+fn desktop_notifications_set_badge_count(app: tauri::AppHandle, count: u32) -> bool {
+    let Some(window) = app.get_webview_window("main") else {
+        return false;
+    };
+    badge::apply_app_badge_count(&window, count)
+}
+
+#[tauri::command]
 fn desktop_appsnap_capture_current_app(
     state: State<'_, Arc<DesktopSharedState>>,
     request_id: String,
@@ -2050,27 +2267,44 @@ async fn desktop_remote_ssh_download_files(
         });
     }
     let downloads = dirs::download_dir();
-    let destination = if let [(_, file_name)] = requests.as_slice() {
-        let mut dialog = app.dialog().file().set_file_name(file_name);
-        if let Some(dir) = downloads.as_ref() {
-            dialog = dialog.set_directory(dir);
-        }
-        match dialog.blocking_save_file().and_then(|f| f.into_path().ok()) {
-            Some(path) => DownloadDestination::File(path),
-            None => return Ok(canceled),
-        }
+    let app_for_dialog = app.clone();
+    let single_file_name = if let [(_, file_name)] = requests.as_slice() {
+        Some(crate::remote_ssh::sanitize_download_file_name_for_platform(
+            file_name,
+            cfg!(target_os = "windows"),
+        ))
     } else {
-        let mut dialog = app
-            .dialog()
-            .file()
-            .set_title(format!("Download {} files", requests.len()));
-        if let Some(dir) = downloads.as_ref() {
-            dialog = dialog.set_directory(dir);
+        None
+    };
+    let request_count = requests.len();
+    let destination = tokio::task::spawn_blocking(move || {
+        if let Some(file_name) = single_file_name {
+            let mut dialog = app_for_dialog.dialog().file().set_file_name(&file_name);
+            if let Some(dir) = downloads.as_ref() {
+                dialog = dialog.set_directory(dir);
+            }
+            dialog
+                .blocking_save_file()
+                .and_then(|f| f.into_path().ok())
+                .map(DownloadDestination::File)
+        } else {
+            let mut dialog = app_for_dialog
+                .dialog()
+                .file()
+                .set_title(format!("Download {request_count} files"));
+            if let Some(dir) = downloads.as_ref() {
+                dialog = dialog.set_directory(dir);
+            }
+            dialog
+                .blocking_pick_folder()
+                .and_then(|f| f.into_path().ok())
+                .map(DownloadDestination::Directory)
         }
-        match dialog.blocking_pick_folder().and_then(|f| f.into_path().ok()) {
-            Some(path) => DownloadDestination::Directory(path),
-            None => return Ok(canceled),
-        }
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    let Some(destination) = destination else {
+        return Ok(canceled);
     };
     Ok(crate::remote_ssh::RemoteSshManager::save_downloads(requests, destination).await)
 }
@@ -2494,6 +2728,14 @@ pub fn run() {
             }
         })
         .setup(move |app| {
+            // Ensure macOS registers Saint as a regular Dock application so the
+            // native running dot indicator appears under the Dock icon immediately.
+            #[cfg(target_os = "macos")]
+            {
+                let _ = app.set_activation_policy(tauri::ActivationPolicy::Regular);
+                let _ = app.set_dock_visibility(true);
+            }
+
             let state = Arc::clone(&shared_state);
             let app_handle = app.handle().clone();
 
@@ -2619,11 +2861,25 @@ pub fn run() {
                     .decorations(!state.custom_title_bar_active)
                     .visible(true)
                     .focused(true)
-                    // WebKitGTK gives the page no files for an OS drop, so the native handler takes
-                    // it and the bridge replays it as DOM drag events (see `forward_file_drag`).
                     // A drop WebKit still handles must not open the file in place of the app.
                     .on_navigation(|url| url.scheme() != "file")
+                    .on_download(|_webview, event| match event {
+                        tauri::webview::DownloadEvent::Requested { destination, .. } => {
+                            sanitize_webview_download_destination(destination)
+                        }
+                        _ => true,
+                    })
                     .initialization_script(&init_script);
+
+            // Only Linux (WebKitGTK) needs Tauri's native drag-drop handler because WebKitGTK
+            // omits `dataTransfer.files` on OS drops. On macOS (WKWebView) and Windows (WebView2),
+            // Tauri's native handler swallows internal HTML5 drag-and-drop (Explorer moves, tabs,
+            // thread drags), whereas disabling it restores both internal DnD and native OS file +
+            // folder (`webkitGetAsEntry`) drops at exact CSS coordinates with no IPC size limit.
+            #[cfg(not(target_os = "linux"))]
+            {
+                win_builder = win_builder.disable_drag_drop_handler();
+            }
 
             #[cfg(target_os = "macos")]
             {
@@ -2677,6 +2933,7 @@ pub fn run() {
                 }
             }
             let window = win_builder.build()?;
+            let _ = badge::apply_app_badge_count(&window, 0);
             #[cfg(target_os = "linux")]
             install_linux_web_process_recovery(&window, Arc::clone(&state));
             let initial_accelerators = state
@@ -2703,12 +2960,16 @@ pub fn run() {
             ));
             let last_normal_for_events = Arc::clone(&last_normal_bounds);
             // A webview window reports OS file drags as webview events, not window events.
-            let app_for_drag = app_handle.clone();
-            window.on_webview_event(move |event| {
-                if let tauri::WebviewEvent::DragDrop(drag) = event {
-                    forward_file_drag(&app_for_drag, drag);
-                }
-            });
+            // Only needed on Linux where WebKitGTK lacks native OS file drop payloads.
+            #[cfg(target_os = "linux")]
+            {
+                let app_for_drag = app_handle.clone();
+                window.on_webview_event(move |event| {
+                    if let tauri::WebviewEvent::DragDrop(drag) = event {
+                        forward_file_drag(&app_for_drag, drag);
+                    }
+                });
+            }
             window.on_window_event(move |event| {
                 if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                     if let Ok(mut guard) = state_for_window.active_context_menu.lock() {
@@ -2716,56 +2977,19 @@ pub fn run() {
                             let _ = tx.send(None);
                         }
                     }
-                    if !state_for_window.quit_allowed.load(Ordering::SeqCst) {
+                    if should_hide_main_window_on_close(
+                        std::env::consts::OS,
+                        state_for_window.quit_allowed.load(Ordering::SeqCst),
+                    ) {
                         api.prevent_close();
-                        let request_id = uuid::Uuid::new_v4().to_string();
-                        if let Ok(mut guard) = state_for_window.pending_quit_request_id.lock() {
-                            *guard = Some(request_id.clone());
-                        }
-                        if let Ok(mut guard) = state_for_window.awaiting_quit_ready_id.lock() {
-                            *guard = Some(request_id.clone());
-                        }
-                        emit_window_event(
-                            window_for_events.as_ref(),
-                            "desktop:quit-confirmation-request",
-                            &DesktopQuitConfirmationRequest {
-                                request_id: request_id.clone(),
-                                // The window is open, so the renderer shows its own dialog.
-                                presentation: "in-app".to_string(),
-                            },
+                        let _ = window_for_events.hide();
+                    } else if !state_for_window.quit_allowed.load(Ordering::SeqCst) {
+                        api.prevent_close();
+                        initiate_quit_confirmation(
+                            &window_for_events,
+                            &app_for_window,
+                            &state_for_window,
                         );
-                        let state_timeout = Arc::clone(&state_for_window);
-                        let app_timeout = app_for_window.clone();
-                        tauri::async_runtime::spawn(async move {
-                            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-                            // Only force-close if the renderer never acknowledged `Ready` within 3s.
-                            let still_awaiting_ready = state_timeout
-                                .awaiting_quit_ready_id
-                                .lock()
-                                .ok()
-                                .and_then(|g| g.clone())
-                                .map(|id| id == request_id)
-                                .unwrap_or(false);
-                            if still_awaiting_ready {
-                                if let Ok(mut guard) = state_timeout.awaiting_quit_ready_id.lock() {
-                                    if guard.as_deref() == Some(request_id.as_str()) {
-                                        *guard = None;
-                                    }
-                                }
-                                if let Ok(mut guard) = state_timeout.pending_quit_request_id.lock()
-                                {
-                                    if guard.as_deref() == Some(request_id.as_str()) {
-                                        *guard = None;
-                                    }
-                                }
-                                state_timeout.quit_allowed.store(true, Ordering::SeqCst);
-                                if let Some(win) = app_timeout.get_webview_window("main") {
-                                    let _ = win.close();
-                                } else {
-                                    app_timeout.exit(0);
-                                }
-                            }
-                        });
                     }
                 }
                 if matches!(event, tauri::WindowEvent::Resized(_) | tauri::WindowEvent::Moved(_)) {
@@ -2839,6 +3063,7 @@ pub fn run() {
             desktop_clipboard_write_image,
             desktop_clipboard_read_image_png,
             desktop_read_dropped_file,
+            desktop_list_dropped_directory,
             desktop_set_menu_shortcuts,
             desktop_quit_confirmation_response,
             desktop_open_external,
@@ -2864,6 +3089,7 @@ pub fn run() {
             desktop_update_install,
             desktop_notifications_is_supported,
             desktop_notifications_show,
+            desktop_notifications_set_badge_count,
             desktop_appsnap_capture_current_app,
             desktop_appsnap_cancel_capture,
             desktop_appsnap_get_state,
@@ -2924,16 +3150,51 @@ pub fn run() {
 
     let exit_teardown_ran = AtomicBool::new(false);
     app.run(move |app_handle, event| {
-        if matches!(
-            event,
-            tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit
-        ) && !exit_teardown_ran.swap(true, Ordering::SeqCst)
-        {
-            for window in app_handle.webview_windows().values() {
-                let _ = window.hide();
+        #[cfg(target_os = "macos")]
+        if let tauri::RunEvent::Reopen { .. } = event {
+            let _ = app_handle.set_activation_policy(tauri::ActivationPolicy::Regular);
+            if let Some(window) = app_handle.get_webview_window("main") {
+                let _ = window.unminimize();
+                let _ = window.show();
+                let _ = window.set_focus();
             }
-            cleanup_all_managed_resources(&state_for_exit);
-            tauri::async_runtime::block_on(state_for_exit.backend.stop_and_wait());
+            return;
+        }
+
+        match event {
+            tauri::RunEvent::ExitRequested { api, code, .. } => {
+                #[cfg(target_os = "macos")]
+                if code.is_none() && !state_for_exit.quit_allowed.load(Ordering::SeqCst) {
+                    if let Some(window) = app_handle.get_webview_window("main") {
+                        api.prevent_exit();
+                        let _ = window.unminimize();
+                        let _ = window.show();
+                        let _ = window.set_focus();
+                        initiate_quit_confirmation(&window, app_handle, &state_for_exit);
+                        return;
+                    }
+                }
+                let _ = (&api, code);
+                if !exit_teardown_ran.swap(true, Ordering::SeqCst) {
+                    for window in app_handle.webview_windows().values() {
+                        let _ = badge::apply_app_badge_count(window, 0);
+                        let _ = window.hide();
+                    }
+                    cleanup_all_managed_resources(&state_for_exit);
+                    tauri::async_runtime::block_on(state_for_exit.backend.stop_and_wait());
+                }
+            }
+            tauri::RunEvent::Exit => {
+                if !exit_teardown_ran.swap(true, Ordering::SeqCst) {
+                    for window in app_handle.webview_windows().values() {
+                        let _ = badge::apply_app_badge_count(window, 0);
+                        let _ = window.hide();
+                    }
+                    cleanup_all_managed_resources(&state_for_exit);
+                    tauri::async_runtime::block_on(state_for_exit.backend.stop_and_wait());
+                }
+            }
+            _ => {}
         }
     });
 }
@@ -3168,5 +3429,41 @@ mod event_bridge_tests {
         assert!(record_window_state_if_changed(&slot, maximized));
         assert!(!record_window_state_if_changed(&slot, maximized));
         assert!(record_window_state_if_changed(&slot, normal));
+    }
+
+    #[test]
+    fn resolve_dropped_path_allows_nested_folder_files_and_rejects_outside_paths() {
+        let base = std::env::temp_dir().join(format!("saint-drop-{}", uuid::Uuid::new_v4().simple()));
+        let dropped_dir = base.join("folder");
+        let nested_dir = dropped_dir.join("sub");
+        let outside_dir = base.join("outside");
+        std::fs::create_dir_all(&nested_dir).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        let nested_file = nested_dir.join("note.txt");
+        let outside_file = outside_dir.join("secret.txt");
+        std::fs::write(&nested_file, "ok").unwrap();
+        std::fs::write(&outside_file, "nope").unwrap();
+
+        let roots = vec![dropped_dir.clone()];
+        assert!(super::resolve_dropped_path_against(&nested_file, &roots).is_ok());
+        assert!(super::resolve_dropped_path_against(&nested_dir, &roots).is_ok());
+        assert!(super::resolve_dropped_path_against(&outside_file, &roots).is_err());
+
+        #[cfg(unix)]
+        {
+            let escape_link = dropped_dir.join("escape.txt");
+            std::os::unix::fs::symlink(&outside_file, &escape_link).unwrap();
+            assert!(super::resolve_dropped_path_against(&escape_link, &roots).is_err());
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn macos_close_hides_to_dock_until_explicit_quit() {
+        assert!(super::should_hide_main_window_on_close("macos", false));
+        assert!(!super::should_hide_main_window_on_close("macos", true));
+        assert!(!super::should_hide_main_window_on_close("windows", false));
+        assert!(!super::should_hide_main_window_on_close("linux", false));
     }
 }

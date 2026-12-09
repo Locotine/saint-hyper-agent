@@ -22,7 +22,7 @@ import { createContext, useContext } from "react";
 
 import { openInPreferredEditor } from "../editorPreferences";
 import { readLocalNativeApi } from "../nativeApi";
-import type { HostId } from "@saint/shared/hostId";
+import { LOCAL_HOST_ID, type HostId } from "@saint/shared/hostId";
 import { projectReadFileQueryOptions } from "./projectReactQuery";
 
 export interface WorkspaceFileOpener {
@@ -182,8 +182,16 @@ export function resolveDockFileOpenTarget(
  * reference isn't viewable in-app (path outside the workspace, no opener).
  * Pass a null opener to force the external editor (e.g. meta/ctrl-click).
  */
-export function openWorkspaceFileReference(opener: WorkspaceFileOpener | null, path: string): void {
+export function openWorkspaceFileReference(
+  opener: WorkspaceFileOpener | null,
+  path: string,
+  hostId: HostId = LOCAL_HOST_ID,
+): void {
   if (opener?.openFile(path)) {
+    return;
+  }
+  // Never pass a remote server's path to this computer's local editor.
+  if (hostId !== LOCAL_HOST_ID) {
     return;
   }
   const api = readLocalNativeApi();

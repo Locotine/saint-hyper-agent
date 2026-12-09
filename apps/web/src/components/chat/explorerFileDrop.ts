@@ -11,11 +11,213 @@ import { LOCAL_HOST_ID, type HostId } from "@saint/shared/hostId";
 import { type QueryClient, useQueryClient } from "@tanstack/react-query";
 import { type DragEvent as ReactDragEvent, useState } from "react";
 
+import { apiFor } from "~/hosts/hostScope";
 import { CHAT_FILE_REFERENCE_DRAG_TYPE } from "~/lib/chatReferences";
 import { projectQueryKeys } from "~/lib/projectReactQuery";
-import { uploadFilesToWorkspace } from "~/lib/workspaceUpload";
+import { uploadFilesToWorkspace, type WorkspaceUploadEntry } from "~/lib/workspaceUpload";
 import { toastManager } from "../ui/toast";
 import { explorerMovableEntries } from "./explorerSelection";
+
+const MAX_DROPPED_FOLDER_DEPTH = 32;
+const MAX_DROPPED_FOLDER_FILES = 5_000;
+
+interface DroppedFileSystemEntry {
+  readonly isDirectory: boolean;
+  readonly isFile: boolean;
+  readonly name: string;
+  readonly file?: (success: (file: File) => void, error?: (err: unknown) => void) => void;
+  readonly createReader?: () => {
+    readonly readEntries: (
+      success: (entries: readonly DroppedFileSystemEntry[]) => void,
+      error?: (err: unknown) => void,
+    ) => void;
+  };
+}
+
+export interface CollectedExplorerDrop {
+  readonly entries: WorkspaceUploadEntry[];
+  readonly emptyDirectories: string[];
+  readonly failures: Array<{ readonly name: string; readonly message: string }>;
+  readonly hasNestedFolders: boolean;
+}
+
+function joinRelativeDirectory(base: string | null, segment: string): string {
+  const cleanBase = base?.replace(/^\/+|\/+$/gu, "") ?? "";
+  const cleanSegment = segment.replace(/^\/+|\/+$/gu, "");
+  if (!cleanBase) return cleanSegment;
+  if (!cleanSegment) return cleanBase;
+  return `${cleanBase}/${cleanSegment}`;
+}
+
+function readAllDirectoryEntries(
+  directoryEntry: DroppedFileSystemEntry,
+): Promise<readonly DroppedFileSystemEntry[]> {
+  if (typeof directoryEntry.createReader !== "function") {
+    return Promise.reject(new Error("Folder reading is not supported in this browser."));
+  }
+  const reader = directoryEntry.createReader();
+  return new Promise((resolve, reject) => {
+    const collected: DroppedFileSystemEntry[] = [];
+    const readNextBatch = () => {
+      reader.readEntries(
+        (batch) => {
+          if (!batch || batch.length === 0) {
+            resolve(collected);
+            return;
+          }
+          collected.push(...batch);
+          readNextBatch();
+        },
+        (error) => reject(error instanceof Error ? error : new Error(String(error))),
+      );
+    };
+    readNextBatch();
+  });
+}
+
+function readEntryFile(fileEntry: DroppedFileSystemEntry): Promise<File> {
+  if (typeof fileEntry.file !== "function") {
+    return Promise.reject(new Error(`Could not read ${fileEntry.name}.`));
+  }
+  return new Promise((resolve, reject) => {
+    fileEntry.file!(
+      (file) => resolve(file),
+      (error) => reject(error instanceof Error ? error : new Error(String(error))),
+    );
+  });
+}
+
+interface CapturedDropSeed {
+  readonly rootEntries: readonly DroppedFileSystemEntry[];
+  readonly fallbackFiles: readonly File[];
+}
+
+/**
+ * Captures `dataTransfer.items` synchronously during the `drop` event tick before
+ * WKWebView/WebView2 clears the DataTransfer list.
+ */
+function captureDropSeed(dataTransfer: DataTransfer): CapturedDropSeed {
+  const fallbackFiles = Array.from(dataTransfer.files ?? []);
+  const rootEntries: DroppedFileSystemEntry[] = [];
+  const items = Array.from(dataTransfer.items ?? []);
+  for (const item of items) {
+    if (item.kind !== "file") continue;
+    const maybeGetEntry = (
+      item as DataTransferItem & { webkitGetAsEntry?: () => DroppedFileSystemEntry | null }
+    ).webkitGetAsEntry;
+    if (typeof maybeGetEntry !== "function") continue;
+    try {
+      const entry = maybeGetEntry.call(item);
+      if (entry && (entry.isDirectory || entry.isFile)) {
+        rootEntries.push(entry);
+      }
+    } catch {
+      continue;
+    }
+  }
+  return { rootEntries, fallbackFiles };
+}
+
+/**
+ * Expands dropped files and folders (recursively via `FileSystemEntry`) into
+ * flat per-file upload entries plus empty directories to create.
+ */
+export async function collectDroppedExplorerEntries(
+  seed: CapturedDropSeed,
+  baseDirectory: string | null,
+): Promise<CollectedExplorerDrop> {
+  const entries: WorkspaceUploadEntry[] = [];
+  const emptyDirectories: string[] = [];
+  const failures: Array<{ readonly name: string; readonly message: string }> = [];
+  let hasNestedFolders = false;
+
+  if (seed.rootEntries.length === 0 || !seed.rootEntries.some((entry) => entry.isDirectory)) {
+    return {
+      entries: seed.fallbackFiles.map((file) => ({ file, directory: baseDirectory })),
+      emptyDirectories,
+      failures,
+      hasNestedFolders: false,
+    };
+  }
+
+  hasNestedFolders = true;
+  let limitExceeded = false;
+
+  const walk = async (
+    entry: DroppedFileSystemEntry,
+    parentDirectory: string | null,
+    depth: number,
+  ): Promise<boolean> => {
+    if (limitExceeded) return false;
+    const safeName = entry.name.trim();
+    if (!safeName || safeName === "." || safeName === ".." || /[\\/\0]/.test(safeName)) {
+      failures.push({ name: entry.name || "entry", message: "Invalid entry name." });
+      return false;
+    }
+    if (entry.isFile) {
+      if (entries.length >= MAX_DROPPED_FOLDER_FILES) {
+        limitExceeded = true;
+        failures.push({
+          name: safeName,
+          message: `Folder upload limit exceeded (max ${MAX_DROPPED_FOLDER_FILES} files).`,
+        });
+        return false;
+      }
+      try {
+        const file = await readEntryFile(entry);
+        entries.push({ file, directory: parentDirectory });
+        return true;
+      } catch (error) {
+        failures.push({
+          name: safeName,
+          message: error instanceof Error ? error.message : String(error),
+        });
+        return false;
+      }
+    }
+    if (entry.isDirectory) {
+      if (depth >= MAX_DROPPED_FOLDER_DEPTH) {
+        failures.push({
+          name: safeName,
+          message: `Folder nesting exceeds maximum depth (${MAX_DROPPED_FOLDER_DEPTH}).`,
+        });
+        return false;
+      }
+      const nextDirectory = joinRelativeDirectory(parentDirectory, safeName);
+      let children: readonly DroppedFileSystemEntry[];
+      try {
+        children = await readAllDirectoryEntries(entry);
+      } catch (error) {
+        failures.push({
+          name: safeName,
+          message: error instanceof Error ? error.message : String(error),
+        });
+        return false;
+      }
+      if (children.length === 0) {
+        emptyDirectories.push(nextDirectory);
+        return true;
+      }
+      let createdAnyChild = false;
+      for (const child of children) {
+        if (await walk(child, nextDirectory, depth + 1)) {
+          createdAnyChild = true;
+        }
+      }
+      if (!createdAnyChild && !limitExceeded) {
+        emptyDirectories.push(nextDirectory);
+      }
+      return createdAnyChild;
+    }
+    return false;
+  };
+
+  for (const rootEntry of seed.rootEntries) {
+    await walk(rootEntry, baseDirectory, 0);
+  }
+
+  return { entries, emptyDirectories, failures, hasNestedFolders };
+}
 
 /**
  * Rows carry the folder a drop on them lands in: a folder row its own path, a
@@ -188,28 +390,74 @@ export function useExplorerFileDrop(
     event.stopPropagation();
     setDropDirectory(null);
     const directory = dropDirectoryAt(event) || null;
-    const files = Array.from(event.dataTransfer.files);
-    if (files.length === 0) return;
+    // Capture DataTransfer entries synchronously before WKWebView/WebView2 clears them.
+    const seed = captureDropSeed(event.dataTransfer);
+    if (seed.fallbackFiles.length === 0 && seed.rootEntries.length === 0) return;
     const target = directory ? `${directory}/` : "the workspace root";
-    void uploadFilesToWorkspace({ cwd: workspaceRoot, directory, files, hostId }).then((result) => {
-      void invalidateExplorerDirectories(queryClient, workspaceRoot, hostId);
-      if (result.uploaded.length > 0) {
+    void (async () => {
+      const collected = await collectDroppedExplorerEntries(seed, directory);
+      const createdDirectories: string[] = [];
+      const failures = [...collected.failures];
+      const api = collected.emptyDirectories.length > 0 ? apiFor(hostId) : undefined;
+      for (const relativePath of collected.emptyDirectories) {
+        if (!api) {
+          failures.push({ name: relativePath, message: "This host is not connected." });
+          continue;
+        }
+        try {
+          await api.projects.createEntry({
+            cwd: workspaceRoot,
+            relativePath,
+            kind: "directory",
+          });
+          createdDirectories.push(relativePath);
+        } catch (error) {
+          failures.push({
+            name: relativePath,
+            message: error instanceof Error ? error.message : String(error),
+          });
+        }
+      }
+      let uploaded: string[] = [];
+      if (collected.entries.length > 0) {
+        const files = collected.entries.map((entry) => entry.file);
+        const uploadResult = await uploadFilesToWorkspace(
+          collected.hasNestedFolders
+            ? {
+                cwd: workspaceRoot,
+                directory,
+                files,
+                entries: collected.entries,
+                hostId,
+              }
+            : { cwd: workspaceRoot, directory, files, hostId },
+        );
+        uploaded = uploadResult.uploaded;
+        failures.push(...uploadResult.failures);
+      }
+      const totalUploaded = uploaded.length + createdDirectories.length;
+      if (totalUploaded > 0 || failures.length > 0) {
+        void invalidateExplorerDirectories(queryClient, workspaceRoot, hostId);
+      }
+      if (totalUploaded > 0) {
+        const firstUploaded = uploaded[0] ?? createdDirectories[0]!;
+        const noun = collected.hasNestedFolders ? "items" : "files";
         toastManager.add({
           type: "success",
           title:
-            result.uploaded.length === 1
-              ? `Uploaded ${result.uploaded[0]}`
-              : `Uploaded ${result.uploaded.length} files to ${target}`,
+            totalUploaded === 1
+              ? `Uploaded ${firstUploaded}`
+              : `Uploaded ${totalUploaded} ${noun} to ${target}`,
         });
       }
-      for (const failure of result.failures) {
+      for (const failure of failures) {
         toastManager.add({
           type: "error",
           title: `Could not upload ${failure.name}`,
           description: failure.message,
         });
       }
-    });
+    })();
   };
 
   return {

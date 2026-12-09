@@ -514,7 +514,7 @@ export function ChatHeader({
     keybindings,
     availableEditors,
     openInTarget,
-    enabled: Boolean(activeProjectName),
+    enabled: Boolean(activeProjectName) && !hideOpenIn,
   });
 
   const isSplitPane = surfaceMode === "split";

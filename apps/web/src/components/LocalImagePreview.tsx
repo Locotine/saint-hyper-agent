@@ -9,7 +9,9 @@
 
 import { type ImgHTMLAttributes, type MouseEvent, useState, useSyncExternalStore } from "react";
 import { LOCAL_HOST_ID, type HostId } from "@saint/shared/hostId";
+import { isWorkspaceRelativePathSafe } from "@saint/shared/path";
 
+import { useRemoteHostAlias } from "~/hooks/useRemoteSshState";
 import { hostConnections } from "~/hosts/hostConnectionRegistry";
 import { useHostId } from "~/hosts/hostScope";
 
@@ -17,6 +19,7 @@ import { downloadUrlAsBlob } from "~/lib/browserDownload";
 import { DownloadIcon, Loader2Icon, ServerIcon, TriangleAlertIcon } from "~/lib/icons";
 import { buildLocalImageUrlOrNull, localImageFileName } from "~/lib/localImageUrls";
 import { cn } from "~/lib/utils";
+import { downloadWorkspaceFiles } from "~/lib/workspaceDownload";
 import { toastManager } from "./ui/toast";
 
 export function useHostExplicitUrl(hostId: HostId): string | null {
@@ -138,12 +141,42 @@ export function useLocalImageDownloadClick(input: {
   downloadName: string;
   errorTitle?: string | undefined;
   resolveDownloadUrl?: (() => Promise<string>) | undefined;
+  remoteWorkspaceTarget?:
+    | {
+        readonly hostId: HostId;
+        readonly hostAlias: string | null;
+        readonly cwd: string | null | undefined;
+        readonly relativePath: string;
+      }
+    | undefined;
 }) {
   return (event: MouseEvent<HTMLElement>) => {
     event.preventDefault();
     event.stopPropagation();
     void Promise.resolve()
       .then(async () => {
+        const remote = input.remoteWorkspaceTarget;
+        if (
+          remote &&
+          remote.hostId !== LOCAL_HOST_ID &&
+          remote.hostAlias &&
+          remote.cwd &&
+          isWorkspaceRelativePathSafe(remote.relativePath) &&
+          typeof window !== "undefined" &&
+          typeof window.desktopBridge?.remoteSsh?.downloadFiles === "function"
+        ) {
+          const result = await downloadWorkspaceFiles({
+            host: remote.hostAlias,
+            hostId: remote.hostId,
+            cwd: remote.cwd,
+            entries: [{ path: remote.relativePath, kind: "file" }],
+          });
+          const firstFailure = result?.failures[0];
+          if (firstFailure) {
+            throw new Error(firstFailure.message);
+          }
+          return;
+        }
         const url = input.resolveDownloadUrl ? await input.resolveDownloadUrl() : input.downloadUrl;
         if (!url) {
           throw new Error("This host is not connected.");
@@ -221,6 +254,8 @@ export function LocalImagePreview(props: {
   onPreviewReady?: (() => void) | undefined;
   onPreviewError?: (() => void) | undefined;
 }) {
+  const hostId = useHostId();
+  const hostAlias = useRemoteHostAlias(hostId);
   const { downloadUrl, downloadName, status, imgProps } = useLocalImagePreview({
     src: props.src,
     cwd: props.cwd,
@@ -229,7 +264,16 @@ export function LocalImagePreview(props: {
     onPreviewReady: props.onPreviewReady,
     onPreviewError: props.onPreviewError,
   });
-  const handleDownloadClick = useLocalImageDownloadClick({ downloadUrl, downloadName });
+  const handleDownloadClick = useLocalImageDownloadClick({
+    downloadUrl,
+    downloadName,
+    remoteWorkspaceTarget: {
+      hostId,
+      hostAlias,
+      cwd: props.cwd,
+      relativePath: props.src,
+    },
+  });
 
   if (status === "offline") {
     return <LocalImageOfflineCard className={props.className} />;

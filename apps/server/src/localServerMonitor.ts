@@ -44,6 +44,8 @@ export interface ParsedLsofListener {
 export interface LocalServerProcessInfo {
   readonly ppid: number;
   readonly commandLine: string;
+  /** Executable basename when reported separately from the listener table (e.g. Windows). */
+  readonly name?: string;
   /** Unredacted process-table text retained only for internal classification. */
   readonly rawCommandLine?: string;
 }
@@ -329,9 +331,9 @@ function tokenizeCommandLine(commandLine: string): string[] {
 }
 
 function commandTokenName(token: string): string {
-  return path
-    .basename(token)
-    .replace(/\.[cm]?js$/i, "")
+  return path.posix
+    .basename(token.replaceAll("\\", "/"))
+    .replace(/\.(?:[cm]?js|exe|cmd|bat|com)$/i, "")
     .toLowerCase();
 }
 
@@ -427,7 +429,8 @@ function isDevScriptName(scriptName: string): boolean {
 }
 
 function devScriptNameFromArgs(args: string): string | null {
-  const match = /\b(?:bun|npm|pnpm|yarn)\s+(?:run\s+)?([A-Za-z0-9:_-]+)\b/i.exec(args);
+  const match =
+    /\b(?:bun|npm|pnpm|yarn)(?:\.(?:exe|cmd|bat))?\s+(?:run\s+)?([A-Za-z0-9:_-]+)\b/i.exec(args);
   return match?.[1] ?? null;
 }
 
@@ -855,8 +858,8 @@ function toServerProcess(
   const ports = [...new Set(addresses.map((address) => address.port))].toSorted(
     (left, right) => left - right,
   );
-  const command = listeners[0]?.command ?? "unknown";
   const processInfo = processInfoByPid.get(pid);
+  const command = listeners[0]?.command || processInfo?.name || "unknown";
   const args = processInfo?.commandLine ?? command;
   const detectionArgs = processLineageCommandLines(pid, processInfoByPid) ?? args;
   const candidate = { command, args: detectionArgs, ports };
@@ -929,13 +932,150 @@ function groupListenersByPid(
   return grouped;
 }
 
+function resolveWindowsSystemBinary(relativePath: string): string {
+  const systemRoot = process.env.SystemRoot?.trim() || "C:\\Windows";
+  return path.win32.join(systemRoot, relativePath);
+}
+
+/**
+ * Parses `netstat -ano -p TCP` / `netstat -ano -p TCPv6` output into listening TCP
+ * endpoints. Process names are filled in later from `Win32_Process`.
+ */
+export function parseWindowsNetstatTcpListenOutput(stdout: string): ParsedLsofListener[] {
+  const listeners: ParsedLsofListener[] = [];
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed.startsWith("TCP")) {
+      continue;
+    }
+    const columns = trimmed.split(/\s+/);
+    if (columns.length < 5) {
+      continue;
+    }
+    const localAddress = columns[1] ?? "";
+    const state = (columns[3] ?? "").toUpperCase();
+    const pid = Number(columns[4]);
+    if (state !== "LISTENING" || !Number.isInteger(pid) || pid <= 0) {
+      continue;
+    }
+    const endpoint = parseLsofEndpoint(localAddress, "tcp");
+    if (!endpoint) {
+      continue;
+    }
+    listeners.push({
+      pid,
+      command: "",
+      protocol: "tcp",
+      ...endpoint,
+    });
+  }
+  return listeners;
+}
+
+/**
+ * Parses PowerShell `Get-CimInstance Win32_Process | ConvertTo-Json` output into
+ * process lineage info for Windows local dev servers.
+ */
+export function parseWindowsProcessInfoJson(stdout: string): Map<number, LocalServerProcessInfo> {
+  const trimmed = stdout.trim();
+  const map = new Map<number, LocalServerProcessInfo>();
+  if (!trimmed) {
+    return map;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return map;
+  }
+  const rows = Array.isArray(parsed) ? parsed : [parsed];
+  for (const row of rows) {
+    if (!row || typeof row !== "object") {
+      continue;
+    }
+    const record = row as {
+      ProcessId?: unknown;
+      ParentProcessId?: unknown;
+      Name?: unknown;
+      CommandLine?: unknown;
+    };
+    const pid = Number(record.ProcessId);
+    const ppid = Number(record.ParentProcessId ?? 0);
+    if (!Number.isInteger(pid) || pid <= 0) {
+      continue;
+    }
+    const name = typeof record.Name === "string" ? record.Name.trim() : "";
+    const rawCommandLine =
+      typeof record.CommandLine === "string" && record.CommandLine.trim().length > 0
+        ? record.CommandLine.trim()
+        : name;
+    if (!rawCommandLine) {
+      continue;
+    }
+    map.set(pid, {
+      ppid: Number.isInteger(ppid) && ppid >= 0 ? ppid : 0,
+      ...(name ? { name } : {}),
+      commandLine: redactSensitiveProcessArgs(rawCommandLine).slice(0, MAX_PROCESS_ARGS_CHARS),
+      rawCommandLine,
+    });
+  }
+  return map;
+}
+
+async function execLsof(args: readonly string[]): Promise<string> {
+  const output = await execFileText("lsof", args).catch(() => null);
+  if (output !== null) {
+    return output;
+  }
+  // On macOS, `lsof` lives in `/usr/sbin/lsof`, which non-interactive SSH shells may omit from PATH.
+  if (process.platform === "darwin") {
+    return execFileText("/usr/sbin/lsof", args).catch(() => "");
+  }
+  return "";
+}
+
+async function readWindowsListeners(): Promise<ParsedLsofListener[]> {
+  const netstat = resolveWindowsSystemBinary("System32\\netstat.exe");
+  const [ipv4Output, ipv6Output] = await Promise.all([
+    execFileText(netstat, ["-ano", "-p", "TCP"]).catch(() => ""),
+    execFileText(netstat, ["-ano", "-p", "TCPv6"]).catch(() => ""),
+  ]);
+  return [
+    ...parseWindowsNetstatTcpListenOutput(ipv4Output),
+    ...parseWindowsNetstatTcpListenOutput(ipv6Output),
+  ];
+}
+
+async function readWindowsProcessInfoBatch(
+  pids: readonly number[],
+): Promise<Map<number, LocalServerProcessInfo>> {
+  const safePids = [...new Set(pids.filter((pid) => Number.isInteger(pid) && pid > 0))];
+  if (safePids.length === 0) {
+    return new Map();
+  }
+  const filter = safePids.map((pid) => `ProcessId=${pid}`).join(" OR ");
+  const script = [
+    "$ErrorActionPreference='SilentlyContinue';",
+    `$p=Get-CimInstance Win32_Process -Filter '${filter}' | Select-Object ProcessId,ParentProcessId,Name,CommandLine;`,
+    "if($null -ne $p){[Console]::Out.Write(($p | ConvertTo-Json -Compress))}",
+  ].join("");
+  const powershell = resolveWindowsSystemBinary(
+    "System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+  );
+  const output = await execFileText(powershell, [
+    "-NoProfile",
+    "-NonInteractive",
+    "-Command",
+    script,
+  ]).catch(() => "");
+  return parseWindowsProcessInfoJson(output);
+}
+
 async function readLsofListeners(): Promise<ParsedLsofListener[]> {
   if (process.platform === "win32") {
-    return [];
+    return readWindowsListeners();
   }
-  const output = await execFileText("lsof", ["-nP", "-iTCP", "-sTCP:LISTEN", "-F", "pcPn"]).catch(
-    () => "",
-  );
+  const output = await execLsof(["-nP", "-iTCP", "-sTCP:LISTEN", "-F", "pcPn"]);
   const listeners = parseLsofTcpListenOutput(output);
   if (listeners.length > 0 || process.platform !== "linux") {
     return listeners;
@@ -948,8 +1088,11 @@ async function readLsofListeners(): Promise<ParsedLsofListener[]> {
 async function readProcessInfoBatch(
   pids: readonly number[],
 ): Promise<Map<number, LocalServerProcessInfo>> {
-  if (pids.length === 0 || process.platform === "win32") {
+  if (pids.length === 0) {
     return new Map();
+  }
+  if (process.platform === "win32") {
+    return readWindowsProcessInfoBatch(pids);
   }
   const output = await execFileText("ps", [
     "-ww",
@@ -971,9 +1114,7 @@ async function readProcessCwdBatch(pids: readonly number[]): Promise<Map<number,
   if (pids.length === 0 || process.platform === "win32") {
     return new Map();
   }
-  const output = await execFileText("lsof", ["-a", "-d", "cwd", "-Fn", "-p", pids.join(",")]).catch(
-    () => "",
-  );
+  const output = await execLsof(["-a", "-d", "cwd", "-Fn", "-p", pids.join(",")]);
   const cwdByPid = parseLsofCwdOutput(output);
   if (process.platform !== "linux") {
     return cwdByPid;

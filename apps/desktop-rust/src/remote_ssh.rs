@@ -171,11 +171,281 @@ struct Session {
 
 /// Waits between tries to bring a dropped tunnel back; the schedule ends in an error.
 const RECONNECT_BACKOFF: [u64; 5] = [1, 2, 5, 15, 30];
-/// sun_path is 104 bytes on macOS; `%C` expands to 40 hex digits.
-const MAX_CONTROL_PATH_LENGTH: usize = 100;
+/// OpenSSH `muxserver_listen` appends `.<16 random chars>` (+17 bytes) before linking the final
+/// socket; macOS `sun_path` is 104 bytes (103 + NUL -> 86 max) and Linux is 108 bytes (-> 90 max).
+#[cfg(target_os = "macos")]
+const MAX_CONTROL_PATH_LENGTH: usize = 86;
+#[cfg(not(target_os = "macos"))]
+const MAX_CONTROL_PATH_LENGTH: usize = 90;
 /// A private tunnel master's socket is named by a UUID's 32 hex digits; `%C` gives 40.
 const PRIVATE_CONTROL_SOCKET_NAME_LENGTH: usize = 32;
 const MIGRATE_TIMEOUT: Duration = Duration::from_secs(90);
+
+const WINDOWS_RESERVED_DEVICE_NAMES: &[&str] = &[
+    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+];
+
+/// Sanitizes a downloaded file name for the local filesystem (strip path separators everywhere,
+/// plus NTFS-illegal characters, trailing dots/spaces, and DOS reserved names on Windows).
+pub(crate) fn sanitize_download_file_name_for_platform(name: &str, is_windows: bool) -> String {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        return "download".to_string();
+    }
+    let mut sanitized = String::with_capacity(trimmed.len());
+    for ch in trimmed.chars() {
+        let illegal_common = matches!(ch, '/' | '\\' | '\0') || ch.is_control();
+        let illegal_windows = is_windows && matches!(ch, '<' | '>' | ':' | '"' | '|' | '?' | '*');
+        if illegal_common || illegal_windows {
+            sanitized.push('_');
+        } else {
+            sanitized.push(ch);
+        }
+    }
+    if is_windows {
+        while sanitized.ends_with(['.', ' ']) {
+            sanitized.pop();
+        }
+        if sanitized.is_empty() || sanitized == "." || sanitized == ".." {
+            return "download".to_string();
+        }
+        let stem = sanitized
+            .split_once('.')
+            .map(|(head, _)| head)
+            .unwrap_or(sanitized.as_str());
+        if WINDOWS_RESERVED_DEVICE_NAMES
+            .iter()
+            .any(|reserved| stem.eq_ignore_ascii_case(reserved))
+        {
+            sanitized.insert(0, '_');
+        }
+    }
+    if sanitized.is_empty() || sanitized == "." || sanitized == ".." {
+        "download".to_string()
+    } else {
+        sanitized
+    }
+}
+
+fn is_windows_missing_posix_shell_stderr(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("'sh' is not recognized")
+        || lower.contains("the term 'sh' is not recognized")
+        || lower.contains("sh : the term 'sh'")
+}
+
+fn resolve_ssh_executable() -> std::ffi::OsString {
+    if let Some(explicit) = std::env::var_os("SAINT_SSH_BIN") {
+        if !explicit.is_empty() {
+            return explicit;
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let system_root = std::env::var_os("SystemRoot")
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| std::ffi::OsString::from(r"C:\Windows"));
+        let system_ssh = PathBuf::from(system_root)
+            .join("System32")
+            .join("OpenSSH")
+            .join("ssh.exe");
+        if system_ssh.is_file() {
+            return system_ssh.into_os_string();
+        }
+    }
+    std::ffi::OsString::from("ssh")
+}
+
+#[cfg(target_os = "macos")]
+fn hydrated_macos_ssh_path() -> Option<&'static str> {
+    static HYDRATED_PATH: OnceLock<Option<String>> = OnceLock::new();
+    HYDRATED_PATH
+        .get_or_init(|| {
+            let mut entries: Vec<String> = Vec::new();
+            let mut push_unique = |segment: &str| {
+                let trimmed = segment.trim();
+                if !trimmed.is_empty() && !entries.iter().any(|existing| existing == trimmed) {
+                    entries.push(trimmed.to_string());
+                }
+            };
+            // Probe the user's login shell so Homebrew and ~/.ssh/config ProxyCommand tools
+            // (`cloudflared`, `aws`, `gcloud`, `tailscale`, `socat`, Homebrew `ssh`) are found
+            // even when Saint is launched from Finder/Dock under launchd's minimal PATH.
+            let shell = std::env::var("SHELL")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "/bin/zsh".to_string());
+            if let Ok(mut child) = Command::new(&shell)
+                .args(["-lc", "printf '%s' \"$PATH\""])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                let deadline = Instant::now() + Duration::from_secs(3);
+                loop {
+                    match child.try_wait() {
+                        Ok(Some(status)) => {
+                            if status.success() {
+                                let mut out = String::new();
+                                if let Some(mut stdout) = child.stdout.take() {
+                                    let _ = std::io::Read::read_to_string(&mut stdout, &mut out);
+                                }
+                                for seg in out.trim().split(':') {
+                                    push_unique(seg);
+                                }
+                            }
+                            break;
+                        }
+                        Ok(None) if Instant::now() < deadline => {
+                            std::thread::sleep(Duration::from_millis(25));
+                        }
+                        _ => {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            break;
+                        }
+                    }
+                }
+            }
+            for fallback in ["/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin"] {
+                if Path::new(fallback).is_dir() {
+                    push_unique(fallback);
+                }
+            }
+            if let Some(home) = dirs::home_dir() {
+                let local_bin = home.join(".local").join("bin");
+                if local_bin.is_dir() {
+                    if let Some(str_path) = local_bin.to_str() {
+                        push_unique(str_path);
+                    }
+                }
+            }
+            if let Ok(inherited) = std::env::var("PATH") {
+                for seg in inherited.split(':') {
+                    push_unique(seg);
+                }
+            }
+            (!entries.is_empty()).then(|| entries.join(":"))
+        })
+        .as_deref()
+}
+
+fn ssh_config_directive_args<'a>(line: &'a str, keyword: &str) -> Option<&'a str> {
+    let trimmed = line.split('#').next().unwrap_or("").trim();
+    if trimmed.len() <= keyword.len() {
+        return None;
+    }
+    if !trimmed.is_char_boundary(keyword.len())
+        || !trimmed[..keyword.len()].eq_ignore_ascii_case(keyword)
+    {
+        return None;
+    }
+    let rest = &trimmed[keyword.len()..];
+    let first = rest.chars().next()?;
+    if first == '=' {
+        Some(rest[1..].trim())
+    } else if first.is_whitespace() {
+        let rest = rest.trim_start();
+        Some(rest.strip_prefix('=').unwrap_or(rest).trim_start())
+    } else {
+        None
+    }
+}
+
+fn split_ssh_config_tokens(input: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_quotes = false;
+    for ch in input.chars() {
+        match ch {
+            '"' => in_quotes = !in_quotes,
+            c if c.is_whitespace() && !in_quotes => {
+                if !current.is_empty() {
+                    tokens.push(std::mem::take(&mut current));
+                }
+            }
+            _ => current.push(ch),
+        }
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    tokens
+}
+
+fn glob_match_segment(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_idx, mut match_idx) = (None, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_idx = Some(pi);
+            match_idx = ti;
+            pi += 1;
+        } else if let Some(star) = star_idx {
+            pi = star + 1;
+            match_idx += 1;
+            ti = match_idx;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn expand_ssh_include_pattern(pattern: &str, home: &Path, ssh_dir: &Path) -> Vec<PathBuf> {
+    let expanded = if let Some(rest) = pattern
+        .strip_prefix("~/")
+        .or_else(|| pattern.strip_prefix("~\\"))
+    {
+        home.join(rest)
+    } else {
+        let p = PathBuf::from(pattern);
+        if p.is_absolute() {
+            p
+        } else {
+            ssh_dir.join(p)
+        }
+    };
+    let Some(file_name) = expanded.file_name().and_then(|n| n.to_str()) else {
+        return Vec::new();
+    };
+    if !file_name.contains('*') && !file_name.contains('?') {
+        return if expanded.is_file() {
+            vec![expanded]
+        } else {
+            Vec::new()
+        };
+    }
+    let Some(parent) = expanded.parent() else {
+        return Vec::new();
+    };
+    let Ok(read_dir) = std::fs::read_dir(parent) else {
+        return Vec::new();
+    };
+    let mut matched: Vec<PathBuf> = read_dir
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.is_file()
+                && path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|name| glob_match_segment(file_name, name))
+        })
+        .collect();
+    matched.sort();
+    matched
+}
 
 /// A long-lived ssh process this desktop owns: a host's shared master, a private tunnel master,
 /// or a plain `ssh -N -L` tunnel (Windows). Dropping it ends the process.
@@ -480,34 +750,83 @@ impl RemoteSshManager {
         }
     }
 
+    #[cfg(test)]
     pub fn parse_ssh_config_hosts(raw: &str) -> Vec<String> {
         let mut hosts = BTreeSet::new();
+        Self::collect_ssh_config_hosts_from_text(raw, &mut hosts);
+        hosts.into_iter().collect()
+    }
+
+    fn collect_ssh_config_hosts_from_text(raw: &str, hosts: &mut BTreeSet<String>) {
         for line in raw.lines() {
-            let trimmed = line.split('#').next().unwrap_or("").trim();
-            if trimmed.len() > 5 && trimmed[..5].eq_ignore_ascii_case("host ") {
-                for alias in trimmed[5..].split_whitespace() {
+            if let Some(rest) = ssh_config_directive_args(line, "host") {
+                for alias in split_ssh_config_tokens(rest) {
                     if !alias.contains('*')
                         && !alias.contains('?')
                         && !alias.starts_with('!')
-                        && Self::is_valid_ssh_target(alias)
+                        && Self::is_valid_ssh_target(&alias)
                     {
-                        hosts.insert(alias.to_string());
+                        hosts.insert(alias);
                     }
                 }
             }
         }
-        hosts.into_iter().collect()
+    }
+
+    fn collect_ssh_config_hosts_from_file(
+        path: &Path,
+        home: &Path,
+        ssh_dir: &Path,
+        depth: usize,
+        visited: &mut BTreeSet<PathBuf>,
+        hosts: &mut BTreeSet<String>,
+    ) {
+        if depth > 8 {
+            return;
+        }
+        let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        if !visited.insert(canonical) {
+            return;
+        }
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            return;
+        };
+        Self::collect_ssh_config_hosts_from_text(&raw, hosts);
+        for line in raw.lines() {
+            if let Some(rest) = ssh_config_directive_args(line, "include") {
+                for pattern in split_ssh_config_tokens(rest) {
+                    for included in expand_ssh_include_pattern(&pattern, home, ssh_dir) {
+                        Self::collect_ssh_config_hosts_from_file(
+                            &included,
+                            home,
+                            ssh_dir,
+                            depth + 1,
+                            visited,
+                            hosts,
+                        );
+                    }
+                }
+            }
+        }
     }
 
     fn discover_ssh_config_hosts() -> Vec<String> {
         let Some(home) = dirs::home_dir() else {
             return Vec::new();
         };
-        let config_path = home.join(".ssh").join("config");
-        std::fs::read_to_string(config_path)
-            .ok()
-            .map(|raw| Self::parse_ssh_config_hosts(&raw))
-            .unwrap_or_default()
+        let ssh_dir = home.join(".ssh");
+        let config_path = ssh_dir.join("config");
+        let mut hosts = BTreeSet::new();
+        let mut visited = BTreeSet::new();
+        Self::collect_ssh_config_hosts_from_file(
+            &config_path,
+            &home,
+            &ssh_dir,
+            0,
+            &mut visited,
+            &mut hosts,
+        );
+        hosts.into_iter().collect()
     }
 
     /// Ends an ssh process and reaps it; a private tunnel master's socket goes with it.
@@ -676,6 +995,15 @@ impl RemoteSshManager {
         }
         let detail = stderr.trim();
         let lower = detail.to_ascii_lowercase();
+        if is_windows_missing_posix_shell_stderr(detail) {
+            return DesktopRemoteSshTestResult {
+                host: host.to_string(),
+                reachable: true,
+                authenticated: true,
+                server_running: false,
+                message: "Connected to a Windows SSH host without a POSIX shell. Remote SSH hosts currently require Linux, macOS, or WSL.".to_string(),
+            };
+        }
         let auth_failure = lower.contains("permission denied")
             || lower.contains("publickey")
             || lower.contains("authentication failed");
@@ -921,7 +1249,7 @@ impl RemoteSshManager {
         };
         let extra_args = Self::ssh_connection_option_args(&merged);
         let probe_cmd = Self::test_host_probe_command(&remote_root);
-        let mut ssh_cmd = Command::new("ssh");
+        let mut ssh_cmd = Self::ssh_program();
         ssh_cmd.args([
             "-o",
             "BatchMode=yes",
@@ -936,12 +1264,6 @@ impl RemoteSshManager {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-
-        #[cfg(target_os = "windows")]
-        {
-            use std::os::windows::process::CommandExt;
-            ssh_cmd.creation_flags(0x0800_0000);
-        }
 
         match ssh_cmd.output() {
             Ok(output) => {
@@ -1492,6 +1814,11 @@ impl RemoteSshManager {
     }
 
     fn failure_message(action: &str, run: &SshRun) -> String {
+        if is_windows_missing_posix_shell_stderr(&run.stderr) {
+            return format!(
+                "Could not {action}: the remote SSH target appears to be Windows without a POSIX shell. Remote SSH hosts currently require Linux, macOS, or WSL."
+            );
+        }
         let detail = Self::tail(if run.stderr.trim().is_empty() {
             &run.stdout
         } else {
@@ -1518,10 +1845,14 @@ impl RemoteSshManager {
         }
     }
 
-    /// A bare `ssh` command, without a console window on Windows.
+    /// A bare `ssh` command, with login-shell PATH on macOS and System32 OpenSSH + hidden window on Windows.
     fn ssh_program() -> Command {
-        #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
-        let mut cmd = Command::new("ssh");
+        #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(unused_mut))]
+        let mut cmd = Command::new(resolve_ssh_executable());
+        #[cfg(target_os = "macos")]
+        if let Some(path) = hydrated_macos_ssh_path() {
+            cmd.env("PATH", path);
+        }
         #[cfg(target_os = "windows")]
         {
             use std::os::windows::process::CommandExt;
@@ -1613,26 +1944,95 @@ impl RemoteSshManager {
             eprintln!("[remote-ssh] set {key} to owner-only (ssh refused it as too open)");
             true
         }
-        #[cfg(not(unix))]
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            // Resolve the current user's SID (locale-independent) and restrict the key file's
+            // ACL to read-only for the owner, mirroring `chmod 0600` on Unix.
+            let sid = Command::new("whoami")
+                .args(["/user", "/fo", "csv", "/nh"])
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(0x0800_0000)
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .and_then(|o| {
+                    let text = String::from_utf8_lossy(&o.stdout);
+                    let line = text.lines().next()?.trim();
+                    let sid = line.rsplit(',').next()?.trim().trim_matches('"');
+                    (sid.starts_with("S-1-") && sid.len() >= 8).then(|| sid.to_string())
+                });
+            let Some(sid) = sid else {
+                return false;
+            };
+            let grant = format!("*{sid}:(R)");
+            let status = Command::new("icacls")
+                .args([key.as_str(), "/inheritance:r", "/grant:r", grant.as_str()])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(0x0800_0000)
+                .status();
+            match status {
+                Ok(s) if s.success() => {
+                    eprintln!("[remote-ssh] restricted ACL of {key} to owner-only");
+                    true
+                }
+                Ok(s) => {
+                    eprintln!("[remote-ssh] icacls failed for {key} (exit {s})");
+                    false
+                }
+                Err(e) => {
+                    eprintln!("[remote-ssh] could not run icacls for {key}: {e}");
+                    false
+                }
+            }
+        }
+        #[cfg(all(not(unix), not(target_os = "windows")))]
         false
     }
 
     /// Saint's own directory for control sockets, or None where sharing is off (Windows
-    /// OpenSSH has no ControlMaster) or a socket path in it would be too long.
+    /// OpenSSH has no ControlMaster) or no safe directory fits within the OS socket limit.
     fn control_dir(&self) -> Option<PathBuf> {
         if cfg!(windows) {
             return None;
         }
         let dir = self.paths.state_dir.join("ssh");
-        std::fs::create_dir_all(&dir).ok()?;
+        if let Some(valid) = Self::prepare_control_dir(&dir) {
+            return Some(valid);
+        }
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+            let uid = unsafe { libc::geteuid() };
+            let fallback = PathBuf::from(format!("/tmp/saint-ssh-{uid}"));
+            return Self::prepare_control_dir(&fallback);
         }
-        // `%C` expands to 40 hex digits; a private tunnel socket's name is shorter.
+        #[cfg(not(unix))]
+        None
+    }
+
+    fn prepare_control_dir(dir: &Path) -> Option<PathBuf> {
+        // `%C` expands to 40 hex digits; OpenSSH appends `.XXXXXXXXXXXXXXXX` (+17 bytes) while binding.
         let len = dir.to_str()?.trim_end_matches('/').len() + 1 + 40;
-        (len <= MAX_CONTROL_PATH_LENGTH).then_some(dir)
+        if len > MAX_CONTROL_PATH_LENGTH {
+            return None;
+        }
+        std::fs::create_dir_all(dir).ok()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            let meta = std::fs::symlink_metadata(dir).ok()?;
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return None;
+            }
+            if meta.uid() != unsafe { libc::geteuid() } {
+                return None;
+            }
+            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+        }
+        Some(dir.to_path_buf())
     }
 
     /// `ControlPath` pattern (`<dir>/%C`) for shared connections, or None where sharing is off.
@@ -2039,7 +2439,10 @@ impl RemoteSshManager {
     /// the server started dropping sessions. Only a socket that refuses connections inside
     /// Saint's own `ssh` directory is removed, so a live master is never touched.
     fn remove_stale_control_socket(&self, entry: &DesktopRemoteSshSavedHost, socket: &Path) {
-        if is_stale_control_socket_candidate(socket, &self.paths.state_dir.join("ssh"))
+        let Some(control_dir) = self.control_dir() else {
+            return;
+        };
+        if is_stale_control_socket_candidate(socket, &control_dir)
             && remove_refusing_socket(socket)
         {
             eprintln!(
@@ -3084,13 +3487,15 @@ impl RemoteSshManager {
                 Ok((file, path.clone(), Some(temp)))
             }
             DownloadDestination::Directory(dir) => {
-                let (stem, ext) = match file_name.rfind('.') {
-                    Some(dot) if dot > 0 => (&file_name[..dot], &file_name[dot..]),
-                    _ => (file_name, ""),
+                let safe_name =
+                    sanitize_download_file_name_for_platform(file_name, cfg!(target_os = "windows"));
+                let (stem, ext) = match safe_name.rfind('.') {
+                    Some(dot) if dot > 0 => (&safe_name[..dot], &safe_name[dot..]),
+                    _ => (safe_name.as_str(), ""),
                 };
                 for index in 0..=999 {
                     let candidate = if index == 0 {
-                        file_name.to_string()
+                        safe_name.clone()
                     } else {
                         format!("{stem} ({index}){ext}")
                     };
@@ -4222,5 +4627,98 @@ mod tests {
         assert!(live_private_path.exists());
         assert!(dead_shared_path.exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_ssh_config_tabs_equals_and_recursive_includes() {
+        let hosts = RemoteSshManager::parse_ssh_config_hosts(
+            "Host\ttab-box\nHost=eq-box\nHost = spaced-eq-box another-box\nHost *.wild !excluded\n",
+        );
+        assert_eq!(hosts, vec!["another-box", "eq-box", "spaced-eq-box", "tab-box"]);
+
+        let tmp = std::env::temp_dir().join(format!("saint-sshcfg-{}", Uuid::new_v4().simple()));
+        let ssh_dir = tmp.join(".ssh");
+        let conf_d = ssh_dir.join("config.d");
+        std::fs::create_dir_all(&conf_d).unwrap();
+        std::fs::write(
+            ssh_dir.join("config"),
+            "Include config.d/*.conf\nInclude ~/.ssh/extra_config\nHost main-box\n",
+        )
+        .unwrap();
+        // Include a self-cycle to verify cycle protection terminates cleanly.
+        std::fs::write(
+            conf_d.join("work.conf"),
+            "Include ~/.ssh/config\nHost\twork-mac\n",
+        )
+        .unwrap();
+        std::fs::write(ssh_dir.join("extra_config"), "Host=orbstack-vm\n").unwrap();
+
+        let mut discovered = BTreeSet::new();
+        let mut visited = BTreeSet::new();
+        RemoteSshManager::collect_ssh_config_hosts_from_file(
+            &ssh_dir.join("config"),
+            &tmp,
+            &ssh_dir,
+            0,
+            &mut visited,
+            &mut discovered,
+        );
+        assert_eq!(
+            discovered.into_iter().collect::<Vec<_>>(),
+            vec!["main-box", "orbstack-vm", "work-mac"]
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn sanitizes_download_file_names_for_windows_ntfs() {
+        assert_eq!(
+            sanitize_download_file_name_for_platform("2026-01-01T12:00:00.log", true),
+            "2026-01-01T12_00_00.log"
+        );
+        assert_eq!(
+            sanitize_download_file_name_for_platform("report?.pdf.", true),
+            "report_.pdf"
+        );
+        assert_eq!(
+            sanitize_download_file_name_for_platform("CON.txt", true),
+            "_CON.txt"
+        );
+        assert_eq!(sanitize_download_file_name_for_platform("nul", true), "_nul");
+        // POSIX keeps colons and question marks intact.
+        assert_eq!(
+            sanitize_download_file_name_for_platform("2026-01-01T12:00:00.log", false),
+            "2026-01-01T12:00:00.log"
+        );
+    }
+
+    #[test]
+    fn classifies_windows_remote_host_without_posix_shell() {
+        let result = RemoteSshManager::parse_test_host_output(
+            "winbox",
+            false,
+            "",
+            "'sh' is not recognized as an internal or external command,\r\noperable program or batch file.\r\n",
+        );
+        assert!(result.reachable);
+        assert!(result.authenticated);
+        assert!(!result.server_running);
+        assert!(result.message.contains("Windows SSH host"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn control_dir_falls_back_to_tmp_when_state_dir_is_too_long() {
+        let base = std::env::temp_dir().join(format!(
+            "saint-very-long-home-dir-{}-{}",
+            "x".repeat(60),
+            Uuid::new_v4().simple()
+        ));
+        let paths = SaintPaths::from_base_dir(base.clone());
+        let mgr = RemoteSshManager::new(paths);
+        let control = mgr.control_dir().expect("expected /tmp fallback control dir");
+        assert!(control.to_string_lossy().starts_with("/tmp/saint-ssh-"));
+        assert!(control.to_string_lossy().len() + 1 + 40 <= MAX_CONTROL_PATH_LENGTH);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

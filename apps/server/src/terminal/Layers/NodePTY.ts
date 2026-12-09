@@ -37,10 +37,30 @@ const resolveNodePtySpawnHelperPath = Effect.gen(function* () {
     if (parent === packageDir) return null;
     packageDir = parent;
   }
+  const platformArch = `${process.platform}-${process.arch}`;
+  const nodeModulesDir = path.dirname(packageDir);
   const candidates = [
     path.join(packageDir, "build", "Release", "spawn-helper"),
     path.join(packageDir, "build", "Debug", "spawn-helper"),
-    path.join(packageDir, "prebuilds", `${process.platform}-${process.arch}`, "spawn-helper"),
+    path.join(packageDir, "prebuilds", platformArch, "spawn-helper"),
+    // Remote SSH packs alias `node-pty` to `@lydell/node-pty`, whose prebuilt
+    // `spawn-helper` lives in the sibling `@lydell/node-pty-<platform>-<arch>` package.
+    path.join(
+      nodeModulesDir,
+      "@lydell",
+      `node-pty-${platformArch}`,
+      "prebuilds",
+      platformArch,
+      "spawn-helper",
+    ),
+    path.join(
+      packageDir,
+      "..",
+      `node-pty-${platformArch}`,
+      "prebuilds",
+      platformArch,
+      "spawn-helper",
+    ),
   ];
 
   for (const candidate of candidates) {

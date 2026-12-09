@@ -1187,6 +1187,13 @@ export function createRuntimeEntry(config: TerminalRuntimeConfig): TerminalRunti
                 return;
               }
 
+              if (entry.hostId !== LOCAL_HOST_ID) {
+                writeSystemMessage(
+                  terminal,
+                  `Remote path: ${resolvePathLinkTarget(match.text, entry.cwd)} (open via the Explorer panel)`,
+                );
+                return;
+              }
               const target = resolvePathLinkTarget(match.text, entry.cwd);
               void openInPreferredEditor(api, target).catch((error) => {
                 writeSystemMessage(terminal, describeErrorMessage(error, "Unable to open path"));

@@ -14,6 +14,7 @@ import { apiFor } from "../hosts/hostScope";
 import { useRemoteFolderPickerStore } from "../remoteFolderPickerStore";
 import { ArrowUpIcon, EyeIcon, FolderIcon, GitBranchIcon, HomeIcon } from "~/lib/icons";
 import { cn } from "~/lib/utils";
+import { parentWorkspaceRoot } from "~/lib/workspaceDownload";
 import { PROJECT_DIALOG_FIELD_CONTROL_CLASS_NAME } from "./CreateGitHubProjectFields";
 import { Button } from "./ui/button";
 import {
@@ -31,14 +32,16 @@ const HOME_DIRECTORY = "~";
 // Reopening the picker starts where the last pick on that host ended, like a native dialog.
 const lastPickedDirectoryByHost = new Map<HostId, string>();
 
-function parentDirectory(directory: string): string {
-  const trimmed = directory.replace(/\/+$/u, "");
-  const index = trimmed.lastIndexOf("/");
-  return index <= 0 ? "/" : trimmed.slice(0, index);
+export function parentRemotePickerDirectory(directory: string): string | null {
+  return parentWorkspaceRoot(directory);
 }
 
-function browsePath(directory: string): string {
-  return directory.endsWith("/") ? directory : `${directory}/`;
+export function remotePickerBrowsePath(directory: string): string {
+  const trimmed = directory.trim();
+  if (trimmed === HOME_DIRECTORY) return `${HOME_DIRECTORY}/`;
+  if (trimmed.endsWith("/") || trimmed.endsWith("\\")) return trimmed;
+  const usesBackslash = trimmed.includes("\\") || /^[A-Za-z]:$/u.test(trimmed);
+  return usesBackslash ? `${trimmed}\\` : `${trimmed}/`;
 }
 
 export function RemoteFolderPickerDialog() {
@@ -69,7 +72,7 @@ function RemoteFolderPickerContent(props: {
     queryFn: async () => {
       const api = apiFor(hostId);
       if (!api) throw new Error("The host's server is unavailable.");
-      return api.filesystem.browse({ partialPath: browsePath(directory) });
+      return api.filesystem.browse({ partialPath: remotePickerBrowsePath(directory) });
     },
     // A host reconnect swaps the transport mid-request; the retry reads the new one.
     retry: (failureCount, error) => failureCount < 2 && error.message === "Transport disposed",
@@ -130,8 +133,15 @@ function RemoteFolderPickerContent(props: {
               variant="ghost"
               size="icon"
               aria-label="Parent folder"
-              disabled={!resolvedDirectory || resolvedDirectory === "/"}
-              onClick={() => resolvedDirectory && navigate(parentDirectory(resolvedDirectory))}
+              disabled={
+                !resolvedDirectory || parentRemotePickerDirectory(resolvedDirectory) === null
+              }
+              onClick={() => {
+                const parent = resolvedDirectory
+                  ? parentRemotePickerDirectory(resolvedDirectory)
+                  : null;
+                if (parent) navigate(parent);
+              }}
             >
               <ArrowUpIcon />
             </Button>

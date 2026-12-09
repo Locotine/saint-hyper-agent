@@ -22,6 +22,66 @@ import type { WhatsNewEntry } from "./logic";
 
 export const WHATS_NEW_ENTRIES: readonly WhatsNewEntry[] = [
   {
+    version: "1.3.8",
+    date: "Dec 9",
+    features: [
+      {
+        id: "mermaid-diagram-preview",
+        title: "Mermaid diagram preview (local & remote)",
+        description:
+          "Open `.mmd` and `.mermaid` files or Markdown documents containing fenced `mermaid`/`mmd` blocks with interactive zoom, pan, SVG download, and Source toggle across both local and remote SSH hosts.",
+      },
+      {
+        id: "cross-os-app-icon-badge",
+        title: "App icon notification badges on macOS, Windows & Linux",
+        description:
+          "Completed and attention-needed threads now display an unread count badge right on Saint's Dock/taskbar icon across all desktop operating systems and clear automatically when viewed.",
+      },
+      {
+        id: "macos-dock-indicator-and-icon-refresh",
+        title: "Refreshed borderless app icon & macOS Dock behavior",
+        description:
+          "Removed the outer black frame around Saint's app icon for crisp full-size rendering, enabled the macOS Dock running indicator with hide-to-Dock on window close, and restored the window on Dock icon click.",
+      },
+      {
+        id: "macos-windows-remote-host-parity",
+        title: "macOS & Windows Remote SSH Host fixes",
+        description:
+          "Fixed drag-and-drop folder uploads, remote downloads, macOS SSH ControlPath length limits and ATS local networking, Windows OpenSSH key permissions, and remote folder browsing.",
+      },
+    ],
+  },
+  {
+    version: "1.3.7",
+    date: "Dec 8",
+    features: [
+      {
+        id: "explorer-video-preview",
+        title: "Native video preview in Explorer",
+        description:
+          "Preview `.mp4`, `.webm`, `.mov`, `.m4v`, `.mkv`, and `.ogv` files directly inside Explorer with Range streaming across local and remote hosts.",
+      },
+      {
+        id: "remote-browser-forwarding-and-parity",
+        title: "Remote SSH browser forwarding & Explorer parity",
+        description:
+          "Improved IPv4/IPv6 loopback forwarding with dedicated-tunnel fallback, automatic forwarding of clicked loopback URLs, and direct downloads on remote previews.",
+      },
+    ],
+  },
+  {
+    version: "1.3.6",
+    date: "Dec 8",
+    features: [
+      {
+        id: "flows-per-agent-models",
+        title: "Per-agent models in Flows & quick task delete",
+        description:
+          "Pick a model per step in Flow templates and Flow Canvas with two-way YAML sync, delete tasks directly from lists and cards, and keep Void/Home threads restored across tab switches.",
+      },
+    ],
+  },
+  {
     version: "1.3.5",
     date: "Dec 7",
     features: [

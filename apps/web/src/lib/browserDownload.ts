@@ -4,8 +4,11 @@
 // Exports: downloadBlob, downloadUrlAsBlob
 // Depends on: DOM anchor downloads and Fetch.
 
+const BLOB_DOWNLOAD_REVOKE_DELAY_MS = 60_000;
+
 export function downloadBlob(blob: Blob, filename: string): void {
   const url = URL.createObjectURL(blob);
+  const revoke = () => URL.revokeObjectURL(url);
   try {
     const link = document.createElement("a");
     link.href = url;
@@ -13,9 +16,13 @@ export function downloadBlob(blob: Blob, filename: string): void {
     document.body.appendChild(link);
     link.click();
     link.remove();
-  } finally {
-    URL.revokeObjectURL(url);
+  } catch (error) {
+    revoke();
+    throw error;
   }
+  // macOS WKWebView and Safari start `<a download>` asynchronously; revoking the
+  // blob URL on the same tick aborts the download before it begins.
+  globalThis.setTimeout(revoke, BLOB_DOWNLOAD_REVOKE_DELAY_MS);
 }
 
 const MAX_ERROR_DETAIL_CHARS = 300;

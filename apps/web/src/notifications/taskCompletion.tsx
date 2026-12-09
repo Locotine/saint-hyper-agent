@@ -40,6 +40,7 @@ import {
   shouldShowThreadNotificationToast,
 } from "./taskCompletion.logic";
 import { claimSnoozeReminder } from "./snoozeReminderReceipts";
+import { appBadgeController } from "./appBadge";
 
 export type BrowserNotificationPermissionState =
   | NotificationPermission
@@ -90,6 +91,7 @@ interface ThreadNotificationCopy {
 // Notification opens are generic thread activations, so they clear splitViewId
 // instead of resurrecting a hidden split pairing.
 function focusThread(threadId: Thread["id"], navigate: ReturnType<typeof useNavigate>): void {
+  appBadgeController.clearThreads([threadId]);
   void navigate({
     to: "/$threadId",
     params: { threadId },
@@ -209,13 +211,20 @@ function LocalTerminalCompletionNotifications({
       return;
     }
 
+    const windowForeground = isWindowForeground();
     const shouldAttemptSystemNotification = shouldAttemptSystemTaskNotification({
       enabled: enableSystemTaskCompletionNotifications,
-      isWindowForeground: isWindowForeground(),
+      isWindowForeground: windowForeground,
     });
 
     for (const completion of terminalCompletions) {
       const copy = buildTerminalCompletionCopy(completion);
+      if (
+        enableSystemTaskCompletionNotifications &&
+        (!windowForeground || !visibleThreadIds.has(completion.threadId))
+      ) {
+        appBadgeController.markUnread(completion.threadId);
+      }
       if (
         enableTaskCompletionToasts &&
         shouldShowThreadNotificationToast({
@@ -233,6 +242,12 @@ function LocalTerminalCompletionNotifications({
 
     for (const candidate of terminalAttentionCandidates) {
       const copy = buildTerminalAttentionCopy(candidate);
+      if (
+        enableSystemTaskCompletionNotifications &&
+        (!windowForeground || !visibleThreadIds.has(candidate.threadId))
+      ) {
+        appBadgeController.markUnread(candidate.threadId);
+      }
       if (
         enableTaskCompletionToasts &&
         shouldShowThreadNotificationToast({
@@ -324,6 +339,31 @@ export function TaskCompletionNotifications(props: { hostId?: HostId } = {}) {
   const readyRef = useRef(false);
   const notifiedCompletionKeysRef = useRef(new Set<string>());
   const notifiedSnoozeKeysRef = useRef(new Set<string>());
+
+  useEffect(() => {
+    if (!isLocal) {
+      return;
+    }
+    appBadgeController.setEnabled(settings.enableSystemTaskCompletionNotifications);
+  }, [isLocal, settings.enableSystemTaskCompletionNotifications]);
+
+  useEffect(() => {
+    if (!isLocal) {
+      return;
+    }
+    const clearVisibleIfForeground = () => {
+      if (isWindowForeground()) {
+        appBadgeController.clearThreads(visibleThreadIds);
+      }
+    };
+    clearVisibleIfForeground();
+    window.addEventListener("focus", clearVisibleIfForeground);
+    document.addEventListener("visibilitychange", clearVisibleIfForeground);
+    return () => {
+      window.removeEventListener("focus", clearVisibleIfForeground);
+      document.removeEventListener("visibilitychange", clearVisibleIfForeground);
+    };
+  }, [isLocal, visibleThreadIds]);
 
   useEffect(() => {
     const onMenuAction = window.desktopBridge?.onMenuAction;
@@ -431,51 +471,58 @@ export function TaskCompletionNotifications(props: { hostId?: HostId } = {}) {
       return;
     }
 
+    const windowForeground = isWindowForeground();
     const shouldAttemptSystemNotification = shouldAttemptSystemTaskNotification({
       enabled: settings.enableSystemTaskCompletionNotifications,
-      isWindowForeground: isWindowForeground(),
+      isWindowForeground: windowForeground,
     });
 
     for (const completion of completions) {
       notifiedCompletionKeysRef.current.add(completedThreadNotificationKey(completion));
       const copy = buildTaskCompletionCopy(completion);
+      const routeThreadId = hostThreadRouteId(hostId, completion.threadId);
+      if (
+        settings.enableSystemTaskCompletionNotifications &&
+        (!windowForeground || !visibleThreadIds.has(routeThreadId))
+      ) {
+        appBadgeController.markUnread(routeThreadId);
+      }
       if (
         settings.enableTaskCompletionToasts &&
         shouldShowThreadNotificationToast({
-          threadId: hostThreadRouteId(hostId, completion.threadId),
+          threadId: routeThreadId,
           visibleThreadIds,
         })
       ) {
-        showThreadToast(copy, hostThreadRouteId(hostId, completion.threadId), "success", navigate);
+        showThreadToast(copy, routeThreadId, "success", navigate);
       }
 
       if (shouldAttemptSystemNotification) {
-        void showSystemThreadNotification(
-          copy,
-          hostThreadRouteId(hostId, completion.threadId),
-          navigate,
-        );
+        void showSystemThreadNotification(copy, routeThreadId, navigate);
       }
     }
 
     for (const candidate of inputNeededCandidates) {
       const copy = buildInputNeededCopy(candidate);
+      const routeThreadId = hostThreadRouteId(hostId, candidate.threadId);
+      if (
+        settings.enableSystemTaskCompletionNotifications &&
+        (!windowForeground || !visibleThreadIds.has(routeThreadId))
+      ) {
+        appBadgeController.markUnread(routeThreadId);
+      }
       if (
         settings.enableTaskCompletionToasts &&
         shouldShowThreadNotificationToast({
-          threadId: hostThreadRouteId(hostId, candidate.threadId),
+          threadId: routeThreadId,
           visibleThreadIds,
         })
       ) {
-        showThreadToast(copy, hostThreadRouteId(hostId, candidate.threadId), "warning", navigate);
+        showThreadToast(copy, routeThreadId, "warning", navigate);
       }
 
       if (shouldAttemptSystemNotification) {
-        void showSystemThreadNotification(
-          copy,
-          hostThreadRouteId(hostId, candidate.threadId),
-          navigate,
-        );
+        void showSystemThreadNotification(copy, routeThreadId, navigate);
       }
     }
   }, [

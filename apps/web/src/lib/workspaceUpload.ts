@@ -16,6 +16,17 @@ import { resolveHostHttpUrl } from "./wsHttpUrl";
 
 export const WORKSPACE_UPLOAD_LIMIT_LABEL = `${Math.round(WORKSPACE_UPLOAD_MAX_BYTES / (1024 * 1024))}MB`;
 
+export interface WorkspaceUploadEntry {
+  readonly file: File;
+  /** Per-file workspace-relative destination folder; overrides top-level `directory` when set. */
+  readonly directory?: string | null;
+}
+
+interface SyntheticDroppedFile extends File {
+  readonly __saintDropReadError?: string;
+  readonly __saintDropIsDirectory?: boolean;
+}
+
 export interface WorkspaceUploadResult {
   /** Workspace-relative paths written, in drop order. */
   readonly uploaded: string[];
@@ -72,12 +83,16 @@ export async function uploadFilesToWorkspace(input: {
   /** Workspace-relative folder; null for the workspace root. */
   readonly directory: string | null;
   readonly files: readonly File[];
+  /** Optional per-file destination folders (used when uploading dropped folder trees). */
+  readonly entries?: readonly WorkspaceUploadEntry[];
   readonly hostId: HostId;
   readonly onProgress?: (progress: WorkspaceUploadProgress | null) => void;
 }): Promise<WorkspaceUploadResult> {
   const result: WorkspaceUploadResult = { uploaded: [], failures: [] };
-  const totalFiles = input.files.length;
-  const totalBytes = input.files.reduce((sum, file) => sum + Math.max(0, file.size), 0);
+  const uploadEntries: readonly WorkspaceUploadEntry[] =
+    input.entries ?? input.files.map((file) => ({ file, directory: input.directory }));
+  const totalFiles = uploadEntries.length;
+  const totalBytes = uploadEntries.reduce((sum, entry) => sum + Math.max(0, entry.file.size), 0);
   let completedFiles = 0;
   let completedBytes = 0;
 
@@ -108,8 +123,28 @@ export async function uploadFilesToWorkspace(input: {
   };
 
   try {
-    for (const file of input.files) {
+    for (const entry of uploadEntries) {
+      const file = entry.file as SyntheticDroppedFile;
+      const targetDirectory = entry.directory !== undefined ? entry.directory : input.directory;
       emitProgress(file.name, 0);
+      if (file.__saintDropIsDirectory) {
+        result.failures.push({
+          name: file.name,
+          message: "Could not read folder contents for upload.",
+        });
+        completedFiles += 1;
+        emitProgress(file.name, 0);
+        continue;
+      }
+      if (typeof file.__saintDropReadError === "string" && file.__saintDropReadError.length > 0) {
+        result.failures.push({
+          name: file.name,
+          message: file.__saintDropReadError,
+        });
+        completedFiles += 1;
+        emitProgress(file.name, 0);
+        continue;
+      }
       if (file.size > WORKSPACE_UPLOAD_MAX_BYTES) {
         result.failures.push({
           name: file.name,
@@ -121,7 +156,7 @@ export async function uploadFilesToWorkspace(input: {
         continue;
       }
       const params = new URLSearchParams({ cwd: input.cwd, name: file.name });
-      if (input.directory) params.set("directory", input.directory);
+      if (targetDirectory) params.set("directory", targetDirectory);
       try {
         const response = await fetch(
           resolveHostHttpUrl(input.hostId, `${WORKSPACE_UPLOAD_ROUTE_PATH}?${params.toString()}`),
@@ -140,7 +175,7 @@ export async function uploadFilesToWorkspace(input: {
         }
         result.uploaded.push(payload.relativePath);
       } catch (error) {
-        // A dropped folder has no readable body, so fetch rejects it here.
+        // A dropped folder without a readable entry rejects fetch here.
         result.failures.push({
           name: file.name,
           message: error instanceof Error ? error.message : String(error),

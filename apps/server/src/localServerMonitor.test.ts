@@ -15,6 +15,8 @@ import {
   parseProcessInfo,
   parseLsofCwdOutput,
   parseLsofTcpListenOutput,
+  parseWindowsNetstatTcpListenOutput,
+  parseWindowsProcessInfoJson,
   type LocalServerProcessInfo,
 } from "./localServerMonitor";
 
@@ -517,5 +519,42 @@ describe("localServerMonitor", () => {
         family: "tcp4",
       },
     ]);
+  });
+
+  it("parses Windows netstat listeners and Win32_Process JSON into dev server rows", () => {
+    const netstatOutput = [
+      "Active Connections",
+      "  Proto  Local Address          Foreign Address        State           PID",
+      "  TCP    127.0.0.1:5173         0.0.0.0:0              LISTENING       4100",
+      "  TCP    [::1]:3000             [::]:0                 LISTENING       4200",
+      "  TCP    127.0.0.1:5173         127.0.0.1:55555        ESTABLISHED     4100",
+    ].join("\r\n");
+
+    const listeners = parseWindowsNetstatTcpListenOutput(netstatOutput);
+    expect(listeners).toEqual([
+      { pid: 4100, command: "", protocol: "tcp", host: "127.0.0.1", port: 5173, family: "tcp4" },
+      { pid: 4200, command: "", protocol: "tcp", host: "::1", port: 3000, family: "tcp6" },
+    ]);
+
+    const processInfo = parseWindowsProcessInfoJson(
+      JSON.stringify([
+        {
+          ProcessId: 4100,
+          ParentProcessId: 1000,
+          Name: "node.exe",
+          CommandLine: "node.exe ./node_modules/vite/bin/vite.js --port 5173",
+        },
+        {
+          ProcessId: 4200,
+          ParentProcessId: 1000,
+          Name: "bun.exe",
+          CommandLine: "bun.exe run dev --port 3000",
+        },
+      ]),
+    );
+    const servers = buildLocalServerProcesses(listeners, processInfo);
+    expect(servers).toHaveLength(2);
+    expect(servers[0]).toMatchObject({ pid: 4200, command: "bun.exe", ports: [3000] });
+    expect(servers[1]).toMatchObject({ pid: 4100, command: "node.exe", ports: [5173] });
   });
 });

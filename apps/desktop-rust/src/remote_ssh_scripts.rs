@@ -90,6 +90,23 @@ fn preamble(t: &Target) -> Result<String, String> {
     }
     let mut lines = vec![
         "set -eu".to_string(),
+        // Non-interactive login shells on macOS (`zsh -lc`) skip `~/.zshrc`, where Homebrew,
+        // nvm/fnm/volta/mise, and `/usr/sbin` (`lsof`) often live. Add standard tool locations
+        // before probing `node`, and fall back to any installed supported nvm/fnm Node binary.
+        r#"for _p in /opt/homebrew/bin /opt/homebrew/sbin /usr/local/bin /usr/sbin "$HOME/.local/bin" "$HOME/.volta/bin" "$HOME/.asdf/shims" "$HOME/.local/share/mise/shims" "$HOME/.fnm/current/bin" "$HOME/.bun/bin"; do
+  [ -d "$_p" ] || continue
+  case ":$PATH:" in *":$_p:"*) ;; *) PATH="$_p:$PATH" ;; esac
+done
+if ! command -v node >/dev/null 2>&1; then
+  for _nvm in "$HOME/.nvm/versions/node"/*/bin "$HOME/.local/share/fnm/node-versions"/*/installation/bin "$HOME/Library/Application Support/fnm/node-versions"/*/installation/bin; do
+    [ -x "$_nvm/node" ] || continue
+    if "$_nvm/node" -e 'const [a,b]=process.versions.node.split(".").map(Number);process.exit((a>=24||(a===23&&b>=11)||(a===22&&b>=16))?0:1)' 2>/dev/null; then
+      PATH="$_nvm:$PATH"
+    fi
+  done
+fi
+export PATH"#
+            .to_string(),
         format!(r#"root="$HOME/"{}"#, quote_shell(t.remote_root)),
         format!(r#"store_root="$HOME/"{}"#, quote_shell(t.store_root)),
         r#"store="$store_root/versions""#.into(),

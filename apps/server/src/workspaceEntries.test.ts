@@ -760,4 +760,31 @@ describe("searchWorkspaceContent", () => {
     ]);
     expect(result.truncated).toBe(false);
   });
+
+  it("includes symlinked directories in browseWorkspaceEntries and skips broken or file symlinks", async () => {
+    const parent = makeTempDir("saint-browse-symlink-");
+    const targetDir = makeTempDir("saint-browse-target-");
+    fs.mkdirSync(path.join(targetDir, ".git"));
+    const targetFile = path.join(parent, "plain.txt");
+    fs.writeFileSync(targetFile, "hello");
+    fs.mkdirSync(path.join(parent, "real-folder"));
+    fs.symlinkSync(targetDir, path.join(parent, "linked-repo"));
+    fs.symlinkSync(targetFile, path.join(parent, "linked-file"));
+    fs.symlinkSync(path.join(parent, "missing-target"), path.join(parent, "broken-link"));
+
+    const result = await browseWorkspaceEntries({ partialPath: `${parent}${path.sep}` });
+
+    expect(result.entries).toEqual([
+      {
+        name: "linked-repo",
+        fullPath: path.join(parent, "linked-repo"),
+        isGitRepository: true,
+      },
+      {
+        name: "real-folder",
+        fullPath: path.join(parent, "real-folder"),
+        isGitRepository: false,
+      },
+    ]);
+  });
 });

@@ -904,21 +904,40 @@ export async function browseWorkspaceEntries(
   const showHidden = endsWithSeparator || prefix.startsWith(".");
   const lowerPrefix = prefix.toLowerCase();
 
-  const directoryNames = dirents
-    .filter(
-      (dirent) =>
-        dirent.isDirectory() &&
-        dirent.name.toLowerCase().startsWith(lowerPrefix) &&
-        (showHidden || !dirent.name.startsWith(".")),
+  const candidateDirents = dirents.filter(
+    (dirent) =>
+      (dirent.isDirectory() || dirent.isSymbolicLink()) &&
+      dirent.name.toLowerCase().startsWith(lowerPrefix) &&
+      (showHidden || !dirent.name.startsWith(".")),
+  );
+
+  // Follow symlinked directories (common on macOS under `/Volumes`, `/tmp`, and linked repos)
+  // while silently skipping broken symlinks or TCC-protected entries (`EPERM`/`EACCES`).
+  const resolvedDirectoryNames = (
+    await mapWithConcurrency(
+      candidateDirents,
+      BROWSE_REPOSITORY_PROBE_CONCURRENCY,
+      async (dirent) => {
+        if (dirent.isDirectory()) {
+          return dirent.name;
+        }
+        try {
+          const stat = await fs.stat(path.join(parentPath, dirent.name));
+          return stat.isDirectory() ? dirent.name : null;
+        } catch {
+          return null;
+        }
+      },
     )
-    .map((dirent) => dirent.name)
+  )
+    .filter((name): name is string => name !== null)
     .toSorted((left, right) => left.localeCompare(right));
 
   return {
     parentPath,
     // Folder pickers mark repositories, like a native picker's project hints.
     entries: await mapWithConcurrency(
-      directoryNames,
+      resolvedDirectoryNames,
       BROWSE_REPOSITORY_PROBE_CONCURRENCY,
       async (name) => {
         const fullPath = path.join(parentPath, name);

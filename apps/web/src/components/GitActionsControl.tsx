@@ -95,6 +95,7 @@ import { Popover, PopoverPopup, PopoverTrigger } from "~/components/ui/popover";
 import { toastManager, reportToastIssue } from "~/components/ui/toast";
 import { diagnosticIssueReason } from "~/lib/rendererErrorDiagnostics";
 import { openInPreferredEditor } from "~/editorPreferences";
+import { useWorkspaceFileOpener } from "~/lib/workspaceFileOpener";
 import {
   gitBranchesQueryOptions,
   gitInitMutationOptions,
@@ -259,6 +260,7 @@ export default function GitActionsControl({
   onRegisterCommitAndPushTrigger,
 }: GitActionsControlProps) {
   const hostId = useHostId();
+  const workspaceFileOpener = useWorkspaceFileOpener();
   const hideQuickActionLabel = hideQuickActionLabelProp ?? false;
   const variant = variantProp ?? "header";
   const visibleWhen = visibleWhenProp ?? "always";
@@ -1467,6 +1469,17 @@ export default function GitActionsControl({
 
   const openChangedFileInEditor = useCallback(
     (filePath: string) => {
+      if (hostId !== LOCAL_HOST_ID) {
+        if (workspaceFileOpener?.openFile(filePath)) {
+          return;
+        }
+        toastManager.add({
+          type: "info",
+          title: "Open remote files from the Explorer or Diff panel.",
+          data: threadToastData,
+        });
+        return;
+      }
       const api = apiFor(hostId);
       if (!api || !gitCwd) {
         toastManager.add({
@@ -1486,7 +1499,7 @@ export default function GitActionsControl({
         });
       });
     },
-    [gitCwd, threadToastData],
+    [gitCwd, hostId, threadToastData, workspaceFileOpener],
   );
 
   if (!gitCwd) return null;

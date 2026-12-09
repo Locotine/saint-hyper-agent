@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   createTauriDesktopBridge,
+  installNativeFileDragReplay,
   installWindowDragRegionHandler,
   isWindowDragRegionPath,
   parseBinaryComputerPreviewFrame,
@@ -605,5 +606,159 @@ describe("window drag-region bridge", () => {
     cleanup();
     dispatch("mousedown", [nav, header], { detail: 1 });
     expect(invoke).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("installNativeFileDragReplay", () => {
+  it("preserves logical coordinates on macOS/Linux, scales physicalCoords on Windows, and exposes directory readers + read errors", async () => {
+    const { adapter, invoke, emit } = createMockAdapter();
+    invoke.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
+      if (command === "desktop_list_dropped_directory") {
+        return [
+          {
+            path: `${String(args?.path)}/nested.txt`,
+            name: "nested.txt",
+            isDirectory: false,
+            isFile: true,
+          },
+        ];
+      }
+      if (command === "desktop_read_dropped_file") {
+        if (String(args?.path).includes("huge.bin")) {
+          throw new Error("dropped file exceeds maximum inline size (32 MB)");
+        }
+        return btoa("hello");
+      }
+      return undefined;
+    });
+
+    const dispatched: Array<{
+      type: string;
+      clientX: number;
+      clientY: number;
+      dataTransfer: unknown;
+    }> = [];
+    const targetElement = {
+      dispatchEvent: (event: Event) => {
+        const mouse = event as MouseEvent & { dataTransfer?: unknown };
+        dispatched.push({
+          type: mouse.type,
+          clientX: mouse.clientX,
+          clientY: mouse.clientY,
+          dataTransfer: mouse.dataTransfer,
+        });
+        return true;
+      },
+    } as unknown as Element;
+
+    const elementFromPoint = vi.fn(() => targetElement);
+    vi.stubGlobal("window", { devicePixelRatio: 2 });
+    vi.stubGlobal("document", { elementFromPoint });
+    if (typeof MouseEvent === "undefined") {
+      vi.stubGlobal(
+        "MouseEvent",
+        class FakeMouseEvent {
+          type: string;
+          clientX: number;
+          clientY: number;
+          constructor(type: string, init?: { clientX?: number; clientY?: number }) {
+            this.type = type;
+            this.clientX = init?.clientX ?? 0;
+            this.clientY = init?.clientY ?? 0;
+          }
+        },
+      );
+    }
+
+    try {
+      installNativeFileDragReplay(adapter);
+
+      // Logical coordinates (macOS/Linux): must NOT divide by devicePixelRatio (2).
+      emit("desktop:file-drag", {
+        type: "enter",
+        files: [{ path: "/tmp/folder", isDirectory: true }],
+        x: 600,
+        y: 400,
+        physicalCoords: false,
+      });
+      expect(elementFromPoint).toHaveBeenLastCalledWith(600, 400);
+
+      // Physical coordinates (Windows WebView2): MUST divide by devicePixelRatio (2).
+      emit("desktop:file-drag", {
+        type: "over",
+        x: 600,
+        y: 400,
+        physicalCoords: true,
+      });
+      expect(elementFromPoint).toHaveBeenLastCalledWith(300, 200);
+
+      // Drop with both a directory and an oversized file whose read fails.
+      emit("desktop:file-drag", {
+        type: "drop",
+        files: [
+          { path: "/tmp/folder", isDirectory: true },
+          { path: "/tmp/huge.bin", isDirectory: false },
+        ],
+        x: 500,
+        y: 300,
+        physicalCoords: false,
+      });
+      await vi.waitFor(() => expect(dispatched.some((event) => event.type === "drop")).toBe(true));
+
+      const dropEvent = dispatched.find((event) => event.type === "drop")!;
+      const dt = dropEvent.dataTransfer as {
+        files: Array<File & { __saintDropIsDirectory?: boolean; __saintDropReadError?: string }>;
+        items: Array<{
+          webkitGetAsEntry: () => {
+            isDirectory: boolean;
+            createReader?: () => {
+              readEntries: (
+                cb: (
+                  entries: Array<{
+                    isFile: boolean;
+                    name: string;
+                    file: (cb: (f: File) => void) => void;
+                  }>,
+                ) => void,
+              ) => void;
+            };
+          };
+        }>;
+      };
+      expect(dt.files[0]?.__saintDropIsDirectory).toBe(true);
+      expect(dt.files[1]?.__saintDropReadError).toContain("32 MB");
+
+      // Synthetic directory entry exposes working createReader().readEntries() -> child.file().
+      const dirEntry = dt.items[0]!.webkitGetAsEntry();
+      expect(dirEntry.isDirectory).toBe(true);
+      const reader = dirEntry.createReader!();
+      const children = await new Promise<
+        Array<{ isFile: boolean; name: string; file: (cb: (f: File) => void) => void }>
+      >((resolve) => reader.readEntries(resolve));
+      expect(children.map((c) => c.name)).toEqual(["nested.txt"]);
+      const secondBatch = await new Promise<unknown[]>((resolve) => reader.readEntries(resolve));
+      expect(secondBatch).toEqual([]);
+      const nestedFile = await new Promise<File>((resolve) => children[0]!.file(resolve));
+      expect(nestedFile.name).toBe("nested.txt");
+      expect(nestedFile.size).toBe(5);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("bridges notifications.setBadgeCount with clamped non-negative integer counts", async () => {
+    const { adapter, invoke } = createMockAdapter();
+    const bridge = createTauriDesktopBridge(
+      { wsUrl: "ws://127.0.0.1:3773", platform: "darwin", zoomFactor: 1 },
+      adapter,
+    );
+    await bridge.notifications.setBadgeCount?.(3.8);
+    await bridge.notifications.setBadgeCount?.(-5);
+    await bridge.notifications.setBadgeCount?.(0);
+    expect(invoke.mock.calls).toEqual([
+      ["desktop_notifications_set_badge_count", { count: 3 }],
+      ["desktop_notifications_set_badge_count", { count: 0 }],
+      ["desktop_notifications_set_badge_count", { count: 0 }],
+    ]);
   });
 });

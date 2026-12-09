@@ -1655,6 +1655,24 @@ label:has(> select#reasoning-effort) select {
   margin-top: 0.35rem;
 }
 
+.mermaid-diagram__canvas {
+  font-family: var(--font-ui-family);
+  line-height: normal;
+}
+
+.mermaid-diagram__canvas,
+.mermaid-diagram__canvas * {
+  word-break: normal;
+  overflow-wrap: normal;
+}
+
+.mermaid-diagram__canvas > svg {
+  display: block;
+  width: 100%;
+  max-width: 100% !important;
+  height: auto;
+}
+
 /* Local image preview used by editor file and diff views. */
 .local-image-preview {
   position: relative;

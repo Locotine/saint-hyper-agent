@@ -760,7 +760,13 @@ impl BrowserManager {
             let builder = tauri::webview::WebviewBuilder::new(
                 &label,
                 tauri::WebviewUrl::External(parsed_url),
-            );
+            )
+            .on_download(|_webview, event| match event {
+                tauri::webview::DownloadEvent::Requested { destination, .. } => {
+                    crate::sanitize_webview_download_destination(destination)
+                }
+                _ => true,
+            });
             if let Ok(created) = main_window.add_child(builder, pos, size) {
                 #[cfg(target_os = "linux")]
                 linux_overlay::place(

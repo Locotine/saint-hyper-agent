@@ -165,6 +165,18 @@ async function readCurrentFileVersion(
   }
 }
 
+function equivalentLocalPaths(left: string, right: string): boolean {
+  if (left === right) return true;
+  // macOS HFS+ and SMB volumes return NFD paths from realpath() for NFC filenames
+  // (e.g. accented Vietnamese characters).
+  return process.platform === "darwin" && left.normalize("NFC") === right.normalize("NFC");
+}
+
+function isHardLinkUnsupportedError(cause: unknown): boolean {
+  const code = (cause as NodeJS.ErrnoException | null)?.code;
+  return code === "ENOTSUP" || code === "EOPNOTSUPP" || code === "EPERM" || code === "EXDEV";
+}
+
 async function writeFileAtomically(
   workspaceRoot: string,
   filePath: string,
@@ -206,7 +218,7 @@ async function writeFileAtomically(
       mode,
     );
     const realTemporaryPath = await resolveRealPathWithinRoot(realRoot, temporaryPath);
-    if (realTemporaryPath !== temporaryPath) {
+    if (realTemporaryPath === null || !equivalentLocalPaths(realTemporaryPath, temporaryPath)) {
       throw new Error("Temporary write path escaped the workspace root.");
     }
     temporaryPathValidated = true;
@@ -242,8 +254,10 @@ async function writeFileAtomically(
     const realTemporaryPathBeforeRename = await resolveRealPathWithinRoot(realRoot, temporaryPath);
     const temporaryPathStatBeforeRename = await NodeFs.stat(temporaryPath);
     if (
-      realParent !== NodePath.dirname(filePath) ||
-      realTemporaryPathBeforeRename !== temporaryPath ||
+      realParent === null ||
+      realTemporaryPathBeforeRename === null ||
+      !equivalentLocalPaths(realParent, NodePath.dirname(filePath)) ||
+      !equivalentLocalPaths(realTemporaryPathBeforeRename, temporaryPath) ||
       temporaryIdentity === null ||
       temporaryPathStatBeforeRename.dev !== temporaryIdentity.dev ||
       temporaryPathStatBeforeRename.ino !== temporaryIdentity.ino
@@ -268,8 +282,31 @@ async function writeFileAtomically(
       }
     }
     if (options?.noClobber) {
-      await NodeFs.link(temporaryPath, filePath);
-      await NodeFs.unlink(temporaryPath);
+      try {
+        await NodeFs.link(temporaryPath, filePath);
+        await NodeFs.unlink(temporaryPath);
+      } catch (cause) {
+        // exFAT/FAT32/SMB/FUSE volumes (common on macOS external drives & Windows mounts)
+        // reject hardlinks with ENOTSUP/EOPNOTSUPP/EPERM. Re-check lstat and fall back to rename.
+        if (!isHardLinkUnsupportedError(cause)) {
+          throw cause;
+        }
+        const alreadyExists = await NodeFs.lstat(filePath).then(
+          () => true,
+          (statCause: unknown) => {
+            if (isFileNotFoundError(statCause)) return false;
+            throw statCause;
+          },
+        );
+        if (alreadyExists) {
+          const existsError = new Error(
+            `EEXIST: file already exists, '${filePath}'`,
+          ) as NodeJS.ErrnoException;
+          existsError.code = "EEXIST";
+          throw existsError;
+        }
+        await NodeFs.rename(temporaryPath, filePath);
+      }
     } else {
       await NodeFs.rename(temporaryPath, filePath);
     }
@@ -279,7 +316,7 @@ async function writeFileAtomically(
       const realTemporaryPath = await resolveRealPathWithinRoot(realRoot, temporaryPath).catch(
         () => null,
       );
-      if (realTemporaryPath === temporaryPath) {
+      if (realTemporaryPath !== null && equivalentLocalPaths(realTemporaryPath, temporaryPath)) {
         const temporaryPathStat = await NodeFs.stat(temporaryPath).catch(() => null);
         if (
           temporaryPathStat !== null &&

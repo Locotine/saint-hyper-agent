@@ -99,3 +99,10 @@ export function isHtmlPreviewablePath(filePath: string): boolean {
   const extension = lowerCaseExtensionOf(filePath);
   return extension === ".html" || extension === ".htm";
 }
+
+export const SUPPORTED_MERMAID_EXTENSIONS = [".mmd", ".mermaid"] as const;
+
+export function isMermaidPreviewablePath(filePath: string): boolean {
+  const extension = lowerCaseExtensionOf(filePath);
+  return extension === ".mmd" || extension === ".mermaid";
+}

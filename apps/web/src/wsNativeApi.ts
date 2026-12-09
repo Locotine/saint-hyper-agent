@@ -629,9 +629,11 @@ function buildNativeApi(
           anchor.href = url;
           anchor.download = input.defaultFilename;
           anchor.click();
-        } finally {
+        } catch (error) {
           URL.revokeObjectURL(url);
+          throw error;
         }
+        globalThis.setTimeout(() => URL.revokeObjectURL(url), 60_000);
         return null;
       },
       confirm: async (message) => {
