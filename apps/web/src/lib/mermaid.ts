@@ -45,9 +45,12 @@ const DISALLOWED_SVG_TAGS = new Set([
   "link",
   "meta",
   "base",
+  "template",
+  "noscript",
+  "applet",
 ]);
 const URL_ATTR_NAMES = new Set(["href", "xlink:href", "src", "action", "formaction"]);
-const UNSAFE_URL_SCHEME_PATTERN = /^(?:javascript|vbscript):|^data:text\/html/i;
+const UNSAFE_URL_SCHEME_PATTERN = /^(?:javascript|vbscript):|^data:(?:text\/html|image\/svg\+xml)/i;
 const UNSAFE_STYLE_PATTERN = /expression\s*\(|javascript\s*:|url\s*\(\s*["']?\s*javascript:/i;
 
 function normalizeAttrProtocolValue(value: string): string {
@@ -88,21 +91,40 @@ export function extractSvgIntrinsicWidth(svgElement: Element): number | null {
   return null;
 }
 
+function parseMermaidSvgElement(trimmed: string): Element {
+  const parser = new DOMParser();
+  const xmlDoc = parser.parseFromString(trimmed, "image/svg+xml");
+  if (!xmlDoc.querySelector("parsererror")) {
+    const root = xmlDoc.documentElement;
+    if (!root || root.localName.toLowerCase() !== "svg") {
+      throw new Error("Rendered Mermaid output is not an SVG element.");
+    }
+    return root;
+  }
+
+  // Mermaid renders HTML labels inside `<foreignObject>` and returns the HTML
+  // serialization (`innerHTML`), where HTML5 void tags such as `<br>` and HTML
+  // named entities such as `&nbsp;` fail strict `image/svg+xml` parsing. Parse
+  // via the inert HTML5 parser (which preserves SVG/XHTML foreign-content
+  // namespaces and camelCase tag/attribute names) and let XMLSerializer emit
+  // well-formed XML after sanitization.
+  const htmlDoc = parser.parseFromString(trimmed, "text/html");
+  if (htmlDoc.head.children.length > 0 || htmlDoc.body.children.length !== 1) {
+    throw new Error("Rendered Mermaid SVG could not be parsed.");
+  }
+  const svgRoot = htmlDoc.body.firstElementChild;
+  if (!svgRoot || svgRoot.localName.toLowerCase() !== "svg") {
+    throw new Error("Rendered Mermaid SVG could not be parsed.");
+  }
+  return svgRoot;
+}
+
 function sanitizeMermaidSvgDocument(rawSvg: string): RenderedMermaidSvg {
   const trimmed = rawSvg.trim();
   if (!trimmed) {
     throw new Error("Mermaid produced an empty diagram.");
   }
-  const parser = new DOMParser();
-  const doc = parser.parseFromString(trimmed, "image/svg+xml");
-  const parseError = doc.querySelector("parsererror");
-  if (parseError) {
-    throw new Error("Rendered Mermaid SVG could not be parsed.");
-  }
-  const root = doc.documentElement;
-  if (!root || root.localName.toLowerCase() !== "svg") {
-    throw new Error("Rendered Mermaid output is not an SVG element.");
-  }
+  const root = parseMermaidSvgElement(trimmed);
 
   const stack: Element[] = [root];
   while (stack.length > 0) {
@@ -117,19 +139,43 @@ function sanitizeMermaidSvgDocument(rawSvg: string): RenderedMermaidSvg {
     }
     for (const attr of Array.from(current.attributes)) {
       const lowerName = attr.name.toLowerCase();
-      if (lowerName.startsWith("on")) {
-        current.removeAttribute(attr.name);
+      const lowerLocalName = attr.localName.toLowerCase();
+      // HTML5 parsing keeps custom XML prefixes (`x:href`) inside `localName`;
+      // inspect the unprefixed tail too so XML serialization cannot revive a
+      // prefixed attribute into an executable SVG/XLink attribute (mXSS).
+      const colonIndex = lowerName.lastIndexOf(":");
+      const unprefixedName = colonIndex >= 0 ? lowerName.slice(colonIndex + 1) : lowerName;
+      const removeAttr = () => {
+        if (attr.namespaceURI) {
+          current.removeAttributeNS(attr.namespaceURI, attr.localName);
+        } else {
+          current.removeAttribute(attr.name);
+        }
+      };
+      if (
+        lowerName.startsWith("on") ||
+        lowerLocalName.startsWith("on") ||
+        unprefixedName.startsWith("on")
+      ) {
+        removeAttr();
         continue;
       }
-      if (URL_ATTR_NAMES.has(lowerName)) {
+      if (
+        URL_ATTR_NAMES.has(lowerName) ||
+        URL_ATTR_NAMES.has(lowerLocalName) ||
+        URL_ATTR_NAMES.has(unprefixedName)
+      ) {
         const normalized = normalizeAttrProtocolValue(attr.value);
         if (UNSAFE_URL_SCHEME_PATTERN.test(normalized)) {
-          current.removeAttribute(attr.name);
+          removeAttr();
         }
         continue;
       }
-      if (lowerName === "style" && UNSAFE_STYLE_PATTERN.test(attr.value)) {
-        current.removeAttribute(attr.name);
+      if (
+        (lowerName === "style" || lowerLocalName === "style" || unprefixedName === "style") &&
+        UNSAFE_STYLE_PATTERN.test(attr.value)
+      ) {
+        removeAttr();
       }
     }
   }

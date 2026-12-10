@@ -1,3 +1,4 @@
+import { sshHostId } from "@saint/shared/hostId";
 import { QueryClient } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ProjectReadFileResult, ProjectWriteFileResult } from "@saint/contracts";
@@ -9,11 +10,12 @@ const { api, refreshGit } = vi.hoisted(() => ({
 vi.mock("~/nativeApi", () => ({ ensureLocalNativeApi: () => api }));
 vi.mock("./gitReactQuery", () => ({ refreshGitAfterFileWrite: refreshGit }));
 import {
+  discardDeletedWorkspaceFileState,
   flushWorkspaceEditors,
   getWorkspaceEditorSession,
   hasUnsavedWorkspaceEditors,
 } from "./workspaceEditorSession";
-import { projectQueryKeys } from "./projectReactQuery";
+import { projectQueryKeys, withHostKey } from "./projectReactQuery";
 
 const source = (contents = "original", version = "sha256:initial"): ProjectReadFileResult => ({
   relativePath: "src/file.ts",
@@ -172,5 +174,39 @@ describe("workspace editor autosave", () => {
     expect(getWorkspaceEditorSession(client, "/repo", "src/file.ts").getSnapshot().value).toBe(
       "draft",
     );
+  });
+
+  it("discards deleted file sessions and cached reads per host without autosaving them back", async () => {
+    const remoteHost = sshHostId("deadbeef");
+    const { client, session } = setup("/repo");
+    const remoteSession = getWorkspaceEditorSession(client, "/repo", "src/file.ts", remoteHost);
+    remoteSession.subscribe(() => undefined);
+    remoteSession.load(source("remote original"));
+    remoteSession.change("remote draft");
+    client.setQueryData(
+      withHostKey(projectQueryKeys.readFile("/repo", "src/file.ts"), remoteHost),
+      source("remote original"),
+    );
+
+    session.change("local draft");
+    discardDeletedWorkspaceFileState(client, "/repo", ["src"], remoteHost);
+
+    // Remote host session + query are discarded while local host state is untouched.
+    expect(remoteSession.dirty).toBe(false);
+    expect(remoteSession.getSnapshot().key).toBeNull();
+    expect(
+      client.getQueryData(
+        withHostKey(projectQueryKeys.readFile("/repo", "src/file.ts"), remoteHost),
+      ),
+    ).toBeUndefined();
+    expect(session.dirty).toBe(true);
+    expect(client.getQueryData(projectQueryKeys.readFile("/repo", "src/file.ts"))).toBeDefined();
+
+    // Discarding the local file stops autosave from recreating it on disk.
+    discardDeletedWorkspaceFileState(client, "/repo", ["src/file.ts"]);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(api.projects.writeFile).not.toHaveBeenCalled();
+    expect(session.dirty).toBe(false);
+    expect(client.getQueryData(projectQueryKeys.readFile("/repo", "src/file.ts"))).toBeUndefined();
   });
 });

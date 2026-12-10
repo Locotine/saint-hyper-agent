@@ -2,6 +2,7 @@ import type { NativeApi } from "@saint/contracts";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, vi } from "vitest";
 import { cleanup } from "vitest-browser-react";
+import { EDITOR_PREVIEW_MODE_STORAGE_KEY } from "../lib/filePreviewMode";
 import { EditorWorkspaceView } from "./EditorWorkspaceView";
 import { SidebarProvider } from "./ui/sidebar";
 
@@ -11,6 +12,7 @@ let previousAppearance: Map<string, string | null>;
 
 export function installEditorWorkspaceFixture() {
   beforeEach(() => {
+    localStorage.removeItem(EDITOR_PREVIEW_MODE_STORAGE_KEY);
     previousAppearance = new Map(
       ["style", "class", "data-window-material", "data-window-translucency"].map((attribute) => [
         attribute,
@@ -40,6 +42,7 @@ export function installEditorWorkspaceFixture() {
 
   afterEach(async () => {
     await cleanup();
+    localStorage.removeItem(EDITOR_PREVIEW_MODE_STORAGE_KEY);
     for (const [attribute, value] of previousAppearance) {
       if (value === null) document.documentElement.removeAttribute(attribute);
       else document.documentElement.setAttribute(attribute, value);

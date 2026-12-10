@@ -21,6 +21,7 @@ export interface WorkspaceFileEditorPaneProps {
   onReferenceInChat?: ((reference: ChatFileReference) => void) | undefined;
   resolvedTheme: "light" | "dark";
   onClose: () => void;
+  onFileDeleted?: (() => void) | undefined;
   onDirtyChange?: ((dirty: boolean) => void) | undefined;
   onSavingChange?: ((saving: boolean) => void) | undefined;
 }
@@ -33,6 +34,7 @@ export function WorkspaceFileEditorPane(props: WorkspaceFileEditorPaneProps) {
     enabled: true,
     surfaceRef: paneRef,
     onClose: props.onClose,
+    onFileDeleted: props.onFileDeleted,
     onDirtyChange: props.onDirtyChange,
     onSavingChange: props.onSavingChange,
   });

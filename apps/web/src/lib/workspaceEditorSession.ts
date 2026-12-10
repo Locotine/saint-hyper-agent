@@ -10,11 +10,15 @@ import { projectReadFileQueryOptions } from "./projectReactQuery";
 import {
   INITIAL_WORKSPACE_FILE_EDITOR_STATE,
   isWorkspaceFileEditorDirty,
+  isWorkspaceFileNotFoundError,
+  matchesDeletedWorkspacePath,
   resolveWorkspaceFileEditorFormat,
   workspaceFileEditorKey,
   workspaceFileEditorReducer,
   type WorkspaceFileEditorAction,
 } from "./workspaceFileEditor";
+
+export { isWorkspaceFileNotFoundError, matchesDeletedWorkspacePath };
 
 export const WORKSPACE_EDITOR_AUTOSAVE_MS = 400;
 
@@ -230,6 +234,14 @@ export class WorkspaceEditorSession {
     this.paused = false;
     void this.flush(true);
   };
+
+  /** Drops an in-memory session for a file removed from disk so autosave never recreates it. */
+  discard = () => {
+    this.paused = true;
+    this.clearTimer();
+    this.dispatch({ type: "closed" });
+    this.release();
+  };
 }
 
 export function getWorkspaceEditorSession(
@@ -279,6 +291,49 @@ export function hasUnsavedWorkspaceEditors(client: QueryClient, cwd?: string | n
   return [...(sessions.get(client)?.values() ?? [])].some(
     (session) => (cwd == null || session.cwd === cwd) && (session.dirty || session.saving),
   );
+}
+
+/**
+ * Discards in-memory editor buffers and cached file-read queries for paths that
+ * have been removed from disk on the given host (local or remote).
+ */
+export function discardDeletedWorkspaceFileState(
+  client: QueryClient,
+  cwd: string,
+  deletedPaths: readonly string[],
+  hostId: HostId = LOCAL_HOST_ID,
+): void {
+  if (deletedPaths.length === 0) return;
+  const entries = sessions.get(client);
+  if (entries) {
+    for (const session of Array.from(entries.values())) {
+      if (
+        session.cwd === cwd &&
+        session.hostId === hostId &&
+        matchesDeletedWorkspacePath(session.relativePath, deletedPaths)
+      ) {
+        session.discard();
+      }
+    }
+  }
+  const expectedHostSlot = hostId === LOCAL_HOST_ID ? undefined : hostId;
+  const matchingQueries = client.getQueryCache().findAll({
+    queryKey: ["projects", "read-file", cwd],
+    predicate: (query) => {
+      if (query.queryKey[4] !== expectedHostSlot) return false;
+      const requested = typeof query.queryKey[3] === "string" ? query.queryKey[3] : null;
+      const resolved =
+        (query.state.data as ProjectReadFileResult | undefined)?.relativePath ?? null;
+      return (
+        (requested !== null && matchesDeletedWorkspacePath(requested, deletedPaths)) ||
+        (resolved !== null && matchesDeletedWorkspacePath(resolved, deletedPaths))
+      );
+    },
+  });
+  for (const query of matchingQueries) {
+    void client.cancelQueries({ queryKey: query.queryKey, exact: true });
+    client.removeQueries({ queryKey: query.queryKey, exact: true });
+  }
 }
 
 export async function flushWorkspaceEditors(

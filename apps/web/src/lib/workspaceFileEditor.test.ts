@@ -3,6 +3,8 @@ import { describe, expect, it } from "vitest";
 import {
   INITIAL_WORKSPACE_FILE_EDITOR_STATE,
   isWorkspaceFileEditorDirty,
+  isWorkspaceFileNotFoundError,
+  matchesDeletedWorkspacePath,
   resolveWorkspaceFileEditorFormat,
   resolveWorkspaceFileEditorReadOnlyReason,
   workspaceFileEditorKey,
@@ -11,6 +13,7 @@ import {
   type WorkspaceFileEditorFormat,
   type WorkspaceFileEditorState,
 } from "./workspaceFileEditor";
+import { closeDeletedPathsInSplitLayout, type EditorSplitLayoutState } from "../editorViewState";
 
 function reduce(
   state: WorkspaceFileEditorState,
@@ -243,5 +246,71 @@ describe("workspaceFileEditorReducer", () => {
   it("resets everything when the editor closes", () => {
     const state = reduce(INITIAL_WORKSPACE_FILE_EDITOR_STATE, LOADED, { type: "closed" });
     expect(state).toEqual(INITIAL_WORKSPACE_FILE_EDITOR_STATE);
+  });
+});
+
+describe("deleted file matching and split layout cleanup", () => {
+  it("matches exact files and descendants of deleted directories only", () => {
+    expect(matchesDeletedWorkspacePath(".abc", [".abc"])).toBe(true);
+    expect(matchesDeletedWorkspacePath("docs/a.md", ["docs"])).toBe(true);
+    expect(matchesDeletedWorkspacePath("docs/nested/b.md", ["docs/"])).toBe(true);
+    expect(matchesDeletedWorkspacePath("docs-other/a.md", ["docs"])).toBe(false);
+    expect(matchesDeletedWorkspacePath("src/app.ts", [".abc"])).toBe(false);
+  });
+
+  it("identifies ENOENT and missing-file errors without matching permission or network errors", () => {
+    expect(
+      isWorkspaceFileNotFoundError(
+        new Error(
+          "workspaceFileSystem.realpath failed for /home/ubuntu/repo: ENOENT: no such file or directory, realpath '/home/ubuntu/repo/.abc'",
+        ),
+      ),
+    ).toBe(true);
+    expect(
+      isWorkspaceFileNotFoundError(Object.assign(new Error("missing"), { code: "ENOENT" })),
+    ).toBe(true);
+    expect(isWorkspaceFileNotFoundError(new Error(".abc no longer exists."))).toBe(true);
+    expect(isWorkspaceFileNotFoundError(new Error("EACCES: permission denied"))).toBe(false);
+    expect(isWorkspaceFileNotFoundError(new Error("This host is not connected."))).toBe(false);
+  });
+
+  it("closes deleted files and folder descendants across all split groups", () => {
+    const layout: EditorSplitLayoutState = {
+      groups: [
+        {
+          id: "group-1",
+          openFilePaths: ["README.md", "docs/a.md", ".abc"],
+          selectedFilePath: ".abc",
+        },
+        {
+          id: "group-2",
+          openFilePaths: ["docs/sub/b.md"],
+          selectedFilePath: "docs/sub/b.md",
+        },
+      ],
+      activeGroupId: "group-1",
+      direction: "horizontal",
+      sizes: [50, 50],
+    };
+
+    const afterDelete = closeDeletedPathsInSplitLayout(layout, [".abc", "docs"]);
+    expect(afterDelete.groups).toEqual([
+      {
+        id: "group-1",
+        openFilePaths: ["README.md"],
+        selectedFilePath: "README.md",
+      },
+    ]);
+    expect(afterDelete.sizes).toEqual([100]);
+
+    // Deleting the last remaining file clears the single group cleanly.
+    const empty = closeDeletedPathsInSplitLayout(afterDelete, ["README.md"]);
+    expect(empty.groups).toEqual([
+      {
+        id: "group-1",
+        openFilePaths: [],
+        selectedFilePath: null,
+      },
+    ]);
   });
 });

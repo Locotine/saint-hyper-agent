@@ -1,16 +1,20 @@
-import type { ProjectReadFileResult } from "@saint/contracts";
+import type { ProjectFileChangeEvent, ProjectReadFileResult } from "@saint/contracts";
 import { useHostId } from "~/hosts/hostScope";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useCallback, useEffect, useMemo, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useMemo, useRef, useSyncExternalStore } from "react";
 
 import { isRpcCapacityExceededError } from "~/lib/expensiveReadRetry";
 import { projectReadFileQueryOptions, refetchFreshProjectFileQuery } from "~/lib/projectReactQuery";
 import { refreshGitAfterFileWrite } from "~/lib/gitReactQuery";
 import { useProjectFileChangeSubscription } from "./useProjectFileChangeSubscription";
-import { getWorkspaceEditorSession } from "~/lib/workspaceEditorSession";
+import {
+  discardDeletedWorkspaceFileState,
+  getWorkspaceEditorSession,
+} from "~/lib/workspaceEditorSession";
 import {
   INITIAL_WORKSPACE_FILE_EDITOR_STATE,
   isWorkspaceFileEditorDirty,
+  isWorkspaceFileNotFoundError,
   resolveWorkspaceFileEditorReadOnlyReason,
 } from "~/lib/workspaceFileEditor";
 
@@ -18,6 +22,7 @@ export interface UseWorkspaceFileEditorInput {
   cwd: string | null;
   filePath: string | null;
   enabled: boolean;
+  onFileDeleted?: (() => void) | undefined;
 }
 
 const subscribeEmpty = () => () => undefined;
@@ -88,35 +93,102 @@ export function useWorkspaceFileEditor(input: UseWorkspaceFileEditorInput) {
     }),
   );
   const controller = useWorkspaceFileEditorBuffer({ ...input, file: fileQuery.data });
-  const onFileChange = useCallback(() => {
-    if (!input.cwd) return;
-    void refetchFreshProjectFileQuery(client, {
-      cwd: input.cwd,
-      relativePath: input.filePath,
+  const reportedDeletedRefreshRef = useRef<string | null>(null);
+  const { onFileDeleted } = input;
+  const resolvedRelativePath = fileQuery.data?.relativePath ?? null;
+  const onFileChange = useCallback(
+    (event: ProjectFileChangeEvent) => {
+      if (!input.cwd) return;
+      void refreshGitAfterFileWrite(client, input.cwd, hostId).catch(() => undefined);
+      if (event.type === "deleted" && !controller.dirty && onFileDeleted) {
+        discardDeletedWorkspaceFileState(
+          client,
+          input.cwd,
+          [
+            ...(resolvedRelativePath ? [resolvedRelativePath] : []),
+            ...(input.filePath ? [input.filePath] : []),
+          ],
+          hostId,
+        );
+        onFileDeleted();
+        return;
+      }
+      void refetchFreshProjectFileQuery(client, {
+        cwd: input.cwd,
+        relativePath: input.filePath,
+        hostId,
+      });
+    },
+    [
+      client,
+      controller.dirty,
       hostId,
-    });
-    void refreshGitAfterFileWrite(client, input.cwd, hostId).catch(() => undefined);
-  }, [client, hostId, input.cwd, input.filePath]);
+      input.cwd,
+      input.filePath,
+      onFileDeleted,
+      resolvedRelativePath,
+    ],
+  );
   useProjectFileChangeSubscription({
     hostId,
     cwd: input.cwd,
-    relativePath: fileQuery.data?.relativePath ?? null,
+    relativePath: resolvedRelativePath,
     enabled: input.enabled,
     onChange: onFileChange,
   });
+  const deletedOnRefresh =
+    fileQuery.data !== undefined &&
+    !controller.dirty &&
+    !fileQuery.isFetching &&
+    isWorkspaceFileNotFoundError(fileQuery.error) &&
+    onFileDeleted !== undefined;
+  const deletedRefreshKey = deletedOnRefresh
+    ? `${input.cwd ?? ""}\0${input.filePath ?? ""}\0${fileQuery.errorUpdatedAt}`
+    : null;
+  useEffect(() => {
+    if (!deletedOnRefresh || deletedRefreshKey === null || !onFileDeleted) {
+      return;
+    }
+    if (reportedDeletedRefreshRef.current === deletedRefreshKey) {
+      return;
+    }
+    reportedDeletedRefreshRef.current = deletedRefreshKey;
+    if (input.cwd) {
+      discardDeletedWorkspaceFileState(
+        client,
+        input.cwd,
+        [
+          ...(resolvedRelativePath ? [resolvedRelativePath] : []),
+          ...(input.filePath ? [input.filePath] : []),
+        ],
+        hostId,
+      );
+    }
+    onFileDeleted();
+  }, [
+    client,
+    deletedOnRefresh,
+    deletedRefreshKey,
+    hostId,
+    input.cwd,
+    input.filePath,
+    onFileDeleted,
+    resolvedRelativePath,
+  ]);
   // A capacity rejection on a re-read is transient: the query keeps its data
   // and refetches on its own interval, so the buffer stays editable.
   const transient = fileQuery.data !== undefined && isRpcCapacityExceededError(fileQuery.error);
   return {
     ...controller,
     loading: fileQuery.isLoading,
-    loadError: transient
-      ? null
-      : fileQuery.error instanceof Error
-        ? fileQuery.error.message
-        : fileQuery.error
-          ? "Could not read file."
-          : null,
+    loadError:
+      transient || deletedOnRefresh
+        ? null
+        : fileQuery.error instanceof Error
+          ? fileQuery.error.message
+          : fileQuery.error
+            ? "Could not read file."
+            : null,
   };
 }
 

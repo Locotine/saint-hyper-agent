@@ -8,12 +8,9 @@
 import type { ProjectFileChangeEvent, ProjectReadFileResult } from "@saint/contracts";
 import { LOCAL_HOST_ID } from "@saint/shared/hostId";
 import {
-  isHtmlPreviewablePath,
-  isMermaidPreviewablePath,
   isSupportedLocalImagePath,
   isSupportedLocalPdfPath,
   isSupportedLocalVideoPath,
-  lowerCaseExtensionOf,
 } from "@saint/shared/localPreviewFiles";
 import {
   isLocalAbsolutePath,
@@ -47,6 +44,15 @@ import {
 import { resolveDiffThemeName, type DiffThemeName } from "~/lib/diffRendering";
 import { extractEditorGutterChanges, type EditorGutterChangeRange } from "~/lib/editorGutterDiff";
 import { formatFileCommentRange, type FileCommentSelection } from "~/lib/fileComments";
+import {
+  isMarkdownPreviewablePath,
+  readStoredFilePreviewModes,
+  resolveFilePreviewEnabled,
+  resolvePreviewableFileKind,
+  updateStoredFilePreviewMode,
+  withFilePreviewMode,
+  type FilePreviewModesByKind,
+} from "~/lib/filePreviewMode";
 import { showFileReferenceContextMenu } from "~/lib/fileReferenceContextMenu";
 import { gitWorkingTreeDiffQueryOptions } from "~/lib/gitReactQuery";
 import { PlusIcon } from "~/lib/icons";
@@ -74,7 +80,11 @@ import { useRemoteHostAlias } from "~/hooks/useRemoteSshState";
 import { downloadUrlAsBlob } from "~/lib/browserDownload";
 import { buildLocalImageUrlOrNull, localImageFileName } from "~/lib/localImageUrls";
 import { downloadWorkspaceFiles } from "~/lib/workspaceDownload";
-import { resolveWorkspaceFileEditorReadOnlyReason } from "~/lib/workspaceFileEditor";
+import { discardDeletedWorkspaceFileState } from "~/lib/workspaceEditorSession";
+import {
+  isWorkspaceFileNotFoundError,
+  resolveWorkspaceFileEditorReadOnlyReason,
+} from "~/lib/workspaceFileEditor";
 import { readLocalNativeApi } from "~/nativeApi";
 import { apiFor, useHostId } from "~/hosts/hostScope";
 import ChatMarkdown from "./ChatMarkdown";
@@ -95,12 +105,7 @@ import { toastManager } from "./ui/toast";
 import { CodeEditorPane } from "./codeEditor/CodeEditorPane";
 import { useCodeEditorSaveKeyDownHandler } from "./codeEditor/editorSaveShortcut";
 
-const MARKDOWN_PREVIEW_EXTENSIONS = new Set([".markdown", ".md", ".mdx"]);
-
-export function isMarkdownPreviewablePath(filePath: string): boolean {
-  const extension = lowerCaseExtensionOf(filePath);
-  return extension !== null && MARKDOWN_PREVIEW_EXTENSIONS.has(extension);
-}
+export { isMarkdownPreviewablePath };
 
 function parentDirectoryFromPath(path: string): string | null {
   const normalized = path.replace(/\\/g, "/");
@@ -454,14 +459,19 @@ export interface WorkspaceFilePreviewProps {
    */
   filePath: string | null;
   /**
-   * Initial markdown render mode per file. Editor and dock file panes default
-   * to rendered Preview; omit (or pass false) for source-first surfaces such
-   * as the Explorer pane. The header toggle still lets the user flip either
-   * way. Use the controlled mode to preserve choices across preview remounts.
+   * Initial markdown render mode before the user toggles Source/Preview.
+   * Editor and dock file panes default to rendered Preview; omit (or pass
+   * false) for source-first surfaces such as the Explorer pane. Once toggled,
+   * the chosen mode stays active when switching between files of the same
+   * previewable kind (Markdown, HTML, Mermaid). Pass `previewModeStorageKey`
+   * to persist that preference across remounts and sessions, or use the
+   * controlled props to manage it from a parent shell.
    */
   markdownPreviewDefault?: boolean;
-  /** Controlled mode for surfaces that preserve choices across preview remounts. */
-  markdownPreviewEnabled?: boolean;
+  /** Optional localStorage key that seeds and persists sticky Source/Preview choices. */
+  previewModeStorageKey?: string | undefined;
+  /** Controlled mode for surfaces that preserve per-group choices across remounts. */
+  markdownPreviewEnabled?: boolean | undefined;
   onMarkdownPreviewChange?: (rendered: boolean) => void;
   /** Enables guarded editing for complete, supported files inside the workspace. */
   editable?: boolean;
@@ -473,6 +483,8 @@ export interface WorkspaceFilePreviewProps {
   onAskWhyInChat?: ((reference: ChatFileReference) => void) | undefined;
   onCommentInChat?: ((comment: FileCommentSelection) => void) | undefined;
   onEditFile?: ((filePath: string) => void) | undefined;
+  /** Called when the currently previewed file is deleted on disk (local or remote). */
+  onFileDeleted?: ((filePath: string) => void) | undefined;
 }
 
 export function WorkspaceFilePreview(props: WorkspaceFilePreviewProps) {
@@ -487,6 +499,7 @@ export function WorkspaceFilePreview(props: WorkspaceFilePreviewProps) {
     filePath: requestedFilePath,
     onAskWhyInChat,
     onCommentInChat,
+    onFileDeleted,
     onReferenceInChat,
     workspaceRoot,
   } = props;
@@ -520,25 +533,27 @@ export function WorkspaceFilePreview(props: WorkspaceFilePreviewProps) {
     filePath !== null && fileIsBinaryPreview && isScratchWorkspacePath(filePath);
   const fileNeedsLocalPreviewGrant =
     filePath !== null && fileIsLocalAbsolute && !fileIsScratchBinaryPreview;
-  const fileIsMarkdown = filePath !== null && isMarkdownPreviewablePath(filePath);
-  const fileIsHtml = filePath !== null && isHtmlPreviewablePath(filePath);
-  const fileIsMermaid = filePath !== null && isMermaidPreviewablePath(filePath);
-  // Per-file overrides of the markdown-preview default, keyed like the
-  // relocation request so each file remembers its own view mode for the
-  // surface's lifetime. Deriving (instead of syncing state in an effect)
-  // means switching files applies that file's choice in the same render, with
-  // no stale-value flash.
-  const [markdownPreviewOverrides, setMarkdownPreviewOverrides] = useState<
-    ReadonlyMap<string, boolean>
-  >(() => new Map());
+  const previewKind = resolvePreviewableFileKind(filePath);
+  const fileIsMarkdown = previewKind === "markdown";
+  const fileIsHtml = previewKind === "html";
+  const fileIsMermaid = previewKind === "mermaid";
+  // Sticky Source/Preview choices per previewable kind (Markdown, HTML, Mermaid)
+  // so clicking Preview (or Source) stays active as the user switches across
+  // files instead of dropping back to the surface default on every file.
+  // Initializing from optional storage on mount keeps sibling split panes
+  // independent (e.g. Source next to Preview) while remounts and reloads keep
+  // the user's last choice with no stale-value flash.
+  const [previewModesByKind, setPreviewModesByKind] = useState<FilePreviewModesByKind>(() =>
+    props.previewModeStorageKey ? readStoredFilePreviewModes(props.previewModeStorageKey) : {},
+  );
   const hostId = useHostId();
   const hostAlias = useRemoteHostAlias(hostId);
-  const markdownPreviewKey = `${workspaceRoot ?? ""}\0${filePath ?? ""}`;
-  const markdownPreviewEnabled =
-    props.markdownPreviewEnabled ??
-    markdownPreviewOverrides.get(markdownPreviewKey) ??
-    // HTML and standalone Mermaid files open rendered; Source stays one click away.
-    (fileIsHtml || fileIsMermaid || markdownPreviewDefault);
+  const markdownPreviewEnabled = resolveFilePreviewEnabled({
+    kind: previewKind,
+    markdownPreviewDefault,
+    controlledEnabled: props.markdownPreviewEnabled,
+    preferredModes: previewModesByKind,
+  });
   // The rendered page streams from the server, so the text read is skipped.
   const showHtmlPreview = fileIsHtml && markdownPreviewEnabled;
   const showMermaidPreview = fileIsMermaid && markdownPreviewEnabled;
@@ -576,54 +591,12 @@ export function WorkspaceFilePreview(props: WorkspaceFilePreviewProps) {
       : null;
   const watchedWorkspaceRelativePath =
     resolvedWorkspaceRelativePath ??
-    (fileIsBinaryPreview &&
+    ((fileIsBinaryPreview || showHtmlPreview) &&
     workspaceRoot &&
     requestedFilePath &&
     isWorkspaceRelativePathSafe(requestedFilePath)
       ? requestedFilePath
       : null);
-  const handleWatchedFileChange = useCallback(
-    (event: ProjectFileChangeEvent) => {
-      if (!workspaceRoot || !watchedWorkspaceRelativePath) return;
-      void refetchFreshProjectFileQuery(queryClient, {
-        cwd: workspaceRoot,
-        relativePath: requestedFilePath,
-        hostId,
-      });
-      // The read-only change gutter and any mounted Source control / diff pane
-      // render from the active working-tree diff queries, so refresh them now
-      // (serialized on the shared Git queue); a bare invalidation would leave
-      // them stale until the window regains focus. Only active variants are
-      // re-read, so an idle workspace costs nothing here.
-      void refreshGitAfterFileWrite(queryClient, workspaceRoot, hostId);
-      if (fileIsBinaryPreview) {
-        setBinaryPreviewReloading(true);
-        setBinaryPreviewRevision((current) => current + 1);
-      }
-      if (event.type === "changed") {
-        setRelocation((current) =>
-          current?.requestedKey === relocationRequestKey ? null : current,
-        );
-        setBinaryPreviewErrorKey((current) => (current === relocationRequestKey ? null : current));
-      }
-    },
-    [
-      hostId,
-      fileIsBinaryPreview,
-      queryClient,
-      relocationRequestKey,
-      requestedFilePath,
-      watchedWorkspaceRelativePath,
-      workspaceRoot,
-    ],
-  );
-  useProjectFileChangeSubscription({
-    hostId,
-    cwd: workspaceRoot,
-    relativePath: watchedWorkspaceRelativePath,
-    enabled: liveRevalidationEnabled && watchedWorkspaceRelativePath !== null,
-    onChange: handleWatchedFileChange,
-  });
 
   // Out-of-root relocation kicks in only after the workspace-relative text
   // read or binary preview has actually failed. A reference the read RPC or
@@ -709,6 +682,109 @@ export function WorkspaceFilePreview(props: WorkspaceFilePreviewProps) {
         }
       : null;
   const editBufferDirty = editor.dirty;
+  const reportedDeletedRefreshRef = useRef<string | null>(null);
+  const handleWatchedFileChange = useCallback(
+    (event: ProjectFileChangeEvent) => {
+      if (!workspaceRoot || !watchedWorkspaceRelativePath) return;
+      // The read-only change gutter and any mounted Source control / diff pane
+      // render from the active working-tree diff queries, so refresh them now
+      // (serialized on the shared Git queue); a bare invalidation would leave
+      // them stale until the window regains focus. Only active variants are
+      // re-read, so an idle workspace costs nothing here.
+      void refreshGitAfterFileWrite(queryClient, workspaceRoot, hostId);
+      if (event.type === "deleted") {
+        if (requestedFilePath !== null && onFileDeleted && !editBufferDirty) {
+          discardDeletedWorkspaceFileState(
+            queryClient,
+            workspaceRoot,
+            [watchedWorkspaceRelativePath, requestedFilePath],
+            hostId,
+          );
+          onFileDeleted(requestedFilePath);
+          return;
+        }
+      }
+      if (!fileIsBinaryPreview && !showHtmlPreview) {
+        void refetchFreshProjectFileQuery(queryClient, {
+          cwd: workspaceRoot,
+          relativePath: requestedFilePath,
+          hostId,
+        });
+      }
+      if (fileIsBinaryPreview || showHtmlPreview) {
+        if (fileIsBinaryPreview) {
+          setBinaryPreviewReloading(true);
+        }
+        setBinaryPreviewRevision((current) => current + 1);
+      }
+      if (event.type === "changed") {
+        setRelocation((current) =>
+          current?.requestedKey === relocationRequestKey ? null : current,
+        );
+        setBinaryPreviewErrorKey((current) => (current === relocationRequestKey ? null : current));
+      }
+    },
+    [
+      editBufferDirty,
+      fileIsBinaryPreview,
+      hostId,
+      onFileDeleted,
+      queryClient,
+      relocationRequestKey,
+      requestedFilePath,
+      showHtmlPreview,
+      watchedWorkspaceRelativePath,
+      workspaceRoot,
+    ],
+  );
+  useProjectFileChangeSubscription({
+    hostId,
+    cwd: workspaceRoot,
+    relativePath: watchedWorkspaceRelativePath,
+    enabled: liveRevalidationEnabled && watchedWorkspaceRelativePath !== null,
+    onChange: handleWatchedFileChange,
+  });
+
+  const deletedOnRefresh =
+    fileQuery.data !== undefined &&
+    !editBufferDirty &&
+    !fileQuery.isFetching &&
+    isWorkspaceFileNotFoundError(fileQuery.error) &&
+    onFileDeleted !== undefined &&
+    requestedFilePath !== null;
+  const deletedRefreshKey = deletedOnRefresh
+    ? `${relocationRequestKey}\0${fileQuery.errorUpdatedAt}`
+    : null;
+  useEffect(() => {
+    if (!deletedOnRefresh || deletedRefreshKey === null || !requestedFilePath || !onFileDeleted) {
+      return;
+    }
+    if (reportedDeletedRefreshRef.current === deletedRefreshKey) {
+      return;
+    }
+    reportedDeletedRefreshRef.current = deletedRefreshKey;
+    if (workspaceRoot) {
+      discardDeletedWorkspaceFileState(
+        queryClient,
+        workspaceRoot,
+        resolvedWorkspaceRelativePath
+          ? [resolvedWorkspaceRelativePath, requestedFilePath]
+          : [requestedFilePath],
+        hostId,
+      );
+    }
+    onFileDeleted(requestedFilePath);
+  }, [
+    deletedOnRefresh,
+    deletedRefreshKey,
+    hostId,
+    onFileDeleted,
+    queryClient,
+    requestedFilePath,
+    resolvedWorkspaceRelativePath,
+    workspaceRoot,
+  ]);
+
   const editBufferExternallyChanged =
     editBufferDirty &&
     editableDocument != null &&
@@ -982,7 +1058,12 @@ export function WorkspaceFilePreview(props: WorkspaceFilePreviewProps) {
     void taskWriteQueueRef.current;
   };
   const handleMarkdownPreviewChange = (rendered: boolean) => {
-    setMarkdownPreviewOverrides((current) => new Map(current).set(markdownPreviewKey, rendered));
+    if (previewKind !== null) {
+      setPreviewModesByKind((current) => withFilePreviewMode(current, previewKind, rendered));
+      if (props.previewModeStorageKey) {
+        updateStoredFilePreviewMode(props.previewModeStorageKey, previewKind, rendered);
+      }
+    }
     props.onMarkdownPreviewChange?.(rendered);
   };
   // Toggling a task rewrites the file, so only enable it when the preview
@@ -1075,7 +1156,7 @@ export function WorkspaceFilePreview(props: WorkspaceFilePreviewProps) {
   const fileReadError = fileQuery.error;
   const fileReadCapacityError = isRpcCapacityExceededError(fileReadError);
   const showFileReadErrorIndicator =
-    hasFileContents && fileReadError !== null && !activeEditBuffer?.error;
+    hasFileContents && fileReadError !== null && !activeEditBuffer?.error && !deletedOnRefresh;
 
   return (
     <div className="flex h-full min-h-0 min-w-0 flex-1 flex-col app-content-surface">

@@ -47,6 +47,8 @@ import { FileEntryIcon } from "~/components/chat/FileEntryIcon";
 import { fileRowClassName } from "~/components/chat/fileRowStyles";
 import { PanelStateMessage } from "~/components/chat/PanelStateMessage";
 import { WorkspaceFilePreview } from "~/components/WorkspaceFilePreview";
+import { LIBRARY_PREVIEW_MODE_STORAGE_KEY } from "~/lib/filePreviewMode";
+import { matchesDeletedWorkspacePath } from "~/lib/workspaceFileEditor";
 import {
   AddPlusIcon,
   ArrowLeftIcon,
@@ -263,7 +265,13 @@ export function LibraryPanel({ open, variant, projectId, onClose }: LibraryPanel
     setDeleteTarget(null);
     if (!target) return;
     const deleted = await library.deleteEntry(target.relativePath);
-    if (deleted && previewPath === target.relativePath) setPreviewPath(null);
+    if (
+      deleted &&
+      previewPath !== null &&
+      matchesDeletedWorkspacePath(previewPath, [target.relativePath])
+    ) {
+      setPreviewPath(null);
+    }
   }, [deleteTarget, library, previewPath]);
 
   const commitRename = useCallback(async () => {
@@ -467,7 +475,9 @@ export function LibraryPanel({ open, variant, projectId, onClose }: LibraryPanel
               workspaceRoot={library.root}
               filePath={previewPath}
               markdownPreviewDefault
+              previewModeStorageKey={LIBRARY_PREVIEW_MODE_STORAGE_KEY}
               editable={false}
+              onFileDeleted={() => setPreviewPath(null)}
             />
           </div>
         </div>

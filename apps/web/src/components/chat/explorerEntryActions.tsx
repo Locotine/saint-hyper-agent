@@ -27,6 +27,7 @@ import {
   downloadWorkspaceFiles,
   folderNameOfWorkspaceRoot,
 } from "~/lib/workspaceDownload";
+import { discardDeletedWorkspaceFileState } from "~/lib/workspaceEditorSession";
 import { ensureLocalNativeApi } from "~/nativeApi";
 import { RenameDialog } from "../RenameDialog";
 import { toastManager } from "../ui/toast";
@@ -111,6 +112,8 @@ export function useExplorerEntryActions(input: {
   readonly onSelectFile?: (path: string) => void;
   /** File open in the preview: seeds a multi-selection and follows a move or rename. */
   readonly selectedFilePath?: string | null;
+  /** Called immediately after entries are deleted so open file viewers close them. */
+  readonly onDeleteEntries?: ((paths: readonly string[]) => void) | undefined;
   /** Navigates the Explorer root into a child directory when provided. */
   readonly onNavigateIntoDirectory?: (relativePath: string) => void;
 }): {
@@ -145,7 +148,7 @@ export function useExplorerEntryActions(input: {
     setNameRequestState(request);
     setNameDialogOpen(true);
   };
-  const { workspaceRoot, onReferenceInChat, onSelectFile } = input;
+  const { workspaceRoot, onDeleteEntries, onReferenceInChat, onSelectFile } = input;
   const selectedFilePath = input.selectedFilePath ?? null;
   // Tagged with its workspace and open file: a selection never outlives a root
   // change, and opening another file (from search, a chat link, ...) selects
@@ -213,6 +216,8 @@ export function useExplorerEntryActions(input: {
     if (!confirmed) return;
     try {
       await hostProjectsApi().deleteEntry({ cwd: workspaceRoot, relativePath: entry.path });
+      discardDeletedWorkspaceFileState(queryClient, workspaceRoot, [entry.path], hostId);
+      onDeleteEntries?.([entry.path]);
       await refreshDirectory(explorerParentDirectory(entry.path));
       toastManager.add({ type: "success", title: `Deleted ${entry.path}` });
       forgetSelected([entry.path]);
@@ -250,6 +255,8 @@ export function useExplorerEntryActions(input: {
       try {
         await hostProjectsApi().deleteEntry({ cwd: workspaceRoot, relativePath: entry.path });
         deleted.push(entry.path);
+        discardDeletedWorkspaceFileState(queryClient, workspaceRoot, [entry.path], hostId);
+        onDeleteEntries?.([entry.path]);
       } catch (error) {
         toastManager.add({
           type: "error",

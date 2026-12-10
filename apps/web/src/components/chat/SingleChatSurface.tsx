@@ -4,7 +4,7 @@ import type { FileDiffMetadata } from "@pierre/diffs/react";
 import { isWorkspaceRelativePathSafe } from "@saint/shared/path";
 import type { ProjectId, ResolvedKeybindingsConfig, ThreadId, TurnId } from "@saint/contracts";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { flushWorkspaceEditors } from "~/lib/workspaceEditorSession";
+import { flushWorkspaceEditors, matchesDeletedWorkspacePath } from "~/lib/workspaceEditorSession";
 import { useNavigate } from "@tanstack/react-router";
 import {
   lazy,
@@ -204,6 +204,22 @@ export function SingleChatSurface(props: {
   const openPane = useRightDockStore((store) => store.openPane);
   const toggleSingletonPane = useRightDockStore((store) => store.toggleSingletonPane);
   const closePane = useRightDockStore((store) => store.closePane);
+  const handleCloseDeletedDockFilePanes = useCallback(
+    (deletedPaths: readonly string[]) => {
+      if (deletedPaths.length === 0) return;
+      const panes = useRightDockStore.getState().dockStateByThreadId[props.threadId]?.panes ?? [];
+      for (const pane of panes) {
+        if (
+          pane.kind === "file" &&
+          pane.filePath !== null &&
+          matchesDeletedWorkspacePath(pane.filePath, deletedPaths)
+        ) {
+          closePane(props.threadId, pane.id);
+        }
+      }
+    },
+    [closePane, props.threadId],
+  );
   const movePane = useRightDockStore((store) => store.movePane);
   const setActivePane = useRightDockStore((store) => store.setActivePane);
   const setDockOpen = useRightDockStore((store) => store.setDockOpen);
@@ -998,6 +1014,7 @@ export function SingleChatSurface(props: {
               onReferenceInChat={handleReferenceInChat}
               onAskWhyInChat={handleAskWhyInChat}
               onCommentInChat={handleCommentInChat}
+              onDeletePaths={handleCloseDeletedDockFilePanes}
             />
           </Suspense>
         );
@@ -1008,6 +1025,7 @@ export function SingleChatSurface(props: {
               workspaceRoot={workspaceRoot}
               filePath={pane.filePath}
               isVisible={context.isVisible}
+              onClose={() => closePane(props.threadId, pane.id)}
               onReferenceInChat={handleReferenceInChat}
               onAskWhyInChat={handleAskWhyInChat}
               onCommentInChat={handleCommentInChat}
@@ -1130,6 +1148,7 @@ export function SingleChatSurface(props: {
               onReferenceInChat={handleReferenceInChat}
               onAskWhyInChat={handleAskWhyInChat}
               onCommentInChat={handleCommentInChat}
+              onDeletePaths={handleCloseDeletedDockFilePanes}
               onSelectProject={handleSelectEditorProject}
               leaveGuardRef={editorLeaveGuardRef}
               diffPanel={

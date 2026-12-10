@@ -89,22 +89,28 @@ it.each(["light", "dark"] as const)(
   },
 );
 
-it("keeps independent choices for multiple files and workspaces", async () => {
+it("keeps the chosen Markdown view mode across multiple files and workspaces", async () => {
   const view = makeView();
   const screen = await render(view());
-  await source().click();
-  await screen.rerender(view("file", "docs/guide.markdown"));
   await expect.element(preview()).toHaveAttribute("aria-checked", "true");
   await source().click();
-  await screen.rerender(view());
   await expect.element(source()).toHaveAttribute("aria-checked", "true");
-  await preview().click();
+
+  // Switching files or workspaces preserves the chosen Source mode.
   await screen.rerender(view("file", "docs/guide.markdown"));
   await expect.element(source()).toHaveAttribute("aria-checked", "true");
   await screen.rerender(view("file", "docs/guide.markdown", "/Users/tester/other"));
-  await expect.element(preview()).toHaveAttribute("aria-checked", "true");
-  await screen.rerender(view("file", "docs/guide.markdown"));
   await expect.element(source()).toHaveAttribute("aria-checked", "true");
+
+  // Switching back to Preview sticks across files and Diff/File navigation.
+  await preview().click();
+  await expect.element(preview()).toHaveAttribute("aria-checked", "true");
+  await screen.rerender(view("file", "README.md"));
+  await expect.element(preview()).toHaveAttribute("aria-checked", "true");
+  await screen.rerender(view("diff", "README.md"));
+  await expect.element(preview()).not.toBeInTheDocument();
+  await screen.rerender(view("file", "docs/guide.markdown"));
+  await expect.element(preview()).toHaveAttribute("aria-checked", "true");
 });
 
 it("keeps non-Markdown files in Source without a Markdown toggle", async () => {

@@ -158,3 +158,32 @@ export function workspaceFileEditorReducer(
 export function workspaceFileEditorKey(cwd: string | null, filePath: string | null): string | null {
   return cwd === null || filePath === null ? null : `${cwd}\u0000${filePath}`;
 }
+
+const FILE_NOT_FOUND_ERROR_PATTERN = /\bENOENT\b|no such file or directory|no longer exists/i;
+
+export function isWorkspaceFileNotFoundError(error: unknown): boolean {
+  if (!error) return false;
+  if (
+    typeof error === "object" &&
+    "code" in error &&
+    (error as { code?: unknown }).code === "ENOENT"
+  ) {
+    return true;
+  }
+  const message = error instanceof Error ? error.message : typeof error === "string" ? error : "";
+  return FILE_NOT_FOUND_ERROR_PATTERN.test(message);
+}
+
+/** True when `candidatePath` is one of `deletedPaths` or lives inside a deleted folder. */
+export function matchesDeletedWorkspacePath(
+  candidatePath: string,
+  deletedPaths: readonly string[],
+): boolean {
+  const normalizedCandidate = candidatePath.replace(/\\/g, "/").replace(/\/+$/, "");
+  if (!normalizedCandidate) return false;
+  return deletedPaths.some((rawDeleted) => {
+    const deleted = rawDeleted.replace(/\\/g, "/").replace(/\/+$/, "");
+    if (!deleted) return false;
+    return normalizedCandidate === deleted || normalizedCandidate.startsWith(`${deleted}/`);
+  });
+}

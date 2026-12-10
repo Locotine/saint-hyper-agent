@@ -22,6 +22,30 @@ import type { WhatsNewEntry } from "./logic";
 
 export const WHATS_NEW_ENTRIES: readonly WhatsNewEntry[] = [
   {
+    version: "1.3.9",
+    date: "Dec 10",
+    features: [
+      {
+        id: "sticky-file-preview-mode",
+        title: "Sticky Preview mode across files",
+        description:
+          "Switching between Markdown, HTML, or Mermaid files now keeps your Preview/Source selection across file switches, tabs, and restarts while unpreviewable code files stay in Source.",
+      },
+      {
+        id: "mermaid-html-label-rendering",
+        title: "Fixed Mermaid diagrams with multiline & HTML labels",
+        description:
+          "Mermaid diagrams containing `<br/>` breaks, multiline labels, or HTML entities now render cleanly across local and remote files while preserving strict SVG XSS sanitization.",
+      },
+      {
+        id: "auto-close-deleted-file-tabs",
+        title: "Auto-close deleted file tabs (local & remote)",
+        description:
+          "Deleting an open file or its parent folder in Explorer — or deleting a clean file on disk — now automatically closes its open viewer tabs without leaving `ENOENT` errors.",
+      },
+    ],
+  },
+  {
     version: "1.3.8",
     date: "Dec 9",
     features: [

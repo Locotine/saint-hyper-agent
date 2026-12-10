@@ -17,19 +17,27 @@ import {
   selectDockExplorerBrowseState,
   useDockExplorerBrowseStore,
 } from "~/dockExplorerBrowseStore";
-import { closeFileInSplitGroup, type EditorSplitLayoutState } from "~/editorViewState";
+import {
+  closeDeletedPathsInSplitLayout,
+  closeFileInSplitGroup,
+  type EditorSplitLayoutState,
+} from "~/editorViewState";
 import { EditorSplitGroups } from "../EditorSplitGroups";
 import { directoryChain, useExplorerRevealRequestStore } from "~/explorerRevealRequestStore";
 import type { ChatFileReference } from "~/lib/chatReferences";
 import type { FileCommentSelection } from "~/lib/fileComments";
+import { DOCK_EXPLORER_PREVIEW_MODE_STORAGE_KEY } from "~/lib/filePreviewMode";
 import { projectListDirectoriesQueryOptions } from "~/lib/projectReactQuery";
-import { flushWorkspaceEditors } from "~/lib/workspaceEditorSession";
+import {
+  discardDeletedWorkspaceFileState,
+  flushWorkspaceEditors,
+} from "~/lib/workspaceEditorSession";
 import { WorkspaceFilePreview } from "../WorkspaceFilePreview";
 import { useLocalStorage } from "~/hooks/useLocalStorage";
 import { useHostId } from "~/hosts/hostScope";
 import { ColumnResizeHandle } from "../ui/ColumnResizeHandle";
 import { PanelStateMessage } from "./PanelStateMessage";
-import { WorkspaceExplorerSidebar } from "./workspaceExplorer";
+import { resolveExplorerPathForBaseRoot, WorkspaceExplorerSidebar } from "./workspaceExplorer";
 
 // The dock lays out as a fixed horizontal row, so the shared sidebar takes a
 // full-height fixed-width column (the editor's responsive default would collapse
@@ -55,6 +63,7 @@ export const DockExplorerPane = function DockExplorerPane(props: {
   onReferenceInChat?: ((reference: ChatFileReference) => void) | undefined;
   onAskWhyInChat?: ((reference: ChatFileReference) => void) | undefined;
   onCommentInChat?: ((comment: FileCommentSelection) => void) | undefined;
+  onDeletePaths?: ((paths: readonly string[]) => void) | undefined;
 }) {
   const queryClient = useQueryClient();
   // A connected host's chat browses, edits and saves that host's files.
@@ -152,6 +161,19 @@ export const DockExplorerPane = function DockExplorerPane(props: {
     });
   };
 
+  const handleCloseDeletedPaths = (paths: readonly string[]) => {
+    if (paths.length === 0) return;
+    if (effectiveWorkspaceRoot) {
+      discardDeletedWorkspaceFileState(queryClient, effectiveWorkspaceRoot, paths, hostId);
+    }
+    handleSetSplitLayout((current) => closeDeletedPathsInSplitLayout(current, paths));
+    props.onDeletePaths?.(
+      paths.map((path) =>
+        resolveExplorerPathForBaseRoot(path, effectiveWorkspaceRoot, props.workspaceRoot),
+      ),
+    );
+  };
+
   const handleToggleDirectory = (path: string) => {
     useDockExplorerBrowseStore.getState().toggleDirectory(props.threadId, path);
   };
@@ -207,6 +229,7 @@ export const DockExplorerPane = function DockExplorerPane(props: {
           onQueryChange={handleQueryChange}
           containerClassName={DOCK_EXPLORER_SIDEBAR_CLASS}
           onSelectFile={handleSelectFile}
+          onDeleteEntries={handleCloseDeletedPaths}
           onToggleDirectory={handleToggleDirectory}
           onReferenceInChat={props.onReferenceInChat}
         />
@@ -231,6 +254,7 @@ export const DockExplorerPane = function DockExplorerPane(props: {
             <WorkspaceFilePreview
               workspaceRoot={effectiveWorkspaceRoot}
               filePath={group.selectedFilePath}
+              previewModeStorageKey={DOCK_EXPLORER_PREVIEW_MODE_STORAGE_KEY}
               liveRevalidationEnabled={props.isVisible}
               editable
               emptyState={
@@ -241,6 +265,7 @@ export const DockExplorerPane = function DockExplorerPane(props: {
               onReferenceInChat={props.onReferenceInChat}
               onAskWhyInChat={props.onAskWhyInChat}
               onCommentInChat={props.onCommentInChat}
+              onFileDeleted={(deletedPath) => handleCloseDeletedPaths([deletedPath])}
             />
           )}
         />

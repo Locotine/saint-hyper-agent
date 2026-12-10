@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.3.9 — 2026-12-10
+
+**Sticky file preview mode across previewable files, Mermaid HTML-label SVG rendering fixes, and automatic viewer tab closing when open files are deleted (local and remote).**
+
+### Added
+
+- **Sticky Source/Preview mode across previewable files (`apps/web/src/lib/filePreviewMode.ts`, `WorkspaceFilePreview.tsx`, `DockExplorerPane.tsx`, `EditorWorkspaceView.tsx`, `DockFilePane.tsx`, `LibraryPanel.tsx`)**: toggling Preview (eye) or Source now stays active when switching between previewable files of the same kind (`markdown`, `html`, `mermaid`) and persists across thread switches and reloads per surface, while unpreviewable files always render in Source without overriding the saved preview choice and side-by-side split panes remain independent.
+
+### Fixed
+
+- **Mermaid diagrams with HTML labels (`<br/>`, multiline text, entities) failed to parse (`apps/web/src/lib/mermaid.ts`)**: Mermaid's `<foreignObject>` HTML serialization emits HTML5 void tags such as `<br>` and named entities such as `&nbsp;` that strict `image/svg+xml` parsing rejected with `Rendered Mermaid SVG could not be parsed.` across both local and remote files. The sanitizer now falls back to the inert HTML5 parser for `<svg>` roots, strips executable elements/attributes (including `<template>`, `<noscript>`, `data:image/svg+xml`, and custom-prefixed attributes such as `x:href="javascript:..."`), and re-serializes well-formed XML for inline rendering and `.svg` download.
+- **Deleted files stayed open with `ENOENT` banners (`workspaceFileEditor.ts`, `workspaceEditorSession.ts`, `editorModels.ts`, `editorViewState.ts`, `explorerEntryActions.tsx`, `workspaceExplorer.tsx`, `WorkspaceFilePreview.tsx`, `DockExplorerPane.tsx`, `EditorWorkspaceView.tsx`, `DockFilePane.tsx`, `SingleChatSurface.tsx`, `LibraryPanel.tsx`)**: deleting an open file or its parent folder from Explorer — or deleting a clean open file externally via watcher or focus-refresh `ENOENT` on either a local or remote SSH host — now discards its editor session and cached read query and closes every matching viewer tab automatically while preserving unsaved local edits if an external deletion occurs.
+
 ## 1.3.8 — 2026-12-09
 
 **Mermaid diagram previews across local and remote files, cross-OS app icon notification badges, macOS Dock running indicator and borderless icon refresh, and comprehensive macOS & Windows Remote Host fixes.**

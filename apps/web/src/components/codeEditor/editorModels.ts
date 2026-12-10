@@ -208,7 +208,7 @@ export function acquireEditorModel(
       // documents peeking each other would otherwise hold each other forever.
       if (surface && --entry.surfaces === 0) releaseDependencies(entry);
       if (entry.references > 0) return;
-      if (cwd === null) {
+      if (cwd === null || (entry.session !== null && entry.session.getSnapshot().key === null)) {
         entry.dispose();
         return;
       }

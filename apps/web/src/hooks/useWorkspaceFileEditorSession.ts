@@ -22,11 +22,26 @@ export function useWorkspaceFileEditorSession(input: {
   enabled: boolean;
   surfaceRef: RefObject<HTMLElement | null>;
   onClose: () => void;
+  onFileDeleted?: (() => void) | undefined;
   onDirtyChange?: ((dirty: boolean) => void) | undefined;
   onSavingChange?: ((saving: boolean) => void) | undefined;
 }): WorkspaceFileEditorSession {
-  const { cwd, enabled, filePath, onClose, onDirtyChange, onSavingChange, surfaceRef } = input;
-  const controller = useWorkspaceFileEditor({ cwd, filePath, enabled });
+  const {
+    cwd,
+    enabled,
+    filePath,
+    onClose,
+    onDirtyChange,
+    onFileDeleted,
+    onSavingChange,
+    surfaceRef,
+  } = input;
+  const controller = useWorkspaceFileEditor({
+    cwd,
+    filePath,
+    enabled,
+    onFileDeleted: onFileDeleted ?? onClose,
+  });
   const [pendingDiscard, setPendingDiscard] = useState<WorkspaceFileEditorDiscardIntent | null>(
     null,
   );

@@ -315,3 +315,131 @@ it("renders mermaid/mmd fences in remote Markdown files, toggles code view, and 
   // No orphan Mermaid render containers left on document.body.
   expect(document.querySelector('[id^="dsaint-mermaid-"]')).toBeNull();
 });
+
+it("sanitizes HTML-serialized Mermaid SVGs with unclosed <br> and entities while stripping XSS", () => {
+  const htmlSerializedSvg = [
+    '<svg xmlns="http://www.w3.org/2000/svg" xmlns:x="http://www.w3.org/1999/xlink" viewBox="0 0 320 120">',
+    '<g><foreignObject width="240" height="80">',
+    '<div><p>Line 1<br>Line&nbsp;2</p><script>window.__xss = true</script><template><img src="x" onerror="alert(1)"></template>',
+    '<img src="data:image/svg+xml,<svg onload=alert(1)/>" onerror="alert(2)">',
+    '<a x:href="javascript:alert(3)" href="https://mermaid.js.org/">Safe</a></div>',
+    "</foreignObject></g>",
+    "</svg>",
+  ].join("");
+
+  const sanitized = sanitizeMermaidSvg(htmlSerializedSvg);
+  // Output must be well-formed XML so inline rendering and SVG download both succeed.
+  const reparsed = new DOMParser().parseFromString(sanitized, "image/svg+xml");
+  expect(reparsed.querySelector("parsererror")).toBeNull();
+  expect(reparsed.documentElement.localName).toBe("svg");
+  expect(reparsed.querySelector("br")).not.toBeNull();
+  expect(reparsed.documentElement.textContent).toContain("Line 1");
+  expect(reparsed.documentElement.textContent).toContain("Line\u00a02");
+  expect(reparsed.querySelector("script")).toBeNull();
+  expect(reparsed.querySelector("template")).toBeNull();
+  expect(reparsed.querySelector("[onerror]")).toBeNull();
+  expect(reparsed.querySelector("img")?.getAttribute("src")).toBeNull();
+  const anchor = reparsed.querySelector("a");
+  expect(anchor?.getAttribute("href")).toBe("https://mermaid.js.org/");
+  expect(anchor?.getAttributeNS("http://www.w3.org/1999/xlink", "href")).toBeNull();
+});
+
+it("renders Mermaid flowcharts with <br/> HTML labels and Unicode subgraphs on both local and remote hosts", async () => {
+  const htmlLabelDiagram = [
+    "# 4. Sơ đồ",
+    "",
+    "```mermaid",
+    "graph TD",
+    "  subgraph FE[Frontend experiences]",
+    '    WEX1["{{web-exp-1}}<br/>{{stack}} · {{persona chính}}"]',
+    '    MEX1["{{mobile-exp-1}}<br/>{{stack}} · {{persona chính}}"]',
+    "  end",
+    "  subgraph BFF[BFF – bỏ khối này nếu không có]",
+    '    BFF1["{{bff-name}}"]',
+    "  end",
+    "  subgraph BE[Backend boundaries]",
+    '    B1["{{boundary-1}}"]',
+    '    B2["{{boundary-2}}"]',
+    "  end",
+    "  WEX1 --> BFF1 --> B1",
+    "  MEX1 --> BFF1 --> B2",
+    "```",
+    "",
+  ].join("\n");
+
+  const localReadFile = vi.fn(async (input: { relativePath: string }) =>
+    makeReadFileResult(input.relativePath, htmlLabelDiagram),
+  );
+  const restoreNativeApi = installNativeApi({
+    projects: { readFile: localReadFile },
+  } as unknown as NativeApi);
+
+  try {
+    const localView = await render(
+      <QueryClientProvider client={makeQueryClient()}>
+        <WorkspaceFilePreview
+          workspaceRoot="/Users/tester/project"
+          filePath="docs/proposal.md"
+          markdownPreviewDefault
+        />
+      </QueryClientProvider>,
+    );
+
+    await vi.waitFor(
+      () => {
+        const svg = document.querySelector(
+          ".mermaid-diagram--block .mermaid-diagram__canvas > svg",
+        );
+        expect(svg).not.toBeNull();
+        expect(svg?.textContent).toContain("{{web-exp-1}}");
+        expect(svg?.textContent).toContain("Frontend experiences");
+        expect(document.querySelector('.mermaid-diagram--block [role="alert"]')).toBeNull();
+      },
+      { timeout: 15_000 },
+    );
+    await localView.unmount();
+
+    // Verify the exact same Markdown diagram renders cleanly on a remote SSH host too.
+    const remoteHost = sshHostId("abcd1234");
+    const remoteRequest = vi.fn(async (method: string, params: unknown) => {
+      if (method === WS_METHODS.projectsReadFile) {
+        const input = params as { relativePath: string };
+        return makeReadFileResult(input.relativePath, htmlLabelDiagram);
+      }
+      throw new Error(`Unexpected remote RPC: ${method}`);
+    });
+    const fakeRemoteTransport = makeFakeRemoteTransport(
+      remoteRequest,
+      "ws://127.0.0.1:49224/ws?token=remote",
+    );
+    vi.spyOn(hostConnections, "peek").mockImplementation((hostId) =>
+      hostId === remoteHost ? fakeRemoteTransport : undefined,
+    );
+
+    await render(
+      <QueryClientProvider client={makeQueryClient()}>
+        <HostScope hostId={remoteHost}>
+          <WorkspaceFilePreview
+            workspaceRoot="/home/ubuntu/project"
+            filePath="docs/proposal.md"
+            markdownPreviewDefault
+          />
+        </HostScope>
+      </QueryClientProvider>,
+    );
+
+    await vi.waitFor(
+      () => {
+        const svg = document.querySelector(
+          ".mermaid-diagram--block .mermaid-diagram__canvas > svg",
+        );
+        expect(svg).not.toBeNull();
+        expect(svg?.textContent).toContain("{{mobile-exp-1}}");
+        expect(document.querySelector('.mermaid-diagram--block [role="alert"]')).toBeNull();
+      },
+      { timeout: 15_000 },
+    );
+  } finally {
+    restoreNativeApi();
+  }
+});

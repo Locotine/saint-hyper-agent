@@ -7,6 +7,7 @@
 
 import type { ChatFileReference } from "~/lib/chatReferences";
 import type { FileCommentSelection } from "~/lib/fileComments";
+import { DOCK_FILE_PREVIEW_MODE_STORAGE_KEY } from "~/lib/filePreviewMode";
 import { WorkspaceFilePreview } from "../WorkspaceFilePreview";
 import { PanelStateMessage } from "./PanelStateMessage";
 
@@ -14,6 +15,7 @@ export function DockFilePane(props: {
   workspaceRoot: string | null;
   filePath: string | null;
   isVisible: boolean;
+  onClose?: (() => void) | undefined;
   onReferenceInChat?: ((reference: ChatFileReference) => void) | undefined;
   onAskWhyInChat?: ((reference: ChatFileReference) => void) | undefined;
   onCommentInChat?: ((comment: FileCommentSelection) => void) | undefined;
@@ -24,6 +26,7 @@ export function DockFilePane(props: {
       filePath={props.filePath}
       liveRevalidationEnabled={props.isVisible}
       markdownPreviewDefault
+      previewModeStorageKey={DOCK_FILE_PREVIEW_MODE_STORAGE_KEY}
       emptyState={
         <PanelStateMessage density="compact" fill="flex">
           <p>Click a file in the chat to preview it here.</p>
@@ -32,6 +35,7 @@ export function DockFilePane(props: {
       onReferenceInChat={props.onReferenceInChat}
       onAskWhyInChat={props.onAskWhyInChat}
       onCommentInChat={props.onCommentInChat}
+      onFileDeleted={props.onClose ? () => props.onClose?.() : undefined}
     />
   );
 }

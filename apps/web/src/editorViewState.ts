@@ -4,6 +4,8 @@
 //          the editor view restores it.
 // Layer: Web UI state persistence
 
+import { matchesDeletedWorkspacePath } from "./lib/workspaceFileEditor";
+
 const EDITOR_VIEW_STATE_STORAGE_KEY = "saint.editor.viewStateByThreadId";
 const MAX_PERSISTED_THREADS = 50;
 export const MIN_SPLIT_GROUP_SIZE_PERCENT = 15;
@@ -217,6 +219,50 @@ export function closeFileInSplitGroup(
     ...layout,
     groups: nextGroups,
   };
+}
+
+/**
+ * Closes every tab (across all split groups) whose path matches a deleted file
+ * or lives inside a deleted directory. Empty secondary split groups collapse
+ * via `closeFileInSplitGroup`.
+ */
+export function closeDeletedPathsInSplitLayout(
+  layout: EditorSplitLayoutState,
+  deletedPaths: readonly string[],
+): EditorSplitLayoutState {
+  if (deletedPaths.length === 0) return layout;
+  let next = layout;
+  for (const group of layout.groups) {
+    const matchingPaths = new Set<string>();
+    for (const openPath of group.openFilePaths) {
+      if (matchesDeletedWorkspacePath(openPath, deletedPaths)) {
+        matchingPaths.add(openPath);
+      }
+    }
+    if (
+      group.selectedFilePath !== null &&
+      matchesDeletedWorkspacePath(group.selectedFilePath, deletedPaths)
+    ) {
+      matchingPaths.add(group.selectedFilePath);
+    }
+    for (const filePath of matchingPaths) {
+      const currentGroup = next.groups.find((item) => item.id === group.id);
+      if (!currentGroup) break;
+      if (currentGroup.openFilePaths.includes(filePath)) {
+        next = closeFileInSplitGroup(next, group.id, filePath);
+      } else if (currentGroup.selectedFilePath === filePath) {
+        next = {
+          ...next,
+          groups: next.groups.map((item) =>
+            item.id === group.id
+              ? { ...item, selectedFilePath: item.openFilePaths[0] ?? null }
+              : item,
+          ),
+        };
+      }
+    }
+  }
+  return next;
 }
 
 export function moveTabBetweenSplitGroups(

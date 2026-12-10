@@ -34,6 +34,7 @@ import {
   SearchIcon,
 } from "~/lib/icons";
 import {
+  closeDeletedPathsInSplitLayout,
   closeFileInSplitGroup,
   createInitialEditorSplitLayout,
   type EditorSplitLayoutState,
@@ -63,8 +64,15 @@ import {
   type EditorCenterMode,
 } from "~/lib/editorCenterMode";
 import type { FileCommentSelection } from "~/lib/fileComments";
+import {
+  EDITOR_PREVIEW_MODE_STORAGE_KEY,
+  resolvePreviewableFileKind,
+  withFilePreviewMode,
+  type FilePreviewModesByKind,
+} from "~/lib/filePreviewMode";
 import { cn } from "~/lib/utils";
 import { useTheme } from "~/hooks/useTheme";
+import { useHostId } from "~/hosts/hostScope";
 import { useEditorRailStore, type EditorRailItem } from "~/editorRailStore";
 import { NATIVE_EDITOR_ON } from "~/betaFeatures";
 import { Skeleton } from "./ui/skeleton";
@@ -88,7 +96,11 @@ import {
 import { ProjectMenuPicker, type ProjectMenuPickerOption } from "./ProjectMenuPicker";
 import { WorkspaceFileDiffEditorPane } from "./chat/WorkspaceFileDiffEditorPane";
 import { useQueryClient } from "@tanstack/react-query";
-import { flushWorkspaceEditors } from "~/lib/workspaceEditorSession";
+import {
+  discardDeletedWorkspaceFileState,
+  flushWorkspaceEditors,
+  matchesDeletedWorkspacePath,
+} from "~/lib/workspaceEditorSession";
 import { WorkspaceFileEditorPane } from "./chat/WorkspaceFileEditorPane";
 import { EditorSplitGroups } from "./EditorSplitGroups";
 import { WorkspaceFilePreview } from "./WorkspaceFilePreview";
@@ -135,6 +147,7 @@ interface EditorWorkspaceViewProps {
   onReferenceInChat?: (reference: ChatFileReference) => void;
   onAskWhyInChat?: (reference: ChatFileReference) => void;
   onCommentInChat?: (comment: FileCommentSelection) => void;
+  onDeletePaths?: ((paths: readonly string[]) => void) | undefined;
   onSelectProject?: (projectId: ProjectId) => void;
 }
 
@@ -444,26 +457,28 @@ export function EditorWorkspaceView(props: EditorWorkspaceViewProps) {
   // query lives here so it survives toggling between sidebar panes.
   const [searchPaneActive, setSearchPaneActive] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
-  // The file preview unmounts in Diff/Edit mode. Keep explicit Markdown choices
-  // in the editor shell, scoped to the workspace and file for this session.
-  const [markdownPreviewModes, setMarkdownPreviewModes] = useState<ReadonlyMap<string, boolean>>(
-    () => new Map(),
-  );
+  // The file preview unmounts in Diff/Edit mode. Keep per-group Source/Preview
+  // choices in the editor shell so split groups survive Diff/Edit switches while
+  // staying sticky across files; new groups and remounts seed from storage.
+  const [previewModesByGroup, setPreviewModesByGroup] = useState<
+    ReadonlyMap<string, FilePreviewModesByKind>
+  >(() => new Map());
   const desktopTopBarWindowControlsGutterClassName =
     useDesktopTopBarWindowControlsGutterClassName();
   const { centerMode, onCenterModeChange } = props;
   const centerFamily = editorCenterModeFamily(centerMode);
 
   const queryClient = useQueryClient();
+  const hostId = useHostId();
   const leaveRequestRef = useRef(0);
   const guardLeavingEdit = useCallback(
     (run: () => void) => {
       const request = ++leaveRequestRef.current;
-      void flushWorkspaceEditors(queryClient, props.workspaceRoot).then((saved) => {
+      void flushWorkspaceEditors(queryClient, props.workspaceRoot, hostId).then((saved) => {
         if (saved && request === leaveRequestRef.current) run();
       });
     },
-    [queryClient, props.workspaceRoot],
+    [hostId, queryClient, props.workspaceRoot],
   );
   useImperativeHandle(props.leaveGuardRef, () => ({ guardLeavingEdit }), [guardLeavingEdit]);
   const activityBarSelection = (item: EditorActivityBarItem) => ({
@@ -608,6 +623,34 @@ export function EditorWorkspaceView(props: EditorWorkspaceViewProps) {
         props.onClearSelectedFile?.();
       }
     });
+  };
+
+  const handleCloseDeletedPaths = (paths: readonly string[]) => {
+    if (paths.length === 0) return;
+    if (props.workspaceRoot) {
+      discardDeletedWorkspaceFileState(queryClient, props.workspaceRoot, paths, hostId);
+    }
+    const next = closeDeletedPathsInSplitLayout(splitLayoutRef.current, paths);
+    splitLayoutRef.current = next;
+    setSplitLayout(next);
+    const activeGroup =
+      next.groups.find((group) => group.id === next.activeGroupId) ?? next.groups[0];
+    if (
+      props.centerMode === "fileEdit" &&
+      props.editFilePath !== null &&
+      matchesDeletedWorkspacePath(props.editFilePath, paths)
+    ) {
+      props.onCloseEdit();
+    }
+    if (activeGroup?.selectedFilePath && activeGroup.selectedFilePath !== props.selectedFilePath) {
+      props.onSelectFile(activeGroup.selectedFilePath);
+    } else if (
+      next.groups.every((group) => group.openFilePaths.length === 0) &&
+      props.selectedFilePath !== null
+    ) {
+      props.onClearSelectedFile?.();
+    }
+    props.onDeletePaths?.(paths);
   };
 
   const stopChatPaneResize = useStableCallback(() => {
@@ -869,6 +912,7 @@ export function EditorWorkspaceView(props: EditorWorkspaceViewProps) {
               selectedFilePath={props.selectedFilePath}
               expandedDirectories={props.expandedDirectories}
               onSelectFile={guardedSelectFile}
+              onDeleteEntries={handleCloseDeletedPaths}
               onToggleDirectory={props.onToggleDirectory}
               onReferenceInChat={props.onReferenceInChat}
             />
@@ -914,7 +958,11 @@ export function EditorWorkspaceView(props: EditorWorkspaceViewProps) {
                   onCloseTab={handleCloseTabInGroup}
                   renderGroupBody={(group) => {
                     const groupFilePath = group.selectedFilePath;
-                    const groupMarkdownKey = `${props.workspaceRoot ?? ""}\0${groupFilePath ?? ""}`;
+                    const previewKind = resolvePreviewableFileKind(groupFilePath);
+                    const groupPreviewEnabled =
+                      previewKind !== null
+                        ? previewModesByGroup.get(group.id)?.[previewKind]
+                        : undefined;
                     return fileEditGroupId === group.id && props.editFilePath !== null ? (
                       <WorkspaceFileEditorPane
                         onReferenceInChat={props.onReferenceInChat}
@@ -922,21 +970,37 @@ export function EditorWorkspaceView(props: EditorWorkspaceViewProps) {
                         filePath={props.editFilePath}
                         resolvedTheme={editorResolvedTheme}
                         onClose={props.onCloseEdit}
+                        onFileDeleted={() => handleCloseDeletedPaths([props.editFilePath!])}
                       />
                     ) : (
                       <WorkspaceFilePreview
                         workspaceRoot={props.workspaceRoot}
                         filePath={groupFilePath}
-                        markdownPreviewEnabled={markdownPreviewModes.get(groupMarkdownKey) ?? true}
+                        markdownPreviewDefault
+                        previewModeStorageKey={EDITOR_PREVIEW_MODE_STORAGE_KEY}
+                        markdownPreviewEnabled={groupPreviewEnabled}
                         onMarkdownPreviewChange={(rendered) => {
-                          setMarkdownPreviewModes((current) =>
-                            new Map(current).set(groupMarkdownKey, rendered),
-                          );
+                          if (previewKind === null) {
+                            return;
+                          }
+                          setPreviewModesByGroup((current) => {
+                            const next = new Map(current);
+                            next.set(
+                              group.id,
+                              withFilePreviewMode(
+                                current.get(group.id) ?? {},
+                                previewKind,
+                                rendered,
+                              ),
+                            );
+                            return next;
+                          });
                         }}
                         onReferenceInChat={props.onReferenceInChat}
                         onAskWhyInChat={props.onAskWhyInChat}
                         onCommentInChat={props.onCommentInChat}
                         onEditFile={props.onEditFile}
+                        onFileDeleted={(deletedPath) => handleCloseDeletedPaths([deletedPath])}
                       />
                     );
                   }}

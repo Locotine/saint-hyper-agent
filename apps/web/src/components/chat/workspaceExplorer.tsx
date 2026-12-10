@@ -786,6 +786,7 @@ function useExplorerLocalRoot(input: {
   readonly expandedDirectories: ReadonlySet<string>;
   readonly restrictSelectionToBaseRoot?: boolean | undefined;
   readonly onSelectFile: (path: string) => void;
+  readonly onDeleteEntries?: ((paths: readonly string[]) => void) | undefined;
   readonly onToggleDirectory: (path: string) => void;
   readonly onReferenceInChat: ((reference: ChatFileReference) => void) | undefined;
   readonly canNavigateBack?: boolean | undefined;
@@ -864,6 +865,32 @@ function useExplorerLocalRoot(input: {
         );
       }
     : input.onSelectFile;
+  const handleDeleteEntries = input.onDeleteEntries
+    ? isLocalNavigatedAwayFromBase
+      ? (paths: readonly string[]) => {
+          const mapped: string[] = [];
+          for (const path of paths) {
+            if (input.restrictSelectionToBaseRoot) {
+              const resolved = resolveSelectablePathForBaseRoot(
+                path,
+                effectiveWorkspaceRoot,
+                projectRoot,
+              );
+              if (resolved !== null) {
+                mapped.push(resolved);
+              }
+            } else {
+              mapped.push(
+                resolveExplorerPathForBaseRoot(path, effectiveWorkspaceRoot, projectRoot),
+              );
+            }
+          }
+          if (mapped.length > 0) {
+            input.onDeleteEntries?.(mapped);
+          }
+        }
+      : input.onDeleteEntries
+    : undefined;
   const handleToggleDirectory =
     isLocalNavigatedAwayFromBase && effectiveWorkspaceRoot
       ? (path: string) => {
@@ -899,6 +926,7 @@ function useExplorerLocalRoot(input: {
     resetRoot,
     handleNavigateIntoDirectory,
     handleSelectFile,
+    handleDeleteEntries,
     handleToggleDirectory,
     handleReferenceInChat,
   };
@@ -910,6 +938,7 @@ export function WorkspaceFilesSidebar(props: {
   expandedDirectories: ReadonlySet<string>;
   containerClassName?: string;
   onSelectFile: (path: string) => void;
+  onDeleteEntries?: ((paths: readonly string[]) => void) | undefined;
   onToggleDirectory: (path: string) => void;
   onReferenceInChat: ((reference: ChatFileReference) => void) | undefined;
 }) {
@@ -924,6 +953,7 @@ export function WorkspaceFilesSidebar(props: {
     resetRoot,
     handleNavigateIntoDirectory,
     handleSelectFile,
+    handleDeleteEntries,
     handleToggleDirectory,
     handleReferenceInChat,
   } = useExplorerLocalRoot({
@@ -945,6 +975,7 @@ export function WorkspaceFilesSidebar(props: {
     workspaceRoot: effectiveWorkspaceRoot,
     onReferenceInChat: handleReferenceInChat,
     onSelectFile: handleSelectFile,
+    onDeleteEntries: handleDeleteEntries,
     selectedFilePath: effectiveSelectedFilePath,
     onNavigateIntoDirectory: handleNavigateIntoDirectory,
   });
@@ -1358,6 +1389,7 @@ export function WorkspaceExplorerSidebar(props: {
   onQueryChange: (query: string) => void;
   containerClassName?: string;
   onSelectFile: (path: string) => void;
+  onDeleteEntries?: ((paths: readonly string[]) => void) | undefined;
   onToggleDirectory: (path: string) => void;
   onReferenceInChat: ((reference: ChatFileReference) => void) | undefined;
 }) {
@@ -1372,6 +1404,7 @@ export function WorkspaceExplorerSidebar(props: {
     resetRoot,
     handleNavigateIntoDirectory,
     handleSelectFile,
+    handleDeleteEntries,
     handleToggleDirectory,
     handleReferenceInChat,
   } = useExplorerLocalRoot(props);
@@ -1390,6 +1423,7 @@ export function WorkspaceExplorerSidebar(props: {
     workspaceRoot: effectiveWorkspaceRoot,
     onReferenceInChat: handleReferenceInChat,
     onSelectFile: handleSelectFile,
+    onDeleteEntries: handleDeleteEntries,
     selectedFilePath: effectiveSelectedFilePath,
     onNavigateIntoDirectory: handleNavigateIntoDirectory,
   });
