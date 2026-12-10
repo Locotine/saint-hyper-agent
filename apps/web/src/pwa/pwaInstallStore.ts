@@ -91,8 +91,15 @@ export function initPwaSupport(): void {
     media.addEventListener?.("change", updateStandalone);
   }
 
-  // Register Service Worker only on secure web/PWA origins (HTTPS / Tailscale HTTPS / localhost).
-  if (window.isSecureContext && "serviceWorker" in navigator) {
+  // Register Service Worker only in production web/PWA builds on secure origins
+  // (never in Vite dev or automated browser tests where MSW owns the root scope).
+  if (
+    import.meta.env.PROD &&
+    import.meta.env.MODE !== "test" &&
+    !navigator.webdriver &&
+    window.isSecureContext &&
+    "serviceWorker" in navigator
+  ) {
     window.addEventListener(
       "load",
       () => {

@@ -582,18 +582,27 @@ function MobileSidebarAutoCloseOnNavigate() {
   return null;
 }
 
+function isCoarseTabletViewport(): boolean {
+  if (typeof window === "undefined") return false;
+  return (
+    window.innerWidth >= 768 &&
+    window.innerWidth < 1024 &&
+    typeof window.matchMedia === "function" &&
+    window.matchMedia("(pointer: coarse)").matches
+  );
+}
+
 function ChatRouteLayout() {
   const isEditorView = useLocation({
     select: (location) => (location.search as { view?: unknown }).view === "editor",
   });
-  // On tablet viewports (768–1023px), start with the sidebar collapsed so chat/code has room.
-  const [sidebarOpen, setSidebarOpen] = useState(() =>
-    typeof window !== "undefined" ? window.innerWidth >= 1024 : true,
-  );
+  // On touch tablet viewports (768–1023px), start with the sidebar collapsed so chat/code has room.
+  // Desktop windows (including narrower 960px windows) keep the sidebar open by default.
+  const [sidebarOpen, setSidebarOpen] = useState(() => !isCoarseTabletViewport());
   const isMobile = useIsMobile();
 
-  // On tablet widths (<1024px, non-mobile), auto-collapse the left sidebar whenever a right dock opens
-  // so both docks do not crush the chat column simultaneously.
+  // On touch tablet widths (<1024px, non-mobile), auto-collapse the left sidebar whenever a right
+  // dock opens so both docks do not crush the chat column simultaneously.
   useEffect(() => {
     if (isMobile) return;
     let prevAnyOpen = Object.values(useRightDockStore.getState().dockStateByThreadId).some(
@@ -603,7 +612,7 @@ function ChatRouteLayout() {
       const nextAnyOpen = Object.values(state.dockStateByThreadId).some(
         (entry) => entry?.open === true,
       );
-      if (nextAnyOpen && !prevAnyOpen && window.innerWidth < 1024) {
+      if (nextAnyOpen && !prevAnyOpen && isCoarseTabletViewport()) {
         setSidebarOpen(false);
       }
       prevAnyOpen = nextAnyOpen;

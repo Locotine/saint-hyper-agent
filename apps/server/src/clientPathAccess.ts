@@ -9,12 +9,15 @@ import nodePath from "node:path";
 import { Effect, Stream } from "effect";
 
 import { WS_METHODS, type OrchestrationReadModel } from "@saint/contracts";
+import { isSupportedLocalImagePath } from "@saint/shared/localPreviewFiles";
 import { SCRATCH_WORKSPACES_DIRNAME } from "@saint/shared/threadWorkspace";
 
 import { resolveCodexGeneratedImageHomes } from "./codexGeneratedImages.ts";
 import { CurrentClientScope, type ClientScope } from "./clientScope.ts";
 import {
   findGitRoot,
+  normalizeLocalPreviewPath,
+  resolveAntigravityBrainImageRoots,
   resolveLocalPreviewGrantRealPath,
   temporaryDirectoryRoots,
 } from "./localImageFiles.ts";
@@ -271,14 +274,15 @@ export async function clientMayCreatePreviewGrantAsync(
   } = {},
 ): Promise<boolean> {
   const reserved = options.reserved ?? new Map<string, string>();
-  if (await clientMayUsePathAsync(readModel, scope, worktreesDir, candidate, reserved)) {
+  const normalizedCandidate = normalizeLocalPreviewPath(candidate);
+  if (await clientMayUsePathAsync(readModel, scope, worktreesDir, normalizedCandidate, reserved)) {
     return true;
   }
-  if (!nodePath.isAbsolute(candidate)) return false;
-  if (await isOwnedByAnotherClientAsync(readModel, scope, candidate, reserved)) {
+  if (!nodePath.isAbsolute(normalizedCandidate)) return false;
+  if (await isOwnedByAnotherClientAsync(readModel, scope, normalizedCandidate, reserved)) {
     return false;
   }
-  const canonicalCandidate = await canonicalizePathAsync(candidate);
+  const canonicalCandidate = await canonicalizePathAsync(normalizedCandidate);
 
   const tempRoots = await temporaryDirectoryRoots();
   const previewRoots: string[] = [...tempRoots];
@@ -290,6 +294,9 @@ export async function clientMayCreatePreviewGrantAsync(
   }
   for (const codexHome of resolveCodexGeneratedImageHomes()) {
     previewRoots.push(nodePath.join(codexHome, "generated_images"));
+  }
+  if (isSupportedLocalImagePath(canonicalCandidate)) {
+    previewRoots.push(...(await resolveAntigravityBrainImageRoots()));
   }
   for (const root of previewRoots) {
     const canonicalRoot = await canonicalizePathAsync(root);

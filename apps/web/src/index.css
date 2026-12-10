@@ -3855,9 +3855,8 @@ diffs-container {
     height: 100dvh;
   }
 
-  /* Prevent horizontal bleed from long code blocks or wide markdown tables on narrow screens. */
-  .chat-markdown pre,
-  .chat-markdown table {
+  /* Prevent horizontal bleed from long code blocks on narrow screens (tables scroll inside .chat-markdown-table-scroll). */
+  .chat-markdown pre {
     max-width: 100%;
   }
 }

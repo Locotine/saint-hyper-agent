@@ -18,6 +18,7 @@ import {
   MessageId,
   DEVICE_WS_METHODS,
   COMPUTER_WS_METHODS,
+  UI_SYNC_WS_METHODS,
   ORCHESTRATION_WS_METHODS,
   OrchestrationProposedPlanId,
   type OrchestrationReadModel,
@@ -1600,6 +1601,7 @@ const worker = setupWorker(
         method === WS_METHODS.subscribeProjectDevServerEvents ||
         method === WS_METHODS.subscribeAutomationEvents ||
         method === WS_METHODS.subscribeTodoEvents ||
+        method === UI_SYNC_WS_METHODS.subscribe ||
         // Left open like the rest: these are infinite subscriptions, and the
         // default below answers with an Exit, which a stream RPC reads as the
         // socket dying and answers with a full reconnect. That loops forever

@@ -128,6 +128,32 @@ async function resolveWorkspaceRoot(cwd: string | null): Promise<string | null> 
   return (gitRoot ? await realpathOrNull(gitRoot) : realCwd) ?? null;
 }
 
+export function normalizeLocalPreviewPath(rawPath: string): string {
+  const trimmed = rawPath.trim();
+  // On Windows, markdown image links like `/C:/Users/me/shot.png` or `file:///C:/...` pathnames
+  // carry a leading slash before the drive letter; `path.resolve("/C:/...")` would otherwise
+  // anchor on the server's current drive (`F:\C:\...`). Strip that leading slash on win32.
+  if (process.platform === "win32" && /^\/[A-Za-z]:[/\\]/.test(trimmed)) {
+    return trimmed.slice(1);
+  }
+  return trimmed;
+}
+
+export async function resolveAntigravityBrainImageRoots(): Promise<string[]> {
+  const configRoot = process.env.GEMINI_CONFIG_DIR?.trim() || path.join(os.homedir(), ".gemini");
+  const [realConfigRoot, realBrainRoot] = await Promise.all([
+    realpathOrNull(configRoot),
+    realpathOrNull(path.join(configRoot, "antigravity-cli", "brain")),
+  ]);
+  // A symlinked brain directory must not turn the Gemini config root into an allowlist for an
+  // unrelated directory.
+  return realConfigRoot !== null &&
+    realBrainRoot !== null &&
+    isPathInside(realBrainRoot, realConfigRoot)
+    ? [realBrainRoot]
+    : [];
+}
+
 export async function resolveAllowedLocalPreviewFile(input: {
   readonly requestedPath: string | null;
   readonly cwd: string | null;
@@ -138,7 +164,7 @@ export async function resolveAllowedLocalPreviewFile(input: {
   readonly allowAbsoluteLocalPreviewFile?: boolean;
   readonly previewGrant?: string | null;
 }): Promise<ResolvedLocalPreviewFile | null> {
-  const requestedPath = input.requestedPath?.trim();
+  const requestedPath = input.requestedPath ? normalizeLocalPreviewPath(input.requestedPath) : "";
   if (
     !requestedPath ||
     requestedPath.includes("\0") ||
@@ -219,9 +245,11 @@ export async function resolveAllowedLocalPreviewFile(input: {
       : input.codexHomePath === undefined
         ? input.codexHomePaths
         : [input.codexHomePath, ...input.codexHomePaths];
-  const generatedImagesRoots = await Promise.all(
-    [...new Set(codexHomeCandidates.flatMap((home) => resolveCodexGeneratedImageHomes(home)))].map(
-      async (home) => {
+  const [generatedImagesRoots, antigravityBrainRoots] = await Promise.all([
+    Promise.all(
+      [
+        ...new Set(codexHomeCandidates.flatMap((home) => resolveCodexGeneratedImageHomes(home))),
+      ].map(async (home) => {
         const [realHome, realRoot] = await Promise.all([
           realpathOrNull(home),
           realpathOrNull(path.join(home, "generated_images")),
@@ -231,17 +259,20 @@ export async function resolveAllowedLocalPreviewFile(input: {
         return realHome !== null && realRoot !== null && isPathInside(realRoot, realHome)
           ? realRoot
           : null;
-      },
-    ),
-  ).then((roots) => roots.filter((root): root is string => root !== null));
-  const allowed = generatedImagesRoots.some((root) => isPathInside(realFilePath, root));
+      }),
+    ).then((roots) => roots.filter((root): root is string => root !== null)),
+    resolveAntigravityBrainImageRoots(),
+  ]);
+  const allowed = [...generatedImagesRoots, ...antigravityBrainRoots].some((root) =>
+    isPathInside(realFilePath, root),
+  );
   return allowed ? resolved : null;
 }
 
 export async function createLocalPreviewGrant(input: {
   readonly requestedPath: string;
 }): Promise<LocalPreviewGrantResult> {
-  const requestedPath = input.requestedPath.trim();
+  const requestedPath = normalizeLocalPreviewPath(input.requestedPath);
   if (!requestedPath || requestedPath.includes("\0") || !path.isAbsolute(requestedPath)) {
     throw new Error("Only absolute local files can be granted.");
   }

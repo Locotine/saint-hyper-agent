@@ -39,7 +39,7 @@ function fallbackCopyTextToClipboard(value: string): boolean {
       return true;
     }
     // iOS Safari / Brave over non-HTTPS origins sometimes requires an explicit Range selection.
-    if (selection) {
+    if (selection && typeof document.createRange === "function") {
       const range = document.createRange();
       range.selectNodeContents(textarea);
       selection.removeAllRanges();

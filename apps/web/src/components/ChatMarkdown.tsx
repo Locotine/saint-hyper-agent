@@ -18,7 +18,7 @@ import {
   ThreadId,
   type ProviderMentionReference,
 } from "@saint/contracts";
-import { isLocalAbsolutePath } from "@saint/shared/path";
+import { isLocalAbsolutePath, isWindowsAbsolutePath } from "@saint/shared/path";
 import "katex/dist/katex.min.css";
 import { matchWikiLinkAt, remarkWikiLinks } from "../lib/remarkWikiLinks";
 import { remarkGithubAlerts, type GithubAlertKind } from "../lib/remarkGithubAlerts";
@@ -355,7 +355,11 @@ function decodeSaintThreadLinkTarget(target: string): string {
 
 function markdownUrlTransform(href: string): string {
   const restoredHref = restoreLiteralDollarPlaceholders(href);
-  if (restoredHref.startsWith("thread://") || restoredHref.startsWith("saint://thread/")) {
+  if (
+    restoredHref.startsWith("thread://") ||
+    restoredHref.startsWith("saint://thread/") ||
+    isWindowsAbsolutePath(restoredHref)
+  ) {
     return restoredHref;
   }
   return rewriteMarkdownFileUriHref(restoredHref) ?? defaultUrlTransform(restoredHref);

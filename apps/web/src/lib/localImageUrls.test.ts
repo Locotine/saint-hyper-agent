@@ -56,10 +56,18 @@ describe("local image URL helpers", () => {
       "/Users/me/Desktop/simulator%20shot.png",
       "file:///Users/me/Downloads/simulator%20shot.png",
       "C:\\Users\\me\\Desktop\\simulator.png",
+      "/C:/Users/me/.gemini/antigravity-cli/brain/conv-1/verify-mobile.png",
+      "file:///C:/Users/me/Desktop/simulator%20shot.png",
     ]) {
       const url = new URL(buildLocalImageUrl({ src, cwd: undefined }), "http://localhost");
       expect(localImageAbsolutePath(src)).toBe(url.searchParams.get("path"));
     }
+    expect(localImageAbsolutePath("/C:/Users/me/shot.png")).toBe("C:/Users/me/shot.png");
+    expect(localImageAbsolutePath("file:///C:/Users/me/shot%201.png")).toBe(
+      "C:/Users/me/shot 1.png",
+    );
+    expect(isLocalImageMarkdownSrc("/C:/Users/me/shot.png")).toBe(true);
+    expect(isLocalImageMarkdownSrc("file:///C:/Users/me/shot.png")).toBe(true);
     expect(localImageAbsolutePath("file:///Users/me/shot%2520.png")).toBe("/Users/me/shot%20.png");
     for (const src of ["./shot.png", "../shot.png", "shot.png", "https://example.com/shot.png"]) {
       expect(localImageAbsolutePath(src)).toBeNull();

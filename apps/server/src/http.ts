@@ -76,7 +76,11 @@ import {
 } from "./projectAgent/libraryStore";
 import { ProjectAgentRepository } from "./persistence/Services/ProjectAgentRepository";
 import { resolveCachedEditorIcon } from "./editorAppIcons";
-import { LOCAL_IMAGE_ROUTE_PATH, resolveAllowedLocalPreviewFile } from "./localImageFiles.ts";
+import {
+  LOCAL_IMAGE_ROUTE_PATH,
+  normalizeLocalPreviewPath,
+  resolveAllowedLocalPreviewFile,
+} from "./localImageFiles.ts";
 import { resolveHtmlPreviewFile } from "./htmlPreviewFiles.ts";
 import { HTML_PREVIEW_ROUTE_PATH } from "@saint/shared/localPreviewFiles";
 import type { ProjectFaviconResolverShape } from "./project/Services/ProjectFaviconResolver";
@@ -1283,6 +1287,9 @@ export const localImageEffectRouteLayer = HttpRouter.add(
     // but any workspace `cwd` named must belong to this desktop (unless an absolute allowlisted
     // preview path is being served), and the resolved file must never belong to another client.
     const requestedPathParam = url.searchParams.get("path");
+    const normalizedRequestedPath = requestedPathParam
+      ? normalizeLocalPreviewPath(requestedPathParam)
+      : null;
     const imageCwd = url.searchParams.get("cwd");
     const scratchWorkspacesRoot = resolveScratchWorkspacesRoot();
     const previewCorsHeaders = localPreviewCorsHeaders({ config, request, url });
@@ -1291,13 +1298,13 @@ export const localImageEffectRouteLayer = HttpRouter.add(
       previewCorsHeaders,
       async ({ readModel, scope, worktreesDir }) => {
         if (
-          requestedPathParam &&
-          nodePath.isAbsolute(requestedPathParam) &&
+          normalizedRequestedPath &&
+          nodePath.isAbsolute(normalizedRequestedPath) &&
           (await clientMayCreatePreviewGrantAsync(
             readModel,
             scope,
             worktreesDir,
-            requestedPathParam,
+            normalizedRequestedPath,
             { scratchWorkspacesRoot },
           ))
         ) {
@@ -1312,7 +1319,7 @@ export const localImageEffectRouteLayer = HttpRouter.add(
     if (imageDenied) return imageDenied;
     const previewFile = yield* Effect.promise(() =>
       resolveAllowedLocalPreviewFile({
-        requestedPath: requestedPathParam,
+        requestedPath: normalizedRequestedPath,
         cwd: imageCwd,
         codexHomePaths,
         scratchWorkspacesRoot,

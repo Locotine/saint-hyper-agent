@@ -121,6 +121,14 @@ self.addEventListener("fetch", (event) => {
   }
 
   // Static public metadata (icons, manifest, favicon): stale-while-revalidate.
+  const isStaticPublicAsset =
+    url.pathname === "/manifest.webmanifest" ||
+    url.pathname === "/saint-logo.svg" ||
+    url.pathname.startsWith("/pwa-") ||
+    url.pathname.startsWith("/favicon") ||
+    url.pathname.startsWith("/apple-touch-icon");
+  if (!isStaticPublicAsset) return;
+
   event.respondWith(
     caches.open(SHELL_CACHE).then(async (cache) => {
       const cached = await cache.match(request);

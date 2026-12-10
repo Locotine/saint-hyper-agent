@@ -763,7 +763,7 @@ export function startUiSyncCoordinator(): {
   };
 
   const pushPresence = () => {
-    if (disposed) return;
+    if (disposed || !hasInitialSnapshot) return;
     void uiSyncApi
       .updatePresence({
         clientId: selfClientId,

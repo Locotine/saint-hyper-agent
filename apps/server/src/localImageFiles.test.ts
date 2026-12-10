@@ -320,6 +320,89 @@ describe("resolveAllowedLocalPreviewFile", () => {
     assert.equal(inTemp?.fileName, "smoke-r1b.webm");
   });
 
+  it("allows images inside the Antigravity brain artifact directory and rejects non-images", async () => {
+    const fakeRoot = path.join(
+      process.cwd(),
+      `.test-antigravity-brain-${process.pid}-${Date.now()}`,
+    );
+    const geminiConfigDir = path.join(fakeRoot, ".gemini");
+    const brainDir = path.join(geminiConfigDir, "antigravity-cli", "brain", "conv-123");
+    const imagePath = path.join(brainDir, "verify-mobile.png");
+    const pdfPath = path.join(brainDir, "secret.pdf");
+    mkdirSync(brainDir, { recursive: true });
+    writeFileSync(imagePath, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+    writeFileSync(pdfPath, Buffer.from("%PDF-1.4"));
+
+    const previousGeminiConfigDir = process.env.GEMINI_CONFIG_DIR;
+    process.env.GEMINI_CONFIG_DIR = geminiConfigDir;
+    try {
+      const allowedImage = await resolveAllowedLocalPreviewFile({
+        requestedPath: imagePath,
+        cwd: null,
+        codexHomePaths: [],
+      });
+      assert.equal(allowedImage?.path, realpathSync(imagePath));
+
+      if (process.platform === "win32") {
+        const leadingSlashWinPath = `/${imagePath.replaceAll("\\", "/")}`;
+        const allowedWithLeadingSlash = await resolveAllowedLocalPreviewFile({
+          requestedPath: leadingSlashWinPath,
+          cwd: null,
+          codexHomePaths: [],
+        });
+        assert.equal(allowedWithLeadingSlash?.path, realpathSync(imagePath));
+      }
+
+      const rejectedPdf = await resolveAllowedLocalPreviewFile({
+        requestedPath: pdfPath,
+        cwd: null,
+        codexHomePaths: [],
+      });
+      assert.equal(rejectedPdf, null);
+    } finally {
+      if (previousGeminiConfigDir === undefined) {
+        delete process.env.GEMINI_CONFIG_DIR;
+      } else {
+        process.env.GEMINI_CONFIG_DIR = previousGeminiConfigDir;
+      }
+      rmSync(fakeRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects Antigravity brain directories that symlink outside the Gemini config root", async () => {
+    if (process.platform === "win32") return;
+    const fakeRoot = path.join(
+      process.cwd(),
+      `.test-antigravity-brain-symlink-${process.pid}-${Date.now()}`,
+    );
+    const geminiConfigDir = path.join(fakeRoot, ".gemini");
+    const cliDir = path.join(geminiConfigDir, "antigravity-cli");
+    const outsideRoot = path.join(fakeRoot, "outside");
+    const imagePath = path.join(outsideRoot, "conv-123", "shot.png");
+    mkdirSync(cliDir, { recursive: true });
+    mkdirSync(path.dirname(imagePath), { recursive: true });
+    writeFileSync(imagePath, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+    symlinkSync(outsideRoot, path.join(cliDir, "brain"), "dir");
+
+    const previousGeminiConfigDir = process.env.GEMINI_CONFIG_DIR;
+    process.env.GEMINI_CONFIG_DIR = geminiConfigDir;
+    try {
+      const result = await resolveAllowedLocalPreviewFile({
+        requestedPath: imagePath,
+        cwd: null,
+        codexHomePaths: [],
+      });
+      assert.equal(result, null);
+    } finally {
+      if (previousGeminiConfigDir === undefined) {
+        delete process.env.GEMINI_CONFIG_DIR;
+      } else {
+        process.env.GEMINI_CONFIG_DIR = previousGeminiConfigDir;
+      }
+      rmSync(fakeRoot, { recursive: true, force: true });
+    }
+  });
+
   it("rejects unsupported paths", async () => {
     const result = await resolveAllowedLocalPreviewFile({
       requestedPath: "/etc/hosts",

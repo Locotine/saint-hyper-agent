@@ -15,19 +15,25 @@ import type { HostId } from "@saint/shared/hostId";
 
 import { resolveHostHttpUrl, resolveHostHttpUrlOrNull, resolveWsHttpUrl } from "./wsHttpUrl";
 
+function normalizeWindowsDriveSlashPrefix(value: string): string {
+  // `new URL("file:///C:/foo.png").pathname` and POSIX-prefixed markdown paths like
+  // `![proof](/C:/Users/me/shot.png)` carry a leading slash before the Windows drive letter.
+  return /^\/[A-Za-z]:[/\\]/.test(value) ? value.slice(1) : value;
+}
+
 function normalizeMarkdownImagePath(src: string): string {
   const trimmed = src.trim();
   if (trimmed.startsWith("file://")) {
     try {
-      return decodeURIComponent(new URL(trimmed).pathname);
+      return normalizeWindowsDriveSlashPrefix(decodeURIComponent(new URL(trimmed).pathname));
     } catch {
       return trimmed;
     }
   }
   try {
-    return decodeURIComponent(trimmed);
+    return normalizeWindowsDriveSlashPrefix(decodeURIComponent(trimmed));
   } catch {
-    return trimmed;
+    return normalizeWindowsDriveSlashPrefix(trimmed);
   }
 }
 
