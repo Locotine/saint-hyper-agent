@@ -312,9 +312,7 @@ function Sidebar({
       }
       const target = event.target as HTMLElement | null;
       if (
-        target?.closest(
-          '[data-no-swipe-close], input, textarea, select, [contenteditable="true"]',
-        )
+        target?.closest('[data-no-swipe-close], input, textarea, select, [contenteditable="true"]')
       ) {
         mobileSwipeStartRef.current = null;
         return;

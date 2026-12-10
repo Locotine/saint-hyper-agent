@@ -485,9 +485,11 @@ export const LanRelaySettingsSection = memo(function LanRelaySettingsSection(pro
           state.tailscaleHttpsError ? (
             <span className="text-destructive">{state.tailscaleHttpsError}</span>
           ) : state.tailscaleDnsName ? (
-            tailscaleHttpsEnabled && state.enabled
-              ? `Serving HTTPS at https://${state.tailscaleDnsName}`
-              : `Detected MagicDNS host: ${state.tailscaleDnsName}`
+            tailscaleHttpsEnabled && state.enabled ? (
+              `Serving HTTPS at https://${state.tailscaleDnsName}`
+            ) : (
+              `Detected MagicDNS host: ${state.tailscaleDnsName}`
+            )
           ) : (
             "Connect Tailscale with MagicDNS and HTTPS certificates enabled to use this option."
           )
@@ -520,9 +522,7 @@ export const LanRelaySettingsSection = memo(function LanRelaySettingsSection(pro
             ariaLabel="Relay network interface"
             triggerClassName="w-full sm:w-72"
             valueContent={
-              selectedInterface
-                ? interfaceLabel(selectedInterface)
-                : (offlineSavedLabel ?? "None")
+              selectedInterface ? interfaceLabel(selectedInterface) : (offlineSavedLabel ?? "None")
             }
           >
             {offlineSavedLabel && state.savedBindAddress ? (

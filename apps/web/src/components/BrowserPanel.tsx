@@ -2137,7 +2137,11 @@ export function BrowserPanel({
                 className="pointer-events-none absolute inset-0 h-full w-full select-none object-contain"
               />
             ) : null}
-            {!isElectron && isLiveRuntime && !showLocalServersHome && !browserPageError && activeTab ? (
+            {!isElectron &&
+            isLiveRuntime &&
+            !showLocalServersHome &&
+            !browserPageError &&
+            activeTab ? (
               <div className="absolute inset-0 z-10 flex flex-col items-center justify-center gap-3 bg-background/95 p-6 text-center">
                 <GlobeIcon className="size-7 text-muted-foreground/70" aria-hidden />
                 <div className="max-w-md space-y-1">
