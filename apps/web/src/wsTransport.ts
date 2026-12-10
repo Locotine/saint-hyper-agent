@@ -39,8 +39,12 @@ import {
   WsCompatibilityError,
   WsFeatureRpcGroup,
   WsAutomationTodoRpcGroup,
+  WsUiSyncRpcGroup,
   WsProjectAgentRpcGroup,
   WsHyperAgentRpcGroup,
+  UI_SYNC_WS_CHANNELS,
+  UI_SYNC_WS_METHODS,
+  type UiSyncStreamEvent,
   type AutomationStreamEvent,
   type TodoStreamEvent,
   type GitActionProgressEvent,
@@ -315,6 +319,7 @@ const makeRpcClient = RpcClient.make(
     .merge(WsComputerRpcGroup)
     .merge(WsProjectAgentRpcGroup)
     .merge(WsAutomationTodoRpcGroup)
+    .merge(WsUiSyncRpcGroup)
     .merge(WsHyperAgentRpcGroup),
 );
 const makeBootstrapRpcClient = RpcClient.make(WsBootstrapRpcGroup);
@@ -1119,6 +1124,9 @@ export class WsTransport {
   private readonly isLocal: boolean;
   private readonly recovery: RecoveryState = createInitialRecoveryState();
   private recoveryEscalationTimer: number | null = null;
+  private hiddenSinceMs: number | null = null;
+  private wakeProbeInFlight = false;
+  private detachWakeListeners: (() => void) | null = null;
 
   constructor(
     url?: string,
@@ -1141,6 +1149,50 @@ export class WsTransport {
         }
       });
     });
+    this.attachWakeListeners();
+  }
+
+  private attachWakeListeners(): void {
+    if (typeof window === "undefined" || typeof document === "undefined") return;
+    const probeOrReconnect = (forceProbe: boolean) => {
+      if (this.disposed || this.wakeProbeInFlight || this.isRecoveryTripped()) return;
+      if (this.reconnectPromise) return;
+      if (!forceProbe) {
+        const hiddenFor = this.hiddenSinceMs !== null ? Date.now() - this.hiddenSinceMs : 0;
+        if (hiddenFor < 4_000) return;
+      }
+      this.wakeProbeInFlight = true;
+      void this.requestInternal(WS_METHODS.serverGetRuntimeStatus, {}, { timeoutMs: 3_000 })
+        .catch(() => {
+          if (this.disposed || this.reconnectPromise || this.isRecoveryTripped()) return;
+          void this.reconnect().catch(() => undefined);
+        })
+        .finally(() => {
+          this.wakeProbeInFlight = false;
+        });
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "hidden") {
+        this.hiddenSinceMs = Date.now();
+        return;
+      }
+      if (document.visibilityState === "visible") {
+        probeOrReconnect(false);
+        this.hiddenSinceMs = null;
+      }
+    };
+    const onOnline = () => probeOrReconnect(true);
+    const onPageShow = (event: PageTransitionEvent) => {
+      if (event.persisted) probeOrReconnect(true);
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    window.addEventListener("online", onOnline);
+    window.addEventListener("pageshow", onPageShow);
+    this.detachWakeListeners = () => {
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      window.removeEventListener("online", onOnline);
+      window.removeEventListener("pageshow", onPageShow);
+    };
   }
 
   async request<T = unknown>(
@@ -1669,6 +1721,8 @@ export class WsTransport {
     this.clearRecoveryEscalationTimer();
     // Abort before anything else: a pending negotiate must fail now rather
     // than resolve later and build a runtime this teardown will not see.
+    this.detachWakeListeners?.();
+    this.detachWakeListeners = null;
     this.lifetime.abort(new Error("Transport disposed"));
     this.setState("disposed");
     this.resetAllStreamCapacityRetries();
@@ -2437,6 +2491,14 @@ export class WsTransport {
             (event: TodoStreamEvent) => this.emit(WS_CHANNELS.todoEvent, event),
             restartChannel,
           );
+        } else if (channel === UI_SYNC_WS_CHANNELS.event) {
+          this.startStream(
+            client,
+            "uiSync.events",
+            client[UI_SYNC_WS_METHODS.subscribe]({}),
+            (event: UiSyncStreamEvent) => this.emit(UI_SYNC_WS_CHANNELS.event, event),
+            restartChannel,
+          );
         } else if (channel === DEVICE_WS_CHANNELS.event) {
           this.startStream(
             client,
@@ -2489,6 +2551,7 @@ export class WsTransport {
     else if (channel === WS_CHANNELS.projectDevServerEvent) this.stopStream("project.devServers");
     else if (channel === WS_CHANNELS.automationEvent) this.stopStream("automation.events");
     else if (channel === WS_CHANNELS.todoEvent) this.stopStream("todo.events");
+    else if (channel === UI_SYNC_WS_CHANNELS.event) this.stopStream("uiSync.events");
     else if (channel === DEVICE_WS_CHANNELS.event) this.stopStream("device.events");
     else if (channel === COMPUTER_WS_CHANNELS.event) this.stopStream("computer.events");
     else if (channel === ORCHESTRATION_WS_CHANNELS.domainEvent)

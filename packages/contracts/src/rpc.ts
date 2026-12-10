@@ -81,6 +81,15 @@ import {
   TodoUpdateInput,
 } from "./todo";
 import {
+  UI_SYNC_WS_METHODS,
+  UiSyncApplyOpsInput,
+  UiSyncApplyOpsResult,
+  UiSyncSeedInput,
+  UiSyncSnapshotResult,
+  UiSyncStreamEvent,
+  UiSyncUpdatePresenceInput,
+} from "./uiSync";
+import {
   ProjectAgentConfigureInput,
   ProjectAgentLinkProjectInput,
   ProjectAgentUnlinkProjectInput,
@@ -2018,6 +2027,37 @@ export const WsSubscribeTodoEventsRpc = Rpc.make(WS_METHODS.subscribeTodoEvents,
   stream: true,
 });
 
+export const WsUiSyncGetSnapshotRpc = Rpc.make(UI_SYNC_WS_METHODS.getSnapshot, {
+  payload: Schema.Struct({}),
+  success: UiSyncSnapshotResult,
+  error: WsRpcError,
+});
+
+export const WsUiSyncApplyOpsRpc = Rpc.make(UI_SYNC_WS_METHODS.applyOps, {
+  payload: UiSyncApplyOpsInput,
+  success: UiSyncApplyOpsResult,
+  error: WsRpcError,
+});
+
+export const WsUiSyncSeedIfEmptyRpc = Rpc.make(UI_SYNC_WS_METHODS.seedIfEmpty, {
+  payload: UiSyncSeedInput,
+  success: UiSyncSnapshotResult,
+  error: WsRpcError,
+});
+
+export const WsUiSyncUpdatePresenceRpc = Rpc.make(UI_SYNC_WS_METHODS.updatePresence, {
+  payload: UiSyncUpdatePresenceInput,
+  success: Schema.Void,
+  error: WsRpcError,
+});
+
+export const WsSubscribeUiSyncEventsRpc = Rpc.make(UI_SYNC_WS_METHODS.subscribe, {
+  payload: Schema.Struct({}),
+  success: UiSyncStreamEvent,
+  error: WsRpcError,
+  stream: true,
+});
+
 export const WsProjectAgentGetOverviewRpc = Rpc.make(WS_METHODS.projectAgentGetOverview, {
   payload: ProjectAgentGetOverviewInput,
   success: ProjectAgentOverview,
@@ -2389,6 +2429,14 @@ export const WsAutomationTodoRpcGroup = RpcGroup.make(
   WsTodoUpdateRpc,
   WsTodoDeleteRpc,
   WsSubscribeTodoEventsRpc,
+);
+
+export const WsUiSyncRpcGroup = RpcGroup.make(
+  WsUiSyncGetSnapshotRpc,
+  WsUiSyncApplyOpsRpc,
+  WsUiSyncSeedIfEmptyRpc,
+  WsUiSyncUpdatePresenceRpc,
+  WsSubscribeUiSyncEventsRpc,
 );
 
 // Project-agent RPCs live in a satellite group: folding them into

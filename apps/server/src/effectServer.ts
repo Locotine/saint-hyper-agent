@@ -26,6 +26,7 @@ import { Economy } from "./economy/Services/Economy";
 import { AutomationScheduler } from "./automation/Services/AutomationScheduler";
 import { AutomationService } from "./automation/Services/AutomationService";
 import { TodoService } from "./todo/Services/TodoService";
+import { UiSyncService } from "./uiSync/Services/UiSyncService";
 import {
   clearPersistedServerRuntimeState,
   makePersistedServerRuntimeState,
@@ -105,6 +106,7 @@ export interface ServerShape {
     | AutomationRepository
     | TerminalManager
     | TodoService
+    | UiSyncService
     | ServerLifecycleEvents
     | OrchestrationEngineService
     | OrchestrationReactor

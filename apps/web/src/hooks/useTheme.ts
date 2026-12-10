@@ -204,6 +204,7 @@ function applyThemeState(state: ThemeState, suppressTransitions = false) {
 
   syncDesktopTheme(state.mode);
   syncDesktopWindowMaterial(cssVariableBuild.material, translucency.blur);
+  syncThemeColorMetaTag(variant);
 
   if (suppressTransitions) {
     // Force a reflow so the no-transitions class takes effect before removal.
@@ -213,6 +214,33 @@ function applyThemeState(state: ThemeState, suppressTransitions = false) {
       root.classList.remove("no-transitions");
     });
   }
+}
+
+function syncThemeColorMetaTag(variant: ThemeVariant) {
+  if (typeof document === "undefined") return;
+  const color = variant === "dark" ? "#0b0d12" : "#ffffff";
+  let meta = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]');
+  if (!meta) {
+    meta = document.createElement("meta");
+    meta.name = "theme-color";
+    document.head.appendChild(meta);
+  }
+  if (meta.content !== color) {
+    meta.content = color;
+  }
+}
+
+export function readCurrentThemeMode(): ThemeMode {
+  return readStoredThemeState().mode;
+}
+
+export function applyExternalThemeMode(mode: ThemeMode): void {
+  if (readStoredThemeState().mode === mode) return;
+  setTheme(mode);
+}
+
+export function subscribeThemeStoreChanges(listener: () => void): () => void {
+  return subscribe(listener);
 }
 
 function syncDesktopTheme(theme: ThemeMode) {

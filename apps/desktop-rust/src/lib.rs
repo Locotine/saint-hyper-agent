@@ -36,7 +36,8 @@ use crate::browser::{
     BrowserThreadInput, ThreadBrowserState,
 };
 use crate::lan_relay::{
-    DesktopLanRelayRevokeSessionInput, DesktopLanRelaySetEnabledInput, DesktopLanRelayState,
+    DesktopLanRelayRenameSessionInput, DesktopLanRelayRevokeSessionInput,
+    DesktopLanRelaySetEnabledInput, DesktopLanRelayState,
 };
 use crate::remote_ssh::{
     DesktopRemoteSshHostState, DesktopRemoteSshSavedHost, DesktopRemoteSshState,
@@ -2327,7 +2328,12 @@ async fn desktop_lan_relay_set_enabled(
 ) -> Result<DesktopLanRelayState, String> {
     let next = state
         .lan_relay
-        .set_enabled(input.enabled, input.port, input.bind_address)
+        .set_enabled(
+            input.enabled,
+            input.port,
+            input.bind_address,
+            input.tailscale_https,
+        )
         .await;
     emit_window_event(&webview, "desktop:lan-relay-state", &next);
     Ok(next)
@@ -2339,6 +2345,19 @@ fn desktop_lan_relay_rotate_pairing_token(
     state: State<'_, Arc<DesktopSharedState>>,
 ) -> DesktopLanRelayState {
     let next = state.lan_relay.rotate_pairing_token();
+    emit_window_event(&webview, "desktop:lan-relay-state", &next);
+    next
+}
+
+#[tauri::command]
+fn desktop_lan_relay_rename_session(
+    webview: tauri::Webview,
+    state: State<'_, Arc<DesktopSharedState>>,
+    input: DesktopLanRelayRenameSessionInput,
+) -> DesktopLanRelayState {
+    let next = state
+        .lan_relay
+        .rename_session(&input.session_id, input.name);
     emit_window_event(&webview, "desktop:lan-relay-state", &next);
     next
 }
@@ -2786,6 +2805,50 @@ pub fn run() {
                 });
             }
 
+            // Push every LAN / Tailscale relay state change (device paired via QR, online/offline
+            // connection transitions, startup auto-resume, self-logout) to all desktop windows.
+            {
+                let state_for_relay = Arc::clone(&state);
+                let handle_for_relay = app_handle.clone();
+                let mut rx = state.lan_relay.subscribe_state_changes();
+                tauri::async_runtime::spawn(async move {
+                    let mut last_emitted_json: Option<String> = None;
+                    loop {
+                        match rx.recv().await {
+                            Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                while matches!(
+                                    rx.try_recv(),
+                                    Ok(())
+                                        | Err(tokio::sync::broadcast::error::TryRecvError::Lagged(
+                                            _,
+                                        ))
+                                ) {}
+                                let lan_relay = Arc::clone(&state_for_relay.lan_relay);
+                                let Ok(snapshot) =
+                                    tokio::task::spawn_blocking(move || lan_relay.get_state())
+                                        .await
+                                else {
+                                    continue;
+                                };
+                                let serialized = serde_json::to_string(&snapshot).ok();
+                                if serialized.is_some() && serialized == last_emitted_json {
+                                    continue;
+                                }
+                                last_emitted_json = serialized;
+                                emit_app_event(
+                                    &handle_for_relay,
+                                    "desktop:lan-relay-state",
+                                    &snapshot,
+                                );
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                        }
+                    }
+                });
+                // Auto-resume a previously enabled LAN / Tailscale relay on app launch.
+                state.lan_relay.auto_start_if_enabled();
+            }
+
             // Start the local RPC pipe server (`SAINT_BROWSER_HOST_PIPE_PATH`) so `apps/server`
             // can invoke `browser_*` tools against the desktop browser manager.
             state.browser.start_rpc_pipe_server(app_handle.clone());
@@ -3120,6 +3183,7 @@ pub fn run() {
             desktop_lan_relay_get_state,
             desktop_lan_relay_set_enabled,
             desktop_lan_relay_rotate_pairing_token,
+            desktop_lan_relay_rename_session,
             desktop_lan_relay_revoke_session,
             desktop_lan_relay_revoke_all_sessions,
             desktop_browser_open,

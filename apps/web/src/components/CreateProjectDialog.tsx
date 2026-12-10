@@ -258,6 +258,17 @@ export function CreateProjectDialog(props: {
 
   const handleAddFolder = async () => {
     if (isPickingFolder || submitting) return;
+    if (!isElectron) {
+      setIsPickingFolder(true);
+      try {
+        const picked = await pickRemoteFolder(LOCAL_HOST_ID, "Host computer");
+        if (picked) addAdditionalFolder(picked);
+      } catch (error) {
+        setFormError(error instanceof Error ? error.message : "Unable to open the folder picker.");
+      }
+      setIsPickingFolder(false);
+      return;
+    }
     const api = readLocalNativeApi();
     if (!api) {
       setFormError("The app server is unavailable.");
@@ -280,6 +291,20 @@ export function CreateProjectDialog(props: {
       try {
         const picked = await pickRemoteFolder(remoteHost.hostId, remoteHost.host);
         if (picked) applyPickedFolder(picked);
+      } catch (error) {
+        setFormError(error instanceof Error ? error.message : "Unable to open the folder picker.");
+      }
+      setIsPickingFolder(false);
+      return;
+    }
+    if (!isElectron) {
+      setIsPickingFolder(true);
+      try {
+        const picked = await pickRemoteFolder(LOCAL_HOST_ID, "Host computer");
+        if (picked) {
+          if (source === "github") applyDestinationParent(picked);
+          else applyPickedFolder(picked);
+        }
       } catch (error) {
         setFormError(error instanceof Error ? error.message : "Unable to open the folder picker.");
       }
@@ -610,6 +635,14 @@ export function CreateProjectDialog(props: {
                           <Button
                             variant="ghost"
                             size="chip"
+                            disabled={submitting || isPickingFolder}
+                            onClick={() => void handleAddFolder()}
+                          >
+                            Browse
+                          </Button>
+                          <Button
+                            variant="ghost"
+                            size="chip"
                             disabled={submitting || additionalFolderInput.trim().length === 0}
                             onClick={() => {
                               if (addAdditionalFolder(additionalFolderInput)) {
@@ -630,7 +663,7 @@ export function CreateProjectDialog(props: {
                     </p>
                   ) : null}
                 </div>
-              ) : isElectron || isRemote ? (
+              ) : (
                 <div className="space-y-2">
                   <span
                     id={sourceFolderLabelId}
@@ -659,12 +692,14 @@ export function CreateProjectDialog(props: {
                           {pickedPath}
                         </span>
                       </span>
-                    ) : (
+                    ) : isElectron ? (
                       "Drop a folder here, or browse"
+                    ) : (
+                      "Browse folders on host"
                     )}
                   </button>
                 </div>
-              ) : null}
+              )}
             </>
           ) : (
             <CreateGitHubProjectFields

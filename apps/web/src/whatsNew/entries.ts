@@ -22,6 +22,36 @@ import type { WhatsNewEntry } from "./logic";
 
 export const WHATS_NEW_ENTRIES: readonly WhatsNewEntry[] = [
   {
+    version: "1.4.0",
+    date: "Dec 10",
+    features: [
+      {
+        id: "persistent-lan-relay-and-paired-devices",
+        title: "Pair once over QR / Tailscale with live paired-device management",
+        description:
+          "Mobile & LAN Relay now remembers your enabled toggle, selected Wi-Fi or Tailscale interface, and paired devices across desktop restarts. View live Online/Offline status, QR/Code/PWA badges, rename devices, revoke individual sessions, or unpair directly from mobile.",
+      },
+      {
+        id: "n-device-realtime-workspace-sync",
+        title: "Instant N-device workspace & chat sync",
+        description:
+          "Any action on Desktop or paired phones/tablets/browsers syncs immediately across every connected device — open/closed folders, nested sessions, unread dots, Theme mode, unsent drafts, and remote queued follow-ups — plus a live presence pill with an optional Follow toggle (default Off).",
+      },
+      {
+        id: "mobile-nav-and-cross-os-responsive",
+        title: "Mobile drawer fixes & full responsive polish",
+        description:
+          "Mobile navigation now includes an explicit close button, tappable backdrop width, swipe-to-close, and automatic dismissal when tapping any thread or nav action, alongside safe-area `h-dvh` layout, iOS anti-zoom input rules, tablet auto-collapse, mobile split-view tabs, and Kanban snap scrolling.",
+      },
+      {
+        id: "pwa-multi-host-hub-and-tailscale-https",
+        title: "Installable PWA, Multi-Host Connection Hub & 1-click Tailscale HTTPS",
+        description:
+          "Install Saint as a standalone PWA, enable 1-click Tailscale HTTPS (`tailscale serve`) for trusted HTTPS QR codes, and switch seamlessly between multiple paired Tailscale/LAN host machines or direct Saint web servers from the Host Connections hub.",
+      },
+    ],
+  },
+  {
     version: "1.3.11",
     date: "Dec 10",
     features: [

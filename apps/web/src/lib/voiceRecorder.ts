@@ -107,6 +107,11 @@ export function useVoiceRecorder() {
       throw new Error("Voice recording is already running.");
     }
     if (!navigator.mediaDevices?.getUserMedia) {
+      if (typeof window !== "undefined" && !window.isSecureContext) {
+        throw new Error(
+          "Microphone recording requires HTTPS. Enable Tailscale HTTPS in Saint Desktop Settings → LAN / Tailscale Relay, or open Saint on localhost.",
+        );
+      }
       throw new Error("Microphone recording is unavailable in this browser.");
     }
 

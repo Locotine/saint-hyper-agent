@@ -27,7 +27,9 @@ import {
   WsComputerRpcGroup,
   WsDeviceRpcGroup,
   WsFeatureRpcGroup,
+  UI_SYNC_WS_METHODS,
   WsAutomationTodoRpcGroup,
+  WsUiSyncRpcGroup,
   WsProjectAgentRpcGroup,
   WsHyperAgentRpcGroup,
   WsRpcError,
@@ -76,6 +78,8 @@ import { RpcMiddleware, RpcSchema, RpcSerialization, RpcServer } from "effect/un
 
 import { AutomationService } from "./automation/Services/AutomationService";
 import { TodoService } from "./todo/Services/TodoService";
+import { UiSyncService } from "./uiSync/Services/UiSyncService";
+import { makeInMemoryUiSyncService } from "./uiSync/Layers/UiSyncService";
 import { isServerBetaFeatureEnabled } from "./betaFeatureGate";
 import { readInlineVisual } from "./inlineVisualStore";
 import { INLINE_VISUALS_BETA_FEATURE } from "@saint/shared/betaFeatures";
@@ -321,6 +325,7 @@ const AdmittedWsFeatureRpcGroup = WsFeatureRpcGroup.merge(WsDeviceRpcGroup)
   .merge(WsComputerRpcGroup)
   .merge(WsProjectAgentRpcGroup)
   .merge(WsAutomationTodoRpcGroup)
+  .merge(WsUiSyncRpcGroup)
   .merge(WsHyperAgentRpcGroup)
   .middleware(WsRequestAdmissionMiddleware);
 
@@ -567,6 +572,9 @@ const makeWsRpcHandlersLayer = () =>
       const checkpointDiffQuery = yield* CheckpointDiffQuery;
       const automationService = yield* AutomationService;
       const todoService = yield* TodoService;
+      const providedUiSync = Option.getOrUndefined(yield* Effect.serviceOption(UiSyncService));
+      const uiSyncService = providedUiSync ?? (yield* makeInMemoryUiSyncService());
+      const presenceClientIdByConnectionKey = new Map<string, string>();
       const projectAgentService = yield* ProjectAgentService;
       const projectAgentRepository = yield* ProjectAgentRepository;
       const config = yield* ServerConfig;
@@ -4173,6 +4181,46 @@ const makeWsRpcHandlersLayer = () =>
                 ),
               )
             : Stream.fail(tasksUnavailableError()),
+
+        // Multi-device N-way real-time UI sync & ephemeral presence hub.
+        [UI_SYNC_WS_METHODS.getSnapshot]: () =>
+          rpcEffect(uiSyncService.getSnapshot(), "Failed to read UI sync snapshot"),
+        [UI_SYNC_WS_METHODS.seedIfEmpty]: (input) =>
+          rpcEffect(uiSyncService.seedIfEmpty(input), "Failed to seed UI sync state"),
+        [UI_SYNC_WS_METHODS.applyOps]: (input) =>
+          rpcEffect(uiSyncService.applyOps(input), "Failed to apply UI sync updates"),
+        [UI_SYNC_WS_METHODS.updatePresence]: (input, { headers }) =>
+          rpcEffect(
+            Effect.gen(function* () {
+              const connectionKey = Headers.get(headers, WS_CONNECTION_SESSION_HEADER);
+              if (typeof connectionKey === "string" && connectionKey.length > 0) {
+                const key = connectionKey;
+                const previousClientId = presenceClientIdByConnectionKey.get(key);
+                if (previousClientId !== input.clientId) {
+                  presenceClientIdByConnectionKey.set(key, input.clientId);
+                  if (!previousClientId) {
+                    connectionSessions.onClose(key, () => {
+                      const staleClientId = presenceClientIdByConnectionKey.get(key);
+                      presenceClientIdByConnectionKey.delete(key);
+                      if (staleClientId) {
+                        Effect.runFork(uiSyncService.removePresence(staleClientId));
+                      }
+                    });
+                  }
+                }
+              }
+              yield* uiSyncService.updatePresence(input);
+            }),
+            "Failed to update presence",
+          ),
+        [UI_SYNC_WS_METHODS.subscribe]: (_, { clientId }) =>
+          streamAdmission.guard(
+            clientId,
+            { key: "uiSync.events" },
+            Stream.unwrap(uiSyncService.subscribe).pipe(
+              Stream.mapError((cause) => toWsRpcError(cause, "UI sync stream failed")),
+            ),
+          ),
 
         ...makeWsDeviceHandlers(deviceService),
         [DEVICE_WS_METHODS.subscribeEvents]: (_, { clientId }) =>

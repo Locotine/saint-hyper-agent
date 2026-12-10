@@ -6,7 +6,7 @@
 // Exports: RemoteFolderPickerDialog
 
 import type { FilesystemBrowseResult } from "@saint/contracts";
-import type { HostId } from "@saint/shared/hostId";
+import { LOCAL_HOST_ID, type HostId } from "@saint/shared/hostId";
 import { useQuery } from "@tanstack/react-query";
 import { useState } from "react";
 
@@ -106,7 +106,9 @@ function RemoteFolderPickerContent(props: {
         <DialogHeader className="px-5 pt-5">
           <DialogTitle>Choose a folder</DialogTitle>
           <DialogDescription>
-            Folders on {props.hostName ?? "the server"}. Agents, git and terminals run there.
+            Folders on{" "}
+            {props.hostName ?? (hostId === LOCAL_HOST_ID ? "the host machine" : "the server")}.
+            Agents, git and terminals run there.
           </DialogDescription>
         </DialogHeader>
         <DialogPanel className="space-y-3 px-5" scrollFade={false}>

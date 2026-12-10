@@ -14,6 +14,7 @@ import { AppRailSlotProvider } from "../components/AppRail";
 import { AppShellTopStrip } from "../components/AppShellTopStrip";
 import { SidebarLeadingControlsDock } from "../components/SidebarHeaderNavigationControls";
 import { resolveSelectableProviderInstanceId, useAppSettings } from "../appSettings";
+import { LiveSyncCoordinator } from "../components/LiveSyncCoordinator";
 import ShortcutsDialog from "../components/ShortcutsDialog";
 import { RecentViewSwitcher } from "../components/RecentViewSwitcher";
 import { shouldRenderTerminalWorkspace } from "../components/ChatView.logic";
@@ -50,6 +51,7 @@ import { createProjectLastActivityAtSelector } from "../storeSelectors";
 import { useSpacesUiStore } from "../spacesUiStore";
 import { railItemShowsPanel } from "../appRail.logic";
 import { useRailShellStore } from "../railShellStore";
+import { useRightDockStore } from "../rightDockStore";
 import { selectThreadTerminalState, useTerminalStateStore } from "../terminalStateStore";
 import { useThreadSelectionStore } from "../threadSelectionStore";
 import { onServerMaintenanceUpdated } from "../wsNativeApi";
@@ -562,12 +564,51 @@ function ChatRouteGlobalShortcuts() {
   );
 }
 
+function MobileSidebarAutoCloseOnNavigate() {
+  const { isMobile, openMobile, setOpenMobile } = useSidebar();
+  const routeKey = useLocation({
+    select: (location) => `${location.pathname}?${location.searchStr}`,
+  });
+  const previousRouteKeyRef = useRef(routeKey);
+
+  useEffect(() => {
+    if (previousRouteKeyRef.current === routeKey) return;
+    previousRouteKeyRef.current = routeKey;
+    if (isMobile && openMobile) {
+      setOpenMobile(false);
+    }
+  }, [isMobile, openMobile, routeKey, setOpenMobile]);
+
+  return null;
+}
+
 function ChatRouteLayout() {
   const isEditorView = useLocation({
     select: (location) => (location.search as { view?: unknown }).view === "editor",
   });
-  const [sidebarOpen, setSidebarOpen] = useState(true);
+  // On tablet viewports (768–1023px), start with the sidebar collapsed so chat/code has room.
+  const [sidebarOpen, setSidebarOpen] = useState(() =>
+    typeof window !== "undefined" ? window.innerWidth >= 1024 : true,
+  );
   const isMobile = useIsMobile();
+
+  // On tablet widths (<1024px, non-mobile), auto-collapse the left sidebar whenever a right dock opens
+  // so both docks do not crush the chat column simultaneously.
+  useEffect(() => {
+    if (isMobile) return;
+    let prevAnyOpen = Object.values(useRightDockStore.getState().dockStateByThreadId).some(
+      (entry) => entry?.open === true,
+    );
+    return useRightDockStore.subscribe((state) => {
+      const nextAnyOpen = Object.values(state.dockStateByThreadId).some(
+        (entry) => entry?.open === true,
+      );
+      if (nextAnyOpen && !prevAnyOpen && window.innerWidth < 1024) {
+        setSidebarOpen(false);
+      }
+      prevAnyOpen = nextAnyOpen;
+    });
+  }, [isMobile]);
   // Kanban, Pull requests, and Automations take the full width; the panel
   // (Home/Spaces lists) only shows for the items that own one. Forced closed like the
   // editor view, so the route header takes over the toggle and traffic-light gutter.
@@ -615,7 +656,7 @@ function ChatRouteLayout() {
   // would have gotten inside <Sidebar> (otherwise dragging to resize stops working).
   // `data-sidebar-side` on the provider selects the seam geometry.
   const mainContentShell = (
-    <div ref={setRouteColumn} className="relative flex h-svh min-h-0 min-w-0 flex-1">
+    <div ref={setRouteColumn} className="relative flex h-dvh min-h-0 min-w-0 flex-1">
       <div aria-hidden className="app-rail-header-divider" />
       {isEditorView ? null : (
         <SidebarInstanceProvider side="left" resizable={THREAD_SIDEBAR_RESIZABLE}>
@@ -636,12 +677,14 @@ function ChatRouteLayout() {
       defaultOpen
       open={resolvedSidebarOpen}
       onOpenChange={handleSidebarOpenChange}
-      className="h-svh overflow-hidden bg-[var(--app-rail-shell-background)]"
+      className="h-dvh overflow-hidden bg-[var(--app-rail-shell-background)]"
       style={{ "--app-top-strip-height": `${CHAT_SURFACE_HEADER_HEIGHT_PX}px` } as CSSProperties}
       data-sidebar-side="left"
       data-sidebar-layout="rail"
     >
       <ThreadRetentionMaintenanceToast />
+      <LiveSyncCoordinator />
+      <MobileSidebarAutoCloseOnNavigate />
       <ChatRouteGlobalShortcuts />
       <AppRailSlotProvider value={railSlot}>
         <SidebarLeadingControlsDock routeColumn={routeColumn} railSlot={railSlot}>

@@ -12,6 +12,7 @@ const SIDEBAR_UI_STATE_STORAGE_KEY = "saint:sidebar-ui:v1";
 // Same-tab readers (the Inbox) hear the sidebar's own writes; "storage" events only
 // reach other tabs.
 const sameTabWriteListeners = new Set<() => void>();
+const externalSyncListeners = new Set<(state: SidebarUiState) => void>();
 
 export type SidebarUiState = {
   chatSectionExpanded: boolean;
@@ -172,8 +173,21 @@ export function subscribeSidebarUiState(listener: (state: SidebarUiState) => voi
     if (event.key !== SIDEBAR_UI_STATE_STORAGE_KEY) return;
     listener(readSidebarUiState());
   };
+  externalSyncListeners.add(listener);
   window.addEventListener("storage", handleStorage);
-  return () => window.removeEventListener("storage", handleStorage);
+  return () => {
+    externalSyncListeners.delete(listener);
+    window.removeEventListener("storage", handleStorage);
+  };
+}
+
+/** Applies a server-synced sidebar UI state update in the current tab without fighting local persistence. */
+export function applyExternalSidebarUiState(input: SidebarUiState): void {
+  persistSidebarUiState(input);
+  const next = readSidebarUiState();
+  for (const listener of externalSyncListeners) {
+    listener(next);
+  }
 }
 
 let snapshotRaw: string | null | undefined;

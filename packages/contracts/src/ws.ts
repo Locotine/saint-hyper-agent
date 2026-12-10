@@ -44,6 +44,14 @@ import {
 } from "./automation";
 import { TodoCreateInput, TodoDeleteInput, TodoStreamEvent, TodoUpdateInput } from "./todo";
 import {
+  UI_SYNC_WS_CHANNELS,
+  UI_SYNC_WS_METHODS,
+  UiSyncApplyOpsInput,
+  UiSyncSeedInput,
+  UiSyncStreamEvent,
+  UiSyncUpdatePresenceInput,
+} from "./uiSync";
+import {
   ProjectAgentConfigureInput,
   ProjectAgentLinkProjectInput,
   ProjectAgentUnlinkProjectInput,
@@ -762,6 +770,13 @@ const WebSocketRequestBody = Schema.Union([
   tagRequestBody(WS_METHODS.todoUpdate, TodoUpdateInput),
   tagRequestBody(WS_METHODS.todoDelete, TodoDeleteInput),
   tagRequestBody(WS_METHODS.subscribeTodoEvents, Schema.Struct({})),
+
+  // Multi-device UI sync & presence methods
+  tagRequestBody(UI_SYNC_WS_METHODS.getSnapshot, Schema.Struct({})),
+  tagRequestBody(UI_SYNC_WS_METHODS.applyOps, UiSyncApplyOpsInput),
+  tagRequestBody(UI_SYNC_WS_METHODS.seedIfEmpty, UiSyncSeedInput),
+  tagRequestBody(UI_SYNC_WS_METHODS.updatePresence, UiSyncUpdatePresenceInput),
+  tagRequestBody(UI_SYNC_WS_METHODS.subscribe, Schema.Struct({})),
   tagRequestBody(WS_METHODS.projectAgentGetOverview, ProjectAgentGetOverviewInput),
   tagRequestBody(WS_METHODS.projectAgentListSummaries, ProjectAgentListSummariesInput),
   tagRequestBody(WS_METHODS.projectAgentConfigure, ProjectAgentConfigureInput),
@@ -843,6 +858,7 @@ export interface WsPushPayloadByChannel {
   readonly [WS_CHANNELS.serverSettingsUpdated]: typeof ServerSettingsUpdatedPayload.Type;
   readonly [WS_CHANNELS.automationEvent]: typeof AutomationStreamEvent.Type;
   readonly [WS_CHANNELS.todoEvent]: typeof TodoStreamEvent.Type;
+  readonly [UI_SYNC_WS_CHANNELS.event]: UiSyncStreamEvent;
   readonly [WS_CHANNELS.projectAgentEvent]: typeof ProjectAgentStreamEvent.Type;
   readonly [WS_CHANNELS.gitActionProgress]: typeof GitActionProgressEvent.Type;
   readonly [WS_CHANNELS.gitWorktreeSetupProgress]: typeof GitWorktreeSetupProgressEvent.Type;
@@ -896,6 +912,7 @@ export const WsPushAutomationEvent = makeWsPushSchema(
   AutomationStreamEvent,
 );
 export const WsPushTodoEvent = makeWsPushSchema(WS_CHANNELS.todoEvent, TodoStreamEvent);
+export const WsPushUiSyncEvent = makeWsPushSchema(UI_SYNC_WS_CHANNELS.event, UiSyncStreamEvent);
 export const WsPushProjectAgentEvent = makeWsPushSchema(
   WS_CHANNELS.projectAgentEvent,
   ProjectAgentStreamEvent,
@@ -944,6 +961,7 @@ export const WsPushChannelSchema = Schema.Literals([
   WS_CHANNELS.serverSettingsUpdated,
   WS_CHANNELS.automationEvent,
   WS_CHANNELS.todoEvent,
+  UI_SYNC_WS_CHANNELS.event,
   WS_CHANNELS.projectAgentEvent,
   WS_CHANNELS.terminalEvent,
   WS_CHANNELS.projectDevServerEvent,
@@ -964,6 +982,7 @@ export const WsPush = Schema.Union([
   WsPushServerSettingsUpdated,
   WsPushAutomationEvent,
   WsPushTodoEvent,
+  WsPushUiSyncEvent,
   WsPushProjectAgentEvent,
   WsPushGitActionProgress,
   WsPushGitWorktreeSetupProgress,

@@ -3826,3 +3826,48 @@ diffs-container {
 [data-dock-maximized="true"] .editor-markdown-preview__body {
   max-width: 1120px;
 }
+
+/* ── Mobile & cross-OS responsive shell safeguards ────────────────────────── */
+:root {
+  --safe-area-top: env(safe-area-inset-top, 0px);
+  --safe-area-right: env(safe-area-inset-right, 0px);
+  --safe-area-bottom: env(safe-area-inset-bottom, 0px);
+  --safe-area-left: env(safe-area-inset-left, 0px);
+}
+
+@media (max-width: 767px) {
+  [data-sidebar-layout="rail"] {
+    --app-rail-inset-gap: 0px;
+    --app-rail-inset-radius: 0px;
+  }
+
+  [data-sidebar-layout="rail"] .chat-content-card {
+    margin-right: 0;
+    margin-bottom: 0;
+    border-radius: 0;
+  }
+
+  [data-sidebar-layout="rail"] .chat-content-card::after {
+    border-width: 0;
+  }
+
+  [data-sidebar-layout="rail"] .chat-content-card.h-dvh {
+    height: 100dvh;
+  }
+
+  /* Prevent horizontal bleed from long code blocks or wide markdown tables on narrow screens. */
+  .chat-markdown pre,
+  .chat-markdown table {
+    max-width: 100%;
+  }
+}
+
+/* Prevent iOS Safari / Brave auto-zooming the viewport when focusing form fields. */
+@media (max-width: 767px) and (pointer: coarse) {
+  input:not([type="checkbox"]):not([type="radio"]):not([type="range"]),
+  textarea,
+  select,
+  [contenteditable="true"] {
+    font-size: max(16px, 1em);
+  }
+}

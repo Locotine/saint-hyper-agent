@@ -32,6 +32,7 @@ pub struct SaintPaths {
     pub agent_cursor_preference_path: PathBuf,
     pub storage_snapshot_path: PathBuf,
     pub remote_ssh_hosts_path: PathBuf,
+    pub lan_relay_state_path: PathBuf,
     pub appsnap_captures_dir: PathBuf,
 }
 
@@ -189,6 +190,7 @@ impl SaintPaths {
         let agent_cursor_preference_path = state_dir.join("agent-cursor-colors.json");
         let storage_snapshot_path = state_dir.join("saint-storage-origin-v1.json");
         let remote_ssh_hosts_path = state_dir.join("remote-ssh-hosts.json");
+        let lan_relay_state_path = state_dir.join("lan-relay-state.json");
         let appsnap_captures_dir = state_dir.join("appsnap-captures");
 
         Self {
@@ -201,6 +203,7 @@ impl SaintPaths {
             agent_cursor_preference_path,
             storage_snapshot_path,
             remote_ssh_hosts_path,
+            lan_relay_state_path,
             appsnap_captures_dir,
         }
     }
@@ -250,6 +253,7 @@ impl DesktopSharedState {
         let updater = Arc::new(UpdaterCoordinator::new());
         let backend = Arc::new(BackendSupervisor::new(paths.clone()));
         let lan_relay = Arc::new(LanRelayManager::new(
+            paths.lan_relay_state_path.clone(),
             Arc::clone(&backend),
             Arc::clone(&remote_ssh),
         ));

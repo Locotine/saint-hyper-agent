@@ -62,6 +62,7 @@ import {
   useNestedThreadsOpen,
 } from "./SidebarNestedThreads";
 import { SidebarRowHoverActions } from "./SidebarRowHoverActions";
+import { useOptionalSidebar } from "./ui/sidebar";
 import { SidebarThreadRowContent } from "./SidebarThreadRowContent";
 import { ThreadArchiveActionButton } from "./ThreadArchiveActionButton";
 import { ThreadDeleteActionButton } from "./ThreadDeleteActionButton";
@@ -207,6 +208,7 @@ function RemoteThreadRowBody(props: {
       title,
       description: error instanceof Error ? error.message : String(error),
     });
+  const sidebar = useOptionalSidebar();
   // Like this computer's rows: a thread held by a split focuses its pane instead of leaving it.
   const open = () => {
     const splitViews = useSplitViewStore.getState();
@@ -222,6 +224,9 @@ function RemoteThreadRowBody(props: {
       params: { threadId: scopedId },
       ...(split ? { search: () => ({ splitViewId: split.splitViewId }) } : {}),
     });
+    if (sidebar?.isMobile) {
+      sidebar.setOpenMobile(false);
+    }
   };
 
   const togglePinned = () => {

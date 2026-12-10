@@ -42,6 +42,7 @@ import {
   TerminalIcon,
   TriangleAlertIcon,
   WorktreeIcon,
+  XIcon,
 } from "~/lib/icons";
 import { createCentralIconComponent } from "~/lib/central-icons";
 import {
@@ -427,6 +428,7 @@ import {
   SidebarMenuSub,
   SidebarMenuSubButton,
   SidebarMenuSubItem,
+  useOptionalSidebar,
 } from "./ui/sidebar";
 import { useThreadSelectionStore } from "../threadSelectionStore";
 import {
@@ -1891,6 +1893,12 @@ export default function Sidebar() {
   // Nav destinations live in the rail (portaled next to this panel) and the panel shows
   // Home or Spaces.
   const isMobile = useIsMobile();
+  const sidebarContext = useOptionalSidebar();
+  const closeMobileSidebar = useCallback(() => {
+    if (isMobile) {
+      sidebarContext?.setOpenMobile(false);
+    }
+  }, [isMobile, sidebarContext]);
   const railActiveItem = useRailShellStore((store) => store.activeItem);
   const railPanelView = useRailShellStore((store) => store.panelView);
   const railSpacesProjectId = useRailShellStore((store) => store.spacesProjectId);
@@ -3530,11 +3538,14 @@ export default function Sidebar() {
     if (liveTarget) {
       prefetchModelsForProjectNewThread(liveTarget.projectId, { includeDroid: true });
       void handleNewThread(liveTarget.projectId);
+      closeMobileSidebar();
       return;
     }
 
+    closeMobileSidebar();
     handleStartAddProject();
   }, [
+    closeMobileSidebar,
     handleNewThread,
     handleStartAddProject,
     prefetchModelsForProjectNewThread,
@@ -4402,28 +4413,36 @@ export default function Sidebar() {
       threadListExtraPagesByProjectCwd,
     ],
   );
-  const { activateThreadFromSidebarIntent } = useThreadActivationController({
-    activeSplitView,
-    clearSelection,
-    navigate,
-    openChatThreadPage: (threadId) => openChatThreadPage(scopeLocalThread(threadId)),
-    openSidechatDock: ({ sourceThreadId, sidechatThreadId }) =>
-      openRightDockPane(sourceThreadId, {
-        kind: "sidechat",
-        threadId: sidechatThreadId,
-      }),
-    openTerminalThreadPage: (threadId) => openTerminalThreadPage(scopeLocalThread(threadId)),
-    prewarmThreadDetailForIntent,
-    rememberLastThreadRouteNow,
-    routeSplitViewId: routeSearch.splitViewId,
-    routeThreadId,
-    selectedThreadCount: selectedThreadIds.size,
-    setOptimisticActiveThreadId,
-    setSelectionAnchor,
-    setSplitFocusedPane,
-    sidebarThreadSummaryById,
-    splitViewsById,
-  });
+  const { activateThreadFromSidebarIntent: rawActivateThreadFromSidebarIntent } =
+    useThreadActivationController({
+      activeSplitView,
+      clearSelection,
+      navigate,
+      openChatThreadPage: (threadId) => openChatThreadPage(scopeLocalThread(threadId)),
+      openSidechatDock: ({ sourceThreadId, sidechatThreadId }) =>
+        openRightDockPane(sourceThreadId, {
+          kind: "sidechat",
+          threadId: sidechatThreadId,
+        }),
+      openTerminalThreadPage: (threadId) => openTerminalThreadPage(scopeLocalThread(threadId)),
+      prewarmThreadDetailForIntent,
+      rememberLastThreadRouteNow,
+      routeSplitViewId: routeSearch.splitViewId,
+      routeThreadId,
+      selectedThreadCount: selectedThreadIds.size,
+      setOptimisticActiveThreadId,
+      setSelectionAnchor,
+      setSplitFocusedPane,
+      sidebarThreadSummaryById,
+      splitViewsById,
+    });
+  const activateThreadFromSidebarIntent = useCallback(
+    (threadId: ThreadId) => {
+      rawActivateThreadFromSidebarIntent(threadId);
+      closeMobileSidebar();
+    },
+    [closeMobileSidebar, rawActivateThreadFromSidebarIntent],
+  );
   // Capture at activation, after selection modifiers and before the route changes layout.
   const activateThreadRow = (threadId: ThreadId, row: HTMLElement) => {
     const viewport = row.closest<HTMLElement>('[data-slot="scroll-area-viewport"]');
@@ -5945,6 +5964,7 @@ export default function Sidebar() {
             // Opens the in-app inbox scoped to this project for this visit (the URL
             // override leaves the saved project filter alone) instead of leaving for GitHub.
             void navigate({ to: "/pull-requests", search: { projectId: project.id } });
+            closeMobileSidebar();
           }}
         />
         <SidebarIconButton
@@ -5960,6 +5980,7 @@ export default function Sidebar() {
             event.preventDefault();
             event.stopPropagation();
             void handleNewThread(project.id, { entryPoint: "terminal" });
+            closeMobileSidebar();
           }}
         />
         <SidebarIconButton
@@ -5979,6 +6000,7 @@ export default function Sidebar() {
             event.stopPropagation();
             prefetchModelsForProjectNewThread(project.id, { includeDroid: true });
             void handleNewThread(project.id);
+            closeMobileSidebar();
           }}
         />
         <SidebarIconButton
@@ -7180,7 +7202,10 @@ export default function Sidebar() {
         ...base,
         badge: null,
         active: railActiveItem === "studio",
-        onSelect: () => openRailStudio?.(),
+        onSelect: () => {
+          openRailStudio?.();
+          closeMobileSidebar();
+        },
       };
     }
     const item = sidebarNavDescriptors[id];
@@ -7191,6 +7216,9 @@ export default function Sidebar() {
       onSelect: () => {
         selectRailRouteItem(id);
         item.onClick();
+        if (id !== "automations") {
+          closeMobileSidebar();
+        }
       },
       onMouseEnter: item.onMouseEnter,
       onFocus: item.onFocus,
@@ -7408,10 +7436,16 @@ export default function Sidebar() {
     bottomItems: railBottomItems,
     bottomSlot: (
       <>
-        <HyperAgentRailStatus onOpenHostEconomy={() => void navigate({ to: "/host-economy" })} />
+        <HyperAgentRailStatus
+          onOpenHostEconomy={() => {
+            void navigate({ to: "/host-economy" });
+            closeMobileSidebar();
+          }}
+        />
         <AppRailUsage
           onOpenUsageSettings={() => {
             void navigate({ to: "/settings", search: { section: "usage" } });
+            closeMobileSidebar();
           }}
         />
         <SidebarHelpMenu inRail {...sidebarHelpMenuProps} />
@@ -7505,7 +7539,7 @@ export default function Sidebar() {
             {isOnSettings ? (
               <SidebarGroup className="p-0">
                 {/* The rail is the way back, so the panel opens on its title like every section. */}
-                <SidebarPanelTitle title="Settings" />
+                <SidebarPanelTitle title="Settings" showMobileClose />
                 <SettingsSidebarNav
                   activeSection={activeSettingsSection}
                   onSelectSection={(section, options) => {
@@ -7517,6 +7551,7 @@ export default function Sidebar() {
                         target: options?.target,
                       }),
                     });
+                    closeMobileSidebar();
                   }}
                 />
               </SidebarGroup>
@@ -7560,6 +7595,18 @@ export default function Sidebar() {
                       />
                     ) : null}
                     {betaBadge}
+                    {isMobile ? (
+                      <SidebarIconButton
+                        icon={XIcon}
+                        label="Close sidebar"
+                        glyph="leading"
+                        size="header"
+                        tooltip="Close sidebar"
+                        tooltipSide="bottom"
+                        data-testid="mobile-sidebar-close-button"
+                        onClick={closeMobileSidebar}
+                      />
+                    ) : null}
                   </div>
                 </div>
                 {/* The keyed content remounts with a short enter animation while the picker
@@ -8312,11 +8359,12 @@ export default function Sidebar() {
           actions={[...searchPaletteActions, ...searchPaletteNavigationActions]}
           projects={searchPaletteProjects}
           projectById={projectById}
-          onCreateChat={() =>
+          onCreateChat={() => {
             // Segment-aware, matching the sidebar's + action: "New chat" from the palette while
             // on the Groups segment opens a group chat, not a home draft.
-            void (isOnGroups ? handleCreateGroupChat() : handleCreateHomeChat())
-          }
+            void (isOnGroups ? handleCreateGroupChat() : handleCreateHomeChat());
+            closeMobileSidebar();
+          }}
           onCreateThread={handlePrimaryNewThread}
           onAddProjectPath={addProjectFromPath}
           homeDir={homeDir}
@@ -8329,14 +8377,19 @@ export default function Sidebar() {
                 target: options?.target,
               }),
             });
+            closeMobileSidebar();
           }}
           onOpenUsageSettings={() => {
             void navigate({
               to: "/settings",
               search: { section: "usage" },
             });
+            closeMobileSidebar();
           }}
-          onOpenProject={handleOpenProjectFromSearch}
+          onOpenProject={(projectId) => {
+            handleOpenProjectFromSearch(projectId);
+            closeMobileSidebar();
+          }}
           providerInstances={sidebarProviderInstances}
           onImportThread={handleImportThread}
           onOpenThread={(threadId) => {
@@ -8344,6 +8397,7 @@ export default function Sidebar() {
             // A connected host's thread opens by its host-qualified route id.
             if (scoped && hostIdOf(scoped) !== LOCAL_HOST_ID) {
               void navigate({ to: "/$threadId", params: { threadId: scoped } });
+              closeMobileSidebar();
               return;
             }
             activateThreadFromSidebarIntent(ThreadId.makeUnsafe(threadId));

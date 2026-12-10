@@ -22,7 +22,7 @@ import { SIDEBAR_SECTION_LABEL_CLASS_NAME } from "~/sidebarRowStyles";
 import { useStore } from "~/store";
 import { SidebarPanelTitle } from "./SidebarPanelTitle";
 import { SidebarPrimaryAction } from "./SidebarPrimaryAction";
-import { SidebarGroup, SidebarMenu } from "./ui/sidebar";
+import { SidebarGroup, SidebarMenu, useOptionalSidebar } from "./ui/sidebar";
 
 export function RailAutomationsPanel({
   createOpen,
@@ -32,6 +32,7 @@ export function RailAutomationsPanel({
   onCreateOpenChange: (open: boolean) => void;
 }) {
   const navigate = useNavigate();
+  const sidebar = useOptionalSidebar();
   const openAutomationId = useParams({
     strict: false,
     select: (params) => (typeof params.automationId === "string" ? params.automationId : null),
@@ -54,12 +55,15 @@ export function RailAutomationsPanel({
         density="panel"
         active={openAutomationId === definition.id}
         dimmed={!definition.enabled}
-        onClick={() =>
+        onClick={() => {
           void navigate({
             to: "/automations/$automationId",
             params: { automationId: definition.id },
-          })
-        }
+          });
+          if (sidebar?.isMobile) {
+            sidebar.setOpenMobile(false);
+          }
+        }}
         leading={<CentralIcon name={icon.name} className={icon.className} />}
         title={definition.name}
         detail={automationRowSubtitle(definition, latestRun, now)}
@@ -87,7 +91,7 @@ export function RailAutomationsPanel({
 
   return (
     <>
-      <SidebarPanelTitle title="Automations" />
+      <SidebarPanelTitle title="Automations" showMobileClose />
       <SidebarGroup className="px-1.5 pt-1 pb-1.5">
         <SidebarMenu className="gap-0.5">
           <SidebarPrimaryAction

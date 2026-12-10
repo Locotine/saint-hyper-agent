@@ -8,6 +8,7 @@
 // Exports: ComposerQueuedHeader
 
 import type { QueuedComposerTurn } from "../../composerDraftStore";
+import { useUiSyncPresenceStore } from "../../uiSync/uiSyncPresenceStore";
 import type { QueuedComposerPause, QueuedComposerPauseReason } from "~/lib/queuedComposerPause";
 import { PauseIcon, SteerIcon } from "~/lib/icons";
 import { cn } from "~/lib/utils";
@@ -121,7 +122,11 @@ interface ComposerQueuedHeaderProps {
   onEditPaused?: () => void;
   /** Workspace root used to resolve local file links/mentions inside the parsed preview. */
   cwd?: string | undefined;
+  /** Scoped thread id used to surface read-only follow-ups queued on other synced devices. */
+  scopedThreadId?: string | undefined;
 }
+
+const EMPTY_REMOTE_QUEUED_TURNS: readonly [] = [];
 
 export const ComposerQueuedHeader = function ComposerQueuedHeader({
   queuedTurns,
@@ -132,8 +137,18 @@ export const ComposerQueuedHeader = function ComposerQueuedHeader({
   onResume,
   onEditPaused,
   cwd,
+  scopedThreadId,
 }: ComposerQueuedHeaderProps) {
-  if (queuedTurns.length === 0) {
+  const remoteQueuedTurns = useUiSyncPresenceStore((state) =>
+    scopedThreadId
+      ? (state.remoteQueuedTurnsByThreadId[scopedThreadId] ?? EMPTY_REMOTE_QUEUED_TURNS)
+      : EMPTY_REMOTE_QUEUED_TURNS,
+  );
+  const presences = useUiSyncPresenceStore((state) => state.presences);
+  const localIds = new Set(queuedTurns.map((t) => t.id));
+  const visibleRemoteTurns = remoteQueuedTurns.filter((turn) => !localIds.has(turn.id));
+
+  if (queuedTurns.length === 0 && visibleRemoteTurns.length === 0) {
     return null;
   }
 
@@ -168,6 +183,35 @@ export const ComposerQueuedHeader = function ComposerQueuedHeader({
           />
         </ComposerStackedPanelRow>
       ))}
+      {visibleRemoteTurns.map((remoteTurn, remoteIndex) => {
+        const ownerLabel =
+          presences.find((p) => p.clientId === remoteTurn.ownerClientId)?.deviceLabel ??
+          "Other device";
+        return (
+          <ComposerStackedPanelRow
+            key={`remote-${remoteTurn.id}`}
+            compact
+            data-testid="remote-queued-follow-up-row"
+            className={cn(
+              (queuedTurns.length > 0 || remoteIndex > 0 || pause) &&
+                COMPOSER_STACKED_PANEL_DIVIDER_CLASS_NAME,
+            )}
+          >
+            <ComposerStackedPanelRowMain>
+              <SteerIcon className={COMPOSER_STACKED_PANEL_ICON_CLASS_NAME} />
+              <ChatMarkdown
+                text={compactQueuedComposerPreviewMarkdown(remoteTurn.text)}
+                cwd={cwd}
+                isStreaming={false}
+                className={COMPOSER_STACKED_PANEL_PREVIEW_MARKDOWN_CLASS_NAME}
+              />
+            </ComposerStackedPanelRowMain>
+            <span className="shrink-0 rounded-full border border-border/60 bg-muted/60 px-2 py-0.5 text-ui-xs text-muted-foreground">
+              Queued · {ownerLabel}
+            </span>
+          </ComposerStackedPanelRow>
+        );
+      })}
     </ComposerStackedPanel>
   );
 };

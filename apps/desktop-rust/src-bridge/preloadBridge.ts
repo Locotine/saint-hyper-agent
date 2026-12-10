@@ -562,6 +562,7 @@ export function createTauriDesktopBridge(
       getState: () => adapter.invoke("desktop_lan_relay_get_state"),
       setEnabled: (input) => adapter.invoke("desktop_lan_relay_set_enabled", { input }),
       rotatePairingToken: () => adapter.invoke("desktop_lan_relay_rotate_pairing_token"),
+      renameSession: (input) => adapter.invoke("desktop_lan_relay_rename_session", { input }),
       revokeSession: (input) => adapter.invoke("desktop_lan_relay_revoke_session", { input }),
       revokeAllSessions: () => adapter.invoke("desktop_lan_relay_revoke_all_sessions"),
       onState: (listener) =>

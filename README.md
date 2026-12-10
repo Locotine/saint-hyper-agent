@@ -90,13 +90,15 @@ Managed worktrees provide a boundary for parallel changes. Handoffs preserve pro
 
 Start a transcript handoff from the thread header's handoff menu (**Fresh session from transcript**) or from the sidebar's **Handoff** submenu (**<Provider>, fresh from transcript**).
 
-### 6. Remote SSH hosts & Mobile LAN relay
+### 6. Remote SSH hosts, Mobile LAN / Tailscale relay & PWA
 
 Open a project that lives on another machine directly inside Saint Hyper Agent, including split views and SSH-forwarded dev server previews. Saint installs a prebuilt server bundle over SSH (requiring only Node.js 22.16+ / 23.11+ / 24+, `tar`, and optional `tmux` — no `npm`, C/C++ compiler, or Python needed), runs it on the host, and tunnels sessions so agents, Git, terminals, and files run remotely. Remote servers run Codex and Claude with the CLIs installed on the host.
 
 - Connect from **Settings → Remote hosts** with an alias from `~/.ssh/config`
-- Pair mobile or secondary browsers via **Settings → Remote hosts → Mobile & LAN access** (interface-scoped LAN / Tailscale relay with QR pairing)
-- Browse host folders, preview HTML/images (with offline placeholders and automatic reload on reconnect), and upload or download files from the Explorer
+- Pair mobile, tablet, or secondary browsers once via **Settings → Remote hosts → Mobile & LAN access** (persistent LAN / Tailscale QR relay with optional **1-click Tailscale HTTPS** via `tailscale serve`, live paired-device list with Online/Offline status, rename, and instant revocation)
+- **Real-time N-device live sync**: chats, expanded/collapsed project folders, nested sessions, unread dots, Theme mode, drafts, and remote queued follow-ups sync instantaneously across Desktop and all paired web/PWA devices, with an optional **Follow active chat** toggle (default off)
+- **Installable PWA & Multi-Host Connection Hub**: install Saint to your phone or tablet home screen, monitor Online/Offline status and switch between multiple paired Tailscale/LAN host machines, or connect directly to any normal Saint web server without QR pairing
+- Browse host folders from both desktop and web/mobile, preview HTML/images/Mermaid/video, and upload or download files from the Explorer
 - Keep multiple desktops cleanly isolated on a shared remote host while reusing one verified bundle install
 - Automatic backoff reconnection when tunnels drop or streams stall; explicit Disconnect and Stop server suppress auto-reconnect
 
@@ -127,7 +129,7 @@ Configure the shell to match the way you work with light and dark themes, typogr
 
 ### Desktop application
 
-The latest release is **1.3.11** (see [CHANGELOG](./CHANGELOG.md) for full release history). Download it from [GitHub Releases](https://github.com/Locotine/saint-hyper-agent/releases), or build the installer yourself (see [Build installers](#build-installers)). Installed apps update themselves from the same feed.
+The latest release is **1.4.0** (see [CHANGELOG](./CHANGELOG.md) for full release history). Download it from [GitHub Releases](https://github.com/Locotine/saint-hyper-agent/releases), or build the installer yourself (see [Build installers](#build-installers)). Installed apps update themselves from the same feed.
 
 | Platform              | Artifact                                     | Install                                                                                                      |
 | --------------------- | -------------------------------------------- | ------------------------------------------------------------------------------------------------------------ |

@@ -32,6 +32,7 @@ import {
   useFloatingBrowserRequestStore,
 } from "./floatingBrowserRequestStore";
 import { useBrowserPanelDesktopBridge } from "../../hooks/useBrowserPanelDesktopBridge";
+import { useIsMobile } from "../../hooks/useMediaQuery";
 import { useHandleNewChat } from "../../hooks/useHandleNewChat";
 import { useHostId } from "../../hosts/hostScope";
 import { useHostThreadDetail } from "../../hosts/hostThreadDetail";
@@ -859,6 +860,18 @@ export function SplitChatSurface(props: { splitViewId: SplitViewId; routeThreadI
         ),
     [threads],
   );
+  const isMobile = useIsMobile();
+  const mobileLeaves = useMemo(
+    () => (activeSplitView ? collectLeaves(activeSplitView.root) : []),
+    [activeSplitView],
+  );
+  const mobileFocusedLeaf = useMemo(
+    () =>
+      mobileLeaves.find((leaf) => leaf.id === activeSplitView?.focusedPaneId) ??
+      mobileLeaves[0] ??
+      null,
+    [activeSplitView?.focusedPaneId, mobileLeaves],
+  );
   const splitThreadIds = new Set(activeSplitView ? resolveSplitViewThreadIds(activeSplitView) : []);
 
   if (!activeSplitView) {
@@ -936,6 +949,52 @@ export function SplitChatSurface(props: { splitViewId: SplitViewId; routeThreadI
       />
     );
   };
+
+  if (isMobile && mobileLeaves.length > 1 && mobileFocusedLeaf) {
+    return (
+      <div
+        className={cn(
+          CHAT_MAIN_VIEWPORT_SHELL_CLASS_NAME,
+          CHAT_MAIN_CONTENT_SURFACE_CLASS_NAME,
+          "flex-col",
+        )}
+      >
+        <div
+          role="tablist"
+          aria-label="Split panes"
+          className="flex shrink-0 items-center gap-1 overflow-x-auto border-b border-border/60 bg-background/70 px-2 py-1"
+        >
+          {mobileLeaves.map((leaf, index) => {
+            const isSelected = leaf.id === mobileFocusedLeaf.id;
+            const thread = leaf.threadId
+              ? selectableThreads.find((candidate) => candidate.id === leaf.threadId)
+              : null;
+            const label = thread?.title?.trim() || `Pane ${index + 1}`;
+            return (
+              <button
+                key={leaf.id}
+                type="button"
+                role="tab"
+                aria-selected={isSelected}
+                onClick={() => setPaneFocus(leaf.id)}
+                className={cn(
+                  "max-w-[11rem] shrink-0 truncate rounded-md px-2.5 py-1 text-ui-xs font-medium transition-colors",
+                  isSelected
+                    ? "bg-primary/12 text-foreground"
+                    : "text-muted-foreground hover:bg-muted/60 hover:text-foreground",
+                )}
+              >
+                {label}
+              </button>
+            );
+          })}
+        </div>
+        <div className="flex min-h-0 flex-1 overflow-hidden">
+          {renderLeaf({ leaf: mobileFocusedLeaf })}
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className={cn(CHAT_MAIN_VIEWPORT_SHELL_CLASS_NAME, CHAT_MAIN_CONTENT_SURFACE_CLASS_NAME)}>

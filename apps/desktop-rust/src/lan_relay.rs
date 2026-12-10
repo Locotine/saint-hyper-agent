@@ -6,14 +6,15 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{watch, Semaphore};
+use tokio::sync::{broadcast, watch, Semaphore};
 
 use crate::backend::BackendSupervisor;
 use crate::remote_ssh::{
@@ -29,11 +30,18 @@ const HTTP_PROXY_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 const LONG_LIVED_PROXY_IDLE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const LAN_SESSION_COOKIE_NAME: &str = "saint_lan_session";
 const LAN_RELAY_CAPABILITY_COOKIE_NAME: &str = "saint_lan_relay";
+const LAN_SESSION_COOKIE_MAX_AGE_SECS: u64 = 365 * 24 * 60 * 60;
+const LAST_SEEN_PERSIST_INTERVAL: Duration = Duration::from_secs(60);
+const STARTUP_INTERFACE_RETRY_INTERVAL: Duration = Duration::from_secs(2);
+const STARTUP_INTERFACE_MAX_RETRIES: usize = 15;
+const PERSISTED_LAN_RELAY_VERSION: u8 = 1;
 const MAX_CONTROL_API_BODY_BYTES: usize = 64 * 1024;
 const PAIRING_TOKEN_ALPHABET: &[u8] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
 const PAIRING_TOKEN_LEN: usize = 12;
 const PAIR_RATE_LIMIT_MAX_FAILURES: usize = 10;
 const PAIR_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(300);
+
+static PERSIST_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
@@ -46,11 +54,109 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+/// Pure-Rust FIPS 180-4 SHA-256 hex digest used to persist session tokens without
+/// writing plaintext secrets to disk.
+fn sha256_hex(input: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let bit_len = (input.len() as u64).wrapping_mul(8);
+    let mut msg = Vec::with_capacity(((input.len() + 9 + 63) / 64) * 64);
+    msg.extend_from_slice(input);
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in msg.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            let o = i * 4;
+            w[i] = u32::from_be_bytes([chunk[o], chunk[o + 1], chunk[o + 2], chunk[o + 3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+
+    let mut hex = String::with_capacity(64);
+    for word in h {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{word:08x}");
+    }
+    hex
+}
+
+fn default_paired_via() -> String {
+    "code".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct DesktopLanRelayClientSession {
     pub session_id: String,
     pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser: Option<String>,
+    #[serde(default = "default_paired_via")]
+    pub paired_via: String,
+    #[serde(default)]
+    pub is_pwa: bool,
+    #[serde(default)]
+    pub is_connected: bool,
     pub remote_address: String,
     pub user_agent: Option<String>,
     pub created_at: String,
@@ -69,12 +175,23 @@ pub struct DesktopLanRelayInterface {
 #[serde(rename_all = "camelCase")]
 pub struct DesktopLanRelayState {
     pub enabled: bool,
+    pub desired_enabled: bool,
+    pub waiting_for_interface: bool,
     pub port: u16,
     pub interfaces: Vec<DesktopLanRelayInterface>,
     pub bind_address: Option<String>,
+    pub saved_bind_address: Option<String>,
+    pub saved_interface_name: Option<String>,
+    pub saved_interface_kind: Option<String>,
     pub pairing_token: String,
     pub pairing_url: Option<String>,
     pub qr_svg: Option<String>,
+    pub tailscale_https_available: bool,
+    pub tailscale_https_enabled: bool,
+    pub tailscale_dns_name: Option<String>,
+    pub https_pairing_url: Option<String>,
+    pub https_qr_svg: Option<String>,
+    pub tailscale_https_error: Option<String>,
     pub active_sessions: Vec<DesktopLanRelayClientSession>,
     pub error: Option<String>,
 }
@@ -85,6 +202,7 @@ pub struct DesktopLanRelaySetEnabledInput {
     pub enabled: bool,
     pub port: Option<u16>,
     pub bind_address: Option<String>,
+    pub tailscale_https: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -93,10 +211,58 @@ pub struct DesktopLanRelayRevokeSessionInput {
     pub session_id: String,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopLanRelayRenameSessionInput {
+    pub session_id: String,
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PersistedLanRelaySession {
+    session_id: String,
+    secret_hash: String,
+    label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    custom_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    device_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    browser: Option<String>,
+    #[serde(default = "default_paired_via")]
+    paired_via: String,
+    #[serde(default)]
+    is_pwa: bool,
+    remote_address: String,
+    user_agent: Option<String>,
+    created_at: String,
+    last_seen_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PersistedLanRelayState {
+    version: u8,
+    enabled: bool,
+    port: u16,
+    bind_address: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bind_interface_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bind_interface_kind: Option<String>,
+    #[serde(default)]
+    tailscale_https_enabled: bool,
+    pairing_token: String,
+    #[serde(default)]
+    sessions: Vec<PersistedLanRelaySession>,
+}
+
 struct StoredRelaySession {
     info: DesktopLanRelayClientSession,
-    secret: String,
+    secret_hash: String,
     revoke_tx: watch::Sender<bool>,
+    active_connections: Arc<AtomicUsize>,
 }
 
 struct ForwardedPortProxy {
@@ -107,16 +273,154 @@ struct ForwardedPortProxy {
 }
 
 struct RelayInner {
+    persist_path: PathBuf,
     enabled: bool,
+    desired_enabled: bool,
+    waiting_for_interface: bool,
     port: u16,
-    /// Address the relay listens on; never 0.0.0.0. None picks the primary interface.
+    /// Saved address preference; never 0.0.0.0. None picks the primary interface.
     bind_address: Option<Ipv4Addr>,
+    bind_interface_name: Option<String>,
+    bind_interface_kind: Option<String>,
+    tailscale_https_enabled: bool,
+    tailscale_https_active: bool,
+    tailscale_dns_name: Option<String>,
+    tailscale_https_error: Option<String>,
     pairing_token: String,
     error: Option<String>,
     stop_tx: Option<watch::Sender<bool>>,
+    retry_stop_tx: Option<watch::Sender<bool>>,
     sessions: HashMap<String, StoredRelaySession>,
     pair_failures: HashMap<IpAddr, Vec<Instant>>,
     forward_proxies: HashMap<(String, u16), ForwardedPortProxy>,
+    last_persisted_at: Option<Instant>,
+    dirty_last_seen: bool,
+    state_tx: broadcast::Sender<()>,
+}
+
+struct ActiveSessionConnectionGuard {
+    active_connections: Arc<AtomicUsize>,
+    state_tx: broadcast::Sender<()>,
+}
+
+impl Drop for ActiveSessionConnectionGuard {
+    fn drop(&mut self) {
+        let prev = self.active_connections.fetch_sub(1, Ordering::AcqRel);
+        if prev == 1 {
+            let _ = self.state_tx.send(());
+        }
+    }
+}
+
+struct ValidatedRelaySession {
+    session_id: String,
+    revoke_rx: watch::Receiver<bool>,
+    _conn_guard: ActiveSessionConnectionGuard,
+}
+
+fn snapshot_persisted_state(guard: &RelayInner) -> PersistedLanRelayState {
+    let mut sessions: Vec<PersistedLanRelaySession> = guard
+        .sessions
+        .values()
+        .map(|s| PersistedLanRelaySession {
+            session_id: s.info.session_id.clone(),
+            secret_hash: s.secret_hash.clone(),
+            label: s.info.label.clone(),
+            custom_name: s.info.custom_name.clone(),
+            device_type: s.info.device_type.clone(),
+            browser: s.info.browser.clone(),
+            paired_via: s.info.paired_via.clone(),
+            is_pwa: s.info.is_pwa,
+            remote_address: s.info.remote_address.clone(),
+            user_agent: s.info.user_agent.clone(),
+            created_at: s.info.created_at.clone(),
+            last_seen_at: s.info.last_seen_at.clone(),
+        })
+        .collect();
+    sessions.sort_by(|a, b| b.last_seen_at.cmp(&a.last_seen_at));
+    PersistedLanRelayState {
+        version: PERSISTED_LAN_RELAY_VERSION,
+        enabled: guard.desired_enabled,
+        port: guard.port,
+        bind_address: guard.bind_address.map(|ip| ip.to_string()),
+        bind_interface_name: guard.bind_interface_name.clone(),
+        bind_interface_kind: guard.bind_interface_kind.clone(),
+        tailscale_https_enabled: guard.tailscale_https_enabled,
+        pairing_token: guard.pairing_token.clone(),
+        sessions,
+    }
+}
+
+fn write_persisted_state(path: &Path, state: &PersistedLanRelayState) {
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    if std::fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    let Ok(serialized) = serde_json::to_string_pretty(state) else {
+        return;
+    };
+    let seq = PERSIST_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!(
+        "{}.tmp.{}.{}",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("lan-relay-state.json"),
+        std::process::id(),
+        seq
+    );
+    let tmp_path = parent.join(tmp_name);
+    if std::fs::write(&tmp_path, format!("{serialized}\n")).is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+        return;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
+    }
+    if std::fs::rename(&tmp_path, path).is_err() {
+        // Fallback on Windows if target exists and atomic rename hits a transient lock.
+        let _ = std::fs::copy(&tmp_path, path);
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+}
+
+fn read_persisted_state(path: &Path) -> Option<PersistedLanRelayState> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let parsed: PersistedLanRelayState = serde_json::from_str(&raw).ok()?;
+    if parsed.version != PERSISTED_LAN_RELAY_VERSION {
+        return None;
+    }
+    Some(parsed)
+}
+
+fn is_valid_pairing_token(token: &str) -> bool {
+    token.len() == PAIRING_TOKEN_LEN
+        && token
+            .as_bytes()
+            .iter()
+            .all(|b| PAIRING_TOKEN_ALPHABET.contains(b))
+}
+
+fn persist_inner_now(inner: &Arc<Mutex<RelayInner>>) {
+    let (path, snapshot) = {
+        let mut guard = match inner.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        guard.last_persisted_at = Some(Instant::now());
+        guard.dirty_last_seen = false;
+        (guard.persist_path.clone(), snapshot_persisted_state(&guard))
+    };
+    write_persisted_state(&path, &snapshot);
+}
+
+fn notify_state_change(inner: &Arc<Mutex<RelayInner>>) {
+    if let Ok(guard) = inner.lock() {
+        let _ = guard.state_tx.send(());
+    }
 }
 
 pub struct LanRelayManager {
@@ -126,33 +430,150 @@ pub struct LanRelayManager {
 }
 
 impl LanRelayManager {
-    pub fn new(backend: Arc<BackendSupervisor>, remote_ssh: Arc<RemoteSshManager>) -> Self {
+    pub fn new(
+        persist_path: PathBuf,
+        backend: Arc<BackendSupervisor>,
+        remote_ssh: Arc<RemoteSshManager>,
+    ) -> Self {
+        let persisted = read_persisted_state(&persist_path);
+        let (state_tx, _) = broadcast::channel(64);
+        let mut sessions = HashMap::new();
+        let (
+            desired_enabled,
+            port,
+            bind_address,
+            bind_interface_name,
+            bind_interface_kind,
+            tailscale_https_enabled,
+            pairing_token,
+        ) = if let Some(saved) = persisted {
+            for s in saved.sessions.into_iter().take(MAX_LAN_RELAY_SESSIONS) {
+                if s.session_id.is_empty() || s.secret_hash.len() != 64 {
+                    continue;
+                }
+                let (revoke_tx, _) = watch::channel(false);
+                sessions.insert(
+                    s.session_id.clone(),
+                    StoredRelaySession {
+                        info: DesktopLanRelayClientSession {
+                            session_id: s.session_id,
+                            label: s.label,
+                            custom_name: s.custom_name,
+                            device_type: s.device_type,
+                            browser: s.browser,
+                            paired_via: s.paired_via,
+                            is_pwa: s.is_pwa,
+                            is_connected: false,
+                            remote_address: s.remote_address,
+                            user_agent: s.user_agent,
+                            created_at: s.created_at,
+                            last_seen_at: s.last_seen_at,
+                        },
+                        secret_hash: s.secret_hash,
+                        revoke_tx,
+                        active_connections: Arc::new(AtomicUsize::new(0)),
+                    },
+                );
+            }
+            let port = if saved.port >= 1024 {
+                saved.port
+            } else {
+                DEFAULT_LAN_RELAY_PORT
+            };
+            let bind_address = saved
+                .bind_address
+                .as_deref()
+                .and_then(|a| a.parse::<Ipv4Addr>().ok());
+            let pairing_token = if is_valid_pairing_token(&saved.pairing_token) {
+                saved.pairing_token
+            } else {
+                generate_pairing_token()
+            };
+            (
+                saved.enabled,
+                port,
+                bind_address,
+                saved.bind_interface_name,
+                saved.bind_interface_kind,
+                saved.tailscale_https_enabled,
+                pairing_token,
+            )
+        } else {
+            (
+                false,
+                DEFAULT_LAN_RELAY_PORT,
+                None,
+                None,
+                None,
+                false,
+                generate_pairing_token(),
+            )
+        };
+
         Self {
             backend,
             remote_ssh,
             inner: Arc::new(Mutex::new(RelayInner {
+                persist_path,
                 enabled: false,
-                port: DEFAULT_LAN_RELAY_PORT,
-                bind_address: None,
-                pairing_token: generate_pairing_token(),
+                desired_enabled,
+                waiting_for_interface: false,
+                port,
+                bind_address,
+                bind_interface_name,
+                bind_interface_kind,
+                tailscale_https_enabled,
+                tailscale_https_active: false,
+                tailscale_dns_name: None,
+                tailscale_https_error: None,
+                pairing_token,
                 error: None,
                 stop_tx: None,
-                sessions: HashMap::new(),
+                retry_stop_tx: None,
+                sessions,
                 pair_failures: HashMap::new(),
                 forward_proxies: HashMap::new(),
+                last_persisted_at: None,
+                dirty_last_seen: false,
+                state_tx,
             })),
         }
     }
 
+    pub fn subscribe_state_changes(&self) -> broadcast::Receiver<()> {
+        let guard = match self.inner.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        guard.state_tx.subscribe()
+    }
+
     pub fn get_state(&self) -> DesktopLanRelayState {
         let interfaces = discover_network_interfaces();
+        let has_tailscale_iface = interfaces.iter().any(|i| i.kind == "tailscale");
+        let probed_tailscale_dns = if has_tailscale_iface {
+            detect_tailscale_dns_name()
+        } else {
+            None
+        };
 
-        let guard = match self.inner.lock() {
+        let mut guard = match self.inner.lock() {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
         };
-        let bind_address =
-            resolve_bind_address(guard.bind_address, &interfaces).map(|ip| ip.to_string());
+        if probed_tailscale_dns.is_some() {
+            guard.tailscale_dns_name = probed_tailscale_dns;
+        }
+        let resolved_bind = resolve_saved_bind_address(
+            guard.bind_address,
+            guard.bind_interface_name.as_deref(),
+            guard.bind_interface_kind.as_deref(),
+            &interfaces,
+            false,
+        );
+        let bind_address = resolved_bind
+            .or(guard.bind_address)
+            .map(|ip| ip.to_string());
 
         let pairing_url = bind_address.as_ref().map(|host| {
             format!(
@@ -161,22 +582,300 @@ impl LanRelayManager {
             )
         });
         let qr_svg = pairing_url.as_deref().and_then(|url| render_qr_svg(url, 4));
+        let tailscale_dns_name = guard.tailscale_dns_name.clone();
+        let https_pairing_url = if guard.tailscale_https_enabled {
+            tailscale_dns_name
+                .as_ref()
+                .map(|dns| format!("https://{dns}/pair#token={}", guard.pairing_token))
+        } else {
+            None
+        };
+        let https_qr_svg = https_pairing_url
+            .as_deref()
+            .and_then(|url| render_qr_svg(url, 4));
 
-        let mut active_sessions: Vec<DesktopLanRelayClientSession> =
-            guard.sessions.values().map(|s| s.info.clone()).collect();
-        active_sessions.sort_by(|a, b| b.last_seen_at.cmp(&a.last_seen_at));
+        let mut active_sessions: Vec<DesktopLanRelayClientSession> = guard
+            .sessions
+            .values()
+            .map(|s| {
+                let mut info = s.info.clone();
+                info.is_connected = s.active_connections.load(Ordering::Acquire) > 0;
+                info
+            })
+            .collect();
+        active_sessions.sort_by(|a, b| {
+            b.is_connected
+                .cmp(&a.is_connected)
+                .then_with(|| b.last_seen_at.cmp(&a.last_seen_at))
+        });
 
         DesktopLanRelayState {
             enabled: guard.enabled,
+            desired_enabled: guard.desired_enabled,
+            waiting_for_interface: guard.waiting_for_interface,
             port: guard.port,
             interfaces,
             bind_address,
+            saved_bind_address: guard.bind_address.map(|ip| ip.to_string()),
+            saved_interface_name: guard.bind_interface_name.clone(),
+            saved_interface_kind: guard.bind_interface_kind.clone(),
             pairing_token: guard.pairing_token.clone(),
             pairing_url,
             qr_svg,
+            tailscale_https_available: tailscale_dns_name.is_some(),
+            tailscale_https_enabled: guard.tailscale_https_enabled,
+            tailscale_dns_name,
+            https_pairing_url,
+            https_qr_svg,
+            tailscale_https_error: guard.tailscale_https_error.clone(),
             active_sessions,
             error: guard.error.clone(),
         }
+    }
+
+    /// Restores a previously enabled relay on desktop launch. If the user's saved interface
+    /// (for example Tailscale) is not up yet immediately after OS boot, retries briefly
+    /// without silently falling back to a different interface or resetting `desired_enabled`.
+    pub fn auto_start_if_enabled(self: &Arc<Self>) {
+        let should_start = {
+            let guard = match self.inner.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            guard.desired_enabled && !guard.enabled
+        };
+        if !should_start {
+            return;
+        }
+        let manager = Arc::clone(self);
+        tokio::spawn(async move {
+            let (retry_tx, mut retry_rx) = watch::channel(false);
+            {
+                let mut guard = match manager.inner.lock() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                if !guard.desired_enabled || guard.enabled {
+                    return;
+                }
+                if let Some(old) = guard.retry_stop_tx.replace(retry_tx) {
+                    let _ = old.send(true);
+                }
+            }
+
+            for attempt in 0..=STARTUP_INTERFACE_MAX_RETRIES {
+                if *retry_rx.borrow() {
+                    return;
+                }
+                let (desired, port, stored_bind, stored_name, stored_kind) = {
+                    let guard = match manager.inner.lock() {
+                        Ok(g) => g,
+                        Err(p) => p.into_inner(),
+                    };
+                    (
+                        guard.desired_enabled,
+                        guard.port,
+                        guard.bind_address,
+                        guard.bind_interface_name.clone(),
+                        guard.bind_interface_kind.clone(),
+                    )
+                };
+                if !desired {
+                    return;
+                }
+                let interfaces =
+                    tokio::task::spawn_blocking(discover_network_interfaces)
+                        .await
+                        .unwrap_or_default();
+                let resolved = resolve_saved_bind_address(
+                    stored_bind,
+                    stored_name.as_deref(),
+                    stored_kind.as_deref(),
+                    &interfaces,
+                    true,
+                );
+                if let Some(bind_ip) = resolved {
+                    let matched_iface = interfaces
+                        .iter()
+                        .find(|i| i.address == bind_ip.to_string())
+                        .cloned();
+                    match manager
+                        .start_listener_on(bind_ip, port, matched_iface)
+                        .await
+                    {
+                        Ok(()) => {
+                            persist_inner_now(&manager.inner);
+                            notify_state_change(&manager.inner);
+                            return;
+                        }
+                        Err(err) => {
+                            if attempt == STARTUP_INTERFACE_MAX_RETRIES {
+                                let mut guard = match manager.inner.lock() {
+                                    Ok(g) => g,
+                                    Err(p) => p.into_inner(),
+                                };
+                                guard.waiting_for_interface = false;
+                                guard.error = Some(err);
+                                guard.retry_stop_tx = None;
+                                drop(guard);
+                                notify_state_change(&manager.inner);
+                                return;
+                            }
+                        }
+                    }
+                } else {
+                    let waiting_msg = match (stored_name.as_deref(), stored_bind) {
+                        (Some(name), Some(ip)) => {
+                            format!("Waiting for {name} ({ip}) to come online…")
+                        }
+                        (None, Some(ip)) => format!("Waiting for interface {ip} to come online…"),
+                        _ => "Waiting for a LAN or Tailscale interface…".to_string(),
+                    };
+                    let mut guard = match manager.inner.lock() {
+                        Ok(g) => g,
+                        Err(p) => p.into_inner(),
+                    };
+                    if attempt == STARTUP_INTERFACE_MAX_RETRIES {
+                        guard.waiting_for_interface = false;
+                        guard.error = Some(match (stored_name.as_deref(), stored_bind) {
+                            (Some(name), Some(ip)) => {
+                                format!("Saved interface {name} ({ip}) is offline. Re-enable or pick another interface.")
+                            }
+                            (None, Some(ip)) => {
+                                format!("Saved interface {ip} is offline. Re-enable or pick another interface.")
+                            }
+                            _ => "No LAN or Tailscale interface found to listen on.".to_string(),
+                        });
+                        guard.retry_stop_tx = None;
+                        drop(guard);
+                        notify_state_change(&manager.inner);
+                        return;
+                    }
+                    guard.waiting_for_interface = true;
+                    guard.error = Some(waiting_msg);
+                    drop(guard);
+                    notify_state_change(&manager.inner);
+                }
+
+                tokio::select! {
+                    _ = tokio::time::sleep(STARTUP_INTERFACE_RETRY_INTERVAL) => {}
+                    _ = retry_rx.changed() => return,
+                }
+            }
+        });
+    }
+
+    async fn start_listener_on(
+        &self,
+        bind_ip: Ipv4Addr,
+        port: u16,
+        matched_iface: Option<DesktopLanRelayInterface>,
+    ) -> Result<(), String> {
+        let bind_addr = SocketAddr::from((bind_ip, port));
+        let listener = TcpListener::bind(bind_addr)
+            .await
+            .map_err(|err| format!("Could not bind {bind_ip}:{port}: {err}"))?;
+        let actual_port = listener.local_addr().map(|a| a.port()).unwrap_or(port);
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let want_tailscale_https = {
+            let mut guard = match self.inner.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            if let Some(old_tx) = guard.stop_tx.replace(stop_tx) {
+                let _ = old_tx.send(true);
+            }
+            guard.enabled = true;
+            guard.waiting_for_interface = false;
+            guard.port = actual_port;
+            guard.bind_address = Some(bind_ip);
+            if let Some(iface) = matched_iface {
+                guard.bind_interface_name = Some(iface.name);
+                guard.bind_interface_kind = Some(iface.kind);
+            }
+            guard.error = None;
+            guard.tailscale_https_error = None;
+            guard.retry_stop_tx = None;
+            guard.tailscale_https_enabled
+        };
+
+        let inner_clone = Arc::clone(&self.inner);
+        let backend_clone = Arc::clone(&self.backend);
+        let remote_ssh_clone = Arc::clone(&self.remote_ssh);
+        let loopback_stop_rx = stop_rx.clone();
+        tokio::spawn(async move {
+            run_relay_accept_loop(
+                listener,
+                stop_rx,
+                inner_clone,
+                backend_clone,
+                remote_ssh_clone,
+            )
+            .await;
+        });
+
+        if want_tailscale_https {
+            let dns_name = tokio::task::spawn_blocking(detect_tailscale_dns_name)
+                .await
+                .ok()
+                .flatten();
+            if let Some(dns) = dns_name {
+                match TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).await {
+                    Ok(loopback_listener) => {
+                        let loopback_port = loopback_listener
+                            .local_addr()
+                            .map(|a| a.port())
+                            .unwrap_or(0);
+                        let inner_lb = Arc::clone(&self.inner);
+                        let backend_lb = Arc::clone(&self.backend);
+                        let remote_ssh_lb = Arc::clone(&self.remote_ssh);
+                        tokio::spawn(async move {
+                            run_relay_accept_loop(
+                                loopback_listener,
+                                loopback_stop_rx,
+                                inner_lb,
+                                backend_lb,
+                                remote_ssh_lb,
+                            )
+                            .await;
+                        });
+                        let serve_res = tokio::task::spawn_blocking(move || {
+                            start_tailscale_serve_https(loopback_port)
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(e.to_string()));
+                        let mut guard = match self.inner.lock() {
+                            Ok(g) => g,
+                            Err(p) => p.into_inner(),
+                        };
+                        guard.tailscale_dns_name = Some(dns);
+                        match serve_res {
+                            Ok(()) => {
+                                guard.tailscale_https_active = true;
+                                guard.tailscale_https_error = None;
+                            }
+                            Err(err) => {
+                                guard.tailscale_https_active = false;
+                                guard.tailscale_https_error = Some(err);
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        if let Ok(mut guard) = self.inner.lock() {
+                            guard.tailscale_https_active = false;
+                            guard.tailscale_https_error =
+                                Some(format!("Could not open loopback listener for Tailscale HTTPS: {err}"));
+                        }
+                    }
+                }
+            } else if let Ok(mut guard) = self.inner.lock() {
+                guard.tailscale_https_active = false;
+                guard.tailscale_https_error = Some(
+                    "Tailscale MagicDNS hostname was not detected. Make sure Tailscale is running and MagicDNS + HTTPS certificates are enabled in your Tailscale admin console.".to_string(),
+                );
+            }
+        }
+        Ok(())
     }
 
     pub async fn set_enabled(
@@ -184,88 +883,107 @@ impl LanRelayManager {
         enabled: bool,
         requested_port: Option<u16>,
         requested_bind_address: Option<String>,
+        requested_tailscale_https: Option<bool>,
     ) -> DesktopLanRelayState {
-        // Stop existing listener if any
-        {
+        let interfaces = tokio::task::spawn_blocking(discover_network_interfaces)
+            .await
+            .unwrap_or_default();
+
+        // Stop existing listener / startup retry if any
+        let had_tailscale_https_active = {
             let mut guard = match self.inner.lock() {
                 Ok(g) => g,
                 Err(p) => p.into_inner(),
             };
+            if let Some(tx) = guard.retry_stop_tx.take() {
+                let _ = tx.send(true);
+            }
             if let Some(tx) = guard.stop_tx.take() {
                 let _ = tx.send(true);
             }
             for (_, proxy) in guard.forward_proxies.drain() {
                 let _ = proxy.stop_tx.send(true);
             }
+            let was_ts_https = guard.tailscale_https_active;
+            guard.tailscale_https_active = false;
             guard.enabled = false;
+            guard.desired_enabled = enabled;
+            guard.waiting_for_interface = false;
             guard.error = None;
+            guard.tailscale_https_error = None;
             if let Some(p) = requested_port.filter(|p| *p >= 1024) {
                 guard.port = p;
             }
+            if let Some(ts_https) = requested_tailscale_https {
+                guard.tailscale_https_enabled = ts_https;
+            }
             if let Some(ip) = requested_bind_address.and_then(|a| a.parse::<Ipv4Addr>().ok()) {
                 guard.bind_address = Some(ip);
+                if let Some(iface) = interfaces.iter().find(|i| i.address == ip.to_string()) {
+                    guard.bind_interface_name = Some(iface.name.clone());
+                    guard.bind_interface_kind = Some(iface.kind.clone());
+                } else {
+                    guard.bind_interface_name = None;
+                    guard.bind_interface_kind = classify_ipv4_address(ip).map(str::to_string);
+                }
             }
+            was_ts_https
+        };
+
+        if had_tailscale_https_active {
+            let _ = tokio::task::spawn_blocking(stop_tailscale_serve_https).await;
         }
 
         if !enabled {
+            persist_inner_now(&self.inner);
+            notify_state_change(&self.inner);
             return self.get_state();
         }
 
-        let (port, stored_bind) = {
+        let (port, stored_bind, stored_name, stored_kind) = {
             let guard = match self.inner.lock() {
                 Ok(g) => g,
                 Err(p) => p.into_inner(),
             };
-            (guard.port, guard.bind_address)
+            (
+                guard.port,
+                guard.bind_address,
+                guard.bind_interface_name.clone(),
+                guard.bind_interface_kind.clone(),
+            )
         };
-        let Some(bind_ip) = resolve_bind_address(stored_bind, &discover_network_interfaces())
-        else {
+        let Some(bind_ip) = resolve_saved_bind_address(
+            stored_bind,
+            stored_name.as_deref(),
+            stored_kind.as_deref(),
+            &interfaces,
+            false,
+        ) else {
             if let Ok(mut guard) = self.inner.lock() {
+                guard.desired_enabled = false;
                 guard.error = Some("No LAN or Tailscale interface found to listen on.".to_string());
             }
+            persist_inner_now(&self.inner);
+            notify_state_change(&self.inner);
             return self.get_state();
         };
 
-        let bind_addr = SocketAddr::from((bind_ip, port));
-        match TcpListener::bind(bind_addr).await {
-            Ok(listener) => {
-                let actual_port = listener.local_addr().map(|a| a.port()).unwrap_or(port);
-                let (stop_tx, stop_rx) = watch::channel(false);
-                {
-                    let mut guard = match self.inner.lock() {
-                        Ok(g) => g,
-                        Err(p) => p.into_inner(),
-                    };
-                    guard.enabled = true;
-                    guard.port = actual_port;
-                    guard.error = None;
-                    guard.stop_tx = Some(stop_tx);
-                }
-
-                let inner_clone = Arc::clone(&self.inner);
-                let backend_clone = Arc::clone(&self.backend);
-                let remote_ssh_clone = Arc::clone(&self.remote_ssh);
-                tokio::spawn(async move {
-                    run_relay_accept_loop(
-                        listener,
-                        stop_rx,
-                        inner_clone,
-                        backend_clone,
-                        remote_ssh_clone,
-                    )
-                    .await;
-                });
-            }
-            Err(err) => {
-                let mut guard = match self.inner.lock() {
-                    Ok(g) => g,
-                    Err(p) => p.into_inner(),
-                };
-                guard.enabled = false;
-                guard.error = Some(format!("Could not bind {bind_ip}:{port}: {err}"));
-            }
+        let matched_iface = interfaces
+            .iter()
+            .find(|i| i.address == bind_ip.to_string())
+            .cloned();
+        if let Err(err) = self.start_listener_on(bind_ip, port, matched_iface).await {
+            let mut guard = match self.inner.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            guard.enabled = false;
+            guard.desired_enabled = false;
+            guard.error = Some(err);
         }
 
+        persist_inner_now(&self.inner);
+        notify_state_change(&self.inner);
         self.get_state()
     }
 
@@ -273,6 +991,22 @@ impl LanRelayManager {
         if let Ok(mut guard) = self.inner.lock() {
             guard.pairing_token = generate_pairing_token();
         }
+        persist_inner_now(&self.inner);
+        notify_state_change(&self.inner);
+        self.get_state()
+    }
+
+    pub fn rename_session(&self, session_id: &str, name: Option<String>) -> DesktopLanRelayState {
+        let normalized = name
+            .map(|n| n.trim().chars().take(64).collect::<String>())
+            .filter(|n| !n.is_empty());
+        if let Ok(mut guard) = self.inner.lock() {
+            if let Some(session) = guard.sessions.get_mut(session_id) {
+                session.info.custom_name = normalized;
+            }
+        }
+        persist_inner_now(&self.inner);
+        notify_state_change(&self.inner);
         self.get_state()
     }
 
@@ -282,6 +1016,8 @@ impl LanRelayManager {
                 let _ = removed.revoke_tx.send(true);
             }
         }
+        persist_inner_now(&self.inner);
+        notify_state_change(&self.inner);
         self.get_state()
     }
 
@@ -291,23 +1027,123 @@ impl LanRelayManager {
                 let _ = session.revoke_tx.send(true);
             }
         }
+        persist_inner_now(&self.inner);
+        notify_state_change(&self.inner);
         self.get_state()
     }
 
+    /// Tears down active sockets on desktop exit while keeping `desired_enabled` and all
+    /// paired sessions persisted on disk so devices stay paired across app restarts.
     pub fn stop_sync(&self) {
-        if let Ok(mut guard) = self.inner.lock() {
+        let (should_flush, had_ts_https) = {
+            let mut guard = match self.inner.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            if let Some(tx) = guard.retry_stop_tx.take() {
+                let _ = tx.send(true);
+            }
             if let Some(tx) = guard.stop_tx.take() {
                 let _ = tx.send(true);
             }
             for (_, proxy) in guard.forward_proxies.drain() {
                 let _ = proxy.stop_tx.send(true);
             }
-            for (_, session) in guard.sessions.drain() {
-                let _ = session.revoke_tx.send(true);
-            }
+            let was_ts = guard.tailscale_https_active;
+            guard.tailscale_https_active = false;
             guard.enabled = false;
+            guard.waiting_for_interface = false;
+            (guard.dirty_last_seen, was_ts)
+        };
+        if had_ts_https {
+            stop_tailscale_serve_https();
+        }
+        if should_flush {
+            persist_inner_now(&self.inner);
         }
     }
+}
+
+fn new_tailscale_command() -> std::process::Command {
+    let mut cmd = std::process::Command::new("tailscale");
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    cmd
+}
+
+/// Probes local `tailscale status --json` for the node's MagicDNS hostname (e.g. `pc.tail123.ts.net`).
+fn detect_tailscale_dns_name() -> Option<String> {
+    let output = new_tailscale_command()
+        .args(["status", "--json"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(&output.stdout).ok()?;
+    let raw = parsed
+        .get("Self")
+        .and_then(|s| s.get("DNSName"))
+        .and_then(|v| v.as_str())?;
+    let trimmed = raw.trim().trim_end_matches('.');
+    if trimmed.is_empty() || !trimmed.contains('.') {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn start_tailscale_serve_https(loopback_port: u16) -> Result<(), String> {
+    let target = format!("http://127.0.0.1:{loopback_port}");
+    let output = new_tailscale_command()
+        .args(["serve", "--bg", "--https=443", &target])
+        .output()
+        .map_err(|err| format!("Could not run `tailscale serve`: {err}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let detail = if !stderr.is_empty() { stderr } else { stdout };
+        return Err(if detail.is_empty() {
+            "tailscale serve exited with an error. Make sure HTTPS certificates are enabled in your Tailscale admin console.".to_string()
+        } else {
+            format!("tailscale serve failed: {detail}")
+        });
+    }
+    Ok(())
+}
+
+fn stop_tailscale_serve_https() {
+    let _ = new_tailscale_command()
+        .args(["serve", "--https=443", "off"])
+        .output();
+}
+
+fn is_public_pwa_asset_path(path: &str) -> bool {
+    matches!(
+        path,
+        "/manifest.webmanifest"
+            | "/sw.js"
+            | "/apple-touch-icon.png"
+            | "/pwa-192.png"
+            | "/pwa-512.png"
+            | "/pwa-maskable-512.png"
+            | "/favicon.ico"
+            | "/favicon-16x16.png"
+            | "/favicon-32x32.png"
+            | "/saint-logo.svg"
+    )
+}
+
+fn is_trusted_https_request(headers: &[(String, String)], remote_ip: IpAddr) -> bool {
+    if !remote_ip.is_loopback() {
+        return false;
+    }
+    headers.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("x-forwarded-proto")
+            && v.trim().eq_ignore_ascii_case("https")
+    })
 }
 
 fn generate_pairing_token() -> String {
@@ -352,15 +1188,36 @@ pub fn classify_ipv4_address(ip: Ipv4Addr) -> Option<&'static str> {
     None
 }
 
-/// Picks the stored address while its interface is still up, else the primary interface.
-fn resolve_bind_address(
+/// Picks the stored address while its interface is still up, then falls back to the same
+/// saved interface name+kind (if DHCP reassigned its IP). When `strict_saved` is true (auto-start),
+/// an explicit saved address that is currently offline returns `None` so startup waits for it
+/// instead of silently binding a different interface.
+fn resolve_saved_bind_address(
     stored: Option<Ipv4Addr>,
+    stored_name: Option<&str>,
+    stored_kind: Option<&str>,
     interfaces: &[DesktopLanRelayInterface],
+    strict_saved: bool,
 ) -> Option<Ipv4Addr> {
-    let available = |ip: &Ipv4Addr| interfaces.iter().any(|i| i.address == ip.to_string());
-    stored
-        .filter(available)
-        .or_else(|| interfaces.first().and_then(|i| i.address.parse().ok()))
+    if let Some(ip) = stored {
+        let ip_str = ip.to_string();
+        if interfaces.iter().any(|i| i.address == ip_str) {
+            return Some(ip);
+        }
+        if let (Some(name), Some(kind)) = (stored_name, stored_kind) {
+            if let Some(matched) = interfaces
+                .iter()
+                .find(|i| i.name == name && i.kind == kind)
+                .and_then(|i| i.address.parse::<Ipv4Addr>().ok())
+            {
+                return Some(matched);
+            }
+        }
+        if strict_saved {
+            return None;
+        }
+    }
+    interfaces.first().and_then(|i| i.address.parse().ok())
 }
 
 /// Private LAN and Tailscale IPv4 interfaces, primary route first. Container
@@ -1103,13 +1960,14 @@ async fn handle_isolated_forward_connection(
         }
     };
 
-    let session_rx = extract_cookie_value(&parsed.headers, LAN_SESSION_COOKIE_NAME)
-        .and_then(|secret| validate_relay_session(&inner, &secret));
-    let Some(mut revoke_rx) = session_rx else {
+    let validated_session = extract_cookie_value(&parsed.headers, LAN_SESSION_COOKIE_NAME)
+        .and_then(|secret| validate_relay_session(&inner, &secret, None));
+    let Some(mut validated) = validated_session else {
         let unauthorized = build_unauthorized_json_response();
         let _ = client_stream.write_all(unauthorized.as_bytes()).await;
         return Ok(());
     };
+    let revoke_rx = &mut validated.revoke_rx;
 
     let is_upgrade = parsed
         .headers
@@ -1173,7 +2031,7 @@ fn extract_query_param(target: &str, param_name: &str) -> Option<String> {
     None
 }
 
-fn friendly_device_label(user_agent: Option<&str>, ip: &str) -> String {
+fn parse_device_and_browser(user_agent: Option<&str>) -> (String, Option<String>) {
     let ua = user_agent.unwrap_or_default();
     let device = if ua.contains("iPhone") {
         "iPhone"
@@ -1181,14 +2039,37 @@ fn friendly_device_label(user_agent: Option<&str>, ip: &str) -> String {
         "iPad"
     } else if ua.contains("Android") {
         "Android"
-    } else if ua.contains("Macintosh") {
+    } else if ua.contains("Macintosh") || ua.contains("Mac OS X") {
         "Mac"
     } else if ua.contains("Windows") {
         "Windows"
+    } else if ua.contains("Linux") {
+        "Linux"
     } else {
         "Browser"
     };
-    format!("{device} ({ip})")
+    let browser = if ua.contains("Brave") {
+        Some("Brave")
+    } else if ua.contains("Edg/") || ua.contains("EdgiOS/") || ua.contains("EdgA/") {
+        Some("Edge")
+    } else if ua.contains("FxiOS/") || ua.contains("Firefox/") {
+        Some("Firefox")
+    } else if ua.contains("CriOS/") || ua.contains("Chrome/") {
+        Some("Chrome")
+    } else if ua.contains("Safari/") {
+        Some("Safari")
+    } else {
+        None
+    };
+    (device.to_string(), browser.map(str::to_string))
+}
+
+fn friendly_device_label(user_agent: Option<&str>, ip: &str) -> String {
+    let (device, browser) = parse_device_and_browser(user_agent);
+    match browser {
+        Some(browser_name) => format!("{device} · {browser_name}"),
+        None => format!("{device} ({ip})"),
+    }
 }
 
 fn issue_relay_session(
@@ -1196,68 +2077,145 @@ fn issue_relay_session(
     provided_token: &str,
     remote_addr: SocketAddr,
     user_agent: Option<String>,
+    paired_via: &str,
+    is_pwa: bool,
 ) -> Option<String> {
     let clean_token = provided_token.trim().to_uppercase();
-    let mut guard = inner.lock().ok()?;
-    let expected = guard.pairing_token.to_uppercase();
-    if clean_token.is_empty() || !constant_time_eq(clean_token.as_bytes(), expected.as_bytes()) {
-        return None;
-    }
+    let secret = {
+        let mut guard = inner.lock().ok()?;
+        let expected = guard.pairing_token.to_uppercase();
+        if clean_token.is_empty() || !constant_time_eq(clean_token.as_bytes(), expected.as_bytes()) {
+            return None;
+        }
 
-    if guard.sessions.len() >= MAX_LAN_RELAY_SESSIONS {
-        if let Some(oldest_id) = guard
-            .sessions
-            .values()
-            .min_by(|a, b| a.info.last_seen_at.cmp(&b.info.last_seen_at))
-            .map(|s| s.info.session_id.clone())
-        {
-            if let Some(removed) = guard.sessions.remove(&oldest_id) {
-                let _ = removed.revoke_tx.send(true);
+        if guard.sessions.len() >= MAX_LAN_RELAY_SESSIONS {
+            if let Some(oldest_id) = guard
+                .sessions
+                .values()
+                .min_by(|a, b| a.info.last_seen_at.cmp(&b.info.last_seen_at))
+                .map(|s| s.info.session_id.clone())
+            {
+                if let Some(removed) = guard.sessions.remove(&oldest_id) {
+                    let _ = removed.revoke_tx.send(true);
+                }
             }
         }
-    }
 
-    let session_id = uuid::Uuid::new_v4().to_string();
-    let secret = format!(
-        "{}{}",
-        uuid::Uuid::new_v4().simple(),
-        uuid::Uuid::new_v4().simple()
-    );
-    let now = now_iso8601();
-    let remote_ip = remote_addr.ip().to_string();
-    let label = friendly_device_label(user_agent.as_deref(), &remote_ip);
-    let (revoke_tx, _) = watch::channel(false);
+        let session_id = uuid::Uuid::new_v4().to_string();
+        let secret = format!(
+            "{}{}",
+            uuid::Uuid::new_v4().simple(),
+            uuid::Uuid::new_v4().simple()
+        );
+        let secret_hash = sha256_hex(secret.as_bytes());
+        let now = now_iso8601();
+        let remote_ip = remote_addr.ip().to_string();
+        let (device_type, browser) = parse_device_and_browser(user_agent.as_deref());
+        let label = friendly_device_label(user_agent.as_deref(), &remote_ip);
+        let normalized_via = if paired_via.eq_ignore_ascii_case("qr") {
+            "qr".to_string()
+        } else {
+            "code".to_string()
+        };
+        let (revoke_tx, _) = watch::channel(false);
 
-    guard.sessions.insert(
-        session_id.clone(),
-        StoredRelaySession {
-            info: DesktopLanRelayClientSession {
-                session_id,
-                label,
-                remote_address: remote_ip,
-                user_agent,
-                created_at: now.clone(),
-                last_seen_at: now,
+        guard.sessions.insert(
+            session_id.clone(),
+            StoredRelaySession {
+                info: DesktopLanRelayClientSession {
+                    session_id,
+                    label,
+                    custom_name: None,
+                    device_type: Some(device_type),
+                    browser,
+                    paired_via: normalized_via,
+                    is_pwa,
+                    is_connected: false,
+                    remote_address: remote_ip,
+                    user_agent,
+                    created_at: now.clone(),
+                    last_seen_at: now,
+                },
+                secret_hash,
+                revoke_tx,
+                active_connections: Arc::new(AtomicUsize::new(0)),
             },
-            secret: secret.clone(),
-            revoke_tx,
-        },
-    );
+        );
+        secret
+    };
+    persist_inner_now(inner);
+    notify_state_change(inner);
     Some(secret)
 }
 
 fn validate_relay_session(
     inner: &Arc<Mutex<RelayInner>>,
     secret: &str,
-) -> Option<watch::Receiver<bool>> {
-    let mut guard = inner.lock().ok()?;
-    for session in guard.sessions.values_mut() {
-        if constant_time_eq(session.secret.as_bytes(), secret.as_bytes()) {
-            session.info.last_seen_at = now_iso8601();
-            return Some(session.revoke_tx.subscribe());
+    remote_ip: Option<IpAddr>,
+) -> Option<ValidatedRelaySession> {
+    let incoming_hash = sha256_hex(secret.as_bytes());
+    let (validated, should_persist, became_online) = {
+        let mut guard = inner.lock().ok()?;
+        let state_tx = guard.state_tx.clone();
+        let mut found: Option<(String, watch::Receiver<bool>, Arc<AtomicUsize>, bool)> = None;
+        for session in guard.sessions.values_mut() {
+            if constant_time_eq(session.secret_hash.as_bytes(), incoming_hash.as_bytes()) {
+                session.info.last_seen_at = now_iso8601();
+                if let Some(ip) = remote_ip {
+                    let ip_str = ip.to_string();
+                    if session.info.remote_address != ip_str {
+                        session.info.remote_address = ip_str;
+                    }
+                }
+                let prev = session.active_connections.fetch_add(1, Ordering::AcqRel);
+                found = Some((
+                    session.info.session_id.clone(),
+                    session.revoke_tx.subscribe(),
+                    Arc::clone(&session.active_connections),
+                    prev == 0,
+                ));
+                break;
+            }
         }
+        let (session_id, revoke_rx, active_connections, became_online) = found?;
+        guard.dirty_last_seen = true;
+        let should_persist = guard
+            .last_persisted_at
+            .map(|at| at.elapsed() >= LAST_SEEN_PERSIST_INTERVAL)
+            .unwrap_or(true);
+        if should_persist {
+            guard.last_persisted_at = Some(Instant::now());
+            guard.dirty_last_seen = false;
+        }
+        (
+            ValidatedRelaySession {
+                session_id,
+                revoke_rx,
+                _conn_guard: ActiveSessionConnectionGuard {
+                    active_connections,
+                    state_tx,
+                },
+            },
+            should_persist,
+            became_online,
+        )
+    };
+    if should_persist {
+        persist_inner_now(inner);
     }
-    None
+    if became_online {
+        notify_state_change(inner);
+    }
+    Some(validated)
+}
+
+fn current_host_display_name() -> String {
+    std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Saint Desktop".to_string())
 }
 
 fn append_auth_token_to_target(target: &str, token: &str) -> String {
@@ -1866,6 +2824,90 @@ async fn handle_relay_connection(
         .find(|(k, _)| k.eq_ignore_ascii_case("user-agent"))
         .map(|(_, v)| v.clone());
 
+    let is_https = is_trusted_https_request(&parsed.headers, remote_addr.ip());
+    let secure_cookie_attr = if is_https { "; Secure" } else { "" };
+
+    // 0a. Minimal unauthenticated reachability ping for Multi-Host Connection Hub (zero user data).
+    if path_only == "/api/lan-relay/health" {
+        if parsed.method == "OPTIONS" {
+            let resp = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, OPTIONS\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+            let _ = client_stream.write_all(resp.as_bytes()).await;
+            return Ok(());
+        }
+        if parsed.method == "GET" || parsed.method == "HEAD" {
+            let body = r#"{"ok":true,"service":"saint-lan-relay"}"#;
+            let resp = if parsed.method == "HEAD" {
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nX-Saint-Lan-Relay: 1\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+                    body.len()
+                )
+            } else {
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nX-Saint-Lan-Relay: 1\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+            };
+            let _ = client_stream.write_all(resp.as_bytes()).await;
+            return Ok(());
+        }
+    }
+
+    // 0b. Public PWA shell metadata (manifest, icons, service worker) must be readable without a
+    //     session cookie so iOS/Android home-screen installation and manifest revalidation succeed.
+    let is_upgrade_header = parsed
+        .headers
+        .iter()
+        .any(|(k, v)| k.eq_ignore_ascii_case("upgrade") && v.eq_ignore_ascii_case("websocket"));
+    if !is_upgrade_header
+        && (parsed.method == "GET" || parsed.method == "HEAD")
+        && is_public_pwa_asset_path(path_only)
+    {
+        if cfg!(debug_assertions) {
+            if let Some(dist) = dev_web_dist() {
+                let response = static_file_response(&dist, path_only, parsed.method == "HEAD");
+                client_stream
+                    .write_all(&response)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                return Ok(());
+            }
+        }
+        let upstream_port = if cfg!(debug_assertions) {
+            let dev_port = dev_web_port();
+            if TcpStream::connect(("127.0.0.1", dev_port)).await.is_ok() {
+                dev_port
+            } else {
+                backend.port()
+            }
+        } else {
+            backend.port()
+        };
+        if let Ok(mut upstream) = TcpStream::connect(("127.0.0.1", upstream_port)).await {
+            configure_relay_socket(&upstream);
+            let sanitized_headers: Vec<(String, String)> = parsed
+                .headers
+                .iter()
+                .filter(|(k, _)| {
+                    !k.eq_ignore_ascii_case("cookie")
+                        && !k.eq_ignore_ascii_case("authorization")
+                        && !k.eq_ignore_ascii_case("connection")
+                })
+                .cloned()
+                .collect();
+            let forward_header = build_forwarded_request_header(
+                &parsed.method,
+                path_only,
+                upstream_port,
+                &sanitized_headers,
+                false,
+            );
+            if upstream.write_all(forward_header.as_bytes()).await.is_ok() {
+                let _ = tokio::io::copy(&mut upstream, &mut client_stream).await;
+                return Ok(());
+            }
+        }
+    }
+
     // 1. Handle `/pair` route (`POST /pair` exchanges token; `GET /pair` renders pairing page
     //    and scrubs legacy `?token=` URLs without authenticating on GET).
     if path_only == "/pair" {
@@ -1898,12 +2940,21 @@ async fn handle_relay_connection(
             )
             .await?;
             let token = extract_form_param(&body, "token").unwrap_or_default();
-            if let Some(session_secret) =
-                issue_relay_session(&inner, &token, remote_addr, user_agent)
-            {
+            let paired_via = extract_form_param(&body, "via").unwrap_or_else(|| "code".to_string());
+            let is_pwa = extract_form_param(&body, "pwa")
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false);
+            if let Some(session_secret) = issue_relay_session(
+                &inner,
+                &token,
+                remote_addr,
+                user_agent,
+                &paired_via,
+                is_pwa,
+            ) {
                 clear_pair_failures(&inner, remote_addr.ip());
                 let response = format!(
-                    "HTTP/1.1 302 Found\r\nLocation: /\r\nSet-Cookie: {LAN_SESSION_COOKIE_NAME}={session_secret}; HttpOnly; SameSite=Lax; Path=/; Max-Age=2592000\r\nSet-Cookie: {LAN_RELAY_CAPABILITY_COOKIE_NAME}=1; SameSite=Lax; Path=/; Max-Age=2592000\r\nCache-Control: no-store\r\nReferrer-Policy: same-origin\r\nContent-Length: 0\r\n\r\n"
+                    "HTTP/1.1 302 Found\r\nLocation: /\r\nSet-Cookie: {LAN_SESSION_COOKIE_NAME}={session_secret}; HttpOnly; SameSite=Lax; Path=/; Max-Age={LAN_SESSION_COOKIE_MAX_AGE_SECS}{secure_cookie_attr}\r\nSet-Cookie: {LAN_RELAY_CAPABILITY_COOKIE_NAME}=1; SameSite=Lax; Path=/; Max-Age={LAN_SESSION_COOKIE_MAX_AGE_SECS}{secure_cookie_attr}\r\nCache-Control: no-store\r\nReferrer-Policy: same-origin\r\nContent-Length: 0\r\n\r\n"
                 );
                 let _ = client_stream.write_all(response.as_bytes()).await;
                 return Ok(());
@@ -1941,10 +2992,10 @@ async fn handle_relay_connection(
     }
 
     // 2. Check session cookie
-    let session_rx = extract_cookie_value(&parsed.headers, LAN_SESSION_COOKIE_NAME)
-        .and_then(|secret| validate_relay_session(&inner, &secret));
+    let validated_session = extract_cookie_value(&parsed.headers, LAN_SESSION_COOKIE_NAME)
+        .and_then(|secret| validate_relay_session(&inner, &secret, Some(remote_addr.ip())));
 
-    let Some(mut revoke_rx) = session_rx else {
+    let Some(mut validated) = validated_session else {
         let is_upgrade = parsed
             .headers
             .iter()
@@ -1961,6 +3012,8 @@ async fn handle_relay_connection(
         }
         return Ok(());
     };
+    let current_session_id = validated.session_id.clone();
+    let revoke_rx = &mut validated.revoke_rx;
 
     // 3. Enforce exact same-origin on WebSocket upgrades and state-changing HTTP requests so
     //    neither cross-site pages nor same-host/different-port services can hijack the relay
@@ -1978,6 +3031,50 @@ async fn handle_relay_connection(
         }
     }
 
+    // 3b. Authenticated LAN relay self-session endpoints (`/api/lan-relay/*`)
+    if path_only == "/api/lan-relay/session" && parsed.method == "GET" {
+        let body = {
+            let guard = match inner.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            let session_info = guard.sessions.get(&current_session_id).map(|s| {
+                let mut info = s.info.clone();
+                info.is_connected = true;
+                info
+            });
+            serde_json::json!({
+                "hostName": current_host_display_name(),
+                "port": guard.port,
+                "session": session_info,
+            })
+            .to_string()
+        };
+        let resp = build_json_response("200 OK", &body);
+        let _ = client_stream.write_all(resp.as_bytes()).await;
+        return Ok(());
+    }
+    if path_only == "/api/lan-relay/logout" && parsed.method == "POST" {
+        {
+            let mut guard = match inner.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            if let Some(removed) = guard.sessions.remove(&current_session_id) {
+                let _ = removed.revoke_tx.send(true);
+            }
+        }
+        persist_inner_now(&inner);
+        notify_state_change(&inner);
+        let body = r#"{"ok":true}"#;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Saint-Lan-Relay: 1\r\nSet-Cookie: {LAN_SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0{secure_cookie_attr}\r\nSet-Cookie: {LAN_RELAY_CAPABILITY_COOKIE_NAME}=; SameSite=Lax; Path=/; Max-Age=0{secure_cookie_attr}\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = client_stream.write_all(resp.as_bytes()).await;
+        return Ok(());
+    }
+
     // 4. Authenticated: handle Remote SSH control API + reverse-proxy routes before local backend
     if path_only.starts_with("/api/remote-ssh/") {
         return handle_remote_ssh_route(
@@ -1989,7 +3086,7 @@ async fn handle_relay_connection(
             relay_local_ip,
             &inner,
             remote_ssh,
-            &mut revoke_rx,
+            revoke_rx,
             &mut stop_rx,
         )
         .await;
@@ -2127,7 +3224,8 @@ fn static_file_response(root: &std::path::Path, path: &str, head_only: bool) -> 
         "html" => "text/html; charset=utf-8",
         "js" | "mjs" => "text/javascript; charset=utf-8",
         "css" => "text/css; charset=utf-8",
-        "json" | "map" | "webmanifest" => "application/json",
+        "json" | "map" => "application/json",
+        "webmanifest" => "application/manifest+json",
         "svg" => "image/svg+xml",
         "png" => "image/png",
         "jpg" | "jpeg" => "image/jpeg",
@@ -2223,7 +3321,13 @@ fn pairing_html_page(error_msg: Option<&str>) -> String {
 <html lang="en">
 <head>
 <meta charset="utf-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<meta name="theme-color" content="#0b0d12" />
+<meta name="apple-mobile-web-app-capable" content="yes" />
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+<meta name="apple-mobile-web-app-title" content="Saint" />
+<link rel="manifest" href="/manifest.webmanifest" />
+<link rel="apple-touch-icon" href="/apple-touch-icon.png" />
 <title>Saint Mobile &amp; LAN Pairing</title>
 <style>
   body {{ background:#0b0d12; color:#f3f4f6; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; display:flex; align-items:center; justify-content:center; min-height:100vh; margin:0; padding:16px; box-sizing:border-box; }}
@@ -2235,6 +3339,13 @@ fn pairing_html_page(error_msg: Option<&str>) -> String {
 </style>
 <script>
   window.addEventListener("DOMContentLoaded", function () {{
+    var pwaInput = document.getElementById("pair-pwa");
+    var isStandalone =
+      (window.matchMedia && window.matchMedia("(display-mode: standalone)").matches) ||
+      window.navigator.standalone === true;
+    if (pwaInput) {{
+      pwaInput.value = isStandalone ? "1" : "0";
+    }}
     if (window.location.hash && window.location.hash.indexOf("token=") !== -1) {{
       var raw = window.location.hash.slice(1).split("&").find(function (part) {{
         return part.indexOf("token=") === 0;
@@ -2245,7 +3356,11 @@ fn pairing_html_page(error_msg: Option<&str>) -> String {
       }}
       if (token) {{
         var input = document.getElementById("pair-token");
+        var viaInput = document.getElementById("pair-via");
         var form = document.getElementById("pair-form");
+        if (viaInput) {{
+          viaInput.value = "qr";
+        }}
         if (input && form) {{
           input.value = token;
           form.submit();
@@ -2260,6 +3375,8 @@ fn pairing_html_page(error_msg: Option<&str>) -> String {
     <h1>Pair with Saint Desktop</h1>
     <p>Scan the QR code in Saint Settings &rarr; Remote Hosts, or enter the 12-character pairing code below.</p>
     {error_block}
+    <input id="pair-via" type="hidden" name="via" value="code" />
+    <input id="pair-pwa" type="hidden" name="pwa" value="0" />
     <input id="pair-token" type="text" name="token" placeholder="PAIRING CODE" required autocomplete="off" autocapitalize="characters" />
     <button type="submit">Connect Device</button>
   </form>
@@ -2651,7 +3768,7 @@ mod tests {
         let fake = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let fake_port = fake.local_addr().unwrap().port();
         let backend = Arc::new(BackendSupervisor::new_with_port(paths.clone(), fake_port));
-        let remote_ssh = Arc::new(RemoteSshManager::new(paths));
+        let remote_ssh = Arc::new(RemoteSshManager::new(paths.clone()));
         tokio::spawn(async move {
             let (mut s, _) = fake.accept().await.unwrap();
             let mut buf = vec![0u8; 4096];
@@ -2672,14 +3789,18 @@ mod tests {
                 )
                 .await;
         });
-        let manager = LanRelayManager::new(Arc::clone(&backend), Arc::clone(&remote_ssh));
+        let manager = LanRelayManager::new(
+            paths.lan_relay_state_path.clone(),
+            Arc::clone(&backend),
+            Arc::clone(&remote_ssh),
+        );
         let token = manager.get_state().pairing_token;
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (_stop_tx, stop_rx) = watch::channel(false);
         let inner = Arc::clone(&manager.inner);
         let cookie = if paired {
-            let secret = issue_relay_session(&inner, &token, addr, None).unwrap();
+            let secret = issue_relay_session(&inner, &token, addr, None, "qr", false).unwrap();
             format!("Cookie: {LAN_SESSION_COOKIE_NAME}={secret}\r\n")
         } else {
             String::new()
@@ -2734,8 +3855,12 @@ mod tests {
             std::env::temp_dir().join(format!("saint-relay-tls-{}", uuid::Uuid::new_v4().simple()));
         let paths = crate::state::SaintPaths::from_base_dir(root);
         let backend = Arc::new(BackendSupervisor::new(paths.clone()));
-        let remote_ssh = Arc::new(RemoteSshManager::new(paths));
-        let manager = LanRelayManager::new(Arc::clone(&backend), Arc::clone(&remote_ssh));
+        let remote_ssh = Arc::new(RemoteSshManager::new(paths.clone()));
+        let manager = LanRelayManager::new(
+            paths.lan_relay_state_path.clone(),
+            Arc::clone(&backend),
+            Arc::clone(&remote_ssh),
+        );
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (_stop_tx, stop_rx) = watch::channel(false);
@@ -2803,8 +3928,12 @@ mod tests {
         ));
         let paths = crate::state::SaintPaths::from_base_dir(root);
         let backend = Arc::new(BackendSupervisor::new(paths.clone()));
-        let remote_ssh = Arc::new(RemoteSshManager::new(paths));
-        let manager = LanRelayManager::new(Arc::clone(&backend), Arc::clone(&remote_ssh));
+        let remote_ssh = Arc::new(RemoteSshManager::new(paths.clone()));
+        let manager = LanRelayManager::new(
+            paths.lan_relay_state_path.clone(),
+            Arc::clone(&backend),
+            Arc::clone(&remote_ssh),
+        );
         let state = manager.get_state();
         let token = state.pairing_token.clone();
         if let Some(url) = &state.pairing_url {
@@ -2945,7 +4074,7 @@ mod tests {
         ));
         let paths = crate::state::SaintPaths::from_base_dir(root.clone());
         let backend = Arc::new(BackendSupervisor::new(paths.clone()));
-        let remote_ssh = Arc::new(RemoteSshManager::new(paths));
+        let remote_ssh = Arc::new(RemoteSshManager::new(paths.clone()));
 
         // Fake dev server behind an SSH tunnel on loopback
         let fake_dev = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2968,13 +4097,18 @@ mod tests {
             }
         });
 
-        let manager = LanRelayManager::new(Arc::clone(&backend), Arc::clone(&remote_ssh));
+        let manager = LanRelayManager::new(
+            paths.lan_relay_state_path.clone(),
+            Arc::clone(&backend),
+            Arc::clone(&remote_ssh),
+        );
         let pairing_token = manager.get_state().pairing_token;
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (_stop_tx, stop_rx) = watch::channel(false);
         let inner = Arc::clone(&manager.inner);
-        let session_secret = issue_relay_session(&inner, &pairing_token, addr, None).unwrap();
+        let session_secret =
+            issue_relay_session(&inner, &pairing_token, addr, None, "qr", false).unwrap();
         tokio::spawn(run_relay_accept_loop(
             listener,
             stop_rx.clone(),
@@ -3109,7 +4243,7 @@ mod tests {
         ));
         let paths = crate::state::SaintPaths::from_base_dir(root.clone());
         let backend = Arc::new(BackendSupervisor::new(paths.clone()));
-        let remote_ssh = Arc::new(RemoteSshManager::new(paths));
+        let remote_ssh = Arc::new(RemoteSshManager::new(paths.clone()));
 
         // Fake remote SSH server listening on desktop loopback (handles multiple proxied requests)
         let fake_ssh = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3136,13 +4270,18 @@ mod tests {
         });
         remote_ssh.insert_test_connected_host("devbox", "hk-devbox-1", fake_ssh_port, "ssh-secret");
 
-        let manager = LanRelayManager::new(Arc::clone(&backend), Arc::clone(&remote_ssh));
+        let manager = LanRelayManager::new(
+            paths.lan_relay_state_path.clone(),
+            Arc::clone(&backend),
+            Arc::clone(&remote_ssh),
+        );
         let pairing_token = manager.get_state().pairing_token;
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (_stop_tx, stop_rx) = watch::channel(false);
         let inner = Arc::clone(&manager.inner);
-        let session_secret = issue_relay_session(&inner, &pairing_token, addr, None).unwrap();
+        let session_secret =
+            issue_relay_session(&inner, &pairing_token, addr, None, "qr", false).unwrap();
         tokio::spawn(run_relay_accept_loop(
             listener,
             stop_rx,
@@ -3389,8 +4528,12 @@ mod tests {
         ));
         let paths = crate::state::SaintPaths::from_base_dir(root.clone());
         let backend = Arc::new(BackendSupervisor::new(paths.clone()));
-        let remote_ssh = Arc::new(RemoteSshManager::new(paths));
-        let manager = LanRelayManager::new(Arc::clone(&backend), Arc::clone(&remote_ssh));
+        let remote_ssh = Arc::new(RemoteSshManager::new(paths.clone()));
+        let manager = LanRelayManager::new(
+            paths.lan_relay_state_path.clone(),
+            Arc::clone(&backend),
+            Arc::clone(&remote_ssh),
+        );
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (_stop_tx, stop_rx) = watch::channel(false);
@@ -3435,6 +4578,193 @@ mod tests {
         );
 
         drop(held2);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sha256_matches_nist_vectors_and_device_ua_parser_detects_browsers() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            parse_device_and_browser(Some(
+                "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
+            )),
+            ("iPhone".to_string(), Some("Safari".to_string()))
+        );
+        assert_eq!(
+            parse_device_and_browser(Some(
+                "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) Brave/1.70 Safari/604.1"
+            )),
+            ("iPhone".to_string(), Some("Brave".to_string()))
+        );
+        assert_eq!(
+            parse_device_and_browser(Some(
+                "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 Chrome/128.0.0.0 Mobile Safari/537.36"
+            )),
+            ("Android".to_string(), Some("Chrome".to_string()))
+        );
+    }
+
+    #[tokio::test]
+    async fn persists_config_and_hashed_paired_sessions_across_restarts_and_supports_self_logout() {
+        let root = std::env::temp_dir().join(format!(
+            "saint-relay-persist-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let paths = crate::state::SaintPaths::from_base_dir(root.clone());
+        let backend = Arc::new(BackendSupervisor::new(paths.clone()));
+        let remote_ssh = Arc::new(RemoteSshManager::new(paths.clone()));
+
+        let manager = LanRelayManager::new(
+            paths.lan_relay_state_path.clone(),
+            Arc::clone(&backend),
+            Arc::clone(&remote_ssh),
+        );
+        let mut rx = manager.subscribe_state_changes();
+        let token = manager.get_state().pairing_token;
+
+        // Save preferred interface (Tailscale) & enable intent, then pair two devices (QR + code).
+        {
+            let mut guard = manager.inner.lock().unwrap();
+            guard.desired_enabled = true;
+            guard.port = 3999;
+            guard.bind_address = Some(Ipv4Addr::new(100, 94, 243, 39));
+            guard.bind_interface_name = Some("Tailscale".to_string());
+            guard.bind_interface_kind = Some("tailscale".to_string());
+        }
+        persist_inner_now(&manager.inner);
+
+        let qr_secret = issue_relay_session(
+            &manager.inner,
+            &token,
+            SocketAddr::from((Ipv4Addr::new(100, 94, 1, 2), 51000)),
+            Some("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0) Safari/604.1".to_string()),
+            "qr",
+            true,
+        )
+        .expect("QR pairing must succeed");
+        // Verify broadcast fired on pair.
+        assert!(rx.try_recv().is_ok());
+
+        let code_secret = issue_relay_session(
+            &manager.inner,
+            &token,
+            SocketAddr::from((Ipv4Addr::new(100, 94, 1, 3), 51001)),
+            Some("Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) Chrome/128.0".to_string()),
+            "code",
+            false,
+        )
+        .expect("Code pairing must succeed");
+
+        let qr_session_id = manager
+            .get_state()
+            .active_sessions
+            .iter()
+            .find(|s| s.paired_via == "qr")
+            .expect("qr session")
+            .session_id
+            .clone();
+        manager.rename_session(&qr_session_id, Some("  My iPhone  ".to_string()));
+
+        // Verify persisted JSON never stores plaintext cookie secrets.
+        let disk_raw = std::fs::read_to_string(&paths.lan_relay_state_path).unwrap();
+        assert!(!disk_raw.contains(&qr_secret));
+        assert!(!disk_raw.contains(&code_secret));
+        assert!(disk_raw.contains(&sha256_hex(qr_secret.as_bytes())));
+        assert!(disk_raw.contains("100.94.243.39"));
+
+        // Simulate full app shutdown and restart with a fresh LanRelayManager instance.
+        manager.stop_sync();
+        let restarted = LanRelayManager::new(
+            paths.lan_relay_state_path.clone(),
+            Arc::clone(&backend),
+            Arc::clone(&remote_ssh),
+        );
+        let restored_state = restarted.get_state();
+        assert!(restored_state.desired_enabled);
+        assert_eq!(restored_state.port, 3999);
+        assert_eq!(
+            restored_state.saved_bind_address.as_deref(),
+            Some("100.94.243.39")
+        );
+        assert_eq!(restored_state.pairing_token, token);
+        assert_eq!(restored_state.active_sessions.len(), 2);
+        let restored_qr = restored_state
+            .active_sessions
+            .iter()
+            .find(|s| s.session_id == qr_session_id)
+            .expect("qr session restored");
+        assert_eq!(restored_qr.custom_name.as_deref(), Some("My iPhone"));
+        assert_eq!(restored_qr.paired_via, "qr");
+        assert!(restored_qr.is_pwa);
+
+        // Existing cookie validates immediately after restart without re-pairing.
+        let validated = validate_relay_session(
+            &restarted.inner,
+            &qr_secret,
+            Some(IpAddr::V4(Ipv4Addr::new(100, 94, 1, 99))),
+        )
+        .expect("persisted cookie must remain valid after desktop restart");
+        assert_eq!(validated.session_id, qr_session_id);
+        assert!(restarted
+            .get_state()
+            .active_sessions
+            .iter()
+            .find(|s| s.session_id == qr_session_id)
+            .unwrap()
+            .is_connected);
+        drop(validated);
+        assert!(!restarted
+            .get_state()
+            .active_sessions
+            .iter()
+            .find(|s| s.session_id == qr_session_id)
+            .unwrap()
+            .is_connected);
+
+        // Verify /api/lan-relay/session and /api/lan-relay/logout work on live listener.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (_stop_tx, stop_rx) = watch::channel(false);
+        tokio::spawn(run_relay_accept_loop(
+            listener,
+            stop_rx,
+            Arc::clone(&restarted.inner),
+            backend,
+            remote_ssh,
+        ));
+        let send = |raw: String| async move {
+            let mut c = TcpStream::connect(addr).await.unwrap();
+            c.write_all(raw.as_bytes()).await.unwrap();
+            let mut out = String::new();
+            let _ = tokio::time::timeout(Duration::from_secs(5), c.read_to_string(&mut out)).await;
+            out
+        };
+        let session_resp = send(format!(
+            "GET /api/lan-relay/session HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nCookie: {LAN_SESSION_COOKIE_NAME}={qr_secret}\r\n\r\n",
+            addr.port()
+        ))
+        .await;
+        assert!(session_resp.starts_with("HTTP/1.1 200"), "{session_resp:?}");
+        assert!(session_resp.contains("My iPhone"));
+
+        let logout_resp = send(format!(
+            "POST /api/lan-relay/logout HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://127.0.0.1:{}\r\nSec-Fetch-Site: same-origin\r\nCookie: {LAN_SESSION_COOKIE_NAME}={qr_secret}\r\nContent-Length: 0\r\n\r\n",
+            addr.port(),
+            addr.port()
+        ))
+        .await;
+        assert!(logout_resp.starts_with("HTTP/1.1 200"), "{logout_resp:?}");
+        assert!(logout_resp.contains("Max-Age=0"));
+        assert!(validate_relay_session(&restarted.inner, &qr_secret, None).is_none());
+        assert!(validate_relay_session(&restarted.inner, &code_secret, None).is_some());
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -49,6 +49,9 @@ import {
   type WsBootstrapNegotiateResult,
   type AutomationStreamEvent,
   type TodoStreamEvent,
+  UI_SYNC_WS_CHANNELS,
+  UI_SYNC_WS_METHODS,
+  type UiSyncStreamEvent,
   DEVICE_WS_CHANNELS,
   DEVICE_WS_METHODS,
   type DeviceEvent,
@@ -163,6 +166,7 @@ function createChannels() {
     projectDevServerEventListeners: createListenerRegistry<ProjectDevServerEvent>(),
     automationEventListeners: createListenerRegistry<AutomationStreamEvent>(),
     todoEventListeners: createListenerRegistry<TodoStreamEvent>(),
+    uiSyncEventListeners: createListenerRegistry<UiSyncStreamEvent>(),
     deviceEventListeners: createListenerRegistry<DeviceEvent>(),
     projectAgentEventListeners: createListenerRegistry<ProjectAgentStreamEvent>(),
     computerEventListeners: createListenerRegistry<ComputerEvent>(),
@@ -536,6 +540,7 @@ function buildNativeApi(
     projectDevServerEventListeners,
     automationEventListeners,
     todoEventListeners,
+    uiSyncEventListeners,
     deviceEventListeners,
     projectAgentEventListeners,
     computerEventListeners,
@@ -546,6 +551,7 @@ function buildNativeApi(
     threadStreamFailureListeners,
   } = channels;
   let unsubscribeDomainEventTransport: (() => void) | null = null;
+  let unsubscribeUiSyncTransport: (() => void) | null = null;
   // Multiple consumers (Group panel, settings dialog, future surfaces) subscribe to the
   // same project-agent event stream; the transport stream stays open until the last one
   // detaches, so a closed panel can never tear down a dialog's subscription.
@@ -1132,6 +1138,27 @@ function buildNativeApi(
       update: (input) => transport.request(WS_METHODS.todoUpdate, input),
       delete: (input) => transport.request(WS_METHODS.todoDelete, input),
       onEvent: todoEventListeners.subscribe,
+    },
+    uiSync: {
+      getSnapshot: () => transport.request(UI_SYNC_WS_METHODS.getSnapshot, {}),
+      applyOps: (input) => transport.request(UI_SYNC_WS_METHODS.applyOps, input),
+      seedIfEmpty: (input) => transport.request(UI_SYNC_WS_METHODS.seedIfEmpty, input),
+      updatePresence: (input) => transport.request(UI_SYNC_WS_METHODS.updatePresence, input),
+      onEvent: (callback) => {
+        if (!unsubscribeUiSyncTransport) {
+          unsubscribeUiSyncTransport = transport.subscribe(UI_SYNC_WS_CHANNELS.event, (message) => {
+            uiSyncEventListeners.emit(message.data);
+          });
+        }
+        const unsubscribe = uiSyncEventListeners.subscribe(callback);
+        return () => {
+          unsubscribe();
+          if (uiSyncEventListeners.size === 0 && unsubscribeUiSyncTransport) {
+            unsubscribeUiSyncTransport();
+            unsubscribeUiSyncTransport = null;
+          }
+        };
+      },
     },
     device: {
       list: (input) => transport.request(DEVICE_WS_METHODS.list, input),

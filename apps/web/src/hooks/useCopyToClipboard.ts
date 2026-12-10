@@ -19,21 +19,35 @@ function fallbackCopyTextToClipboard(value: string): boolean {
   const textarea = document.createElement("textarea");
 
   textarea.value = value;
-  textarea.setAttribute("readonly", "true");
+  textarea.contentEditable = "true";
+  textarea.readOnly = false;
   textarea.setAttribute("aria-hidden", "true");
   textarea.style.position = "fixed";
   textarea.style.top = "0";
   textarea.style.left = "-9999px";
+  textarea.style.fontSize = "16px";
   textarea.style.opacity = "0";
   textarea.style.pointerEvents = "none";
 
   document.body.appendChild(textarea);
 
   try {
-    textarea.focus();
+    textarea.focus({ preventScroll: true });
     textarea.select();
     textarea.setSelectionRange(0, textarea.value.length);
-    return document.execCommand("copy");
+    if (document.execCommand("copy")) {
+      return true;
+    }
+    // iOS Safari / Brave over non-HTTPS origins sometimes requires an explicit Range selection.
+    if (selection) {
+      const range = document.createRange();
+      range.selectNodeContents(textarea);
+      selection.removeAllRanges();
+      selection.addRange(range);
+      textarea.setSelectionRange(0, textarea.value.length);
+      return document.execCommand("copy");
+    }
+    return false;
   } finally {
     textarea.remove();
 

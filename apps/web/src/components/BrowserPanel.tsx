@@ -61,6 +61,7 @@ import {
   resolveRemoteBrowserUrl,
 } from "~/lib/remoteServerForward";
 import { useRemoteSshState } from "~/hooks/useRemoteSshState";
+import { copyTextToClipboard } from "~/hooks/useCopyToClipboard";
 import { remoteHostAlias } from "./settings/remoteHostsSettingsModel";
 import { cn, isMacNavigatorPlatform } from "~/lib/utils";
 
@@ -1737,11 +1738,7 @@ export function BrowserPanel({
     if (!url) {
       return;
     }
-    const clipboard = typeof navigator !== "undefined" ? navigator.clipboard : undefined;
-    if (!clipboard) {
-      return;
-    }
-    void clipboard.writeText(url).then(
+    void copyTextToClipboard(url).then(
       () => {
         toastManager.add({ type: "success", title: BROWSER_COPY_LINK_TOAST_TITLE });
       },
@@ -2139,6 +2136,41 @@ export function BrowserPanel({
                 draggable={false}
                 className="pointer-events-none absolute inset-0 h-full w-full select-none object-contain"
               />
+            ) : null}
+            {!isElectron && isLiveRuntime && !showLocalServersHome && !browserPageError && activeTab ? (
+              <div className="absolute inset-0 z-10 flex flex-col items-center justify-center gap-3 bg-background/95 p-6 text-center">
+                <GlobeIcon className="size-7 text-muted-foreground/70" aria-hidden />
+                <div className="max-w-md space-y-1">
+                  <p className="text-ui font-medium text-foreground">
+                    {activeTab.title?.trim() || "Open page in browser"}
+                  </p>
+                  <p className="truncate font-mono text-ui-xs text-muted-foreground">
+                    {activeTab.lastCommittedUrl ?? activeTab.url}
+                  </p>
+                  <p className="pt-1 text-ui-xs text-muted-foreground/80">
+                    The embedded Chromium frame runs inside Saint Desktop. On web or mobile, open
+                    this URL in a browser tab or inspect running host dev servers below.
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center justify-center gap-2">
+                  <Button
+                    size="sm"
+                    onClick={() => {
+                      const targetUrl = activeTab.lastCommittedUrl ?? activeTab.url;
+                      if (targetUrl) {
+                        window.open(targetUrl, "_blank", "noopener,noreferrer");
+                      }
+                    }}
+                  >
+                    <ExternalLinkIcon className="size-3.5" />
+                    Open in new tab
+                  </Button>
+                  <Button size="sm" variant="outline" onClick={copyActiveTabLink}>
+                    <LinkIcon className="size-3.5" />
+                    Copy URL
+                  </Button>
+                </div>
+              </div>
             ) : null}
             {showLocalServersHome ? (
               <BrowserLocalServersHome

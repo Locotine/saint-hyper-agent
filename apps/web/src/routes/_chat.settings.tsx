@@ -1868,7 +1868,7 @@ function SettingsRouteView() {
           <div className="flex-1 overflow-y-auto">
             <div
               className={cn(
-                "mx-auto w-full px-6 py-8",
+                "mx-auto w-full px-4 py-6 sm:px-6 sm:py-8",
                 activeSection === "connectors"
                   ? "max-w-4xl"
                   : activeSection === "profile"
@@ -1877,7 +1877,7 @@ function SettingsRouteView() {
               )}
             >
               {activeSection !== "profile" ? (
-                <div className="mb-8 flex items-start justify-between gap-4">
+                <div className="mb-6 flex flex-col gap-3 sm:mb-8 sm:flex-row sm:items-start sm:justify-between sm:gap-4">
                   <div className="min-w-0">
                     <h1 className="flex items-center gap-2 text-xl font-medium tracking-tight text-foreground">
                       {activeSectionItem.label}

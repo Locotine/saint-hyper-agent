@@ -6639,6 +6639,7 @@ export default function ChatView({
               onResume={onResumeQueuedComposerTurns}
               onEditPaused={onEditPausedQueuedComposerTurn}
               cwd={threadWorkspaceCwd ?? undefined}
+              scopedThreadId={scopeThread(chatHost.hostId, threadId)}
             />
             {settledThreadBranchMismatch ? (
               <div className="pb-2">

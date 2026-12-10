@@ -2051,7 +2051,9 @@ export const staticAndDevEffectRouteLayer = HttpRouter.add(
         Vary: "Accept-Encoding",
       };
       const ifNoneMatch = request.headers["if-none-match"];
-      const baseContentType = Mime.getType(resolvedPath) ?? "application/octet-stream";
+      const baseContentType = resolvedPath.endsWith(".webmanifest")
+        ? "application/manifest+json"
+        : (Mime.getType(resolvedPath) ?? "application/octet-stream");
       const contentType =
         baseContentType === "text/html" ? "text/html; charset=utf-8" : baseContentType;
       const respond = Effect.fn(function* (servedPath: string, encoding?: string) {

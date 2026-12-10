@@ -7,6 +7,7 @@
 
 import type { ReactNode } from "react";
 
+import { LiveSyncPresenceControl } from "~/components/LiveSyncPresenceControl";
 import { SidebarHeaderNavigationControls } from "~/components/SidebarHeaderNavigationControls";
 import {
   useDesktopTopBarTrafficLightGutterClassName,
@@ -72,6 +73,9 @@ export function RouteSurfaceHeader({
       >
         <SidebarHeaderNavigationControls collapsedGapClassName="-me-2 sm:-me-3" />
         {children}
+        <div className="shrink-0 [-webkit-app-region:no-drag]">
+          <LiveSyncPresenceControl />
+        </div>
       </div>
     </header>
   );

@@ -168,7 +168,7 @@ function KanbanColumnComponent({
   );
 
   return (
-    <section className="flex min-h-0 min-w-64 flex-1 flex-col">
+    <section className="flex min-h-0 min-w-[82vw] flex-1 snap-start flex-col sm:min-w-64 sm:snap-align-none">
       <header className="flex shrink-0 items-center gap-2 px-1.5 pb-2">
         <h3 className="text-ui-lg font-medium text-foreground/90">
           {KANBAN_COLUMN_V2_LABELS[columnKey]}

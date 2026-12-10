@@ -22,7 +22,8 @@ import { getLocalStorageItemOrNull, setLocalStorageItem } from "~/hooks/useLocal
 import { Schema } from "effect";
 
 const SIDEBAR_WIDTH = "16rem";
-const SIDEBAR_WIDTH_MOBILE = "calc(100vw - var(--spacing(3)))";
+const SIDEBAR_WIDTH_MOBILE_LEFT = "min(86vw, 22.5rem)";
+const SIDEBAR_WIDTH_MOBILE_RIGHT = "min(100vw, 30rem)";
 const SIDEBAR_WIDTH_ICON = "3rem";
 const SIDEBAR_RESIZE_DEFAULT_MIN_WIDTH = 16 * 16;
 
@@ -102,6 +103,10 @@ type SidebarInstanceContextProps = {
 const SidebarContext = React.createContext<SidebarContextProps | null>(null);
 const SidebarInstanceContext = React.createContext<SidebarInstanceContextProps | null>(null);
 
+function useOptionalSidebar() {
+  return React.useContext(SidebarContext);
+}
+
 function useSidebar() {
   const context = React.useContext(SidebarContext);
   if (!context) {
@@ -170,7 +175,7 @@ function SidebarProvider({
     <SidebarContext.Provider value={contextValue}>
       <div
         className={cn(
-          "group/sidebar-wrapper flex min-h-svh w-full has-data-[variant=inset]:bg-sidebar",
+          "group/sidebar-wrapper flex min-h-dvh w-full has-data-[variant=inset]:bg-sidebar",
           className,
         )}
         data-slot="sidebar-wrapper"
@@ -296,13 +301,50 @@ function Sidebar({
     );
   }
 
+  const mobileSwipeStartRef = React.useRef<{ x: number; y: number } | null>(null);
+
   if (isMobile) {
+    const mobileWidth = side === "right" ? SIDEBAR_WIDTH_MOBILE_RIGHT : SIDEBAR_WIDTH_MOBILE_LEFT;
+    const handleTouchStart = (event: React.TouchEvent<HTMLDivElement>) => {
+      if (event.touches.length !== 1) {
+        mobileSwipeStartRef.current = null;
+        return;
+      }
+      const target = event.target as HTMLElement | null;
+      if (
+        target?.closest(
+          '[data-no-swipe-close], input, textarea, select, [contenteditable="true"]',
+        )
+      ) {
+        mobileSwipeStartRef.current = null;
+        return;
+      }
+      const touch = event.touches[0];
+      if (!touch) return;
+      mobileSwipeStartRef.current = { x: touch.clientX, y: touch.clientY };
+    };
+    const handleTouchEnd = (event: React.TouchEvent<HTMLDivElement>) => {
+      const start = mobileSwipeStartRef.current;
+      mobileSwipeStartRef.current = null;
+      if (!start) return;
+      const touch = event.changedTouches[0];
+      if (!touch) return;
+      const dx = touch.clientX - start.x;
+      const dy = touch.clientY - start.y;
+      if (Math.abs(dx) < Math.abs(dy) * 1.4) return;
+      if (side === "left" && dx <= -56) {
+        setOpenMobile(false);
+      } else if (side === "right" && dx >= 72) {
+        setOpenMobile(false);
+      }
+    };
+
     return (
       <SidebarInstanceContext.Provider value={instanceContextValue}>
         <Sheet onOpenChange={setOpenMobile} open={openMobile} {...props}>
           <SheetPopup
             className={cn(
-              "w-(--sidebar-width) max-w-none bg-sidebar p-0 text-sidebar-foreground",
+              "w-(--sidebar-width) max-w-none bg-background p-0 text-sidebar-foreground shadow-xl",
               className,
             )}
             data-mobile="true"
@@ -312,7 +354,7 @@ function Sidebar({
             side={side}
             style={
               {
-                "--sidebar-width": SIDEBAR_WIDTH_MOBILE,
+                "--sidebar-width": mobileWidth,
               } as React.CSSProperties
             }
           >
@@ -320,7 +362,16 @@ function Sidebar({
               <SheetTitle>Sidebar</SheetTitle>
               <SheetDescription>Displays the mobile sidebar.</SheetDescription>
             </SheetHeader>
-            <div className={cn("flex h-full w-full flex-col", innerClassName)}>{children}</div>
+            <div
+              className={cn(
+                "flex h-full w-full flex-col pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)]",
+                innerClassName,
+              )}
+              onTouchStart={handleTouchStart}
+              onTouchEnd={handleTouchEnd}
+            >
+              {children}
+            </div>
           </SheetPopup>
         </Sheet>
       </SidebarInstanceContext.Provider>
@@ -1126,6 +1177,7 @@ export {
   SIDEBAR_OFFCANVAS_GAP_MOTION_CLASS,
   SIDEBAR_OFFCANVAS_MOTION_CLASS,
   SIDEBAR_OFFCANVAS_MOTION_SUPPRESSED_CLASS,
+  useOptionalSidebar,
   useSidebar,
 };
 

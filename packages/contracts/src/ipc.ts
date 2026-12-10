@@ -74,6 +74,14 @@ import type {
   TodoUpdateInput,
 } from "./todo";
 import type {
+  UiSyncApplyOpsInput,
+  UiSyncApplyOpsResult,
+  UiSyncSeedInput,
+  UiSyncSnapshotResult,
+  UiSyncStreamEvent,
+  UiSyncUpdatePresenceInput,
+} from "./uiSync";
+import type {
   ProjectAgentConfigureInput,
   ProjectAgentLinkProjectInput,
   ProjectAgentUnlinkProjectInput,
@@ -1105,6 +1113,12 @@ export interface DesktopWorkspaceDownloadResult {
 export interface DesktopLanRelayClientSession {
   readonly sessionId: string;
   readonly label: string;
+  readonly customName?: string | null;
+  readonly deviceType?: string | null;
+  readonly browser?: string | null;
+  readonly pairedVia?: "qr" | "code";
+  readonly isPwa?: boolean;
+  readonly isConnected?: boolean;
   readonly remoteAddress: string;
   readonly userAgent: string | null;
   readonly createdAt: string;
@@ -1119,14 +1133,29 @@ export interface DesktopLanRelayInterface {
 
 export interface DesktopLanRelayState {
   readonly enabled: boolean;
+  /** Desired enabled state persisted across desktop restarts. */
+  readonly desiredEnabled?: boolean;
+  /** True while retrying bind at startup while waiting for the saved interface (e.g. Tailscale). */
+  readonly waitingForInterface?: boolean;
   readonly port: number;
   /** Private LAN and Tailscale IPv4 interfaces, primary route first. */
   readonly interfaces: readonly DesktopLanRelayInterface[];
   /** Address the relay listens on (never 0.0.0.0); null when no interface is up. */
   readonly bindAddress: string | null;
+  /** Saved interface preference preserved across restarts even while temporarily offline. */
+  readonly savedBindAddress?: string | null;
+  readonly savedInterfaceName?: string | null;
+  readonly savedInterfaceKind?: "lan" | "tailscale" | null;
   readonly pairingToken: string;
   readonly pairingUrl: string | null;
   readonly qrSvg: string | null;
+  /** Tailscale MagicDNS HTTPS (`tailscale serve`) availability & active state for full PWA support. */
+  readonly tailscaleHttpsAvailable?: boolean;
+  readonly tailscaleHttpsEnabled?: boolean;
+  readonly tailscaleDnsName?: string | null;
+  readonly httpsPairingUrl?: string | null;
+  readonly httpsQrSvg?: string | null;
+  readonly tailscaleHttpsError?: string | null;
   readonly activeSessions: readonly DesktopLanRelayClientSession[];
   readonly error: string | null;
 }
@@ -1302,8 +1331,13 @@ export interface DesktopBridge {
       readonly enabled: boolean;
       readonly port?: number;
       readonly bindAddress?: string;
+      readonly tailscaleHttps?: boolean;
     }) => Promise<DesktopLanRelayState>;
     rotatePairingToken: () => Promise<DesktopLanRelayState>;
+    renameSession?: (input: {
+      readonly sessionId: string;
+      readonly name: string | null;
+    }) => Promise<DesktopLanRelayState>;
     revokeSession: (input: { readonly sessionId: string }) => Promise<DesktopLanRelayState>;
     revokeAllSessions: () => Promise<DesktopLanRelayState>;
     onState: (listener: (state: DesktopLanRelayState) => void) => () => void;
@@ -1850,6 +1884,13 @@ export interface NativeApi {
     update: (input: TodoUpdateInput) => Promise<Todo>;
     delete: (input: TodoDeleteInput) => Promise<void>;
     onEvent: (callback: (event: TodoStreamEvent) => void) => () => void;
+  };
+  uiSync?: {
+    getSnapshot: () => Promise<UiSyncSnapshotResult>;
+    applyOps: (input: UiSyncApplyOpsInput) => Promise<UiSyncApplyOpsResult>;
+    seedIfEmpty: (input: UiSyncSeedInput) => Promise<UiSyncSnapshotResult>;
+    updatePresence: (input: UiSyncUpdatePresenceInput) => Promise<void>;
+    onEvent: (callback: (event: UiSyncStreamEvent) => void) => () => void;
   };
   browser: BrowserControlMethods & {
     annotations: BrowserAnnotationMethods;

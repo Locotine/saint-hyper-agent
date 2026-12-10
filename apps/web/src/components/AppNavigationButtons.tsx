@@ -10,13 +10,26 @@ import { IoIosArrowRoundBack, IoIosArrowRoundForward } from "react-icons/io";
 import { Button } from "./ui/button";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "./ui/tooltip";
 
+function isStandalonePwaDisplay(): boolean {
+  if (typeof window === "undefined") return false;
+  return (
+    (typeof window.matchMedia === "function" &&
+      window.matchMedia("(display-mode: standalone)").matches) ||
+    (navigator as Navigator & { standalone?: boolean }).standalone === true
+  );
+}
+
+export function shouldShowAppNavigationButtons(): boolean {
+  return isElectron || isStandalonePwaDisplay();
+}
+
 export function AppNavigationButtons({ className }: { className?: string }) {
   const { canGoBack, canGoForward } = useAppNavigationState();
   const isMac = isMacNavigatorPlatform();
   const backShortcutLabel = isMac ? "⌘[" : "Alt+Left";
   const forwardShortcutLabel = isMac ? "⌘]" : "Alt+Right";
 
-  if (!isElectron) {
+  if (!shouldShowAppNavigationButtons()) {
     return null;
   }
 
