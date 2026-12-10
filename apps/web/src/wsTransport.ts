@@ -370,10 +370,40 @@ function delayMs(ms: number, signal: AbortSignal | undefined): Promise<void> {
   });
 }
 
+function normalizeWsBasePrefix(pathname: string): string {
+  const trimmed = pathname.replace(/\/+$/, "");
+  if (trimmed === "" || trimmed === "/") return "";
+  for (const suffix of [WS_NEGOTIATE_HTTP_PATH, WS_BOOTSTRAP_PATH, WS_FEATURE_PATH]) {
+    if (trimmed === suffix) return "";
+    if (trimmed.endsWith(suffix)) {
+      return trimmed.slice(0, -suffix.length).replace(/\/+$/, "");
+    }
+  }
+  return trimmed;
+}
+
 function resolveRpcUrl(rawUrl: string, path: string): string {
   const url = new URL(rawUrl);
-  url.pathname = path;
+  // Preserve reverse-proxy path prefixes on the WS URL (e.g.
+  // `/api/remote-ssh/proxy/<hostKey>/` for paired LAN/Tailscale browsers) when
+  // attaching `/ws`, `/ws/negotiate`, `/ws/bootstrap`, or binary stream routes.
+  const basePrefix = normalizeWsBasePrefix(url.pathname);
+  const normalizedPath = path.startsWith("/") ? path : `/${path}`;
+  url.pathname =
+    basePrefix && normalizedPath !== basePrefix && !normalizedPath.startsWith(`${basePrefix}/`)
+      ? `${basePrefix}${normalizedPath}`
+      : normalizedPath;
   return url.toString();
+}
+
+function defaultOriginHost(): string {
+  if (window.location.host && window.location.host.length > 0) {
+    return window.location.host;
+  }
+  const hostname = window.location.hostname;
+  const formattedHost =
+    hostname.includes(":") && !hostname.startsWith("[") ? `[${hostname}]` : hostname;
+  return window.location.port ? `${formattedHost}:${window.location.port}` : formattedHost;
 }
 
 function rawSocketUrl(explicitUrl: string | null): string {
@@ -384,7 +414,7 @@ function rawSocketUrl(explicitUrl: string | null): string {
     ? bridgeUrl
     : envUrl && envUrl.length > 0
       ? envUrl
-      : `${window.location.protocol === "https:" ? "wss" : "ws"}://${window.location.hostname}:${window.location.port}`;
+      : `${window.location.protocol === "https:" ? "wss" : "ws"}://${defaultOriginHost()}`;
 }
 
 export function makeSocketUrl(explicitUrl: string | null, path: string): string {
@@ -443,7 +473,11 @@ export async function negotiateOverHttp(
   const signal = lifetimeSignal ? AbortSignal.any([lifetimeSignal, deadline]) : deadline;
   let response: Response;
   try {
-    response = await fetch(makeNegotiateHttpUrl(explicitUrl), { cache: "no-store", signal });
+    response = await fetch(makeNegotiateHttpUrl(explicitUrl), {
+      cache: "no-store",
+      credentials: "same-origin",
+      signal,
+    });
   } catch {
     return null;
   }

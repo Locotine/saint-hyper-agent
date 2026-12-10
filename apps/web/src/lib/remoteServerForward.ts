@@ -71,11 +71,15 @@ export function remoteServerForwarder(
     const remotePort = Number(target.port) || (target.protocol === "https:" ? 443 : 80);
     const local = new URL(await forwardPort({ host, remotePort }));
     const basePrefix = local.pathname.replace(/\/+$/, "");
+    const usesLanRelayHost = !isLoopbackHostname(local.hostname);
     target.hostname = local.hostname;
     target.port = local.port;
-    if (basePrefix && basePrefix !== "/") {
-      // LAN relay proxies terminate HTTP at the relay; direct desktop SSH forwards preserve the target's scheme.
+    if ((basePrefix && basePrefix !== "/") || usesLanRelayHost) {
+      // LAN relay listeners (path-proxied or isolated LAN/Tailscale ports) terminate plain HTTP;
+      // direct desktop loopback SSH forwards preserve the target's scheme.
       target.protocol = local.protocol;
+    }
+    if (basePrefix && basePrefix !== "/") {
       const suffix = target.pathname.startsWith("/") ? target.pathname : `/${target.pathname}`;
       target.pathname = `${basePrefix}${suffix}`;
     }

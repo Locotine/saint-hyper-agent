@@ -42,6 +42,14 @@ describe("remoteServerForwarder", () => {
     );
   });
 
+  it("uses the LAN/Tailscale isolated forward listener protocol even when forwarding https localhost", async () => {
+    const forwardPort = vi.fn(async () => "http://100.64.0.1:51234/");
+    const open = remoteServerForwarder("ac-ubuntu", forwardPort);
+    await expect(open?.("https://localhost:3000/app?x=1")).resolves.toBe(
+      "http://100.64.0.1:51234/app?x=1",
+    );
+  });
+
   it("forwards remote loopback URLs once without re-forwarding already-forwarded local origins", async () => {
     const forwardPort = vi.fn(async () => "http://127.0.0.1:49812/");
     const open = remoteServerForwarder("devbox", forwardPort);

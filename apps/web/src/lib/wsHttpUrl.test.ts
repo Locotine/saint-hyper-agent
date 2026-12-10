@@ -100,6 +100,25 @@ describe("resolveHostHttpUrl", () => {
     expect(resolveHostHttpUrl(sshHostId("a1b2c3d4"), "/api/workspace/download?cwd=%2Frepo")).toBe(
       "http://192.168.1.5:3883/api/remote-ssh/proxy/a1b2c3d4/api/workspace/download?cwd=%2Frepo",
     );
+    expect(
+      resolveWsHttpUrl(
+        "/api/voice/transcribe?provider=codex",
+        "ws://100.64.0.1:3883/api/remote-ssh/proxy/a1b2c3d4/ws/bootstrap",
+      ),
+    ).toBe(
+      "http://100.64.0.1:3883/api/remote-ssh/proxy/a1b2c3d4/api/voice/transcribe?provider=codex",
+    );
+    expect(
+      isHostAttachmentPath(
+        "http://100.64.0.1:3883/api/remote-ssh/proxy/a1b2c3d4/attachments/pic.png",
+      ),
+    ).toBe(true);
+    expect(
+      hostAttachmentPreviewUrl(
+        sshHostId("a1b2c3d4"),
+        "http://100.64.0.1:3883/api/remote-ssh/proxy/a1b2c3d4/attachments/pic.png",
+      ),
+    ).toBe("http://192.168.1.5:3883/api/remote-ssh/proxy/a1b2c3d4/attachments/pic.png");
   });
 
   it("refuses a remote host without a live connection instead of using the local server", () => {

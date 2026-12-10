@@ -69,6 +69,10 @@ vi.mock("./wsTransport", () => {
       }
     },
     WsTransport: class MockWsTransport {
+      readonly explicitUrl: string | null;
+      constructor(url?: string) {
+        this.explicitUrl = url ?? null;
+      }
       request = requestMock;
       subscribe = subscribeMock;
       unsubscribeProjectAgentEvents = unsubscribeProjectAgentEventsMock;
@@ -1010,6 +1014,35 @@ describe("wsNativeApi", () => {
       WS_METHODS.serverTranscribeVoice,
       expect.anything(),
     );
+  });
+
+  it("uploads remote host voice transcription to that host's proxy endpoint instead of local", async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response(JSON.stringify({ text: "remote hello" }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const { createHostNativeApi } = await import("./wsNativeApi");
+    const { WsTransport } = await import("./wsTransport");
+    const api = createHostNativeApi(
+      new WsTransport("ws://100.64.0.1:3883/api/remote-ssh/proxy/hk-ac-ubuntu/"),
+    );
+    const result = await api.server.transcribeVoice({
+      provider: "codex",
+      cwd: "/srv/app",
+      audioBase64: "AQID",
+      mimeType: "audio/wav",
+      sampleRateHz: 24_000,
+      durationMs: 1000,
+    });
+
+    expect(result).toEqual({ text: "remote hello" });
+    const uploadedUrl = new URL(String(fetchMock.mock.calls[0]?.[0]));
+    expect(uploadedUrl.origin).toBe("http://100.64.0.1:3883");
+    expect(uploadedUrl.pathname).toBe("/api/remote-ssh/proxy/hk-ac-ubuntu/api/voice/transcribe");
   });
 
   it.each([

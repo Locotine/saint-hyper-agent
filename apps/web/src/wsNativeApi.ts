@@ -280,6 +280,7 @@ async function requestAuthJson<T>(
 
 async function requestVoiceTranscriptionUpload(
   input: Parameters<NativeApi["server"]["transcribeVoice"]>[0],
+  explicitWsUrl: string | null,
 ) {
   const params = new URLSearchParams({
     provider: input.provider,
@@ -296,7 +297,10 @@ async function requestVoiceTranscriptionUpload(
     bytes[index] = decoded.charCodeAt(index);
   }
   const response = await fetch(
-    resolveWsHttpUrl(`${VOICE_TRANSCRIPTION_UPLOAD_ROUTE_PATH}?${params.toString()}`),
+    resolveWsHttpUrl(
+      `${VOICE_TRANSCRIPTION_UPLOAD_ROUTE_PATH}?${params.toString()}`,
+      explicitWsUrl,
+    ),
     { method: "POST", credentials: "include", body: bytes },
   );
   if (response.status === 404 || response.status === 405) {
@@ -925,7 +929,10 @@ function buildNativeApi(
       prewarmVoice: (input) => transport.request(WS_METHODS.serverPrewarmVoice, input),
       transcribeVoice: async (input) => {
         try {
-          return await requestVoiceTranscriptionUpload(input);
+          return await requestVoiceTranscriptionUpload(
+            input,
+            options.local ? null : transport.explicitUrl,
+          );
         } catch (error) {
           if (!(error instanceof VoiceUploadRouteUnavailableError)) {
             throw error;

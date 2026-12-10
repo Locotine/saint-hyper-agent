@@ -13,6 +13,7 @@ import {
   type ClientOrchestrationCommand,
   ORCHESTRATION_WS_METHODS,
   ThreadId,
+  WS_BOOTSTRAP_PATH,
   WS_CHANNELS,
   WS_METHODS,
   WS_COMPATIBILITY_QUERY,
@@ -40,6 +41,7 @@ import {
   isTerminalCompatibilityFailure,
   makeFeatureSocketUrl,
   makeNegotiateHttpUrl,
+  makeSocketUrl,
   getResnapshotRetryDelayMs,
   getSnapshotFaultRetryDelayMs,
   getUnaryRpcCapacityRetryDelayMs,
@@ -3659,6 +3661,102 @@ describe("WsTransport", () => {
     );
     expect(resolved.searchParams.get(WS_COMPATIBILITY_QUERY.serverInstanceId)).toBe(
       "server-instance",
+    );
+  });
+
+  it("preserves LAN/Tailscale reverse-proxy prefixes on negotiate, feature, and bootstrap URLs", () => {
+    const proxyBase = "ws://100.64.0.1:3883/api/remote-ssh/proxy/hk-ac-ubuntu/";
+    const negotiate = new URL(makeNegotiateHttpUrl(proxyBase));
+    expect(negotiate.protocol).toBe("http:");
+    expect(negotiate.host).toBe("100.64.0.1:3883");
+    expect(negotiate.pathname).toBe("/api/remote-ssh/proxy/hk-ac-ubuntu/ws/negotiate");
+
+    const feature = new URL(
+      makeFeatureSocketUrl(proxyBase, {
+        protocolEpoch: WS_PROTOCOL_EPOCH,
+        negotiatedRevision: WS_PROTOCOL_MAX_REVISION,
+        serverBuild: "1.3.11",
+        serverInstanceId: "remote-instance",
+        capabilities: ["orchestration.cursor-safe-streams"],
+      }),
+    );
+    expect(feature.protocol).toBe("ws:");
+    expect(feature.host).toBe("100.64.0.1:3883");
+    expect(feature.pathname).toBe("/api/remote-ssh/proxy/hk-ac-ubuntu/ws");
+    expect(feature.searchParams.get(WS_COMPATIBILITY_QUERY.serverInstanceId)).toBe(
+      "remote-instance",
+    );
+
+    expect(makeSocketUrl(proxyBase, WS_BOOTSTRAP_PATH)).toBe(
+      "ws://100.64.0.1:3883/api/remote-ssh/proxy/hk-ac-ubuntu/ws/bootstrap",
+    );
+    expect(
+      makeSocketUrl(
+        "wss://desktop.tailnet.ts.net/api/remote-ssh/proxy/hk-ac-ubuntu/ws",
+        "/ws/negotiate",
+      ),
+    ).toBe("wss://desktop.tailnet.ts.net/api/remote-ssh/proxy/hk-ac-ubuntu/ws/negotiate");
+    expect(makeSocketUrl(proxyBase, "/api/terminal/binary")).toBe(
+      "ws://100.64.0.1:3883/api/remote-ssh/proxy/hk-ac-ubuntu/api/terminal/binary",
+    );
+  });
+
+  it("routes a remote host WsTransport through its LAN/Tailscale proxy path instead of local /ws", async () => {
+    const remoteNegotiation: WsBootstrapNegotiateResult = {
+      ...NEGOTIATION_RESULT,
+      serverInstanceId: "remote-ac-ubuntu-instance",
+    };
+    const fetchMock = vi.fn(() => Promise.resolve(jsonResponse(200, remoteNegotiation)));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const transport = new WsTransport("ws://100.64.0.1:3883/api/remote-ssh/proxy/hk-ac-ubuntu/");
+    await waitForSockets(1);
+    sockets[0]!.serveVoidRpc();
+    await vi.waitFor(() => expect(transport.getState()).toBe("open"));
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [negotiateUrl, negotiateInit] = fetchMock.mock.calls[0] as unknown as [
+      string,
+      RequestInit,
+    ];
+    expect(new URL(negotiateUrl).pathname).toBe("/api/remote-ssh/proxy/hk-ac-ubuntu/ws/negotiate");
+    expect(negotiateInit.credentials).toBe("same-origin");
+
+    const featureUrl = new URL(sockets[0]!.url);
+    expect(featureUrl.pathname).toBe("/api/remote-ssh/proxy/hk-ac-ubuntu/ws");
+    expect(featureUrl.searchParams.get(WS_COMPATIBILITY_QUERY.serverInstanceId)).toBe(
+      "remote-ac-ubuntu-instance",
+    );
+
+    await transport.dispose();
+  });
+
+  it("omits empty default ports and brackets IPv6 hosts in browser-origin fallback", () => {
+    Object.defineProperty(globalThis, "window", {
+      configurable: true,
+      value: {
+        location: {
+          protocol: "https:",
+          host: "saint.tailnet.ts.net",
+          hostname: "saint.tailnet.ts.net",
+          port: "",
+        },
+      },
+    });
+    expect(makeSocketUrl(null, WS_BOOTSTRAP_PATH)).toBe("wss://saint.tailnet.ts.net/ws/bootstrap");
+
+    Object.defineProperty(globalThis, "window", {
+      configurable: true,
+      value: {
+        location: {
+          protocol: "http:",
+          hostname: "fd7a:115c:a1e0::1",
+          port: "3883",
+        },
+      },
+    });
+    expect(makeSocketUrl(null, WS_BOOTSTRAP_PATH)).toBe(
+      "ws://[fd7a:115c:a1e0::1]:3883/ws/bootstrap",
     );
   });
 

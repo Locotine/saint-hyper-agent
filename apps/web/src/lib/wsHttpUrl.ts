@@ -31,8 +31,11 @@ export function buildTimeWsUrl(): string | null {
 // relative path never reaches the server. We mirror the WS host and forward the legacy token
 // query param so authenticated GET routes (attachments, local-image, …) can authorize the
 // request without touching cookies.
-export function resolveWsHttpUrl(rawPath: string): string {
+export function resolveWsHttpUrl(rawPath: string, explicitWsUrl?: string | null): string {
   if (typeof window === "undefined") return rawPath;
+  if (typeof explicitWsUrl === "string" && explicitWsUrl.length > 0) {
+    return resolveHttpUrlAgainst(explicitWsUrl, rawPath);
+  }
   const bridgeWsUrl = window.desktopBridge?.getWsUrl?.();
   const envWsUrl = buildTimeWsUrl();
   const wsCandidate =
@@ -76,10 +79,19 @@ function resolveHttpUrlAgainst(wsCandidate: string | null, rawPath: string): str
     // Preserve any reverse-proxy path prefix carried on the WS URL (e.g.
     // `/api/remote-ssh/proxy/<hostKey>/` on paired LAN-relay phones) when joining
     // server-root-relative HTTP paths like `/attachments/...` or `/api/workspace/download`.
-    // Ignore a bare `/ws` WebSocket endpoint segment on direct connections.
-    const normalizedPath = wsUrl.pathname.endsWith("/ws")
-      ? wsUrl.pathname.slice(0, -3)
-      : wsUrl.pathname;
+    // Ignore bare `/ws`, `/ws/bootstrap`, or `/ws/negotiate` endpoint segments.
+    const trimmedPath = wsUrl.pathname.replace(/\/+$/, "");
+    let normalizedPath = trimmedPath;
+    for (const suffix of ["/ws/negotiate", "/ws/bootstrap", "/ws"]) {
+      if (normalizedPath === suffix) {
+        normalizedPath = "";
+        break;
+      }
+      if (normalizedPath.endsWith(suffix)) {
+        normalizedPath = normalizedPath.slice(0, -suffix.length);
+        break;
+      }
+    }
     const basePrefix = normalizedPath.replace(/\/+$/, "");
     const effectiveRawPath =
       basePrefix &&
@@ -114,12 +126,18 @@ export function toAttachmentPreviewUrl(rawUrl: string): string {
   return rawUrl;
 }
 
+function extractAttachmentRoutePath(pathname: string): string | null {
+  if (pathname.startsWith("/attachments/")) return pathname;
+  const proxyMatch = /^\/api\/remote-ssh\/proxy\/[^/]+(\/attachments\/.+)$/.exec(pathname);
+  return proxyMatch?.[1] ?? null;
+}
+
 /** True when `previewUrl` points at a server-hosted `/attachments/...` route (not `blob:`/`data:`). */
 export function isHostAttachmentPath(previewUrl: string): boolean {
   try {
     const base = typeof window !== "undefined" ? window.location.origin : "http://localhost";
     const { pathname } = new URL(previewUrl, base);
-    return pathname.startsWith("/attachments/");
+    return extractAttachmentRoutePath(pathname) !== null;
   } catch {
     return false;
   }
@@ -134,7 +152,8 @@ export function hostAttachmentPreviewUrl(hostId: HostId, previewUrl: string): st
   if (hostId === LOCAL_HOST_ID) return previewUrl;
   try {
     const { pathname } = new URL(previewUrl, window.location.origin);
-    return pathname.startsWith("/attachments/") ? resolveHostHttpUrl(hostId, pathname) : previewUrl;
+    const attachmentPath = extractAttachmentRoutePath(pathname);
+    return attachmentPath ? resolveHostHttpUrl(hostId, attachmentPath) : previewUrl;
   } catch {
     return previewUrl;
   }

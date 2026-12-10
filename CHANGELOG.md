@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.3.11 — 2026-12-10
+
+**Fixed mobile & browser Tailscale/LAN remote host WebSocket routing so paired web clients display and operate each SSH host's real projects and threads instead of falling back to the local desktop, plus full mobile remote parity for voice uploads, forwarded dev servers, and touch project actions.**
+
+### Fixed
+
+- **Remote SSH hosts showed local projects/threads when opened from a paired phone/browser over Tailscale or LAN (`apps/web/src/wsTransport.ts`, `apps/desktop-rust/src/lan_relay.rs`)**: `resolveRpcUrl()` previously overwrote `url.pathname` with `/ws`, `/ws/negotiate`, or `/ws/bootstrap`, stripping the `/api/remote-ssh/proxy/<hostKey>/` reverse-proxy prefix returned by the LAN relay. As a result, paired mobile/web browsers connected every remote host transport straight to the local desktop server. `wsTransport.ts` now preserves reverse-proxy prefixes across HTTP negotiation (`credentials: "same-origin"`), feature/bootstrap WebSockets, and binary stream URLs, and formats default-port HTTPS (e.g. Tailscale Serve) and IPv6 origins cleanly without a trailing colon.
+- **Full mobile web parity for remote SSH hosts (`apps/web/src/lib/wsHttpUrl.ts`, `apps/web/src/wsNativeApi.ts`, `apps/web/src/lib/remoteServerForward.ts`, `apps/web/src/components/SidebarSectionToolbar.tsx`, `apps/desktop-rust/src/lan_relay.rs`)**: routed remote host voice transcription uploads (`POST /api/voice/transcribe`) to the remote host's proxy endpoint instead of local, aligned remote forwarded dev-server links over LAN/Tailscale isolated ports to use the relay listener's HTTP protocol (including bracketed IPv6 formatting in `lan_relay.rs`), made `isHostAttachmentPath` / `hostAttachmentPreviewUrl` idempotent on proxy-prefixed attachment URLs, and scoped `pointer-events-none` in `SidebarSectionToolbar` to `md:` so visible mobile project/section actions (`New thread`, `New terminal thread`, `Remove project`, `Add project`) respond to touch taps.
+
 ## 1.3.10 — 2026-12-10
 
 **Eliminated remote SSH server restart loops across mixed Saint versions, fixed remote client-scoped image preview 403s, and stabilized thread ordering across both local and remote sidebars.**

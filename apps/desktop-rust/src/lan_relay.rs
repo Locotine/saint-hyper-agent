@@ -961,7 +961,8 @@ async fn ensure_isolated_forward_listener(
         let guard = inner.lock().map_err(|_| "Relay lock poisoned.".to_string())?;
         if let Some(existing) = guard.forward_proxies.get(&map_key) {
             if existing.local_port == local_port && existing.bind_ip == bind_ip {
-                return Ok(format!("http://{}:{}/", existing.bind_ip, existing.listen_port));
+                let addr = SocketAddr::from((existing.bind_ip, existing.listen_port));
+                return Ok(format!("http://{addr}/"));
             }
         }
     }
@@ -997,7 +998,8 @@ async fn ensure_isolated_forward_listener(
             .await;
     });
 
-    Ok(format!("http://{bind_ip}:{listen_port}/"))
+    let addr = SocketAddr::from((bind_ip, listen_port));
+    Ok(format!("http://{addr}/"))
 }
 
 async fn run_forward_proxy_accept_loop(
@@ -3109,25 +3111,28 @@ mod tests {
         let backend = Arc::new(BackendSupervisor::new(paths.clone()));
         let remote_ssh = Arc::new(RemoteSshManager::new(paths));
 
-        // Fake remote SSH server listening on desktop loopback
+        // Fake remote SSH server listening on desktop loopback (handles multiple proxied requests)
         let fake_ssh = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let fake_ssh_port = fake_ssh.local_addr().unwrap().port();
         tokio::spawn(async move {
-            let (mut s, _) = fake_ssh.accept().await.unwrap();
-            let mut buf = vec![0u8; 4096];
-            let n = s.read(&mut buf).await.unwrap();
-            let req = String::from_utf8_lossy(&buf[..n]).to_string();
-            let first = req.lines().next().unwrap_or("").to_string();
-            let body = format!("ssh-upstream: {first}");
-            let _ = s
-                .write_all(
-                    format!(
-                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
-                        body.len()
-                    )
-                    .as_bytes(),
-                )
-                .await;
+            while let Ok((mut s, _)) = fake_ssh.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let first = req.lines().next().unwrap_or("").to_string();
+                    let body = format!("ssh-upstream: {first}\n{req}");
+                    let _ = s
+                        .write_all(
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                                body.len()
+                            )
+                            .as_bytes(),
+                        )
+                        .await;
+                });
+            }
         });
         remote_ssh.insert_test_connected_host("devbox", "hk-devbox-1", fake_ssh_port, "ssh-secret");
 
@@ -3196,6 +3201,53 @@ mod tests {
             "proxy did not rewrite path/auth properly: {proxied:?}"
         );
         assert!(!proxied.contains("forged"));
+
+        // 5. Paired HTTP WS negotiate routes to remote SSH host (not local backend)
+        let negotiated = send_raw(format!(
+            "GET /api/remote-ssh/proxy/hk-devbox-1/ws/negotiate?x-saint-client-build=1.3.11 HTTP/1.1\r\nHost: 100.64.0.1:3883\r\nCookie: {LAN_SESSION_COOKIE_NAME}={session_secret}\r\n\r\n"
+        ))
+        .await;
+        assert!(negotiated.starts_with("HTTP/1.1 200"), "negotiate: {negotiated:?}");
+        assert!(
+            negotiated.contains(
+                "ssh-upstream: GET /ws/negotiate?x-saint-client-build=1.3.11&token=ssh-secret&client="
+            ),
+            "negotiate did not proxy to remote SSH host: {negotiated:?}"
+        );
+
+        // 6. Paired WebSocket upgrade routes to remote SSH host with rewritten Host/Origin and no relay cookies
+        let ws_upgrade = send_raw(format!(
+            "GET /api/remote-ssh/proxy/hk-devbox-1/ws?x-saint-client-build=1.3.11 HTTP/1.1\r\nHost: 100.64.0.1:3883\r\nOrigin: http://100.64.0.1:3883\r\nSec-Fetch-Site: same-origin\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nCookie: {LAN_SESSION_COOKIE_NAME}={session_secret}; {LAN_RELAY_CAPABILITY_COOKIE_NAME}=1\r\n\r\n"
+        ))
+        .await;
+        assert!(ws_upgrade.starts_with("HTTP/1.1 200"), "ws upgrade: {ws_upgrade:?}");
+        assert!(
+            ws_upgrade.contains(
+                "ssh-upstream: GET /ws?x-saint-client-build=1.3.11&token=ssh-secret&client="
+            ),
+            "WS upgrade did not proxy to remote SSH host: {ws_upgrade:?}"
+        );
+        assert!(ws_upgrade.contains(&format!("Host: 127.0.0.1:{fake_ssh_port}\r\n")));
+        assert!(ws_upgrade.contains(&format!("Origin: http://127.0.0.1:{fake_ssh_port}\r\n")));
+        assert!(ws_upgrade.contains("Upgrade: websocket\r\n"));
+        assert!(ws_upgrade.contains("Connection: Upgrade\r\n"));
+        assert!(!ws_upgrade.contains(&session_secret));
+
+        // 7. Paired binary POST upload routes to remote SSH host without JSON Content-Type rejection
+        let upload_payload = "hello-remote-file";
+        let uploaded = send_raw(format!(
+            "POST /api/remote-ssh/proxy/hk-devbox-1/api/workspace/upload?cwd=%2Fsrv%2Fapp&name=a.txt HTTP/1.1\r\nHost: 100.64.0.1:3883\r\nOrigin: http://100.64.0.1:3883\r\nSec-Fetch-Site: same-origin\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nCookie: {LAN_SESSION_COOKIE_NAME}={session_secret}\r\n\r\n{upload_payload}",
+            upload_payload.len()
+        ))
+        .await;
+        assert!(uploaded.starts_with("HTTP/1.1 200"), "binary upload: {uploaded:?}");
+        assert!(
+            uploaded.contains(
+                "ssh-upstream: POST /api/workspace/upload?cwd=%2Fsrv%2Fapp&name=a.txt&token=ssh-secret&client="
+            ),
+            "binary upload did not proxy to remote SSH host: {uploaded:?}"
+        );
+        assert!(uploaded.contains(upload_payload));
 
         let _ = std::fs::remove_dir_all(&root);
     }

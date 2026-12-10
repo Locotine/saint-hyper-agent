@@ -22,6 +22,24 @@ import type { WhatsNewEntry } from "./logic";
 
 export const WHATS_NEW_ENTRIES: readonly WhatsNewEntry[] = [
   {
+    version: "1.3.11",
+    date: "Dec 10",
+    features: [
+      {
+        id: "mobile-tailscale-remote-host-routing",
+        title: "Fixed remote SSH hosts on mobile & web over Tailscale/LAN",
+        description:
+          "Remote hosts opened from a paired phone or browser now preserve their `/api/remote-ssh/proxy/<hostKey>/` path across WebSocket negotiation, live RPC streams, and binary channels, showing each remote host's real projects and threads instead of the local machine's.",
+      },
+      {
+        id: "mobile-web-remote-full-parity",
+        title: "Full mobile web parity for remote host actions",
+        description:
+          "Tapping visible project/section buttons on mobile now works reliably (`New thread`, `New terminal`, `Add project`), remote voice transcription uploads route to the active remote host, and forwarded HTTPS dev servers open cleanly on Tailscale/LAN isolated HTTP ports.",
+      },
+    ],
+  },
+  {
     version: "1.3.10",
     date: "Dec 10",
     features: [
