@@ -2138,6 +2138,7 @@ export function BrowserPanel({
               />
             ) : null}
             {!isElectron &&
+            !usesNativeRuntime &&
             isLiveRuntime &&
             !showLocalServersHome &&
             !browserPageError &&
