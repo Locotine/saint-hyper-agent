@@ -12,11 +12,7 @@ import type {
 } from "@saint/contracts";
 import { sshHostId, type HostId } from "@saint/shared/hostId";
 
-import {
-  DEFAULT_SIDEBAR_THREAD_ATTENTION_FIRST,
-  DEFAULT_SIDEBAR_THREAD_SORT_ORDER,
-  type SidebarThreadSortOrder,
-} from "../appSettings";
+import type { SidebarThreadSortOrder } from "../appSettings";
 import { sortThreadsForSidebar, type SidebarThreadSortInput } from "../components/Sidebar.logic";
 import { isRemoteHostBusy, remoteHostRows } from "../components/settings/remoteHostsSettingsModel";
 import type { AppState } from "../storeState";
@@ -25,6 +21,11 @@ import { groupNestedThreads } from "./nestedThreads";
 
 /** Threads listed per project before the sidebar shows a count instead. */
 export const REMOTE_CATALOG_THREAD_LIMIT = 8;
+
+// Keep remoteHostCatalog pure (type-only import from appSettings) so leaf UI
+// dialogs like CreateProjectDialog do not pull in appSettings/nativeApi.
+const DEFAULT_REMOTE_THREAD_SORT_ORDER: SidebarThreadSortOrder = "created_at";
+const DEFAULT_REMOTE_THREAD_ATTENTION_FIRST = false;
 
 export type RemoteCatalogThreadState = "running" | "attention" | "idle";
 
@@ -164,8 +165,8 @@ function buildCatalog(
   allThreads: readonly CatalogThreadInput[],
   options?: RemoteCatalogSortOptions,
 ): RemoteCatalogProject[] {
-  const sortOrder = options?.sortOrder ?? DEFAULT_SIDEBAR_THREAD_SORT_ORDER;
-  const attentionFirst = options?.attentionFirst ?? DEFAULT_SIDEBAR_THREAD_ATTENTION_FIRST;
+  const sortOrder = options?.sortOrder ?? DEFAULT_REMOTE_THREAD_SORT_ORDER;
+  const attentionFirst = options?.attentionFirst ?? DEFAULT_REMOTE_THREAD_ATTENTION_FIRST;
   const live = allThreads.filter((thread) => !thread.archivedAt);
   const nestedByParent = groupNestedThreads(live);
   const threadsByProject = new Map<string, CatalogThreadInput[]>();
