@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.4.1 — 2026-12-10
+
+**Fixed Windows chat local-image rendering (leading-slash `/C:/...`, `file:///C:/...`, raw `C:/...` paths, and Antigravity brain image allowlist), hardened PWA Service Worker caching & registration boundaries, restored horizontal table scrolling on mobile, and fixed desktop 960px sidebar defaults and native browser panel occlusion.**
+
+### Fixed
+
+- **Windows local chat images failed with "Couldn't open this image" (`localImageUrls.ts`, `ChatMarkdown.tsx`, `localImageFiles.ts`, `http.ts`, `clientPathAccess.ts`)**: stripped leading slashes before Windows drive letters (`/^\/[A-Za-z]:[/\\]/`) across both client URL builders and server preview/grant resolvers so `/C:/...` and `file:///C:/...` no longer resolve against the server's current drive (`F:\C:\...`), preserved raw Windows drive paths (`C:/...`, `C:\...`) through `markdownUrlTransform`, and allowlisted image-only files inside the Antigravity artifact brain root (`GEMINI_CONFIG_DIR` / `~/.gemini/antigravity-cli/brain`) with symlink containment verification.
+- **PWA Service Worker scope & cache tightening (`pwaInstallStore.ts`, `apps/web/public/sw.js`)**: restricted Service Worker registration to production web builds (`PROD`, non-test, non-webdriver) so dev/test origins (including MSW) are never hijacked, and limited `sw.js` stale-while-revalidate caching to explicit public PWA metadata assets (`/manifest.webmanifest`, `/pwa-*`, `/saint-logo.svg`, `/favicon*`, `/apple-touch-icon*`).
+- **Mobile markdown tables, desktop 960px sidebar & web fallback polish (`index.css`, `_chat.tsx`, `BrowserPanel.tsx`, `useCopyToClipboard.ts`, `uiSyncCoordinator.ts`)**: removed `.chat-markdown table` from the mobile `max-width: 100%` override so wide tables continue scrolling horizontally inside `.chat-markdown-table-scroll`, scoped tablet (`<1024px`) sidebar auto-collapse to touch tablets (`pointer: coarse`) so 960px desktop windows keep the sidebar open by default, prevented `BrowserPanel`'s web fallback overlay from occluding `runtimeSurface: "native"` tabs, guarded `document.createRange` in the clipboard fallback, and deferred `uiSync.updatePresence` until after the initial snapshot arrives.
+
 ## 1.4.0 — 2026-12-10
 
 **Persistent QR / Tailscale pairing with live paired-device management, instant N-device real-time workspace & chat UI sync, full mobile navigation & cross-OS responsiveness, web/desktop parity, and installable PWA support with a Multi-Host Connection Hub and 1-click Tailscale HTTPS.**

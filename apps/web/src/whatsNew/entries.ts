@@ -22,6 +22,24 @@ import type { WhatsNewEntry } from "./logic";
 
 export const WHATS_NEW_ENTRIES: readonly WhatsNewEntry[] = [
   {
+    version: "1.4.1",
+    date: "Dec 10",
+    features: [
+      {
+        id: "windows-chat-local-image-rendering",
+        title: "Fixed local chat image previews on Windows",
+        description:
+          "Embedded local images using `/C:/...`, `file:///C:/...`, or raw `C:/...` paths — including screenshots in Antigravity's artifact brain directory — now load reliably in Saint Desktop and remote web clients instead of showing an unavailable error.",
+      },
+      {
+        id: "pwa-sw-and-responsive-polish-141",
+        title: "Hardened PWA caching, mobile tables & 960px desktop sidebar",
+        description:
+          "Tightened PWA Service Worker caching to public shell metadata only, restored horizontal scrolling for wide markdown tables on phones, kept the sidebar open by default on 960px desktop windows while preserving touch-tablet auto-collapse, and prevented web browser fallbacks from occluding native browser tabs.",
+      },
+    ],
+  },
+  {
     version: "1.4.0",
     date: "Dec 10",
     features: [
