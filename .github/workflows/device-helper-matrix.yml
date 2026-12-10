@@ -11,8 +11,9 @@ name: Device Helper Matrix
 
 on:
   schedule:
-    # Mondays 05:00 UTC, before the week starts.
-    - cron: "0 5 * * 1"
+    # Mondays 03:17 UTC (off-minute to avoid the :00 GitHub Actions cron spike
+    # that delays macOS arm64 jobs into peak queue hours).
+    - cron: "17 3 * * 1"
   workflow_dispatch:
     inputs:
       full_smoke:
@@ -20,19 +21,38 @@ on:
         type: boolean
         default: true
 
+concurrency:
+  group: device-helper-matrix-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
-  # Inventory only: prints what each image actually ships so the pinned pairs in
-  # `probe` can be refreshed when an image drops or adds a version. Kept separate
-  # from the probe jobs so it still reports even when a probe fails.
-  discover:
-    name: Discover Xcodes (${{ matrix.runner }})
+  # One runner per macOS image runs Xcode discovery plus both pinned toolchains
+  # sequentially (2 total macOS runners instead of 6 concurrent ones), avoiding
+  # GitHub hosted macOS arm64 capacity-acquisition timeouts while preserving
+  # per-Xcode probe JSON diagnostics and artifacts.
+  matrix:
+    name: Probe ${{ matrix.runner }} (${{ matrix.xcode_primary }} + ${{ matrix.xcode_secondary }})
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 5
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        # GitHub retired the macos-14 image ("configuration not supported").
-        runner: [macos-15, macos-26]
+        # Pinned to Xcodes each image actually ships (per actions/runner-images
+        # readmes) rather than a cross product, so every run checks the oldest
+        # toolchain we care about, the newest, and each image's default. Images
+        # do drift, so a version that disappears is skipped with a warning rather
+        # than failing. Refresh when an image's Xcode set moves.
+        include:
+          # GitHub retired the macos-14 image (and with it Xcode 15.4 / 16.2),
+          # so the oldest pair left is macos-15's Xcode 16.4.
+          - runner: macos-15
+            xcode_primary: "16.4"
+            xcode_secondary: "26.2"
+          - runner: macos-26
+            xcode_primary: "26.3"
+            # Whatever the newest image selects by default: the toolchain most
+            # likely to have moved a symbol out from under us.
+            xcode_secondary: default
     steps:
       - name: List installed Xcodes
         run: |
@@ -43,44 +63,35 @@ jobs:
           echo "iOS runtimes:"
           xcrun simctl list runtimes 2>/dev/null || echo "simctl unavailable"
 
-  probe:
-    name: Probe ${{ matrix.runner }} / ${{ matrix.xcode }}
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 25
-    strategy:
-      fail-fast: false
-      matrix:
-        # Pinned to Xcodes each image actually ships (per actions/runner-images
-        # readmes) rather than a cross product, so a job means something instead
-        # of skipping. Spread deliberately: the oldest toolchain we care about,
-        # the newest, and each image's default. Images do drift, so a version
-        # that disappears is skipped with a warning by the guard below rather
-        # than failing — but the pairs here are the ones worth spending a runner
-        # on. Refresh when an image's Xcode set moves.
-        include:
-          # The old-toolchain floor. GitHub retired the macos-14 image (and with it
-          # Xcode 15.4 / 16.2), so the oldest pair left is macos-15's Xcode 16.4.
-          - runner: macos-15
-            xcode: "16.4"
-          - runner: macos-15
-            xcode: "26.2"
-          - runner: macos-26
-            xcode: "26.3"
-          # Whatever the newest image selects by default: the toolchain most
-          # likely to have moved a symbol out from under us.
-          - runner: macos-26
-            xcode: default
-    steps:
-      - name: Resolve the toolchain
-        id: toolchain
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: package.json
+
+      - name: Setup Node
+        uses: actions/setup-node@v6
+        with:
+          node-version-file: package.json
+
+      - name: Install dependencies
+        id: deps
+        run: bun install --frozen-lockfile --ignore-scripts --filter '@saint/scripts'
+
+      - name: Resolve toolchain (${{ matrix.xcode_primary }})
+        id: toolchain_primary
+        env:
+          TARGET_XCODE: ${{ matrix.xcode_primary }}
         run: |
           set -euo pipefail
-          if [ "${{ matrix.xcode }}" = "default" ]; then
+          if [ "$TARGET_XCODE" = "default" ]; then
             developer_dir="$(xcode-select -p)"
           else
-            app="/Applications/Xcode_${{ matrix.xcode }}.app"
+            app="/Applications/Xcode_${TARGET_XCODE}.app"
             if [ ! -d "$app" ]; then
-              echo "Xcode ${{ matrix.xcode }} is not installed on ${{ matrix.runner }}; skipping."
+              echo "Xcode $TARGET_XCODE is not installed on ${{ matrix.runner }}; skipping."
               echo "present=false" >> "$GITHUB_OUTPUT"
               exit 0
             fi
@@ -97,77 +108,106 @@ jobs:
           echo "developer_dir=$developer_dir" >> "$GITHUB_OUTPUT"
           DEVELOPER_DIR="$developer_dir" xcodebuild -version
 
-      - name: Checkout
-        if: steps.toolchain.outputs.present == 'true'
-        uses: actions/checkout@v6
-
-      - name: Setup Bun
-        if: steps.toolchain.outputs.present == 'true'
-        uses: oven-sh/setup-bun@v2
-        with:
-          bun-version-file: package.json
-
-      - name: Setup Node
-        if: steps.toolchain.outputs.present == 'true'
-        uses: actions/setup-node@v6
-        with:
-          node-version-file: package.json
-
-      - name: Install dependencies
-        if: steps.toolchain.outputs.present == 'true'
-        run: bun install --frozen-lockfile --ignore-scripts --filter '@saint/scripts'
-
-      # The blocking check: compile against this toolchain and ask the helper
-      # which capabilities resolved. A moved symbol fails here, needs no
-      # simulator runtime, and is the failure this whole workflow exists to find.
-      - name: Probe (compile + preflight, no simulator)
-        if: steps.toolchain.outputs.present == 'true'
+      - name: Probe & smoke (${{ matrix.xcode_primary }})
+        id: run_primary
+        if: steps.toolchain_primary.outputs.present == 'true'
+        continue-on-error: true
+        timeout-minutes: 18
         env:
-          DEVELOPER_DIR: ${{ steps.toolchain.outputs.developer_dir }}
-          DEVICE_HELPER_PROBE_JSON: ${{ runner.temp }}/device-helper-probe.json
-        run: bun run test:device:probe
-
-      # Runner images do not all ship an iOS runtime, and a missing runtime says
-      # nothing about whether our symbols still resolve. Detected here so the
-      # smoke step can skip cleanly instead of failing the matrix for it.
-      - name: Check for an iOS runtime
-        id: runtime
-        if: steps.toolchain.outputs.present == 'true'
-        env:
-          DEVELOPER_DIR: ${{ steps.toolchain.outputs.developer_dir }}
+          DEVELOPER_DIR: ${{ steps.toolchain_primary.outputs.developer_dir }}
+          DEVICE_HELPER_PROBE_JSON: ${{ runner.temp }}/device-helper-probe-${{ matrix.xcode_primary }}.json
+          RUN_FULL_SMOKE: ${{ github.event_name == 'schedule' || inputs.full_smoke }}
         run: |
           set -euo pipefail
-          # Runtime keys look like `com.apple.CoreSimulator.SimRuntime.iOS-26-3`,
-          # and a runtime with no devices is no use to the smoke, so this counts
-          # bootable iOS devices rather than matching on the runtime name.
+          bun run test:device:probe
+          if [ "$RUN_FULL_SMOKE" != "true" ]; then
+            exit 0
+          fi
           device_count="$(
             xcrun simctl list devices available --json |
               python3 -c 'import json,sys; d=json.load(sys.stdin)["devices"]; print(sum(len(v) for k, v in d.items() if "SimRuntime.iOS-" in k))'
           )"
           echo "Bootable iOS simulators: $device_count"
           if [ "$device_count" -gt 0 ]; then
-            echo "available=true" >> "$GITHUB_OUTPUT"
+            bun run test:device
           else
-            echo "::notice::No iOS simulator devices on ${{ matrix.runner }} for Xcode ${{ matrix.xcode }}; the full smoke is skipped. The probe above still verified the symbols."
-            echo "available=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::No iOS simulator devices on ${{ matrix.runner }} for Xcode ${{ matrix.xcode_primary }}; the full smoke is skipped. The probe above still verified the symbols."
           fi
 
-      - name: Full smoke (boots a simulator)
-        if: >-
-          steps.toolchain.outputs.present == 'true' &&
-          steps.runtime.outputs.available == 'true' &&
-          (github.event_name == 'schedule' || inputs.full_smoke)
-        timeout-minutes: 15
-        env:
-          DEVELOPER_DIR: ${{ steps.toolchain.outputs.developer_dir }}
-        run: bun run test:device
-
-      # Uploaded even when the probe failed: that JSON names the capability and
-      # the missing symbol, which is the entire diagnostic for a broken Xcode.
-      - name: Upload probe JSON
-        if: always() && steps.toolchain.outputs.present == 'true'
+      - name: Upload probe JSON (${{ matrix.xcode_primary }})
+        if: ${{ !cancelled() && steps.toolchain_primary.outputs.present == 'true' }}
         uses: actions/upload-artifact@v7
         with:
-          name: device-probe-${{ matrix.runner }}-${{ matrix.xcode }}
-          path: ${{ runner.temp }}/device-helper-probe.json
+          name: device-probe-${{ matrix.runner }}-${{ matrix.xcode_primary }}
+          path: ${{ runner.temp }}/device-helper-probe-${{ matrix.xcode_primary }}.json
           if-no-files-found: warn
+
+      - name: Resolve toolchain (${{ matrix.xcode_secondary }})
+        id: toolchain_secondary
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
+        env:
+          TARGET_XCODE: ${{ matrix.xcode_secondary }}
+        run: |
+          set -euo pipefail
+          if [ "$TARGET_XCODE" = "default" ]; then
+            developer_dir="$(xcode-select -p)"
+          else
+            app="/Applications/Xcode_${TARGET_XCODE}.app"
+            if [ ! -d "$app" ]; then
+              echo "Xcode $TARGET_XCODE is not installed on ${{ matrix.runner }}; skipping."
+              echo "present=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            developer_dir="$app/Contents/Developer"
+          fi
+          if [ ! -d "$developer_dir/Library/PrivateFrameworks/SimulatorKit.framework" ]; then
+            echo "::warning::$developer_dir has no SimulatorKit; skipping."
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "present=true" >> "$GITHUB_OUTPUT"
+          echo "developer_dir=$developer_dir" >> "$GITHUB_OUTPUT"
+          DEVELOPER_DIR="$developer_dir" xcodebuild -version
+
+      - name: Probe & smoke (${{ matrix.xcode_secondary }})
+        id: run_secondary
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' && steps.toolchain_secondary.outputs.present == 'true' }}
+        continue-on-error: true
+        timeout-minutes: 18
+        env:
+          DEVELOPER_DIR: ${{ steps.toolchain_secondary.outputs.developer_dir }}
+          DEVICE_HELPER_PROBE_JSON: ${{ runner.temp }}/device-helper-probe-${{ matrix.xcode_secondary }}.json
+          RUN_FULL_SMOKE: ${{ github.event_name == 'schedule' || inputs.full_smoke }}
+        run: |
+          set -euo pipefail
+          # Ensure no simulator stayed booted if the primary smoke timed out.
+          xcrun simctl shutdown all 2>/dev/null || true
+          bun run test:device:probe
+          if [ "$RUN_FULL_SMOKE" != "true" ]; then
+            exit 0
+          fi
+          device_count="$(
+            xcrun simctl list devices available --json |
+              python3 -c 'import json,sys; d=json.load(sys.stdin)["devices"]; print(sum(len(v) for k, v in d.items() if "SimRuntime.iOS-" in k))'
+          )"
+          echo "Bootable iOS simulators: $device_count"
+          if [ "$device_count" -gt 0 ]; then
+            bun run test:device
+          else
+            echo "::notice::No iOS simulator devices on ${{ matrix.runner }} for Xcode ${{ matrix.xcode_secondary }}; the full smoke is skipped. The probe above still verified the symbols."
+          fi
+
+      - name: Upload probe JSON (${{ matrix.xcode_secondary }})
+        if: ${{ !cancelled() && steps.toolchain_secondary.outputs.present == 'true' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: device-probe-${{ matrix.runner }}-${{ matrix.xcode_secondary }}
+          path: ${{ runner.temp }}/device-helper-probe-${{ matrix.xcode_secondary }}.json
+          if-no-files-found: warn
+
+      - name: Fail if any Xcode probe or smoke failed
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' && (steps.run_primary.outcome == 'failure' || steps.run_secondary.outcome == 'failure') }}
+        run: |
+          echo "primary (${{ matrix.xcode_primary }}): ${{ steps.run_primary.outcome }}"
+          echo "secondary (${{ matrix.xcode_secondary }}): ${{ steps.run_secondary.outcome }}"
+          exit 1

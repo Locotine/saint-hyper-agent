@@ -24,31 +24,55 @@ concurrency:
   cancel-in-progress: false
 jobs:
   prepare:
+    name: Prepare ${{ matrix.label }}
     if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     strategy:
       fail-fast: false
       matrix:
-        # Same runner and target pairs as the release Cua matrix.
+        # Same runner and target pairs as the release Cua matrix. macOS cross-compiles
+        # x64 on the same macos-15 runner sequentially so the scheduled refresh only
+        # acquires 1 macOS arm64 runner slot instead of 2 concurrent slots.
         include:
-          - { runner: macos-15, arch: arm64 }
-          - { runner: macos-15, arch: x64 }
-          - { runner: ubuntu-22.04, arch: x64 }
+          - { label: "macos-15 (arm64 + x64)", runner: macos-15, arch: arm64, secondary_arch: x64 }
+          - { label: "ubuntu-22.04 (x64)", runner: ubuntu-22.04, arch: x64, secondary_arch: "" }
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-node@v6
         with:
           node-version-file: package.json
-      - uses: ./.github/actions/provision-cua
+      - name: Provision verified Cua (${{ matrix.arch }})
+        uses: ./.github/actions/provision-cua
         id: cua
         with:
           arch: ${{ matrix.arch }}
           save-cache: "true"
-      - name: Retain verified unsigned Cua outside the cache quota
+      - name: Retain verified unsigned Cua outside the cache quota (${{ matrix.arch }})
         uses: actions/upload-artifact@v7
         with:
           name: ${{ steps.cua.outputs.cache-key }}
+          path: ${{ runner.temp }}/cua-artifact
+          retention-days: 30
+          if-no-files-found: error
+      - name: Clean staged Cua output before secondary target
+        if: matrix.secondary_arch != ''
+        shell: bash
+        run: |
+          rm -rf "$RUNNER_TEMP/cua-artifact" "$RUNNER_TEMP/cua-verified"
+          echo "SAINT_CUA_ARTIFACT_DIR=" >> "$GITHUB_ENV"
+      - name: Provision verified Cua (${{ matrix.secondary_arch || 'secondary' }})
+        if: matrix.secondary_arch != ''
+        uses: ./.github/actions/provision-cua
+        id: cua-secondary
+        with:
+          arch: ${{ matrix.secondary_arch }}
+          save-cache: "true"
+      - name: Retain verified unsigned Cua outside the cache quota (${{ matrix.secondary_arch || 'secondary' }})
+        if: matrix.secondary_arch != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.cua-secondary.outputs.cache-key }}
           path: ${{ runner.temp }}/cua-artifact
           retention-days: 30
           if-no-files-found: error
