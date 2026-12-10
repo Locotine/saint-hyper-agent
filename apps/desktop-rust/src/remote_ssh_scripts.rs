@@ -17,6 +17,17 @@ const PROVIDER_RUNTIME_IDLE_STOP_MS: u64 = 3 * 60_000;
 const SERVER_IDLE_EXIT_MS: u64 = 10 * 60_000;
 const SERVER_NODE_FLAGS: &str = "--max-old-space-size=1024 --max-semi-space-size=8";
 
+/// WebSocket protocol requirements shipped by this desktop build (mirrors `@saint/contracts`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WsProtocolIdentity {
+    pub epoch: u32,
+    pub min_revision: u32,
+    pub max_revision: u32,
+    #[serde(default)]
+    pub required_capabilities: Vec<String>,
+}
+
 /// What `stage-remote-install.ts` wrote to `identity.json`.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -29,6 +40,10 @@ pub struct InstallIdentity {
     pub deps_trees: std::collections::BTreeMap<String, String>,
     #[serde(default)]
     pub tree_hash_script: Option<String>,
+    /// WebSocket compatibility requirements used to verify whether an already-running remote
+    /// server (even from another app version) can be reused safely without restarting it.
+    #[serde(default)]
+    pub ws_protocol: Option<WsProtocolIdentity>,
     /// Version of the security-scanner pack this build ships; absent when it ships none.
     #[serde(default)]
     pub scanners_version: Option<String>,
@@ -343,12 +358,92 @@ fi
 if command -v tmux >/dev/null 2>&1; then tmux kill-session -t "$session" 2>/dev/null || true; fi
 rm -f "$run_dir/server.pid" "$run_dir/server.json""#;
 
-/// Reports node/tar availability, whether this version is installed, and any live server.
+fn ws_negotiate_query(id: &InstallIdentity) -> Result<String, String> {
+    let Some(ws) = id.ws_protocol.as_ref() else {
+        return Ok(String::new());
+    };
+    let encoded_build = id.version.replace('+', "%2B");
+    let mut parts = vec![
+        format!("x-saint-client-build={encoded_build}"),
+        format!("x-saint-protocol-epoch={}", ws.epoch),
+        format!("x-saint-protocol-min-revision={}", ws.min_revision),
+        format!("x-saint-protocol-max-revision={}", ws.max_revision),
+    ];
+    for cap in &ws.required_capabilities {
+        if !all(cap, |c| {
+            c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')
+        }) {
+            return Err(format!(
+                "Unsupported WebSocket capability in remote install identity: {cap}"
+            ));
+        }
+        parts.push(format!("x-saint-required-capability={cap}"));
+    }
+    Ok(parts.join("&"))
+}
+
+const LIFECYCLE_LOCK_FUNCTIONS: &str = r#"lifecycle_lock="$run_dir/.lifecycle.lock"
+clean_stale_lifecycle_lock() {
+  [ -d "$lifecycle_lock" ] || return 0
+  if [ -f "$lifecycle_lock/pid" ]; then
+    lpid=$(cat "$lifecycle_lock/pid" 2>/dev/null || true)
+    if [ -n "$lpid" ] && ! kill -0 "$lpid" 2>/dev/null; then
+      rm -f "$lifecycle_lock/pid" 2>/dev/null || true
+      rmdir "$lifecycle_lock" 2>/dev/null || true
+      return 0
+    fi
+  fi
+  if [ -n "$(find "$lifecycle_lock" -maxdepth 0 -mmin +3 2>/dev/null)" ]; then
+    rm -rf "$lifecycle_lock" 2>/dev/null || true
+  fi
+}
+wait_lifecycle_lock() {
+  waited=0
+  while [ -d "$lifecycle_lock" ] && [ "$waited" -lt 75 ]; do
+    clean_stale_lifecycle_lock
+    [ -d "$lifecycle_lock" ] || break
+    sleep 0.2
+    waited=$((waited + 1))
+  done
+}
+acquire_lifecycle_lock() {
+  mkdir -p "$run_dir"
+  waited=0
+  while ! mkdir "$lifecycle_lock" 2>/dev/null; do
+    clean_stale_lifecycle_lock
+    if [ "$waited" -ge 150 ]; then
+      echo "Timed out waiting for another Saint server operation to finish." >&2
+      return 1
+    fi
+    sleep 0.2
+    waited=$((waited + 1))
+  done
+  printf '%s\n' "$$" >"$lifecycle_lock/pid" 2>/dev/null || true
+  trap 'rm -f "$lifecycle_lock/pid" 2>/dev/null || true; rmdir "$lifecycle_lock" 2>/dev/null || true' EXIT
+}"#;
+
+/// Probes a live remote server over loopback HTTP (`/ws/negotiate` with `/health` fallback) and
+/// prints a JSON object describing its port, version, token, reachability, and WS compatibility.
+/// Retries briefly while the server PID is alive so a peer that just launched the server finishes
+/// booting instead of being misclassified as dead.
+const PROBE_RUNNING_SERVER_JS: &str = r#"const fs=require("fs");const [serverJsonPath,tokenPath,pidPath,negotiateQuery,retryMsRaw]=process.argv.slice(1);const retryMs=Number(retryMsRaw)||0;const pidAlive=()=>{try{const pid=Number(fs.readFileSync(pidPath,"utf8").trim());if(!Number.isInteger(pid)||pid<=0)return false;process.kill(pid,0);return true}catch{return false}};(async()=>{let info,token;try{info=JSON.parse(fs.readFileSync(serverJsonPath,"utf8"));token=fs.readFileSync(tokenPath,"utf8").trim()}catch{process.stdout.write("null");return}const port=Number(info&&info.port);const version=info&&typeof info.version==="string"?info.version:"";if(!Number.isInteger(port)||port<1||port>65535||!version||!token){process.stdout.write("null");return}const deadline=Date.now()+retryMs;let reachable=false,compatible=null,compatibilityAction=null,compatibilityMessage=null;while(true){try{if(negotiateQuery){const res=await fetch("http://127.0.0.1:"+port+"/ws/negotiate?"+negotiateQuery,{signal:AbortSignal.timeout(3000)});if(res.status===200){reachable=true;compatible=true;break}if(res.status===426){reachable=true;compatible=false;try{const body=await res.json();if(body&&typeof body.action==="string")compatibilityAction=body.action;if(body&&typeof body.message==="string")compatibilityMessage=body.message}catch{}break}if(res.status===404||res.status===501){const h=await fetch("http://127.0.0.1:"+port+"/health",{signal:AbortSignal.timeout(3000)});if(h.ok){reachable=true;compatible=null;break}}}else{const h=await fetch("http://127.0.0.1:"+port+"/health",{signal:AbortSignal.timeout(3000)});if(h.ok){reachable=true;compatible=null;break}}}catch{}if(Date.now()>=deadline||!pidAlive())break;await new Promise((r)=>setTimeout(r,400))}process.stdout.write(JSON.stringify({info:{port,version},token,reachable,compatible,compatibilityAction,compatibilityMessage}))})();"#;
+
+/// Evaluates a probed running server inside `start_script`'s lifecycle lock so concurrent starts
+/// from multiple desktops reuse a compatible server (or refuse to downgrade a newer one) instead
+/// of killing each other. Prints a `SAINT_REMOTE` JSON line (`started` or `incompatible`) when
+/// the script should exit without stopping the running server, or nothing to proceed with start.
+const START_GUARD_JS: &str = r#"const [raw,myVersion,allowReplaceRaw]=process.argv.slice(1);const allowReplace=allowReplaceRaw==="true";let s;try{s=JSON.parse(raw)}catch{process.exit(0)}if(!s||s.reachable!==true||!s.info||!s.token)process.exit(0);const split=(v)=>{const m=v.match(/^(.*)-([0-9a-f]{12})$/);const core=m?m[1]:v;const i=core.indexOf("-");const nums=(i>=0?core.slice(0,i):core).split(".").map((n)=>/^\d+$/.test(n)?Number(n):NaN);const pre=i>=0?core.slice(i+1).split("."):null;return[nums,pre]};const cmp=(a,b)=>{const[ln,lp]=split(a),[rn,rp]=split(b);for(let i=0;i<3;i++){const x=i<ln.length?ln[i]:0,y=i<rn.length?rn[i]:0;if(Number.isNaN(x)||Number.isNaN(y))return 0;if(x!==y)return x-y}if(!lp&&!rp)return 0;if(lp&&!rp)return-1;if(!lp&&rp)return 1;for(let i=0;i<Math.max(lp.length,rp.length);i++){if(i>=lp.length)return-1;if(i>=rp.length)return 1;const l=lp[i],r=rp[i];if(/^\d+$/.test(l)&&/^\d+$/.test(r)){const d=Number(l)-Number(r);if(d!==0)return d}else if(l!==r)return l<r?-1:1}return 0};const ver=String(s.info.version||"");const order=cmp(ver,myVersion);if(s.compatible===true||(s.compatible===null&&order===0)){process.stdout.write(JSON.stringify({kind:"started",port:s.info.port,token:s.token,version:ver,reused:true}));process.exit(0)}if(order>0||s.compatibilityAction==="update-client"||!allowReplace){process.stdout.write(JSON.stringify({kind:"incompatible",version:ver,action:s.compatibilityAction||null,message:s.compatibilityMessage||null}));process.exit(0)}"#;
+
+/// Reports node/tar availability, whether this version is installed, and any live server
+/// (including loopback reachability and `/ws/negotiate` compatibility).
 pub fn probe_script(t: &Target) -> Result<String, String> {
+    let negotiate_query = ws_negotiate_query(t.identity)?;
     Ok(format!(
         r#"{}
 {SERVER_ALIVE_FUNCTION}
+{LIFECYCLE_LOCK_FUNCTIONS}
 pick_install_dir
+wait_lifecycle_lock
 node_version=$(node --version 2>/dev/null || true)
 tar_ok=false
 if command -v tar >/dev/null 2>&1; then tar_ok=true; fi
@@ -361,11 +456,14 @@ scanners=false
 {scanners_check}
 server=null
 if server_alive && [ -f "$run_dir/server.json" ] && [ -f "$run_dir/token" ]; then
-  server="{{\"info\":$(cat "$run_dir/server.json"),\"token\":\"$(cat "$run_dir/token")\"}}"
+  server=$(node -e {probe_js} "$run_dir/server.json" "$run_dir/token" "$run_dir/server.pid" {negotiate_query} 5000 2>/dev/null || echo null)
+  [ -n "$server" ] || server=null
 fi
 report "{{\"kind\":\"probe\",\"node\":\"$node_version\",\"tar\":$tar_ok,\"installed\":$installed,\"deps\":$deps,\"platform\":\"$host_platform\",\"scanners\":$scanners,\"server\":$server}}"
 "#,
         preamble(t)?,
+        probe_js = quote_shell(PROBE_RUNNING_SERVER_JS),
+        negotiate_query = quote_shell(&negotiate_query),
         scanners_check = if t.identity.scanners_version.is_some() {
             r#"if [ -f "$scanner_root/.installed" ] && [ -d "$scanner_dir" ]; then scanners=true; fi"#
         } else {
@@ -520,13 +618,21 @@ report '{"kind":"installed"}'
     ))
 }
 
-/// Stops any server from this install folder, starts this version on a free loopback port in
-/// tmux (nohup without tmux), waits for /health and removes versions no server runs. The token
-/// lives in a 0600 file, never in a process argument list.
+#[cfg(test)]
 pub fn start_script(t: &Target, token: &str, dev_url: Option<&str>) -> Result<String, String> {
+    start_script_with_policy(t, token, dev_url, true)
+}
+
+pub fn start_script_with_policy(
+    t: &Target,
+    token: &str,
+    dev_url: Option<&str>,
+    allow_replace_older_incompatible: bool,
+) -> Result<String, String> {
     if !all(token, |c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
         return Err("Remote auth token must be URL-safe.".into());
     }
+    let negotiate_query = ws_negotiate_query(t.identity)?;
     let dev_url_flag = match dev_url {
         Some(url)
             if (url.starts_with("http://") || url.starts_with("https://"))
@@ -538,13 +644,28 @@ pub fn start_script(t: &Target, token: &str, dev_url: Option<&str>) -> Result<St
         }
         _ => String::new(),
     };
+    let allow_replace_str = if allow_replace_older_incompatible {
+        "true"
+    } else {
+        "false"
+    };
     Ok(format!(
         r#"{preamble}
 {SERVER_ALIVE_FUNCTION}
+{LIFECYCLE_LOCK_FUNCTIONS}
 pick_install_dir
-{STOP_SERVER_LINES}
 mkdir -p "$run_dir" "$root/home"
 chmod 700 "$root" "$run_dir"
+acquire_lifecycle_lock
+if server_alive && [ -f "$run_dir/server.json" ] && [ -f "$run_dir/token" ]; then
+  existing_server=$(node -e {probe_js} "$run_dir/server.json" "$run_dir/token" "$run_dir/server.pid" {negotiate_query} 5000 2>/dev/null || echo null)
+  guard_report=$(node -e {guard_js} "$existing_server" "$version" {allow_replace_str} 2>/dev/null || true)
+  if [ -n "$guard_report" ]; then
+    report "$guard_report"
+    exit 0
+  fi
+fi
+{STOP_SERVER_LINES}
 port=$(node -e 'const s=require("net").createServer();s.listen(0,"127.0.0.1",()=>{{process.stdout.write(String(s.address().port));s.close()}})')
 umask 077
 printf '%s' {token} >"$run_dir/token"
@@ -589,6 +710,7 @@ in_use() {{
 for other in "$store"/*; do
   [ -e "$other" ] || continue
   [ "$other" = "$install_dir" ] && continue
+  [ -n "$(find "$other" -maxdepth 0 -mmin -1440 2>/dev/null)" ] && continue
   in_use "$other" || rm -rf "$other"
 done
 for deps_dir in "$deps_store"/*; do
@@ -632,6 +754,9 @@ if [ "$root/versions" != "$store" ]; then rm -rf "$root/versions"; fi
 report "{{\"kind\":\"started\",\"port\":$port}}"
 "#,
         preamble = preamble(t)?,
+        probe_js = quote_shell(PROBE_RUNNING_SERVER_JS),
+        guard_js = quote_shell(START_GUARD_JS),
+        negotiate_query = quote_shell(&negotiate_query),
         token = quote_shell(token),
         auto_preexec_js = quote_shell(
             r#"const fs=require("fs"),path=require("path"),uid=typeof process.getuid==="function"?process.getuid():0;const root=process.argv[1],vdir=process.argv[2],ddir=process.argv[3];for(const p of [root,root+"/versions",root+"/deps"]){let st;try{st=fs.lstatSync(p)}catch{process.exit(1)}if(st.isSymbolicLink()||!st.isDirectory())process.exit(1);if(st.uid!==0&&st.uid!==uid)process.exit(1);const w=(st.mode&0o022)!==0;if(w&&!(st.uid===0&&(st.mode&0o1000)!==0))process.exit(1)}const stack=[vdir,ddir];while(stack.length){const p=stack.pop();let st;try{st=fs.lstatSync(p)}catch{process.exit(1)}if(st.uid!==0&&st.uid!==uid)process.exit(1);if(!st.isSymbolicLink()&&(st.mode&0o022)!==0)process.exit(1);if(st.isDirectory()){for(const e of fs.readdirSync(p))stack.push(path.join(p,e))}}process.exit(0)"#
@@ -658,7 +783,7 @@ done"#
 /// Stops the server from this install folder; installed files and data stay.
 pub fn stop_script(t: &Target) -> Result<String, String> {
     Ok(format!(
-        "{}\n{SERVER_ALIVE_FUNCTION}\n{STOP_SERVER_LINES}\nreport '{{\"kind\":\"stopped\"}}'\n",
+        "{}\n{SERVER_ALIVE_FUNCTION}\n{LIFECYCLE_LOCK_FUNCTIONS}\nif [ -d \"$run_dir\" ]; then acquire_lifecycle_lock; fi\n{STOP_SERVER_LINES}\nreport '{{\"kind\":\"stopped\"}}'\n",
         preamble(t)?
     ))
 }
@@ -689,6 +814,25 @@ pub struct ProbeServer {
     pub port: u16,
     pub version: String,
     pub token: String,
+    pub reachable: Option<bool>,
+    pub compatible: Option<bool>,
+    pub compatibility_action: Option<String>,
+    pub compatibility_message: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StartOutcome {
+    Started {
+        port: u16,
+        token: Option<String>,
+        version: Option<String>,
+        reused: bool,
+    },
+    Incompatible {
+        version: String,
+        action: Option<String>,
+        message: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -716,6 +860,18 @@ pub fn parse_probe(stdout: &str) -> Option<ProbeReport> {
                 .as_str()
                 .filter(|t| !t.is_empty())?
                 .to_string(),
+            reachable: s.get("reachable").and_then(|v| v.as_bool()),
+            compatible: s.get("compatible").and_then(|v| v.as_bool()),
+            compatibility_action: s
+                .get("compatibilityAction")
+                .and_then(|v| v.as_str())
+                .filter(|v| !v.is_empty())
+                .map(str::to_string),
+            compatibility_message: s
+                .get("compatibilityMessage")
+                .and_then(|v| v.as_str())
+                .filter(|v| !v.is_empty())
+                .map(str::to_string),
         })
     })();
     Some(ProbeReport {
@@ -737,8 +893,58 @@ pub fn parse_probe(stdout: &str) -> Option<ProbeReport> {
     })
 }
 
+pub fn parse_start_outcome(stdout: &str) -> Option<StartOutcome> {
+    if let Some(started) = find_report(stdout, "started") {
+        let port = as_port(started.get("port"))?;
+        let token = started
+            .get("token")
+            .and_then(|v| v.as_str())
+            .filter(|v| !v.is_empty())
+            .map(str::to_string);
+        let version = started
+            .get("version")
+            .and_then(|v| v.as_str())
+            .filter(|v| !v.is_empty())
+            .map(str::to_string);
+        let reused = started.get("reused").and_then(|v| v.as_bool()) == Some(true);
+        return Some(StartOutcome::Started {
+            port,
+            token,
+            version,
+            reused,
+        });
+    }
+    if let Some(incompatible) = find_report(stdout, "incompatible") {
+        let version = incompatible
+            .get("version")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let action = incompatible
+            .get("action")
+            .and_then(|v| v.as_str())
+            .filter(|v| !v.is_empty())
+            .map(str::to_string);
+        let message = incompatible
+            .get("message")
+            .and_then(|v| v.as_str())
+            .filter(|v| !v.is_empty())
+            .map(str::to_string);
+        return Some(StartOutcome::Incompatible {
+            version,
+            action,
+            message,
+        });
+    }
+    None
+}
+
+#[cfg(test)]
 pub fn parse_started_port(stdout: &str) -> Option<u16> {
-    as_port(find_report(stdout, "started")?.get("port"))
+    match parse_start_outcome(stdout)? {
+        StartOutcome::Started { port, .. } => Some(port),
+        StartOutcome::Incompatible { .. } => None,
+    }
 }
 
 pub fn has_report(stdout: &str, kind: &str) -> bool {
@@ -819,6 +1025,15 @@ mod tests {
             bundle_tree: None,
             deps_trees: Default::default(),
             tree_hash_script: Some("process.exit(0)".into()),
+            ws_protocol: Some(WsProtocolIdentity {
+                epoch: 1,
+                min_revision: 3,
+                max_revision: 3,
+                required_capabilities: vec![
+                    "orchestration.cursor-safe-streams".into(),
+                    "rpc.typed-errors".into(),
+                ],
+            }),
             scanners_version: Some("0123456789ab".into()),
         }
     }
@@ -861,6 +1076,7 @@ mod tests {
             bundle_tree: Some("c".repeat(64)),
             deps_trees,
             tree_hash_script: Some("process.exit(0)".into()),
+            ws_protocol: None,
             scanners_version: Some("0123456789ab".into()),
         };
         let t = Target {
@@ -1008,6 +1224,286 @@ mod tests {
             "server_alive must detect dist/index.mjs beyond column 80: {}",
             String::from_utf8_lossy(&out.stderr)
         );
+    }
+
+    #[test]
+    fn parses_probe_compatibility_and_start_outcomes() {
+        let compat_probe = concat!(
+            "SAINT_REMOTE {\"kind\":\"probe\",\"node\":\"v24.0.0\",\"tar\":true,",
+            "\"installed\":false,\"deps\":true,\"platform\":\"linux-x64\",\"scanners\":false,",
+            "\"server\":{\"info\":{\"port\":38441,\"version\":\"1.3.8-82a066dffbe4\"},",
+            "\"token\":\"tok-existing\",\"reachable\":true,\"compatible\":true,",
+            "\"compatibilityAction\":null,\"compatibilityMessage\":null}}\n"
+        );
+        let parsed = parse_probe(compat_probe).unwrap();
+        let server = parsed.server.unwrap();
+        assert_eq!(server.port, 38441);
+        assert_eq!(server.version, "1.3.8-82a066dffbe4");
+        assert_eq!(server.token, "tok-existing");
+        assert_eq!(server.reachable, Some(true));
+        assert_eq!(server.compatible, Some(true));
+        assert_eq!(server.compatibility_action, None);
+
+        let incompat_probe = concat!(
+            "SAINT_REMOTE {\"kind\":\"probe\",\"node\":\"v24.0.0\",\"tar\":true,",
+            "\"installed\":true,\"deps\":true,\"server\":{\"info\":{\"port\":39000,",
+            "\"version\":\"1.4.0-abcdef012345\"},\"token\":\"tok-new\",\"reachable\":true,",
+            "\"compatible\":false,\"compatibilityAction\":\"update-client\",",
+            "\"compatibilityMessage\":\"Protocol mismatch.\"}}\n"
+        );
+        let incompat = parse_probe(incompat_probe).unwrap().server.unwrap();
+        assert_eq!(incompat.compatible, Some(false));
+        assert_eq!(incompat.compatibility_action.as_deref(), Some("update-client"));
+        assert_eq!(incompat.compatibility_message.as_deref(), Some("Protocol mismatch."));
+
+        assert_eq!(
+            parse_start_outcome(
+                "SAINT_REMOTE {\"kind\":\"started\",\"port\":38441,\"token\":\"tok-existing\",\"version\":\"1.3.8-82a066dffbe4\",\"reused\":true}\n"
+            ),
+            Some(StartOutcome::Started {
+                port: 38441,
+                token: Some("tok-existing".into()),
+                version: Some("1.3.8-82a066dffbe4".into()),
+                reused: true,
+            })
+        );
+        assert_eq!(
+            parse_start_outcome(
+                "SAINT_REMOTE {\"kind\":\"incompatible\",\"version\":\"1.4.0-abcdef012345\",\"action\":\"update-client\",\"message\":\"Epoch mismatch\"}\n"
+            ),
+            Some(StartOutcome::Incompatible {
+                version: "1.4.0-abcdef012345".into(),
+                action: Some("update-client".into()),
+                message: Some("Epoch mismatch".into()),
+            })
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_and_start_guard_reuse_compatible_server_and_never_kill_newer_incompatible_server() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::process::{Command, Stdio};
+
+        // Skip gracefully on hosts without a Node 22+ binary on PATH.
+        let node_ok = Command::new("node")
+            .arg("--version")
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .is_some_and(|v| is_node_supported(Some(&v)));
+        if !node_ok {
+            return;
+        }
+
+        // Helper: spin up a minimal loopback HTTP responder returning `status` and `body` for `/ws/negotiate`.
+        let spawn_stub_http = |status: &'static str, body: &'static str| {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let stop_flag = std::sync::Arc::clone(&stop);
+            listener.set_nonblocking(true).unwrap();
+            let handle = std::thread::spawn(move || {
+                while !stop_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let mut buf = [0u8; 2048];
+                            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(1)));
+                            let _ = stream.read(&mut buf);
+                            let resp = format!(
+                                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            (port, stop, handle)
+        };
+
+        let home = std::env::temp_dir().join(format!(
+            "saint-compat-guard-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let run_dir = home.join(".saint-remote/run");
+        std::fs::create_dir_all(&run_dir).unwrap();
+
+        // Spawn a dummy process whose argv includes `dist/index.mjs` so `server_alive` returns true.
+        let mut fake_server = Command::new("sh")
+            .args([
+                "-c",
+                "sleep 30",
+                "node",
+                "/tmp/fake/.saint-remote/versions/1.3.8-82a066dffbe4/dist/index.mjs",
+            ])
+            .spawn()
+            .unwrap();
+        std::fs::write(run_dir.join("server.pid"), format!("{}\n", fake_server.id())).unwrap();
+        std::fs::write(run_dir.join("token"), "existing-server-token").unwrap();
+
+        let id_139 = InstallIdentity {
+            version: "1.3.9-a71451ad3b8d".into(),
+            deps_hash: "7947d66a8643".into(),
+            bundle_tree: None,
+            deps_trees: Default::default(),
+            tree_hash_script: Some("process.exit(0)".into()),
+            ws_protocol: Some(WsProtocolIdentity {
+                epoch: 1,
+                min_revision: 3,
+                max_revision: 3,
+                required_capabilities: vec!["orchestration.cursor-safe-streams".into()],
+            }),
+            scanners_version: None,
+        };
+        let target = Target {
+            remote_root: ".saint-remote",
+            store_root: ".saint-remote",
+            identity: &id_139,
+        };
+
+        let run_sh = |script: String| {
+            let mut child = Command::new("sh")
+                .arg("-s")
+                .env("HOME", &home)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child.stdin.as_mut().unwrap().write_all(script.as_bytes()).unwrap();
+            drop(child.stdin.take());
+            child.wait_with_output().unwrap()
+        };
+
+        // 1. Compatible older server (1.3.8 answering 200 on /ws/negotiate):
+        //    both probe_script AND start_script_with_policy must reuse it without killing it.
+        let (compat_port, stop1, h1) = spawn_stub_http(
+            "200 OK",
+            r#"{"protocolEpoch":1,"negotiatedRevision":3,"serverBuild":"1.3.8","serverInstanceId":"s1","capabilities":["orchestration.cursor-safe-streams"]}"#,
+        );
+        std::fs::write(
+            run_dir.join("server.json"),
+            format!("{{\"port\":{compat_port},\"version\":\"1.3.8-82a066dffbe4\"}}"),
+        )
+        .unwrap();
+
+        let probe_out = run_sh(probe_script(&target).unwrap());
+        assert!(probe_out.status.success(), "{}", String::from_utf8_lossy(&probe_out.stderr));
+        let probed = parse_probe(&String::from_utf8_lossy(&probe_out.stdout))
+            .unwrap()
+            .server
+            .unwrap();
+        assert_eq!(probed.port, compat_port);
+        assert_eq!(probed.reachable, Some(true));
+        assert_eq!(probed.compatible, Some(true));
+
+        let start_out = run_sh(
+            start_script_with_policy(&target, "brand-new-token", None, true).unwrap(),
+        );
+        assert!(start_out.status.success(), "{}", String::from_utf8_lossy(&start_out.stderr));
+        assert_eq!(
+            parse_start_outcome(&String::from_utf8_lossy(&start_out.stdout)),
+            Some(StartOutcome::Started {
+                port: compat_port,
+                token: Some("existing-server-token".into()),
+                version: Some("1.3.8-82a066dffbe4".into()),
+                reused: true,
+            })
+        );
+        // The existing process and token must be untouched.
+        assert!(fake_server.try_wait().unwrap().is_none(), "compatible server must not be killed");
+        assert_eq!(std::fs::read_to_string(run_dir.join("token")).unwrap(), "existing-server-token");
+        assert!(!run_dir.join(".lifecycle.lock").exists(), "lifecycle lock must be released");
+        stop1.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = h1.join();
+
+        // 2. Newer incompatible server (1.4.0 answering 426 update-client):
+        //    start_script_with_policy must refuse without killing even when allow_replace=true.
+        let (incompat_port, stop2, h2) = spawn_stub_http(
+            "426 Upgrade Required",
+            r#"{"code":"WS_PROTOCOL_INCOMPATIBLE","action":"update-client","message":"Epoch 2 required"}"#,
+        );
+        std::fs::write(
+            run_dir.join("server.json"),
+            format!("{{\"port\":{incompat_port},\"version\":\"1.4.0-fedcba987654\"}}"),
+        )
+        .unwrap();
+
+        let start_out2 = run_sh(
+            start_script_with_policy(&target, "brand-new-token-2", None, true).unwrap(),
+        );
+        assert!(start_out2.status.success(), "{}", String::from_utf8_lossy(&start_out2.stderr));
+        assert_eq!(
+            parse_start_outcome(&String::from_utf8_lossy(&start_out2.stdout)),
+            Some(StartOutcome::Incompatible {
+                version: "1.4.0-fedcba987654".into(),
+                action: Some("update-client".into()),
+                message: Some("Epoch 2 required".into()),
+            })
+        );
+        assert!(fake_server.try_wait().unwrap().is_none(), "newer incompatible server must not be killed");
+        assert!(!run_dir.join(".lifecycle.lock").exists(), "lifecycle lock must be released");
+        stop2.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = h2.join();
+
+        let _ = fake_server.kill();
+        let _ = fake_server.wait();
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_waits_for_active_lifecycle_lock_and_cleans_stale_dead_pid_lock() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        let home = std::env::temp_dir().join(format!(
+            "saint-lock-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let run_dir = home.join(".saint-remote/run");
+        let lock_dir = run_dir.join(".lifecycle.lock");
+        std::fs::create_dir_all(&lock_dir).unwrap();
+        // Record a dead PID (spawn + reap a quick `true` process) to verify immediate stale cleanup.
+        let mut short = Command::new("sh").args(["-c", "exit 0"]).spawn().unwrap();
+        let dead_pid = short.id();
+        let _ = short.wait();
+        std::fs::write(lock_dir.join("pid"), format!("{dead_pid}\n")).unwrap();
+
+        let id = identity();
+        let t = Target {
+            remote_root: ".saint-remote",
+            store_root: ".saint-remote",
+            identity: &id,
+        };
+        let script = probe_script(&t).unwrap();
+        let mut child = Command::new("sh")
+            .arg("-s")
+            .env("HOME", &home)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(script.as_bytes())
+            .unwrap();
+        drop(child.stdin.take());
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(parse_probe(&String::from_utf8_lossy(&out.stdout)).is_some());
+        assert!(!lock_dir.exists(), "stale dead-PID lock must be cleaned by probe");
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     /// Runs probe → upload → install → start → stop against this machine with a scratch `$HOME`

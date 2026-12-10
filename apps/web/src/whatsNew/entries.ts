@@ -22,6 +22,30 @@ import type { WhatsNewEntry } from "./logic";
 
 export const WHATS_NEW_ENTRIES: readonly WhatsNewEntry[] = [
   {
+    version: "1.3.10",
+    date: "Dec 10",
+    features: [
+      {
+        id: "stable-thread-order-local-and-remote",
+        title: "Stable thread ordering across local & remote",
+        description:
+          "Threads now stay in stable creation order by default across both local and remote sidebars and Activity rows, so multiple concurrent runs no longer jump to the top on every update or completion.",
+      },
+      {
+        id: "remote-ssh-multi-version-reuse",
+        title: "No more remote session drops across Saint versions",
+        description:
+          "Multiple Saint desktop builds connected to the same SSH host now negotiate protocol compatibility and share the running remote server behind a lifecycle lock instead of restarting it mid-turn.",
+      },
+      {
+        id: "remote-image-preview-client-scope",
+        title: "Fixed remote image preview permissions",
+        description:
+          "Opening PNG and media previews on client-scoped remote hosts now ignores soft-deleted workspace records and verifies your project access properly instead of returning HTTP 403.",
+      },
+    ],
+  },
+  {
     version: "1.3.9",
     date: "Dec 10",
     features: [

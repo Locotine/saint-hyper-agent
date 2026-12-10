@@ -1,7 +1,9 @@
 // FILE: remoteHostCatalog.ts
 // Purpose: Pure view model of one remote host's projects and threads for the sidebar.
 // Layer: Sidebar support (read-only mirror of a host's shell snapshot)
-// Exports: buildRemoteCatalogProjects, remoteHostSidebarStatus, REMOTE_CATALOG_THREAD_LIMIT
+// Exports: buildRemoteCatalogProjects, buildRemoteCatalogFromState,
+//          buildRemoteActivityThreadsFromState, remoteHostSidebarStatus,
+//          REMOTE_CATALOG_THREAD_LIMIT
 
 import type {
   DesktopRemoteSshHostState,
@@ -10,10 +12,16 @@ import type {
 } from "@saint/contracts";
 import { sshHostId, type HostId } from "@saint/shared/hostId";
 
-import { groupNestedThreads } from "./nestedThreads";
-
+import {
+  DEFAULT_SIDEBAR_THREAD_ATTENTION_FIRST,
+  DEFAULT_SIDEBAR_THREAD_SORT_ORDER,
+  type SidebarThreadSortOrder,
+} from "../appSettings";
+import { sortThreadsForSidebar, type SidebarThreadSortInput } from "../components/Sidebar.logic";
 import { isRemoteHostBusy, remoteHostRows } from "../components/settings/remoteHostsSettingsModel";
 import type { AppState } from "../storeState";
+import type { Thread } from "../types";
+import { groupNestedThreads } from "./nestedThreads";
 
 /** Threads listed per project before the sidebar shows a count instead. */
 export const REMOTE_CATALOG_THREAD_LIMIT = 8;
@@ -24,6 +32,7 @@ export interface RemoteCatalogThread {
   readonly id: string;
   readonly title: string;
   readonly state: RemoteCatalogThreadState;
+  readonly createdAt: string;
   readonly updatedAt: string;
   /** Its subagent sessions (and theirs), oldest first; they list under it, not on their own. */
   readonly children: readonly RemoteCatalogThread[];
@@ -38,6 +47,11 @@ export interface RemoteCatalogProject {
   readonly threads: readonly RemoteCatalogThread[];
   /** Threads beyond `REMOTE_CATALOG_THREAD_LIMIT`. */
   readonly hiddenThreadCount: number;
+}
+
+export interface RemoteCatalogSortOptions {
+  readonly sortOrder?: SidebarThreadSortOrder | undefined;
+  readonly attentionFirst?: boolean | undefined;
 }
 
 /** The few fields a catalog row needs; a shell snapshot and a host store both supply them. */
@@ -57,7 +71,19 @@ interface CatalogThreadInput {
   readonly archivedAt?: string | null | undefined;
   readonly parentThreadId?: string | null | undefined;
   readonly createdAt?: string | undefined;
-  readonly session?: { readonly status?: string } | null | undefined;
+  readonly latestUserMessageAt?: string | null | undefined;
+  readonly snoozeReminderAt?: string | null | undefined;
+  readonly latestTurn?: SidebarThreadSortInput["latestTurn"] | undefined;
+  readonly lastVisitedAt?: string | undefined;
+  readonly hasLiveTailWork?: boolean | undefined;
+  readonly session?:
+    | {
+        readonly status?: string;
+        readonly orchestrationStatus?: string;
+        readonly activeTurnId?: string | null | undefined;
+      }
+    | null
+    | undefined;
   readonly hasPendingApprovals?: boolean | undefined;
   readonly hasPendingUserInput?: boolean | undefined;
 }
@@ -65,43 +91,106 @@ interface CatalogThreadInput {
 export function threadState(thread: CatalogThreadInput): RemoteCatalogThreadState {
   if (thread.hasPendingApprovals || thread.hasPendingUserInput) return "attention";
   const status = thread.session?.status;
-  return status === "running" || status === "starting" ? "running" : "idle";
+  return status === "running" || status === "starting" || status === "connecting"
+    ? "running"
+    : "idle";
+}
+
+function toSidebarSortSession(
+  session: CatalogThreadInput["session"],
+): Thread["session"] | undefined {
+  if (!session) return null;
+  const rawStatus = session.status;
+  const status =
+    rawStatus === "starting" || rawStatus === "connecting"
+      ? "connecting"
+      : rawStatus === "running"
+        ? "running"
+        : rawStatus === "ready"
+          ? "ready"
+          : rawStatus === "error"
+            ? "error"
+            : rawStatus === "stopped" || rawStatus === "closed"
+              ? "closed"
+              : "disconnected";
+  const orchestrationStatus =
+    session.orchestrationStatus ??
+    (rawStatus === "connecting" ? "starting" : (rawStatus ?? "idle"));
+  return {
+    status,
+    orchestrationStatus,
+    activeTurnId: session.activeTurnId ?? undefined,
+  } as Thread["session"];
+}
+
+function toSidebarSortInput(thread: CatalogThreadInput): {
+  readonly id: string;
+  readonly source: CatalogThreadInput;
+} & SidebarThreadSortInput {
+  return {
+    id: thread.id,
+    source: thread,
+    createdAt: thread.createdAt ?? thread.updatedAt ?? "",
+    updatedAt: thread.updatedAt,
+    latestUserMessageAt: thread.latestUserMessageAt,
+    snoozeReminderAt: thread.snoozeReminderAt,
+    latestTurn: thread.latestTurn,
+    lastVisitedAt: thread.lastVisitedAt,
+    hasLiveTailWork: thread.hasLiveTailWork,
+    session: toSidebarSortSession(thread.session),
+  };
+}
+
+function toCatalogThreadEntry(
+  thread: CatalogThreadInput,
+  nestedByParent?: ReadonlyMap<string, readonly CatalogThreadInput[]>,
+): RemoteCatalogThread {
+  return {
+    id: thread.id,
+    title: thread.title,
+    state: threadState(thread),
+    createdAt: thread.createdAt ?? thread.updatedAt ?? "",
+    updatedAt: thread.updatedAt ?? "",
+    children: nestedByParent
+      ? (nestedByParent.get(thread.id) ?? []).map((child) =>
+          toCatalogThreadEntry(child, nestedByParent),
+        )
+      : [],
+  };
 }
 
 function buildCatalog(
   allProjects: readonly CatalogProjectInput[],
   allThreads: readonly CatalogThreadInput[],
+  options?: RemoteCatalogSortOptions,
 ): RemoteCatalogProject[] {
+  const sortOrder = options?.sortOrder ?? DEFAULT_SIDEBAR_THREAD_SORT_ORDER;
+  const attentionFirst = options?.attentionFirst ?? DEFAULT_SIDEBAR_THREAD_ATTENTION_FIRST;
   const live = allThreads.filter((thread) => !thread.archivedAt);
   const nestedByParent = groupNestedThreads(live);
-  const toEntry = (thread: CatalogThreadInput): RemoteCatalogThread => ({
-    id: thread.id,
-    title: thread.title,
-    state: threadState(thread),
-    updatedAt: thread.updatedAt ?? "",
-    children: (nestedByParent.get(thread.id) ?? []).map(toEntry),
-  });
-  const threadsByProject = new Map<string, RemoteCatalogThread[]>();
+  const threadsByProject = new Map<string, CatalogThreadInput[]>();
   for (const thread of live) {
     if (thread.parentThreadId) continue;
     const list = threadsByProject.get(thread.projectId);
-    if (list) list.push(toEntry(thread));
-    else threadsByProject.set(thread.projectId, [toEntry(thread)]);
+    if (list) list.push(thread);
+    else threadsByProject.set(thread.projectId, [thread]);
   }
   return (
     allProjects
       .filter((project) => project.kind === "project")
       .map((project) => {
-        const threads = (threadsByProject.get(project.id) ?? []).toSorted((a, b) =>
-          b.updatedAt.localeCompare(a.updatedAt),
-        );
+        const sortedThreads = sortThreadsForSidebar(
+          (threadsByProject.get(project.id) ?? []).map(toSidebarSortInput),
+          sortOrder,
+          { attentionFirst },
+        ).map((entry) => toCatalogThreadEntry(entry.source, nestedByParent));
         return {
           id: project.id,
           title: project.title,
           workspaceRoot: project.workspaceRoot,
           isPinned: project.isPinned === true,
-          threads: threads.slice(0, REMOTE_CATALOG_THREAD_LIMIT),
-          hiddenThreadCount: Math.max(0, threads.length - REMOTE_CATALOG_THREAD_LIMIT),
+          threads: sortedThreads.slice(0, REMOTE_CATALOG_THREAD_LIMIT),
+          hiddenThreadCount: Math.max(0, sortedThreads.length - REMOTE_CATALOG_THREAD_LIMIT),
         };
       })
       // Pinned projects first, like this computer's list.
@@ -111,10 +200,12 @@ function buildCatalog(
 
 /**
  * Standard projects of a host with their live (not archived, not sub-agent)
- * threads, newest first. Chats, studios and groups stay on the host's own UI.
+ * threads, ordered with the same sidebar thread sort rules as local projects.
+ * Chats, studios and groups stay on the host's own UI.
  */
 export function buildRemoteCatalogProjects(
   snapshot: OrchestrationShellSnapshot,
+  options?: RemoteCatalogSortOptions,
 ): RemoteCatalogProject[] {
   return buildCatalog(
     snapshot.projects.map((project) => ({
@@ -125,12 +216,14 @@ export function buildRemoteCatalogProjects(
       isPinned: project.isPinned,
     })),
     snapshot.threads,
+    options,
   );
 }
 
 /** The same catalog read from a host's store, which a shell stream keeps current. */
 export function buildRemoteCatalogFromState(
   state: Pick<AppState, "projects" | "sidebarThreadSummaryById">,
+  options?: RemoteCatalogSortOptions,
 ): RemoteCatalogProject[] {
   return buildCatalog(
     state.projects.map((project) => ({
@@ -141,6 +234,31 @@ export function buildRemoteCatalogFromState(
       isPinned: project.isPinned,
     })),
     Object.values(state.sidebarThreadSummaryById),
+    options,
+  );
+}
+
+/**
+ * A host's running and attention-needing threads (including subagent sessions),
+ * across all standard projects and beyond the per-project preview limit, in
+ * stable creation-time order so active rows never jump while emitting updates.
+ */
+export function buildRemoteActivityThreadsFromState(
+  state: Pick<AppState, "projects" | "sidebarThreadSummaryById">,
+): RemoteCatalogThread[] {
+  const standardProjectIds = new Set(
+    state.projects.filter((project) => project.kind === "project").map((project) => project.id),
+  );
+  const active = Object.values(state.sidebarThreadSummaryById)
+    .filter(
+      (thread) =>
+        !thread.archivedAt &&
+        standardProjectIds.has(thread.projectId) &&
+        threadState(thread) !== "idle",
+    )
+    .map(toSidebarSortInput);
+  return sortThreadsForSidebar(active, "created_at", { attentionFirst: false }).map((entry) =>
+    toCatalogThreadEntry(entry.source),
   );
 }
 

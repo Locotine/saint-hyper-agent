@@ -16,9 +16,11 @@ import {
   clientMayUsePathAsync,
   clientRoots,
   guardClientPaths,
+  isOwnedByAnotherClientAsync,
   isPathWithin,
   isPathWithinRoots,
   isRealPathWithin,
+  otherClientsRoots,
 } from "./clientPathAccess.ts";
 import { createLocalPreviewGrant } from "./localImageFiles.ts";
 
@@ -116,6 +118,77 @@ describe("clientPathAccess", () => {
       ],
     } as never;
     expect(clientRoots(readModel, "alice-00000001")).toEqual(["/mine", "/mine-extra", "/wt/mine"]);
+  });
+
+  it("ignores soft-deleted projects and threads in both own and other-client root sets", async () => {
+    const readModel = {
+      projects: [
+        {
+          id: "p-alice-active",
+          workspaceRoot: "/projects/alice/app",
+          additionalFolders: [],
+          ownerClientId: "alice-00000001",
+          deletedAt: null,
+        },
+        {
+          id: "p-alice-deleted",
+          workspaceRoot: "/home/shared",
+          additionalFolders: [],
+          ownerClientId: "alice-00000001",
+          deletedAt: "2026-12-01T01:07:11.827Z",
+        },
+        {
+          id: "p-admin-deleted-parent",
+          workspaceRoot: "/projects",
+          additionalFolders: [],
+          ownerClientId: "admin-60d167ed",
+          deletedAt: "2026-12-02T09:19:50.177Z",
+        },
+        {
+          id: "p-bob-active",
+          workspaceRoot: "/projects/bob/app",
+          additionalFolders: [],
+          ownerClientId: "bob-00000002",
+          deletedAt: null,
+        },
+      ],
+      threads: [
+        {
+          projectId: "p-alice-active",
+          worktreePath: "/wt/alice-deleted",
+          workingDirectory: null,
+          associatedWorktreePath: null,
+          deletedAt: "2026-12-03T00:00:00.000Z",
+        },
+        {
+          projectId: "p-bob-active",
+          worktreePath: "/wt/bob-deleted",
+          workingDirectory: null,
+          associatedWorktreePath: null,
+          deletedAt: "2026-12-03T00:00:00.000Z",
+        },
+      ],
+    } as never;
+
+    expect(clientRoots(readModel, "alice-00000001")).toEqual(["/projects/alice/app"]);
+    expect(otherClientsRoots(readModel, "alice-00000001")).toEqual(["/projects/bob/app"]);
+    expect(
+      await isOwnedByAnotherClientAsync(
+        readModel,
+        "alice-00000001",
+        "/projects/alice/app/src/assets/hero.png",
+      ),
+    ).toBe(false);
+    expect(
+      await isOwnedByAnotherClientAsync(
+        readModel,
+        "alice-00000001",
+        "/projects/bob/app/secret.png",
+      ),
+    ).toBe(true);
+    expect(
+      await clientMayUsePathAsync(readModel, "alice-00000001", "/wt", "/home/shared/other.txt"),
+    ).toBe(false);
   });
 
   it("allows a fresh worktree nobody claimed, never another client's", () => {

@@ -265,6 +265,8 @@ function createLanRelayRemoteSshBridge(): RemoteSshBridge {
     },
     connect: (host: DesktopRemoteSshSavedHost) =>
       postJson<DesktopRemoteSshHostState>("/api/remote-ssh/connect", host),
+    reconnect: (host: DesktopRemoteSshSavedHost) =>
+      postJson<DesktopRemoteSshHostState>("/api/remote-ssh/reconnect", host),
     disconnect: async (host: string) => {
       await postJson<Record<string, never>>("/api/remote-ssh/disconnect", { host });
     },

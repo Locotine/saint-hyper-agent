@@ -8,6 +8,7 @@ import "./index.css";
 import { appHistory } from "./appNavigation";
 import {
   enableArchiveConfirmationOnce,
+  preferStableThreadOrderOnce,
   revealHubsRailItemOnce,
   showAllRailUsageAccountsOnce,
 } from "./appSettings";
@@ -25,6 +26,7 @@ if (import.meta.hot) import.meta.hot.dispose(() => disposeRendererDiagnostics?.(
 revealHubsRailItemOnce();
 enableArchiveConfirmationOnce();
 showAllRailUsageAccountsOnce();
+preferStableThreadOrderOnce();
 
 const router = getRouter(appHistory);
 const rootElement = document.getElementById("root") as HTMLElement;

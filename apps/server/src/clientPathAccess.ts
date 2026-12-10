@@ -97,7 +97,7 @@ export function isPathWithinRoots(roots: Iterable<string>, candidate: string): b
   return false;
 }
 
-/** Project folders and thread worktrees owned by `scope`. */
+/** Project folders and thread worktrees owned by `scope` (excluding soft-deleted entries). */
 export function clientRoots(
   readModel: Pick<OrchestrationReadModel, "projects" | "threads">,
   scope: Exclude<ClientScope, null>,
@@ -105,11 +105,13 @@ export function clientRoots(
   const roots: string[] = [];
   const ownedProjects = new Set<string>();
   for (const project of readModel.projects) {
+    if (project.deletedAt != null) continue;
     if ((project.ownerClientId ?? null) !== scope) continue;
     ownedProjects.add(project.id);
     roots.push(project.workspaceRoot, ...(project.additionalFolders ?? []));
   }
   for (const thread of readModel.threads) {
+    if (thread.deletedAt != null) continue;
     if (!ownedProjects.has(thread.projectId)) continue;
     for (const path of [
       thread.worktreePath,
@@ -140,10 +142,12 @@ function isUnclaimedWorktree(
       return false;
     }
   }
-  return !readModel.threads.some((thread) =>
-    [thread.worktreePath, thread.workingDirectory, thread.associatedWorktreePath].some(
-      (path) => path && (isPathWithin(path, candidate) || isPathWithin(candidate, path)),
-    ),
+  return !readModel.threads.some(
+    (thread) =>
+      thread.deletedAt == null &&
+      [thread.worktreePath, thread.workingDirectory, thread.associatedWorktreePath].some(
+        (path) => path && (isPathWithin(path, candidate) || isPathWithin(candidate, path)),
+      ),
   );
 }
 
@@ -180,6 +184,7 @@ export async function clientMayUsePathAsync(
     }
   }
   for (const thread of readModel.threads) {
+    if (thread.deletedAt != null) continue;
     for (const path of [
       thread.worktreePath,
       thread.workingDirectory,
@@ -198,7 +203,7 @@ export async function clientMayUsePathAsync(
   return true;
 }
 
-/** Project folders and thread worktrees owned by clients other than `scope`. */
+/** Active project folders and thread worktrees owned by clients other than `scope`. */
 export function otherClientsRoots(
   readModel: Pick<OrchestrationReadModel, "projects" | "threads">,
   scope: Exclude<ClientScope, null>,
@@ -206,12 +211,14 @@ export function otherClientsRoots(
   const roots: string[] = [];
   const otherProjects = new Set<string>();
   for (const project of readModel.projects) {
+    if (project.deletedAt != null) continue;
     const owner = project.ownerClientId ?? null;
     if (owner === null || owner === scope) continue;
     otherProjects.add(project.id);
     roots.push(project.workspaceRoot, ...(project.additionalFolders ?? []));
   }
   for (const thread of readModel.threads) {
+    if (thread.deletedAt != null) continue;
     if (!otherProjects.has(thread.projectId)) continue;
     for (const path of [
       thread.worktreePath,
@@ -294,6 +301,7 @@ export async function clientMayCreatePreviewGrantAsync(
   // Monorepo subfolder projects may preview files (e.g. screenshots or docs) at their own git root.
   const ownedGitRoots = new Set<string>();
   for (const project of readModel.projects) {
+    if (project.deletedAt != null) continue;
     if ((project.ownerClientId ?? null) !== scope) continue;
     const gitRoot = await findGitRoot(project.workspaceRoot);
     if (gitRoot) ownedGitRoots.add(gitRoot);

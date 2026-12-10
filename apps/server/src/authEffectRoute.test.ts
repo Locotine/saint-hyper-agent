@@ -37,10 +37,12 @@ import {
   ProjectAgentRepository,
   type ProjectAgentRepositoryShape,
 } from "./persistence/Services/ProjectAgentRepository";
+import { LOCAL_IMAGE_ROUTE_PATH } from "@saint/shared/localPreviewFiles";
 import {
   AUTH_JSON_BODY_MAX_BYTES,
   authEffectRouteLayer,
   binaryUploadEffectRouteLayer,
+  localImageEffectRouteLayer,
   workspaceDownloadEffectRouteLayer,
 } from "./http";
 import {
@@ -133,6 +135,7 @@ async function withAuthEffectServer(
   routeLayer:
     | typeof authEffectRouteLayer
     | typeof binaryUploadEffectRouteLayer
+    | typeof localImageEffectRouteLayer
     | typeof workspaceDownloadEffectRouteLayer = authEffectRouteLayer,
   overrides?: {
     readonly providerAdapterRegistry?: ProviderAdapterRegistryShape;
@@ -207,6 +210,8 @@ async function withAuthEffectServer(
           );
           if (routeLayer === authEffectRouteLayer) {
             yield* httpServer.serve(yield* HttpRouter.toHttpEffect(authEffectRouteLayer));
+          } else if (routeLayer === localImageEffectRouteLayer) {
+            yield* httpServer.serve(yield* HttpRouter.toHttpEffect(localImageEffectRouteLayer));
           } else if (routeLayer === workspaceDownloadEffectRouteLayer) {
             yield* httpServer.serve(
               yield* HttpRouter.toHttpEffect(workspaceDownloadEffectRouteLayer),
@@ -1000,6 +1005,120 @@ describe("workspaceDownloadEffectRouteLayer on a shared server", () => {
       );
     } finally {
       fs.rmSync(workspace, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("localImageEffectRouteLayer on a shared server", () => {
+  it("serves a client's own workspace images even with deleted or active overlapping parent projects while still blocking symlink escapes to another client", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "saint-scoped-local-image-"));
+    const projectsDir = path.join(root, "projects");
+    const aliceWorkspace = path.join(projectsDir, "alice", "livepage-viper");
+    const aliceAssets = path.join(aliceWorkspace, "srcroot", "livepage-web", "src", "assets");
+    const bobWorkspace = path.join(projectsDir, "bob", "livepage-viper");
+    const charlieWorkspace = path.join(projectsDir, "charlie", "private");
+    fs.mkdirSync(aliceAssets, { recursive: true });
+    fs.mkdirSync(bobWorkspace, { recursive: true });
+    fs.mkdirSync(charlieWorkspace, { recursive: true });
+
+    const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const aliceHero = path.join(aliceAssets, "hero.png");
+    const charlieSecret = path.join(charlieWorkspace, "secret.png");
+    fs.writeFileSync(aliceHero, pngBytes);
+    fs.writeFileSync(charlieSecret, pngBytes);
+    // Symlink inside Alice's workspace escaping into Charlie's private project must remain blocked.
+    const symlinkEscape = path.join(aliceAssets, "escape.png");
+    fs.symlinkSync(charlieSecret, symlinkEscape);
+
+    const config = {
+      host: "127.0.0.1",
+      authToken: "remote-token",
+      clientScoped: true,
+      worktreesDir: path.join(root, "no-worktrees"),
+    } as ServerConfigShape;
+    const readModel = {
+      projects: [
+        {
+          id: "p-alice",
+          workspaceRoot: aliceWorkspace,
+          additionalFolders: [],
+          ownerClientId: "alice-00000001",
+          deletedAt: null,
+        },
+        {
+          id: "p-admin-deleted-parent",
+          workspaceRoot: projectsDir,
+          additionalFolders: [],
+          ownerClientId: "admin-60d167ed",
+          deletedAt: "2026-12-02T09:19:50.177Z",
+        },
+        {
+          id: "p-bob-active-parent",
+          workspaceRoot: projectsDir,
+          additionalFolders: [],
+          ownerClientId: "bob-00000002",
+          deletedAt: null,
+        },
+        {
+          id: "p-charlie",
+          workspaceRoot: charlieWorkspace,
+          additionalFolders: [],
+          ownerClientId: "charlie-00000003",
+          deletedAt: null,
+        },
+      ],
+      threads: [],
+    };
+    const fetchImage = (serverOrigin: string, cwd: string, relPath: string, client: string) =>
+      fetch(
+        `${serverOrigin}${LOCAL_IMAGE_ROUTE_PATH}?${new URLSearchParams({
+          cwd,
+          path: relPath,
+          token: "remote-token",
+          client,
+        })}`,
+      );
+    try {
+      await withAuthEffectServer(
+        config,
+        makeServerAuth({ count: 0 }),
+        async (serverOrigin) => {
+          const ownImage = await fetchImage(
+            serverOrigin,
+            aliceWorkspace,
+            "srcroot/livepage-web/src/assets/hero.png",
+            "alice-00000001",
+          );
+          expect(ownImage.status).toBe(200);
+          expect(Buffer.from(await ownImage.arrayBuffer())).toEqual(pngBytes);
+
+          const escapeImage = await fetchImage(
+            serverOrigin,
+            aliceWorkspace,
+            "srcroot/livepage-web/src/assets/escape.png",
+            "alice-00000001",
+          );
+          expect(escapeImage.status).toBe(403);
+
+          const charlieImageAsAlice = await fetchImage(
+            serverOrigin,
+            charlieWorkspace,
+            "secret.png",
+            "alice-00000001",
+          );
+          expect(charlieImageAsAlice.status).toBe(403);
+        },
+        localImageEffectRouteLayer,
+        {
+          readModel,
+          providerAdapterRegistry: {
+            getByProvider: () => Effect.fail(new Error("codex adapter disabled in test") as never),
+            listProviders: () => Effect.succeed([]),
+          },
+        },
+      );
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
     }
   });
 });

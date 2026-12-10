@@ -1240,7 +1240,7 @@ export function getSidebarThreadSortKey(
   };
 }
 
-export function sortThreadsForSidebar<T extends { id: Thread["id"] } & SidebarThreadSortInput>(
+export function sortThreadsForSidebar<T extends { id: string } & SidebarThreadSortInput>(
   threads: readonly T[],
   sortOrder: SidebarThreadSortOrder,
   options?: SidebarThreadSortOptions,

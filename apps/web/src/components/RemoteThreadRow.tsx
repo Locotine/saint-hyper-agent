@@ -54,6 +54,7 @@ import {
   resolveThreadRowAriaLabel,
   resolveThreadRowClassName,
   resolveThreadStatusPill,
+  sortThreadsForSidebar,
 } from "./Sidebar.logic";
 import {
   NestedThreadsToggle,
@@ -637,6 +638,7 @@ function readRemotePinnedThreads(): readonly RemotePinnedThread[] {
       id: summary.id,
       title: summary.title,
       state: threadState(summary),
+      createdAt: summary.createdAt,
       updatedAt: summary.updatedAt ?? "",
       children: [],
     },
@@ -653,16 +655,16 @@ function readRemotePinnedThreads(): readonly RemotePinnedThread[] {
   }
   // Pinned on the host itself (its own sidebar) but not yet here.
   for (const hostId of hostIds) {
-    for (const summary of Object.values(
-      hostStores.get(hostId).getState().sidebarThreadSummaryById,
-    )) {
-      if (
-        summary.isPinned === true &&
-        live(summary) &&
-        !seen.has(scopeThread(hostId, summary.id))
-      ) {
-        result.push(entry(hostId, summary));
-      }
+    const hostPinned = sortThreadsForSidebar(
+      Object.values(hostStores.get(hostId).getState().sidebarThreadSummaryById).filter(
+        (summary) =>
+          summary.isPinned === true && live(summary) && !seen.has(scopeThread(hostId, summary.id)),
+      ),
+      "created_at",
+      { attentionFirst: false },
+    );
+    for (const summary of hostPinned) {
+      result.push(entry(hostId, summary));
     }
   }
   pinnedCache = { inputs, result };

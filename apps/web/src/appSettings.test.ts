@@ -51,6 +51,7 @@ import {
   resolveSelectableProviderInstanceId,
   resolveTerminalFontFamilyStack,
   enableArchiveConfirmationOnce,
+  preferStableThreadOrderOnce,
   revealHubsRailItemOnce,
   serverSettingsToAppSettings,
   showAllRailUsageAccountsOnce,
@@ -1907,6 +1908,45 @@ describe("showAllRailUsageAccountsOnce", () => {
   });
 });
 
+describe("preferStableThreadOrderOnce", () => {
+  it("migrates legacy activity-order defaults once to created_at without attention floating, then preserves later opt-in", () => {
+    const storage = memoryStorage({
+      "saint:app-settings:v1": JSON.stringify({
+        sidebarThreadSortOrder: "updated_at",
+        sidebarThreadAttentionFirst: true,
+        diffWordWrap: true,
+      }),
+    });
+
+    preferStableThreadOrderOnce(storage);
+    expect(JSON.parse(storage.getItem("saint:app-settings:v1") ?? "{}")).toEqual({
+      sidebarThreadSortOrder: "created_at",
+      sidebarThreadAttentionFirst: false,
+      diffWordWrap: true,
+    });
+
+    // A later explicit choice sticks when the migration runs again.
+    storage.setItem(
+      "saint:app-settings:v1",
+      JSON.stringify({
+        sidebarThreadSortOrder: "updated_at",
+        sidebarThreadAttentionFirst: true,
+      }),
+    );
+    preferStableThreadOrderOnce(storage);
+    expect(JSON.parse(storage.getItem("saint:app-settings:v1") ?? "{}")).toEqual({
+      sidebarThreadSortOrder: "updated_at",
+      sidebarThreadAttentionFirst: true,
+    });
+  });
+
+  it("defaults fresh settings to created_at with working-and-unread floating disabled", () => {
+    const settings = Schema.decodeSync(AppSettingsSchema)({});
+    expect(settings.sidebarThreadSortOrder).toBe("created_at");
+    expect(settings.sidebarThreadAttentionFirst).toBe(false);
+  });
+});
+
 describe("AppSettingsSchema", () => {
   it("keeps sent-message anchoring enabled for settings saved before the preference existed", () => {
     const decode = Schema.decodeSync(Schema.fromJsonString(AppSettingsSchema));
@@ -2145,7 +2185,8 @@ describe("AppSettingsSchema", () => {
       enableAssistantStreaming: true,
       followUpBehavior: DEFAULT_FOLLOW_UP_BEHAVIOR,
       sidebarProjectSortOrder: "manual",
-      sidebarThreadSortOrder: "updated_at",
+      sidebarThreadSortOrder: "created_at",
+      sidebarThreadAttentionFirst: false,
       showGroupsSection: true,
       showAutomationRunThreads: true,
       timestampFormat: "locale",

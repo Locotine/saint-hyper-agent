@@ -159,4 +159,49 @@ describe("lanRelayRemoteSshBridge", () => {
       vi.useRealTimers();
     }
   });
+
+  it("exposes non-destructive reconnect over POST /api/remote-ssh/reconnect", async () => {
+    vi.stubGlobal("window", { location: { origin: "http://192.168.1.5:3883" } });
+    vi.stubGlobal("document", { cookie: "saint_lan_relay=1" });
+
+    const bridge = lanRelayRemoteSshBridge();
+    expect(bridge?.reconnect).toBeTypeOf("function");
+
+    const reconnectedState = {
+      host: "ac-ubuntu-7",
+      hostKey: "b3b4e423",
+      epoch: 2,
+      remoteRoot: ".saint-remote",
+      phase: "connected",
+      message: null,
+      localPort: 45885,
+    };
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify(reconnectedState), {
+        status: 200,
+        headers: { "Content-Type": "application/json", "X-Saint-Lan-Relay": "1" },
+      }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    await expect(
+      bridge?.reconnect?.({
+        host: "ac-ubuntu-7",
+        hostKey: "b3b4e423",
+        remoteRoot: null,
+      }),
+    ).resolves.toEqual(reconnectedState);
+
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/api/remote-ssh/reconnect",
+      expect.objectContaining({
+        method: "POST",
+        body: JSON.stringify({
+          host: "ac-ubuntu-7",
+          hostKey: "b3b4e423",
+          remoteRoot: null,
+        }),
+      }),
+    );
+  });
 });

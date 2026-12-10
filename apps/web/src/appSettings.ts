@@ -175,6 +175,43 @@ export function enableArchiveConfirmationOnce(
   }
 }
 
+// Sidebar thread ordering used to default to "updated_at" with "Working and unread on top",
+// causing threads to jump around as concurrent runs start, update, and finish. Move saved
+// settings once to stable creation-time order; opting back into activity order afterwards sticks.
+const STABLE_THREAD_ORDER_DEFAULT_MIGRATION_STORAGE_KEY = "saint:stable-thread-order-default:v1";
+
+export function preferStableThreadOrderOnce(
+  storage: Storage | undefined = globalThis.localStorage,
+) {
+  try {
+    if (!storage || storage.getItem(STABLE_THREAD_ORDER_DEFAULT_MIGRATION_STORAGE_KEY) === "1") {
+      return;
+    }
+    storage.setItem(STABLE_THREAD_ORDER_DEFAULT_MIGRATION_STORAGE_KEY, "1");
+    const raw = storage.getItem(APP_SETTINGS_STORAGE_KEY);
+    if (!raw) return;
+    const stored: unknown = JSON.parse(raw);
+    if (typeof stored !== "object" || stored === null) return;
+    const record = stored as Record<string, unknown>;
+    if (
+      record.sidebarThreadSortOrder !== "updated_at" &&
+      record.sidebarThreadAttentionFirst !== true
+    ) {
+      return;
+    }
+    storage.setItem(
+      APP_SETTINGS_STORAGE_KEY,
+      JSON.stringify({
+        ...record,
+        sidebarThreadSortOrder: DEFAULT_SIDEBAR_THREAD_SORT_ORDER,
+        sidebarThreadAttentionFirst: DEFAULT_SIDEBAR_THREAD_ATTENTION_FIRST,
+      }),
+    );
+  } catch {
+    // Unreadable storage keeps the saved thread ordering setting as it is.
+  }
+}
+
 const MAX_CUSTOM_MODEL_COUNT = 32;
 export const MAX_CUSTOM_MODEL_LENGTH = 256;
 export const MIN_CHAT_FONT_SIZE_PX = 11;
@@ -255,7 +292,8 @@ export type TasksViewMode = typeof TasksViewMode.Type;
 export const DEFAULT_TASKS_VIEW_MODE: TasksViewMode = "list";
 
 export type SidebarThreadSortOrder = typeof SidebarThreadSortOrder.Type;
-export const DEFAULT_SIDEBAR_THREAD_SORT_ORDER: SidebarThreadSortOrder = "updated_at";
+export const DEFAULT_SIDEBAR_THREAD_SORT_ORDER: SidebarThreadSortOrder = "created_at";
+export const DEFAULT_SIDEBAR_THREAD_ATTENTION_FIRST = false;
 export const FollowUpBehavior = Schema.Literals(["queue", "steer"]);
 /** The inbox status filter. Merged is the closed list narrowed to merged pull requests. */
 export const GitHubInboxStateFilter = Schema.Literals(["open", "closed", "merged"]);
@@ -654,7 +692,9 @@ export const AppSettingsSchema = Schema.Struct({
     withDefaults(() => DEFAULT_SIDEBAR_THREAD_SORT_ORDER),
   ),
   // With "updated_at" order, float working and unread chats above the rest.
-  sidebarThreadAttentionFirst: Schema.Boolean.pipe(withDefaults(() => true)),
+  sidebarThreadAttentionFirst: Schema.Boolean.pipe(
+    withDefaults(() => DEFAULT_SIDEBAR_THREAD_ATTENTION_FIRST),
+  ),
   timestampFormat: TimestampFormat.pipe(withDefaults(() => DEFAULT_TIMESTAMP_FORMAT)),
   customCodexModels: Schema.Array(Schema.String).pipe(withDefaults(() => [])),
   customClaudeModels: Schema.Array(Schema.String).pipe(withDefaults(() => [])),

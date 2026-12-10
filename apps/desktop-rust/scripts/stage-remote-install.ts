@@ -11,6 +11,12 @@ import * as FS from "node:fs";
 import * as Path from "node:path";
 import * as Zlib from "node:zlib";
 
+import {
+  WS_CLIENT_REQUIRED_CAPABILITIES,
+  WS_PROTOCOL_EPOCH,
+  WS_PROTOCOL_MAX_REVISION,
+  WS_PROTOCOL_MIN_REVISION,
+} from "@saint/contracts";
 import { createRemoteServerInstallManifest } from "@saint/shared/remoteServerInstall";
 import { hashRemoteTreeEntries, REMOTE_TREE_HASH_SCRIPT } from "@saint/shared/remoteTreeHash";
 
@@ -157,6 +163,14 @@ const identity = {
   depsTrees,
   // The host runs this to verify a shared install; shipped here so Rust keeps no copy.
   treeHashScript: REMOTE_TREE_HASH_SCRIPT,
+  // Lets desktop SSH connect/reconnect verify protocol compatibility against a live remote
+  // server via `/ws/negotiate` so multi-version desktops share one server instead of fighting.
+  wsProtocol: {
+    epoch: WS_PROTOCOL_EPOCH,
+    minRevision: WS_PROTOCOL_MIN_REVISION,
+    maxRevision: WS_PROTOCOL_MAX_REVISION,
+    requiredCapabilities: [...WS_CLIENT_REQUIRED_CAPABILITIES],
+  },
   ...(scannersVersion ? { scannersVersion } : {}),
 };
 FS.writeFileSync(Path.join(outDir, "identity.json"), `${JSON.stringify(identity, null, 2)}\n`);

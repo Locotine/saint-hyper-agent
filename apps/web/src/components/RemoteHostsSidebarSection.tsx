@@ -18,7 +18,7 @@ import { Schema } from "effect";
 import { useState, useSyncExternalStore } from "react";
 
 import { toastManager } from "~/components/ui/toast";
-import { useRemoteHostCatalog } from "~/hooks/useRemoteHostCatalog";
+import { useRemoteHostActivityThreads, useRemoteHostCatalog } from "~/hooks/useRemoteHostCatalog";
 import { useRemoteHostStoreSync } from "~/hooks/useRemoteHostStoreSync";
 import { useRemoteSshState } from "~/hooks/useRemoteSshState";
 import { reconnectRemoteHost } from "~/hosts/hostReconnect";
@@ -52,8 +52,6 @@ import {
   remoteHostSidebarStatus,
   threadState,
   type RemoteCatalogProject,
-  type RemoteCatalogThread,
-  type RemoteCatalogThreadState,
   type RemoteHostSidebarStatus,
 } from "~/lib/remoteHostCatalog";
 import {
@@ -559,18 +557,7 @@ export function useRemoteChatNeedsAnswer(): boolean {
   return useSyncExternalStore(hostStores.subscribe, () => remoteChatNeedsAnswer(activeThreadParam));
 }
 
-/** A thread and its subagent sessions, which each list on their own in Activity. */
-function withNestedThreads(thread: RemoteCatalogThread): RemoteCatalogThread[] {
-  return [thread, ...thread.children.flatMap(withNestedThreads)];
-}
-
-const ACTIVITY_ORDER: Record<RemoteCatalogThreadState, number> = {
-  attention: 0,
-  running: 1,
-  idle: 2,
-};
-
-/** A connected host's chats that need an answer or are running, those needing an answer first. */
+/** A connected host's chats that need an answer or are running, kept in stable order. */
 function RemoteHostActivityRows(props: {
   host: string;
   hostKey: string;
@@ -579,16 +566,9 @@ function RemoteHostActivityRows(props: {
 }) {
   const { host, hostKey, hostState, activeThreadParam } = props;
   const connected = remoteHostSidebarStatus(hostState) === "connected";
-  const catalog = useRemoteHostCatalog(hostKey);
+  const threads = useRemoteHostActivityThreads(connected ? hostKey : null);
   if (!connected) return null;
   const hostId = sshHostId(hostKey);
-  const threads = catalog.projects
-    .flatMap((project) => project.threads.flatMap(withNestedThreads))
-    .filter((thread) => thread.state !== "idle")
-    .toSorted(
-      (a, b) =>
-        ACTIVITY_ORDER[a.state] - ACTIVITY_ORDER[b.state] || b.updatedAt.localeCompare(a.updatedAt),
-    );
   return threads.map((thread) => (
     <RemoteThreadRow
       key={`${hostKey}:${thread.id}`}

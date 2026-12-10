@@ -537,6 +537,141 @@ pub struct RemoteSshManager {
 
 const CONNECT_CANCELLED: &str = "Connection cancelled.";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConnectMode {
+    /// Explicit user Connect / Retry: may upgrade an older protocol-incompatible server.
+    UserConnect,
+    /// Startup auto-connect for saved hosts: reuses compatible servers and never kills incompatible peers.
+    AutoConnect,
+    /// Non-destructive reconnect (sidebar, web auto-reconnect, LAN relay).
+    Reconnect,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ConnectError {
+    Cancelled,
+    /// Running remote server is protocol/version-incompatible; never overwrite automatically and
+    /// suppress background auto-reconnect loops.
+    Incompatible(String),
+    Transient(String),
+}
+
+impl ConnectError {
+    fn from_run_err(message: String) -> Self {
+        if message == CONNECT_CANCELLED {
+            Self::Cancelled
+        } else {
+            Self::Transient(message)
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RunningServerDecision {
+    Reuse {
+        port: u16,
+        token: String,
+        version: String,
+        reason: &'static str,
+    },
+    StartMine,
+    Refuse(String),
+}
+
+fn format_incompatible_server_message(
+    host: &str,
+    running_version: &str,
+    my_version: &str,
+    action: Option<&str>,
+    detail: Option<&str>,
+) -> String {
+    let order = scripts::compare_install_versions(running_version, my_version);
+    if order > 0 || action == Some("update-client") {
+        format!(
+            "{host} already runs Saint {running_version}, which is incompatible with this computer's {my_version}. Update Saint on this computer to connect, or stop the remote server first if no one else is using it."
+        )
+    } else if let Some(msg) = detail.map(str::trim).filter(|m| !m.is_empty()) {
+        format!(
+            "{host} runs Saint {running_version}, which is incompatible with this computer's {my_version} ({msg}). Click Connect to upgrade it, or stop the remote server first."
+        )
+    } else {
+        format!(
+            "{host} runs Saint {running_version}, which is incompatible with this computer's {my_version}. Click Connect to upgrade it, or stop the remote server first."
+        )
+    }
+}
+
+/// Decides whether to reuse, replace, or refuse an already-running remote server.
+///
+/// Any live server that accepts this desktop's WebSocket protocol (`/ws/negotiate` 200 OK) is
+/// reused untouched — whether its app version is older, equal, or newer — so desktops on
+/// different versions sharing one remote account never restart each other's server or cut
+/// active sessions. Newer servers are never downgraded automatically or silently.
+fn decide_running_server(
+    host: &str,
+    running: Option<&scripts::ProbeServer>,
+    my_version: &str,
+    allow_incompatible_upgrade: bool,
+) -> RunningServerDecision {
+    let Some(server) = running else {
+        return RunningServerDecision::StartMine;
+    };
+    if server.reachable == Some(false) {
+        return RunningServerDecision::StartMine;
+    }
+    let order = scripts::compare_install_versions(&server.version, my_version);
+    match server.compatible {
+        Some(true) => RunningServerDecision::Reuse {
+            port: server.port,
+            token: server.token.clone(),
+            version: server.version.clone(),
+            reason: if order == 0 {
+                "same version"
+            } else if order > 0 {
+                "compatible newer version"
+            } else {
+                "compatible older version"
+            },
+        },
+        Some(false) => {
+            if order > 0
+                || server.compatibility_action.as_deref() == Some("update-client")
+                || !allow_incompatible_upgrade
+            {
+                RunningServerDecision::Refuse(format_incompatible_server_message(
+                    host,
+                    &server.version,
+                    my_version,
+                    server.compatibility_action.as_deref(),
+                    server.compatibility_message.as_deref(),
+                ))
+            } else {
+                RunningServerDecision::StartMine
+            }
+        }
+        None => {
+            if order == 0 {
+                RunningServerDecision::Reuse {
+                    port: server.port,
+                    token: server.token.clone(),
+                    version: server.version.clone(),
+                    reason: "same version",
+                }
+            } else if order > 0 || !allow_incompatible_upgrade {
+                RunningServerDecision::Refuse(format_incompatible_server_message(
+                    host,
+                    &server.version,
+                    my_version,
+                    None,
+                    None,
+                ))
+            } else {
+                RunningServerDecision::StartMine
+            }
+        }
+    }
+}
+
 impl RemoteSshManager {
     pub fn new(paths: SaintPaths) -> Self {
         let initial_saved = Self::read_saved_hosts(&paths.remote_ssh_hosts_path);
@@ -1286,30 +1421,40 @@ impl RemoteSshManager {
         }
     }
 
-    /// Installs this build's server on the host when needed, starts it (or reuses the one
-    /// running), then forwards a local loopback port to it. Connects run one at a time, so a
-    /// second caller waits and then finds the host connected.
+    /// Installs this build's server on the host when needed, starts it (or reuses any live
+    /// protocol-compatible server), then forwards a local loopback port to it. Connects run one
+    /// at a time, so a second caller waits and then finds the host connected.
     pub fn connect(
         &self,
         input: DesktopRemoteSshSavedHost,
     ) -> Result<DesktopRemoteSshHostState, String> {
-        self.connect_inner(input, false)
+        self.connect_inner(input, ConnectMode::UserConnect)
     }
 
     /// Re-establishes a host's tunnel in place without marking `auto_connect = false`, flashing
-    /// `idle`, or setting `auto_reconnect_suppressed`. Reuses the running remote server when live.
+    /// `idle`, or setting `auto_reconnect_suppressed`. Reuses any compatible running remote server.
     pub fn reconnect(
         &self,
         input: DesktopRemoteSshSavedHost,
     ) -> Result<DesktopRemoteSshHostState, String> {
-        self.connect_inner(input, true)
+        self.connect_inner(input, ConnectMode::Reconnect)
+    }
+
+    fn auto_connect(
+        &self,
+        input: DesktopRemoteSshSavedHost,
+    ) -> Result<DesktopRemoteSshHostState, String> {
+        self.connect_inner(input, ConnectMode::AutoConnect)
     }
 
     fn connect_inner(
         &self,
         input: DesktopRemoteSshSavedHost,
-        force_reconnect: bool,
+        mode: ConnectMode,
     ) -> Result<DesktopRemoteSshHostState, String> {
+        let user_connect = matches!(mode, ConnectMode::UserConnect);
+        let force_reconnect = matches!(mode, ConnectMode::Reconnect);
+        let allow_incompatible_upgrade = user_connect;
         let trimmed_host = input.host.trim().to_string();
         let generation = self.generation(&trimmed_host);
         let host_lock = self.connect_lock_for(&trimmed_host);
@@ -1321,7 +1466,7 @@ impl RemoteSshManager {
                 .host_state(&trimmed_host)
                 .ok_or_else(|| CONNECT_CANCELLED.to_string());
         }
-        let entry = self.upsert_saved_entry(None, input, !force_reconnect)?;
+        let entry = self.upsert_saved_entry(None, input, user_connect)?;
         let host = entry.host.clone();
         let host_key = entry
             .host_key
@@ -1365,10 +1510,9 @@ impl RemoteSshManager {
         if force_reconnect && connected {
             self.set_phase(&host, &host_key, &remote_root, "reconnecting", None);
         }
-        // Connect clicked by the user always wins: drop whatever connection this desktop
+        // Connect clicked by the user always wins locally: drop whatever connection this desktop
         // still holds to the host (a hung master, an old tunnel), so ensure_control_master
         // also asks any leftover master on the shared socket to exit and starts a fresh one.
-        let user_connect = !force_reconnect;
         if user_connect {
             self.drop_host_connection(&host);
         }
@@ -1378,31 +1522,52 @@ impl RemoteSshManager {
             &remote_root,
             &host_key,
             force_reconnect && connected,
-            user_connect,
+            allow_incompatible_upgrade,
             generation,
         );
-        if user_connect && matches!(&attempt, Err(message) if message != CONNECT_CANCELLED) {
-            if let Err(message) = &attempt {
+        if user_connect {
+            if let Err(ConnectError::Transient(message)) = &attempt {
                 eprintln!(
                     "[remote-ssh] {host} connect failed, retrying on a new connection: {message}"
                 );
+                self.drop_host_connection(&host);
+                attempt = self.run_connect(
+                    &entry,
+                    &remote_root,
+                    &host_key,
+                    false,
+                    allow_incompatible_upgrade,
+                    generation,
+                );
             }
-            self.drop_host_connection(&host);
-            attempt = self.run_connect(&entry, &remote_root, &host_key, false, true, generation);
         }
         match attempt {
             Ok(state) => Ok(state),
-            Err(message) => {
+            Err(error) => {
                 if let Some(child) = self.tunnels.lock().ok().and_then(|mut t| t.remove(&host)) {
                     Self::kill_and_reap(child);
                 }
                 // A failed connect leaves no idle login behind on the host.
                 self.close_master(&host);
-                if message == CONNECT_CANCELLED {
-                    return self.host_state(&host).ok_or(message);
+                match error {
+                    ConnectError::Cancelled => self
+                        .host_state(&host)
+                        .ok_or_else(|| CONNECT_CANCELLED.to_string()),
+                    ConnectError::Incompatible(message) => {
+                        eprintln!("[remote-ssh] {host} refused (incompatible server): {message}");
+                        Ok(self.set_phase_suppressed(
+                            &host,
+                            &host_key,
+                            &remote_root,
+                            "error",
+                            Some(message),
+                        ))
+                    }
+                    ConnectError::Transient(message) => {
+                        eprintln!("[remote-ssh] {host} failed: {message}");
+                        Ok(self.set_phase(&host, &host_key, &remote_root, "error", Some(message)))
+                    }
                 }
-                eprintln!("[remote-ssh] {host} failed: {message}");
-                Ok(self.set_phase(&host, &host_key, &remote_root, "error", Some(message)))
             }
         }
     }
@@ -1414,21 +1579,22 @@ impl RemoteSshManager {
         host_key: &str,
         // A background reconnect keeps its `reconnecting` phase instead of flashing the steps.
         quiet: bool,
-        // Replace a running server even when it is newer than this build (user clicked Connect).
-        take_over: bool,
+        // Allow upgrading an older *incompatible* running server (never downgrades newer servers,
+        // and never replaces a protocol-compatible live server).
+        allow_incompatible_upgrade: bool,
         generation: u64,
-    ) -> Result<DesktopRemoteSshHostState, String> {
+    ) -> Result<DesktopRemoteSshHostState, ConnectError> {
         let host = entry.host.as_str();
-        let identity = self.install_identity()?;
+        let identity = self.install_identity().map_err(ConnectError::Transient)?;
         let target = scripts::Target {
             remote_root,
             store_root: DEFAULT_REMOTE_ROOT,
             identity: &identity,
         };
         let started_at = Instant::now();
-        let step = |phase: &str| -> Result<(), String> {
+        let step = |phase: &str| -> Result<(), ConnectError> {
             if self.generation(host) != generation {
-                return Err(CONNECT_CANCELLED.to_string());
+                return Err(ConnectError::Cancelled);
             }
             eprintln!(
                 "[remote-ssh] {host} {phase} +{}ms",
@@ -1455,11 +1621,14 @@ impl RemoteSshManager {
 
         step("checking")?;
         self.ensure_control_master(entry);
-        let probe_run = self.run_script(entry, &scripts::probe_script(&target)?, PROBE_TIMEOUT)?;
+        let probe_script = scripts::probe_script(&target).map_err(ConnectError::Transient)?;
+        let probe_run = self
+            .run_script(entry, &probe_script, PROBE_TIMEOUT)
+            .map_err(ConnectError::from_run_err)?;
         let probe = scripts::parse_probe(&probe_run.stdout)
-            .ok_or_else(|| Self::failure_message("reach the host", &probe_run))?;
+            .ok_or_else(|| ConnectError::Transient(Self::failure_message("reach the host", &probe_run)))?;
         if !scripts::is_node_supported(probe.node_version.as_deref()) {
-            return Err(format!(
+            return Err(ConnectError::Transient(format!(
                 "{} is required on {host} {}",
                 scripts::NODE_REQUIREMENT,
                 probe
@@ -1468,95 +1637,137 @@ impl RemoteSshManager {
                     .map_or("(node was not found).".to_string(), |v| format!(
                         "(found {v})."
                     )),
-            ));
-        }
-        if let Some(server) = probe
-            .server
-            .as_ref()
-            .filter(|s| scripts::compare_install_versions(&s.version, &identity.version) > 0)
-        {
-            // Background reconnects never downgrade a server another desktop of this account
-            // runs (both would keep restarting each other's version); a user's Connect does,
-            // through the start step below, which stops the running server first.
-            if take_over {
-                eprintln!(
-                    "[remote-ssh] {host} replacing the running Saint {} with this computer's {}",
-                    server.version, identity.version
-                );
-            } else {
-                return Err(format!(
-                "{host} already runs Saint {}, newer than this computer's {}. Update Saint on this computer to connect.",
-                    server.version, identity.version
-                ));
-            }
+            )));
         }
 
-        // Every desktop of the account shares one server. One running the same app version from
-        // another build (only the bundle hash differs) is reused as it is: restarting it on this
-        // build made two desktops restart each other's server every few seconds.
-        let (remote_port, token) = match probe
-            .server
-            .clone()
-            .filter(|s| scripts::compare_install_versions(&s.version, &identity.version) == 0)
-        {
-            Some(server) => {
-                if server.version != identity.version {
+        let (remote_port, token) = match decide_running_server(
+            host,
+            probe.server.as_ref(),
+            &identity.version,
+            allow_incompatible_upgrade,
+        ) {
+            RunningServerDecision::Reuse {
+                port,
+                token,
+                version,
+                reason,
+            } => {
+                if version != identity.version {
                     eprintln!(
-                        "[remote-ssh] {host} reusing the running Saint {} (this build is {})",
-                        server.version, identity.version
+                        "[remote-ssh] {host} reusing the running Saint {version} ({reason}; this build is {})",
+                        identity.version
                     );
                 }
-                (server.port, server.token)
+                (port, token)
             }
-            None => {
+            RunningServerDecision::Refuse(message) => {
+                return Err(ConnectError::Incompatible(message));
+            }
+            RunningServerDecision::StartMine => {
                 if !probe.installed {
                     if !probe.tar {
-                        return Err(format!("tar is required on {host} to install Saint."));
+                        return Err(ConnectError::Transient(format!(
+                            "tar is required on {host} to install Saint."
+                        )));
                     }
-                    let dir = self.install_dir()?;
+                    let dir = self.install_dir().map_err(ConnectError::Transient)?;
                     step("uploading")?;
-                    let upload = self.run_ssh(
-                        entry,
-                        &scripts::upload_command(&target),
-                        SshInput::File(dir.join("bundle.tar.gz")),
-                        UPLOAD_TIMEOUT,
-                    )?;
+                    let upload = self
+                        .run_ssh(
+                            entry,
+                            &scripts::upload_command(&target),
+                            SshInput::File(dir.join("bundle.tar.gz")),
+                            UPLOAD_TIMEOUT,
+                        )
+                        .map_err(ConnectError::from_run_err)?;
                     if upload.code != Some(0) {
-                        return Err(Self::failure_message("upload the server", &upload));
+                        return Err(ConnectError::Transient(Self::failure_message(
+                            "upload the server",
+                            &upload,
+                        )));
                     }
                     if !probe.deps_installed {
-                        let deps = self.run_ssh(
-                            entry,
-                            &scripts::deps_upload_command(&target),
-                            SshInput::File(dir.join("deps.tar.gz")),
-                            UPLOAD_TIMEOUT,
-                        )?;
+                        let deps = self
+                            .run_ssh(
+                                entry,
+                                &scripts::deps_upload_command(&target),
+                                SshInput::File(dir.join("deps.tar.gz")),
+                                UPLOAD_TIMEOUT,
+                            )
+                            .map_err(ConnectError::from_run_err)?;
                         if deps.code != Some(0) {
-                            return Err(Self::failure_message("upload the dependencies", &deps));
+                            return Err(ConnectError::Transient(Self::failure_message(
+                                "upload the dependencies",
+                                &deps,
+                            )));
                         }
                     }
                     step("installing")?;
-                    let install = self.run_script(
-                        entry,
-                        &scripts::install_script(&target)?,
-                        INSTALL_TIMEOUT,
-                    )?;
+                    let install_script =
+                        scripts::install_script(&target).map_err(ConnectError::Transient)?;
+                    let install = self
+                        .run_script(entry, &install_script, INSTALL_TIMEOUT)
+                        .map_err(ConnectError::from_run_err)?;
                     if !scripts::has_report(&install.stdout, "installed") {
-                        return Err(Self::failure_message("install the server", &install));
+                        return Err(ConnectError::Transient(Self::failure_message(
+                            "install the server",
+                            &install,
+                        )));
                     }
                 }
                 self.install_scanners(entry, &target, &probe);
                 step("starting")?;
-                let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+                let generated_token =
+                    format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
                 let dev_url = cfg!(debug_assertions).then_some("http://localhost:5733");
-                let start = self.run_script(
-                    entry,
-                    &scripts::start_script(&target, &token, dev_url)?,
-                    START_TIMEOUT,
-                )?;
-                let port = scripts::parse_started_port(&start.stdout)
-                    .ok_or_else(|| Self::failure_message("start the server", &start))?;
-                (port, token)
+                let start_script = scripts::start_script_with_policy(
+                    &target,
+                    &generated_token,
+                    dev_url,
+                    allow_incompatible_upgrade,
+                )
+                .map_err(ConnectError::Transient)?;
+                let start = self
+                    .run_script(entry, &start_script, START_TIMEOUT)
+                    .map_err(ConnectError::from_run_err)?;
+                match scripts::parse_start_outcome(&start.stdout) {
+                    Some(scripts::StartOutcome::Started {
+                        port,
+                        token: existing_token,
+                        version,
+                        reused,
+                    }) => {
+                        if reused {
+                            eprintln!(
+                                "[remote-ssh] {host} reusing the running Saint {} started concurrently (this build is {})",
+                                version.as_deref().unwrap_or("unknown"),
+                                identity.version
+                            );
+                        }
+                        (port, existing_token.unwrap_or(generated_token))
+                    }
+                    Some(scripts::StartOutcome::Incompatible {
+                        version,
+                        action,
+                        message,
+                    }) => {
+                        return Err(ConnectError::Incompatible(
+                            format_incompatible_server_message(
+                                host,
+                                &version,
+                                &identity.version,
+                                action.as_deref(),
+                                message.as_deref(),
+                            ),
+                        ));
+                    }
+                    None => {
+                        return Err(ConnectError::Transient(Self::failure_message(
+                            "start the server",
+                            &start,
+                        )));
+                    }
+                }
             }
         };
 
@@ -1572,18 +1783,19 @@ impl RemoteSshManager {
         let mut local_port = kept_port.unwrap_or_else(Self::reserve_local_port);
         let health = |port| Self::answers_health(port, Duration::from_secs(2));
         // Over the host's master when there is one (no second login); else its own tunnel.
-        let open = |local_port| -> Result<Option<SshProcess>, String> {
-            if self.master_alive(host) {
+        let open = |local_port| -> Result<Option<SshProcess>, ConnectError> {
+            let res = if self.master_alive(host) {
                 self.forward_via_master(entry, local_port, remote_port, health)
                     .map(|()| None)
             } else {
                 self.open_tunnel(entry, local_port, remote_port, health)
                     .map(Some)
-            }
+            };
+            res.map_err(ConnectError::from_run_err)
         };
         let child = match open(local_port) {
             Ok(child) => child,
-            Err(err) if err == CONNECT_CANCELLED => return Err(err),
+            Err(ConnectError::Cancelled) => return Err(ConnectError::Cancelled),
             Err(err) => {
                 if kept_port.is_none() {
                     return Err(err);
@@ -1598,7 +1810,7 @@ impl RemoteSshManager {
                 Some(child) => Self::kill_and_reap(child),
                 None => self.cancel_master_forward(entry, local_port, remote_port),
             }
-            return Err(CONNECT_CANCELLED.to_string());
+            return Err(ConnectError::Cancelled);
         }
         if let Some(child) = child {
             if let Some(prev) = self
@@ -1611,7 +1823,10 @@ impl RemoteSshManager {
             }
         }
         let endpoint_changed = {
-            let mut sessions = self.sessions.lock().map_err(|e| e.to_string())?;
+            let mut sessions = self
+                .sessions
+                .lock()
+                .map_err(|e| ConnectError::Transient(e.to_string()))?;
             let changed = sessions
                 .get(host)
                 .map_or(true, |s| s.token != token || s.local_port != local_port);
@@ -3109,40 +3324,42 @@ impl RemoteSshManager {
                         self.open_tunnel(&entry, target_local, remote, health)
                             .map(Some)
                     };
-                    opened.and_then(|child| {
-                        if self.generation(host) != generation {
-                            match child {
-                                Some(child) => Self::kill_and_reap(child),
-                                None => self.cancel_master_forward(&entry, target_local, remote),
+                    opened
+                        .map_err(ConnectError::from_run_err)
+                        .and_then(|child| {
+                            if self.generation(host) != generation {
+                                match child {
+                                    Some(child) => Self::kill_and_reap(child),
+                                    None => self.cancel_master_forward(&entry, target_local, remote),
+                                }
+                                return Err(ConnectError::Cancelled);
                             }
-                            return Err(CONNECT_CANCELLED.to_string());
-                        }
-                        if let Some(child) = child {
-                            if let Some(prev) = self
-                                .tunnels
-                                .lock()
-                                .ok()
-                                .and_then(|mut t| t.insert(host.to_string(), child))
-                            {
-                                Self::kill_and_reap(prev);
-                            }
-                        }
-                        if port_changed {
-                            if let Ok(mut sessions) = self.sessions.lock() {
-                                if let Some(s) = sessions.get_mut(host) {
-                                    s.local_port = target_local;
+                            if let Some(child) = child {
+                                if let Some(prev) = self
+                                    .tunnels
+                                    .lock()
+                                    .ok()
+                                    .and_then(|mut t| t.insert(host.to_string(), child))
+                                {
+                                    Self::kill_and_reap(prev);
                                 }
                             }
-                        }
-                        Ok(self.set_phase_with_epoch(
-                            host,
-                            &host_key,
-                            &state.remote_root,
-                            "connected",
-                            None,
-                            port_changed,
-                        ))
-                    })
+                            if port_changed {
+                                if let Ok(mut sessions) = self.sessions.lock() {
+                                    if let Some(s) = sessions.get_mut(host) {
+                                        s.local_port = target_local;
+                                    }
+                                }
+                            }
+                            Ok(self.set_phase_with_epoch(
+                                host,
+                                &host_key,
+                                &state.remote_root,
+                                "connected",
+                                None,
+                                port_changed,
+                            ))
+                        })
                 }
                 _ => self.run_connect(
                     &entry,
@@ -3158,7 +3375,23 @@ impl RemoteSshManager {
                     done = true;
                     break;
                 }
-                Err(message) => {
+                Err(ConnectError::Cancelled) => {
+                    done = true;
+                    break;
+                }
+                Err(ConnectError::Incompatible(message)) => {
+                    eprintln!("[remote-ssh] {host} reconnect stopped (incompatible server): {message}");
+                    self.set_phase_suppressed(
+                        host,
+                        &host_key,
+                        &state.remote_root,
+                        "error",
+                        Some(message),
+                    );
+                    done = true;
+                    break;
+                }
+                Err(ConnectError::Transient(message)) => {
                     eprintln!(
                         "[remote-ssh] {host} reconnect {} failed: {message}",
                         attempt + 1
@@ -3184,7 +3417,8 @@ impl RemoteSshManager {
     }
 
     /// Reconnects every saved host the user did not disconnect, once per app run. A failure
-    /// shows on that host's row; it never blocks the others.
+    /// shows on that host's row; it never blocks the others. Uses `AutoConnect` so startup
+    /// never kills or downgrades another desktop's server.
     pub fn auto_connect_saved_hosts(self: &std::sync::Arc<Self>) {
         let targets: Vec<DesktopRemoteSshSavedHost> = self
             .saved_hosts
@@ -3199,7 +3433,7 @@ impl RemoteSshManager {
         for entry in targets {
             let manager = std::sync::Arc::clone(self);
             std::thread::spawn(move || {
-                let _ = manager.connect(entry);
+                let _ = manager.auto_connect(entry);
             });
         }
     }
@@ -4720,5 +4954,154 @@ mod tests {
         assert!(control.to_string_lossy().starts_with("/tmp/saint-ssh-"));
         assert!(control.to_string_lossy().len() + 1 + 40 <= MAX_CONTROL_PATH_LENGTH);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    fn probe_server(
+        version: &str,
+        reachable: Option<bool>,
+        compatible: Option<bool>,
+        action: Option<&str>,
+        message: Option<&str>,
+    ) -> scripts::ProbeServer {
+        scripts::ProbeServer {
+            port: 39677,
+            version: version.to_string(),
+            token: "tok-live".to_string(),
+            reachable,
+            compatible,
+            compatibility_action: action.map(str::to_string),
+            compatibility_message: message.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn decide_running_server_reuses_any_compatible_version_to_prevent_tug_of_war() {
+        // 1.3.9 connecting/reconnecting to a compatible running 1.3.8 server must reuse it.
+        let older_compat = probe_server("1.3.8-82a066dffbe4", Some(true), Some(true), None, None);
+        for allow_upgrade in [false, true] {
+            assert_eq!(
+                decide_running_server(
+                    "ac-ubuntu-7",
+                    Some(&older_compat),
+                    "1.3.9-a71451ad3b8d",
+                    allow_upgrade,
+                ),
+                RunningServerDecision::Reuse {
+                    port: 39677,
+                    token: "tok-live".into(),
+                    version: "1.3.8-82a066dffbe4".into(),
+                    reason: "compatible older version",
+                }
+            );
+        }
+
+        // 1.3.8 connecting/reconnecting to a compatible running 1.3.9 server must reuse it.
+        let newer_compat = probe_server("1.3.9-a71451ad3b8d", Some(true), Some(true), None, None);
+        for allow_upgrade in [false, true] {
+            assert_eq!(
+                decide_running_server(
+                    "ac-ubuntu-7",
+                    Some(&newer_compat),
+                    "1.3.8-82a066dffbe4",
+                    allow_upgrade,
+                ),
+                RunningServerDecision::Reuse {
+                    port: 39677,
+                    token: "tok-live".into(),
+                    version: "1.3.9-a71451ad3b8d".into(),
+                    reason: "compatible newer version",
+                }
+            );
+        }
+
+        // Same version with different build hash is reused.
+        let same_ver_diff_hash =
+            probe_server("1.3.9-111111111111", Some(true), Some(true), None, None);
+        assert_eq!(
+            decide_running_server(
+                "ac-ubuntu-7",
+                Some(&same_ver_diff_hash),
+                "1.3.9-222222222222",
+                false,
+            ),
+            RunningServerDecision::Reuse {
+                port: 39677,
+                token: "tok-live".into(),
+                version: "1.3.9-111111111111".into(),
+                reason: "same version",
+            }
+        );
+    }
+
+    #[test]
+    fn decide_running_server_never_downgrades_newer_server_and_gates_incompatible_upgrades() {
+        // Newer incompatible server is ALWAYS refused, even on explicit Connect (allow_upgrade=true).
+        let newer_incompat = probe_server(
+            "1.4.0-abcdef012345",
+            Some(true),
+            Some(false),
+            Some("update-client"),
+            Some("Protocol epoch mismatch"),
+        );
+        for allow_upgrade in [false, true] {
+            match decide_running_server(
+                "ac-ubuntu-7",
+                Some(&newer_incompat),
+                "1.3.9-a71451ad3b8d",
+                allow_upgrade,
+            ) {
+                RunningServerDecision::Refuse(msg) => {
+                    assert!(msg.contains("1.4.0-abcdef012345"));
+                    assert!(msg.contains("Update Saint"));
+                }
+                other => panic!("expected Refuse, got {other:?}"),
+            }
+        }
+
+        // Older incompatible server: background reconnect refuses (no tug-of-war); explicit Connect upgrades.
+        let older_incompat = probe_server(
+            "1.2.0-0123456789ab",
+            Some(true),
+            Some(false),
+            Some("update-server"),
+            Some("Missing capability"),
+        );
+        assert!(matches!(
+            decide_running_server("ac-ubuntu-7", Some(&older_incompat), "1.3.9-a71451ad3b8d", false),
+            RunningServerDecision::Refuse(_)
+        ));
+        assert_eq!(
+            decide_running_server("ac-ubuntu-7", Some(&older_incompat), "1.3.9-a71451ad3b8d", true),
+            RunningServerDecision::StartMine
+        );
+
+        // Unreachable/hung server is restarted regardless of version.
+        let hung = probe_server("1.4.0-abcdef012345", Some(false), None, None, None);
+        assert_eq!(
+            decide_running_server("ac-ubuntu-7", Some(&hung), "1.3.9-a71451ad3b8d", false),
+            RunningServerDecision::StartMine
+        );
+
+        // Fallback when `/ws/negotiate` is unavailable (compatible == None):
+        // equal version reuses, newer version always refuses, older version upgrades only on explicit Connect.
+        let legacy_newer = probe_server("1.4.0-abcdef012345", Some(true), None, None, None);
+        assert!(matches!(
+            decide_running_server("ac-ubuntu-7", Some(&legacy_newer), "1.3.9-a71451ad3b8d", true),
+            RunningServerDecision::Refuse(_)
+        ));
+        let legacy_same = probe_server("1.3.9-111111111111", Some(true), None, None, None);
+        assert!(matches!(
+            decide_running_server("ac-ubuntu-7", Some(&legacy_same), "1.3.9-222222222222", false),
+            RunningServerDecision::Reuse { .. }
+        ));
+        let legacy_older = probe_server("1.2.10-111111111111", Some(true), None, None, None);
+        assert!(matches!(
+            decide_running_server("ac-ubuntu-7", Some(&legacy_older), "1.3.9-222222222222", false),
+            RunningServerDecision::Refuse(_)
+        ));
+        assert_eq!(
+            decide_running_server("ac-ubuntu-7", Some(&legacy_older), "1.3.9-222222222222", true),
+            RunningServerDecision::StartMine
+        );
     }
 }

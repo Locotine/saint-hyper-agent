@@ -1329,7 +1329,8 @@ export const localImageEffectRouteLayer = HttpRouter.add(
     const resolvedPreviewDenied = yield* clientAccessDenied(
       url,
       previewCorsHeaders,
-      async ({ readModel, scope }) =>
+      async ({ readModel, scope, worktreesDir }) =>
+        (await clientMayUsePathAsync(readModel, scope, worktreesDir, previewFile.path)) ||
         !(await isOwnedByAnotherClientAsync(readModel, scope, previewFile.path)),
     );
     if (resolvedPreviewDenied) return resolvedPreviewDenied;

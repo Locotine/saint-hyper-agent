@@ -56,11 +56,14 @@ export function useRemoteHostStoreSync(state: DesktopRemoteSshState): void {
       for (const hostState of current.hosts) {
         const hostKey = hostState.hostKey;
         if (!hostKey || inFlight.has(hostKey)) continue;
+        const hostId = sshHostId(hostKey);
+        const transportIncompatible = hostConnections.peek(hostId)?.getState() === "incompatible";
         const step = stepAutoReconnect(entries.get(hostKey) ?? INITIAL_AUTO_RECONNECT_ENTRY, {
           now,
           phase: hostState.phase,
-          streamStatus: hostStores.status(sshHostId(hostKey)).status,
-          autoReconnectSuppressed: hostState.autoReconnectSuppressed === true,
+          streamStatus: hostStores.status(hostId).status,
+          autoReconnectSuppressed:
+            hostState.autoReconnectSuppressed === true || transportIncompatible,
         });
         entries.set(hostKey, step.entry);
         if (!step.reconnect) continue;

@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.3.10 — 2026-12-10
+
+**Eliminated remote SSH server restart loops across mixed Saint versions, fixed remote client-scoped image preview 403s, and stabilized thread ordering across both local and remote sidebars.**
+
+### Changed
+
+- **Stable thread ordering by default across local and remote sidebars (`appSettings.ts`, `main.tsx`, `Sidebar.logic.ts`, `remoteHostCatalog.ts`, `useRemoteHostCatalog.ts`, `RemoteHostsSidebarSection.tsx`, `RemoteThreadRow.tsx`)**: switched the default thread sort order to `created_at` with `sidebarThreadAttentionFirst` off (plus a one-time default migration `preferStableThreadOrderOnce` that preserves later explicit opt-ins) and replaced remote hosts' hardcoded `updatedAt` and live `ACTIVITY_ORDER` sorts with shared `sortThreadsForSidebar` / `buildRemoteActivityThreadsFromState` logic so concurrent running threads never jump around on streaming deltas, tool updates, approvals, or completions.
+
+### Fixed
+
+- **Remote SSH hosts constantly interrupting active sessions across mixed client versions (`stage-remote-install.ts`, `remote_ssh_scripts.rs`, `remote_ssh.rs`, `lan_relay.rs`, `lanRelayRemoteSshBridge.ts`, `useRemoteHostStoreSync.ts`)**: multiple Saint desktop versions sharing one SSH account previously killed and restarted each other's `~/.saint-remote` server on reconnect. Remote connections now probe `/ws/negotiate` over loopback, serialize start/upgrade operations behind `$run_dir/.lifecycle.lock`, reuse any live protocol-compatible remote server (older, equal, or newer) without downgrading newer incompatible servers, retain staged releases for 24h, expose a dedicated LAN relay `POST /api/remote-ssh/reconnect` endpoint, and suppress automatic reconnect loops on incompatible servers.
+- **Remote image previews failing with HTTP 403 on client-scoped servers (`apps/server/src/clientPathAccess.ts`, `apps/server/src/http.ts`)**: excluded soft-deleted projects and threads (`deletedAt != null`) from client path ownership roots and verified explicit client path access (`clientMayUsePathAsync`) before rejecting `/api/local-image` requests on shared/client-scoped remote hosts while continuing to block symlink escapes and other clients' private directories.
+
 ## 1.3.9 — 2026-12-10
 
 **Sticky file preview mode across previewable files, Mermaid HTML-label SVG rendering fixes, and automatic viewer tab closing when open files are deleted (local and remote).**
