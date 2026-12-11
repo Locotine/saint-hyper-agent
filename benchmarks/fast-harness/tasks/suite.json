@@ -1,0 +1,113 @@
+{
+  "version": "1.0",
+  "description": "Saint Fast Harness Phase 0-3 deterministic 12-task accuracy & speedup suite (runs against both TS fallback and live Rust fast_tools_host bridge).",
+  "tasks": [
+    {
+      "id": "t01-outline-read",
+      "tier": "simple",
+      "kind": "read_outline",
+      "description": "Read file outline without loading function bodies",
+      "file": "src/calc.ts",
+      "expectSymbols": ["add", "multiply", "Calculator"]
+    },
+    {
+      "id": "t02-symbol-read",
+      "tier": "simple",
+      "kind": "read_symbol",
+      "description": "Read a single symbol span with hash anchors",
+      "file": "src/calc.ts",
+      "symbol": "multiply",
+      "expectContains": "return a * b;"
+    },
+    {
+      "id": "t03-etag-unchanged",
+      "tier": "simple",
+      "kind": "read_if_none_match",
+      "description": "Return UNCHANGED with zero body lines on ETag hit",
+      "file": "src/calc.ts"
+    },
+    {
+      "id": "t04-single-line-patch",
+      "tier": "simple",
+      "kind": "patch_single_line",
+      "description": "Fix single-line off-by-one bug using hash anchor without oldText",
+      "file": "src/calc.ts",
+      "line": 2,
+      "newContent": "  return a + b;",
+      "expectContains": "return a + b;"
+    },
+    {
+      "id": "t05-multi-hunk-patch",
+      "tier": "medium",
+      "kind": "patch_multi_hunk",
+      "description": "Apply two non-adjacent edits atomically bottom-up in one call",
+      "file": "src/calc.ts",
+      "edits": [
+        { "line": 6, "content": "  return a * b;" },
+        { "line": 12, "content": "    return this.base + value;" }
+      ],
+      "expectContains": ["return a * b;", "return this.base + value;"]
+    },
+    {
+      "id": "t06-stale-anchor-guard",
+      "tier": "medium",
+      "kind": "stale_anchor_reject",
+      "description": "Refuse stale hash anchor with zero writes and return fresh ±5 window",
+      "file": "src/calc.ts",
+      "badAnchor": "2#00"
+    },
+    {
+      "id": "t07-symbol-patch",
+      "tier": "medium",
+      "kind": "patch_symbol",
+      "description": "Replace named function body via saint_patch_symbol without line numbers",
+      "file": "src/calc.ts",
+      "symbol": "add",
+      "content": "export function add(a: number, b: number): number {\n  return Number(a) + Number(b);\n}",
+      "expectContains": "return Number(a) + Number(b);"
+    },
+    {
+      "id": "t08-jsonc-comment-patch",
+      "tier": "medium",
+      "kind": "patch_jsonc",
+      "description": "Patch JSONC config by JSON Pointer while preserving comments",
+      "file": "tsconfig.json",
+      "ops": [{ "op": "set", "pointer": "/compilerOptions/strict", "value": true }],
+      "expectContains": ["// keep this comment", "\"strict\": true"]
+    },
+    {
+      "id": "t09-toml-comment-patch",
+      "tier": "medium",
+      "kind": "patch_toml",
+      "description": "Patch TOML manifest by pointer while preserving comments",
+      "file": "Cargo.toml",
+      "ops": [{ "op": "set", "pointer": "/package/version", "value": "0.2.0" }],
+      "expectContains": ["# crate version comment", "version = \"0.2.0\""]
+    },
+    {
+      "id": "t10-replace-in-files",
+      "tier": "complex",
+      "kind": "replace_in_files",
+      "description": "Dry-run then atomically rename identifier across multiple files with expectedMatches guard",
+      "pattern": "OLD_TOKEN_NAME",
+      "replacement": "NEW_TOKEN_NAME",
+      "glob": "src/**/*.ts",
+      "expectedMatches": 3,
+      "maxFiles": 5
+    },
+    {
+      "id": "t11-batch-read-write",
+      "tier": "complex",
+      "kind": "batch_read_write",
+      "description": "Execute parallel reads + sequential patch + verification read in one saint_batch turn",
+      "file": "src/service.ts"
+    },
+    {
+      "id": "t12-filtered-log-check",
+      "tier": "complex",
+      "kind": "log_filter_check",
+      "description": "Filter noisy ANSI vitest/tsc/cargo logs by >85% while keeping structured failure location",
+      "minReductionPct": 85
+    }
+  ]
+}

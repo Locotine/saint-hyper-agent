@@ -1,0 +1,188 @@
+{
+  "generatedAt": "2026-12-11T17:52:27.218Z",
+  "platform": "win32",
+  "tsFallback": {
+    "backend": "ts-fallback",
+    "passed": 12,
+    "total": 12,
+    "totalMs": 30.77,
+    "results": [
+      {
+        "id": "t01-outline-read",
+        "tier": "simple",
+        "passed": true,
+        "durationMs": 8.45,
+        "detail": "symbols=add,multiply,Calculator,Calculator.compute"
+      },
+      {
+        "id": "t02-symbol-read",
+        "tier": "simple",
+        "passed": true,
+        "durationMs": 1.55,
+        "detail": "span=5-7"
+      },
+      {
+        "id": "t03-etag-unchanged",
+        "tier": "simple",
+        "passed": true,
+        "durationMs": 0.62,
+        "detail": "unchanged=true (0 body lines)"
+      },
+      {
+        "id": "t04-single-line-patch",
+        "tier": "simple",
+        "passed": true,
+        "durationMs": 2.96,
+        "detail": "newEtag=8ea33f9618450fa8"
+      },
+      {
+        "id": "t05-multi-hunk-patch",
+        "tier": "medium",
+        "passed": true,
+        "durationMs": 2.29,
+        "detail": "2 hunks applied atomically"
+      },
+      {
+        "id": "t06-stale-anchor-guard",
+        "tier": "medium",
+        "passed": true,
+        "durationMs": 0.75,
+        "detail": "rejected cleanly with fresh window"
+      },
+      {
+        "id": "t07-symbol-patch",
+        "tier": "medium",
+        "passed": true,
+        "durationMs": 2.86,
+        "detail": "replaced=1-3"
+      },
+      {
+        "id": "t08-jsonc-comment-patch",
+        "tier": "medium",
+        "passed": true,
+        "durationMs": 2.03,
+        "detail": "comment preserved"
+      },
+      {
+        "id": "t09-toml-comment-patch",
+        "tier": "medium",
+        "passed": true,
+        "durationMs": 2.08,
+        "detail": "comment preserved"
+      },
+      {
+        "id": "t10-replace-in-files",
+        "tier": "complex",
+        "passed": true,
+        "durationMs": 3.85,
+        "detail": "4 matches replaced across 2 files"
+      },
+      {
+        "id": "t11-parallel-read-then-write",
+        "tier": "complex",
+        "passed": true,
+        "durationMs": 2.73,
+        "detail": "2 parallel reads + 1 sequential write + 1 verification read"
+      },
+      {
+        "id": "t12-filtered-log-check",
+        "tier": "complex",
+        "passed": true,
+        "durationMs": 0.6,
+        "detail": "reduction=98% (10718 -> 217 chars)"
+      }
+    ]
+  },
+  "rustBridge": {
+    "backend": "rust-bridge",
+    "passed": 12,
+    "total": 12,
+    "totalMs": 18.07,
+    "results": [
+      {
+        "id": "t01-outline-read",
+        "tier": "simple",
+        "passed": true,
+        "durationMs": 6.69,
+        "detail": "symbols=add,multiply,Calculator,Calculator.compute"
+      },
+      {
+        "id": "t02-symbol-read",
+        "tier": "simple",
+        "passed": true,
+        "durationMs": 0.37,
+        "detail": "span=5-7"
+      },
+      {
+        "id": "t03-etag-unchanged",
+        "tier": "simple",
+        "passed": true,
+        "durationMs": 0.32,
+        "detail": "unchanged=true (0 body lines)"
+      },
+      {
+        "id": "t04-single-line-patch",
+        "tier": "simple",
+        "passed": true,
+        "durationMs": 1.06,
+        "detail": "newEtag=8ea33f9618450fa8"
+      },
+      {
+        "id": "t05-multi-hunk-patch",
+        "tier": "medium",
+        "passed": true,
+        "durationMs": 0.82,
+        "detail": "2 hunks applied atomically"
+      },
+      {
+        "id": "t06-stale-anchor-guard",
+        "tier": "medium",
+        "passed": true,
+        "durationMs": 0.44,
+        "detail": "rejected cleanly with fresh window"
+      },
+      {
+        "id": "t07-symbol-patch",
+        "tier": "medium",
+        "passed": true,
+        "durationMs": 1.25,
+        "detail": "replaced=1-3"
+      },
+      {
+        "id": "t08-jsonc-comment-patch",
+        "tier": "medium",
+        "passed": true,
+        "durationMs": 0.95,
+        "detail": "comment preserved"
+      },
+      {
+        "id": "t09-toml-comment-patch",
+        "tier": "medium",
+        "passed": true,
+        "durationMs": 0.94,
+        "detail": "comment preserved"
+      },
+      {
+        "id": "t10-replace-in-files",
+        "tier": "complex",
+        "passed": true,
+        "durationMs": 3.55,
+        "detail": "4 matches replaced across 2 files"
+      },
+      {
+        "id": "t11-parallel-read-then-write",
+        "tier": "complex",
+        "passed": true,
+        "durationMs": 1.52,
+        "detail": "2 parallel reads + 1 sequential write + 1 verification read"
+      },
+      {
+        "id": "t12-filtered-log-check",
+        "tier": "complex",
+        "passed": true,
+        "durationMs": 0.16,
+        "detail": "reduction=98% (10718 -> 217 chars)"
+      }
+    ]
+  }
+}
