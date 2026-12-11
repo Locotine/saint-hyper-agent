@@ -86,6 +86,11 @@ import {
 } from "../toolInput.ts";
 import { WRITE_TOOL_ANNOTATIONS, type ToolContext, type ToolEntry } from "../toolRuntime.ts";
 import { SAINT_TOOL_GROUPS, type SaintToolGroup } from "../toolDisclosure.ts";
+import {
+  CONTEXT_PRESSURE_ACTIVITY_KINDS,
+  evaluateThreadContextPressure,
+  type ThreadContextPressure,
+} from "../contextPressure.ts";
 import { makeAgentGatewayMcpTransport } from "../mcpTransport.ts";
 import { makeClientScopedSnapshotQuery } from "../clientScopedSnapshotQuery.ts";
 import {
@@ -373,6 +378,74 @@ export const makeAgentGateway = Effect.gen(function* () {
         .pipe(Effect.mapError((error) => new ToolInputError(error.message)));
     });
 
+  const resolveThreadContextPressure = (
+    context: Pick<ToolContext, "callerThreadId" | "callerProvider" | "callerCapabilities">,
+  ): Effect.Effect<ThreadContextPressure | null> =>
+    Effect.gen(function* () {
+      const activities = yield* diagnostics
+        .listActivities({
+          threadId: context.callerThreadId,
+          kinds: CONTEXT_PRESSURE_ACTIVITY_KINDS,
+          limit: 4,
+        })
+        .pipe(Effect.catch(() => Effect.succeed([])));
+      if (activities.length === 0) return null;
+
+      // Fast path: evaluate before querying flowService so below-threshold or
+      // auto-compacting sessions pay zero extra lookups.
+      const baseline = evaluateThreadContextPressure(activities, {
+        forkContinueAvailable: true,
+        newestFirst: true,
+      });
+      if (!baseline || !baseline.suggestForkContinue) {
+        return baseline;
+      }
+
+      const threadId = ThreadId.makeUnsafe(context.callerThreadId);
+      const canWriteThread = context.callerCapabilities.has("thread:write");
+      const step =
+        flowService && canWriteThread
+          ? yield* flowService
+              .nodeForThread(threadId)
+              .pipe(Effect.catch(() => Effect.succeed(null)))
+          : null;
+      const forkContinueAvailable =
+        flowService !== undefined &&
+        canWriteThread &&
+        (step !== null || forkContinue !== undefined);
+      const viaToolDispatch = context.callerProvider !== "claudeAgent" && step === null;
+
+      return evaluateThreadContextPressure(activities, {
+        forkContinueAvailable,
+        viaToolDispatch,
+        newestFirst: true,
+      });
+    });
+
+  const surfacedContextPressureHints = new Set<string>();
+  const SURFACED_CONTEXT_PRESSURE_HINTS_MAX = 512;
+  const resolveContextPressureHint: NonNullable<
+    Parameters<typeof makeAgentGatewayMcpTransport>[0]["resolveContextPressureHint"]
+  > = ({ context }) => {
+    if (!flowService || !context.callerCapabilities.has("thread:write")) {
+      return Effect.succeed(null);
+    }
+    const dedupeKey = `${context.callerThreadId}:${context.callerTurnId ?? "no-turn"}`;
+    if (surfacedContextPressureHints.has(dedupeKey)) {
+      return Effect.succeed(null);
+    }
+    return resolveThreadContextPressure(context).pipe(
+      Effect.map((pressure) => {
+        if (!pressure?.suggestForkContinue || !pressure.hint) return null;
+        while (surfacedContextPressureHints.size >= SURFACED_CONTEXT_PRESSURE_HINTS_MAX) {
+          surfacedContextPressureHints.delete(surfacedContextPressureHints.keys().next().value!);
+        }
+        surfacedContextPressureHints.add(dedupeKey);
+        return pressure.hint;
+      }),
+    );
+  };
+
   const readTools = makeThreadReadTools({
     snapshotQuery,
     projectionTurns,
@@ -383,6 +456,7 @@ export const makeAgentGateway = Effect.gen(function* () {
       homeDir: serverConfig.homeDir,
       chatWorkspaceRoot: serverConfig.chatWorkspaceRoot,
     },
+    resolveContextPressure: resolveThreadContextPressure,
   });
   const diagnosticTools = makeThreadDiagnosticTools({
     snapshotQuery,
@@ -1786,6 +1860,7 @@ export const makeAgentGateway = Effect.gen(function* () {
       clientScoped: serverConfig.clientScoped,
       tools,
       hiddenToolGroups,
+      resolveContextPressureHint,
       onCapabilityDenied: surfaceCapabilityDenial,
       // Namespace-insensitive: a session that never saw the catalog reaches
       // for prefixed spellings (saint_computer_click,

@@ -14,6 +14,7 @@ import {
 import type { ProjectionSnapshotQueryShape } from "../orchestration/Services/ProjectionSnapshotQuery.ts";
 import type { ProjectionTurnRepositoryShape } from "../persistence/Services/ProjectionTurns.ts";
 import type { ProviderDiscoveryServiceShape } from "../provider/Services/ProviderDiscoveryService.ts";
+import type { ThreadContextPressure } from "./contextPressure.ts";
 import { SAINT_HARNESS_POLICY_VERSION } from "./harnessPolicy.ts";
 import { mcpToolResultError, mcpToolResultJson } from "./protocol.ts";
 import {
@@ -45,6 +46,7 @@ import {
   gatewayToolErrorResult,
   GatewayToolError,
   READ_ONLY_TOOL_ANNOTATIONS,
+  type ToolContext,
   type ToolEntry,
 } from "./toolRuntime.ts";
 
@@ -64,6 +66,11 @@ export interface ThreadReadToolsInput {
     threadId: string,
   ) => Effect.Effect<OrchestrationThreadShell, unknown, never>;
   readonly workspacePaths: SpaceAssignmentWorkspacePaths;
+  readonly resolveContextPressure?:
+    | ((
+        context: Pick<ToolContext, "callerThreadId" | "callerProvider" | "callerCapabilities">,
+      ) => Effect.Effect<ThreadContextPressure | null>)
+    | undefined;
 }
 
 export function makeThreadReadTools(input: ThreadReadToolsInput): ReadonlyArray<ToolEntry> {
@@ -74,6 +81,7 @@ export function makeThreadReadTools(input: ThreadReadToolsInput): ReadonlyArray<
     loadProviderAvailabilities,
     requireThreadShell,
     workspacePaths,
+    resolveContextPressure,
   } = input;
 
   const contextTool: ToolEntry = {
@@ -95,6 +103,9 @@ export function makeThreadReadTools(input: ThreadReadToolsInput): ReadonlyArray<
       Effect.gen(function* () {
         const caller = yield* requireThreadShell(context.callerThreadId);
         const turnId = caller.latestTurn?.state === "running" ? caller.latestTurn.turnId : null;
+        const contextPressure = resolveContextPressure
+          ? yield* resolveContextPressure(context).pipe(Effect.catch(() => Effect.succeed(null)))
+          : null;
         return mcpToolResultJson({
           harness: { name: "Saint", policyVersion: SAINT_HARNESS_POLICY_VERSION },
           caller: {
@@ -110,6 +121,7 @@ export function makeThreadReadTools(input: ThreadReadToolsInput): ReadonlyArray<
             diagnostics: context.callerCapabilities.has("diagnostics:read"),
             automations: turnId !== null && context.callerCapabilities.has("automation:write"),
           },
+          ...(contextPressure ? { contextPressure } : {}),
         });
       }).pipe(Effect.catch((error) => Effect.succeed(mcpToolResultError(errorText(error))))),
   };

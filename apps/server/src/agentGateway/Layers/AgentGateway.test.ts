@@ -39,6 +39,8 @@ import { TestClock } from "effect/testing";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 
 import { AutomationService } from "../../automation/Services/AutomationService.ts";
+import { FlowService } from "../../flow/Services/FlowService.ts";
+import { ForkContinue } from "../../orchestration/Services/ForkContinue.ts";
 import { ProjectAgentService } from "../../projectAgent/Services/ProjectAgentService.ts";
 import { TodoService } from "../../todo/Services/TodoService.ts";
 import { GitCore } from "../../git/Services/GitCore.ts";
@@ -445,6 +447,8 @@ function makeHarnessLayer(
     };
     /** Serves the computer_* family in the tool catalog (denial paths only need the names). */
     readonly computerService?: Layer.Layer<ComputerService>;
+    readonly flowService?: Layer.Layer<FlowService>;
+    readonly forkContinue?: Layer.Layer<ForkContinue>;
     readonly retiredWriteAuthorities?: ReadonlyArray<{
       readonly threadId: string;
       readonly sessionKey: string;
@@ -1382,6 +1386,8 @@ function makeHarnessLayer(
     Layer.provide(
       Layer.mergeAll(
         options.computerService ?? Layer.empty,
+        options.flowService ?? Layer.empty,
+        options.forkContinue ?? Layer.empty,
         options.commandReceipts
           ? Layer.succeed(OrchestrationCommandReceiptRepository, options.commandReceipts)
           : Layer.empty,
@@ -6697,4 +6703,82 @@ describe("AgentGateway", () => {
       assert.equal(harness.dispatched.length, 0);
     }).pipe(Effect.provide(gatewayLayer));
   });
+
+  it.effect(
+    "surfaces contextPressure in saint_context and emits a once-per-turn saint_fork_continue hint at >= 70%",
+    () => {
+      const flowLayer = Layer.succeed(FlowService, {
+        nodeForThread: () => Effect.succeed(null),
+      } as unknown as (typeof FlowService)["Service"]);
+      const forkLayer = Layer.succeed(ForkContinue, {
+        forkContinue: () => Effect.succeed(ThreadId.makeUnsafe("thread-forked")),
+      } as unknown as (typeof ForkContinue)["Service"]);
+
+      const { gatewayLayer, makeHarness } = makeHarnessLayer(baseThreads, [], {
+        flowService: flowLayer,
+        forkContinue: forkLayer,
+        diagnosticActivities: [
+          {
+            activityId: "act-ctx-1",
+            threadId: "thread-parent",
+            turnId: "turn-parent-active",
+            tone: "info",
+            kind: "context-window.updated",
+            summary: "Context window updated",
+            payload: { usedTokens: 156_000, maxTokens: 200_000 },
+            sequence: 10,
+            createdAt: NOW,
+          },
+        ],
+      });
+
+      return Effect.gen(function* () {
+        const harness = yield* makeHarness;
+
+        const ctx = yield* harness.callTool({
+          token: "token-parent",
+          name: "saint_context",
+          args: {},
+        });
+        assert.isFalse(isToolError(ctx.result));
+        const ctxBody = toolResultJson(ctx.result) as {
+          contextPressure?: {
+            usedPercent: number;
+            thresholdPercent: number;
+            suggestForkContinue: boolean;
+            hint?: string;
+          };
+        };
+        assert.equal(ctxBody.contextPressure?.usedPercent, 78);
+        assert.equal(ctxBody.contextPressure?.thresholdPercent, 70);
+        assert.isTrue(ctxBody.contextPressure?.suggestForkContinue);
+        assert.include(ctxBody.contextPressure?.hint ?? "", "saint_fork_continue");
+        // saint_context embeds contextPressure in JSON and does not add a duplicate text block.
+        assert.equal(((ctx.result as { content: unknown[] } | undefined)?.content ?? []).length, 1);
+
+        // First ordinary tool call on the turn receives the hint as content[1].
+        const firstCall = yield* harness.callTool({
+          token: "token-parent",
+          name: "saint_list_projects",
+          args: {},
+        });
+        const firstContent =
+          (firstCall.result as { content: Array<{ type: string; text: string }> } | undefined)
+            ?.content ?? [];
+        assert.equal(firstContent.length, 2);
+        assert.include(firstContent[1]!.text, "saint_fork_continue");
+
+        // Second tool call on the same turn is deduplicated (no repeated hint).
+        const secondCall = yield* harness.callTool({
+          token: "token-parent",
+          name: "saint_list_projects",
+          args: {},
+        });
+        const secondContent =
+          (secondCall.result as { content: Array<{ type: string; text: string }> } | undefined)
+            ?.content ?? [];
+        assert.equal(secondContent.length, 1);
+      }).pipe(Effect.provide(gatewayLayer));
+    },
+  );
 });

@@ -191,6 +191,15 @@ export function makeAgentGatewayMcpTransport(input: {
   readonly hiddenToolGroups?: (
     context: Omit<ToolContext, "jsonRpcRequestId">,
   ) => Effect.Effect<ReadonlySet<SaintToolGroup>>;
+  /**
+   * Optional advisory text appended to a successful tool call result when the
+   * caller thread's context window crosses FORK_CONTINUE_CONTEXT_THRESHOLD.
+   * Must not fail; returns null when no hint should be emitted.
+   */
+  readonly resolveContextPressureHint?: (call: {
+    readonly toolName: string;
+    readonly context: Omit<ToolContext, "jsonRpcRequestId">;
+  }) => Effect.Effect<string | null>;
 }): AgentGatewayShape["handleMcpPost"] {
   const toolsByName = new Map(input.tools.map((tool) => [tool.definition.name, tool]));
   // The catalog is immutable after construction, so the sanitized `tools/list`
@@ -420,6 +429,22 @@ export function makeAgentGatewayMcpTransport(input: {
           const result = yield* Effect.suspend(() => tool.handler(args, invocationContext)).pipe(
             Effect.catchDefect((defect) => Effect.succeed(mcpToolResultError(errorText(defect)))),
           );
+          if (
+            !result.isError &&
+            toolName !== "saint_fork_continue" &&
+            toolName !== "saint_context" &&
+            input.resolveContextPressureHint
+          ) {
+            const hint = yield* input
+              .resolveContextPressureHint({ toolName, context })
+              .pipe(Effect.catch(() => Effect.succeed(null)));
+            if (hint) {
+              return jsonRpcResult(request.id, {
+                ...result,
+                content: [...result.content, { type: "text", text: hint }],
+              });
+            }
+          }
           return jsonRpcResult(request.id, result);
         }
         default:

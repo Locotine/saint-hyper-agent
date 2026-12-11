@@ -119,6 +119,9 @@ function makeTransport(input: {
   readonly computerToolNames?: ReadonlyArray<string>;
   readonly onCapabilityDenied?: (denial: McpTransportTestDenial) => Effect.Effect<void>;
   readonly hiddenToolGroups?: ReadonlySet<SaintToolGroup>;
+  readonly resolveContextPressureHint?: Parameters<
+    typeof makeAgentGatewayMcpTransport
+  >[0]["resolveContextPressureHint"];
 }) {
   const threads = new Map(input.threads.map((thread) => [String(thread.id), thread]));
   let nextSession = 0;
@@ -211,6 +214,9 @@ function makeTransport(input: {
     ...(input.onCapabilityDenied ? { onCapabilityDenied: input.onCapabilityDenied } : {}),
     ...(input.hiddenToolGroups
       ? { hiddenToolGroups: () => Effect.succeed(input.hiddenToolGroups!) }
+      : {}),
+    ...(input.resolveContextPressureHint
+      ? { resolveContextPressureHint: input.resolveContextPressureHint }
       : {}),
     ...(input.computerToolNames
       ? {
@@ -1030,5 +1036,89 @@ describe("makeAgentGatewayMcpTransport capability truth", () => {
       assert.include(rpcErrorOf(mismatch).message, "Do not retry with this token");
       assert.deepEqual(denials, []);
     }),
+  );
+
+  it.effect(
+    "appends context-pressure hint to successful tool results without mutating content[0] and skips errors/fork/context",
+    () =>
+      Effect.gen(function* () {
+        const hintCalls: string[] = [];
+        const okTool: ToolEntry = {
+          requiredCapability: "thread:read",
+          definition: {
+            name: "saint_demo_read",
+            description: "Demo read",
+            inputSchema: { type: "object", properties: {}, additionalProperties: false },
+          },
+          handler: () => Effect.succeed({ content: [{ type: "text", text: '{"ok":true}' }] }),
+        };
+        const errTool: ToolEntry = {
+          requiredCapability: "thread:read",
+          definition: {
+            name: "saint_demo_err",
+            description: "Demo err",
+            inputSchema: { type: "object", properties: {}, additionalProperties: false },
+          },
+          handler: () =>
+            Effect.succeed({ content: [{ type: "text", text: "boom" }], isError: true }),
+        };
+        const forkTool: ToolEntry = {
+          requiredCapability: "thread:read",
+          definition: {
+            name: "saint_fork_continue",
+            description: "Fork continue",
+            inputSchema: { type: "object", properties: {}, additionalProperties: false },
+          },
+          handler: () =>
+            Effect.succeed({ content: [{ type: "text", text: '{"continued":true}' }] }),
+        };
+        const ctxTool: ToolEntry = {
+          requiredCapability: "thread:read",
+          definition: {
+            name: "saint_context",
+            description: "Context",
+            inputSchema: { type: "object", properties: {}, additionalProperties: false },
+          },
+          handler: () => Effect.succeed({ content: [{ type: "text", text: '{"harness":{}}' }] }),
+        };
+
+        const transport = makeTransport({
+          threads: [makeThread("thread-hint")],
+          tools: [okTool, errTool, forkTool, ctxTool],
+          resolveContextPressureHint: ({ toolName }) =>
+            Effect.sync(() => {
+              hintCalls.push(toolName);
+              return "[Saint context 78% >= 70%] Call saint_fork_continue.";
+            }),
+        });
+
+        const okRes = yield* post(transport, "token-1", toolCallBody("saint_demo_read"));
+        const okContent = (
+          okRes.body as { result: { content: Array<{ type: string; text: string }> } }
+        ).result.content;
+        assert.equal(okContent.length, 2);
+        assert.equal(okContent[0]!.text, '{"ok":true}');
+        assert.include(okContent[1]!.text, "saint_fork_continue");
+
+        const errRes = yield* post(transport, "token-1", toolCallBody("saint_demo_err"));
+        const errContent = (
+          errRes.body as { result: { content: Array<{ type: string; text: string }> } }
+        ).result.content;
+        assert.equal(errContent.length, 1);
+
+        const forkRes = yield* post(transport, "token-1", toolCallBody("saint_fork_continue"));
+        const forkContent = (
+          forkRes.body as { result: { content: Array<{ type: string; text: string }> } }
+        ).result.content;
+        assert.equal(forkContent.length, 1);
+
+        const ctxRes = yield* post(transport, "token-1", toolCallBody("saint_context"));
+        const ctxContent = (
+          ctxRes.body as { result: { content: Array<{ type: string; text: string }> } }
+        ).result.content;
+        assert.equal(ctxContent.length, 1);
+
+        assert.deepEqual(hintCalls, ["saint_demo_read"]);
+      }),
   );
 });
