@@ -637,32 +637,23 @@ impl LanRelayManager {
     /// (for example Tailscale) is not up yet immediately after OS boot, retries briefly
     /// without silently falling back to a different interface or resetting `desired_enabled`.
     pub fn auto_start_if_enabled(self: &Arc<Self>) {
-        let should_start = {
-            let guard = match self.inner.lock() {
+        let (retry_tx, mut retry_rx) = watch::channel(false);
+        {
+            let mut guard = match self.inner.lock() {
                 Ok(g) => g,
                 Err(p) => p.into_inner(),
             };
-            guard.desired_enabled && !guard.enabled
-        };
-        if !should_start {
-            return;
+            if !guard.desired_enabled || guard.enabled {
+                return;
+            }
+            if let Some(old) = guard.retry_stop_tx.replace(retry_tx) {
+                let _ = old.send(true);
+            }
         }
         let manager = Arc::clone(self);
-        tokio::spawn(async move {
-            let (retry_tx, mut retry_rx) = watch::channel(false);
-            {
-                let mut guard = match manager.inner.lock() {
-                    Ok(g) => g,
-                    Err(p) => p.into_inner(),
-                };
-                if !guard.desired_enabled || guard.enabled {
-                    return;
-                }
-                if let Some(old) = guard.retry_stop_tx.replace(retry_tx) {
-                    let _ = old.send(true);
-                }
-            }
-
+        // Called synchronously from Tauri's `.setup()` hook on the UI thread,
+        // where no Tokio runtime context is entered; must use Tauri's runtime handle.
+        tauri::async_runtime::spawn(async move {
             for attempt in 0..=STARTUP_INTERFACE_MAX_RETRIES {
                 if *retry_rx.borrow() {
                     return;
@@ -4765,6 +4756,63 @@ mod tests {
         assert!(validate_relay_session(&restarted.inner, &qr_secret, None).is_none());
         assert!(validate_relay_session(&restarted.inner, &code_secret, None).is_some());
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn auto_start_if_enabled_does_not_panic_outside_tokio_runtime() {
+        assert!(
+            tokio::runtime::Handle::try_current().is_err(),
+            "test must run on a plain OS thread without an entered Tokio runtime (like Tauri setup)"
+        );
+
+        let root = std::env::temp_dir().join(format!(
+            "saint-relay-autostart-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let paths = crate::state::SaintPaths::from_base_dir(root.clone());
+        let backend = Arc::new(BackendSupervisor::new(paths.clone()));
+        let remote_ssh = Arc::new(RemoteSshManager::new(paths.clone()));
+
+        let manager = Arc::new(LanRelayManager::new(
+            paths.lan_relay_state_path.clone(),
+            backend,
+            remote_ssh,
+        ));
+        {
+            let mut guard = manager.inner.lock().unwrap();
+            guard.desired_enabled = true;
+            // Use an unassigned CGNAT/Tailscale IP so the startup loop enters
+            // the retry/waiting branch without binding a real host port.
+            guard.bind_address = Some(Ipv4Addr::new(100, 127, 254, 254));
+            guard.bind_interface_name = Some("Tailscale".to_string());
+            guard.bind_interface_kind = Some("tailscale".to_string());
+        }
+
+        // Before the fix this panicked at `tokio::spawn` with "there is no reactor running".
+        manager.auto_start_if_enabled();
+        assert!(
+            manager.inner.lock().unwrap().retry_stop_tx.is_some(),
+            "startup retry cancellation channel must be registered before returning"
+        );
+
+        // Wait briefly for the spawned task on Tauri's runtime to run its first check.
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let mut entered_wait = false;
+        while std::time::Instant::now() < deadline {
+            if manager.inner.lock().unwrap().waiting_for_interface {
+                entered_wait = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            entered_wait,
+            "spawned auto-start task should execute on Tauri's async runtime"
+        );
+
+        manager.stop_sync();
+        assert!(!manager.inner.lock().unwrap().waiting_for_interface);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

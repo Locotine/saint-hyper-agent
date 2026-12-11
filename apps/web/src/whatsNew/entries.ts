@@ -22,6 +22,18 @@ import type { WhatsNewEntry } from "./logic";
 
 export const WHATS_NEW_ENTRIES: readonly WhatsNewEntry[] = [
   {
+    version: "1.4.3",
+    date: "Dec 11",
+    features: [
+      {
+        id: "lan-relay-startup-runtime-fix",
+        title: "Fixed desktop launch crash with LAN / Tailscale relay enabled",
+        description:
+          "Saint Desktop now auto-resumes a previously enabled LAN or Tailscale relay on Tauri's async runtime during startup instead of panicking on the UI thread, so upgrading or restarting with mobile pairing enabled works reliably.",
+      },
+    ],
+  },
+  {
     version: "1.4.2",
     date: "Dec 11",
     features: [

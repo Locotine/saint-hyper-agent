@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.4.3 — 2026-12-11
+
+**Fixed an immediate desktop startup crash when LAN / Tailscale relay auto-resume was previously enabled.**
+
+### Fixed
+
+- **Desktop panic on launch when LAN / Tailscale relay was enabled (`apps/desktop-rust/src/lan_relay.rs`)**: `LanRelayManager::auto_start_if_enabled()`, which runs synchronously from Tauri's `.setup()` hook on the UI thread before any Tokio runtime context is entered, previously called `tokio::spawn` directly and panicked (`there is no reactor running`) whenever `~/.saint/userdata/lan-relay-state.json` had `"enabled": true`. Switched it to `tauri::async_runtime::spawn`, registered the startup retry cancellation channel before spawning to prevent a cancellation race with `stop_sync()` / `set_enabled(false)`, and added a synchronous regression test verifying `auto_start_if_enabled()` succeeds outside a Tokio runtime.
+
 ## 1.4.2 — 2026-12-11
 
 **Fixed installed mobile PWA top-edge header clipping under iPhone Dynamic Island / notch / status bar, unified safe-area layout across all common iOS, iPadOS, and Android devices in portrait and landscape, and enabled the mobile Right Sidebar (Diff, Files, Terminal, Git, PR, Subagents, Side chats) on mobile PWA & web.**
