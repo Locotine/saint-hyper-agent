@@ -835,5 +835,230 @@ export function makeAgentGatewayFastFileTools(input: FastFileToolsInput): Readon
       ),
   };
 
-  return [codeRead, codeSearch, patchLines, patchSymbol, replaceInFiles, patchJson];
+  const baseTools = [codeRead, codeSearch, patchLines, patchSymbol, replaceInFiles, patchJson];
+  const batchableByName = new Map<string, ToolEntry>(
+    baseTools.map((entry) => [entry.definition.name, entry]),
+  );
+  const FAST_BATCH_MAX_CALLS = 20;
+  const FAST_BATCH_READ_CONCURRENCY = 6;
+  const FAST_BATCH_TOOL_NAMES = baseTools.map((entry) => entry.definition.name);
+
+  interface BatchSubCall {
+    readonly index: number;
+    readonly tool: string;
+    readonly args: Record<string, unknown>;
+    readonly entry: ToolEntry;
+  }
+
+  interface BatchSubResult {
+    readonly index: number;
+    readonly tool: string;
+    readonly ok: boolean;
+    readonly result?: unknown;
+    readonly error?: string;
+    readonly skipped?: boolean;
+  }
+
+  const executeSubCall = (
+    call: BatchSubCall,
+    context: ToolContext,
+  ): Effect.Effect<BatchSubResult> =>
+    Effect.gen(function* () {
+      if (!context.callerCapabilities.has(call.entry.requiredCapability)) {
+        return {
+          index: call.index,
+          tool: call.tool,
+          ok: false,
+          error: `capability_denied: Tool "${call.tool}" requires "${call.entry.requiredCapability}".`,
+        };
+      }
+      if (call.entry.requiresActiveTurn) {
+        const turnGate = yield* context.assertCallerTurnActive().pipe(Effect.result);
+        if (turnGate._tag === "Failure") {
+          return {
+            index: call.index,
+            tool: call.tool,
+            ok: false,
+            error: `${turnGate.failure.code}: ${turnGate.failure.message}`,
+          };
+        }
+      }
+      const outcome = yield* call.entry.handler(call.args, context);
+      const text = outcome.content[0]?.type === "text" ? outcome.content[0].text : "";
+      if (outcome.isError) {
+        return { index: call.index, tool: call.tool, ok: false, error: text || "Tool error." };
+      }
+      let parsedBody: unknown = text;
+      try {
+        parsedBody = JSON.parse(text);
+      } catch {
+        // Keep raw text when not JSON
+      }
+      const domainOk =
+        parsedBody !== null &&
+        typeof parsedBody === "object" &&
+        "ok" in parsedBody &&
+        (parsedBody as { ok?: unknown }).ok === false
+          ? false
+          : true;
+      return {
+        index: call.index,
+        tool: call.tool,
+        ok: domainOk,
+        result: parsedBody,
+      };
+    });
+
+  const batchTool: ToolEntry = {
+    requiredCapability: "thread:read",
+    definition: {
+      name: "saint_batch",
+      description:
+        "Execute up to 20 fast code/file tool calls (saint_code_read, saint_code_search, saint_patch_lines, saint_patch_symbol, saint_patch_json, saint_replace_in_files) in one turn. Consecutive read/search calls run in parallel; write calls run sequentially in order with full per-call capability and active-turn checks.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          calls: {
+            type: "array",
+            minItems: 1,
+            maxItems: FAST_BATCH_MAX_CALLS,
+            items: {
+              type: "object",
+              properties: {
+                tool: {
+                  type: "string",
+                  enum: FAST_BATCH_TOOL_NAMES,
+                  description: "Fast file tool name to invoke.",
+                },
+                arguments: {
+                  type: "object",
+                  description: "Arguments matching that tool's input schema.",
+                },
+              },
+              required: ["tool", "arguments"],
+              additionalProperties: false,
+            },
+          },
+          stopOnError: {
+            type: "boolean",
+            description:
+              "Abort remaining calls after the first failure (default: true when batch includes writes, false for read-only batches).",
+          },
+        },
+        required: ["calls"],
+        additionalProperties: false,
+      },
+      annotations: {
+        title: "Batch fast file tools",
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: false,
+        openWorldHint: false,
+      },
+    },
+    handler: (args, context) =>
+      asToolResult(
+        Effect.gen(function* () {
+          const parsed = yield* readArgs(() => {
+            const rawCalls = args.calls;
+            if (
+              !Array.isArray(rawCalls) ||
+              rawCalls.length === 0 ||
+              rawCalls.length > FAST_BATCH_MAX_CALLS
+            ) {
+              throw new ToolInputError(
+                `Argument "calls" must be a non-empty array of at most ${FAST_BATCH_MAX_CALLS} calls.`,
+              );
+            }
+            const calls: BatchSubCall[] = rawCalls.map((item, index) => {
+              if (!item || typeof item !== "object" || Array.isArray(item)) {
+                throw new ToolInputError(`Argument "calls[${index}]" must be an object.`);
+              }
+              const record = item as Record<string, unknown>;
+              const toolName = typeof record.tool === "string" ? record.tool.trim() : "";
+              const entry = batchableByName.get(toolName);
+              if (!entry) {
+                throw new ToolInputError(
+                  `Unsupported batch tool "${toolName}" at calls[${index}]. Allowed: ${FAST_BATCH_TOOL_NAMES.join(", ")}.`,
+                );
+              }
+              const rawArgs = record.arguments;
+              if (!rawArgs || typeof rawArgs !== "object" || Array.isArray(rawArgs)) {
+                throw new ToolInputError(`Argument "calls[${index}].arguments" must be an object.`);
+              }
+              return {
+                index,
+                tool: toolName,
+                args: rawArgs as Record<string, unknown>,
+                entry,
+              };
+            });
+            const hasWrite = calls.some((c) => c.entry.requiredCapability !== "thread:read");
+            const explicitStop = readBooleanArg(args, "stopOnError");
+            return {
+              calls,
+              stopOnError: explicitStop ?? hasWrite,
+            };
+          });
+
+          const results: BatchSubResult[] = [];
+          let aborted = false;
+          let cursor = 0;
+
+          while (cursor < parsed.calls.length) {
+            if (aborted) {
+              const skipped = parsed.calls[cursor]!;
+              results.push({
+                index: skipped.index,
+                tool: skipped.tool,
+                ok: false,
+                skipped: true,
+              });
+              cursor += 1;
+              continue;
+            }
+
+            // Collect contiguous read-only calls into one parallel wave.
+            if (parsed.calls[cursor]!.entry.requiredCapability === "thread:read") {
+              const wave: BatchSubCall[] = [];
+              while (
+                cursor < parsed.calls.length &&
+                parsed.calls[cursor]!.entry.requiredCapability === "thread:read"
+              ) {
+                wave.push(parsed.calls[cursor]!);
+                cursor += 1;
+              }
+              const waveResults = yield* Effect.all(
+                wave.map((sub) => executeSubCall(sub, context)),
+                { concurrency: FAST_BATCH_READ_CONCURRENCY },
+              );
+              results.push(...waveResults);
+              if (parsed.stopOnError && waveResults.some((item) => !item.ok)) {
+                aborted = true;
+              }
+              continue;
+            }
+
+            // Write calls execute strictly sequentially in order.
+            const writeCall = parsed.calls[cursor]!;
+            cursor += 1;
+            const res = yield* executeSubCall(writeCall, context);
+            results.push(res);
+            if (parsed.stopOnError && !res.ok) {
+              aborted = true;
+            }
+          }
+
+          const failed = results.filter((item) => !item.ok).length;
+          return {
+            ok: failed === 0,
+            executed: results.filter((item) => !item.skipped).length,
+            failed,
+            results,
+          };
+        }),
+      ),
+  };
+
+  return [codeRead, codeSearch, batchTool, patchLines, patchSymbol, replaceInFiles, patchJson];
 }

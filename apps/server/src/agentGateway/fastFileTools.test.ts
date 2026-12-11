@@ -60,6 +60,7 @@ describe("makeAgentGatewayFastFileTools", () => {
       expect(readOnly.map((t) => t.definition.name)).toEqual([
         "saint_code_read",
         "saint_code_search",
+        "saint_batch",
       ]);
 
       const fullAccess = filterToolsByCapability(
@@ -69,6 +70,7 @@ describe("makeAgentGatewayFastFileTools", () => {
       expect(fullAccess.map((t) => t.definition.name)).toEqual([
         "saint_code_read",
         "saint_code_search",
+        "saint_batch",
         "saint_patch_lines",
         "saint_patch_symbol",
         "saint_replace_in_files",
@@ -249,6 +251,83 @@ describe("makeAgentGatewayFastFileTools", () => {
       expect(staleSym.json.ok).toBe(false);
       expect(staleSym.json.stale).toBe(true);
       expect(await readFile(filePath, "utf8")).toContain("return `hello ${name}`;");
+    } finally {
+      await rm(workspace, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    }
+  });
+
+  it("batches parallel reads, serializes writes, enforces per-call capabilities, and honors stopOnError", async () => {
+    const workspace = await mkdtemp(path.join(os.tmpdir(), "saint-fast-batch-"));
+    try {
+      await writeFile(path.join(workspace, "a.ts"), "export const a = 1;\n");
+      await writeFile(path.join(workspace, "b.ts"), "export const b = 2;\n");
+
+      const tools = makeAgentGatewayFastFileTools({
+        engine: createTsFastToolsEngine(),
+        resolveWorkspaceRoot: () => Effect.succeed(workspace),
+      });
+
+      // Read-only caller can batch reads but write sub-calls are denied with capability_denied
+      const readOnlyCtx = makeToolContext(["thread:read"]);
+      const deniedBatch = await callTool(
+        tools,
+        "saint_batch",
+        {
+          calls: [
+            { tool: "saint_code_read", arguments: { path: "a.ts", mode: "lines" } },
+            {
+              tool: "saint_patch_lines",
+              arguments: {
+                path: "a.ts",
+                edits: [
+                  { start: formatAnchor(1, "export const a = 1;"), content: "export const a = 9;" },
+                ],
+              },
+            },
+            { tool: "saint_code_read", arguments: { path: "b.ts", mode: "lines" } },
+          ],
+        },
+        readOnlyCtx,
+      );
+      expect(deniedBatch.isError).toBe(false);
+      expect(deniedBatch.json.ok).toBe(false);
+      expect(deniedBatch.json.results[0].ok).toBe(true);
+      expect(deniedBatch.json.results[1].ok).toBe(false);
+      expect(deniedBatch.json.results[1].error).toContain("capability_denied");
+      // Default stopOnError=true for write batches skips subsequent call
+      expect(deniedBatch.json.results[2].skipped).toBe(true);
+      expect(await readFile(path.join(workspace, "a.ts"), "utf8")).toBe("export const a = 1;\n");
+
+      // Full-access caller runs parallel reads -> sequential write -> read seeing the written value
+      const fullCtx = makeToolContext(["thread:read", "workspace:write"]);
+      const fullBatch = await callTool(
+        tools,
+        "saint_batch",
+        {
+          calls: [
+            { tool: "saint_code_read", arguments: { path: "a.ts", mode: "lines" } },
+            { tool: "saint_code_read", arguments: { path: "b.ts", mode: "lines" } },
+            {
+              tool: "saint_patch_lines",
+              arguments: {
+                path: "a.ts",
+                edits: [
+                  {
+                    start: formatAnchor(1, "export const a = 1;"),
+                    content: "export const a = 99;",
+                  },
+                ],
+              },
+            },
+            { tool: "saint_code_read", arguments: { path: "a.ts", mode: "lines" } },
+          ],
+        },
+        fullCtx,
+      );
+      expect(fullBatch.isError).toBe(false);
+      expect(fullBatch.json.ok).toBe(true);
+      expect(fullBatch.json.executed).toBe(4);
+      expect(fullBatch.json.results[3].result.content).toContain("export const a = 99;");
     } finally {
       await rm(workspace, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
     }
