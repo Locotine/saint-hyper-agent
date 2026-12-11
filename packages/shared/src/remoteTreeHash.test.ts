@@ -54,10 +54,25 @@ describe("remote tree hash", () => {
 
   it("counts a symlink's target, not the file it points to", () => {
     withTree({ "a.txt": "x" }, (dir) => {
-      symlinkSync("a.txt", join(dir, "link"));
+      const linkPath = join(dir, "link");
+      if (process.platform === "win32") {
+        // Junctions work on Windows without Developer Mode and still report
+        // isSymbolicLink() === true and distinct readlinkSync() targets.
+        const targetA = join(dir, "dir-a");
+        const targetB = join(dir, "dir-b");
+        mkdirSync(targetA);
+        mkdirSync(targetB);
+        symlinkSync(targetA, linkPath, "junction");
+        const before = hashDirectory(dir);
+        rmSync(linkPath);
+        symlinkSync(targetB, linkPath, "junction");
+        expect(hashDirectory(dir)).not.toBe(before);
+        return;
+      }
+      symlinkSync("a.txt", linkPath);
       const before = hashDirectory(dir);
-      rmSync(join(dir, "link"));
-      symlinkSync("elsewhere", join(dir, "link"));
+      rmSync(linkPath);
+      symlinkSync("elsewhere", linkPath);
       expect(hashDirectory(dir)).not.toBe(before);
     });
   });

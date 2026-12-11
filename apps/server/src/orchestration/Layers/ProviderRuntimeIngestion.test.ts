@@ -811,7 +811,9 @@ describe("ProviderRuntimeIngestion", () => {
       const message = await projectedMessage(harness, "assistant:measure-item");
       expect(message?.text).toBe("abcdefghijkl".repeat(260));
       expect(message?.streaming).toBe(false);
-      if (batchAssistantText) expect(counts.runtimeRows).toBeLessThan(130);
+      // Windows ~15.6ms timer tick makes 10ms sleeps land at 2 deltas per 25ms window (~130 rows).
+      if (batchAssistantText)
+        expect(counts.runtimeRows).toBeLessThan(process.platform === "win32" ? 160 : 130);
       else expect(counts.runtimeRows).toBe(260);
       expect(
         writesByTable.find(

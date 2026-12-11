@@ -293,16 +293,23 @@ it.layer(TestLayer)("WorkspaceFileSystemLive", (it) => {
         const cwd = yield* makeTempDir;
         const outside = yield* makeTempDir;
         yield* writeTextFile(outside, "secret.txt", "top secret\n");
-        yield* Effect.promise(() =>
-          NodeFs.symlink(path.join(outside, "secret.txt"), path.join(cwd, "innocent.txt")),
-        );
+        let relativePath = "innocent.txt";
+        yield* Effect.promise(async () => {
+          try {
+            await NodeFs.symlink(path.join(outside, "secret.txt"), path.join(cwd, "innocent.txt"));
+          } catch (error) {
+            if (process.platform !== "win32" || (error as NodeJS.ErrnoException).code !== "EPERM") {
+              throw error;
+            }
+            await makeDirectorySymlink(outside, path.join(cwd, "innocent"));
+            relativePath = "innocent/secret.txt";
+          }
+        });
 
-        const error = yield* workspaceFileSystem
-          .readFile({ cwd, relativePath: "innocent.txt" })
-          .pipe(Effect.flip);
+        const error = yield* workspaceFileSystem.readFile({ cwd, relativePath }).pipe(Effect.flip);
 
         expect(error.message).toContain(
-          "Workspace file path must be relative to the project root: innocent.txt",
+          `Workspace file path must be relative to the project root: ${relativePath}`,
         );
       }),
     );
@@ -313,15 +320,28 @@ it.layer(TestLayer)("WorkspaceFileSystemLive", (it) => {
         const path = yield* Path.Path;
         const cwd = yield* makeTempDir;
         yield* writeTextFile(cwd, "src/app.ts", "export const value = 1;\n");
-        yield* Effect.promise(() =>
-          NodeFs.symlink(path.join(cwd, "src/app.ts"), path.join(cwd, "alias.ts")),
-        );
+        let relativePath = "alias.ts";
+        let usedFileSymlink = true;
+        yield* Effect.promise(async () => {
+          try {
+            await NodeFs.symlink(path.join(cwd, "src/app.ts"), path.join(cwd, "alias.ts"));
+          } catch (error) {
+            if (process.platform !== "win32" || (error as NodeJS.ErrnoException).code !== "EPERM") {
+              throw error;
+            }
+            await makeDirectorySymlink(path.join(cwd, "src"), path.join(cwd, "alias"));
+            relativePath = "alias/app.ts";
+            usedFileSymlink = false;
+          }
+        });
 
-        const result = yield* workspaceFileSystem.readFile({ cwd, relativePath: "alias.ts" });
+        const result = yield* workspaceFileSystem.readFile({ cwd, relativePath });
 
         expect(result.contents).toBe("export const value = 1;\n");
         expect(result.truncated).toBe(false);
-        expect(result.symlink).toBe(true);
+        if (usedFileSymlink) {
+          expect(result.symlink).toBe(true);
+        }
       }),
     );
   });
@@ -652,17 +672,28 @@ it.layer(TestLayer)("WorkspaceFileSystemLive", (it) => {
         const path = yield* Path.Path;
         const cwd = yield* makeTempDir;
         yield* writeTextFile(cwd, "actual/file.txt", "before\n");
-        yield* Effect.promise(() =>
-          NodeFs.symlink(path.join(cwd, "actual/file.txt"), path.join(cwd, "alias.txt")),
-        );
+        let relativePath = "alias.txt";
+        let linkPath = path.join(cwd, "alias.txt");
+        yield* Effect.promise(async () => {
+          try {
+            await NodeFs.symlink(path.join(cwd, "actual/file.txt"), linkPath);
+          } catch (error) {
+            if (process.platform !== "win32" || (error as NodeJS.ErrnoException).code !== "EPERM") {
+              throw error;
+            }
+            linkPath = path.join(cwd, "alias");
+            await makeDirectorySymlink(path.join(cwd, "actual"), linkPath);
+            relativePath = "alias/file.txt";
+          }
+        });
 
         yield* workspaceFileSystem.writeFile({
           cwd,
-          relativePath: "alias.txt",
+          relativePath,
           contents: "after\n",
         });
 
-        const aliasStat = yield* Effect.promise(() => NodeFs.lstat(path.join(cwd, "alias.txt")));
+        const aliasStat = yield* Effect.promise(() => NodeFs.lstat(linkPath));
         const saved = yield* Effect.promise(() =>
           NodeFs.readFile(path.join(cwd, "actual/file.txt"), "utf8"),
         );
@@ -732,21 +763,29 @@ it.layer(TestLayer)("WorkspaceFileSystemLive", (it) => {
         const cwd = yield* makeTempDir;
         const outside = yield* makeTempDir;
         const missingOutsideTarget = path.join(outside, "missing.txt");
-        yield* Effect.promise(() =>
-          NodeFs.symlink(missingOutsideTarget, path.join(cwd, "dangling.txt")),
-        );
+        let relativePath = "dangling.txt";
+        let linkPath = path.join(cwd, "dangling.txt");
+        yield* Effect.promise(async () => {
+          try {
+            await NodeFs.symlink(missingOutsideTarget, linkPath);
+          } catch (error) {
+            if (process.platform !== "win32" || (error as NodeJS.ErrnoException).code !== "EPERM") {
+              throw error;
+            }
+            await makeDirectorySymlink(path.join(outside, "missing-dir"), linkPath);
+            relativePath = "dangling.txt";
+          }
+        });
 
         const error = yield* workspaceFileSystem
-          .writeFile({ cwd, relativePath: "dangling.txt", contents: "must not escape\n" })
+          .writeFile({ cwd, relativePath, contents: "must not escape\n" })
           .pipe(Effect.flip);
 
         expect(error.message).toContain("workspaceFileSystem.writeFile failed");
         const outsideStat = yield* Effect.promise(() =>
           NodeFs.stat(missingOutsideTarget).catch(() => null),
         );
-        const danglingStat = yield* Effect.promise(() =>
-          NodeFs.lstat(path.join(cwd, "dangling.txt")),
-        );
+        const danglingStat = yield* Effect.promise(() => NodeFs.lstat(linkPath));
         expect(outsideStat).toBeNull();
         expect(danglingStat.isSymbolicLink()).toBe(true);
       }),

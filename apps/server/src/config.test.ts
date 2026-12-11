@@ -104,7 +104,7 @@ describe("resolveCanonicalWorkspaceRoots", () => {
     const realHome = path.join(root, "real-home");
     fs.mkdirSync(realHome, { recursive: true });
     const symlinkedHome = path.join(root, "home-link");
-    fs.symlinkSync(realHome, symlinkedHome, "dir");
+    fs.symlinkSync(realHome, symlinkedHome, process.platform === "win32" ? "junction" : "dir");
 
     const result = await runResolveCanonicalWorkspaceRoots({
       homeDir: symlinkedHome,
@@ -135,7 +135,11 @@ describe("resolveCanonicalWorkspaceRoots", () => {
     // report scenario (e.g. iCloud-managed Documents on macOS). Neither
     // Saint/ nor Saint/Studio exist yet underneath it.
     const symlinkedDocuments = path.join(homeDir, "Documents");
-    fs.symlinkSync(realDocuments, symlinkedDocuments, "dir");
+    fs.symlinkSync(
+      realDocuments,
+      symlinkedDocuments,
+      process.platform === "win32" ? "junction" : "dir",
+    );
 
     const result = await runResolveCanonicalWorkspaceRoots({
       homeDir,

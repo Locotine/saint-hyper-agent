@@ -78,6 +78,19 @@ describe("a nested default Codex source", () => {
       path.join(f.sourceHome, "auth.json"),
     );
     expect(launch.authTracking.sourceConfigPath).toBe(path.join(f.sourceHome, "config.toml"));
+    const expectLinkedToSource = (overlayPath: string, sourcePath: string) => {
+      const overlayStat = fs.lstatSync(overlayPath, { bigint: true });
+      if (overlayStat.isSymbolicLink()) {
+        expect(fs.realpathSync(overlayPath)).toBe(sourcePath);
+        return;
+      }
+      const sourceStat = fs.lstatSync(sourcePath, { bigint: true });
+      expect(overlayStat.isFile()).toBe(true);
+      expect(sourceStat.isFile()).toBe(true);
+      expect(overlayStat.nlink).toBeGreaterThanOrEqual(2n);
+      expect(overlayStat.dev).toBe(sourceStat.dev);
+      expect(overlayStat.ino).toBe(sourceStat.ino);
+    };
     for (const name of [
       "sessions",
       "archived_sessions",
@@ -85,8 +98,7 @@ describe("a nested default Codex source", () => {
       "session_index.jsonl",
       "auth.json",
     ]) {
-      expect(fs.lstatSync(path.join(childOverlay, name)).isSymbolicLink()).toBe(true);
-      expect(fs.realpathSync(path.join(childOverlay, name))).toBe(path.join(f.sourceHome, name));
+      expectLinkedToSource(path.join(childOverlay, name), path.join(f.sourceHome, name));
     }
     const childConfig = fs.readFileSync(path.join(childOverlay, "config.toml"), "utf8");
     expect(childConfig).toContain('url = "http://127.0.0.1:64449/mcp"');
@@ -98,7 +110,10 @@ describe("a nested default Codex source", () => {
     expect(fs.readFileSync(path.join(f.sourceHome, "auth.json"), "utf8")).toBe(
       '{"OPENAI_API_KEY":"dummy-default"}',
     );
-    expect(fs.lstatSync(path.join(f.parentOverlay, "auth.json")).isSymbolicLink()).toBe(true);
+    expectLinkedToSource(
+      path.join(f.parentOverlay, "auth.json"),
+      path.join(f.sourceHome, "auth.json"),
+    );
     expect(readCodexSharedContinuationGeneration(f.input)).toBeDefined();
     await expect(readCodexAuthFingerprintAsync(f.input)).resolves.toBe(launch.authFingerprint);
 
@@ -167,15 +182,23 @@ describe("a nested default Codex source", () => {
     } else if (damage === "divergent-archive") {
       const otherArchive = path.join(f.root, "other-archive");
       fs.mkdirSync(otherArchive);
-      fs.unlinkSync(path.join(f.parentOverlay, "archived_sessions"));
-      fs.symlinkSync(otherArchive, path.join(f.parentOverlay, "archived_sessions"));
+      fs.rmSync(path.join(f.parentOverlay, "archived_sessions"), { recursive: true, force: true });
+      fs.symlinkSync(
+        otherArchive,
+        path.join(f.parentOverlay, "archived_sessions"),
+        process.platform === "win32" ? "junction" : "dir",
+      );
     } else if (damage === "source-archive-link") {
       const archive = path.join(f.sourceHome, "archived_sessions");
       fs.renameSync(archive, `${archive}-real`);
-      fs.symlinkSync(`${archive}-real`, archive);
+      fs.symlinkSync(`${archive}-real`, archive, process.platform === "win32" ? "junction" : "dir");
     } else {
       fs.renameSync(f.parentOverlay, `${f.parentOverlay}-real`);
-      fs.symlinkSync(`${f.parentOverlay}-real`, f.parentOverlay);
+      fs.symlinkSync(
+        `${f.parentOverlay}-real`,
+        f.parentOverlay,
+        process.platform === "win32" ? "junction" : "dir",
+      );
     }
     expect(resolveCodexProcessSourceEnvironment(f.input).CODEX_HOME).toBe(f.parentOverlay);
     await expect(buildCodexProcessLaunchContext(f.input)).rejects.toThrow();
@@ -216,6 +239,13 @@ describe("a nested default Codex source", () => {
         ...f.input,
         overlayEntryLinker: {
           copyFile: fs.promises.copyFile,
+          link: async (target, linkPath) => {
+            await fs.promises.link(target, linkPath);
+            if (linkPath === childAuthPath) {
+              fs.unlinkSync(parentAuthPath);
+              fs.writeFileSync(parentAuthPath, '{"OPENAI_API_KEY":"dummy-private"}');
+            }
+          },
           symlink: async (target, linkPath, type) => {
             await fs.promises.symlink(target, linkPath, type);
             if (linkPath === childAuthPath) {

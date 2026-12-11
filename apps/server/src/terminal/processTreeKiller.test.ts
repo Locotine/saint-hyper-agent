@@ -55,6 +55,7 @@ describe("processTreeKiller", () => {
   it("retries a transient capture failure and tracks descendants", () => {
     let captureAttempts = 0;
     const killer = createProcessTreeKiller({
+      platform: "linux",
       captureChildrenMap: () => {
         captureAttempts += 1;
         return captureAttempts === 1
@@ -73,6 +74,7 @@ describe("processTreeKiller", () => {
   it("fails closed when every capture attempt fails", () => {
     let captureAttempts = 0;
     const killer = createProcessTreeKiller({
+      platform: "linux",
       captureChildrenMap: () => {
         captureAttempts += 1;
         return null;
@@ -94,6 +96,7 @@ describe("processTreeKiller", () => {
       ],
     };
     const killer = createProcessTreeKiller({
+      platform: "linux",
       readCurrentProcesses: (pids) => {
         commandReadCalls.push([...pids]);
         return new Map([
@@ -129,6 +132,7 @@ describe("processTreeKiller", () => {
   it("does not validate captured child commands before initial SIGTERM", () => {
     const signaledPids: number[] = [];
     const killer = createProcessTreeKiller({
+      platform: "linux",
       readCurrentProcesses: () => {
         throw new Error("SIGTERM should not read current commands");
       },

@@ -389,7 +389,7 @@ const LIBRARY_GITATTRIBUTES =
 const pathExists = (target: string) =>
   Effect.tryPromise({
     try: async () => {
-      await fs.access(target);
+      await fs.stat(target);
       return true;
     },
     catch: () => fail("access failed", "invalid"),

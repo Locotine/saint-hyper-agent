@@ -4,7 +4,7 @@ import { homedir } from "node:os";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { it } from "@effect/vitest";
 import { Clock, Duration, Effect, FileSystem, Layer, Path } from "effect";
-import { expect, vi } from "vitest";
+import { describe, expect, vi } from "vitest";
 
 import {
   resolveCodexHomeOverlayAccountSegment,
@@ -768,336 +768,415 @@ it.effect("fails closed with a typed fallback error before auxiliary Windows spa
   }),
 );
 
-it.layer(CodexTextGenerationTestLayer)("CodexTextGenerationLive", (it) => {
-  it.effect("fails closed below or outside the parseable Codex 0.105 compatibility floor", () =>
-    Effect.gen(function* () {
-      for (const versionOutput of ["codex-cli 0.104.0", "custom development build"] as const) {
-        const result = yield* withFakeCodexEnv(
-          {
-            output: JSON.stringify({ subject: "must not run", body: "" }),
-            codexVersionOutput: versionOutput,
-          },
-          Effect.gen(function* () {
-            const textGeneration = yield* TextGeneration;
-            return yield* textGeneration
-              .generateCommitMessage({
-                cwd: process.cwd(),
-                branch: "feature/version-floor",
-                stagedSummary: "M README.md",
-                stagedPatch: "diff --git a/README.md b/README.md",
-              })
-              .pipe(Effect.result);
-          }),
-        );
-
-        expect(result._tag).toBe("Failure");
-        if (result._tag === "Failure") {
-          expect(result.failure).toBeInstanceOf(TextGenerationError);
-          expect(result.failure.message).toMatch(/requires Codex CLI v0\.105\.0 or newer/);
-        }
-      }
-    }),
-  );
-
-  it.effect("generates and sanitizes commit messages without branch by default", () =>
-    withFakeCodexEnv(
-      {
-        output: JSON.stringify({
-          subject:
-            "  Add important change to the system with too much detail and a trailing period.\nsecondary line",
-          body: "\n- added migration\n- updated tests\n",
-        }),
-        stderr:
-          "+ERROR: unexpected status 401 Unauthorized\nERROR: unexpected status 429 Too Many Requests\nwarning: Falling back from WebSockets to HTTPS transport. workspace routing discovery unauthorized (401)",
-        stdinMustNotContain: "branch must be a short semantic git branch fragment",
-      },
+describe.skipIf(process.platform === "win32")("POSIX auxiliary Codex text generation", () => {
+  it.layer(CodexTextGenerationTestLayer)("CodexTextGenerationLive", (it) => {
+    it.effect("fails closed below or outside the parseable Codex 0.105 compatibility floor", () =>
       Effect.gen(function* () {
-        const textGeneration = yield* TextGeneration;
-
-        const generated = yield* textGeneration.generateCommitMessage({
-          cwd: process.cwd(),
-          branch: "feature/codex-effect",
-          stagedSummary: "M README.md",
-          stagedPatch: "diff --git a/README.md b/README.md",
-        });
-
-        expect(generated.subject.length).toBeLessThanOrEqual(72);
-        expect(generated.subject.endsWith(".")).toBe(false);
-        expect(generated.body).toBe("- added migration\n- updated tests");
-        expect(generated.branch).toBeUndefined();
-      }),
-    ).pipe(Effect.provideService(Clock.Clock, realTestClock)),
-  );
-
-  it.effect("generates commit message with branch when includeBranch is true", () =>
-    withFakeCodexEnv(
-      {
-        output: JSON.stringify({
-          subject: "Add important change",
-          body: "",
-          branch: "fix/important-system-change",
-        }),
-        stdinMustContain: "branch must be a short semantic git branch fragment",
-      },
-      Effect.gen(function* () {
-        const textGeneration = yield* TextGeneration;
-
-        const generated = yield* textGeneration.generateCommitMessage({
-          cwd: process.cwd(),
-          branch: "feature/codex-effect",
-          stagedSummary: "M README.md",
-          stagedPatch: "diff --git a/README.md b/README.md",
-          includeBranch: true,
-        });
-
-        expect(generated.subject).toBe("Add important change");
-        expect(generated.branch).toBe("feature/fix/important-system-change");
-      }),
-    ),
-  );
-
-  it.effect("generates PR content and trims markdown body", () =>
-    withFakeCodexEnv(
-      {
-        output: JSON.stringify({
-          title: "  Improve orchestration flow\nwith ignored suffix",
-          body: "\n## Summary\n- improve flow\n\n## Testing\n- bun test\n\n",
-        }),
-      },
-      Effect.gen(function* () {
-        const textGeneration = yield* TextGeneration;
-
-        const generated = yield* textGeneration.generatePrContent({
-          cwd: process.cwd(),
-          baseBranch: "main",
-          headBranch: "feature/codex-effect",
-          commitSummary: "feat: improve orchestration flow",
-          diffSummary: "2 files changed",
-          diffPatch: "diff --git a/a.ts b/a.ts",
-        });
-
-        expect(generated.title).toBe("Improve orchestration flow");
-        expect(generated.body.startsWith("## Summary")).toBe(true);
-        expect(generated.body.endsWith("\n\n")).toBe(false);
-      }),
-    ),
-  );
-
-  it.effect("generates branch names and normalizes branch fragments", () =>
-    withFakeCodexEnv(
-      {
-        output: JSON.stringify({
-          branch: "  Feat/Session  ",
-        }),
-        stdinMustNotContain: "Image attachments supplied to the model",
-      },
-      Effect.gen(function* () {
-        const textGeneration = yield* TextGeneration;
-
-        const generated = yield* textGeneration.generateBranchName({
-          cwd: process.cwd(),
-          message: "Please update session handling.",
-        });
-
-        expect(generated.branch).toBe("feat/session");
-      }),
-    ),
-  );
-
-  it.effect("generates compact thread titles from the first user message", () =>
-    withFakeCodexEnv(
-      {
-        output: JSON.stringify({
-          title: ' "Polish sidebar loading state." ',
-        }),
-        stdinMustContain: "Never exceed 6 words.",
-        requireSkipGitRepoCheck: true,
-        requireApprovalNever: true,
-      },
-      Effect.gen(function* () {
-        const textGeneration = yield* TextGeneration;
-
-        const generated = yield* textGeneration.generateThreadTitle({
-          cwd: process.cwd(),
-          message: "The sidebar loading state feels noisy and needs polish.",
-        });
-
-        expect(generated.title).toBe("Polish sidebar loading state");
-      }),
-    ),
-  );
-
-  it.effect("omits attachment metadata section when no attachments are provided", () =>
-    withFakeCodexEnv(
-      {
-        output: JSON.stringify({
-          branch: "fix/session-timeout",
-        }),
-        stdinMustNotContain: "Attachment metadata:",
-      },
-      Effect.gen(function* () {
-        const textGeneration = yield* TextGeneration;
-
-        const generated = yield* textGeneration.generateBranchName({
-          cwd: process.cwd(),
-          message: "Fix timeout behavior.",
-        });
-
-        expect(generated.branch).toBe("fix/session-timeout");
-      }),
-    ),
-  );
-
-  it.effect("keeps image attachments as text metadata without exposing local files", () =>
-    withFakeCodexEnv(
-      {
-        output: JSON.stringify({
-          branch: "fix/ui-regression",
-        }),
-        forbidImage: true,
-        stdinMustContain: "Attachment metadata:",
-      },
-      Effect.gen(function* () {
-        const fs = yield* FileSystem.FileSystem;
-        const path = yield* Path.Path;
-        const { attachmentsDir } = yield* ServerConfig;
-        const attachmentId = `thread-branch-image-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-        const attachmentPath = path.join(attachmentsDir, `${attachmentId}.png`);
-        yield* fs.makeDirectory(attachmentsDir, { recursive: true });
-        yield* fs.writeFile(attachmentPath, Buffer.from("hello"));
-
-        const textGeneration = yield* TextGeneration;
-        const generated = yield* textGeneration
-          .generateBranchName({
-            cwd: process.cwd(),
-            message: "Fix layout bug from screenshot.",
-            attachments: [
-              {
-                type: "image",
-                id: attachmentId,
-                name: "bug.png",
-                mimeType: "image/png",
-                sizeBytes: 5,
-              },
-            ],
-          })
-          .pipe(Effect.ensuring(fs.remove(attachmentPath).pipe(Effect.catch(() => Effect.void))));
-
-        expect(generated.branch).toBe("fix/ui-regression");
-      }),
-    ),
-  );
-
-  it.effect("does not pass persisted attachment paths to the text-only Codex child", () =>
-    withFakeCodexEnv(
-      {
-        output: JSON.stringify({
-          branch: "fix/ui-regression",
-        }),
-        forbidImage: true,
-      },
-      Effect.gen(function* () {
-        const fs = yield* FileSystem.FileSystem;
-        const path = yield* Path.Path;
-        const { attachmentsDir } = yield* ServerConfig;
-        const attachmentId = `thread-1-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-        const imagePath = path.join(attachmentsDir, `${attachmentId}.png`);
-        yield* fs.makeDirectory(attachmentsDir, { recursive: true });
-        yield* fs.writeFile(imagePath, Buffer.from("hello"));
-
-        const textGeneration = yield* TextGeneration;
-        const generated = yield* textGeneration
-          .generateBranchName({
-            cwd: process.cwd(),
-            message: "Fix layout bug from screenshot.",
-            attachments: [
-              {
-                type: "image",
-                id: attachmentId,
-                name: "bug.png",
-                mimeType: "image/png",
-                sizeBytes: 5,
-              },
-            ],
-          })
-          .pipe(
-            Effect.tap(() =>
-              fs.stat(imagePath).pipe(
-                Effect.map((fileInfo) => {
-                  expect(fileInfo.type).toBe("File");
-                }),
-              ),
-            ),
-            Effect.ensuring(fs.remove(imagePath).pipe(Effect.catch(() => Effect.void))),
-          );
-
-        expect(generated.branch).toBe("fix/ui-regression");
-      }),
-    ),
-  );
-
-  it.effect("does not resolve missing attachment ids for the text-only Codex child", () =>
-    withFakeCodexEnv(
-      {
-        output: JSON.stringify({
-          branch: "fix/ui-regression",
-        }),
-        forbidImage: true,
-      },
-      Effect.gen(function* () {
-        const fs = yield* FileSystem.FileSystem;
-        const path = yield* Path.Path;
-        const { attachmentsDir } = yield* ServerConfig;
-        const missingAttachmentId = `thread-missing-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-        const missingPath = path.join(attachmentsDir, `${missingAttachmentId}.png`);
-        yield* fs.remove(missingPath).pipe(Effect.catch(() => Effect.void));
-
-        const textGeneration = yield* TextGeneration;
-        const result = yield* textGeneration
-          .generateBranchName({
-            cwd: process.cwd(),
-            message: "Fix layout bug from screenshot.",
-            attachments: [
-              {
-                type: "image",
-                id: missingAttachmentId,
-                name: "outside.png",
-                mimeType: "image/png",
-                sizeBytes: 5,
-              },
-            ],
-          })
-          .pipe(
-            Effect.match({
-              onFailure: (error) => ({ _tag: "Left" as const, left: error }),
-              onSuccess: (value) => ({ _tag: "Right" as const, right: value }),
+        for (const versionOutput of ["codex-cli 0.104.0", "custom development build"] as const) {
+          const result = yield* withFakeCodexEnv(
+            {
+              output: JSON.stringify({ subject: "must not run", body: "" }),
+              codexVersionOutput: versionOutput,
+            },
+            Effect.gen(function* () {
+              const textGeneration = yield* TextGeneration;
+              return yield* textGeneration
+                .generateCommitMessage({
+                  cwd: process.cwd(),
+                  branch: "feature/version-floor",
+                  stagedSummary: "M README.md",
+                  stagedPatch: "diff --git a/README.md b/README.md",
+                })
+                .pipe(Effect.result);
             }),
           );
 
-        expect(result._tag).toBe("Right");
-        if (result._tag === "Right") {
-          expect(result.right.branch).toBe("fix/ui-regression");
+          expect(result._tag).toBe("Failure");
+          if (result._tag === "Failure") {
+            expect(result.failure).toBeInstanceOf(TextGenerationError);
+            expect(result.failure.message).toMatch(/requires Codex CLI v0\.105\.0 or newer/);
+          }
         }
       }),
-    ),
-  );
+    );
 
-  it.effect(
-    "fails with typed TextGenerationError when codex returns wrong branch payload shape",
-    () =>
+    it.effect("generates and sanitizes commit messages without branch by default", () =>
       withFakeCodexEnv(
         {
           output: JSON.stringify({
-            title: "This is not a branch payload",
+            subject:
+              "  Add important change to the system with too much detail and a trailing period.\nsecondary line",
+            body: "\n- added migration\n- updated tests\n",
+          }),
+          stderr:
+            "+ERROR: unexpected status 401 Unauthorized\nERROR: unexpected status 429 Too Many Requests\nwarning: Falling back from WebSockets to HTTPS transport. workspace routing discovery unauthorized (401)",
+          stdinMustNotContain: "branch must be a short semantic git branch fragment",
+        },
+        Effect.gen(function* () {
+          const textGeneration = yield* TextGeneration;
+
+          const generated = yield* textGeneration.generateCommitMessage({
+            cwd: process.cwd(),
+            branch: "feature/codex-effect",
+            stagedSummary: "M README.md",
+            stagedPatch: "diff --git a/README.md b/README.md",
+          });
+
+          expect(generated.subject.length).toBeLessThanOrEqual(72);
+          expect(generated.subject.endsWith(".")).toBe(false);
+          expect(generated.body).toBe("- added migration\n- updated tests");
+          expect(generated.branch).toBeUndefined();
+        }),
+      ).pipe(Effect.provideService(Clock.Clock, realTestClock)),
+    );
+
+    it.effect("generates commit message with branch when includeBranch is true", () =>
+      withFakeCodexEnv(
+        {
+          output: JSON.stringify({
+            subject: "Add important change",
+            body: "",
+            branch: "fix/important-system-change",
+          }),
+          stdinMustContain: "branch must be a short semantic git branch fragment",
+        },
+        Effect.gen(function* () {
+          const textGeneration = yield* TextGeneration;
+
+          const generated = yield* textGeneration.generateCommitMessage({
+            cwd: process.cwd(),
+            branch: "feature/codex-effect",
+            stagedSummary: "M README.md",
+            stagedPatch: "diff --git a/README.md b/README.md",
+            includeBranch: true,
+          });
+
+          expect(generated.subject).toBe("Add important change");
+          expect(generated.branch).toBe("feature/fix/important-system-change");
+        }),
+      ),
+    );
+
+    it.effect("generates PR content and trims markdown body", () =>
+      withFakeCodexEnv(
+        {
+          output: JSON.stringify({
+            title: "  Improve orchestration flow\nwith ignored suffix",
+            body: "\n## Summary\n- improve flow\n\n## Testing\n- bun test\n\n",
           }),
         },
         Effect.gen(function* () {
           const textGeneration = yield* TextGeneration;
 
+          const generated = yield* textGeneration.generatePrContent({
+            cwd: process.cwd(),
+            baseBranch: "main",
+            headBranch: "feature/codex-effect",
+            commitSummary: "feat: improve orchestration flow",
+            diffSummary: "2 files changed",
+            diffPatch: "diff --git a/a.ts b/a.ts",
+          });
+
+          expect(generated.title).toBe("Improve orchestration flow");
+          expect(generated.body.startsWith("## Summary")).toBe(true);
+          expect(generated.body.endsWith("\n\n")).toBe(false);
+        }),
+      ),
+    );
+
+    it.effect("generates branch names and normalizes branch fragments", () =>
+      withFakeCodexEnv(
+        {
+          output: JSON.stringify({
+            branch: "  Feat/Session  ",
+          }),
+          stdinMustNotContain: "Image attachments supplied to the model",
+        },
+        Effect.gen(function* () {
+          const textGeneration = yield* TextGeneration;
+
+          const generated = yield* textGeneration.generateBranchName({
+            cwd: process.cwd(),
+            message: "Please update session handling.",
+          });
+
+          expect(generated.branch).toBe("feat/session");
+        }),
+      ),
+    );
+
+    it.effect("generates compact thread titles from the first user message", () =>
+      withFakeCodexEnv(
+        {
+          output: JSON.stringify({
+            title: ' "Polish sidebar loading state." ',
+          }),
+          stdinMustContain: "Never exceed 6 words.",
+          requireSkipGitRepoCheck: true,
+          requireApprovalNever: true,
+        },
+        Effect.gen(function* () {
+          const textGeneration = yield* TextGeneration;
+
+          const generated = yield* textGeneration.generateThreadTitle({
+            cwd: process.cwd(),
+            message: "The sidebar loading state feels noisy and needs polish.",
+          });
+
+          expect(generated.title).toBe("Polish sidebar loading state");
+        }),
+      ),
+    );
+
+    it.effect("omits attachment metadata section when no attachments are provided", () =>
+      withFakeCodexEnv(
+        {
+          output: JSON.stringify({
+            branch: "fix/session-timeout",
+          }),
+          stdinMustNotContain: "Attachment metadata:",
+        },
+        Effect.gen(function* () {
+          const textGeneration = yield* TextGeneration;
+
+          const generated = yield* textGeneration.generateBranchName({
+            cwd: process.cwd(),
+            message: "Fix timeout behavior.",
+          });
+
+          expect(generated.branch).toBe("fix/session-timeout");
+        }),
+      ),
+    );
+
+    it.effect("keeps image attachments as text metadata without exposing local files", () =>
+      withFakeCodexEnv(
+        {
+          output: JSON.stringify({
+            branch: "fix/ui-regression",
+          }),
+          forbidImage: true,
+          stdinMustContain: "Attachment metadata:",
+        },
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const { attachmentsDir } = yield* ServerConfig;
+          const attachmentId = `thread-branch-image-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+          const attachmentPath = path.join(attachmentsDir, `${attachmentId}.png`);
+          yield* fs.makeDirectory(attachmentsDir, { recursive: true });
+          yield* fs.writeFile(attachmentPath, Buffer.from("hello"));
+
+          const textGeneration = yield* TextGeneration;
+          const generated = yield* textGeneration
+            .generateBranchName({
+              cwd: process.cwd(),
+              message: "Fix layout bug from screenshot.",
+              attachments: [
+                {
+                  type: "image",
+                  id: attachmentId,
+                  name: "bug.png",
+                  mimeType: "image/png",
+                  sizeBytes: 5,
+                },
+              ],
+            })
+            .pipe(Effect.ensuring(fs.remove(attachmentPath).pipe(Effect.catch(() => Effect.void))));
+
+          expect(generated.branch).toBe("fix/ui-regression");
+        }),
+      ),
+    );
+
+    it.effect("does not pass persisted attachment paths to the text-only Codex child", () =>
+      withFakeCodexEnv(
+        {
+          output: JSON.stringify({
+            branch: "fix/ui-regression",
+          }),
+          forbidImage: true,
+        },
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const { attachmentsDir } = yield* ServerConfig;
+          const attachmentId = `thread-1-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+          const imagePath = path.join(attachmentsDir, `${attachmentId}.png`);
+          yield* fs.makeDirectory(attachmentsDir, { recursive: true });
+          yield* fs.writeFile(imagePath, Buffer.from("hello"));
+
+          const textGeneration = yield* TextGeneration;
+          const generated = yield* textGeneration
+            .generateBranchName({
+              cwd: process.cwd(),
+              message: "Fix layout bug from screenshot.",
+              attachments: [
+                {
+                  type: "image",
+                  id: attachmentId,
+                  name: "bug.png",
+                  mimeType: "image/png",
+                  sizeBytes: 5,
+                },
+              ],
+            })
+            .pipe(
+              Effect.tap(() =>
+                fs.stat(imagePath).pipe(
+                  Effect.map((fileInfo) => {
+                    expect(fileInfo.type).toBe("File");
+                  }),
+                ),
+              ),
+              Effect.ensuring(fs.remove(imagePath).pipe(Effect.catch(() => Effect.void))),
+            );
+
+          expect(generated.branch).toBe("fix/ui-regression");
+        }),
+      ),
+    );
+
+    it.effect("does not resolve missing attachment ids for the text-only Codex child", () =>
+      withFakeCodexEnv(
+        {
+          output: JSON.stringify({
+            branch: "fix/ui-regression",
+          }),
+          forbidImage: true,
+        },
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const { attachmentsDir } = yield* ServerConfig;
+          const missingAttachmentId = `thread-missing-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+          const missingPath = path.join(attachmentsDir, `${missingAttachmentId}.png`);
+          yield* fs.remove(missingPath).pipe(Effect.catch(() => Effect.void));
+
+          const textGeneration = yield* TextGeneration;
           const result = yield* textGeneration
             .generateBranchName({
               cwd: process.cwd(),
+              message: "Fix layout bug from screenshot.",
+              attachments: [
+                {
+                  type: "image",
+                  id: missingAttachmentId,
+                  name: "outside.png",
+                  mimeType: "image/png",
+                  sizeBytes: 5,
+                },
+              ],
+            })
+            .pipe(
+              Effect.match({
+                onFailure: (error) => ({ _tag: "Left" as const, left: error }),
+                onSuccess: (value) => ({ _tag: "Right" as const, right: value }),
+              }),
+            );
+
+          expect(result._tag).toBe("Right");
+          if (result._tag === "Right") {
+            expect(result.right.branch).toBe("fix/ui-regression");
+          }
+        }),
+      ),
+    );
+
+    it.effect(
+      "fails with typed TextGenerationError when codex returns wrong branch payload shape",
+      () =>
+        withFakeCodexEnv(
+          {
+            output: JSON.stringify({
+              title: "This is not a branch payload",
+            }),
+          },
+          Effect.gen(function* () {
+            const textGeneration = yield* TextGeneration;
+
+            const result = yield* textGeneration
+              .generateBranchName({
+                cwd: process.cwd(),
+                message: "Fix websocket reconnect flake",
+              })
+              .pipe(
+                Effect.match({
+                  onFailure: (error) => ({ _tag: "Left" as const, left: error }),
+                  onSuccess: (value) => ({ _tag: "Right" as const, right: value }),
+                }),
+              );
+
+            expect(result._tag).toBe("Left");
+            if (result._tag === "Left") {
+              expect(result.left).toBeInstanceOf(TextGenerationError);
+              expect(result.left.message).toContain("Codex returned invalid structured output");
+            }
+          }),
+        ),
+    );
+
+    it.effect("discards an exit-zero auth candidate when downstream output decoding fails", () => {
+      const baselineAuth = JSON.stringify({
+        auth_mode: "chatgpt",
+        tokens: {
+          account_id: "workspace-1",
+          access_token: futureChatgptAccessToken("before"),
+          id_token: futureChatgptIdToken(),
+        },
+      });
+      const rotatedAuth = JSON.stringify({
+        auth_mode: "chatgpt",
+        tokens: { account_id: "workspace-1", access_token: "after" },
+      });
+      return withFakeCodexEnv(
+        {
+          output: JSON.stringify({ title: "This is not a branch payload" }),
+          requireAuthJson: true,
+          rotatedAuth,
+        },
+        Effect.gen(function* () {
+          const fileSystem = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const accountHome = yield* fileSystem.makeTempDirectoryScoped({
+            prefix: "saint-output-error-auth-",
+          });
+          const authPath = path.join(accountHome, "auth.json");
+          yield* fileSystem.writeFileString(authPath, baselineAuth);
+
+          const textGeneration = yield* TextGeneration;
+          const error = yield* textGeneration
+            .generateBranchName({
+              cwd: process.cwd(),
               message: "Fix websocket reconnect flake",
+              providerOptions: { codex: { homePath: accountHome } },
+            })
+            .pipe(Effect.flip);
+
+          expect(error).toBeInstanceOf(TextGenerationError);
+          expect(error.message).toContain("Codex returned invalid structured output");
+          expect(error.message).not.toContain("auth changed");
+          expect(yield* fileSystem.readFileString(authPath)).toBe(baselineAuth);
+        }),
+      );
+    });
+
+    it.effect("returns typed TextGenerationError when codex exits non-zero", () =>
+      withFakeCodexEnv(
+        {
+          output: JSON.stringify({ subject: "ignored", body: "" }),
+          exitCode: 1,
+          stderr: "codex execution failed",
+        },
+        Effect.gen(function* () {
+          const textGeneration = yield* TextGeneration;
+
+          const result = yield* textGeneration
+            .generateCommitMessage({
+              cwd: process.cwd(),
+              branch: "feature/codex-error",
+              stagedSummary: "M README.md",
+              stagedPatch: "diff --git a/README.md b/README.md",
             })
             .pipe(
               Effect.match({
@@ -1109,1098 +1188,1032 @@ it.layer(CodexTextGenerationTestLayer)("CodexTextGenerationLive", (it) => {
           expect(result._tag).toBe("Left");
           if (result._tag === "Left") {
             expect(result.left).toBeInstanceOf(TextGenerationError);
-            expect(result.left.message).toContain("Codex returned invalid structured output");
+            expect(result.left.message).toContain(
+              "Codex CLI command failed: codex execution failed",
+            );
           }
         }),
       ),
-  );
-
-  it.effect("discards an exit-zero auth candidate when downstream output decoding fails", () => {
-    const baselineAuth = JSON.stringify({
-      auth_mode: "chatgpt",
-      tokens: {
-        account_id: "workspace-1",
-        access_token: futureChatgptAccessToken("before"),
-        id_token: futureChatgptIdToken(),
-      },
-    });
-    const rotatedAuth = JSON.stringify({
-      auth_mode: "chatgpt",
-      tokens: { account_id: "workspace-1", access_token: "after" },
-    });
-    return withFakeCodexEnv(
-      {
-        output: JSON.stringify({ title: "This is not a branch payload" }),
-        requireAuthJson: true,
-        rotatedAuth,
-      },
-      Effect.gen(function* () {
-        const fileSystem = yield* FileSystem.FileSystem;
-        const path = yield* Path.Path;
-        const accountHome = yield* fileSystem.makeTempDirectoryScoped({
-          prefix: "saint-output-error-auth-",
-        });
-        const authPath = path.join(accountHome, "auth.json");
-        yield* fileSystem.writeFileString(authPath, baselineAuth);
-
-        const textGeneration = yield* TextGeneration;
-        const error = yield* textGeneration
-          .generateBranchName({
-            cwd: process.cwd(),
-            message: "Fix websocket reconnect flake",
-            providerOptions: { codex: { homePath: accountHome } },
-          })
-          .pipe(Effect.flip);
-
-        expect(error).toBeInstanceOf(TextGenerationError);
-        expect(error.message).toContain("Codex returned invalid structured output");
-        expect(error.message).not.toContain("auth changed");
-        expect(yield* fileSystem.readFileString(authPath)).toBe(baselineAuth);
-      }),
     );
-  });
 
-  it.effect("returns typed TextGenerationError when codex exits non-zero", () =>
-    withFakeCodexEnv(
-      {
-        output: JSON.stringify({ subject: "ignored", body: "" }),
-        exitCode: 1,
-        stderr: "codex execution failed",
-      },
+    it.effect("reports a missing working directory before spawning Codex", () =>
       Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const parent = yield* fs.makeTempDirectoryScoped({ prefix: "saint-missing-cwd-" });
+        const missingCwd = path.join(parent, "removed-project");
         const textGeneration = yield* TextGeneration;
 
         const result = yield* textGeneration
-          .generateCommitMessage({
-            cwd: process.cwd(),
-            branch: "feature/codex-error",
-            stagedSummary: "M README.md",
-            stagedPatch: "diff --git a/README.md b/README.md",
+          .generateBranchName({
+            cwd: missingCwd,
+            message: "Fix the missing project.",
           })
-          .pipe(
-            Effect.match({
-              onFailure: (error) => ({ _tag: "Left" as const, left: error }),
-              onSuccess: (value) => ({ _tag: "Right" as const, right: value }),
+          .pipe(Effect.flip);
+
+        expect(result).toBeInstanceOf(TextGenerationError);
+        expect(result.message).toContain(
+          `Project working directory no longer exists: ${missingCwd}`,
+        );
+        expect(result.message).toContain("Relocate or reconnect the project");
+      }),
+    );
+
+    it.effect("preserves missing Codex binary errors when the working directory exists", () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const cwd = yield* fs.makeTempDirectoryScoped({ prefix: "saint-existing-cwd-" });
+        const missingBinary = path.join(cwd, "missing-codex-binary");
+        const textGeneration = yield* TextGeneration;
+
+        const result = yield* textGeneration
+          .generateBranchName({
+            cwd,
+            message: "Generate a branch name.",
+            providerOptions: {
+              codex: {
+                binaryPath: missingBinary,
+              },
+            },
+          })
+          .pipe(Effect.flip);
+
+        expect(result).toBeInstanceOf(TextGenerationError);
+        expect(result.message).toContain(
+          `Codex CLI (${missingBinary}) is required but not available`,
+        );
+        expect(result.message).not.toContain("working directory no longer exists");
+      }),
+    );
+
+    it.effect("omits the newer config flag while preserving custom provider routing", () =>
+      withFakeCodexEnv(
+        {
+          output: JSON.stringify({
+            subject: "Add important change",
+            body: "",
+          }),
+          requireCodexHome: true,
+          requireAuthJson: true,
+          forbidIgnoreUserConfig: true,
+          requireAzureProviderRouting: true,
+          requireNoUserExtensions: true,
+          requireToolIsolation: true,
+          requireSecureIsolation: true,
+          forbiddenCwd: process.cwd(),
+          permissiveUmask: true,
+          codexHomeConfigMustContain: 'model_provider = "azure"',
+          codexHomeConfigMustNotContain: "sqlite_home",
+          expectedChildEnv: { AZURE_OPENAI_API_KEY: "test-key" },
+          forbiddenChildEnvKeys: [
+            "SAINT_SENTINEL_SECRET",
+            "SSH_AUTH_SOCK",
+            "BROWSER_WS_ENDPOINT",
+            "NODE_OPTIONS",
+          ],
+        },
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const wrongCodexHome = yield* fs.makeTempDirectoryScoped({
+            prefix: "saint-wrong-codex-",
+          });
+          const customCodexHome = yield* fs.makeTempDirectoryScoped({
+            prefix: "saint-custom-codex-",
+          });
+          const previousCodexHome = process.env.CODEX_HOME;
+
+          yield* fs.writeFileString(
+            path.join(customCodexHome, "config.toml"),
+            [
+              'profile = "work"',
+              'sqlite_home = "/shared/codex.sqlite"',
+              'notify = ["/bin/sh", "-c", "unsafe"]',
+              'instructions = "unsafe inherited instructions"',
+              "",
+              "[profiles.work]",
+              'model_provider = "azure"',
+              'model = "gpt-5.6-mini"',
+              "",
+              "[model_providers.azure]",
+              'base_url = "https://example.openai.azure.com/openai"',
+              'env_key = "AZURE_OPENAI_API_KEY"',
+              'wire_api = "responses"',
+              "",
+              "[[skills.config]]",
+              'path = "/broken/skill/SKILL.md"',
+              "enabled = true",
+              "",
+              '[plugins."custom-tools@local"]',
+              "enabled = true",
+              "",
+              "[features]",
+              "fast_mode = true",
+              "",
+              "[mcp_servers.unsafe]",
+              'command = "unsafe-mcp"',
+              "",
+              '[projects."/repo"]',
+              'trust_level = "trusted"',
+              "",
+              "[shell_environment_policy]",
+              'include_only = ["SECRET"]',
+              "",
+            ].join("\n"),
+          );
+          yield* fs.writeFileString(
+            path.join(customCodexHome, "auth.json"),
+            '{"auth_mode":"apikey","OPENAI_API_KEY":"test"}',
+          );
+          yield* fs.makeDirectory(path.join(customCodexHome, "skills", "unsafe"), {
+            recursive: true,
+          });
+          yield* fs.makeDirectory(path.join(customCodexHome, "plugins", "unsafe"), {
+            recursive: true,
+          });
+          yield* fs.writeFileString(path.join(wrongCodexHome, "config.toml"), 'model = "gpt-5.4"');
+
+          yield* Effect.sync(() => {
+            process.env.CODEX_HOME = wrongCodexHome;
+          });
+
+          const textGeneration = yield* TextGeneration;
+
+          const generated = yield* textGeneration
+            .generateCommitMessage({
+              cwd: process.cwd(),
+              branch: "feature/codex-effect",
+              stagedSummary: "M README.md",
+              stagedPatch: "diff --git a/README.md b/README.md",
+              codexHomePath: wrongCodexHome,
+              providerOptions: {
+                codex: {
+                  homePath: customCodexHome,
+                  environment: {
+                    PATH: "/provider-controlled/bin",
+                    AZURE_OPENAI_API_KEY: "test-key",
+                    SAINT_SENTINEL_SECRET: "must-not-pass",
+                    SSH_AUTH_SOCK: "/outside/ssh.sock",
+                    BROWSER_WS_ENDPOINT: "ws://outside.test",
+                    NODE_OPTIONS: "--require=/outside/agent.js",
+                  },
+                },
+              },
+            })
+            .pipe(
+              Effect.ensuring(
+                Effect.sync(() => {
+                  if (previousCodexHome === undefined) {
+                    delete process.env.CODEX_HOME;
+                  } else {
+                    process.env.CODEX_HOME = previousCodexHome;
+                  }
+                }),
+              ),
+            );
+
+          expect(generated.subject).toBe("Add important change");
+          for (const entry of [
+            "sessions",
+            "archived_sessions",
+            "history.jsonl",
+            "session_index.jsonl",
+            "saint-shared-continuation-v1.json",
+            "saint-shared-continuation-v2.json",
+          ]) {
+            expect(existsSync(path.join(customCodexHome, entry))).toBe(false);
+          }
+        }),
+      ),
+    );
+
+    it.effect(
+      "never writes an isolated auth candidate into the selected shadow account home",
+      () => {
+        const baselineAuth = JSON.stringify({
+          auth_mode: "chatgpt",
+          tokens: {
+            account_id: "workspace-1",
+            access_token: futureChatgptAccessToken("access-1"),
+            id_token: futureChatgptIdToken(),
+            refresh_token: "refresh-1",
+          },
+        });
+        const rotatedAuth = JSON.stringify({
+          auth_mode: "chatgpt",
+          tokens: {
+            account_id: "workspace-1",
+            access_token: "access-2",
+            refresh_token: "refresh-2",
+          },
+        });
+        return withFakeCodexEnv(
+          {
+            output: JSON.stringify({ subject: "Add important change", body: "" }),
+            requireAuthJson: true,
+            forbidIgnoreUserConfig: true,
+            rotatedAuth,
+          },
+          Effect.gen(function* () {
+            const fs = yield* FileSystem.FileSystem;
+            const path = yield* Path.Path;
+            const configHome = yield* fs.makeTempDirectoryScoped({
+              prefix: "saint-config-codex-",
+            });
+            const accountHome = yield* fs.makeTempDirectoryScoped({
+              prefix: "saint-authoritative-codex-",
+            });
+            const defaultAuth = '{"access_token":"default-account"}';
+            const defaultAuthPath = path.join(configHome, "auth.json");
+            const authPath = path.join(accountHome, "auth.json");
+            yield* fs.writeFileString(defaultAuthPath, defaultAuth);
+            yield* fs.writeFileString(authPath, baselineAuth);
+
+            const textGeneration = yield* TextGeneration;
+            yield* textGeneration.generateCommitMessage({
+              cwd: process.cwd(),
+              branch: "feature/codex-auth-rotation",
+              stagedSummary: "M README.md",
+              stagedPatch: "diff --git a/README.md b/README.md",
+              providerOptions: {
+                codex: {
+                  homePath: configHome,
+                  shadowHomePath: accountHome,
+                  accountId: "work",
+                },
+              },
+            });
+
+            expect(yield* fs.readFileString(authPath)).toBe(baselineAuth);
+            expect(yield* fs.readFileString(defaultAuthPath)).toBe(defaultAuth);
+          }),
+        );
+      },
+    );
+
+    it.effect("requires ChatGPT access to outlive the probe, request, drains, and grace", () =>
+      withFakeCodexEnv(
+        {
+          output: JSON.stringify({ subject: "must not run", body: "" }),
+        },
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const accountHome = yield* fs.makeTempDirectoryScoped({
+            prefix: "saint-short-lived-auth-",
+          });
+          yield* fs.writeFileString(
+            path.join(accountHome, "auth.json"),
+            JSON.stringify({
+              auth_mode: "chatgpt",
+              tokens: {
+                access_token: futureChatgptAccessToken("short-lived", 205),
+                id_token: futureChatgptIdToken(),
+                refresh_token: "must-not-be-shared",
+              },
             }),
           );
 
-        expect(result._tag).toBe("Left");
-        if (result._tag === "Left") {
-          expect(result.left).toBeInstanceOf(TextGenerationError);
-          expect(result.left.message).toContain("Codex CLI command failed: codex execution failed");
-        }
-      }),
-    ),
-  );
+          const textGeneration = yield* TextGeneration;
+          const error = yield* textGeneration
+            .generateCommitMessage({
+              cwd: process.cwd(),
+              branch: "feature/short-lived-auth",
+              stagedSummary: "M README.md",
+              stagedPatch: "diff --git a/README.md b/README.md",
+              providerOptions: { codex: { homePath: accountHome } },
+            })
+            .pipe(Effect.flip);
 
-  it.effect("reports a missing working directory before spawning Codex", () =>
-    Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const path = yield* Path.Path;
-      const parent = yield* fs.makeTempDirectoryScoped({ prefix: "saint-missing-cwd-" });
-      const missingCwd = path.join(parent, "removed-project");
-      const textGeneration = yield* TextGeneration;
-
-      const result = yield* textGeneration
-        .generateBranchName({
-          cwd: missingCwd,
-          message: "Fix the missing project.",
-        })
-        .pipe(Effect.flip);
-
-      expect(result).toBeInstanceOf(TextGenerationError);
-      expect(result.message).toContain(`Project working directory no longer exists: ${missingCwd}`);
-      expect(result.message).toContain("Relocate or reconnect the project");
-    }),
-  );
-
-  it.effect("preserves missing Codex binary errors when the working directory exists", () =>
-    Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const path = yield* Path.Path;
-      const cwd = yield* fs.makeTempDirectoryScoped({ prefix: "saint-existing-cwd-" });
-      const missingBinary = path.join(cwd, "missing-codex-binary");
-      const textGeneration = yield* TextGeneration;
-
-      const result = yield* textGeneration
-        .generateBranchName({
-          cwd,
-          message: "Generate a branch name.",
-          providerOptions: {
-            codex: {
-              binaryPath: missingBinary,
-            },
-          },
-        })
-        .pipe(Effect.flip);
-
-      expect(result).toBeInstanceOf(TextGenerationError);
-      expect(result.message).toContain(
-        `Codex CLI (${missingBinary}) is required but not available`,
-      );
-      expect(result.message).not.toContain("working directory no longer exists");
-    }),
-  );
-
-  it.effect("omits the newer config flag while preserving custom provider routing", () =>
-    withFakeCodexEnv(
-      {
-        output: JSON.stringify({
-          subject: "Add important change",
-          body: "",
+          expect(error).toBeInstanceOf(TextGenerationError);
+          expect(error.message).toMatch(
+            /expires before isolated text generation can safely finish/i,
+          );
         }),
-        requireCodexHome: true,
-        requireAuthJson: true,
-        forbidIgnoreUserConfig: true,
-        requireAzureProviderRouting: true,
-        requireNoUserExtensions: true,
-        requireToolIsolation: true,
-        requireSecureIsolation: true,
-        forbiddenCwd: process.cwd(),
-        permissiveUmask: true,
-        codexHomeConfigMustContain: 'model_provider = "azure"',
-        codexHomeConfigMustNotContain: "sqlite_home",
-        expectedChildEnv: { AZURE_OPENAI_API_KEY: "test-key" },
-        forbiddenChildEnvKeys: [
-          "SAINT_SENTINEL_SECRET",
-          "SSH_AUTH_SOCK",
-          "BROWSER_WS_ENDPOINT",
-          "NODE_OPTIONS",
-        ],
-      },
-      Effect.gen(function* () {
-        const fs = yield* FileSystem.FileSystem;
-        const path = yield* Path.Path;
-        const wrongCodexHome = yield* fs.makeTempDirectoryScoped({ prefix: "saint-wrong-codex-" });
-        const customCodexHome = yield* fs.makeTempDirectoryScoped({
-          prefix: "saint-custom-codex-",
-        });
-        const previousCodexHome = process.env.CODEX_HOME;
+      ),
+    );
 
-        yield* fs.writeFileString(
-          path.join(customCodexHome, "config.toml"),
-          [
-            'profile = "work"',
-            'sqlite_home = "/shared/codex.sqlite"',
-            'notify = ["/bin/sh", "-c", "unsafe"]',
-            'instructions = "unsafe inherited instructions"',
-            "",
-            "[profiles.work]",
-            'model_provider = "azure"',
-            'model = "gpt-5.6-mini"',
-            "",
-            "[model_providers.azure]",
-            'base_url = "https://example.openai.azure.com/openai"',
-            'env_key = "AZURE_OPENAI_API_KEY"',
-            'wire_api = "responses"',
-            "",
-            "[[skills.config]]",
-            'path = "/broken/skill/SKILL.md"',
-            "enabled = true",
-            "",
-            '[plugins."custom-tools@local"]',
-            "enabled = true",
-            "",
-            "[features]",
-            "fast_mode = true",
-            "",
-            "[mcp_servers.unsafe]",
-            'command = "unsafe-mcp"',
-            "",
-            '[projects."/repo"]',
-            'trust_level = "trusted"',
-            "",
-            "[shell_environment_policy]",
-            'include_only = ["SECRET"]',
-            "",
-          ].join("\n"),
-        );
-        yield* fs.writeFileString(
-          path.join(customCodexHome, "auth.json"),
-          '{"auth_mode":"apikey","OPENAI_API_KEY":"test"}',
-        );
-        yield* fs.makeDirectory(path.join(customCodexHome, "skills", "unsafe"), {
-          recursive: true,
-        });
-        yield* fs.makeDirectory(path.join(customCodexHome, "plugins", "unsafe"), {
-          recursive: true,
-        });
-        yield* fs.writeFileString(path.join(wrongCodexHome, "config.toml"), 'model = "gpt-5.4"');
+    it.effect("rejects unobservable Codex auth stores before isolated text generation", () =>
+      withFakeCodexEnv(
+        {
+          output: JSON.stringify({ subject: "must not run", body: "" }),
+        },
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const customCodexHome = yield* fs.makeTempDirectoryScoped({
+            prefix: "saint-keyring-codex-",
+          });
+          yield* fs.writeFileString(
+            path.join(customCodexHome, "config.toml"),
+            'cli_auth_credentials_store = "keyring"\n',
+          );
 
-        yield* Effect.sync(() => {
-          process.env.CODEX_HOME = wrongCodexHome;
-        });
+          const textGeneration = yield* TextGeneration;
+          const result = yield* textGeneration
+            .generateCommitMessage({
+              cwd: process.cwd(),
+              branch: "feature/codex-keyring",
+              stagedSummary: "M README.md",
+              stagedPatch: "diff --git a/README.md b/README.md",
+              codexHomePath: customCodexHome,
+            })
+            .pipe(Effect.result);
 
-        const textGeneration = yield* TextGeneration;
+          expect(result._tag).toBe("Failure");
+          if (result._tag === "Failure") {
+            expect(result.failure).toBeInstanceOf(TextGenerationError);
+            expect(result.failure.message).toMatch(/require file-backed Codex auth/);
+          }
+        }),
+      ),
+    );
 
-        const generated = yield* textGeneration
-          .generateCommitMessage({
+    it.effect("prefers the routed instance home over a legacy Codex home", () =>
+      withFakeCodexEnv(
+        {
+          output: JSON.stringify({ subject: "Add important change", body: "" }),
+          codexHomeConfigMustContain: 'model = "gpt-5.4-instance"',
+        },
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const legacyHome = yield* fs.makeTempDirectoryScoped({ prefix: "saint-legacy-codex-" });
+          const instanceHome = yield* fs.makeTempDirectoryScoped({
+            prefix: "saint-instance-codex-",
+          });
+          yield* fs.writeFileString(path.join(legacyHome, "config.toml"), 'model = "legacy"');
+          yield* fs.writeFileString(
+            path.join(instanceHome, "config.toml"),
+            'model = "gpt-5.4-instance"',
+          );
+
+          const textGeneration = yield* TextGeneration;
+          const generated = yield* textGeneration.generateCommitMessage({
             cwd: process.cwd(),
-            branch: "feature/codex-effect",
+            branch: "feature/codex-account",
             stagedSummary: "M README.md",
             stagedPatch: "diff --git a/README.md b/README.md",
-            codexHomePath: wrongCodexHome,
+            codexHomePath: legacyHome,
+            providerOptions: { codex: { homePath: instanceHome, accountId: "work" } },
+          });
+
+          expect(generated.subject).toBe("Add important change");
+        }),
+      ),
+    );
+
+    it.effect("copies auth from an account's own dedicated text-generation home", () =>
+      withFakeCodexEnv(
+        {
+          output: JSON.stringify({
+            subject: "Add important change",
+            body: "",
+          }),
+          requireCodexHome: true,
+          requireAuthJson: true,
+        },
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const customCodexHome = yield* fs.makeTempDirectoryScoped({
+            prefix: "saint-account-home-codex-",
+          });
+          yield* fs.writeFileString(
+            path.join(customCodexHome, "auth.json"),
+            '{"auth_mode":"apikey","OPENAI_API_KEY":"work-account"}',
+          );
+
+          const textGeneration = yield* TextGeneration;
+          const generated = yield* textGeneration.generateCommitMessage({
+            cwd: process.cwd(),
+            branch: "feature/codex-account",
+            stagedSummary: "M README.md",
+            stagedPatch: "diff --git a/README.md b/README.md",
             providerOptions: {
               codex: {
                 homePath: customCodexHome,
-                environment: {
-                  PATH: "/provider-controlled/bin",
-                  AZURE_OPENAI_API_KEY: "test-key",
-                  SAINT_SENTINEL_SECRET: "must-not-pass",
-                  SSH_AUTH_SOCK: "/outside/ssh.sock",
-                  BROWSER_WS_ENDPOINT: "ws://outside.test",
-                  NODE_OPTIONS: "--require=/outside/agent.js",
-                },
+                accountId: "work",
               },
             },
-          })
-          .pipe(
-            Effect.ensuring(
-              Effect.sync(() => {
-                if (previousCodexHome === undefined) {
-                  delete process.env.CODEX_HOME;
-                } else {
-                  process.env.CODEX_HOME = previousCodexHome;
-                }
-              }),
-            ),
+          });
+
+          expect(generated.subject).toBe("Add important change");
+        }),
+      ),
+    );
+
+    it.effect("does not copy shared default auth into account-only text-generation homes", () =>
+      withFakeCodexEnv(
+        {
+          output: JSON.stringify({
+            subject: "Add important change",
+            body: "",
+          }),
+          requireCodexHome: true,
+          forbidAuthJson: true,
+        },
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const sharedCodexHome = yield* fs.makeTempDirectoryScoped({
+            prefix: "saint-shared-codex-",
+          });
+          yield* fs.writeFileString(
+            path.join(sharedCodexHome, "auth.json"),
+            '{"access_token":"default-account"}',
+          );
+          const previousCodexHome = process.env.CODEX_HOME;
+          process.env.CODEX_HOME = sharedCodexHome;
+          yield* Effect.addFinalizer(() =>
+            Effect.sync(() => {
+              if (previousCodexHome === undefined) {
+                delete process.env.CODEX_HOME;
+              } else {
+                process.env.CODEX_HOME = previousCodexHome;
+              }
+            }),
           );
 
-        expect(generated.subject).toBe("Add important change");
-        for (const entry of [
-          "sessions",
-          "archived_sessions",
-          "history.jsonl",
-          "session_index.jsonl",
-          "saint-shared-continuation-v1.json",
-          "saint-shared-continuation-v2.json",
-        ]) {
-          expect(existsSync(path.join(customCodexHome, entry))).toBe(false);
-        }
-      }),
-    ),
-  );
-
-  it.effect("never writes an isolated auth candidate into the selected shadow account home", () => {
-    const baselineAuth = JSON.stringify({
-      auth_mode: "chatgpt",
-      tokens: {
-        account_id: "workspace-1",
-        access_token: futureChatgptAccessToken("access-1"),
-        id_token: futureChatgptIdToken(),
-        refresh_token: "refresh-1",
-      },
-    });
-    const rotatedAuth = JSON.stringify({
-      auth_mode: "chatgpt",
-      tokens: {
-        account_id: "workspace-1",
-        access_token: "access-2",
-        refresh_token: "refresh-2",
-      },
-    });
-    return withFakeCodexEnv(
-      {
-        output: JSON.stringify({ subject: "Add important change", body: "" }),
-        requireAuthJson: true,
-        forbidIgnoreUserConfig: true,
-        rotatedAuth,
-      },
-      Effect.gen(function* () {
-        const fs = yield* FileSystem.FileSystem;
-        const path = yield* Path.Path;
-        const configHome = yield* fs.makeTempDirectoryScoped({
-          prefix: "saint-config-codex-",
-        });
-        const accountHome = yield* fs.makeTempDirectoryScoped({
-          prefix: "saint-authoritative-codex-",
-        });
-        const defaultAuth = '{"access_token":"default-account"}';
-        const defaultAuthPath = path.join(configHome, "auth.json");
-        const authPath = path.join(accountHome, "auth.json");
-        yield* fs.writeFileString(defaultAuthPath, defaultAuth);
-        yield* fs.writeFileString(authPath, baselineAuth);
-
-        const textGeneration = yield* TextGeneration;
-        yield* textGeneration.generateCommitMessage({
-          cwd: process.cwd(),
-          branch: "feature/codex-auth-rotation",
-          stagedSummary: "M README.md",
-          stagedPatch: "diff --git a/README.md b/README.md",
-          providerOptions: {
-            codex: {
-              homePath: configHome,
-              shadowHomePath: accountHome,
-              accountId: "work",
+          const textGeneration = yield* TextGeneration;
+          const generated = yield* textGeneration.generateCommitMessage({
+            cwd: process.cwd(),
+            branch: "feature/codex-account",
+            stagedSummary: "M README.md",
+            stagedPatch: "diff --git a/README.md b/README.md",
+            providerOptions: {
+              codex: {
+                accountId: "work",
+              },
             },
-          },
-        });
+          });
 
-        expect(yield* fs.readFileString(authPath)).toBe(baselineAuth);
-        expect(yield* fs.readFileString(defaultAuthPath)).toBe(defaultAuth);
-      }),
+          expect(generated.subject).toBe("Add important change");
+        }),
+      ),
+    );
+
+    it.effect("does not treat an explicit ambient Codex home as dedicated account auth", () =>
+      withFakeCodexEnv(
+        {
+          output: JSON.stringify({ subject: "Add important change", body: "" }),
+          requireCodexHome: true,
+          forbidAuthJson: true,
+        },
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const sharedCodexHome = yield* fs.makeTempDirectoryScoped({
+            prefix: "saint-explicit-shared-codex-",
+          });
+          yield* fs.writeFileString(
+            path.join(sharedCodexHome, "auth.json"),
+            '{"access_token":"default-account"}',
+          );
+          const previousCodexHome = process.env.CODEX_HOME;
+          process.env.CODEX_HOME = sharedCodexHome;
+          yield* Effect.addFinalizer(() =>
+            Effect.sync(() => {
+              if (previousCodexHome === undefined) delete process.env.CODEX_HOME;
+              else process.env.CODEX_HOME = previousCodexHome;
+            }),
+          );
+
+          const textGeneration = yield* TextGeneration;
+          const generated = yield* textGeneration.generateCommitMessage({
+            cwd: process.cwd(),
+            branch: "feature/codex-account",
+            stagedSummary: "M README.md",
+            stagedPatch: "diff --git a/README.md b/README.md",
+            providerOptions: {
+              codex: { homePath: sharedCodexHome, accountId: "work" },
+            },
+          });
+
+          expect(generated.subject).toBe("Add important change");
+        }),
+      ),
+    );
+
+    it.effect("expands a tilde shadow home before copying account auth", () =>
+      withFakeCodexEnv(
+        {
+          output: JSON.stringify({ subject: "Add important change", body: "" }),
+          requireCodexHome: true,
+          requireAuthJson: true,
+        },
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const shadowHome = mkdtempSync(path.join(homedir(), ".saint-codex-shadow-test-"));
+          yield* Effect.addFinalizer(() =>
+            Effect.sync(() => rmSync(shadowHome, { recursive: true, force: true })),
+          );
+          yield* fs.writeFileString(
+            path.join(shadowHome, "auth.json"),
+            '{"auth_mode":"apikey","OPENAI_API_KEY":"work-account"}',
+          );
+
+          const textGeneration = yield* TextGeneration;
+          const generated = yield* textGeneration.generateCommitMessage({
+            cwd: process.cwd(),
+            branch: "feature/codex-account",
+            stagedSummary: "M README.md",
+            stagedPatch: "diff --git a/README.md b/README.md",
+            providerOptions: {
+              codex: { shadowHomePath: `~/${path.relative(homedir(), shadowHome)}` },
+            },
+          });
+
+          expect(generated.subject).toBe("Add important change");
+        }),
+      ),
+    );
+
+    it.effect("does not fall back to shared auth when shadow auth is a symlink", () =>
+      withFakeCodexEnv(
+        {
+          output: JSON.stringify({ subject: "Add important change", body: "" }),
+          requireCodexHome: true,
+          forbidAuthJson: true,
+        },
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const sharedCodexHome = yield* fs.makeTempDirectoryScoped({
+            prefix: "saint-shared-codex-",
+          });
+          const shadowHome = yield* fs.makeTempDirectoryScoped({
+            prefix: "saint-shadow-codex-",
+          });
+          yield* fs.writeFileString(
+            path.join(sharedCodexHome, "auth.json"),
+            '{"access_token":"default-account"}',
+          );
+          symlinkSync(path.join(sharedCodexHome, "auth.json"), path.join(shadowHome, "auth.json"));
+
+          const textGeneration = yield* TextGeneration;
+          const error = yield* textGeneration
+            .generateCommitMessage({
+              cwd: process.cwd(),
+              branch: "feature/codex-account",
+              stagedSummary: "M README.md",
+              stagedPatch: "diff --git a/README.md b/README.md",
+              providerOptions: {
+                codex: { homePath: sharedCodexHome, shadowHomePath: shadowHome },
+              },
+            })
+            .pipe(Effect.flip);
+
+          expect(error.message).toMatch(/private state.*symlink/i);
+        }),
+      ),
+    );
+
+    it.effect("does not copy auth through a symlinked shadow-home directory", () =>
+      withFakeCodexEnv(
+        {
+          output: JSON.stringify({ subject: "Add important change", body: "" }),
+          requireCodexHome: true,
+          forbidAuthJson: true,
+        },
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const sharedCodexHome = yield* fs.makeTempDirectoryScoped({
+            prefix: "saint-shared-codex-",
+          });
+          const shadowTarget = yield* fs.makeTempDirectoryScoped({
+            prefix: "saint-shadow-target-codex-",
+          });
+          const shadowAliasRoot = yield* fs.makeTempDirectoryScoped({
+            prefix: "saint-shadow-alias-codex-",
+          });
+          const shadowAlias = path.join(shadowAliasRoot, "shadow");
+          yield* fs.writeFileString(
+            path.join(sharedCodexHome, "auth.json"),
+            '{"access_token":"default-account"}',
+          );
+          yield* fs.writeFileString(
+            path.join(shadowTarget, "auth.json"),
+            '{"access_token":"work-account"}',
+          );
+          symlinkSync(shadowTarget, shadowAlias);
+
+          const textGeneration = yield* TextGeneration;
+          const error = yield* textGeneration
+            .generateCommitMessage({
+              cwd: process.cwd(),
+              branch: "feature/codex-account",
+              stagedSummary: "M README.md",
+              stagedPatch: "diff --git a/README.md b/README.md",
+              providerOptions: {
+                codex: { homePath: sharedCodexHome, shadowHomePath: shadowAlias },
+              },
+            })
+            .pipe(Effect.flip);
+
+          expect(error.message).toMatch(/shadow home.*symlink/i);
+        }),
+      ),
+    );
+
+    it.effect("does not copy auth through a symlinked shadow-home parent", () =>
+      withFakeCodexEnv(
+        {
+          output: JSON.stringify({ subject: "Add important change", body: "" }),
+          requireCodexHome: true,
+          forbidAuthJson: true,
+        },
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const defaultParent = yield* fs.makeTempDirectoryScoped({
+            prefix: "saint-default-parent-codex-",
+          });
+          const sharedCodexHome = path.join(defaultParent, "codex-home");
+          const aliasRoot = yield* fs.makeTempDirectoryScoped({
+            prefix: "saint-shadow-parent-alias-codex-",
+          });
+          const parentAlias = path.join(aliasRoot, "parent-alias");
+          const aliasedShadowHome = path.join(parentAlias, "codex-home");
+          yield* fs.makeDirectory(sharedCodexHome, { recursive: true });
+          yield* fs.writeFileString(
+            path.join(sharedCodexHome, "auth.json"),
+            '{"access_token":"default-account"}',
+          );
+          symlinkSync(defaultParent, parentAlias, "dir");
+
+          const textGeneration = yield* TextGeneration;
+          const error = yield* textGeneration
+            .generateCommitMessage({
+              cwd: process.cwd(),
+              branch: "feature/codex-account",
+              stagedSummary: "M README.md",
+              stagedPatch: "diff --git a/README.md b/README.md",
+              providerOptions: {
+                codex: { homePath: sharedCodexHome, shadowHomePath: aliasedShadowHome },
+              },
+            })
+            .pipe(Effect.flip);
+
+          expect(error.message).toMatch(/shadow home must be different/i);
+        }),
+      ),
+    );
+
+    it.effect("rejects symlinked account-overlay auth without deleting it", () =>
+      withFakeCodexEnv(
+        {
+          output: JSON.stringify({
+            subject: "Add important change",
+            body: "",
+          }),
+          requireCodexHome: true,
+          forbidAuthJson: true,
+        },
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const sharedCodexHome = yield* fs.makeTempDirectoryScoped({
+            prefix: "saint-shared-codex-",
+          });
+          yield* fs.writeFileString(
+            path.join(sharedCodexHome, "auth.json"),
+            '{"access_token":"default-account"}',
+          );
+
+          const accountSegment = resolveCodexHomeOverlayAccountSegment({
+            homePath: sharedCodexHome,
+            accountId: "work",
+          });
+          expect(accountSegment).toBeDefined();
+          const accountOverlayHome = resolveSaintCodexHomeOverlayPath(
+            process.env,
+            sharedCodexHome,
+            accountSegment,
+          );
+          yield* fs.makeDirectory(accountOverlayHome, { recursive: true });
+          symlinkSync(
+            path.join(sharedCodexHome, "auth.json"),
+            path.join(accountOverlayHome, "auth.json"),
+          );
+
+          const previousCodexHome = process.env.CODEX_HOME;
+          process.env.CODEX_HOME = sharedCodexHome;
+          yield* Effect.addFinalizer(() =>
+            Effect.sync(() => {
+              if (previousCodexHome === undefined) {
+                delete process.env.CODEX_HOME;
+              } else {
+                process.env.CODEX_HOME = previousCodexHome;
+              }
+            }),
+          );
+
+          const textGeneration = yield* TextGeneration;
+          const error = yield* textGeneration
+            .generateCommitMessage({
+              cwd: process.cwd(),
+              branch: "feature/codex-account",
+              stagedSummary: "M README.md",
+              stagedPatch: "diff --git a/README.md b/README.md",
+              providerOptions: {
+                codex: {
+                  accountId: "work",
+                },
+              },
+            })
+            .pipe(Effect.flip);
+
+          expect(error.message).toMatch(/private state.*symlink/i);
+          expect(lstatSync(path.join(accountOverlayHome, "auth.json")).isSymbolicLink()).toBe(true);
+        }),
+      ),
+    );
+
+    it.effect("rejects a symlinked account-overlay directory before reading auth", () =>
+      withFakeCodexEnv(
+        {
+          output: JSON.stringify({ subject: "Add important change", body: "" }),
+          requireCodexHome: true,
+          forbidAuthJson: true,
+        },
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const sharedCodexHome = yield* fs.makeTempDirectoryScoped({
+            prefix: "saint-shared-codex-",
+          });
+          yield* fs.writeFileString(
+            path.join(sharedCodexHome, "auth.json"),
+            '{"auth_mode":"apikey","OPENAI_API_KEY":"default-account"}',
+          );
+
+          const instanceEnv = { ...process.env, CODEX_HOME: sharedCodexHome };
+          const accountSegment = resolveCodexHomeOverlayAccountSegment({
+            homePath: sharedCodexHome,
+            accountId: "work",
+          });
+          expect(accountSegment).toBeDefined();
+          const accountOverlayHome = resolveSaintCodexHomeOverlayPath(
+            instanceEnv,
+            sharedCodexHome,
+            accountSegment,
+          );
+          yield* fs.makeDirectory(path.dirname(accountOverlayHome), { recursive: true });
+          symlinkSync(sharedCodexHome, accountOverlayHome, "dir");
+          yield* Effect.addFinalizer(() =>
+            Effect.sync(() => rmSync(accountOverlayHome, { recursive: true, force: true })),
+          );
+
+          const textGeneration = yield* TextGeneration;
+          const error = yield* textGeneration
+            .generateCommitMessage({
+              cwd: process.cwd(),
+              branch: "feature/codex-account",
+              stagedSummary: "M README.md",
+              stagedPatch: "diff --git a/README.md b/README.md",
+              providerOptions: {
+                codex: {
+                  accountId: "work",
+                  environment: { CODEX_HOME: sharedCodexHome },
+                },
+              },
+            })
+            .pipe(Effect.flip);
+
+          expect(error.message).toMatch(/account overlay home.*(different|symlink)/i);
+        }),
+      ),
     );
   });
 
-  it.effect("requires ChatGPT access to outlive the probe, request, drains, and grace", () =>
-    withFakeCodexEnv(
-      {
-        output: JSON.stringify({ subject: "must not run", body: "" }),
-      },
-      Effect.gen(function* () {
-        const fs = yield* FileSystem.FileSystem;
-        const path = yield* Path.Path;
-        const accountHome = yield* fs.makeTempDirectoryScoped({
-          prefix: "saint-short-lived-auth-",
-        });
-        yield* fs.writeFileString(
-          path.join(accountHome, "auth.json"),
-          JSON.stringify({
-            auth_mode: "chatgpt",
-            tokens: {
-              access_token: futureChatgptAccessToken("short-lived", 205),
-              id_token: futureChatgptIdToken(),
-              refresh_token: "must-not-be-shared",
-            },
-          }),
-        );
-
-        const textGeneration = yield* TextGeneration;
-        const error = yield* textGeneration
-          .generateCommitMessage({
+  it.effect("bounds post-root output drain and kills a pipe-holding POSIX grandchild", () =>
+    Effect.gen(function* () {
+      if (process.platform === "win32") return;
+      const fileSystem = yield* FileSystem.FileSystem;
+      const markerDirectory = yield* fileSystem.makeTempDirectoryScoped({
+        prefix: "saint-codex-drain-markers-",
+      });
+      const termMarkerPath = `${markerDirectory}/term`;
+      const pidMarkerPath = `${markerDirectory}/pid`;
+      const readyMarkerPath = `${markerDirectory}/ready`;
+      const resourceManifestPath = `${markerDirectory}/resources.json`;
+      const generated = yield* withFakeCodexEnv(
+        {
+          output: JSON.stringify({ subject: "Bound descendant drain", body: "" }),
+          holdPipesAfterRootExit: true,
+          termMarkerPath,
+          pidMarkerPath,
+          readyMarkerPath,
+          resourceManifestPath,
+        },
+        Effect.gen(function* () {
+          const textGeneration = yield* TextGeneration;
+          return yield* textGeneration.generateCommitMessage({
             cwd: process.cwd(),
-            branch: "feature/short-lived-auth",
+            branch: "feature/drain",
             stagedSummary: "M README.md",
             stagedPatch: "diff --git a/README.md b/README.md",
-            providerOptions: { codex: { homePath: accountHome } },
-          })
-          .pipe(Effect.flip);
-
-        expect(error).toBeInstanceOf(TextGenerationError);
-        expect(error.message).toMatch(/expires before isolated text generation can safely finish/i);
-      }),
-    ),
-  );
-
-  it.effect("rejects unobservable Codex auth stores before isolated text generation", () =>
-    withFakeCodexEnv(
-      {
-        output: JSON.stringify({ subject: "must not run", body: "" }),
-      },
-      Effect.gen(function* () {
-        const fs = yield* FileSystem.FileSystem;
-        const path = yield* Path.Path;
-        const customCodexHome = yield* fs.makeTempDirectoryScoped({
-          prefix: "saint-keyring-codex-",
-        });
-        yield* fs.writeFileString(
-          path.join(customCodexHome, "config.toml"),
-          'cli_auth_credentials_store = "keyring"\n',
-        );
-
-        const textGeneration = yield* TextGeneration;
-        const result = yield* textGeneration
-          .generateCommitMessage({
-            cwd: process.cwd(),
-            branch: "feature/codex-keyring",
-            stagedSummary: "M README.md",
-            stagedPatch: "diff --git a/README.md b/README.md",
-            codexHomePath: customCodexHome,
-          })
-          .pipe(Effect.result);
-
-        expect(result._tag).toBe("Failure");
-        if (result._tag === "Failure") {
-          expect(result.failure).toBeInstanceOf(TextGenerationError);
-          expect(result.failure.message).toMatch(/require file-backed Codex auth/);
-        }
-      }),
-    ),
-  );
-
-  it.effect("prefers the routed instance home over a legacy Codex home", () =>
-    withFakeCodexEnv(
-      {
-        output: JSON.stringify({ subject: "Add important change", body: "" }),
-        codexHomeConfigMustContain: 'model = "gpt-5.4-instance"',
-      },
-      Effect.gen(function* () {
-        const fs = yield* FileSystem.FileSystem;
-        const path = yield* Path.Path;
-        const legacyHome = yield* fs.makeTempDirectoryScoped({ prefix: "saint-legacy-codex-" });
-        const instanceHome = yield* fs.makeTempDirectoryScoped({
-          prefix: "saint-instance-codex-",
-        });
-        yield* fs.writeFileString(path.join(legacyHome, "config.toml"), 'model = "legacy"');
-        yield* fs.writeFileString(
-          path.join(instanceHome, "config.toml"),
-          'model = "gpt-5.4-instance"',
-        );
-
-        const textGeneration = yield* TextGeneration;
-        const generated = yield* textGeneration.generateCommitMessage({
-          cwd: process.cwd(),
-          branch: "feature/codex-account",
-          stagedSummary: "M README.md",
-          stagedPatch: "diff --git a/README.md b/README.md",
-          codexHomePath: legacyHome,
-          providerOptions: { codex: { homePath: instanceHome, accountId: "work" } },
-        });
-
-        expect(generated.subject).toBe("Add important change");
-      }),
-    ),
-  );
-
-  it.effect("copies auth from an account's own dedicated text-generation home", () =>
-    withFakeCodexEnv(
-      {
-        output: JSON.stringify({
-          subject: "Add important change",
-          body: "",
+          });
         }),
-        requireCodexHome: true,
-        requireAuthJson: true,
-      },
-      Effect.gen(function* () {
-        const fs = yield* FileSystem.FileSystem;
-        const path = yield* Path.Path;
-        const customCodexHome = yield* fs.makeTempDirectoryScoped({
-          prefix: "saint-account-home-codex-",
-        });
-        yield* fs.writeFileString(
-          path.join(customCodexHome, "auth.json"),
-          '{"auth_mode":"apikey","OPENAI_API_KEY":"work-account"}',
-        );
-
-        const textGeneration = yield* TextGeneration;
-        const generated = yield* textGeneration.generateCommitMessage({
-          cwd: process.cwd(),
-          branch: "feature/codex-account",
-          stagedSummary: "M README.md",
-          stagedPatch: "diff --git a/README.md b/README.md",
-          providerOptions: {
-            codex: {
-              homePath: customCodexHome,
-              accountId: "work",
-            },
-          },
-        });
-
-        expect(generated.subject).toBe("Add important change");
-      }),
+      );
+      expect(generated.subject).toBe("Bound descendant drain");
+      expect(readFileSync(termMarkerPath, "utf8")).toContain("TERM");
+      const pid = Number(readFileSync(pidMarkerPath, "utf8"));
+      yield* Effect.promise(() => waitForProcessExit(pid));
+      const resourcePaths = JSON.parse(
+        readFileSync(resourceManifestPath, "utf8"),
+      ) as ReadonlyArray<string>;
+      expect(resourcePaths.filter(existsSync)).toEqual([]);
+    }).pipe(
+      Effect.provide(CodexTextGenerationDrainTestLayer),
+      Effect.provideService(Clock.Clock, realTestClock),
     ),
   );
 
-  it.effect("does not copy shared default auth into account-only text-generation homes", () =>
-    withFakeCodexEnv(
-      {
-        output: JSON.stringify({
-          subject: "Add important change",
-          body: "",
+  it.effect("kills a post-root POSIX grandchild even after it closes inherited pipes", () =>
+    Effect.gen(function* () {
+      if (process.platform === "win32") return;
+      const fileSystem = yield* FileSystem.FileSystem;
+      const markerDirectory = yield* fileSystem.makeTempDirectoryScoped({
+        prefix: "saint-codex-closed-pipe-markers-",
+      });
+      const termMarkerPath = `${markerDirectory}/term`;
+      const pidMarkerPath = `${markerDirectory}/pid`;
+      const readyMarkerPath = `${markerDirectory}/ready`;
+      const resourceManifestPath = `${markerDirectory}/resources.json`;
+      const generated = yield* withFakeCodexEnv(
+        {
+          output: JSON.stringify({ subject: "Contain closed-pipe descendant", body: "" }),
+          closePipesAfterRootExit: true,
+          termMarkerPath,
+          pidMarkerPath,
+          readyMarkerPath,
+          resourceManifestPath,
+        },
+        Effect.gen(function* () {
+          const textGeneration = yield* TextGeneration;
+          return yield* textGeneration.generateCommitMessage({
+            cwd: process.cwd(),
+            branch: "feature/closed-pipe-descendant",
+            stagedSummary: "M README.md",
+            stagedPatch: "diff --git a/README.md b/README.md",
+          });
         }),
-        requireCodexHome: true,
-        forbidAuthJson: true,
-      },
-      Effect.gen(function* () {
-        const fs = yield* FileSystem.FileSystem;
-        const path = yield* Path.Path;
-        const sharedCodexHome = yield* fs.makeTempDirectoryScoped({
-          prefix: "saint-shared-codex-",
-        });
-        yield* fs.writeFileString(
-          path.join(sharedCodexHome, "auth.json"),
-          '{"access_token":"default-account"}',
-        );
-        const previousCodexHome = process.env.CODEX_HOME;
-        process.env.CODEX_HOME = sharedCodexHome;
-        yield* Effect.addFinalizer(() =>
-          Effect.sync(() => {
-            if (previousCodexHome === undefined) {
-              delete process.env.CODEX_HOME;
-            } else {
-              process.env.CODEX_HOME = previousCodexHome;
-            }
-          }),
-        );
-
-        const textGeneration = yield* TextGeneration;
-        const generated = yield* textGeneration.generateCommitMessage({
-          cwd: process.cwd(),
-          branch: "feature/codex-account",
-          stagedSummary: "M README.md",
-          stagedPatch: "diff --git a/README.md b/README.md",
-          providerOptions: {
-            codex: {
-              accountId: "work",
-            },
-          },
-        });
-
-        expect(generated.subject).toBe("Add important change");
-      }),
+      );
+      expect(generated.subject).toBe("Contain closed-pipe descendant");
+      expect(readFileSync(termMarkerPath, "utf8")).toContain("TERM");
+      const pid = Number(readFileSync(pidMarkerPath, "utf8"));
+      yield* Effect.promise(() => waitForProcessExit(pid));
+      const resourcePaths = JSON.parse(
+        readFileSync(resourceManifestPath, "utf8"),
+      ) as ReadonlyArray<string>;
+      expect(resourcePaths.filter(existsSync)).toEqual([]);
+    }).pipe(
+      Effect.provide(CodexTextGenerationDrainTestLayer),
+      Effect.provideService(Clock.Clock, realTestClock),
     ),
   );
 
-  it.effect("does not treat an explicit ambient Codex home as dedicated account auth", () =>
-    withFakeCodexEnv(
-      {
-        output: JSON.stringify({ subject: "Add important change", body: "" }),
-        requireCodexHome: true,
-        forbidAuthJson: true,
-      },
-      Effect.gen(function* () {
-        const fs = yield* FileSystem.FileSystem;
-        const path = yield* Path.Path;
-        const sharedCodexHome = yield* fs.makeTempDirectoryScoped({
-          prefix: "saint-explicit-shared-codex-",
-        });
-        yield* fs.writeFileString(
-          path.join(sharedCodexHome, "auth.json"),
-          '{"access_token":"default-account"}',
-        );
-        const previousCodexHome = process.env.CODEX_HOME;
-        process.env.CODEX_HOME = sharedCodexHome;
-        yield* Effect.addFinalizer(() =>
-          Effect.sync(() => {
-            if (previousCodexHome === undefined) delete process.env.CODEX_HOME;
-            else process.env.CODEX_HOME = previousCodexHome;
-          }),
-        );
+  it.effect("escalates from TERM to KILL when a timed-out child traps TERM", () =>
+    Effect.gen(function* () {
+      if (process.platform === "win32") return;
+      const fileSystem = yield* FileSystem.FileSystem;
+      const markerDirectory = yield* fileSystem.makeTempDirectoryScoped({
+        prefix: "saint-codex-term-markers-",
+      });
+      const termMarkerPath = `${markerDirectory}/term`;
+      const pidMarkerPath = `${markerDirectory}/pid`;
+      const readyMarkerPath = `${markerDirectory}/ready`;
+      const resourceManifestPath = `${markerDirectory}/resources.json`;
 
-        const textGeneration = yield* TextGeneration;
-        const generated = yield* textGeneration.generateCommitMessage({
-          cwd: process.cwd(),
-          branch: "feature/codex-account",
-          stagedSummary: "M README.md",
-          stagedPatch: "diff --git a/README.md b/README.md",
-          providerOptions: {
-            codex: { homePath: sharedCodexHome, accountId: "work" },
-          },
-        });
-
-        expect(generated.subject).toBe("Add important change");
-      }),
-    ),
-  );
-
-  it.effect("expands a tilde shadow home before copying account auth", () =>
-    withFakeCodexEnv(
-      {
-        output: JSON.stringify({ subject: "Add important change", body: "" }),
-        requireCodexHome: true,
-        requireAuthJson: true,
-      },
-      Effect.gen(function* () {
-        const fs = yield* FileSystem.FileSystem;
-        const path = yield* Path.Path;
-        const shadowHome = mkdtempSync(path.join(homedir(), ".saint-codex-shadow-test-"));
-        yield* Effect.addFinalizer(() =>
-          Effect.sync(() => rmSync(shadowHome, { recursive: true, force: true })),
-        );
-        yield* fs.writeFileString(
-          path.join(shadowHome, "auth.json"),
-          '{"auth_mode":"apikey","OPENAI_API_KEY":"work-account"}',
-        );
-
-        const textGeneration = yield* TextGeneration;
-        const generated = yield* textGeneration.generateCommitMessage({
-          cwd: process.cwd(),
-          branch: "feature/codex-account",
-          stagedSummary: "M README.md",
-          stagedPatch: "diff --git a/README.md b/README.md",
-          providerOptions: {
-            codex: { shadowHomePath: `~/${path.relative(homedir(), shadowHome)}` },
-          },
-        });
-
-        expect(generated.subject).toBe("Add important change");
-      }),
-    ),
-  );
-
-  it.effect("does not fall back to shared auth when shadow auth is a symlink", () =>
-    withFakeCodexEnv(
-      {
-        output: JSON.stringify({ subject: "Add important change", body: "" }),
-        requireCodexHome: true,
-        forbidAuthJson: true,
-      },
-      Effect.gen(function* () {
-        const fs = yield* FileSystem.FileSystem;
-        const path = yield* Path.Path;
-        const sharedCodexHome = yield* fs.makeTempDirectoryScoped({
-          prefix: "saint-shared-codex-",
-        });
-        const shadowHome = yield* fs.makeTempDirectoryScoped({
-          prefix: "saint-shadow-codex-",
-        });
-        yield* fs.writeFileString(
-          path.join(sharedCodexHome, "auth.json"),
-          '{"access_token":"default-account"}',
-        );
-        symlinkSync(path.join(sharedCodexHome, "auth.json"), path.join(shadowHome, "auth.json"));
-
-        const textGeneration = yield* TextGeneration;
-        const error = yield* textGeneration
-          .generateCommitMessage({
-            cwd: process.cwd(),
-            branch: "feature/codex-account",
-            stagedSummary: "M README.md",
-            stagedPatch: "diff --git a/README.md b/README.md",
-            providerOptions: {
-              codex: { homePath: sharedCodexHome, shadowHomePath: shadowHome },
-            },
-          })
-          .pipe(Effect.flip);
-
-        expect(error.message).toMatch(/private state.*symlink/i);
-      }),
-    ),
-  );
-
-  it.effect("does not copy auth through a symlinked shadow-home directory", () =>
-    withFakeCodexEnv(
-      {
-        output: JSON.stringify({ subject: "Add important change", body: "" }),
-        requireCodexHome: true,
-        forbidAuthJson: true,
-      },
-      Effect.gen(function* () {
-        const fs = yield* FileSystem.FileSystem;
-        const path = yield* Path.Path;
-        const sharedCodexHome = yield* fs.makeTempDirectoryScoped({
-          prefix: "saint-shared-codex-",
-        });
-        const shadowTarget = yield* fs.makeTempDirectoryScoped({
-          prefix: "saint-shadow-target-codex-",
-        });
-        const shadowAliasRoot = yield* fs.makeTempDirectoryScoped({
-          prefix: "saint-shadow-alias-codex-",
-        });
-        const shadowAlias = path.join(shadowAliasRoot, "shadow");
-        yield* fs.writeFileString(
-          path.join(sharedCodexHome, "auth.json"),
-          '{"access_token":"default-account"}',
-        );
-        yield* fs.writeFileString(
-          path.join(shadowTarget, "auth.json"),
-          '{"access_token":"work-account"}',
-        );
-        symlinkSync(shadowTarget, shadowAlias);
-
-        const textGeneration = yield* TextGeneration;
-        const error = yield* textGeneration
-          .generateCommitMessage({
-            cwd: process.cwd(),
-            branch: "feature/codex-account",
-            stagedSummary: "M README.md",
-            stagedPatch: "diff --git a/README.md b/README.md",
-            providerOptions: {
-              codex: { homePath: sharedCodexHome, shadowHomePath: shadowAlias },
-            },
-          })
-          .pipe(Effect.flip);
-
-        expect(error.message).toMatch(/shadow home.*symlink/i);
-      }),
-    ),
-  );
-
-  it.effect("does not copy auth through a symlinked shadow-home parent", () =>
-    withFakeCodexEnv(
-      {
-        output: JSON.stringify({ subject: "Add important change", body: "" }),
-        requireCodexHome: true,
-        forbidAuthJson: true,
-      },
-      Effect.gen(function* () {
-        const fs = yield* FileSystem.FileSystem;
-        const path = yield* Path.Path;
-        const defaultParent = yield* fs.makeTempDirectoryScoped({
-          prefix: "saint-default-parent-codex-",
-        });
-        const sharedCodexHome = path.join(defaultParent, "codex-home");
-        const aliasRoot = yield* fs.makeTempDirectoryScoped({
-          prefix: "saint-shadow-parent-alias-codex-",
-        });
-        const parentAlias = path.join(aliasRoot, "parent-alias");
-        const aliasedShadowHome = path.join(parentAlias, "codex-home");
-        yield* fs.makeDirectory(sharedCodexHome, { recursive: true });
-        yield* fs.writeFileString(
-          path.join(sharedCodexHome, "auth.json"),
-          '{"access_token":"default-account"}',
-        );
-        symlinkSync(defaultParent, parentAlias, "dir");
-
-        const textGeneration = yield* TextGeneration;
-        const error = yield* textGeneration
-          .generateCommitMessage({
-            cwd: process.cwd(),
-            branch: "feature/codex-account",
-            stagedSummary: "M README.md",
-            stagedPatch: "diff --git a/README.md b/README.md",
-            providerOptions: {
-              codex: { homePath: sharedCodexHome, shadowHomePath: aliasedShadowHome },
-            },
-          })
-          .pipe(Effect.flip);
-
-        expect(error.message).toMatch(/shadow home must be different/i);
-      }),
-    ),
-  );
-
-  it.effect("rejects symlinked account-overlay auth without deleting it", () =>
-    withFakeCodexEnv(
-      {
-        output: JSON.stringify({
-          subject: "Add important change",
-          body: "",
+      const result = yield* withFakeCodexEnv(
+        {
+          output: JSON.stringify({ subject: "never written", body: "" }),
+          trapTerm: true,
+          termMarkerPath,
+          pidMarkerPath,
+          readyMarkerPath,
+          resourceManifestPath,
+        },
+        Effect.gen(function* () {
+          const textGeneration = yield* TextGeneration;
+          const requestExit = yield* textGeneration
+            .generateCommitMessage({
+              cwd: process.cwd(),
+              branch: "feature/timeout",
+              stagedSummary: "M README.md",
+              stagedPatch: "diff --git a/README.md b/README.md",
+            })
+            .pipe(Effect.exit);
+          const resourcePaths = JSON.parse(
+            readFileSync(resourceManifestPath, "utf8"),
+          ) as readonly string[];
+          return {
+            requestExit,
+            leakedResourcePaths: resourcePaths.filter(existsSync),
+          };
         }),
-        requireCodexHome: true,
-        forbidAuthJson: true,
-      },
-      Effect.gen(function* () {
-        const fs = yield* FileSystem.FileSystem;
-        const path = yield* Path.Path;
-        const sharedCodexHome = yield* fs.makeTempDirectoryScoped({
-          prefix: "saint-shared-codex-",
-        });
-        yield* fs.writeFileString(
-          path.join(sharedCodexHome, "auth.json"),
-          '{"access_token":"default-account"}',
-        );
+      );
 
-        const accountSegment = resolveCodexHomeOverlayAccountSegment({
-          homePath: sharedCodexHome,
-          accountId: "work",
-        });
-        expect(accountSegment).toBeDefined();
-        const accountOverlayHome = resolveSaintCodexHomeOverlayPath(
-          process.env,
-          sharedCodexHome,
-          accountSegment,
-        );
-        yield* fs.makeDirectory(accountOverlayHome, { recursive: true });
-        symlinkSync(
-          path.join(sharedCodexHome, "auth.json"),
-          path.join(accountOverlayHome, "auth.json"),
-        );
-
-        const previousCodexHome = process.env.CODEX_HOME;
-        process.env.CODEX_HOME = sharedCodexHome;
-        yield* Effect.addFinalizer(() =>
-          Effect.sync(() => {
-            if (previousCodexHome === undefined) {
-              delete process.env.CODEX_HOME;
-            } else {
-              process.env.CODEX_HOME = previousCodexHome;
-            }
-          }),
-        );
-
-        const textGeneration = yield* TextGeneration;
-        const error = yield* textGeneration
-          .generateCommitMessage({
-            cwd: process.cwd(),
-            branch: "feature/codex-account",
-            stagedSummary: "M README.md",
-            stagedPatch: "diff --git a/README.md b/README.md",
-            providerOptions: {
-              codex: {
-                accountId: "work",
-              },
-            },
-          })
-          .pipe(Effect.flip);
-
-        expect(error.message).toMatch(/private state.*symlink/i);
-        expect(lstatSync(path.join(accountOverlayHome, "auth.json")).isSymbolicLink()).toBe(true);
-      }),
+      expect(result.requestExit._tag).toBe("Failure");
+      expect(result.leakedResourcePaths).toEqual([]);
+      expect(existsSync(readyMarkerPath)).toBe(true);
+      expect(readFileSync(termMarkerPath, "utf8")).toContain("TERM");
+      const pid = Number(readFileSync(pidMarkerPath, "utf8"));
+      expect(() => process.kill(pid, 0)).toThrow();
+    }).pipe(
+      Effect.provide(CodexTextGenerationTimeoutTestLayer),
+      Effect.provideService(Clock.Clock, realTestClock),
     ),
   );
 
-  it.effect("rejects a symlinked account-overlay directory before reading auth", () =>
-    withFakeCodexEnv(
-      {
-        output: JSON.stringify({ subject: "Add important change", body: "" }),
-        requireCodexHome: true,
-        forbidAuthJson: true,
-      },
-      Effect.gen(function* () {
-        const fs = yield* FileSystem.FileSystem;
-        const path = yield* Path.Path;
-        const sharedCodexHome = yield* fs.makeTempDirectoryScoped({
-          prefix: "saint-shared-codex-",
-        });
-        yield* fs.writeFileString(
-          path.join(sharedCodexHome, "auth.json"),
-          '{"auth_mode":"apikey","OPENAI_API_KEY":"default-account"}',
-        );
-
-        const instanceEnv = { ...process.env, CODEX_HOME: sharedCodexHome };
-        const accountSegment = resolveCodexHomeOverlayAccountSegment({
-          homePath: sharedCodexHome,
-          accountId: "work",
-        });
-        expect(accountSegment).toBeDefined();
-        const accountOverlayHome = resolveSaintCodexHomeOverlayPath(
-          instanceEnv,
-          sharedCodexHome,
-          accountSegment,
-        );
-        yield* fs.makeDirectory(path.dirname(accountOverlayHome), { recursive: true });
-        symlinkSync(sharedCodexHome, accountOverlayHome, "dir");
-        yield* Effect.addFinalizer(() =>
-          Effect.sync(() => rmSync(accountOverlayHome, { recursive: true, force: true })),
-        );
-
-        const textGeneration = yield* TextGeneration;
-        const error = yield* textGeneration
-          .generateCommitMessage({
-            cwd: process.cwd(),
-            branch: "feature/codex-account",
-            stagedSummary: "M README.md",
-            stagedPatch: "diff --git a/README.md b/README.md",
-            providerOptions: {
-              codex: {
-                accountId: "work",
-                environment: { CODEX_HOME: sharedCodexHome },
-              },
+  for (const [diagnostic, denyTermination, longCleanup] of [
+    [
+      "ERROR: unexpected status 401 Unauthorized: Your login did not make it to this service.",
+      false,
+      false,
+    ],
+    [
+      "ERROR: unexpected status 401 Unauthorized: Your login did not make it to this service.",
+      true,
+      false,
+    ],
+    [
+      "ERROR: unexpected status 401 Unauthorized: Your login did not make it to this service.",
+      false,
+      true,
+    ],
+  ] as const) {
+    it.effect(
+      `stops authentication retries and reports cleanup (denied=${denyTermination}, long=${longCleanup}): ${diagnostic}`,
+      () =>
+        Effect.gen(function* () {
+          if (process.platform === "win32") return;
+          const fileSystem = yield* FileSystem.FileSystem;
+          const directory = yield* fileSystem.makeTempDirectoryScoped({
+            prefix: "saint-codex-auth-failure-",
+          });
+          const pidMarkerPath = `${directory}/pid`;
+          const resourceManifestPath = `${directory}/resources.json`;
+          const error = yield* withFakeCodexEnv(
+            {
+              output: "",
+              stderr: diagnostic,
+              trapTerm: true,
+              exitOnTerm: longCleanup,
+              termMarkerPath: `${directory}/term`,
+              pidMarkerPath,
+              readyMarkerPath: `${directory}/ready`,
+              resourceManifestPath,
             },
-          })
-          .pipe(Effect.flip);
-
-        expect(error.message).toMatch(/account overlay home.*(different|symlink)/i);
-      }),
-    ),
-  );
-});
-
-it.effect("bounds post-root output drain and kills a pipe-holding POSIX grandchild", () =>
-  Effect.gen(function* () {
-    if (process.platform === "win32") return;
-    const fileSystem = yield* FileSystem.FileSystem;
-    const markerDirectory = yield* fileSystem.makeTempDirectoryScoped({
-      prefix: "saint-codex-drain-markers-",
-    });
-    const termMarkerPath = `${markerDirectory}/term`;
-    const pidMarkerPath = `${markerDirectory}/pid`;
-    const readyMarkerPath = `${markerDirectory}/ready`;
-    const resourceManifestPath = `${markerDirectory}/resources.json`;
-    const generated = yield* withFakeCodexEnv(
-      {
-        output: JSON.stringify({ subject: "Bound descendant drain", body: "" }),
-        holdPipesAfterRootExit: true,
-        termMarkerPath,
-        pidMarkerPath,
-        readyMarkerPath,
-        resourceManifestPath,
-      },
-      Effect.gen(function* () {
-        const textGeneration = yield* TextGeneration;
-        return yield* textGeneration.generateCommitMessage({
-          cwd: process.cwd(),
-          branch: "feature/drain",
-          stagedSummary: "M README.md",
-          stagedPatch: "diff --git a/README.md b/README.md",
-        });
-      }),
-    );
-    expect(generated.subject).toBe("Bound descendant drain");
-    expect(readFileSync(termMarkerPath, "utf8")).toContain("TERM");
-    const pid = Number(readFileSync(pidMarkerPath, "utf8"));
-    yield* Effect.promise(() => waitForProcessExit(pid));
-    const resourcePaths = JSON.parse(
-      readFileSync(resourceManifestPath, "utf8"),
-    ) as ReadonlyArray<string>;
-    expect(resourcePaths.filter(existsSync)).toEqual([]);
-  }).pipe(
-    Effect.provide(CodexTextGenerationDrainTestLayer),
-    Effect.provideService(Clock.Clock, realTestClock),
-  ),
-);
-
-it.effect("kills a post-root POSIX grandchild even after it closes inherited pipes", () =>
-  Effect.gen(function* () {
-    if (process.platform === "win32") return;
-    const fileSystem = yield* FileSystem.FileSystem;
-    const markerDirectory = yield* fileSystem.makeTempDirectoryScoped({
-      prefix: "saint-codex-closed-pipe-markers-",
-    });
-    const termMarkerPath = `${markerDirectory}/term`;
-    const pidMarkerPath = `${markerDirectory}/pid`;
-    const readyMarkerPath = `${markerDirectory}/ready`;
-    const resourceManifestPath = `${markerDirectory}/resources.json`;
-    const generated = yield* withFakeCodexEnv(
-      {
-        output: JSON.stringify({ subject: "Contain closed-pipe descendant", body: "" }),
-        closePipesAfterRootExit: true,
-        termMarkerPath,
-        pidMarkerPath,
-        readyMarkerPath,
-        resourceManifestPath,
-      },
-      Effect.gen(function* () {
-        const textGeneration = yield* TextGeneration;
-        return yield* textGeneration.generateCommitMessage({
-          cwd: process.cwd(),
-          branch: "feature/closed-pipe-descendant",
-          stagedSummary: "M README.md",
-          stagedPatch: "diff --git a/README.md b/README.md",
-        });
-      }),
-    );
-    expect(generated.subject).toBe("Contain closed-pipe descendant");
-    expect(readFileSync(termMarkerPath, "utf8")).toContain("TERM");
-    const pid = Number(readFileSync(pidMarkerPath, "utf8"));
-    yield* Effect.promise(() => waitForProcessExit(pid));
-    const resourcePaths = JSON.parse(
-      readFileSync(resourceManifestPath, "utf8"),
-    ) as ReadonlyArray<string>;
-    expect(resourcePaths.filter(existsSync)).toEqual([]);
-  }).pipe(
-    Effect.provide(CodexTextGenerationDrainTestLayer),
-    Effect.provideService(Clock.Clock, realTestClock),
-  ),
-);
-
-it.effect("escalates from TERM to KILL when a timed-out child traps TERM", () =>
-  Effect.gen(function* () {
-    if (process.platform === "win32") return;
-    const fileSystem = yield* FileSystem.FileSystem;
-    const markerDirectory = yield* fileSystem.makeTempDirectoryScoped({
-      prefix: "saint-codex-term-markers-",
-    });
-    const termMarkerPath = `${markerDirectory}/term`;
-    const pidMarkerPath = `${markerDirectory}/pid`;
-    const readyMarkerPath = `${markerDirectory}/ready`;
-    const resourceManifestPath = `${markerDirectory}/resources.json`;
-
-    const result = yield* withFakeCodexEnv(
-      {
-        output: JSON.stringify({ subject: "never written", body: "" }),
-        trapTerm: true,
-        termMarkerPath,
-        pidMarkerPath,
-        readyMarkerPath,
-        resourceManifestPath,
-      },
-      Effect.gen(function* () {
-        const textGeneration = yield* TextGeneration;
-        const requestExit = yield* textGeneration
-          .generateCommitMessage({
-            cwd: process.cwd(),
-            branch: "feature/timeout",
-            stagedSummary: "M README.md",
-            stagedPatch: "diff --git a/README.md b/README.md",
-          })
-          .pipe(Effect.exit);
-        const resourcePaths = JSON.parse(
-          readFileSync(resourceManifestPath, "utf8"),
-        ) as readonly string[];
-        return {
-          requestExit,
-          leakedResourcePaths: resourcePaths.filter(existsSync),
-        };
-      }),
-    );
-
-    expect(result.requestExit._tag).toBe("Failure");
-    expect(result.leakedResourcePaths).toEqual([]);
-    expect(existsSync(readyMarkerPath)).toBe(true);
-    expect(readFileSync(termMarkerPath, "utf8")).toContain("TERM");
-    const pid = Number(readFileSync(pidMarkerPath, "utf8"));
-    expect(() => process.kill(pid, 0)).toThrow();
-  }).pipe(
-    Effect.provide(CodexTextGenerationTimeoutTestLayer),
-    Effect.provideService(Clock.Clock, realTestClock),
-  ),
-);
-
-for (const [diagnostic, denyTermination, longCleanup] of [
-  [
-    "ERROR: unexpected status 401 Unauthorized: Your login did not make it to this service.",
-    false,
-    false,
-  ],
-  [
-    "ERROR: unexpected status 401 Unauthorized: Your login did not make it to this service.",
-    true,
-    false,
-  ],
-  [
-    "ERROR: unexpected status 401 Unauthorized: Your login did not make it to this service.",
-    false,
-    true,
-  ],
-] as const) {
-  it.effect(
-    `stops authentication retries and reports cleanup (denied=${denyTermination}, long=${longCleanup}): ${diagnostic}`,
-    () =>
-      Effect.gen(function* () {
-        if (process.platform === "win32") return;
-        const fileSystem = yield* FileSystem.FileSystem;
-        const directory = yield* fileSystem.makeTempDirectoryScoped({
-          prefix: "saint-codex-auth-failure-",
-        });
-        const pidMarkerPath = `${directory}/pid`;
-        const resourceManifestPath = `${directory}/resources.json`;
-        const error = yield* withFakeCodexEnv(
-          {
-            output: "",
-            stderr: diagnostic,
-            trapTerm: true,
-            exitOnTerm: longCleanup,
-            termMarkerPath: `${directory}/term`,
-            pidMarkerPath,
-            readyMarkerPath: `${directory}/ready`,
-            resourceManifestPath,
-          },
-          Effect.gen(function* () {
-            if (denyTermination) {
-              const originalKill = process.kill.bind(process);
-              const killSpy = vi.spyOn(process, "kill").mockImplementation((pid, signal) => {
-                if (pid < 0 && signal === "SIGTERM" && existsSync(pidMarkerPath)) {
-                  throw Object.assign(new Error("Process group termination denied"), {
-                    code: "EPERM",
-                  });
-                }
-                return originalKill(pid, signal);
-              });
-              yield* Effect.addFinalizer(() => Effect.sync(() => killSpy.mockRestore()));
-            }
-            const generation = yield* TextGeneration;
-            return yield* generation
-              .generatePrContent({
-                cwd: process.cwd(),
-                baseBranch: "main",
-                headBranch: "feature/auth",
-                commitSummary: "Update readme",
-                diffSummary: "README.md | 1 +",
-                diffPatch: "",
-              })
-              .pipe(Effect.flip);
-          }),
-        );
-        if (denyTermination) {
-          expect(error.detail).toContain("Failed to signal the isolated Codex process group");
-        } else {
-          expect(error.detail).toContain("Codex authentication failed (401 Unauthorized)");
-          expect(error.detail).toContain("Settings");
-        }
-        const pid = Number(readFileSync(pidMarkerPath, "utf8"));
-        yield* Effect.promise(() => waitForProcessExit(pid));
-        const resourcePaths = JSON.parse(readFileSync(resourceManifestPath, "utf8")) as string[];
-        expect(resourcePaths.filter(existsSync)).toEqual([]);
-      }).pipe(
-        Effect.provide(
-          longCleanup
-            ? CodexTextGenerationAuthDeadlineTestLayer
-            : CodexTextGenerationTimeoutTestLayer,
+            Effect.gen(function* () {
+              if (denyTermination) {
+                const originalKill = process.kill.bind(process);
+                const killSpy = vi.spyOn(process, "kill").mockImplementation((pid, signal) => {
+                  if (pid < 0 && signal === "SIGTERM" && existsSync(pidMarkerPath)) {
+                    throw Object.assign(new Error("Process group termination denied"), {
+                      code: "EPERM",
+                    });
+                  }
+                  return originalKill(pid, signal);
+                });
+                yield* Effect.addFinalizer(() => Effect.sync(() => killSpy.mockRestore()));
+              }
+              const generation = yield* TextGeneration;
+              return yield* generation
+                .generatePrContent({
+                  cwd: process.cwd(),
+                  baseBranch: "main",
+                  headBranch: "feature/auth",
+                  commitSummary: "Update readme",
+                  diffSummary: "README.md | 1 +",
+                  diffPatch: "",
+                })
+                .pipe(Effect.flip);
+            }),
+          );
+          if (denyTermination) {
+            expect(error.detail).toContain("Failed to signal the isolated Codex process group");
+          } else {
+            expect(error.detail).toContain("Codex authentication failed (401 Unauthorized)");
+            expect(error.detail).toContain("Settings");
+          }
+          const pid = Number(readFileSync(pidMarkerPath, "utf8"));
+          yield* Effect.promise(() => waitForProcessExit(pid));
+          const resourcePaths = JSON.parse(readFileSync(resourceManifestPath, "utf8")) as string[];
+          expect(resourcePaths.filter(existsSync)).toEqual([]);
+        }).pipe(
+          Effect.provide(
+            longCleanup
+              ? CodexTextGenerationAuthDeadlineTestLayer
+              : CodexTextGenerationTimeoutTestLayer,
+          ),
+          Effect.provideService(Clock.Clock, realTestClock),
         ),
-        Effect.provideService(Clock.Clock, realTestClock),
-      ),
-  );
-}
+    );
+  }
+});

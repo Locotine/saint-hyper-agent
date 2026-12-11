@@ -1481,7 +1481,7 @@ export class IosSimulatorBackend implements DeviceBackend {
     this.xcodeDiscovery ??= (async () => {
       const entries = await this.listApplications().catch(() => [] as string[]);
       for (const name of orderXcodeAppCandidates(entries)) {
-        const developerDir = path.join("/Applications", name, "Contents", "Developer");
+        const developerDir = path.posix.join("/Applications", name, "Contents", "Developer");
         if (await this.xcodeBundleUsable(developerDir)) return developerDir;
       }
       return null;

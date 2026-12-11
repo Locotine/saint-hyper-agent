@@ -115,12 +115,14 @@ require("node:fs").writeFileSync(arg("--report-path"), JSON.stringify([
   it("starts the scanner with a minimal environment, without the server's tokens", async () => {
     vi.stubEnv("SAINT_AUTH_TOKEN", "server-token");
     vi.stubEnv("GITHUB_TOKEN", "ghp_secret");
+    const envCapturePath = path.join(dir, "captured-env.json");
     await fakeBinary(
       "gitleaks",
       `${ARG}
 const keys = Object.keys(process.env).map((key) => key.toLowerCase());
+require("node:fs").writeFileSync(${JSON.stringify(envCapturePath)}, JSON.stringify({ keys, hasPath: keys.includes("path") }));
 require("node:fs").writeFileSync(arg("--report-path"), JSON.stringify([
-  { RuleID: JSON.stringify({ keys, hasPath: keys.includes("path") }), File: "x", StartLine: 1 },
+  { RuleID: "captured", File: "x", StartLine: 1 },
 ]));`,
     );
     const outcome = await runScanner(gitleaks, {
@@ -129,7 +131,11 @@ require("node:fs").writeFileSync(arg("--report-path"), JSON.stringify([
       scratchRoot: scratchRoot(),
       online: false,
     });
-    const seen = JSON.parse(outcome.findings[0]!.title.replace("Secret in source: ", ""));
+    expect(outcome.status).toBe("done");
+    const seen = JSON.parse(await readFile(envCapturePath, "utf8")) as {
+      keys: string[];
+      hasPath: boolean;
+    };
     expect(seen.hasPath).toBe(true);
     expect(seen.keys).not.toContain("saint_auth_token");
     expect(seen.keys).not.toContain("github_token");

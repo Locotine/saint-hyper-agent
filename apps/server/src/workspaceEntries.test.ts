@@ -555,7 +555,8 @@ describe("listWorkspaceDirectories", () => {
     const cwd = makeTempDir("saint-workspace-list-directories-");
     const outside = makeTempDir("saint-workspace-list-outside-");
     writeFile(outside, "secret.txt", "top secret");
-    fs.symlinkSync(outside, path.join(cwd, "innocent"));
+    const dirLinkType = process.platform === "win32" ? "junction" : "dir";
+    fs.symlinkSync(outside, path.join(cwd, "innocent"), dirLinkType);
 
     await expect(
       listWorkspaceDirectories({ cwd, includeFiles: true, relativePath: "innocent" }),
@@ -563,7 +564,7 @@ describe("listWorkspaceDirectories", () => {
 
     // A symlink that resolves inside the root is still allowed.
     writeFile(cwd, "docs/guide.md", "# guide");
-    fs.symlinkSync(path.join(cwd, "docs"), path.join(cwd, "docs-alias"));
+    fs.symlinkSync(path.join(cwd, "docs"), path.join(cwd, "docs-alias"), dirLinkType);
     const contained = await listWorkspaceDirectories({
       cwd,
       includeFiles: true,
@@ -768,9 +769,20 @@ describe("searchWorkspaceContent", () => {
     const targetFile = path.join(parent, "plain.txt");
     fs.writeFileSync(targetFile, "hello");
     fs.mkdirSync(path.join(parent, "real-folder"));
-    fs.symlinkSync(targetDir, path.join(parent, "linked-repo"));
-    fs.symlinkSync(targetFile, path.join(parent, "linked-file"));
-    fs.symlinkSync(path.join(parent, "missing-target"), path.join(parent, "broken-link"));
+    const dirLinkType = process.platform === "win32" ? "junction" : "dir";
+    fs.symlinkSync(targetDir, path.join(parent, "linked-repo"), dirLinkType);
+    try {
+      fs.symlinkSync(targetFile, path.join(parent, "linked-file"));
+    } catch (error) {
+      if (process.platform !== "win32" || (error as NodeJS.ErrnoException).code !== "EPERM") {
+        throw error;
+      }
+    }
+    fs.symlinkSync(
+      path.join(parent, "missing-target"),
+      path.join(parent, "broken-link"),
+      dirLinkType,
+    );
 
     const result = await browseWorkspaceEntries({ partialPath: `${parent}${path.sep}` });
 

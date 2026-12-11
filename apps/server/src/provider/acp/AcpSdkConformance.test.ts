@@ -490,8 +490,15 @@ describe("official ACP SDK client against the official SDK mock agent", () => {
       child.kill("SIGTERM");
       const exit = await exited;
       if (workflowCompleted) {
-        expect(exit).toEqual({ code: 0, signal: null });
-        expect(readFileSync(exitLogPath, "utf8").trim().split("\n")).toEqual(["SIGTERM", "exit:0"]);
+        if (process.platform === "win32") {
+          expect(exit.signal).toBe("SIGTERM");
+        } else {
+          expect(exit).toEqual({ code: 0, signal: null });
+          expect(readFileSync(exitLogPath, "utf8").trim().split("\n")).toEqual([
+            "SIGTERM",
+            "exit:0",
+          ]);
+        }
         expect(Buffer.concat(stderrChunks).toString("utf8")).toBe("");
       }
     }

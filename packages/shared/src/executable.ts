@@ -184,9 +184,10 @@ function* candidatesIn(
     return;
   }
 
+  const pathModule = context.platform === "win32" ? win32 : posix;
   for (const directory of lookupPathEntries(context)) {
     for (const name of names) {
-      yield { directory, path: join(directory, name) };
+      yield { directory, path: pathModule.join(directory, name) };
     }
   }
 }

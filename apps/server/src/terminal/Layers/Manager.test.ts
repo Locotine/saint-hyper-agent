@@ -1628,13 +1628,16 @@ describe("TerminalManager", () => {
 
     expect(snapshot.status).toBe("running");
     expect(ptyAdapter.spawnInputs.length).toBeGreaterThanOrEqual(2);
-    expect(ptyAdapter.spawnInputs[0]?.shell).toBe("/definitely/missing-shell");
+    expect(ptyAdapter.spawnInputs[0]?.shell).toBe(
+      process.platform === "win32" ? "/definitely/missing-shell -l" : "/definitely/missing-shell",
+    );
 
     if (process.platform === "win32") {
       expect(
-        ptyAdapter.spawnInputs.some(
-          (input) => input.shell === "cmd.exe" || input.shell === "powershell.exe",
-        ),
+        ptyAdapter.spawnInputs.some((input) => {
+          const base = path.basename(input.shell).toLowerCase();
+          return base === "cmd.exe" || base === "powershell.exe" || base === "pwsh.exe";
+        }),
       ).toBe(true);
     } else {
       expect(

@@ -66,11 +66,22 @@ export async function resolveCodexProjectImportHome(
   );
   try {
     // Saint's overlay links this file to the original home. Keep one provenance identity.
-    return path.dirname(await fs.realpath(path.join(home, ".codex-global-state.json")));
+    const stateHome = path.dirname(await fs.realpath(path.join(home, ".codex-global-state.json")));
+    if (stateHome !== home) return stateHome;
   } catch (error) {
-    if (isMissing(error)) return home;
-    throw error;
+    if (!isMissing(error)) throw error;
   }
+  try {
+    // On Windows installs without file-symlink privilege, Saint links overlay
+    // directories via junctions while hard-linking files; follow `sessions`.
+    const sessionsPath = path.join(home, "sessions");
+    if ((await fs.lstat(sessionsPath)).isSymbolicLink()) {
+      return path.dirname(await fs.realpath(sessionsPath));
+    }
+  } catch (error) {
+    if (!isMissing(error)) throw error;
+  }
+  return home;
 }
 
 async function readDesktopState(home: string): Promise<Row> {

@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { chmodSync, mkdtempSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 
 import { buildProviderProcessEnv, providerIsolatedHomePath } from "./providerProcessEnv.ts";
 
@@ -41,7 +41,7 @@ describe("buildProviderProcessEnv", () => {
     });
 
     expect(env.CURSOR_API_KEY).toBeUndefined();
-    expect(env.CURSOR_CONFIG_DIR).toContain("provider-homes/cursor/");
+    expect(env.CURSOR_CONFIG_DIR).toContain(join("provider-homes", "cursor") + sep);
     expect(env.PATH).toBe("/usr/bin");
   });
 
@@ -178,10 +178,10 @@ describe("buildProviderProcessEnv", () => {
       });
 
       expect(env.HOME).toBe(isolatedHome);
-      expect(env.XDG_DATA_HOME).toBe(`${isolatedHome}/.local/share`);
-      expect(env.XDG_CONFIG_HOME).toBe(`${isolatedHome}/.config`);
-      expect(env.XDG_STATE_HOME).toBe(`${isolatedHome}/.local/state`);
-      expect(env.XDG_CACHE_HOME).toBe(`${isolatedHome}/.cache`);
+      expect(env.XDG_DATA_HOME).toBe(join(isolatedHome, ".local", "share"));
+      expect(env.XDG_CONFIG_HOME).toBe(join(isolatedHome, ".config"));
+      expect(env.XDG_STATE_HOME).toBe(join(isolatedHome, ".local", "state"));
+      expect(env.XDG_CACHE_HOME).toBe(join(isolatedHome, ".cache"));
       expect(env.PATH).toBe("/usr/bin");
     },
   );
@@ -199,7 +199,7 @@ describe("buildProviderProcessEnv", () => {
     });
 
     expect(env.HOME).toBe("/accounts/selected-b");
-    expect(env.XDG_DATA_HOME).toBe("/accounts/selected-b/.local/share");
+    expect(env.XDG_DATA_HOME).toBe(join("/accounts/selected-b", ".local", "share"));
   });
 
   it.each(["", "   ", "relative/home"])(
@@ -216,9 +216,9 @@ describe("buildProviderProcessEnv", () => {
           CURSOR_CONFIG_DIR: "relative/cursor",
         },
       });
-      expect(env.HOME).toContain(`${root}/provider-homes/cursor/`);
-      expect(env.XDG_CONFIG_HOME).toContain(`${root}/provider-homes/cursor/`);
-      expect(env.CURSOR_CONFIG_DIR).toContain(`${root}/provider-homes/cursor/`);
+      expect(env.HOME).toContain(join(root, "provider-homes", "cursor") + sep);
+      expect(env.XDG_CONFIG_HOME).toContain(join(root, "provider-homes", "cursor") + sep);
+      expect(env.CURSOR_CONFIG_DIR).toContain(join(root, "provider-homes", "cursor") + sep);
     },
   );
 
@@ -230,8 +230,8 @@ describe("buildProviderProcessEnv", () => {
       isolationRootDir: root,
       environment: { GROK_HOME: "relative/grok", GROK_AUTH_PATH: " " },
     });
-    expect(env.GROK_HOME).toContain(`${root}/provider-homes/grok/`);
-    expect(env.GROK_AUTH_PATH).toContain(`${root}/provider-homes/grok/`);
+    expect(env.GROK_HOME).toContain(join(root, "provider-homes", "grok") + sep);
+    expect(env.GROK_AUTH_PATH).toContain(join(root, "provider-homes", "grok") + sep);
   });
 
   it("removes invalid selected Pi agent and session roots", () => {
@@ -247,7 +247,7 @@ describe("buildProviderProcessEnv", () => {
     });
     expect(env.PI_CODING_AGENT_DIR).toBeUndefined();
     expect(env.PI_CODING_AGENT_SESSION_DIR).toBeUndefined();
-    expect(env.HOME).toContain(`${root}/provider-homes/pi/`);
+    expect(env.HOME).toContain(join(root, "provider-homes", "pi") + sep);
   });
 
   it("inherits only safe system variables at an account boundary", () => {
@@ -310,7 +310,9 @@ describe("buildProviderProcessEnv", () => {
       isolationRootDir: root,
       environment: {},
     });
-    expect(statSync(home).mode & 0o777).toBe(0o700);
+    if (process.platform !== "win32") {
+      expect(statSync(home).mode & 0o777).toBe(0o700);
+    }
   });
 
   it("collapses Windows aliases before scrub and selected overlay", () => {

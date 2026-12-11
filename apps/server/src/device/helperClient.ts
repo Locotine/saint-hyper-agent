@@ -380,7 +380,10 @@ export class HelperClient {
     await this.attach(udid);
 
     const directory = await mkdtemp(path.join(tmpdir(), "saint-device-frames-"));
-    const socketPath = path.join(directory, "frames.sock");
+    const socketPath =
+      process.platform === "win32"
+        ? `\\\\.\\pipe\\${path.basename(directory)}-frames`
+        : path.join(directory, "frames.sock");
     this.frameSocketDirectory = directory;
 
     const server = createServer();

@@ -42,7 +42,7 @@ afterEach(() => {
 
 describe("providerModelCatalogCache", () => {
   it("resolves the snapshot under stateDir/provider-models", () => {
-    expect(filePath()).toBe(`${stateDir}/provider-models/catalogs.json`);
+    expect(filePath()).toBe(path.join(stateDir, "provider-models", "catalogs.json"));
   });
 
   it("returns no entries when the file does not exist", async () => {

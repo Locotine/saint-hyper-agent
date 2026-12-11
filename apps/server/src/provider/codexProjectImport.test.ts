@@ -196,10 +196,22 @@ describe("discoverCodexProjects", () => {
     await desktopState(home, {
       "local-projects": { project: { name: "Project", rootPaths: ["/repo"] } },
     });
-    await fs.symlink(
-      path.join(home, ".codex-global-state.json"),
-      path.join(overlay, ".codex-global-state.json"),
-    );
+    try {
+      await fs.symlink(
+        path.join(home, ".codex-global-state.json"),
+        path.join(overlay, ".codex-global-state.json"),
+      );
+    } catch (error) {
+      if (process.platform !== "win32" || (error as NodeJS.ErrnoException).code !== "EPERM") {
+        throw error;
+      }
+      await fs.mkdir(path.join(home, "sessions"), { recursive: true });
+      await fs.symlink(path.join(home, "sessions"), path.join(overlay, "sessions"), "junction");
+      await fs.link(
+        path.join(home, ".codex-global-state.json"),
+        path.join(overlay, ".codex-global-state.json"),
+      );
+    }
 
     const result = await discoverCodexProjects({
       env: { CODEX_HOME: overlay, CODEX_SQLITE_HOME: sqliteHome },

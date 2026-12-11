@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -32,10 +33,39 @@ function makeBaseDir() {
   return value;
 }
 
+let cachedWindowsCurrentSid: string | undefined;
+
+function hardenPrivateWindowsTestDir(directory: string): void {
+  if (process.platform !== "win32") return;
+  if (!cachedWindowsCurrentSid) {
+    const out = execFileSync("whoami", ["/user", "/fo", "csv", "/nh"], {
+      encoding: "utf8",
+      windowsHide: true,
+    });
+    const match = out.match(/"(S-1-[^"]+)"/u);
+    if (!match?.[1]) throw new Error(`Could not determine current Windows SID: ${out}`);
+    cachedWindowsCurrentSid = match[1];
+  }
+  execFileSync(
+    "icacls",
+    [
+      directory,
+      "/inheritance:r",
+      "/grant:r",
+      "*S-1-5-18:(OI)(CI)F",
+      "*S-1-5-32-544:(OI)(CI)F",
+      `*${cachedWindowsCurrentSid}:(OI)(CI)F`,
+      "/Q",
+    ],
+    { windowsHide: true, stdio: "ignore" },
+  );
+}
+
 function writeRuntime(baseDir: string, kind: "userdata" | "dev", port: number) {
   const directory = path.join(baseDir, kind);
   fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
-  if (process.platform !== "win32") fs.chmodSync(directory, 0o700);
+  if (process.platform === "win32") hardenPrivateWindowsTestDir(directory);
+  else fs.chmodSync(directory, 0o700);
   const runtimePath = path.join(directory, "server-runtime.json");
   fs.writeFileSync(
     runtimePath,

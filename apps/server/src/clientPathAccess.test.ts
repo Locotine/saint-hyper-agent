@@ -43,8 +43,12 @@ describe("clientPathAccess", () => {
       fs.writeFileSync(path.join(theirs, "secret.txt"), "secret");
       const liveEscape = path.join(mine, "escape");
       const danglingEscape = path.join(mine, "dangling");
-      fs.symlinkSync(theirs, liveEscape);
-      fs.symlinkSync(path.join(theirs, "future-file.txt"), danglingEscape);
+      fs.symlinkSync(theirs, liveEscape, process.platform === "win32" ? "junction" : "dir");
+      if (process.platform === "win32") {
+        fs.symlinkSync(path.join(theirs, "future-dir"), danglingEscape, "junction");
+      } else {
+        fs.symlinkSync(path.join(theirs, "future-file.txt"), danglingEscape);
+      }
 
       expect(await isRealPathWithin(mine, liveEscape)).toBe(false);
       expect(await isRealPathWithin(mine, path.join(liveEscape, "secret.txt"))).toBe(false);

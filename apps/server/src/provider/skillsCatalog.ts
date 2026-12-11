@@ -9,6 +9,7 @@
 //          mergeSkillsIntoCatalog, filterDisabledSkills, ensureSaintSkillsDir
 
 import * as fs from "node:fs/promises";
+import * as os from "node:os";
 import * as nodePath from "node:path";
 
 import type { ProviderKind, ProviderSkillDescriptor } from "@saint/contracts";
@@ -585,12 +586,34 @@ function rootsForOrderedOrigins(
         : { path, scope: origin },
     ),
   );
-  const homeRootPaths = new Set(homeRoots.map((root) => nodePath.resolve(root.path)));
+  const homeRootPaths = new Set(
+    homeRoots.map((root) =>
+      process.platform === "win32"
+        ? nodePath.resolve(root.path).toLowerCase()
+        : nodePath.resolve(root.path),
+    ),
+  );
+  const hostHomeDir = os.homedir();
+  const normalizedHostHome =
+    process.platform === "win32"
+      ? nodePath.resolve(hostHomeDir).toLowerCase()
+      : nodePath.resolve(hostHomeDir);
 
   const projectRoots: SkillRoot[] = [];
   const cwd = input.cwd?.trim();
   if (cwd) {
     for (const ancestor of ancestorsFromDeepest(cwd)) {
+      const normalizedAncestor =
+        process.platform === "win32"
+          ? nodePath.resolve(ancestor).toLowerCase()
+          : nodePath.resolve(ancestor);
+      // Never treat the host user's OS home directory as a project ancestor:
+      // on Windows, %TEMP% lives inside %USERPROFILE%, so isolated accounts or
+      // temp workspaces would otherwise inherit ambient personal skills as
+      // "project" skills.
+      if (normalizedAncestor === normalizedHostHome) {
+        continue;
+      }
       const seenRootNames = new Set<string>();
       for (const origin of orderedOrigins) {
         for (const rootName of projectRootNamesForOrigin(origin)) {
@@ -599,11 +622,15 @@ function rootsForOrderedOrigins(
           }
           seenRootNames.add(rootName);
           const rootPath = nodePath.join(ancestor, rootName, "skills");
+          const normalizedRootPath =
+            process.platform === "win32"
+              ? nodePath.resolve(rootPath).toLowerCase()
+              : nodePath.resolve(rootPath);
           // A cwd under the home dir reaches the home skill folders as
           // "project ancestors"; skip them here so each folder is scanned once
           // and keeps its true origin scope. Precedence is unchanged because
           // project and home roots share the same origin ordering.
-          if (homeRootPaths.has(nodePath.resolve(rootPath))) {
+          if (homeRootPaths.has(normalizedRootPath)) {
             continue;
           }
           projectRoots.push(

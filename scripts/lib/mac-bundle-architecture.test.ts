@@ -52,7 +52,19 @@ describe("packaged macOS architecture", () => {
       "Contents/Resources/Example.class": javaClass,
       "Contents/Resources/readme.txt": Buffer.from("not native"),
     });
-    symlinkSync("helper", join(app, "Contents/Resources/helper-link"));
+    try {
+      symlinkSync("helper", join(app, "Contents/Resources/helper-link"));
+    } catch (error) {
+      if (process.platform !== "win32" || (error as NodeJS.ErrnoException).code !== "EPERM") {
+        throw error;
+      }
+      // On Windows without symlink privileges, verify junctions are not traversed either.
+      symlinkSync(
+        join(app, "Contents/Resources"),
+        join(app, "Contents/Resources-link"),
+        "junction",
+      );
+    }
 
     expect(findMacBundleArchitectureMismatches(app, "x64")).toEqual([
       "Contents/Resources/helper (arm64; expected x64)",

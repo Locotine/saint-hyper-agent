@@ -4612,10 +4612,19 @@ describe("computer_paste", () => {
     const root = await realpath(await mkdtemp(join(temporary, "workspace-")));
     const inside = join(root, "image.png");
     const outside = join(temporary, "private.png");
-    const link = join(root, "linked.png");
+    let link = join(root, "linked.png");
     await writeFile(inside, "fixture");
     await writeFile(outside, "private fixture");
-    await symlink(outside, link);
+    try {
+      await symlink(outside, link);
+    } catch (error) {
+      if (process.platform !== "win32" || (error as NodeJS.ErrnoException).code !== "EPERM") {
+        throw error;
+      }
+      const junctionDir = join(root, "escape");
+      await symlink(temporary, junctionDir, "junction");
+      link = join(junctionDir, "private.png");
+    }
     const prepare = vi.fn(async () => async () => true);
     const backend = Object.assign(new FakeComputerBackend(), { prepareClipboardPaste: prepare });
     const { manager, call } = await setup(backend, undefined, undefined, undefined, {}, () =>

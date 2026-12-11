@@ -29,7 +29,7 @@ it("keeps an archived checkout when another task reaches it through a symlink", 
   const alias = path.join(root, "alias");
   const worktree = path.join(managed, "project", "task");
   await fs.mkdir(worktree, { recursive: true });
-  await fs.symlink(managed, alias);
+  await fs.symlink(managed, alias, process.platform === "win32" ? "junction" : "dir");
 
   expect(
     await Effect.runPromise(
@@ -215,7 +215,11 @@ describe("managed worktrees", () => {
     const linkRoot = await fs.mkdtemp(path.join(tmpdir(), "saint-managed-worktrees-link-"));
     temporaryRoots.push(linkRoot);
     const symlinkedRoot = path.join(linkRoot, "worktrees");
-    await fs.symlink(canonicalRoot, symlinkedRoot);
+    await fs.symlink(
+      canonicalRoot,
+      symlinkedRoot,
+      process.platform === "win32" ? "junction" : "dir",
+    );
     const removals: string[] = [];
     const git = makeGit({ removals });
     // Threads recorded their worktrees through the symlinked directory, while
@@ -550,7 +554,11 @@ describe("managed worktree residue", () => {
     await fs.mkdir(path.join(worktreesDir, "repo"), { recursive: true });
     const linkRoot = await makeTemporaryRoot("saint-managed-worktree-residue-link-");
     const symlinkedWorktreesDir = path.join(linkRoot, "worktrees");
-    await fs.symlink(worktreesDir, symlinkedWorktreesDir);
+    await fs.symlink(
+      worktreesDir,
+      symlinkedWorktreesDir,
+      process.platform === "win32" ? "junction" : "dir",
+    );
     const snapshot = await writeSnapshot(
       snapshotsDir,
       `thread-a-${snapshotDigest(canonicalWorktreePath)}`,

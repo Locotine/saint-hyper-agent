@@ -45,10 +45,15 @@ function fixture(
   mkdirSync(homeDir);
   mkdirSync(stateDir);
   // Deliberately exercise an absolute executable containing spaces and shell metacharacters.
-  const binaryPath = path.join(root, "provider ' fixture");
+  const binaryPath = path.join(
+    root,
+    process.platform === "win32" ? "provider ' fixture.CMD" : "provider ' fixture",
+  );
   writeFileSync(
     binaryPath,
-    `#!${process.execPath}
+    process.platform === "win32"
+      ? "@echo off\r\n"
+      : `#!${process.execPath}
 const fs = require('node:fs');
 const path = require('node:path');
 const env = process.env;
@@ -71,6 +76,7 @@ process.stdin.once('data', () => { fs.mkdirSync(home, { recursive: true }); fs.w
   };
   const baseEnv = {
     PATH: path.dirname(process.execPath),
+    ...(process.platform === "win32" ? { PATHEXT: ".CMD;.EXE" } : {}),
     HOME: homeDir,
     USER: "fixture-user",
     LOGNAME: "fixture-user",
@@ -222,7 +228,13 @@ it("preserves selected native credentials and imported directories while prepari
     providerInstances: {
       [input.instanceId]: {
         driver: "devin",
-        config: { profileDir: imported, binaryPath: path.join(input.root, "provider ' fixture") },
+        config: {
+          profileDir: imported,
+          binaryPath: path.join(
+            input.root,
+            process.platform === "win32" ? "provider ' fixture.CMD" : "provider ' fixture",
+          ),
+        },
         environment: [{ name: "WINDSURF_API_KEY", value: "selected-fixture", sensitive: true }],
       },
     },

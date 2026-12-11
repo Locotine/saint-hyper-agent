@@ -3,7 +3,7 @@
 // Layer: Server provider runtime
 
 import { existsSync, readdirSync } from "node:fs";
-import { join, win32 } from "node:path";
+import { posix, win32 } from "node:path";
 
 import {
   envPathKeyFor,
@@ -90,39 +90,39 @@ function posixPackageManagerBinaryDirectories(env: NodeJS.ProcessEnv): ReadonlyA
   ];
   if (home) {
     directories.push(
-      join(home, ".bun", "bin"),
-      join(home, ".local", "bin"),
-      join(home, "bin"),
-      join(home, ".npm-global", "bin"),
-      join(home, ".volta", "bin"),
-      join(home, ".asdf", "shims"),
-      join(home, ".local", "share", "mise", "shims"),
-      join(home, ".proto", "shims"),
-      join(home, ".deno", "bin"),
+      posix.join(home, ".bun", "bin"),
+      posix.join(home, ".local", "bin"),
+      posix.join(home, "bin"),
+      posix.join(home, ".npm-global", "bin"),
+      posix.join(home, ".volta", "bin"),
+      posix.join(home, ".asdf", "shims"),
+      posix.join(home, ".local", "share", "mise", "shims"),
+      posix.join(home, ".proto", "shims"),
+      posix.join(home, ".deno", "bin"),
       // pnpm's default global bin differs per OS; nonexistence filters out.
-      join(home, ".local", "share", "pnpm"),
-      join(home, "Library", "pnpm"),
-      join(home, ".yarn", "bin"),
+      posix.join(home, ".local", "share", "pnpm"),
+      posix.join(home, "Library", "pnpm"),
+      posix.join(home, ".yarn", "bin"),
     );
     try {
-      for (const versionDir of readdirSync(join(home, ".nvm", "versions", "node"), {
+      for (const versionDir of readdirSync(posix.join(home, ".nvm", "versions", "node"), {
         withFileTypes: true,
       })) {
         if (versionDir.isDirectory()) {
-          directories.push(join(home, ".nvm", "versions", "node", versionDir.name, "bin"));
+          directories.push(posix.join(home, ".nvm", "versions", "node", versionDir.name, "bin"));
         }
       }
     } catch {
       // nvm not installed; nothing to add.
     }
     for (const fnmRoot of [
-      join(home, "Library", "Application Support", "fnm", "node-versions"),
-      join(home, ".local", "share", "fnm", "node-versions"),
+      posix.join(home, "Library", "Application Support", "fnm", "node-versions"),
+      posix.join(home, ".local", "share", "fnm", "node-versions"),
     ]) {
       try {
         for (const versionDir of readdirSync(fnmRoot, { withFileTypes: true })) {
           if (versionDir.isDirectory()) {
-            directories.push(join(fnmRoot, versionDir.name, "installation", "bin"));
+            directories.push(posix.join(fnmRoot, versionDir.name, "installation", "bin"));
           }
         }
       } catch {
@@ -133,7 +133,7 @@ function posixPackageManagerBinaryDirectories(env: NodeJS.ProcessEnv): ReadonlyA
   const pnpmHome = env.PNPM_HOME?.trim();
   if (pnpmHome) directories.push(pnpmHome);
   const npmPrefix = env.npm_config_prefix?.trim();
-  if (npmPrefix) directories.push(join(npmPrefix, "bin"));
+  if (npmPrefix) directories.push(posix.join(npmPrefix, "bin"));
   return directories;
 }
 
@@ -199,7 +199,7 @@ export function openCodeBinarySearchDirectories(
     installerDirs.push(...windowsPackageManagerBinaryDirectories(env));
   } else {
     const home = env.HOME?.trim();
-    if (home) installerDirs.push(join(home, ".opencode", "bin"));
+    if (home) installerDirs.push(posix.join(home, ".opencode", "bin"));
     installerDirs.push(...posixPackageManagerBinaryDirectories(env));
   }
   return installerDirs;
@@ -234,7 +234,7 @@ export function directoriesContainingCommand(
   options: ProviderBinaryResolutionOptions = {},
 ): string[] {
   const resolved = resolveOptions(options);
-  const joinPath = resolved.platform === "win32" ? win32.join : join;
+  const joinPath = resolved.platform === "win32" ? win32.join : posix.join;
   return directories.filter((directory) =>
     executableNameCandidates(command, resolved.platform, resolved.env).some((name) =>
       resolved.isExecutable(joinPath(directory, name)),

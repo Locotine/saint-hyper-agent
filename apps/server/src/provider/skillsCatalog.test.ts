@@ -431,7 +431,7 @@ describe("discoverSkillsCatalog", () => {
     await symlink(
       path.join(outsideInstallPath, "skills", "outside-skill"),
       path.join(validInstallPath, "skills", "linked-outside"),
-      "dir",
+      process.platform === "win32" ? "junction" : "dir",
     );
     await writeClaudePluginManifest({
       "valid@plugins": [{ scope: "user", installPath: validInstallPath }],
@@ -452,7 +452,11 @@ describe("discoverSkillsCatalog", () => {
     const realSkillDir = path.join(root, "linked-skills", "check-code");
     await writeSkill(realSkillDir, "check-code", "Linked Claude skill");
     await mkdir(path.join(homeDir, ".claude", "skills"), { recursive: true });
-    await symlink(realSkillDir, path.join(homeDir, ".claude", "skills", "check-code"), "dir");
+    await symlink(
+      realSkillDir,
+      path.join(homeDir, ".claude", "skills", "check-code"),
+      process.platform === "win32" ? "junction" : "dir",
+    );
 
     const skills = await discoverSkillsCatalog({
       homeDir,

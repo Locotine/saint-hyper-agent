@@ -1,7 +1,7 @@
 import * as os from "node:os";
 import * as path from "node:path";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { it } from "@effect/vitest";
@@ -42,8 +42,33 @@ function shellSingleQuote(value: string): string {
 
 function makeAcpAgentWrapper(dir: string, env: Record<string, string>): string {
   const binDir = path.join(dir, "bin");
-  const agentPath = path.join(binDir, "agent");
   mkdirSync(binDir, { recursive: true });
+  if (process.platform === "win32") {
+    const entryPath = path.join(binDir, "agent.mjs");
+    const cmdPath = path.join(binDir, "agent.cmd");
+    writeFileSync(
+      entryPath,
+      [
+        `import { writeFileSync } from "node:fs";`,
+        `Object.assign(process.env, ${JSON.stringify(env)});`,
+        `if (process.env.SAINT_ACP_EXIT_LOG_PATH) writeFileSync(process.env.SAINT_ACP_EXIT_LOG_PATH, "pid:" + process.pid + "\\n", "utf8");`,
+        'if (process.argv[2] !== "acp") {',
+        '  process.stderr.write(`unexpected args: ${process.argv.slice(2).join(" ")}\\n`);',
+        "  process.exit(11);",
+        "}",
+        `await import(${JSON.stringify(pathToFileURL(mockAgentPath).href)});`,
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    writeFileSync(
+      cmdPath,
+      `@echo off\r\n"${process.execPath}" "%~dp0agent.mjs" %*\r\nexit /b %ERRORLEVEL%\r\n`,
+      "utf8",
+    );
+    return cmdPath;
+  }
+  const agentPath = path.join(binDir, "agent");
   writeFileSync(
     agentPath,
     [
@@ -416,8 +441,28 @@ it.layer(CursorTextGenerationTestLayer)("CursorTextGenerationLive", (it) => {
 
           expect(generated.title).toBe("Trim reconnect spinner status after resume");
 
-          const exitLog = yield* waitForFileContent(exitLogPath, "exit:0");
-          expect(exitLog).toContain("exit:0");
+          if (process.platform === "win32") {
+            const pidLog = yield* waitForFileContent(exitLogPath, "pid:");
+            const pid = Number(pidLog.match(/pid:(\d+)/)?.[1]);
+            expect(Number.isInteger(pid) && pid > 0).toBe(true);
+            yield* Effect.promise(async () => {
+              const deadline = Date.now() + 5_000;
+              for (;;) {
+                try {
+                  process.kill(pid, 0);
+                } catch {
+                  return;
+                }
+                if (Date.now() >= deadline) {
+                  throw new Error(`Timed out waiting for ACP child process ${pid} to exit`);
+                }
+                await new Promise((resolve) => setTimeout(resolve, 25));
+              }
+            });
+          } else {
+            const exitLog = yield* waitForFileContent(exitLogPath, "exit:0");
+            expect(exitLog).toContain("exit:0");
+          }
 
           rmSync(exitLogDir, { recursive: true, force: true });
         }),

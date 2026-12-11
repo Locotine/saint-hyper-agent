@@ -1,3 +1,4 @@
+import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { cuaBuildFlags, cuaCacheKey, collectCuaCacheInputs } from "./cua-cache-key.mjs";
 
@@ -38,7 +39,7 @@ describe("Cua build cache identity", () => {
     },
   );
   it("keys the pinned Windows download without probing a native toolchain", () => {
-    const root = new URL("../../../", import.meta.url).pathname;
+    const root = fileURLToPath(new URL("../../../", import.meta.url));
     const inputs = collectCuaCacheInputs(root, { SAINT_CUA_TARGET_ARCH: "x64" }, "win32");
     expect(Object.keys(inputs).toSorted()).toEqual(["arch", "files", "platform", "targetArch"]);
     expect(inputs.platform).toBe("win32");

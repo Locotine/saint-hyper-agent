@@ -58,14 +58,15 @@ describe("asynchronous Codex auth freshness", () => {
     const logicalHome = path.join(input.root, "logical");
     const other = path.join(input.root, "other");
     fs.mkdirSync(other);
-    fs.symlinkSync(input.homePath, logicalHome);
+    const dirLinkType = process.platform === "win32" ? "junction" : "dir";
+    fs.symlinkSync(input.homePath, logicalHome, dirLinkType);
     await expect(
       readCodexAuthFingerprintAsync(
         { ...input, homePath: logicalHome },
         {
           afterSourceHomeBound: () => {
-            fs.unlinkSync(logicalHome);
-            fs.symlinkSync(other, logicalHome);
+            fs.rmSync(logicalHome, { recursive: true, force: true });
+            fs.symlinkSync(other, logicalHome, dirLinkType);
           },
         },
       ),
@@ -113,12 +114,19 @@ describe("asynchronous Codex auth freshness", () => {
     const other = path.join(input.root, "other");
     fs.mkdirSync(other);
     fs.writeFileSync(path.join(other, "auth.json"), "{}");
-    fs.symlinkSync(path.join(other, "auth.json"), path.join(input.homePath, "auth.json"));
+    try {
+      fs.symlinkSync(path.join(other, "auth.json"), path.join(input.homePath, "auth.json"));
+    } catch (error) {
+      if (process.platform !== "win32" || (error as NodeJS.ErrnoException).code !== "EPERM") {
+        throw error;
+      }
+      fs.symlinkSync(other, path.join(input.homePath, "auth.json"), "junction");
+    }
     await expect(readCodexAuthFingerprintAsync(input)).rejects.toThrow(
       "must not be a symbolic link",
     );
     const shadowHomePath = path.join(input.root, "shadow");
-    fs.symlinkSync(other, shadowHomePath);
+    fs.symlinkSync(other, shadowHomePath, process.platform === "win32" ? "junction" : "dir");
     await expect(readCodexAuthFingerprintAsync({ ...input, shadowHomePath })).rejects.toThrow(
       "is a symlink",
     );

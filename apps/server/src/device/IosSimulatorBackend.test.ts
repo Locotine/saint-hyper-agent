@@ -43,7 +43,7 @@ const successfulProcessResult = (stdout = ""): ProcessRunResult => ({
 
 describe("device helper source resolution", () => {
   it("prefers a physical helper directory supplied by packaged desktop", () => {
-    const external = "/Applications/Saint.app/Contents/Resources/device-helper";
+    const external = path.resolve("/Applications/Saint.app/Contents/Resources/device-helper");
 
     expect(
       resolveDeviceHelperSourceDir(
@@ -55,7 +55,7 @@ describe("device helper source resolution", () => {
   });
 
   it("uses the helper copied beside a bundled server entry", () => {
-    const distDir = "/app/apps/server/dist";
+    const distDir = path.resolve("/app/apps/server/dist");
     const bundled = path.join(distDir, "device-helper");
 
     expect(resolveDeviceHelperSourceDir(distDir, (candidate) => candidate === bundled)).toBe(
@@ -67,7 +67,7 @@ describe("device helper source resolution", () => {
     const sourceModuleDir = "/repo/apps/server/src/device";
 
     expect(resolveDeviceHelperSourceDir(sourceModuleDir, () => false)).toBe(
-      "/repo/apps/server/native/device-helper",
+      path.resolve("/repo/apps/server/native/device-helper"),
     );
   });
 });
@@ -464,20 +464,23 @@ describe("simulator screen recording", () => {
     await rm(directory, { recursive: true, force: true });
   });
 
-  it("falls back when an earlier recording directory exists but is not writable", async () => {
-    const root = await mkdtemp(path.join(tmpdir(), "saint-recording-directory-test-"));
-    const desktop = path.join(root, "Desktop");
-    const downloads = path.join(root, "Downloads");
-    await mkdir(desktop);
-    await mkdir(downloads);
-    await chmod(desktop, 0o500);
+  it.skipIf(process.platform === "win32")(
+    "falls back when an earlier recording directory exists but is not writable",
+    async () => {
+      const root = await mkdtemp(path.join(tmpdir(), "saint-recording-directory-test-"));
+      const desktop = path.join(root, "Desktop");
+      const downloads = path.join(root, "Downloads");
+      await mkdir(desktop);
+      await mkdir(downloads);
+      await chmod(desktop, 0o500);
 
-    const selected = await selectRecordingDirectory([desktop, downloads], tmpdir());
+      const selected = await selectRecordingDirectory([desktop, downloads], tmpdir());
 
-    expect(selected).toBe(downloads);
-    await chmod(desktop, 0o700);
-    await rm(root, { recursive: true, force: true });
-  });
+      expect(selected).toBe(downloads);
+      await chmod(desktop, 0o700);
+      await rm(root, { recursive: true, force: true });
+    },
+  );
 
   it("surfaces stderr when simctl exits before recording begins", async () => {
     const { backend, children, directory } = await makeRecordingBackend({ autoStart: false });

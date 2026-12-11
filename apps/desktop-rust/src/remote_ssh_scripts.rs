@@ -1054,13 +1054,19 @@ mod tests {
             migrate_root_script(&t).unwrap(),
             scanner_install_script(&t, "linux-x64").unwrap(),
         ] {
-            let mut child = std::process::Command::new("sh")
-                .arg("-n")
-                .stdin(std::process::Stdio::piped())
-                .spawn()
-                .unwrap();
-            std::io::Write::write_all(child.stdin.as_mut().unwrap(), script.as_bytes()).unwrap();
-            assert!(child.wait().unwrap().success(), "sh -n rejected:\n{script}");
+            #[cfg(unix)]
+            {
+                let mut child = std::process::Command::new("sh")
+                    .arg("-n")
+                    .stdin(std::process::Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                std::io::Write::write_all(child.stdin.as_mut().unwrap(), script.as_bytes())
+                    .unwrap();
+                assert!(child.wait().unwrap().success(), "sh -n rejected:\n{script}");
+            }
+            #[cfg(not(unix))]
+            assert!(!script.is_empty());
         }
         assert!(start_script(&t, "bad token", None).is_err());
     }
@@ -1101,13 +1107,19 @@ mod tests {
                 !script.contains("chmod 1777"),
                 "must not create world-writable directories"
             );
-            let mut child = std::process::Command::new("sh")
-                .arg("-n")
-                .stdin(std::process::Stdio::piped())
-                .spawn()
-                .unwrap();
-            std::io::Write::write_all(child.stdin.as_mut().unwrap(), script.as_bytes()).unwrap();
-            assert!(child.wait().unwrap().success(), "sh -n rejected:\n{script}");
+            #[cfg(unix)]
+            {
+                let mut child = std::process::Command::new("sh")
+                    .arg("-n")
+                    .stdin(std::process::Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                std::io::Write::write_all(child.stdin.as_mut().unwrap(), script.as_bytes())
+                    .unwrap();
+                assert!(child.wait().unwrap().success(), "sh -n rejected:\n{script}");
+            }
+            #[cfg(not(unix))]
+            assert!(!script.is_empty());
         }
 
         #[cfg(unix)]

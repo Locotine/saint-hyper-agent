@@ -296,7 +296,13 @@ it.layer(TestLayer)("hub library", (it) => {
       const root = yield* makeTmpDir;
       const outside = yield* makeTmpDir;
       yield* Effect.promise(() => fs.writeFile(path.join(outside, "secret.txt"), "x", "utf8"));
-      yield* Effect.promise(() => fs.symlink(outside, path.join(root, "linked"), "dir"));
+      yield* Effect.promise(() =>
+        fs.symlink(
+          outside,
+          path.join(root, "linked"),
+          process.platform === "win32" ? "junction" : "dir",
+        ),
+      );
 
       const error = yield* failureOf(resolveLibraryTarget(root, "linked/secret.txt"));
       expect(error).toBeInstanceOf(LibraryError);
@@ -658,7 +664,9 @@ it.layer(TestLayer)("hub library", (it) => {
       // the current root all resolve to the one library: the move skips the
       // copy instead of hanging on a second queue acquisition.
       const aliasLink = path.join(base, "library-alias");
-      yield* Effect.promise(() => fs.symlink(fromRoot, aliasLink, "dir"));
+      yield* Effect.promise(() =>
+        fs.symlink(fromRoot, aliasLink, process.platform === "win32" ? "junction" : "dir"),
+      );
       for (const toRoot of [fromRoot, `${fromRoot}/`, aliasLink]) {
         const result = yield* moveLibraryRoot({
           fromRoot,
@@ -717,7 +725,13 @@ it.layer(TestLayer)("hub library", (it) => {
       const outside = yield* makeTmpDir;
       yield* ensureLibraryRepo(git, root, testProjectId);
       yield* Effect.promise(() => fs.writeFile(path.join(outside, "keep.txt"), "safe", "utf8"));
-      yield* Effect.promise(() => fs.symlink(outside, path.join(root, "link"), "dir"));
+      yield* Effect.promise(() =>
+        fs.symlink(
+          outside,
+          path.join(root, "link"),
+          process.platform === "win32" ? "junction" : "dir",
+        ),
+      );
 
       yield* deleteLibraryEntry(root, "link");
 

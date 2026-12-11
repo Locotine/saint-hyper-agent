@@ -206,6 +206,8 @@ export function buildCodexAppServerArgs(sourceHomePath: string): readonly string
 export interface CodexOverlayEntryLinker {
   readonly symlink: typeof fs.symlink;
   readonly copyFile: typeof fs.copyFile;
+  /** Optional hard-link fallback for Windows installs without file-symlink privilege. */
+  readonly link?: typeof fs.link;
 }
 
 export interface CodexOverlayConfigPublicationHooks {
@@ -856,15 +858,13 @@ function* resolveCodexProcessSourceEnvironmentIo(
       const overlayPath = path.join(overlay.canonicalHomePath, entryName);
       const sourceStat = yield* codexAuthFs.lstat(sourcePath);
       const overlayStat = yield* codexAuthFs.lstat(overlayPath);
-      const sourceHasExpectedType =
-        sharedContinuationEntryKind(entryName) === "dir"
-          ? sourceStat.isDirectory()
-          : sourceStat.isFile();
-      if (
-        !sourceHasExpectedType ||
-        !overlayStat.isSymbolicLink() ||
-        !(yield* codexPathsReferenceSameLocationIo(sourcePath, overlayPath))
-      ) {
+      const kind = sharedContinuationEntryKind(entryName);
+      const sourceHasExpectedType = kind === "dir" ? sourceStat.isDirectory() : sourceStat.isFile();
+      const overlayLinked =
+        (overlayStat.isSymbolicLink() &&
+          (yield* codexPathsReferenceSameLocationIo(sourcePath, overlayPath))) ||
+        (kind === "file" && sameHardLinkedRegularFile(sourceStat, overlayStat));
+      if (!sourceHasExpectedType || !overlayLinked) {
         return env;
       }
     }
@@ -873,11 +873,13 @@ function* resolveCodexProcessSourceEnvironmentIo(
     const sourceAuth = yield* optionalCodexEntryStatIo(sourceAuthPath);
     const overlayAuth = yield* optionalCodexEntryStatIo(overlayAuthPath);
     if (sourceAuth || overlayAuth) {
-      if (
-        !sourceAuth?.isFile() ||
-        !overlayAuth?.isSymbolicLink() ||
-        !(yield* codexPathsReferenceSameLocationIo(sourceAuthPath, overlayAuthPath))
-      ) {
+      const authLinked =
+        sourceAuth?.isFile() === true &&
+        overlayAuth !== undefined &&
+        ((overlayAuth.isSymbolicLink() &&
+          (yield* codexPathsReferenceSameLocationIo(sourceAuthPath, overlayAuthPath))) ||
+          sameHardLinkedRegularFile(sourceAuth, overlayAuth));
+      if (!authLinked) {
         return env;
       }
     }
@@ -1116,6 +1118,60 @@ async function writeSaintConfigSuppressions(
   await fs.rename(temporaryPath, markerPath);
 }
 
+function toStatBigInt(value: number | bigint): bigint | undefined {
+  if (typeof value === "bigint") {
+    return value;
+  }
+  return Number.isInteger(value) ? BigInt(value) : undefined;
+}
+
+function sameHardLinkedRegularFile(
+  left: Pick<BigIntStats, "isFile"> & {
+    readonly dev: number | bigint;
+    readonly ino: number | bigint;
+    readonly nlink: number | bigint;
+  },
+  right: Pick<BigIntStats, "isFile"> & {
+    readonly dev: number | bigint;
+    readonly ino: number | bigint;
+    readonly nlink: number | bigint;
+  },
+): boolean {
+  const leftNlink = toStatBigInt(left.nlink);
+  const rightNlink = toStatBigInt(right.nlink);
+  const leftDev = toStatBigInt(left.dev);
+  const rightDev = toStatBigInt(right.dev);
+  const leftIno = toStatBigInt(left.ino);
+  const rightIno = toStatBigInt(right.ino);
+  return (
+    left.isFile() &&
+    right.isFile() &&
+    leftNlink !== undefined &&
+    rightNlink !== undefined &&
+    leftDev !== undefined &&
+    rightDev !== undefined &&
+    leftIno !== undefined &&
+    rightIno !== undefined &&
+    leftNlink >= 2n &&
+    rightNlink >= 2n &&
+    leftDev === rightDev &&
+    leftIno === rightIno &&
+    leftIno !== 0n
+  );
+}
+
+async function filesShareHardLink(sourcePath: string, targetPath: string): Promise<boolean> {
+  try {
+    const [sourceStat, targetStat] = await Promise.all([
+      fs.lstat(sourcePath, { bigint: true }),
+      fs.lstat(targetPath, { bigint: true }),
+    ]);
+    return sameHardLinkedRegularFile(sourceStat, targetStat);
+  } catch {
+    return false;
+  }
+}
+
 export async function linkOrCopyCodexOverlayEntry(
   input: {
     readonly entryName: string;
@@ -1126,11 +1182,30 @@ export async function linkOrCopyCodexOverlayEntry(
   linker: CodexOverlayEntryLinker = {
     symlink: fs.symlink,
     copyFile: fs.copyFile,
+    link: fs.link,
   },
 ): Promise<void> {
+  // Windows junctions link directories without Developer Mode / admin rights.
+  const symlinkType =
+    process.platform === "win32" && input.type === "dir" ? "junction" : input.type;
   try {
-    await linker.symlink(input.sourcePath, input.targetPath, input.type);
+    await linker.symlink(input.sourcePath, input.targetPath, symlinkType);
   } catch (error: unknown) {
+    // On Windows without SeCreateSymbolicLinkPrivilege, file symlinks fail with
+    // EPERM; fall back to an NTFS hard link so both paths share the same file.
+    if (
+      process.platform === "win32" &&
+      input.type === "file" &&
+      (error as NodeJS.ErrnoException | undefined)?.code === "EPERM" &&
+      linker.link
+    ) {
+      try {
+        await linker.link(input.sourcePath, input.targetPath);
+        return;
+      } catch {
+        // Cross-volume or unsupported FS falls through to the existing handling.
+      }
+    }
     if (input.type === "file" && CODEX_OVERLAY_SHARED_STATE_FILES.has(input.entryName)) {
       await linker.copyFile(input.sourcePath, input.targetPath);
       return;
@@ -1172,7 +1247,14 @@ async function ensureCodexOverlaySymlink(
   }
 
   if (targetStat) {
-    if (targetStat.isSymbolicLink() && (await fs.readlink(input.targetPath)) === input.sourcePath) {
+    if (
+      (targetStat.isSymbolicLink() &&
+        codexPathsReferenceSameLocation(
+          await resolvedSymlinkTarget(input.targetPath),
+          input.sourcePath,
+        )) ||
+      (input.type === "file" && (await filesShareHardLink(input.sourcePath, input.targetPath)))
+    ) {
       return;
     }
 
@@ -1528,7 +1610,7 @@ function assertSharedContinuationEntryType(input: {
   readonly entryName: string;
   readonly entryPath: string;
   readonly kind: SharedContinuationEntryKind;
-  readonly stat: NonNullable<Awaited<ReturnType<typeof fs.lstat>>>;
+  readonly stat: Pick<BigIntStats, "isDirectory" | "isFile">;
 }): void {
   const matches = input.kind === "dir" ? input.stat.isDirectory() : input.stat.isFile();
   if (!matches) {
@@ -1567,6 +1649,16 @@ async function planSharedContinuationMigration(input: {
       return undefined;
     }
     return { entryName: input.entryName, kind, sourcePath, targetPath, action: "create-source" };
+  }
+
+  if (
+    kind === "file" &&
+    sourceStat &&
+    targetStat &&
+    sameHardLinkedRegularFile(sourceStat, targetStat) &&
+    (await filesShareHardLink(sourcePath, targetPath))
+  ) {
+    return undefined;
   }
 
   if (!sourceStat && !targetStat) {
@@ -1683,11 +1775,14 @@ async function executeSharedContinuationMigration(
   }
   const targetStat = await lstatIfExists(migration.targetPath);
   if (
-    targetStat?.isSymbolicLink() &&
-    codexPathsReferenceSameLocation(
-      await resolvedSymlinkTarget(migration.targetPath),
-      migration.sourcePath,
-    )
+    (targetStat?.isSymbolicLink() &&
+      codexPathsReferenceSameLocation(
+        await resolvedSymlinkTarget(migration.targetPath),
+        migration.sourcePath,
+      )) ||
+    (migration.kind === "file" &&
+      targetStat !== undefined &&
+      (await filesShareHardLink(migration.sourcePath, migration.targetPath)))
   ) {
     return;
   }
@@ -1790,9 +1885,9 @@ async function prepareSharedCodexContinuationState(input: {
   return preparedMetadata;
 }
 
-function lstatSyncIfExists(entryPath: string): ReturnType<typeof lstatSync> | undefined {
+function lstatSyncIfExists(entryPath: string): BigIntStats | undefined {
   try {
-    return lstatSync(entryPath);
+    return lstatSync(entryPath, { bigint: true });
   } catch (error) {
     if (isMissingPathError(error)) {
       return undefined;
@@ -2072,8 +2167,11 @@ function selectedCodexOverlaySharesContinuationState(input: {
       return false;
     }
     return (
-      targetStat?.isSymbolicLink() === true &&
-      codexPathsReferenceSameLocation(resolvedSymlinkTargetSync(targetPath), sourcePath)
+      (targetStat?.isSymbolicLink() === true &&
+        codexPathsReferenceSameLocation(resolvedSymlinkTargetSync(targetPath), sourcePath)) ||
+      (kind === "file" &&
+        targetStat !== undefined &&
+        sameHardLinkedRegularFile(sourceStat, targetStat))
     );
   });
 }

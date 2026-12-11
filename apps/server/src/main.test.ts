@@ -207,6 +207,25 @@ it.layer(testLayer)("server CLI command", (it) => {
       const stateDir = path.join(flagHome, "userdata");
       fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
       fs.chmodSync(stateDir, 0o700);
+      if (process.platform === "win32") {
+        const whoami = spawnSync("whoami", ["/user", "/fo", "csv", "/nh"], { encoding: "utf8" });
+        const sidMatch = whoami.stdout.match(/S-1-[0-9-]+/);
+        if (sidMatch) {
+          spawnSync(
+            "icacls",
+            [
+              stateDir,
+              "/inheritance:r",
+              "/grant:r",
+              "*S-1-5-18:(OI)(CI)F",
+              "*S-1-5-32-544:(OI)(CI)F",
+              `*${sidMatch[0]}:(OI)(CI)F`,
+              "/Q",
+            ],
+            { stdio: "ignore" },
+          );
+        }
+      }
       const runtimeSecret = "x".repeat(32);
       fs.writeFileSync(
         path.join(stateDir, "server-runtime.json"),
@@ -254,6 +273,25 @@ it.layer(testLayer)("server CLI command", (it) => {
       const stateDir = path.join(flagHome, "userdata");
       fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
       fs.chmodSync(stateDir, 0o700);
+      if (process.platform === "win32") {
+        const whoami = spawnSync("whoami", ["/user", "/fo", "csv", "/nh"], { encoding: "utf8" });
+        const sidMatch = whoami.stdout.match(/S-1-[0-9-]+/);
+        if (sidMatch) {
+          spawnSync(
+            "icacls",
+            [
+              stateDir,
+              "/inheritance:r",
+              "/grant:r",
+              "*S-1-5-18:(OI)(CI)F",
+              "*S-1-5-32-544:(OI)(CI)F",
+              `*${sidMatch[0]}:(OI)(CI)F`,
+              "/Q",
+            ],
+            { stdio: "ignore" },
+          );
+        }
+      }
       fs.writeFileSync(
         path.join(stateDir, "server-runtime.json"),
         JSON.stringify({

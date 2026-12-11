@@ -43,6 +43,13 @@ function makeTmpDir(
 ): Effect.Effect<string, PlatformError.PlatformError, FileSystem.FileSystem | Scope.Scope> {
   return Effect.gen(function* () {
     const fileSystem = yield* FileSystem.FileSystem;
+    if (process.platform === "win32") {
+      return yield* Effect.acquireRelease(fileSystem.makeTempDirectory({ prefix }), (dir) =>
+        Effect.promise(() =>
+          fs.rm(dir, { recursive: true, force: true, maxRetries: 15, retryDelay: 50 }),
+        ).pipe(Effect.ignore),
+      );
+    }
     return yield* fileSystem.makeTempDirectoryScoped({ prefix });
   });
 }
@@ -101,6 +108,7 @@ function initRepoWithCommit(
   return Effect.gen(function* () {
     const core = yield* GitCore;
     yield* core.initRepo({ cwd });
+    yield* git(cwd, ["config", "core.autocrlf", "false"]);
     yield* git(cwd, ["config", "user.email", "test@test.com"]);
     yield* git(cwd, ["config", "user.name", "Test"]);
     yield* writeTextFile(path.join(cwd, "README.md"), "# test\n");
@@ -115,6 +123,7 @@ function initRepoWithoutCommit(cwd: string): Effect.Effect<void, GitCommandError
   return Effect.gen(function* () {
     const core = yield* GitCore;
     yield* core.initRepo({ cwd });
+    yield* git(cwd, ["config", "core.autocrlf", "false"]);
     yield* git(cwd, ["config", "user.email", "test@test.com"]);
     yield* git(cwd, ["config", "user.name", "Test"]);
   });
@@ -556,7 +565,20 @@ it.layer(TestLayer)("git integration", (it) => {
         const tmp = yield* makeTmpDir();
         yield* initRepoWithCommit(tmp);
         yield* writeTextFile(path.join(tmp, ".gitignore"), "new-link\n");
-        yield* Effect.promise(() => fs.symlink("README.md", path.join(tmp, "old-link")));
+        const createdSymlink = yield* Effect.promise(async () => {
+          try {
+            await fs.symlink("README.md", path.join(tmp, "old-link"));
+            return true;
+          } catch (error) {
+            if (process.platform === "win32" && (error as NodeJS.ErrnoException).code === "EPERM") {
+              return false;
+            }
+            throw error;
+          }
+        });
+        if (!createdSymlink) {
+          return;
+        }
         yield* git(tmp, ["add", "."]);
         yield* git(tmp, ["commit", "-m", "link"]);
         yield* Effect.promise(() =>
@@ -645,15 +667,23 @@ it.layer(TestLayer)("git integration", (it) => {
         yield* writeTextFile(path.join(tmp, "old.sh"), "echo unchanged\n".repeat(5));
         yield* Effect.promise(() => fs.chmod(path.join(tmp, "old.sh"), 0o755));
         yield* git(tmp, ["add", "."]);
+        if (process.platform === "win32") {
+          yield* git(tmp, ["update-index", "--chmod=+x", "old.sh"]);
+        }
         yield* git(tmp, ["commit", "-m", "base"]);
         yield* Effect.promise(() =>
           fs.rename(path.join(tmp, "old.sh"), path.join(tmp, "renamed.sh")),
         );
         yield* git(tmp, ["add", "-u"]);
         yield* git(tmp, ["add", "-f", "renamed.sh"]);
+        if (process.platform === "win32") {
+          yield* git(tmp, ["update-index", "--chmod=+x", "renamed.sh"]);
+        }
         const patch = (yield* core.readRefPatch(tmp, "HEAD")).patch;
         expect(patch).toContain("b/renamed.sh");
-        expect(patch).toContain("new file mode 100755");
+        if (process.platform !== "win32") {
+          expect(patch).toContain("new file mode 100755");
+        }
         expect(yield* core.readDiffStats(tmp, "ref", "HEAD")).toEqual({
           additions: 5,
           deletions: 5,
@@ -703,8 +733,10 @@ it.layer(TestLayer)("git integration", (it) => {
       );
     }
 
-    it.effect("reads literal numeric-colon filenames from index stage zero", () =>
-      Effect.gen(function* () {
+    it.effect("reads literal numeric-colon filenames from index stage zero", () => {
+      // Git for Windows unconditionally rejects ':' in index paths even with core.protectNTFS=false.
+      if (process.platform === "win32") return Effect.void;
+      return Effect.gen(function* () {
         const core = yield* GitCore;
         const tmp = yield* makeTmpDir();
         yield* initRepoWithCommit(tmp);
@@ -717,8 +749,8 @@ it.layer(TestLayer)("git integration", (it) => {
             base: "index",
           }),
         ).toMatchObject({ missing: false, contents: "literal filename\n" });
-      }),
-    );
+      });
+    });
 
     it.effect("bounds tracked and untracked patches to a literal requested file", () =>
       Effect.gen(function* () {
@@ -2744,12 +2776,15 @@ it.layer(TestLayer)("git integration", (it) => {
         yield* initRepoWithCommit(tmp);
         const core = yield* GitCore;
 
+        // Win32 strips trailing spaces from filenames; keep leading space on Windows.
+        const spacedFileName =
+          process.platform === "win32" ? " spaced file.txt" : " spaced file.txt ";
         yield* writeTextFile(path.join(tmp, "README.md"), "keep\nlast line  ");
-        yield* writeTextFile(path.join(tmp, " spaced file.txt "), "hello\n");
+        yield* writeTextFile(path.join(tmp, spacedFileName), "hello\n");
 
         const patch = (yield* core.readWorkingTreePatch(tmp)).patch;
         expect(patch).toContain("+last line  ");
-        expect(patch).toContain("diff --git a/ spaced file.txt  b/ spaced file.txt ");
+        expect(patch).toContain(`diff --git a/${spacedFileName} b/${spacedFileName}`);
       }),
     );
 
@@ -2943,7 +2978,17 @@ it.layer(TestLayer)("git integration", (it) => {
         yield* git(tmp, ["config", "diff.custombinary.binary", "true"]);
         yield* git(tmp, ["add", ".gitattributes"]);
         yield* git(tmp, ["commit", "-m", "attributes"]);
-        yield* Effect.promise(() => fs.symlink("text.txt", path.join(tmp, "link")));
+        const hasLink = yield* Effect.promise(async () => {
+          try {
+            await fs.symlink("text.txt", path.join(tmp, "link"));
+            return true;
+          } catch (error) {
+            if (process.platform === "win32" && (error as NodeJS.ErrnoException).code === "EPERM") {
+              return false;
+            }
+            throw error;
+          }
+        });
         yield* writeTextFile(path.join(tmp, "vanished.txt"), "gone\n");
 
         const commands: string[][] = [];
@@ -2968,7 +3013,7 @@ it.layer(TestLayer)("git integration", (it) => {
           ["driver-text.txt", "1\t0"],
           ["driver-binary.txt", "-\t-"],
           ["late-nul.txt", "1\t0"],
-          ["link", "1\t0"],
+          ...(hasLink ? ([["link", "1\t0"]] as const) : []),
           ["locked.lock", "-\t-"],
           ["no-trailing-newline.txt", "2\t0"],
           ["text.txt", "3\t0"],
@@ -2985,7 +3030,7 @@ it.layer(TestLayer)("git integration", (it) => {
         commands.length = 0;
 
         expect(yield* core.readDiffStats(tmp, "unstaged")).toEqual({
-          additions: 0 + 1 + 1 + 2 + 3 + 2 + 1,
+          additions: 0 + 1 + 1 + 2 + 3 + 2 + (hasLink ? 1 : 0),
           deletions: 0,
           fileCount: expected.size,
         });
@@ -3670,6 +3715,7 @@ it.layer(TestLayer)("git integration", (it) => {
 
         const realGitCore = yield* GitCore;
         let fetchStarted = false;
+        let fetchCompleted = false;
         let releaseFetch!: () => void;
         const waitForRelease = new Promise<void>((resolve) => {
           releaseFetch = resolve;
@@ -3678,15 +3724,22 @@ it.layer(TestLayer)("git integration", (it) => {
           if (input.args[0] === "fetch") {
             fetchStarted = true;
             return Effect.promise(() =>
-              waitForRelease.then(() => ({ code: 0, stdout: "", stderr: "" })),
+              waitForRelease.then(() => {
+                fetchCompleted = true;
+                return { code: 0, stdout: "", stderr: "" };
+              }),
             );
           }
           return realGitCore.execute(input);
         });
-        const fallbackRelease = setTimeout(releaseFetch, 1_000);
+        const fallbackRelease = setTimeout(
+          releaseFetch,
+          process.platform === "win32" ? 5_000 : 1_000,
+        );
         const startedAt = performance.now();
         const status = yield* core.status({ cwd: source });
         const elapsedMs = performance.now() - startedAt;
+        const completedBeforeStatusReturned = fetchCompleted;
         yield* Effect.promise(() =>
           vi.waitFor(() => {
             expect(fetchStarted).toBe(true);
@@ -3695,7 +3748,8 @@ it.layer(TestLayer)("git integration", (it) => {
         clearTimeout(fallbackRelease);
 
         expect(status.branch).toBe(initialBranch);
-        expect(elapsedMs).toBeLessThan(500);
+        expect(completedBeforeStatusReturned).toBe(false);
+        expect(elapsedMs).toBeLessThan(process.platform === "win32" ? 4_000 : 500);
         releaseFetch();
       }),
     );
@@ -3712,7 +3766,7 @@ it.layer(TestLayer)("git integration", (it) => {
             "#!/bin/sh\ntouch .git/fsmonitor-started\nwhile :; do sleep 0.05; done\n",
           );
           yield* Effect.promise(() => fs.chmod(hook, 0o755));
-          yield* git(tmp, ["config", "core.fsmonitor", hook]);
+          yield* git(tmp, ["config", "core.fsmonitor", hook.replaceAll("\\", "/")]);
           const core = yield* GitCore;
           const query = yield* core[method](tmp).pipe(
             Effect.result,

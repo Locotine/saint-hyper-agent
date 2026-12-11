@@ -144,6 +144,8 @@ function initRepo(
   return Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     yield* runGit(cwd, ["init", "--initial-branch=main"]);
+    yield* runGit(cwd, ["config", "core.autocrlf", "false"]);
+    yield* runGit(cwd, ["config", "core.longpaths", "true"]);
     yield* runGit(cwd, ["config", "user.email", "test@example.com"]);
     yield* runGit(cwd, ["config", "user.name", "Test User"]);
     yield* fs.writeFileString(path.join(cwd, "README.md"), "hello\n");
@@ -2900,9 +2902,11 @@ it.layer(GitManagerTestLayer)("GitManager", (it) => {
         };
         const first = yield* observe(input).pipe(Stream.runDrain, Effect.forkChild);
         yield* Effect.promise(async () => {
-          const deadline = Date.now() + 5000;
+          const deadline = Date.now() + (process.platform === "win32" ? 15_000 : 5_000);
           while (!fs.existsSync(path.join(repoDir, ".git", "push-started"))) {
-            if (Date.now() > deadline) throw new Error("Push hook did not start");
+            if (Date.now() > deadline) {
+              throw new Error(`Push hook did not start (first=${String(first.pollUnsafe())})`);
+            }
             await new Promise((resolve) => setTimeout(resolve, 10));
           }
         });

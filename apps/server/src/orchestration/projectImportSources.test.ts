@@ -39,7 +39,7 @@ describe("resolveProjectImportSources", () => {
     expect(
       work?.claudeEnvironment?.CLAUDE_CONFIG_DIR ?? work?.claudeEnvironment?.HOME,
     ).toBeTruthy();
-    expect(team?.claudeConfigDir).toBe(path.join("/accounts/team", ".claude"));
+    expect(team?.claudeConfigDir).toBe(path.resolve("/accounts/team", ".claude"));
     expect(team?.providerOptions?.claudeAgent?.homePath).toBe("/accounts/team");
   });
 

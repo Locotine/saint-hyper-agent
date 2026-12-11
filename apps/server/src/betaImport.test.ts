@@ -144,7 +144,14 @@ describe("runBetaImportIfRequested", () => {
     betaDb.exec("INSERT INTO threads VALUES ('beta', 'Beta-only chat')");
     betaDb.close();
     writeFileSync(join(betaState, "settings.json"), JSON.stringify({ theme: "beta" }));
-    symlinkSync(join(stableState, "settings.json"), join(stableState, "secrets", "linked.json"));
+    try {
+      symlinkSync(join(stableState, "settings.json"), join(stableState, "secrets", "linked.json"));
+    } catch (error) {
+      if (process.platform !== "win32" || (error as NodeJS.ErrnoException).code !== "EPERM") {
+        throw error;
+      }
+      symlinkSync(stableState, join(stableState, "secrets", "linked.json"), "junction");
+    }
     writeMarker(betaHome, stableHome);
 
     const outcome = await run({ betaHomeDir: betaHome, stateDir: betaState });
@@ -172,7 +179,18 @@ describe("runBetaImportIfRequested", () => {
       const sourcePath = linkedEntry === "userdata" ? stableState : join(stableState, linkedEntry);
       const realPath = `${sourcePath}-real`;
       renameSync(sourcePath, realPath);
-      symlinkSync(realPath, sourcePath);
+      try {
+        symlinkSync(
+          realPath,
+          sourcePath,
+          linkedEntry === "userdata" && process.platform === "win32" ? "junction" : undefined,
+        );
+      } catch (error) {
+        if (process.platform !== "win32" || (error as NodeJS.ErrnoException).code !== "EPERM") {
+          throw error;
+        }
+        symlinkSync(stableState, sourcePath, "junction");
+      }
       writeMarker(betaHome, stableHome);
 
       const outcome = await run({ betaHomeDir: betaHome, stateDir: betaState });

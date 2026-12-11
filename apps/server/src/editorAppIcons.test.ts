@@ -152,49 +152,53 @@ describe("resolveCachedEditorIcon", () => {
     expect(icon ? fs.readFileSync(icon.path) : null).toEqual(Buffer.from(bytes));
   });
 
-  it("copies a Windows Store package PNG icon for VS Code", async () => {
-    const programFilesDir = makeTempDir("saint-editor-icon-win-program-files-");
-    const cacheDir = makeTempDir("saint-editor-icon-win-cache-");
-    const powershellBinDir = makeTempDir("saint-editor-icon-win-powershell-");
-    const localAppData = makeTempDir("saint-editor-icon-win-local-appdata-");
-    const packageDirName = "Microsoft.VisualStudioCode_1.0.0.0_x64__8wekyb3d8bbwe";
-    const installLocation = path.join(programFilesDir, "WindowsApps", packageDirName);
-    const bytes = new Uint8Array([137, 80, 78, 71, 20, 21, 22]);
-    writeFakeWindowsStorePackageIcon({
-      programFilesDir,
-      packageDirName,
-      iconFileName: "Square44x44Logo.targetsize-256_altform-unplated.png",
-      bytes,
-    });
-    writeFakePowerShellAppxRegistration({ binDir: powershellBinDir, installLocation });
-    fs.mkdirSync(
-      path.join(
-        localAppData,
-        "Microsoft",
-        "WindowsApps",
-        "Microsoft.VisualStudioCode_8wekyb3d8bbwe",
-      ),
-      { recursive: true },
-    );
+  // On Windows, editorAppDiscovery refuses PATH-shadowed powershell.exe for security.
+  it.skipIf(process.platform === "win32")(
+    "copies a Windows Store package PNG icon for VS Code",
+    async () => {
+      const programFilesDir = makeTempDir("saint-editor-icon-win-program-files-");
+      const cacheDir = makeTempDir("saint-editor-icon-win-cache-");
+      const powershellBinDir = makeTempDir("saint-editor-icon-win-powershell-");
+      const localAppData = makeTempDir("saint-editor-icon-win-local-appdata-");
+      const packageDirName = "Microsoft.VisualStudioCode_1.0.0.0_x64__8wekyb3d8bbwe";
+      const installLocation = path.join(programFilesDir, "WindowsApps", packageDirName);
+      const bytes = new Uint8Array([137, 80, 78, 71, 20, 21, 22]);
+      writeFakeWindowsStorePackageIcon({
+        programFilesDir,
+        packageDirName,
+        iconFileName: "Square44x44Logo.targetsize-256_altform-unplated.png",
+        bytes,
+      });
+      writeFakePowerShellAppxRegistration({ binDir: powershellBinDir, installLocation });
+      fs.mkdirSync(
+        path.join(
+          localAppData,
+          "Microsoft",
+          "WindowsApps",
+          "Microsoft.VisualStudioCode_8wekyb3d8bbwe",
+        ),
+        { recursive: true },
+      );
 
-    const icon = await resolveCachedEditorIcon({
-      editorId: "vscode",
-      cacheDir,
-      platform: "win32",
-      env: {
-        LOCALAPPDATA: localAppData,
-        PATH: powershellBinDir,
-        PATHEXT: ".EXE",
-        ProgramFiles: programFilesDir,
-        ProgramW6432: "",
-        SystemDrive: "",
-      },
-    });
+      const icon = await resolveCachedEditorIcon({
+        editorId: "vscode",
+        cacheDir,
+        platform: "win32",
+        env: {
+          LOCALAPPDATA: localAppData,
+          PATH: powershellBinDir,
+          PATHEXT: ".EXE",
+          ProgramFiles: programFilesDir,
+          ProgramW6432: "",
+          SystemDrive: "",
+        },
+      });
 
-    expect(icon?.contentType).toBe("image/png");
-    expect(icon?.path.startsWith(cacheDir)).toBe(true);
-    expect(icon ? fs.readFileSync(icon.path) : null).toEqual(Buffer.from(bytes));
-  });
+      expect(icon?.contentType).toBe("image/png");
+      expect(icon?.path.startsWith(cacheDir)).toBe(true);
+      expect(icon ? fs.readFileSync(icon.path) : null).toEqual(Buffer.from(bytes));
+    },
+  );
 
   it("does not match Linux desktop files from unrelated comments", async () => {
     const homeDir = makeTempDir("saint-editor-icon-linux-comment-home-");

@@ -80,8 +80,12 @@ describe("GrokAdapter runtime event scoping", () => {
       homeDir: "/home/user",
       isolationRootDir: stateDir,
     });
-    expect(env.HOME).toContain(`${stateDir}/provider-homes/grok/`);
-    expect(env.GROK_AUTH_PATH).toContain(`${stateDir}/provider-homes/grok/`);
+    expect(env.HOME).toContain(
+      join(stateDir, "provider-homes", "grok") + (process.platform === "win32" ? "\\" : "/"),
+    );
+    expect(env.GROK_AUTH_PATH).toContain(
+      join(stateDir, "provider-homes", "grok") + (process.platform === "win32" ? "\\" : "/"),
+    );
   });
 });
 

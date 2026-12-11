@@ -83,7 +83,7 @@ export function parseSimctlDeviceTypes(json: string): readonly ParsedDeviceType[
     entries.push({
       identifier,
       family,
-      profilePath: path.join(bundlePath, "Contents", "Resources", "profile.plist"),
+      profilePath: path.posix.join(bundlePath, "Contents", "Resources", "profile.plist"),
     });
   }
   return entries;

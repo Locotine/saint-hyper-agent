@@ -51,10 +51,11 @@ it.layer(TestLayer)("ProjectFaviconResolverLive", (it) => {
         yield* writeTextFile(cwd, "index.html", '<link rel="icon" href="/brand/logo.svg">');
         yield* writeTextFile(cwd, "public/brand/logo.svg", "<svg>brand</svg>");
 
+        const path = yield* Path.Path;
         const resolved = yield* resolver.resolvePath(cwd);
 
         expect(resolved).not.toBeNull();
-        expect(resolved).toContain("public/brand/logo.svg");
+        expect(resolved).toBe(path.join(cwd, "public/brand/logo.svg"));
       }),
     );
 
@@ -64,7 +65,10 @@ it.layer(TestLayer)("ProjectFaviconResolverLive", (it) => {
         const cwd = yield* makeTempDir;
         yield* writeTextFile(cwd, "apps/web/public/favicon.png", "icon");
 
-        expect(yield* resolver.resolvePath(cwd)).toContain("apps/web/public/favicon.png");
+        const path = yield* Path.Path;
+        expect(yield* resolver.resolvePath(cwd)).toBe(
+          path.join(cwd, "apps/web/public/favicon.png"),
+        );
       }),
     );
 
@@ -74,7 +78,10 @@ it.layer(TestLayer)("ProjectFaviconResolverLive", (it) => {
         const cwd = yield* makeTempDir;
         yield* writeTextFile(cwd, "vatrium-dashboard/public/favicon.png", "icon");
 
-        expect(yield* resolver.resolvePath(cwd)).toContain("vatrium-dashboard/public/favicon.png");
+        const path = yield* Path.Path;
+        expect(yield* resolver.resolvePath(cwd)).toBe(
+          path.join(cwd, "vatrium-dashboard/public/favicon.png"),
+        );
       }),
     );
 
@@ -116,10 +123,11 @@ it.layer(TestLayer)("ProjectFaviconResolverLive", (it) => {
         yield* writeTextFile(cwd, "index.html", '<link rel="icon" href="..assets/logo.svg">');
         yield* writeTextFile(cwd, "..assets/logo.svg", "<svg>brand</svg>");
 
+        const path = yield* Path.Path;
         const resolved = yield* resolver.resolvePath(cwd);
 
         expect(resolved).not.toBeNull();
-        expect(resolved).toContain("..assets/logo.svg");
+        expect(resolved).toBe(path.join(cwd, "..assets/logo.svg"));
       }),
     );
 

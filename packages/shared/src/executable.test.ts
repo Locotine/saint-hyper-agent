@@ -72,7 +72,7 @@ describe("createBatchExecutableResolver", () => {
         cwd: "/working",
         env: { PATH: "/working" },
       }),
-    ]).toEqual([{ directory: "/working", path: join("/working", "tool") }]);
+    ]).toEqual([{ directory: "/working", path: "/working/tool" }]);
   });
 
   it("matches resolveExecutable across PATH order, PATHEXT, and missing entries", () => {

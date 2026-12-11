@@ -5,7 +5,7 @@
 
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { delimiter, join } from "node:path";
+import { delimiter, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
 import { Cause, Deferred, Duration, Effect, Exit, Fiber, Layer, Scope, Sink, Stream } from "effect";
@@ -326,18 +326,19 @@ describe("buildOpenCodeServerProcessEnv", () => {
   it("appends install directories containing the CLI to PATH", () => {
     const home = mkdtempSync(join(tmpdir(), "saint-opencode-env-"));
     try {
+      const isWin = process.platform === "win32";
       mkdirSync(join(home, ".opencode", "bin"), { recursive: true });
-      const binary = join(home, ".opencode", "bin", "opencode");
-      writeFileSync(binary, "#!/bin/sh\n");
+      const binary = join(home, ".opencode", "bin", isWin ? "opencode.cmd" : "opencode");
+      writeFileSync(binary, isWin ? "@echo off\r\n" : "#!/bin/sh\n");
       chmodSync(binary, 0o755);
+      const basePath = isWin ? "C:\\Windows\\System32" : "/usr/bin";
       const env = buildOpenCodeServerProcessEnv({
-        baseEnv: {
-          PATH: "/usr/bin",
-          HOME: home,
-        },
+        baseEnv: isWin
+          ? { PATH: basePath, USERPROFILE: home, PATHEXT: ".CMD;.EXE" }
+          : { PATH: basePath, HOME: home },
       });
-      expect(env.PATH?.split(":")).toContain(join(home, ".opencode", "bin"));
-      expect(env.PATH?.startsWith("/usr/bin")).toBe(true);
+      expect(env.PATH?.split(delimiter)).toContain(join(home, ".opencode", "bin"));
+      expect(env.PATH?.startsWith(basePath)).toBe(true);
     } finally {
       rmSync(home, { recursive: true, force: true });
     }
@@ -403,7 +404,7 @@ describe("OpenCodeRuntime startup diagnostics", () => {
         Effect.gen(function* () {
           const runtime = yield* OpenCodeRuntime;
           return yield* runtime.listOpenCodeCliModels({
-            binaryPath: "opencode",
+            binaryPath: process.platform === "win32" ? join(testHome, "opencode.exe") : "opencode",
             instanceId: "opencode_second",
             isolationRootDir: testHome,
           });
@@ -1788,7 +1789,7 @@ describe("OpenCodeRuntime local server pool", () => {
           expect(first.url).toBe("http://127.0.0.1:59000");
           expect(second.url).toBe("http://127.0.0.1:59001");
           expect(third.url).toBe(first.url);
-          expect(state.spawnCwds).toEqual(["/repo/alpha", "/repo/beta"]);
+          expect(state.spawnCwds).toEqual([resolve("/repo/alpha"), resolve("/repo/beta")]);
 
           yield* Scope.close(firstScope, Exit.void);
           yield* Scope.close(secondScope, Exit.void);

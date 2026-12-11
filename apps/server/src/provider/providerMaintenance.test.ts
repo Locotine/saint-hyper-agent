@@ -203,16 +203,13 @@ describe("providerMaintenance", () => {
     }
 
     it("walks PATH in order and reports the first directory that holds the binary", async () => {
-      const { capabilities, probed } = await runWithVirtualFileSystem(
-        new Set([join("/second", "codex")]),
-        {
-          binaryPath: "codex",
-          platform: "darwin",
-          env: { PATH: "/first:/second:/third" },
-        },
-      );
+      const { capabilities, probed } = await runWithVirtualFileSystem(new Set(["/second/codex"]), {
+        binaryPath: "codex",
+        platform: "darwin",
+        env: { PATH: "/first:/second:/third" },
+      });
 
-      assert.deepStrictEqual(probed, [join("/first", "codex"), join("/second", "codex")]);
+      assert.deepStrictEqual(probed, ["/first/codex", "/second/codex"]);
       // Resolution stops at the hit, so /third is never touched, and the detected directory is
       // the PATH entry rather than anything derived from the command name.
       assert.strictEqual(capabilities.update, null);

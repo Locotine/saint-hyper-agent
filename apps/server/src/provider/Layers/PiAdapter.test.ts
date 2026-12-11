@@ -71,7 +71,7 @@ describe("makePiStoragePaths", () => {
         sdkAgentDir: "/sdk/default-agent",
       }),
     ).toEqual({
-      agentDir: "/accounts/b/configured-agent",
+      agentDir: path.join("/accounts/b", "configured-agent"),
       sessionDir: "/accounts/b/selected-sessions",
     });
   });
@@ -83,9 +83,9 @@ describe("makePiStoragePaths", () => {
       homeDir: "/home/user",
       sdkAgentDir: "/sdk/default-agent",
     });
-    expect(paths.agentDir).toContain("/state/provider-homes/pi/");
-    expect(paths.agentDir.endsWith("/.pi/agent")).toBe(true);
-    expect(paths.sessionDir).toBe(`${paths.agentDir}/sessions`);
+    expect(paths.agentDir).toContain(path.resolve("/state", "provider-homes", "pi") + path.sep);
+    expect(paths.agentDir.endsWith(path.join(".pi", "agent"))).toBe(true);
+    expect(paths.sessionDir).toBe(path.join(paths.agentDir, "sessions"));
   });
 
   it("expands configured tilde paths against the synthetic account home", () => {
@@ -96,9 +96,9 @@ describe("makePiStoragePaths", () => {
       homeDir: "/real/server-home",
       sdkAgentDir: "/sdk/default-agent",
     });
-    expect(paths.agentDir).toContain("/state/provider-homes/pi/");
-    expect(paths.agentDir).toContain("/.custom-pi");
-    expect(paths.agentDir).not.toContain("/real/server-home");
+    expect(paths.agentDir).toContain(path.resolve("/state", "provider-homes", "pi") + path.sep);
+    expect(paths.agentDir).toContain(`${path.sep}.custom-pi`);
+    expect(paths.agentDir).not.toContain(path.resolve("/real/server-home"));
   });
 
   it("falls back to synthetic storage for relative configured agent dirs", () => {
@@ -109,8 +109,8 @@ describe("makePiStoragePaths", () => {
       homeDir: "/real/server-home",
       sdkAgentDir: "/sdk/default-agent",
     });
-    expect(paths.agentDir).toContain("/state/provider-homes/pi/");
-    expect(paths.agentDir).toContain("/.pi/agent");
+    expect(paths.agentDir).toContain(path.resolve("/state", "provider-homes", "pi") + path.sep);
+    expect(paths.agentDir).toContain(path.join(".pi", "agent"));
   });
 });
 

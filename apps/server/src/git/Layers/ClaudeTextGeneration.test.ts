@@ -140,6 +140,14 @@ function resolveBundledClaudeBinaryPath(): string {
   return path.join(packageDirectory, binaryName);
 }
 
+function assertClaudeCommand(command: string) {
+  if (process.platform === "win32") {
+    assert.match(path.basename(command).toLowerCase(), /^claude(?:\.(?:exe|cmd|bat))?$/);
+    return;
+  }
+  assert.strictEqual(command, "claude");
+}
+
 describe("ClaudeTextGenerationServiceLive", () => {
   it.effect("generates a project digest with the selected Claude model", () =>
     Effect.gen(function* () {
@@ -164,7 +172,7 @@ describe("ClaudeTextGenerationServiceLive", () => {
       Effect.provide(ClaudeTextGenerationServiceLive),
       Effect.provide(
         mockSpawnerLayer((args, command) => {
-          assert.strictEqual(command, "claude");
+          assertClaudeCommand(command);
           assert.strictEqual(args[args.indexOf("--model") + 1], "claude-sonnet-4-5");
           const schema = JSON.parse(args[args.indexOf("--json-schema") + 1] ?? "{}");
           assert.includeMembers(schema.required, ["summary", "focusItems"]);
@@ -203,7 +211,7 @@ describe("ClaudeTextGenerationServiceLive", () => {
       Effect.provide(ClaudeTextGenerationServiceLive),
       Effect.provide(
         mockSpawnerLayer((args, command, env) => {
-          assert.strictEqual(command, "claude");
+          assertClaudeCommand(command);
           assert.strictEqual(args[0], "-p");
           assert.strictEqual(args[args.indexOf("--output-format") + 1], "json");
           assert.strictEqual(env?.HOME, homedir());
@@ -325,7 +333,7 @@ describe("ClaudeTextGenerationServiceLive", () => {
       Effect.provide(ClaudeTextGenerationServiceLive),
       Effect.provide(
         mockSpawnerLayer((args, command, env) => {
-          assert.strictEqual(command, "claude");
+          assertClaudeCommand(command);
           assert.strictEqual(args[0], "-p");
           assert.strictEqual(args[args.indexOf("--output-format") + 1], "json");
           // Pure text generation must run with an empty tool set so untrusted
@@ -417,7 +425,7 @@ describe("ClaudeTextGenerationServiceLive", () => {
       Effect.provide(ClaudeTextGenerationServiceLive),
       Effect.provide(
         mockSpawnerLayer((args, command, env, cwd, options) => {
-          assert.strictEqual(command, "claude");
+          assertClaudeCommand(command);
           assert.ok(cwd);
           isolatedCwd = cwd;
           assert.notStrictEqual(cwd, hostileRepoPath);

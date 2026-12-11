@@ -98,7 +98,7 @@ export async function createDevinSessionConfig(
       await access(sourceSkills).then(
         async () => {
           await mkdir(targetNamespace, { recursive: true, mode: 0o700 });
-          await symlink(sourceSkills, targetSkills, platform === "win32" ? "junction" : "dir");
+          await symlink(sourceSkills, targetSkills, "junction");
         },
         () => undefined,
       );

@@ -116,6 +116,7 @@ describe("buildCursorAgentCommand", () => {
   it("normalizes Cursor editor launchers before appending agent args", () => {
     expect(
       buildCursorAgentCommand("cursor", ["acp"], {
+        platform: "darwin",
         env: { PATH: "/tools" },
         pathExists: (path) => path === "/tools/cursor-agent",
       }),
@@ -127,7 +128,7 @@ describe("buildCursorAgentCommand", () => {
       buildCursorAgentCommand(
         "/Applications/Cursor.app/Contents/Resources/app/bin/cursor",
         ["models"],
-        { pathExists: () => false },
+        { platform: "darwin", pathExists: () => false },
       ),
     ).toEqual({
       command: "/Applications/Cursor.app/Contents/Resources/app/bin/cursor",
@@ -185,6 +186,7 @@ describe("buildCursorAgentCommand", () => {
   it("falls back to PATH cursor-agent before inventing an agent sibling", () => {
     expect(
       buildCursorAgentCommand("/missing/bin/cursor", ["acp"], {
+        platform: "darwin",
         env: { PATH: "/tools" },
         pathExists: (path) => path === "/tools/cursor-agent",
       }),
@@ -197,6 +199,7 @@ describe("buildCursorAgentCommand", () => {
   it("prefers PATH cursor-agent over sibling legacy agent commands", () => {
     expect(
       buildCursorAgentCommand("/usr/local/bin/cursor", ["acp"], {
+        platform: "darwin",
         env: { PATH: "/tools" },
         pathExists: (path) => path === "/usr/local/bin/agent" || path === "/tools/cursor-agent",
       }),
@@ -212,6 +215,7 @@ describe("buildCursorAgentCommand", () => {
     const cursorSymlinkPath = "/usr/local/bin/cursor";
     expect(
       buildCursorAgentCommand("cursor", ["acp"], {
+        platform: "darwin",
         env: { PATH: "/Applications/Cursor.app/Contents/Resources/app/bin" },
         pathExists: (path) => path === cursorPath || path === agentPath,
       }),
@@ -222,6 +226,7 @@ describe("buildCursorAgentCommand", () => {
 
     expect(
       buildCursorAgentCommand("cursor", ["models"], {
+        platform: "darwin",
         env: { PATH: "/usr/local/bin" },
         pathExists: (path) => path === cursorSymlinkPath || path === agentPath,
         realpath: (path) => (path === cursorSymlinkPath ? cursorPath : path),
@@ -233,6 +238,7 @@ describe("buildCursorAgentCommand", () => {
 
     expect(
       buildCursorAgentCommand(cursorPath, ["acp"], {
+        platform: "darwin",
         env: { PATH: "" },
         pathExists: (path) => path === agentPath,
       }),
@@ -348,6 +354,7 @@ describe("buildCursorAgentCommand", () => {
   it("prefers a sibling cursor-agent when a Cursor shim path is configured", () => {
     expect(
       buildCursorAgentCommand("/Users/me/.local/bin/cursor", ["acp"], {
+        platform: "darwin",
         pathExists: (path) => path === "/Users/me/.local/bin/cursor-agent",
       }),
     ).toEqual({

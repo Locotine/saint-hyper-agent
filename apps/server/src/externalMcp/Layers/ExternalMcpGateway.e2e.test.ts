@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -76,7 +77,29 @@ function toolPayload(response: Record<string, unknown>): Record<string, unknown>
 function writeRuntimeState(baseDir: string): void {
   const runtimeDirectory = path.join(baseDir, "userdata");
   fs.mkdirSync(runtimeDirectory, { recursive: true, mode: 0o700 });
-  if (process.platform !== "win32") fs.chmodSync(runtimeDirectory, 0o700);
+  if (process.platform === "win32") {
+    const out = execFileSync("whoami", ["/user", "/fo", "csv", "/nh"], {
+      encoding: "utf8",
+      windowsHide: true,
+    });
+    const sid = out.match(/"(S-1-[^"]+)"/u)?.[1];
+    if (!sid) throw new Error(`Could not determine current Windows SID: ${out}`);
+    execFileSync(
+      "icacls",
+      [
+        runtimeDirectory,
+        "/inheritance:r",
+        "/grant:r",
+        "*S-1-5-18:(OI)(CI)F",
+        "*S-1-5-32-544:(OI)(CI)F",
+        `*${sid}:(OI)(CI)F`,
+        "/Q",
+      ],
+      { windowsHide: true, stdio: "ignore" },
+    );
+  } else {
+    fs.chmodSync(runtimeDirectory, 0o700);
+  }
   const runtimePath = path.join(runtimeDirectory, "server-runtime.json");
   fs.writeFileSync(
     runtimePath,
@@ -725,7 +748,7 @@ describe("external MCP gateway stdio flow", () => {
         expect(overview.status).toBe(200);
         expect(overviewJson).toContain(PROJECT_ID);
         expect(overviewJson).toContain("External MCP project");
-        expect(overviewJson).toContain('\\"projectScope\\": \\"selected\\"');
+        expect(overviewJson).toContain('\\"projectScope\\":\\"selected\\"');
         // Thread titles stay behind tasks:read-project; projects:read alone
         // gets counts only.
         expect(overviewJson).not.toContain("recentThreads");

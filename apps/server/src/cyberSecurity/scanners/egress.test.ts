@@ -121,11 +121,14 @@ describe("openScannerEgress", () => {
     expect(egress.relay).toBeNull();
   });
 
-  it("relays the port through a socket under bwrap", async () => {
-    egress = await openScannerEgress(["osv.dev"], "bwrap");
-    expect(egress.ports[0]?.socketPath).toMatch(/saint-cs-[^/]+\/o\d+\.sock$/);
-    expect(egress.relay?.args[0]).toMatch(/saint-cs-[^/]+\/relay\.mjs$/);
-  });
+  it.skipIf(process.platform === "win32")(
+    "relays the port through a socket under bwrap",
+    async () => {
+      egress = await openScannerEgress(["osv.dev"], "bwrap");
+      expect(egress.ports[0]?.socketPath).toMatch(/saint-cs-[^/]+\/o\d+\.sock$/);
+      expect(egress.relay?.args[0]).toMatch(/saint-cs-[^/]+\/relay\.mjs$/);
+    },
+  );
 
   it("refuses loopback targets by default even when allowlisted, and forwards when opted in", async () => {
     upstream = http.createServer((_, response) => response.end("from upstream"));

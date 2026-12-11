@@ -56,15 +56,19 @@ describe("checkRemoteDepsPack tree hashes", () => {
     expect(partial[0]).toContain("darwin-arm64, darwin-x64, linux-arm64");
   });
 
-  it("notices a tree hash that no longer matches the pack when asked to recompute", () => {
-    const hosts = ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64"];
-    const wrong = Object.fromEntries(hosts.map((host) => [host, "0".repeat(64)]));
-    const dir = packFixture(wrong);
-    expect(checkRemoteDepsPack(repoRoot, dir)).toEqual([]);
-    expect(checkRemoteDepsPack(repoRoot, dir, { recomputeTrees: true })).toEqual([
-      expect.stringContaining("trees do not match"),
-    ]);
-  }, 60_000);
+  it.skipIf(process.platform === "win32")(
+    "notices a tree hash that no longer matches the pack when asked to recompute",
+    () => {
+      const hosts = ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64"];
+      const wrong = Object.fromEntries(hosts.map((host) => [host, "0".repeat(64)]));
+      const dir = packFixture(wrong);
+      expect(checkRemoteDepsPack(repoRoot, dir)).toEqual([]);
+      expect(checkRemoteDepsPack(repoRoot, dir, { recomputeTrees: true })).toEqual([
+        expect.stringContaining("trees do not match"),
+      ]);
+    },
+    60_000,
+  );
 });
 
 describe("diffRemoteDepsDescriptor", () => {

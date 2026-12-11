@@ -1,6 +1,7 @@
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { pathToFileURL } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import { createHash } from "node:crypto";
 
@@ -123,7 +124,7 @@ describe("SQLite persistence", () => {
       writeFileSync(${JSON.stringify(marker)}, existsSync(process.argv[1] + ".lifecycle-lock") ? "owned" : "missing");
     `,
       );
-      vi.stubEnv("NODE_OPTIONS", `--import=${preload}`);
+      vi.stubEnv("NODE_OPTIONS", `--import=${pathToFileURL(preload).href}`);
       await Effect.runPromise(
         Effect.gen(function* () {
           const sql = yield* SqlClient.SqlClient;
@@ -174,7 +175,7 @@ describe("SQLite persistence", () => {
       syncBuiltinESMExports();
     `,
     );
-    vi.stubEnv("NODE_OPTIONS", `--import=${preload}`);
+    vi.stubEnv("NODE_OPTIONS", `--import=${pathToFileURL(preload).href}`);
     await Effect.runPromise(reclaimLegacySqliteDatabase(dbPath));
     expect(
       createHash("sha256")
@@ -212,7 +213,7 @@ describe("SQLite persistence", () => {
       };
     `,
     );
-    vi.stubEnv("NODE_OPTIONS", `--import=${preload}`);
+    vi.stubEnv("NODE_OPTIONS", `--import=${pathToFileURL(preload).href}`);
     await Effect.runPromise(reclaimLegacySqliteDatabase(dbPath));
     expect(await fs.readFile(marker, "utf8")).toBe("started");
     const reopened = new DatabaseSync(dbPath);

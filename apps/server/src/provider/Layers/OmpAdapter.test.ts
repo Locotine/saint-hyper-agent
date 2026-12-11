@@ -2,6 +2,7 @@ import { TurnId } from "@saint/contracts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { Effect, FileSystem, Sink, Stream } from "effect";
 import { ChildProcessSpawner } from "effect/unstable/process";
+import * as path from "node:path";
 import { describe, expect, it } from "vitest";
 import { SAINT_HARNESS_POLICY_MARKER } from "../../agentGateway/harnessPolicy.ts";
 import { ServerConfig } from "../../config.ts";
@@ -104,11 +105,13 @@ const serverConfig = {
 
 describe("resolveOmpSessionCwd", () => {
   it("prefers an explicit cwd over the active thread session cwd", () => {
-    expect(resolveOmpSessionCwd("/explicit", serverConfig, "/thread")).toBe("/explicit");
+    expect(resolveOmpSessionCwd("/explicit", serverConfig, "/thread")).toBe(
+      path.resolve("/explicit"),
+    );
   });
 
   it("uses the active thread session cwd before the server fallback", () => {
-    expect(resolveOmpSessionCwd(undefined, serverConfig, "/thread")).toBe("/thread");
+    expect(resolveOmpSessionCwd(undefined, serverConfig, "/thread")).toBe(path.resolve("/thread"));
   });
 });
 

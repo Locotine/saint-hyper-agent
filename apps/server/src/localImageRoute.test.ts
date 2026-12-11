@@ -704,7 +704,16 @@ describe("htmlPreviewEffectRouteLayer", () => {
     writeFileSync(path.join(site, "assets", "app.css"), "body{color:red}");
     writeFileSync(path.join(site, ".env"), "SECRET=1");
     writeFileSync(path.join(root, "outside.txt"), "outside");
-    symlinkSync(path.join(root, "outside.txt"), path.join(site, "link.txt"));
+    let blockedSymlinkUrlSuffix = "link.txt";
+    try {
+      symlinkSync(path.join(root, "outside.txt"), path.join(site, "link.txt"));
+    } catch (error) {
+      if (process.platform !== "win32" || (error as NodeJS.ErrnoException).code !== "EPERM") {
+        throw error;
+      }
+      symlinkSync(root, path.join(site, "escape"), "junction");
+      blockedSymlinkUrlSuffix = "escape/outside.txt";
+    }
     const { grant, entryName } = await createHtmlPreviewGrant({
       requestedPath: path.join(site, "report page.html"),
     });
@@ -727,7 +736,7 @@ describe("htmlPreviewEffectRouteLayer", () => {
 
         for (const blocked of [
           `${base}/.env`,
-          `${base}/link.txt`,
+          `${base}/${blockedSymlinkUrlSuffix}`,
           `${base}/%2E%2E/outside.txt`,
           `${base}/..%2Foutside.txt`,
           `${origin}/api/html-preview/not-a-grant/${encodeURIComponent(entryName)}`,

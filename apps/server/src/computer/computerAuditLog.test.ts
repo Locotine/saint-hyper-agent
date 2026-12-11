@@ -143,7 +143,9 @@ describe("ComputerAuditLog", () => {
     expect(second.effect).toBe("refused");
     expect(second.code).toBe("computer_denylist_refused");
     const fileStat = await stat(filePath);
-    expect((fileStat.mode & 0o777).toString(8)).toBe("600");
+    if (process.platform !== "win32") {
+      expect((fileStat.mode & 0o777).toString(8)).toBe("600");
+    }
   });
 
   it("serializes concurrent appends into intact ordered lines", async () => {

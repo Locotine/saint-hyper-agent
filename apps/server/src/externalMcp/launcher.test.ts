@@ -32,8 +32,8 @@ describe("external MCP launcher", () => {
       ],
       env: { ELECTRON_RUN_AS_NODE: "1" },
     });
-    expect(externalMcpShellCommand(launcher)).toContain("ELECTRON_RUN_AS_NODE='1'");
-    expect(externalMcpShellCommand(launcher)).not.toContain("saint mcp serve");
+    expect(externalMcpShellCommand(launcher, "darwin")).toContain("ELECTRON_RUN_AS_NODE='1'");
+    expect(externalMcpShellCommand(launcher, "darwin")).not.toContain("saint mcp serve");
   });
 
   it("omits Bun standalone virtual filesystem entry paths when SAINT_SERVER_ENTRY is unset", () => {

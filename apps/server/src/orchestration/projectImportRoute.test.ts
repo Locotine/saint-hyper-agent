@@ -460,7 +460,7 @@ describe("project import routes", () => {
     const { directory, root } = await workspace();
     await writeFile(path.join(root, "existing.txt"), "unchanged source");
     const alias = path.join(directory, "alias");
-    await symlink(root, alias, "dir");
+    await symlink(root, alias, process.platform === "win32" ? "junction" : "dir");
     const test = harness({ root: alias });
     const request = await test.request();
     const before = await readdir(directory, { recursive: true });
@@ -660,7 +660,7 @@ describe("project import routes", () => {
   it("rechecks physical folder identity when an aliased destination appears after preview", async () => {
     const { directory, root } = await workspace();
     const alias = path.join(directory, "saved-project-alias");
-    await symlink(root, alias, "dir");
+    await symlink(root, alias, process.platform === "win32" ? "junction" : "dir");
     const test = harness({ root });
     const request = await test.request();
     const project = existingProject(alias);

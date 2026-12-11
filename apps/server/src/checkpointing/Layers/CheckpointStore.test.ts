@@ -309,6 +309,7 @@ describe("CheckpointStoreLive", () => {
     const git = (args: string[]) => execFileSync("git", args, { cwd, stdio: "ignore" });
     try {
       git(["init", "--initial-branch=main"]);
+      git(["config", "core.autocrlf", "false"]);
       git(["config", "user.email", "test@example.com"]);
       git(["config", "user.name", "Test User"]);
       git(["config", "core.autocrlf", "false"]);
@@ -420,6 +421,7 @@ describe("CheckpointStoreLive", () => {
       execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
     try {
       git(["init", "--initial-branch=main"]);
+      git(["config", "core.autocrlf", "false"]);
       git(["config", "user.email", "test@example.com"]);
       git(["config", "user.name", "Test User"]);
       writeFileSync(join(cwd, "internal.txt"), "hello world\n");
@@ -445,6 +447,9 @@ describe("CheckpointStoreLive", () => {
       writeFileSync(join(cwd, "unicode-π.txt"), "added\n");
       writeFileSync(join(cwd, "binary.dat"), Buffer.from([0, 3, 2]));
       git(["add", "."]);
+      if (process.platform === "win32") {
+        git(["update-index", "--chmod=+x", "new name.txt"]);
+      }
       const providerPatch = git(["diff", "--cached", "--binary", "--full-index", baseline]);
       // Real staged/working content can diverge after the selected provider event.
       writeFileSync(join(cwd, "real.txt"), "another session\n");
@@ -521,6 +526,7 @@ describe("CheckpointStoreLive", () => {
       execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
     try {
       git(["init", "--initial-branch=main"]);
+      git(["config", "core.autocrlf", "false"]);
       git(["config", "user.email", "test@example.com"]);
       git(["config", "user.name", "Test User"]);
       writeFileSync(join(cwd, "file.txt"), "before\n");

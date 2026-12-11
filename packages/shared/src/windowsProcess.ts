@@ -171,6 +171,23 @@ export function prepareWindowsSafeProcess(
 
   const resolvedCommand = resolveWindowsCommandPath(command, input);
   if (!isWindowsBatchCommand(resolvedCommand)) {
+    const isCmdShellSlashC =
+      /^cmd(?:\.exe)?$/iu.test(Path.win32.basename(resolvedCommand)) &&
+      args.length >= 3 &&
+      args.some((arg) => arg.toLowerCase() === "/s") &&
+      args[args.length - 2]?.toLowerCase() === "/c";
+    if (isCmdShellSlashC) {
+      const nextArgs = [...args];
+      const commandLine = nextArgs[nextArgs.length - 1] ?? "";
+      nextArgs[nextArgs.length - 1] = `"${commandLine}"`;
+      return {
+        command: resolvedCommand,
+        args: nextArgs,
+        shell: false,
+        windowsHide: true,
+        windowsVerbatimArguments: true,
+      };
+    }
     return {
       command: resolvedCommand,
       args: [...args],

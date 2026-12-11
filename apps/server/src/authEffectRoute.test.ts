@@ -1027,8 +1027,16 @@ describe("localImageEffectRouteLayer on a shared server", () => {
     fs.writeFileSync(aliceHero, pngBytes);
     fs.writeFileSync(charlieSecret, pngBytes);
     // Symlink inside Alice's workspace escaping into Charlie's private project must remain blocked.
-    const symlinkEscape = path.join(aliceAssets, "escape.png");
-    fs.symlinkSync(charlieSecret, symlinkEscape);
+    let escapeRelPath = "srcroot/livepage-web/src/assets/escape.png";
+    try {
+      fs.symlinkSync(charlieSecret, path.join(aliceAssets, "escape.png"));
+    } catch (error) {
+      if (process.platform !== "win32" || (error as NodeJS.ErrnoException).code !== "EPERM") {
+        throw error;
+      }
+      fs.symlinkSync(charlieWorkspace, path.join(aliceAssets, "escape"), "junction");
+      escapeRelPath = "srcroot/livepage-web/src/assets/escape/secret.png";
+    }
 
     const config = {
       host: "127.0.0.1",
@@ -1095,7 +1103,7 @@ describe("localImageEffectRouteLayer on a shared server", () => {
           const escapeImage = await fetchImage(
             serverOrigin,
             aliceWorkspace,
-            "srcroot/livepage-web/src/assets/escape.png",
+            escapeRelPath,
             "alice-00000001",
           );
           expect(escapeImage.status).toBe(403);

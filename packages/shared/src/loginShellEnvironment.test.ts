@@ -361,7 +361,7 @@ describe("createCachedLoginShellEnvironmentReader", () => {
 describe("loginShellEnvironmentCachePath", () => {
   it("anchors the cache in the Saint home both processes resolve", () => {
     expect(loginShellEnvironmentCachePath({ env: { SAINT_HOME: "/tmp/saint-home" } })).toBe(
-      Path.join("/tmp/saint-home", "cache", "login-shell-environment.json"),
+      Path.join(Path.resolve("/tmp/saint-home"), "cache", "login-shell-environment.json"),
     );
     expect(loginShellEnvironmentCachePath({ env: {}, homeDirectory: "/users/test" })).toBe(
       Path.join("/users/test", ".saint", "cache", "login-shell-environment.json"),

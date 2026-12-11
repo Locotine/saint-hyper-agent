@@ -4552,13 +4552,17 @@ mod tests {
 
     #[test]
     fn stale_control_socket_cleanup_only_targets_saint_owned_hash_sockets() {
+        #[cfg(windows)]
+        let dir = std::path::Path::new(r"C:\Users\u\.saint\userdata\ssh");
+        #[cfg(not(windows))]
         let dir = std::path::Path::new("/home/u/.saint/userdata/ssh");
+        #[cfg(windows)]
+        let outside = std::path::Path::new(r"C:\Users\u\.ssh\cm-cf642c7a");
+        #[cfg(not(windows))]
+        let outside = std::path::Path::new("/home/u/.ssh/cm-cf642c7a");
         let hash = "cf642c7a2d0c10fe2e7b30c65675799614e9cc6d";
         assert!(is_stale_control_socket_candidate(&dir.join(hash), dir));
-        assert!(!is_stale_control_socket_candidate(
-            std::path::Path::new("/home/u/.ssh/cm-cf642c7a"),
-            dir
-        ));
+        assert!(!is_stale_control_socket_candidate(outside, dir));
         assert!(!is_stale_control_socket_candidate(
             &dir.join("sub").join(hash),
             dir

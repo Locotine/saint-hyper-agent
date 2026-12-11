@@ -606,24 +606,37 @@ describe("production Effect HTTP routes", () => {
     writeFileSync(`${secretPath}.gz`, zlib.gzipSync("outside root"));
     // Lexically inside the root, physically outside it — the guard must
     // canonicalize before opening rather than trusting the prefix.
-    symlinkSync(secretPath, path.join(staticDir, "assets", "leak.js"));
-    symlinkSync(`${secretPath}.gz`, path.join(staticDir, "assets", "leak-sidecar.js.gz"));
+    let escapeUrl = "/assets/leak.js";
+    let hasSidecarSymlink = true;
+    try {
+      symlinkSync(secretPath, path.join(staticDir, "assets", "leak.js"));
+      symlinkSync(`${secretPath}.gz`, path.join(staticDir, "assets", "leak-sidecar.js.gz"));
+    } catch (error) {
+      if (process.platform !== "win32" || (error as NodeJS.ErrnoException).code !== "EPERM") {
+        throw error;
+      }
+      symlinkSync(parentDir, path.join(staticDir, "assets", "leak"), "junction");
+      escapeUrl = "/assets/leak/secret.js";
+      hasSidecarSymlink = false;
+    }
     writeFileSync(path.join(staticDir, "assets", "leak-sidecar.js"), "inside root");
 
     await withEffectServer(makeConfig({ staticDir }), { kind: "static" }, async (origin) => {
       // The escaping source is refused outright — the containment check runs
       // before any read, so the link target's bytes never reach the response.
-      const escaped = await fetch(`${origin}/assets/leak.js`);
+      const escaped = await fetch(`${origin}${escapeUrl}`);
       const escapedBody = await escaped.text();
       expect(escaped.status).toBe(500);
       expect(escapedBody).not.toContain("outside root");
 
-      // A sidecar that escapes is skipped; the in-root source is still served.
-      const sidecarEscape = await fetch(`${origin}/assets/leak-sidecar.js`, {
-        headers: { "accept-encoding": "gzip" },
-      });
-      expect(sidecarEscape.headers.get("content-encoding")).toBeNull();
-      await expect(sidecarEscape.text()).resolves.toBe("inside root");
+      if (hasSidecarSymlink) {
+        // A sidecar that escapes is skipped; the in-root source is still served.
+        const sidecarEscape = await fetch(`${origin}/assets/leak-sidecar.js`, {
+          headers: { "accept-encoding": "gzip" },
+        });
+        expect(sidecarEscape.headers.get("content-encoding")).toBeNull();
+        await expect(sidecarEscape.text()).resolves.toBe("inside root");
+      }
     });
   });
 
@@ -830,16 +843,34 @@ describe("production Effect HTTP routes", () => {
       } else if (scenario === "icon symlink") {
         const outsideIcon = path.join(outsideCwd, "favicon.svg");
         writeFileSync(outsideIcon, marker);
-        symlinkSync(outsideIcon, path.join(projectCwd, "favicon.svg"));
+        try {
+          symlinkSync(outsideIcon, path.join(projectCwd, "favicon.svg"));
+        } catch (error) {
+          if (process.platform !== "win32" || (error as NodeJS.ErrnoException).code !== "EPERM") {
+            throw error;
+          }
+          symlinkSync(outsideCwd, path.join(projectCwd, "public"), "junction");
+        }
       } else if (scenario === "declaration symlink") {
         const outsideSource = path.join(outsideCwd, "index.html");
         writeFileSync(outsideSource, '<link rel="icon" href="/logo.svg">');
         writeFileSync(path.join(projectCwd, "logo.svg"), "<svg>inert logo</svg>");
-        symlinkSync(outsideSource, path.join(projectCwd, "index.html"));
+        try {
+          symlinkSync(outsideSource, path.join(projectCwd, "index.html"));
+        } catch (error) {
+          if (process.platform !== "win32" || (error as NodeJS.ErrnoException).code !== "EPERM") {
+            throw error;
+          }
+          symlinkSync(outsideCwd, path.join(projectCwd, "index.html"), "junction");
+        }
       } else {
         mkdirSync(path.join(outsideCwd, "public"));
         writeFileSync(path.join(outsideCwd, "public", "favicon.svg"), marker);
-        symlinkSync(outsideCwd, path.join(projectCwd, "dashboard"), "dir");
+        symlinkSync(
+          outsideCwd,
+          path.join(projectCwd, "dashboard"),
+          process.platform === "win32" ? "junction" : "dir",
+        );
       }
       const resolver = await Effect.runPromise(
         makeProjectFaviconResolver.pipe(Effect.provide(NodeServices.layer)),
@@ -859,12 +890,27 @@ describe("production Effect HTTP routes", () => {
     async (extension) => {
       const projectCwd = makeTempDir("saint-effect-favicon-image-");
       const projectLink = path.join(makeTempDir("saint-effect-favicon-alias-"), "project");
-      symlinkSync(projectCwd, projectLink, "dir");
+      symlinkSync(projectCwd, projectLink, process.platform === "win32" ? "junction" : "dir");
       const iconPath = path.join(projectCwd, `brand.${extension}`);
       const logo =
         extension === "svg" ? '<svg xmlns="http://www.w3.org/2000/svg"/>' : "image bytes";
       writeFileSync(iconPath, logo);
-      symlinkSync(iconPath, path.join(projectCwd, `favicon.${extension}`));
+      try {
+        symlinkSync(iconPath, path.join(projectCwd, `favicon.${extension}`));
+      } catch (error) {
+        if (process.platform !== "win32" || (error as NodeJS.ErrnoException).code !== "EPERM") {
+          throw error;
+        }
+        // Without file-symlink privileges, place the favicon inside a real subfolder
+        // and link `public/` to it via an in-project junction.
+        mkdirSync(path.join(projectCwd, "brand-assets"), { recursive: true });
+        writeFileSync(path.join(projectCwd, "brand-assets", `favicon.${extension}`), logo);
+        symlinkSync(
+          path.join(projectCwd, "brand-assets"),
+          path.join(projectCwd, "public"),
+          "junction",
+        );
+      }
       const resolver = await Effect.runPromise(
         makeProjectFaviconResolver.pipe(Effect.provide(NodeServices.layer)),
       );

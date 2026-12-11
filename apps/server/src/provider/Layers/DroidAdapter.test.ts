@@ -1,3 +1,4 @@
+import * as path from "node:path";
 import { TurnId } from "@saint/contracts";
 import { describe, expect, it } from "vitest";
 
@@ -20,11 +21,15 @@ const serverConfig = {
 
 describe("resolveDroidSessionCwd", () => {
   it("prefers an explicit cwd over the active thread session cwd", () => {
-    expect(resolveDroidSessionCwd("/explicit", serverConfig, "/thread")).toBe("/explicit");
+    expect(resolveDroidSessionCwd("/explicit", serverConfig, "/thread")).toBe(
+      path.resolve("/explicit"),
+    );
   });
 
   it("uses the active thread session cwd before the server fallback", () => {
-    expect(resolveDroidSessionCwd(undefined, serverConfig, "/thread")).toBe("/thread");
+    expect(resolveDroidSessionCwd(undefined, serverConfig, "/thread")).toBe(
+      path.resolve("/thread"),
+    );
   });
 });
 

@@ -188,7 +188,16 @@ describe("same-run release artifact checkpoint", () => {
       if (kind === "extra provenance")
         writeFileSync(join(input.assetsDirectory, "other.provenance.json"), "{}");
       if (kind === "missing" || kind === "symlink") rmSync(payloadPath);
-      if (kind === "symlink") symlinkSync("latest-linux.yml", payloadPath);
+      if (kind === "symlink") {
+        try {
+          symlinkSync("latest-linux.yml", payloadPath);
+        } catch (error) {
+          if (process.platform !== "win32" || (error as NodeJS.ErrnoException).code !== "EPERM") {
+            throw error;
+          }
+          symlinkSync(input.assetsDirectory, payloadPath, "junction");
+        }
+      }
       await expect(verifyReleaseArtifactCheckpoint(input)).rejects.toThrow(
         kind === "symlink" ? "regular file" : kind === "missing" ? "ENOENT" : "inventory",
       );

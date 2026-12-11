@@ -558,7 +558,7 @@ describe("claudeProcessEnv", () => {
   it("expands tilde provider instance homes", () => {
     const result = buildClaudeInstanceProcessEnv("~/.claude-work");
 
-    assert.equal(result.HOME?.endsWith("/.claude-work"), true);
+    assert.equal(result.HOME?.endsWith(`${path.sep}.claude-work`), true);
     assert.equal(result.HOME?.includes("~"), false);
   });
 
@@ -604,7 +604,10 @@ describe("claudeProcessEnv", () => {
         env: { CLAUDE_CONFIG_DIR: "/tmp/custom-claude" },
         homeDir: "/home/tester",
       }),
-      ["/tmp/custom-claude/.credentials.json", "/home/tester/.claude/.credentials.json"],
+      [
+        path.join("/tmp/custom-claude", ".credentials.json"),
+        path.join("/home/tester", ".claude", ".credentials.json"),
+      ],
     );
   });
 
@@ -673,15 +676,17 @@ describe("claudeProcessEnv", () => {
 
   it("reads the first usable credentials path", () => {
     const seen: string[] = [];
+    const customCreds = path.join("/tmp/custom-claude", ".credentials.json");
+    const defaultCreds = path.join("/home/tester", ".claude", ".credentials.json");
 
     assert.equal(
       hasUsableClaudeCliCredentials({
         env: { CLAUDE_CONFIG_DIR: "/tmp/custom-claude" },
         homeDir: "/home/tester",
         nowMs: 1_000,
-        readFile: (path) => {
-          seen.push(path);
-          if (path === "/tmp/custom-claude/.credentials.json") {
+        readFile: (filePath) => {
+          seen.push(filePath);
+          if (filePath === customCreds) {
             throw new Error("missing");
           }
           return JSON.stringify({
@@ -694,10 +699,7 @@ describe("claudeProcessEnv", () => {
       }),
       true,
     );
-    assert.deepEqual(seen, [
-      "/tmp/custom-claude/.credentials.json",
-      "/home/tester/.claude/.credentials.json",
-    ]);
+    assert.deepEqual(seen, [customCreds, defaultCreds]);
   });
 
   it("opts Claude into Artifacts only when the setting is on", () => {

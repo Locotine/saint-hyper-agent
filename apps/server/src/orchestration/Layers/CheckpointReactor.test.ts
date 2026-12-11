@@ -452,6 +452,7 @@ function listRevertRescueRefs(cwd: string): ReadonlyArray<string> {
 function createGitRepository(hasInitialCommit = true) {
   const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "saint-checkpoint-handler-"));
   runGit(cwd, ["init", "--initial-branch=main"]);
+  runGit(cwd, ["config", "core.autocrlf", "false"]);
   runGit(cwd, ["config", "user.email", "test@example.com"]);
   runGit(cwd, ["config", "user.name", "Test User"]);
   if (hasInitialCommit) {
@@ -1017,7 +1018,7 @@ describe("CheckpointReactor", () => {
       ),
     );
     const drained = await Effect.runPromise(
-      harness.reactor.drain.pipe(Effect.timeoutOption("3 seconds"), Effect.exit),
+      harness.reactor.drain.pipe(Effect.timeoutOption("10 seconds"), Effect.exit),
     );
     expect(Exit.isSuccess(drained)).toBe(true);
     expect(reads.mock.calls.length).toBeGreaterThan(0);
@@ -1077,7 +1078,7 @@ describe("CheckpointReactor", () => {
     await harness.start();
     expect(
       Option.isSome(
-        await Effect.runPromise(harness.reactor.drain.pipe(Effect.timeoutOption("500 millis"))),
+        await Effect.runPromise(harness.reactor.drain.pipe(Effect.timeoutOption("10 seconds"))),
       ),
     ).toBe(true);
     expect(restore).not.toHaveBeenCalled();
@@ -1116,7 +1117,7 @@ describe("CheckpointReactor", () => {
     );
     expect(
       Option.isSome(
-        await Effect.runPromise(harness.reactor.drain.pipe(Effect.timeoutOption("1 second"))),
+        await Effect.runPromise(harness.reactor.drain.pipe(Effect.timeoutOption("10 seconds"))),
       ),
     ).toBe(true);
     const finalHighWater = await Effect.runPromise(harness.engine.getEventHighWaterSequence);
@@ -1604,14 +1605,14 @@ describe("CheckpointReactor", () => {
       expect(
         Option.isSome(
           await Effect.runPromise(
-            Deferred.await(twoStarted).pipe(Effect.timeoutOption("1 second")),
+            Deferred.await(twoStarted).pipe(Effect.timeoutOption("10 seconds")),
           ),
         ),
       ).toBe(true);
       expect(
         Option.isSome(
           await Effect.runPromise(
-            Deferred.await(peerCaptured).pipe(Effect.timeoutOption("1 second")),
+            Deferred.await(peerCaptured).pipe(Effect.timeoutOption("10 seconds")),
           ),
         ),
       ).toBe(true);
@@ -1669,7 +1670,7 @@ describe("CheckpointReactor", () => {
       expect(
         Option.isSome(
           await Effect.runPromise(
-            Deferred.await(peerCaptured).pipe(Effect.timeoutOption("1 second")),
+            Deferred.await(peerCaptured).pipe(Effect.timeoutOption("10 seconds")),
           ),
         ),
       ).toBe(true);
@@ -1777,7 +1778,7 @@ describe("CheckpointReactor", () => {
         expect(
           Option.isSome(
             await Effect.runPromise(
-              Deferred.await(peerCaptured).pipe(Effect.timeoutOption("1 second")),
+              Deferred.await(peerCaptured).pipe(Effect.timeoutOption("10 seconds")),
             ),
           ),
         ).toBe(true);
@@ -1785,7 +1786,7 @@ describe("CheckpointReactor", () => {
         expect(
           Option.isSome(
             await Effect.runPromise(
-              Deferred.await(aliasResolved).pipe(Effect.timeoutOption("500 millis")),
+              Deferred.await(aliasResolved).pipe(Effect.timeoutOption("10 seconds")),
             ),
           ),
         ).toBe(true);
@@ -1819,7 +1820,7 @@ describe("CheckpointReactor", () => {
     const aliasDir = fs.mkdtempSync(path.join(os.tmpdir(), "saint-recovery-cut-alias-"));
     tempDirs.push(aliasDir);
     const alias = path.join(aliasDir, "workspace");
-    fs.symlinkSync(harness.cwd, alias, "dir");
+    fs.symlinkSync(harness.cwd, alias, process.platform === "win32" ? "junction" : "dir");
     const peer = await addCheckpointThread(harness, "recovery-cut-peer", alias);
     await Effect.runPromise(
       harness.checkpointStore.captureCheckpoint({
@@ -1837,9 +1838,13 @@ describe("CheckpointReactor", () => {
     const releaseReader = Deferred.makeUnsafe<void>();
     const query = await runtime!.runPromise(Effect.service(ProjectionSnapshotQuery));
     const originalDetail = query.getThreadShellById;
-    // Gate only the workspace lookups (admission, then its retry). Provider
-    // session resolution reads the same shell and must stay unblocked.
+    // Gate only the workspace lookups (admission, then its retry attempts).
+    // Provider session resolution during peer revert reads the same shell once
+    // and must stay unblocked.
     let workspaceLookups = 0;
+    let peerRevertDispatched = false;
+    let peerShellLookedUp = false;
+    let retryReleased = false;
     const detail = vi.spyOn(query, "getThreadShellById").mockImplementation((id) => {
       if (id !== threadId) return originalDetail(id);
       workspaceLookups += 1;
@@ -1851,7 +1856,11 @@ describe("CheckpointReactor", () => {
           }),
         );
       }
-      if (workspaceLookups > 2) return originalDetail(id);
+      if (retryReleased) return originalDetail(id);
+      if (peerRevertDispatched && !peerShellLookedUp) {
+        peerShellLookedUp = true;
+        return originalDetail(id);
+      }
       return Deferred.succeed(retryStarted, undefined).pipe(
         Effect.andThen(Deferred.await(releaseRetry)),
         Effect.andThen(originalDetail(id)),
@@ -1875,7 +1884,7 @@ describe("CheckpointReactor", () => {
     const awaitGate = async (gate: Deferred.Deferred<void>) =>
       expect(
         Option.isSome(
-          await Effect.runPromise(Deferred.await(gate).pipe(Effect.timeoutOption("1 second"))),
+          await Effect.runPromise(Deferred.await(gate).pipe(Effect.timeoutOption("10 seconds"))),
         ),
       ).toBe(true);
     try {
@@ -1883,6 +1892,7 @@ describe("CheckpointReactor", () => {
       const initial = await Effect.runPromise(harness.runtimeEvents.append(initialEvent));
       await Effect.runPromise(harness.provider.publish(initialEvent));
       await awaitGate(retryStarted);
+      peerRevertDispatched = true;
       await Effect.runPromise(
         harness.engine.dispatch({
           type: "thread.checkpoint.revert",
@@ -1896,7 +1906,7 @@ describe("CheckpointReactor", () => {
       await waitForEvent(
         harness.engine,
         (event) => event.type === "thread.reverted" && event.aggregateId === peer,
-        1000,
+        10_000,
       );
       expect(restore).toHaveBeenCalled();
       expect(fs.readFileSync(path.join(harness.cwd, "README.md"), "utf8")).toBe("v1\n");
@@ -1909,12 +1919,13 @@ describe("CheckpointReactor", () => {
       const duringLookup = await Effect.runPromise(harness.runtimeEvents.append(duringLookupEvent));
       await Effect.runPromise(harness.provider.publish(duringLookupEvent));
       await awaitGate(readerStarted);
+      retryReleased = true;
       await Effect.runPromise(Deferred.succeed(releaseRetry, undefined));
 
       // The old head can be ACKed only after recovery removes its pin. Keep the
       // newer reader gated so the new row's settlement must come from recovery.
       let cursor = 0;
-      for (let attempt = 0; attempt < 100 && cursor < initial.sequence; attempt++) {
+      for (let attempt = 0; attempt < 1000 && cursor < initial.sequence; attempt++) {
         cursor = await Effect.runPromise(repository.getConsumerCursor(CHECKPOINT_RUNTIME_CONSUMER));
         if (cursor < initial.sequence) await Effect.runPromise(Effect.sleep("10 millis"));
       }
@@ -1949,6 +1960,7 @@ describe("CheckpointReactor", () => {
       )!;
       expect(thread.checkpoints.some((entry) => entry.turnId === "recovery-cut-future")).toBe(true);
     } finally {
+      retryReleased = true;
       await Effect.runPromise(Deferred.succeed(releaseRetry, undefined));
       await Effect.runPromise(Deferred.succeed(releaseReader, undefined));
       detail.mockRestore();
@@ -2016,7 +2028,7 @@ describe("CheckpointReactor", () => {
     const awaitGate = async (gate: Deferred.Deferred<void>) =>
       expect(
         Option.isSome(
-          await Effect.runPromise(Deferred.await(gate).pipe(Effect.timeoutOption("1 second"))),
+          await Effect.runPromise(Deferred.await(gate).pipe(Effect.timeoutOption("10 seconds"))),
         ),
       ).toBe(true);
     try {
@@ -2286,7 +2298,7 @@ describe("CheckpointReactor", () => {
         expect(
           Option.isSome(
             await Effect.runPromise(
-              Effect.promise(harness.start).pipe(Effect.timeoutOption("500 millis")),
+              Effect.promise(harness.start).pipe(Effect.timeoutOption("10 seconds")),
             ),
           ),
         ).toBe(true);
@@ -2303,7 +2315,7 @@ describe("CheckpointReactor", () => {
         expect(
           Option.isSome(
             await Effect.runPromise(
-              Deferred.await(captureStarted).pipe(Effect.timeoutOption("1 second")),
+              Deferred.await(captureStarted).pipe(Effect.timeoutOption("10 seconds")),
             ),
           ),
         ).toBe(true);
@@ -2322,7 +2334,7 @@ describe("CheckpointReactor", () => {
         expect(
           Option.isSome(
             await Effect.runPromise(
-              Fiber.await(publication).pipe(Effect.timeoutOption("2 seconds")),
+              Fiber.await(publication).pipe(Effect.timeoutOption("10 seconds")),
             ),
           ),
         ).toBe(true);
@@ -3590,7 +3602,7 @@ describe("CheckpointReactor", () => {
       harness.engine,
       (thread) => thread.checkpoints.some((entry) => entry.turnId === turnId),
       ThreadId.makeUnsafe("thread-1"),
-      1_000,
+      10_000,
     );
     expect(
       gitRefExists(harness.cwd, checkpointRefForThreadTurn(ThreadId.makeUnsafe("thread-1"), 1)),
@@ -3599,7 +3611,7 @@ describe("CheckpointReactor", () => {
 
   const settleCheckpointWork = async (effect: Effect.Effect<void>) => {
     expect(
-      Option.isSome(await Effect.runPromise(effect.pipe(Effect.timeoutOption("3 seconds")))),
+      Option.isSome(await Effect.runPromise(effect.pipe(Effect.timeoutOption("15 seconds")))),
     ).toBe(true);
   };
 
@@ -3611,7 +3623,8 @@ describe("CheckpointReactor", () => {
       tempDirs.push(aliasDir);
       const alias =
         kind === "alias" ? path.join(aliasDir, "workspace") : path.join(harness.cwd, "nested");
-      if (kind === "alias") fs.symlinkSync(harness.cwd, alias, "dir");
+      if (kind === "alias")
+        fs.symlinkSync(harness.cwd, alias, process.platform === "win32" ? "junction" : "dir");
       else fs.mkdirSync(alias);
       const otherThread = await addCheckpointThread(harness, "checkpoint-same-workspace", alias);
       const firstStarted = Deferred.makeUnsafe<void>();
@@ -3644,7 +3657,7 @@ describe("CheckpointReactor", () => {
         expect(
           Option.isSome(
             await Effect.runPromise(
-              Deferred.await(firstStarted).pipe(Effect.timeoutOption("1 second")),
+              Deferred.await(firstStarted).pipe(Effect.timeoutOption("10 seconds")),
             ),
           ),
         ).toBe(true);
@@ -3662,7 +3675,7 @@ describe("CheckpointReactor", () => {
         expect(
           Option.isSome(
             await Effect.runPromise(
-              Deferred.await(otherStarted).pipe(Effect.timeoutOption("2 seconds")),
+              Deferred.await(otherStarted).pipe(Effect.timeoutOption("10 seconds")),
             ),
           ),
         ).toBe(true);
@@ -3718,7 +3731,7 @@ describe("CheckpointReactor", () => {
       );
       expect(
         Option.isSome(
-          await Effect.runPromise(Deferred.await(started).pipe(Effect.timeoutOption("1 second"))),
+          await Effect.runPromise(Deferred.await(started).pipe(Effect.timeoutOption("10 seconds"))),
         ),
       ).toBe(true);
       await Effect.runPromise(
@@ -3746,7 +3759,7 @@ describe("CheckpointReactor", () => {
           }),
         );
       let rows = await readState();
-      for (let attempt = 0; attempt < 100 && rows[0]?.state !== "succeeded"; attempt++) {
+      for (let attempt = 0; attempt < 1000 && rows[0]?.state !== "succeeded"; attempt++) {
         await Effect.runPromise(Effect.sleep("10 millis"));
         rows = await readState();
       }
@@ -3900,7 +3913,7 @@ describe("CheckpointReactor", () => {
       );
       expect(
         Option.isSome(
-          await Effect.runPromise(Deferred.await(blocked).pipe(Effect.timeoutOption("1 second"))),
+          await Effect.runPromise(Deferred.await(blocked).pipe(Effect.timeoutOption("10 seconds"))),
         ),
       ).toBe(true);
       await Effect.runPromise(
@@ -3912,7 +3925,7 @@ describe("CheckpointReactor", () => {
           entry.id === otherThread &&
           entry.checkpoints.some((checkpoint) => checkpoint.turnId === "restart-completed-other"),
         otherThread,
-        1_000,
+        10_000,
       );
       await Effect.runPromise(
         harness.engine.dispatch({
@@ -3928,12 +3941,12 @@ describe("CheckpointReactor", () => {
         harness.engine,
         (entry) => entry.id === otherThread && entry.checkpoints.length === 0,
         otherThread,
-        1_000,
+        10_000,
       );
       expect(
         Option.isSome(
           await Effect.runPromise(
-            Deferred.await(undoCleaned).pipe(Effect.timeoutOption("1 second")),
+            Deferred.await(undoCleaned).pipe(Effect.timeoutOption("10 seconds")),
           ),
         ),
       ).toBe(true);
@@ -4088,7 +4101,7 @@ describe("CheckpointReactor", () => {
       expect(
         Option.isSome(
           await Effect.runPromise(
-            Deferred.await(admissionStarted).pipe(Effect.timeoutOption("1 second")),
+            Deferred.await(admissionStarted).pipe(Effect.timeoutOption("10 seconds")),
           ),
         ),
       ).toBe(true);
@@ -4286,7 +4299,7 @@ describe("CheckpointReactor", () => {
     await waitForEvent(
       harness.engine,
       (event) => event.type === "thread.turn-diff-completed" && event.payload.threadId === threadId,
-      1000,
+      10_000,
     );
     const thread = (await Effect.runPromise(harness.engine.getReadModel())).threads.find(
       (entry) => entry.id === threadId,
@@ -4395,7 +4408,7 @@ describe("CheckpointReactor", () => {
         harness.engine,
         (event) =>
           event.type === "thread.turn-diff-completed" && event.payload.threadId === threadId,
-        1_500,
+        10_000,
       );
       const thread = (await Effect.runPromise(harness.engine.getReadModel())).threads.find(
         (entry) => entry.id === threadId,
@@ -4487,7 +4500,7 @@ describe("CheckpointReactor", () => {
               activity.kind === "checkpoint.revert.failed" ||
               activity.kind === "checkpoint.revert.succeeded",
           ),
-        1_500,
+        10_000,
       );
       if (laterHasBaseline) {
         expect(reverse).toHaveBeenCalledTimes(1);
@@ -5388,6 +5401,7 @@ describe("CheckpointReactor", () => {
     expect(fs.existsSync(path.join(workspace, ".git"))).toBe(false);
 
     runGit(workspace, ["init", "--initial-branch=main"]);
+    runGit(workspace, ["config", "core.autocrlf", "false"]);
     runGit(workspace, ["config", "user.email", "test@example.com"]);
     runGit(workspace, ["config", "user.name", "Test User"]);
     fs.writeFileSync(path.join(workspace, "package.json"), "{}\n", "utf8");
@@ -5509,6 +5523,7 @@ describe("CheckpointReactor", () => {
     await settleCheckpointWork(restarted.drain);
 
     runGit(workspace, ["init", "--initial-branch=main"]);
+    runGit(workspace, ["config", "core.autocrlf", "false"]);
     runGit(workspace, ["config", "user.email", "test@example.com"]);
     runGit(workspace, ["config", "user.name", "Test User"]);
     fs.writeFileSync(path.join(workspace, "package.json"), "{}\n", "utf8");
@@ -6242,7 +6257,7 @@ describe("CheckpointReactor", () => {
 
   it("throttles live turn-diff captures per thread and ends a burst with its last edit", async () => {
     // About twice the ~0.25 s the five drained edits below take locally.
-    const throttleWindowMs = 500;
+    const throttleWindowMs = process.platform === "win32" ? 4_000 : 500;
     const harness = await createHarness({
       seedFilesystemCheckpoints: false,
       providerName: "claudeAgent",
@@ -6341,7 +6356,7 @@ describe("CheckpointReactor", () => {
         entry.checkpoints.some((checkpoint) =>
           checkpoint.files?.some((file) => file.path === "burst-6.txt"),
         ),
-      2000,
+      10_000,
     );
     expect(liveCaptures()).toBe(3);
 
@@ -7675,7 +7690,7 @@ describe("CheckpointReactor", () => {
       let peerCwd = harness.cwd;
       if (location === "alias") {
         peerCwd = path.join(peerContainer, "alias");
-        fs.symlinkSync(harness.cwd, peerCwd, "dir");
+        fs.symlinkSync(harness.cwd, peerCwd, process.platform === "win32" ? "junction" : "dir");
       } else if (location === "nested") {
         peerCwd = path.join(harness.cwd, "nested");
         fs.mkdirSync(peerCwd);

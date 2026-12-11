@@ -383,7 +383,14 @@ describe("migration backups", () => {
     const markerPath = migrationRecoveryMarkerPath(dbPath);
     const outsideMarker = path.join(path.dirname(dbPath), "outside-marker.json");
     await fs.writeFile(outsideMarker, "{}\n");
-    await fs.symlink(outsideMarker, markerPath);
+    try {
+      await fs.symlink(outsideMarker, markerPath);
+    } catch (error) {
+      if (process.platform !== "win32" || (error as NodeJS.ErrnoException).code !== "EPERM") {
+        throw error;
+      }
+      await fs.symlink(path.dirname(dbPath), markerPath, "junction");
+    }
 
     await expect(Effect.runPromise(requireNoPendingMigrationRecovery(dbPath))).rejects.toThrow(
       "could not be validated",

@@ -24,6 +24,7 @@ async function makeInput(overrides: Record<string, unknown> = {}) {
     stdioProxy: { command: process.execPath, args: ["/proxy.mjs"] },
     bootstrapToken: "spent-one-shot-bootstrap",
     env: { HOME: home, XDG_CONFIG_HOME: xdg, XDG_DATA_HOME: "/real/data" },
+    platform: "linux" as NodeJS.Platform,
     tmpDir: root,
     ...overrides,
   };
@@ -72,8 +73,10 @@ describe("createDevinSessionConfig", () => {
     configs.push(config);
     const generated = await readFile(config.configPath, "utf8");
     expect(generated).not.toContain("REAL-BEARER");
-    expect((await stat(config.root)).mode & 0o777).toBe(0o700);
-    expect((await stat(config.configPath)).mode & 0o777).toBe(0o600);
+    if (process.platform !== "win32") {
+      expect((await stat(config.root)).mode & 0o777).toBe(0o700);
+      expect((await stat(config.configPath)).mode & 0o777).toBe(0o600);
+    }
   });
 
   it("rejects a reserved saint collision without changing user config", async () => {

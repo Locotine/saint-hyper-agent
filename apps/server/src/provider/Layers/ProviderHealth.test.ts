@@ -1,6 +1,6 @@
 import { chmodSync, mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import * as OS from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import type { ProviderInstanceId, ServerProviderStatus } from "@saint/contracts";
@@ -77,6 +77,41 @@ import {
 
 const encoder = new TextEncoder();
 
+function unwrapWindowsBatchCommand(
+  command: string,
+  args: ReadonlyArray<string>,
+): { readonly command: string; readonly args: ReadonlyArray<string> } {
+  if (
+    process.platform === "win32" &&
+    /^cmd(?:\.exe)?$/iu.test(basename(command)) &&
+    args.at(-2)?.toLowerCase() === "/c"
+  ) {
+    const line = args.at(-1) ?? "";
+    if (line.startsWith("call ")) {
+      const tokens = [...line.slice(5).matchAll(/"((?:""|[^"])*)"/g)].map((m) =>
+        (m[1] ?? "").replaceAll('""', '"'),
+      );
+      if (tokens.length > 0) {
+        return { command: tokens[0]!, args: tokens.slice(1) };
+      }
+    }
+  }
+  return { command, args };
+}
+
+function matchesCommandStem(command: string, stem: string): boolean {
+  if (command === stem) return true;
+  if (process.platform !== "win32") return false;
+  const base = basename(command).toLowerCase();
+  const target = stem.toLowerCase();
+  return (
+    base === target ||
+    base === `${target}.exe` ||
+    base === `${target}.cmd` ||
+    base === `${target}.bat`
+  );
+}
+
 function assertProviderInstanceEnv(
   env: NodeJS.ProcessEnv | undefined,
   name: string,
@@ -122,6 +157,7 @@ function mockSpawnerLayer(
     stderr: string;
     code: number;
   },
+  config?: { readonly raw?: boolean },
 ) {
   return Layer.succeed(
     ChildProcessSpawner.ChildProcessSpawner,
@@ -136,8 +172,11 @@ function mockSpawnerLayer(
           stdin?: "pipe" | "ignore" | "inherit";
         };
       };
+      const resolved = config?.raw
+        ? { command: cmd.command, args: cmd.args }
+        : unwrapWindowsBatchCommand(cmd.command, cmd.args);
       return Effect.succeed(
-        mockHandle(handler(cmd.args, cmd.command, cmd.options?.env, cmd.options)),
+        mockHandle(handler(resolved.args, resolved.command, cmd.options?.env, cmd.options)),
       );
     }),
   );
@@ -614,10 +653,14 @@ it.layer(NodeServices.layer)("ProviderHealth", (it) => {
           Layer.provideMerge(
             hangingSpawnerLayer({
               onKill: () => (killed = true),
-              shouldHang: (args, command) =>
-                command === "npm" &&
-                args.join(" ") ===
-                  "install -g --prefix /Users/test/.nvm/versions/node/v24.13.0 @openai/codex@latest",
+              shouldHang: (args, command) => {
+                const unwrapped = unwrapWindowsBatchCommand(command, args);
+                return (
+                  matchesCommandStem(unwrapped.command, "npm") &&
+                  unwrapped.args.join(" ") ===
+                    "install -g --prefix /Users/test/.nvm/versions/node/v24.13.0 @openai/codex@latest"
+                );
+              },
             }),
           ),
         );
@@ -686,10 +729,14 @@ it.layer(NodeServices.layer)("ProviderHealth", (it) => {
             hangingSpawnerLayer({
               onKill: () => (killed = true),
               onHang: markStarted,
-              shouldHang: (args, command) =>
-                command === "npm" &&
-                args.join(" ") ===
-                  "install -g --prefix /Users/test/.nvm/versions/node/v24.13.0 @openai/codex@latest",
+              shouldHang: (args, command) => {
+                const unwrapped = unwrapWindowsBatchCommand(command, args);
+                return (
+                  matchesCommandStem(unwrapped.command, "npm") &&
+                  unwrapped.args.join(" ") ===
+                    "install -g --prefix /Users/test/.nvm/versions/node/v24.13.0 @openai/codex@latest"
+                );
+              },
             }),
           ),
         );
@@ -1079,15 +1126,16 @@ it.layer(NodeServices.layer)("ProviderHealth", (it) => {
         const spawnerLayer = Layer.succeed(
           ChildProcessSpawner.ChildProcessSpawner,
           ChildProcessSpawner.make((command) => {
-            const input = command as unknown as {
+            const raw = command as unknown as {
               readonly command: string;
               readonly args: ReadonlyArray<string>;
             };
+            const input = unwrapWindowsBatchCommand(raw.command, raw.args);
             commands.push(input.command);
             const result = input.args.includes("--version")
               ? { stdout: `${input.command} 1.0.0\n`, stderr: "", code: 0 }
               : { stdout: '{"authenticated":true}\n', stderr: "", code: 0 };
-            if (input.command !== "codex" || !input.args.includes("--version")) {
+            if (!matchesCommandStem(input.command, "codex") || !input.args.includes("--version")) {
               return Effect.succeed(mockHandle(result));
             }
             const attemptIndex = codexVersionAttempts;
@@ -1606,18 +1654,21 @@ it.layer(NodeServices.layer)("ProviderHealth", (it) => {
         assert.strictEqual(status.status, "ready");
       }).pipe(
         Effect.provide(
-          mockSpawnerLayer((args, command, _env, options) => {
-            assert.strictEqual(command, "C:\\Windows\\System32\\cmd.exe");
-            assert.strictEqual(options?.windowsVerbatimArguments, true);
-            const commandLine = args.at(-1) ?? "";
-            if (commandLine.includes('"--version"')) {
-              return { stdout: "codex 1.0.0\n", stderr: "", code: 0 };
-            }
-            if (commandLine.includes('"-c" "mcp_servers={}" "login" "status"')) {
-              return { stdout: "Logged in\n", stderr: "", code: 0 };
-            }
-            throw new Error(`Unexpected args: ${args.join(" ")}`);
-          }),
+          mockSpawnerLayer(
+            (args, command, _env, options) => {
+              assert.strictEqual(command.toLowerCase(), "c:\\windows\\system32\\cmd.exe");
+              assert.strictEqual(options?.windowsVerbatimArguments, true);
+              const commandLine = args.at(-1) ?? "";
+              if (commandLine.includes('"--version"')) {
+                return { stdout: "codex 1.0.0\n", stderr: "", code: 0 };
+              }
+              if (commandLine.includes('"-c" "mcp_servers={}" "login" "status"')) {
+                return { stdout: "Logged in\n", stderr: "", code: 0 };
+              }
+              throw new Error(`Unexpected args: ${args.join(" ")}`);
+            },
+            { raw: true },
+          ),
         ),
         Effect.ensuring(Effect.sync(() => platform.mockRestore())),
       );
@@ -1674,9 +1725,16 @@ it.layer(NodeServices.layer)("ProviderHealth", (it) => {
           prefix: "saint-codex-shadow-",
         });
         yield* fileSystem.writeFileString(path.join(tmpDir, "auth.json"), "{}");
-        yield* Effect.sync(() =>
-          symlinkSync(path.join(tmpDir, "auth.json"), path.join(shadowHome, "auth.json")),
-        );
+        yield* Effect.sync(() => {
+          try {
+            symlinkSync(path.join(tmpDir, "auth.json"), path.join(shadowHome, "auth.json"));
+          } catch (error) {
+            if (process.platform !== "win32" || (error as NodeJS.ErrnoException).code !== "EPERM") {
+              throw error;
+            }
+            symlinkSync(tmpDir, path.join(shadowHome, "auth.json"), "junction");
+          }
+        });
 
         const status = yield* makeCheckCodexProviderStatus("codex", tmpDir, shadowHome, "work");
         assert.strictEqual(status.status, "error");
@@ -2155,12 +2213,13 @@ it.layer(NodeServices.layer)("ProviderHealth", (it) => {
           const status = yield* makeCheckClaudeProviderStatus(undefined, "claude", homeDir).pipe(
             Effect.provide(
               mockSpawnerLayer((args, command, env) => {
-                assert.strictEqual(command, "claude");
+                const unwrapped = unwrapWindowsBatchCommand(command, args);
+                assert.strictEqual(matchesCommandStem(unwrapped.command, "claude"), true);
                 assert.strictEqual(env?.ANTHROPIC_API_KEY, undefined);
                 assert.strictEqual(env?.ANTHROPIC_AUTH_TOKEN, undefined);
                 assert.strictEqual(env?.CLAUDE_CODE_OAUTH_TOKEN, undefined);
 
-                const joined = args.join(" ");
+                const joined = unwrapped.args.join(" ");
                 if (joined === "--version") return { stdout: "1.0.0\n", stderr: "", code: 0 };
                 if (joined === "auth status")
                   return {
@@ -2186,7 +2245,7 @@ it.layer(NodeServices.layer)("ProviderHealth", (it) => {
         "/tmp/saint-test-home",
       );
 
-      assert.strictEqual(env.HOME, "/tmp/saint-test-home/.claude-work");
+      assert.strictEqual(env.HOME, join("/tmp/saint-test-home", ".claude-work"));
       assert.strictEqual(env.PROVIDER_TEST_INSTANCE, "claude-work");
     });
 
@@ -2614,8 +2673,8 @@ it.layer(NodeServices.layer)("ProviderHealth", (it) => {
         assert.strictEqual(status.authStatus, "unknown");
       }).pipe(
         Effect.provide(
-          mockSpawnerLayer((args) => {
-            const joined = args.join(" ");
+          mockSpawnerLayer((args, command) => {
+            const joined = unwrapWindowsBatchCommand(command, args).args.join(" ");
             if (joined === "--version") return { stdout: "opencode 1.3.17\n", stderr: "", code: 0 };
             throw new Error(`Unexpected args: ${joined}`);
           }),
@@ -2748,8 +2807,9 @@ it.layer(NodeServices.layer)("ProviderHealth", (it) => {
       }).pipe(
         Effect.provide(
           mockSpawnerLayer((args, command) => {
-            assert.strictEqual(command, "pi");
-            const joined = args.join(" ");
+            const unwrapped = unwrapWindowsBatchCommand(command, args);
+            assert.strictEqual(matchesCommandStem(unwrapped.command, "pi"), true);
+            const joined = unwrapped.args.join(" ");
             if (joined === "--version") return { stdout: "pi 0.74.0\n", stderr: "", code: 0 };
             throw new Error(`Unexpected args: ${joined}`);
           }),
@@ -3109,15 +3169,20 @@ it.layer(NodeServices.layer)("ProviderHealth", (it) => {
       const isolationRoot = mkdtempSync(join(OS.tmpdir(), "saint-omp-health-"));
       const binaryDir = join(isolationRoot, "bin");
       mkdirSync(binaryDir, { recursive: true });
-      const binaryPath = join(binaryDir, "omp");
-      writeFileSync(binaryPath, "#!/bin/sh\n");
+      const isWin = process.platform === "win32";
+      const binaryPath = join(binaryDir, isWin ? "omp.CMD" : "omp");
+      writeFileSync(binaryPath, isWin ? "@echo off\r\n" : "#!/bin/sh\n");
       chmodSync(binaryPath, 0o755);
       return Effect.gen(function* () {
         try {
           const status = yield* checkOmpProviderStatus(
             "/tmp/omp-agent",
             undefined,
-            { PATH: binaryDir, PROVIDER_TEST_INSTANCE: "omp-work" },
+            {
+              PATH: binaryDir,
+              ...(isWin ? { PATHEXT: ".CMD;.EXE" } : {}),
+              PROVIDER_TEST_INSTANCE: "omp-work",
+            },
             "omp_work",
             { homeDir: OS.homedir(), isolationRootDir: isolationRoot },
           );
@@ -3130,10 +3195,11 @@ it.layer(NodeServices.layer)("ProviderHealth", (it) => {
       }).pipe(
         Effect.provide(
           mockSpawnerLayer((args, command, env) => {
-            assert.strictEqual(command, binaryPath);
+            const unwrapped = unwrapWindowsBatchCommand(command, args);
+            assert.strictEqual(unwrapped.command, binaryPath);
             assertProviderInstanceEnv(env, "PATH", binaryDir);
             assertProviderInstanceEnv(env, "PROVIDER_TEST_INSTANCE", "omp-work");
-            const joined = args.join(" ");
+            const joined = unwrapped.args.join(" ");
             if (joined === "--version") return { stdout: "omp 0.5.0\n", stderr: "", code: 0 };
             throw new Error(`Unexpected args: ${joined}`);
           }),

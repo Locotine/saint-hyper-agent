@@ -53,7 +53,10 @@ describe("runFlowGate", () => {
     expect(pass.output).toContain("ok");
 
     const fail = await runFlowGate({
-      gate: { id: "g2", cmd: "echo boom >&2; exit 3" },
+      gate: {
+        id: "g2",
+        cmd: process.platform === "win32" ? "echo boom 1>&2 & exit /b 3" : "echo boom >&2; exit 3",
+      },
       cwd,
       baseline,
     });
@@ -61,7 +64,14 @@ describe("runFlowGate", () => {
     expect(fail.output).toContain("boom");
 
     const slow = await runFlowGate({
-      gate: { id: "g3", cmd: "sleep 5", timeoutMs: 200 },
+      gate: {
+        id: "g3",
+        cmd:
+          process.platform === "win32"
+            ? `${JSON.stringify(process.execPath)} -e "setTimeout(() => {}, 5000)"`
+            : "sleep 5",
+        timeoutMs: 200,
+      },
       cwd,
       baseline,
     });
@@ -91,10 +101,15 @@ describe("runFlowGate", () => {
     vi.stubEnv("SAINT_BROWSER_HOST_CAPABILITY", "browser-secret-cap");
     vi.stubEnv("ANTHROPIC_API_KEY", "sk-ant-secret");
     try {
+      const scriptPath = path.join(cwd, "check-env.cjs");
+      fs.writeFileSync(
+        scriptPath,
+        "process.stdout.write(JSON.stringify({auth:process.env.SAINT_AUTH_TOKEN??null,pty:process.env.SAINT_RUST_PTY_TOKEN??null,browser:process.env.SAINT_BROWSER_HOST_CAPABILITY??null,api:process.env.ANTHROPIC_API_KEY??null}));\n",
+      );
       const result = await runFlowGate({
         gate: {
           id: "g-env",
-          cmd: `${JSON.stringify(process.execPath)} -e 'process.stdout.write(JSON.stringify({auth:process.env.SAINT_AUTH_TOKEN??null,pty:process.env.SAINT_RUST_PTY_TOKEN??null,browser:process.env.SAINT_BROWSER_HOST_CAPABILITY??null,api:process.env.ANTHROPIC_API_KEY??null}))'`,
+          cmd: `${JSON.stringify(process.execPath)} ${JSON.stringify(scriptPath)}`,
         },
         cwd,
         baseline,

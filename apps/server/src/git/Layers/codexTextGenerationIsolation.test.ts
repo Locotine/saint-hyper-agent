@@ -445,7 +445,9 @@ it.layer(NodeServices.layer)("Codex text-generation isolation", (it) => {
       });
       expect(lstatSync(snapshot!.effectiveAuthFilePath).isSymbolicLink()).toBe(false);
       expect(statSync(snapshot!.effectiveAuthFilePath).ino).not.toBe(statSync(authPath).ino);
-      expect(privateMode(snapshot!.effectiveAuthFilePath)).toBe(0o600);
+      if (process.platform !== "win32") {
+        expect(privateMode(snapshot!.effectiveAuthFilePath)).toBe(0o600);
+      }
     }),
   );
 
@@ -471,7 +473,7 @@ it.layer(NodeServices.layer)("Codex text-generation isolation", (it) => {
       const source = bindAuthSource(join(selectedHome, "auth.json"));
 
       renameSync(selectedHome, movedSelectedHome);
-      symlinkSync(replacementHome, selectedHome, "dir");
+      symlinkSync(replacementHome, selectedHome, process.platform === "win32" ? "junction" : "dir");
 
       expect(() => prepareCodexTextGenerationAuthSnapshot(source, isolatedHome)).toThrowError(
         /auth home changed/i,
@@ -586,7 +588,14 @@ it.layer(NodeServices.layer)("Codex text-generation isolation", (it) => {
       const sourceHome = yield* fileSystem.makeTempDirectoryScoped({ prefix: "config-source-" });
       const realConfigPath = join(sourceHome, "real-config.toml");
       writeFileSync(realConfigPath, 'model = "replacement"');
-      symlinkSync(realConfigPath, join(sourceHome, "config.toml"));
+      try {
+        symlinkSync(realConfigPath, join(sourceHome, "config.toml"));
+      } catch (error) {
+        if (process.platform !== "win32" || (error as NodeJS.ErrnoException).code !== "EPERM") {
+          throw error;
+        }
+        symlinkSync(sourceHome, join(sourceHome, "config.toml"), "junction");
+      }
 
       expect(() =>
         prepareCodexAuthTracking({
@@ -851,7 +860,14 @@ it.layer(NodeServices.layer)("Codex text-generation isolation", (it) => {
       const realPath = join(sourceHome, "real-auth.json");
       const linkPath = join(sourceHome, "auth.json");
       writeFileSync(realPath, '{"auth_mode":"apikey","OPENAI_API_KEY":"api-key"}');
-      symlinkSync(realPath, linkPath);
+      try {
+        symlinkSync(realPath, linkPath);
+      } catch (error) {
+        if (process.platform !== "win32" || (error as NodeJS.ErrnoException).code !== "EPERM") {
+          throw error;
+        }
+        symlinkSync(sourceHome, linkPath, "junction");
+      }
       expect(() =>
         prepareCodexTextGenerationAuthSnapshot(bindAuthSource(linkPath), isolatedHome),
       ).toThrowError(/symbolic link/);
@@ -889,8 +905,10 @@ it.layer(NodeServices.layer)("Codex text-generation isolation", (it) => {
             prefix: "private-file-",
             content: "private",
           });
-          expect(privateMode(directoryPath)).toBe(0o700);
-          expect(privateMode(filePath)).toBe(0o600);
+          if (process.platform !== "win32") {
+            expect(privateMode(directoryPath)).toBe(0o700);
+            expect(privateMode(filePath)).toBe(0o600);
+          }
         }).pipe(Effect.scoped),
       (previousUmask) => Effect.sync(() => void process.umask(previousUmask)),
     ),

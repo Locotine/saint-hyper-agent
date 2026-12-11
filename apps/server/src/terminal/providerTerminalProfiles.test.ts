@@ -29,7 +29,17 @@ function fixture() {
 }
 
 function installCli(binDir: string, name: string): void {
+  if (process.platform === "win32") {
+    writeFileSync(path.join(binDir, `${name}.CMD`), "@echo off\r\n");
+    return;
+  }
   writeFileSync(path.join(binDir, name), "#!/bin/sh\n", { mode: 0o755 });
+}
+
+function makeBaseEnv(binDir: string, homeDir: string): NodeJS.ProcessEnv {
+  return process.platform === "win32"
+    ? { PATH: binDir, PATHEXT: ".CMD;.EXE", HOME: homeDir, USERPROFILE: homeDir }
+    : { PATH: binDir, HOME: homeDir };
 }
 
 describe("deriveManagedTerminalProfiles", () => {
@@ -52,7 +62,7 @@ describe("deriveManagedTerminalProfiles", () => {
 
     const profiles = await deriveManagedTerminalProfiles({
       settings,
-      baseEnv: { PATH: binDir, HOME: homeDir },
+      baseEnv: makeBaseEnv(binDir, homeDir),
       homeDir,
       stateDir,
     });
@@ -77,7 +87,7 @@ describe("deriveManagedTerminalProfiles", () => {
 
     const profiles = await deriveManagedTerminalProfiles({
       settings,
-      baseEnv: { PATH: binDir, HOME: homeDir },
+      baseEnv: makeBaseEnv(binDir, homeDir),
       homeDir,
       stateDir,
     });
@@ -98,7 +108,7 @@ describe("deriveManagedTerminalProfiles", () => {
 
       const profiles = await deriveManagedTerminalProfiles({
         settings: DEFAULT_SERVER_SETTINGS,
-        baseEnv: { PATH: binDir, HOME: homeDir },
+        baseEnv: makeBaseEnv(binDir, homeDir),
         homeDir,
         stateDir,
       });
@@ -124,7 +134,7 @@ describe("deriveManagedTerminalProfiles", () => {
 
     const profiles = await deriveManagedTerminalProfiles({
       settings,
-      baseEnv: { PATH: binDir, HOME: homeDir },
+      baseEnv: makeBaseEnv(binDir, homeDir),
       homeDir,
       stateDir,
     });
@@ -147,7 +157,7 @@ describe("deriveManagedTerminalProfiles", () => {
 
     const profiles = await deriveManagedTerminalProfiles({
       settings,
-      baseEnv: { PATH: binDir, HOME: homeDir },
+      baseEnv: makeBaseEnv(binDir, homeDir),
       homeDir,
       stateDir,
     });

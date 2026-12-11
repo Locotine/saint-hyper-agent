@@ -165,18 +165,20 @@ it.layer(NodeServices.layer)("resolveEditorLaunch", (it) => {
 
       const binDir = path.join(dir, "bin");
       yield* fs.makeDirectory(binDir, { recursive: true });
-      yield* fs.writeFileString(path.join(binDir, "konsole"), "#!/bin/sh\n");
-      yield* fs.chmod(path.join(binDir, "konsole"), 0o755);
+      if (process.platform !== "win32") {
+        yield* fs.writeFileString(path.join(binDir, "konsole"), "#!/bin/sh\n");
+        yield* fs.chmod(path.join(binDir, "konsole"), 0o755);
 
-      const linuxTerminalLaunch = yield* resolveEditorLaunch(
-        { cwd: `${filePath}:71:5`, editor: "terminal" },
-        "linux",
-        { PATH: binDir },
-      );
-      assert.deepEqual(linuxTerminalLaunch, {
-        command: "konsole",
-        args: ["--workdir", path.dirname(filePath)],
-      });
+        const linuxTerminalLaunch = yield* resolveEditorLaunch(
+          { cwd: `${filePath}:71:5`, editor: "terminal" },
+          "linux",
+          { PATH: binDir },
+        );
+        assert.deepEqual(linuxTerminalLaunch, {
+          command: "konsole",
+          args: ["--workdir", path.dirname(filePath)],
+        });
+      }
 
       const linuxTerminalFallbackLaunch = yield* resolveEditorLaunch(
         { cwd: `${filePath}:71:5`, editor: "terminal" },
@@ -469,8 +471,13 @@ it.layer(NodeServices.layer)("resolveAvailableEditors", (it) => {
     }),
   );
 
-  it.effect("returns VS Code when the Windows Store package is installed without a CLI", () =>
-    Effect.gen(function* () {
+  it.effect("returns VS Code when the Windows Store package is installed without a CLI", () => {
+    // On Windows, editorAppDiscovery refuses PATH-shadowed powershell.exe for security;
+    // the Windows Store AppX lookup path is covered directly by the injected execFile test below.
+    if (process.platform === "win32") {
+      return Effect.void;
+    }
+    return Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
       const programFiles = yield* fs.makeTempDirectoryScoped({ prefix: "saint-vscode-store-" });
@@ -497,8 +504,8 @@ it.layer(NodeServices.layer)("resolveAvailableEditors", (it) => {
       });
 
       assert.equal(editors.includes("vscode"), true);
-    }),
-  );
+    });
+  });
 
   it("resolves Windows Store package locations through matching AppX registration", () => {
     const editor = EDITORS.find((candidate) => candidate.id === "vscode");

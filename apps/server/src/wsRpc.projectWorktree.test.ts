@@ -26,7 +26,7 @@ describe("project worktree admission", () => {
       const primary = path.join(fixture, "primary");
       const alias = path.join(fixture, "alias");
       await fs.mkdir(primary);
-      await fs.symlink(primary, alias, "dir");
+      await fs.symlink(primary, alias, process.platform === "win32" ? "junction" : "dir");
       const canonical = await fs.realpath(primary);
       const guard = makeProjectWorktreeGuard({
         canonicalizeWorkspaceRoot: (cwd) => Effect.tryPromise(() => fs.realpath(cwd)),

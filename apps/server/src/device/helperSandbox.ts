@@ -51,9 +51,12 @@ export interface HelperSandboxCommand {
  * returned unchanged and `/Library/Developer` in the profile covers it.
  */
 export function xcodeAppRoot(developerDir: string): string {
-  const marker = `${path.sep}Contents${path.sep}Developer`;
-  const index = developerDir.indexOf(marker);
-  return index === -1 ? developerDir : developerDir.slice(0, index);
+  for (const sep of ["/", "\\"]) {
+    const marker = `${sep}Contents${sep}Developer`;
+    const index = developerDir.indexOf(marker);
+    if (index !== -1) return developerDir.slice(0, index);
+  }
+  return developerDir;
 }
 
 /**

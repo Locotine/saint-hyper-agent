@@ -52,14 +52,15 @@ describe("makeCursorSafeSnapshotLiveStream", () => {
         Stream.take(rows.length + 1),
         Stream.tap(() => Effect.sleep("1 millis")),
         Stream.runCollect,
-        Effect.timeout("4 seconds"),
+        // Windows timer resolution (~15.6ms) makes 1100 1ms sleeps take ~17s.
+        Effect.timeout(process.platform === "win32" ? "30 seconds" : "4 seconds"),
       ),
     );
     expect(items.length).toBe(1101);
     expect(items.slice(1).map((item) => item.kind === "event" && item.event.sequence)).toEqual(
       rows.map((row) => row.sequence),
     );
-  });
+  }, 35_000);
 
   it("does not double charge 600 replay events and 600 distinct live duplicates", async () => {
     const rows = Array.from({ length: 600 }, (_, index) => event(index + 1));
@@ -80,13 +81,13 @@ describe("makeCursorSafeSnapshotLiveStream", () => {
             Stream.take(601),
             Stream.tap(() => Effect.sleep("1 millis")),
             Stream.runCollect,
-            Effect.timeout("3 seconds"),
+            Effect.timeout(process.platform === "win32" ? "20 seconds" : "3 seconds"),
           );
         }),
       ),
     );
     expect(items.length).toBe(601);
-  });
+  }, 25_000);
 
   it("discards live objects covered by the fence before charging their bytes", async () => {
     const items = await Effect.runPromise(

@@ -1,3 +1,4 @@
+import * as NodeFs from "node:fs/promises";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import { Effect, FileSystem, Layer, Option, Path } from "effect";
@@ -204,9 +205,13 @@ it.effect("skips unusable directory entries and uses the one valid template", ()
         recursive: true,
       });
       yield* fileSystem.writeFileString(path.join(templateDirectory, "a-empty.md"), " \n");
-      yield* fileSystem.symlink(
-        path.join(templateDirectory, "missing.md"),
-        path.join(templateDirectory, "c-broken.md"),
+      const linkPath = path.join(templateDirectory, "c-broken.md");
+      yield* Effect.tryPromise(() =>
+        NodeFs.symlink(
+          path.join(templateDirectory, "missing.md"),
+          linkPath,
+          process.platform === "win32" ? "junction" : undefined,
+        ),
       );
       yield* fileSystem.writeFileString(path.join(templateDirectory, "z-valid.md"), "valid");
       yield* commitTemplates(cwd);
@@ -286,9 +291,38 @@ it.effect("rejects a committed template symlink escaping the repository", () =>
       yield* fileSystem.writeFileString(outsideTemplate, "LOCAL_SECRET_SENTINEL");
       const escapedTemplatePath = path.join(cwd, ".github", "pull_request_template.md");
       yield* fileSystem.makeDirectory(path.dirname(escapedTemplatePath), { recursive: true });
-      yield* fileSystem.symlink(outsideTemplate, escapedTemplatePath);
+      const createdOsSymlink = yield* Effect.tryPromise(async () => {
+        try {
+          await NodeFs.symlink(outsideTemplate, escapedTemplatePath);
+          return true;
+        } catch (error) {
+          if (process.platform !== "win32" || (error as NodeJS.ErrnoException).code !== "EPERM") {
+            throw error;
+          }
+          await NodeFs.rm(path.dirname(escapedTemplatePath), { recursive: true, force: true });
+          return false;
+        }
+      });
       yield* writeTemplate(cwd, "pull_request_template.md", "safe template");
-      yield* commitTemplates(cwd);
+      if (createdOsSymlink) {
+        yield* commitTemplates(cwd);
+      } else {
+        // On Windows without file-symlink privilege, stage a real mode-120000
+        // git symlink entry directly in the index so the committed tree matches
+        // POSIX symlink commits.
+        const targetPayloadPath = path.join(outsideDirectory, "symlink-target.txt");
+        yield* fileSystem.writeFileString(targetPayloadPath, outsideTemplate);
+        const hashResult = yield* runGit(cwd, ["hash-object", "-w", targetPayloadPath]);
+        const symlinkObjectId = hashResult.stdout.trim();
+        yield* runGit(cwd, ["add", "-A"]);
+        yield* runGit(cwd, [
+          "update-index",
+          "--add",
+          "--cacheinfo",
+          `120000,${symlinkObjectId},.github/pull_request_template.md`,
+        ]);
+        yield* runGit(cwd, ["commit", "--allow-empty", "-m", "Add pull request templates"]);
+      }
 
       const template = yield* detectTemplate(cwd);
       assert.strictEqual(Option.getOrUndefined(template), "safe template");
@@ -318,7 +352,13 @@ it.effect("reads the committed template when a worktree parent is replaced", () 
 
       const templateDirectory = path.dirname(templatePath);
       yield* fileSystem.rename(templateDirectory, path.join(cwd, ".github-original"));
-      yield* fileSystem.symlink(outsideDirectory, templateDirectory);
+      yield* Effect.tryPromise(() =>
+        NodeFs.symlink(
+          outsideDirectory,
+          templateDirectory,
+          process.platform === "win32" ? "junction" : "dir",
+        ),
+      );
 
       const template = yield* detectTemplate(cwd);
       assert.strictEqual(Option.getOrUndefined(template), "committed template");

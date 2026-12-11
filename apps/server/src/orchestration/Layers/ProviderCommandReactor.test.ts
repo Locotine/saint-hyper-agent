@@ -291,7 +291,7 @@ describe("hasBoundProviderSession", () => {
 
 async function waitFor(
   predicate: () => boolean | Promise<boolean>,
-  timeoutMs = 2000,
+  timeoutMs = process.platform === "win32" ? 10_000 : 2_000,
 ): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   const poll = async (): Promise<void> => {

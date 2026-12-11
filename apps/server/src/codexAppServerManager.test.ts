@@ -1559,12 +1559,14 @@ describe("codex CLI version gate", () => {
     // lines later, which is what keeps it pointed at the binary actually being probed even when
     // that env carries a login-shell PATH the process itself never had.
     const dir = mkdtempSync(path.join(os.tmpdir(), "saint-codex-version-path-"));
+    const binDir = path.join(dir, "bin");
     const homePath = path.join(dir, "codex-home");
+    mkdirSync(binDir, { recursive: true });
     mkdirSync(homePath, { recursive: true });
     vi.stubEnv("SAINT_HOME", path.join(dir, "runtime"));
 
     const isWindows = process.platform === "win32";
-    const binaryPath = path.join(dir, isWindows ? "codex.cmd" : "codex");
+    const binaryPath = path.join(binDir, isWindows ? "codex.cmd" : "codex");
     const writeBinary = (version: string, filler: string) => {
       writeFileSync(
         binaryPath,
@@ -1574,8 +1576,8 @@ describe("codex CLI version gate", () => {
         { mode: 0o755 },
       );
     };
-    // Prepended, so this copy wins over any real codex on the machine.
-    vi.stubEnv("PATH", `${dir}${path.delimiter}${process.env.PATH ?? ""}`);
+    // Prepended outside cwd (Windows PATH lookup intentionally ignores cwd).
+    vi.stubEnv("PATH", `${binDir}${path.delimiter}${process.env.PATH ?? ""}`);
 
     const { assertSupportedCodexCliVersion, reset } = __codexCliVersionGateTesting;
     reset();
@@ -1880,6 +1882,20 @@ describe("buildCodexProcessEnv", () => {
     }
   });
 
+  function expectOverlayEntryLinkedTo(overlayPath: string, sourcePath: string): void {
+    const overlayStat = lstatSync(overlayPath, { bigint: true });
+    if (overlayStat.isSymbolicLink()) {
+      expect(path.resolve(readlinkSync(overlayPath))).toBe(path.resolve(sourcePath));
+      return;
+    }
+    const sourceStat = lstatSync(sourcePath, { bigint: true });
+    expect(overlayStat.isFile()).toBe(true);
+    expect(sourceStat.isFile()).toBe(true);
+    expect(overlayStat.nlink).toBeGreaterThanOrEqual(2n);
+    expect(overlayStat.dev).toBe(sourceStat.dev);
+    expect(overlayStat.ino).toBe(sourceStat.ino);
+  }
+
   it("keeps Codex SQLite state out of Saint's Codex home overlay", async () => {
     const tempDir = mkdtempSync(path.join(os.tmpdir(), "saint-codex-env-"));
     const runtimeHome = mkdtempSync(path.join(os.tmpdir(), "saint-runtime-home-"));
@@ -1909,7 +1925,14 @@ describe("buildCodexProcessEnv", () => {
       // including a WAL sidecar whose source Codex has since checkpointed away.
       const legacyLinks = ["state_5.sqlite", "thread_history_1.sqlite-wal"];
       for (const entry of legacyLinks) {
-        symlinkSync(path.join(tempDir, entry), path.join(overlayHome, entry), "file");
+        try {
+          symlinkSync(path.join(tempDir, entry), path.join(overlayHome, entry), "file");
+        } catch (error) {
+          if (process.platform !== "win32" || (error as NodeJS.ErrnoException).code !== "EPERM") {
+            throw error;
+          }
+          symlinkSync(tempDir, path.join(overlayHome, entry), "junction");
+        }
       }
       const staleOverlayDbPath = path.join(overlayHome, "memories_1.sqlite");
       writeFileSync(staleOverlayDbPath, "stale-overlay-db", "utf8");
@@ -1930,8 +1953,7 @@ describe("buildCodexProcessEnv", () => {
       expect(lstatSync(staleOverlayDbPath).isSymbolicLink()).toBe(false);
       expect(readFileSync(staleOverlayDbPath, "utf8")).toBe("stale-overlay-db");
       const overlayHistoryPath = path.join(overlayHome, "history.jsonl");
-      expect(lstatSync(overlayHistoryPath).isSymbolicLink()).toBe(true);
-      expect(readlinkSync(overlayHistoryPath)).toBe(path.join(tempDir, "history.jsonl"));
+      expectOverlayEntryLinkedTo(overlayHistoryPath, path.join(tempDir, "history.jsonl"));
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
       rmSync(runtimeHome, { recursive: true, force: true });
@@ -1958,8 +1980,7 @@ describe("buildCodexProcessEnv", () => {
       });
 
       expect(env.CODEX_HOME).toBe(overlayHome);
-      expect(lstatSync(overlayAuthPath).isSymbolicLink()).toBe(true);
-      expect(readlinkSync(overlayAuthPath)).toBe(sourceAuthPath);
+      expectOverlayEntryLinkedTo(overlayAuthPath, sourceAuthPath);
       expect(readFileSync(overlayAuthPath, "utf8")).toContain("fresh");
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
@@ -1998,11 +2019,13 @@ describe("buildCodexProcessEnv", () => {
         'model = "gpt-5.5"',
       );
       expect(lstatSync(path.join(codexHome, "sessions")).isSymbolicLink()).toBe(true);
-      expect(readlinkSync(path.join(codexHome, "sessions"))).toBe(sharedSessionsDir);
-      expect(readlinkSync(path.join(codexHome, "auth.json"))).toBe(
+      expectOverlayEntryLinkedTo(path.join(codexHome, "sessions"), sharedSessionsDir);
+      expectOverlayEntryLinkedTo(
+        path.join(codexHome, "auth.json"),
         path.join(shadowHome, "auth.json"),
       );
-      expect(readlinkSync(path.join(codexHome, "models_cache.json"))).toBe(
+      expectOverlayEntryLinkedTo(
+        path.join(codexHome, "models_cache.json"),
         path.join(shadowHome, "models_cache.json"),
       );
       expect(readFileSync(path.join(codexHome, "auth.json"), "utf8")).toContain("shadow");
@@ -2036,11 +2059,13 @@ describe("buildCodexProcessEnv", () => {
       }
       expect(codexHome).toContain(path.join("codex-home-overlay", "accounts"));
       expect(lstatSync(path.join(codexHome, "sessions")).isSymbolicLink()).toBe(true);
-      expect(readlinkSync(path.join(codexHome, "sessions"))).toBe(accountSessionsDir);
-      expect(readlinkSync(path.join(codexHome, "auth.json"))).toBe(
+      expectOverlayEntryLinkedTo(path.join(codexHome, "sessions"), accountSessionsDir);
+      expectOverlayEntryLinkedTo(
+        path.join(codexHome, "auth.json"),
         path.join(accountHome, "auth.json"),
       );
-      expect(readlinkSync(path.join(codexHome, "models_cache.json"))).toBe(
+      expectOverlayEntryLinkedTo(
+        path.join(codexHome, "models_cache.json"),
         path.join(accountHome, "models_cache.json"),
       );
       expect(readFileSync(path.join(codexHome, "auth.json"), "utf8")).toContain("account");

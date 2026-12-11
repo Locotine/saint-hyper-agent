@@ -1,3 +1,4 @@
+import { link as fsLink } from "node:fs/promises";
 import {
   copyFileSync,
   existsSync,
@@ -17,6 +18,20 @@ import path from "node:path";
 import { parse as parseToml } from "smol-toml";
 
 import { describe, expect, it, vi } from "vitest";
+
+function expectOverlayFileLinkedTo(overlayPath: string, sourcePath: string): void {
+  const overlayStat = lstatSync(overlayPath, { bigint: true });
+  if (overlayStat.isSymbolicLink()) {
+    expect(path.resolve(readlinkSync(overlayPath))).toBe(path.resolve(sourcePath));
+    return;
+  }
+  const sourceStat = lstatSync(sourcePath, { bigint: true });
+  expect(overlayStat.isFile()).toBe(true);
+  expect(sourceStat.isFile()).toBe(true);
+  expect(overlayStat.nlink).toBeGreaterThanOrEqual(2n);
+  expect(overlayStat.dev).toBe(sourceStat.dev);
+  expect(overlayStat.ino).toBe(sourceStat.ino);
+}
 
 import {
   buildCodexAppServerArgs,
@@ -413,7 +428,12 @@ describe("buildCodexProcessEnv", () => {
   });
 
   it("pins app-server continuation and credential-store config at CLI precedence", async () => {
-    const codexHome = mkdtempSync(path.join(os.tmpdir(), 'saint-codex-home-"quoted"-'));
+    const codexHome = mkdtempSync(
+      path.join(
+        os.tmpdir(),
+        process.platform === "win32" ? "saint-codex-home-'quoted'-" : 'saint-codex-home-"quoted"-',
+      ),
+    );
     const runtimeHome = mkdtempSync(path.join(os.tmpdir(), "saint-runtime-home-"));
     writeFileSync(path.join(codexHome, "config.toml"), "", "utf8");
 
@@ -1036,8 +1056,9 @@ describe("buildCodexProcessEnv account overlays", () => {
       expect(
         readFileSync(path.join(workEnv.CODEX_HOME!, "sessions", "thread-personal.jsonl"), "utf8"),
       ).toBe("personal");
-      expect(path.resolve(readlinkSync(path.join(workEnv.CODEX_HOME!, "auth.json")))).toBe(
-        path.resolve(path.join(fixture.shadowHomePath, "auth.json")),
+      expectOverlayFileLinkedTo(
+        path.join(workEnv.CODEX_HOME!, "auth.json"),
+        path.join(fixture.shadowHomePath, "auth.json"),
       );
     } finally {
       rmSync(fixture.root, { recursive: true, force: true });
@@ -1092,8 +1113,7 @@ describe("buildCodexProcessEnv account overlays", () => {
       expect(env.CODEX_HOME).toBeTruthy();
       expect(path.resolve(env.CODEX_HOME!)).not.toBe(path.resolve(fixture.homePath));
       const overlayAuthPath = path.join(env.CODEX_HOME!, "auth.json");
-      expect(lstatSync(overlayAuthPath).isSymbolicLink()).toBe(true);
-      expect(path.resolve(readlinkSync(overlayAuthPath))).toBe(path.resolve(shadowAuthPath));
+      expectOverlayFileLinkedTo(overlayAuthPath, shadowAuthPath);
     } finally {
       rmSync(fixture.root, { recursive: true, force: true });
     }
@@ -1115,7 +1135,18 @@ describe("buildCodexProcessEnv account overlays", () => {
       throw new Error("Expected Codex overlay home path.");
     }
     unlinkSync(path.join(overlayHomePath, "auth.json"));
-    chmodSync(overlayHomePath, 0o500);
+    const failingLinker: CodexOverlayEntryLinker | undefined =
+      process.platform === "win32"
+        ? {
+            symlink: async () => {
+              throw Object.assign(new Error("EACCES: permission denied"), { code: "EACCES" });
+            },
+            copyFile: async () => {
+              throw Object.assign(new Error("EACCES: permission denied"), { code: "EACCES" });
+            },
+          }
+        : undefined;
+    if (process.platform !== "win32") chmodSync(overlayHomePath, 0o500);
     try {
       await expect(
         buildCodexProcessEnv({
@@ -1124,10 +1155,11 @@ describe("buildCodexProcessEnv account overlays", () => {
           shadowHomePath: fixture.shadowHomePath,
           accountId: "work",
           platform: "win32",
+          ...(failingLinker ? { overlayEntryLinker: failingLinker } : {}),
         }),
       ).rejects.toThrow(/EACCES|EPERM/);
     } finally {
-      chmodSync(overlayHomePath, 0o700);
+      if (process.platform !== "win32") chmodSync(overlayHomePath, 0o700);
       rmSync(fixture.root, { recursive: true, force: true });
     }
   });
@@ -1154,10 +1186,18 @@ describe("buildCodexProcessEnv account overlays", () => {
     "rejects shadow-home %s state that is itself a symlink",
     async (entryName) => {
       const fixture = makeAccountFixture();
-      symlinkSync(
-        path.join(fixture.homePath, "auth.json"),
-        path.join(fixture.shadowHomePath, entryName),
-      );
+      try {
+        symlinkSync(
+          path.join(fixture.homePath, "auth.json"),
+          path.join(fixture.shadowHomePath, entryName),
+        );
+      } catch (error) {
+        if (process.platform !== "win32" || (error as NodeJS.ErrnoException).code !== "EPERM") {
+          throw error;
+        }
+        // Windows without file-symlink privilege still detects junction symlinks via lstat.
+        symlinkSync(fixture.homePath, path.join(fixture.shadowHomePath, entryName), "junction");
+      }
 
       try {
         await expect(
@@ -1179,7 +1219,11 @@ describe("buildCodexProcessEnv account overlays", () => {
     const fixture = makeAccountFixture();
     const aliasedShadowHome = path.join(path.dirname(fixture.shadowHomePath), "codex-shadow-alias");
     rmSync(fixture.shadowHomePath, { recursive: true, force: true });
-    symlinkSync(fixture.homePath, aliasedShadowHome);
+    symlinkSync(
+      fixture.homePath,
+      aliasedShadowHome,
+      process.platform === "win32" ? "junction" : "dir",
+    );
 
     try {
       await expect(
@@ -1199,7 +1243,7 @@ describe("buildCodexProcessEnv account overlays", () => {
   it("rejects a shadow home reached through a parent symlink that aliases CODEX_HOME", async () => {
     const fixture = makeAccountFixture();
     const aliasedParent = path.join(fixture.root, "aliased-parent");
-    symlinkSync(fixture.root, aliasedParent);
+    symlinkSync(fixture.root, aliasedParent, process.platform === "win32" ? "junction" : "dir");
 
     try {
       await expect(
@@ -1309,10 +1353,7 @@ describe("buildCodexProcessEnv account overlays", () => {
       expect(overlayHomePath).toBeTruthy();
       for (const entry of ["auth.json", "models_cache.json"]) {
         const overlayPrivateStatePath = path.join(overlayHomePath!, entry);
-        expect(lstatSync(overlayPrivateStatePath).isSymbolicLink()).toBe(true);
-        expect(path.resolve(readlinkSync(overlayPrivateStatePath))).toBe(
-          path.resolve(path.join(fixture.homePath, entry)),
-        );
+        expectOverlayFileLinkedTo(overlayPrivateStatePath, path.join(fixture.homePath, entry));
       }
     } finally {
       rmSync(fixture.root, { recursive: true, force: true });
@@ -1343,6 +1384,7 @@ describe("buildCodexProcessEnv account overlays", () => {
         }
         symlinkSync(sourcePath, targetPath, type);
       }),
+      link: fsLink,
       copyFile: vi.fn(async (sourcePath, targetPath) => {
         copyFileSync(sourcePath, targetPath);
         if (path.basename(String(targetPath)) === "auth.json") {
@@ -1391,6 +1433,7 @@ describe("buildCodexProcessEnv account overlays", () => {
         }
         symlinkSync(sourcePath, targetPath, type);
       }),
+      link: fsLink,
       copyFile: vi.fn(async (sourcePath, targetPath) => {
         if (path.basename(String(targetPath)) !== "auth.json") {
           copyFileSync(sourcePath, targetPath);
@@ -1432,7 +1475,14 @@ describe("buildCodexProcessEnv account overlays", () => {
       expect(overlayHomePath).toBeTruthy();
       // Simulate legacy overlay state that symlinked shared private files in.
       for (const entry of ["auth.json", "models_cache.json"]) {
-        symlinkSync(path.join(fixture.homePath, entry), path.join(overlayHomePath!, entry));
+        try {
+          symlinkSync(path.join(fixture.homePath, entry), path.join(overlayHomePath!, entry));
+        } catch (error) {
+          if (process.platform !== "win32" || (error as NodeJS.ErrnoException).code !== "EPERM") {
+            throw error;
+          }
+          symlinkSync(fixture.homePath, path.join(overlayHomePath!, entry), "junction");
+        }
       }
 
       const secondEnv = await buildCodexProcessEnv({

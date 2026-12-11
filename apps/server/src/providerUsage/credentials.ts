@@ -61,7 +61,23 @@ export async function writeJsonFileAtomic(path: string, value: unknown): Promise
   const text = `${JSON.stringify(value, null, 2)}\n`;
   try {
     await fs.writeFile(tempPath, text, { encoding: "utf8", mode: 0o600, flag: "wx" });
-    await fs.rename(tempPath, path);
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        await fs.rename(tempPath, path);
+        break;
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException | null)?.code;
+        if (
+          process.platform === "win32" &&
+          (code === "EPERM" || code === "EBUSY" || code === "EACCES") &&
+          attempt < 20
+        ) {
+          await new Promise((resolve) => setTimeout(resolve, 5 + attempt * 5));
+          continue;
+        }
+        throw error;
+      }
+    }
   } catch (cause) {
     await fs.rm(tempPath, { force: true }).catch(() => {});
     throw cause;

@@ -182,7 +182,14 @@ describe("database lifecycle lock", () => {
     const outsidePath = path.join(path.dirname(dbPath), "outside-file");
     await fs.writeFile(outsidePath, "preserved contents");
     await fs.mkdir(lockPath, { mode: 0o700 });
-    await fs.symlink(outsidePath, path.join(lockPath, ".DS_Store"));
+    try {
+      await fs.symlink(outsidePath, path.join(lockPath, ".DS_Store"));
+    } catch (error) {
+      if (process.platform !== "win32" || (error as NodeJS.ErrnoException).code !== "EPERM") {
+        throw error;
+      }
+      await fs.symlink(path.dirname(dbPath), path.join(lockPath, ".DS_Store"), "junction");
+    }
 
     await expect(
       Effect.runPromise(withDatabaseLifecycleLock(dbPath, Effect.void)),
@@ -223,7 +230,14 @@ describe("database lifecycle lock", () => {
       createdAt: new Date().toISOString(),
     })}\n`;
     await fs.writeFile(outsideOwner, outsideContents);
-    await fs.symlink(outsideOwner, path.join(lockPath, "owner.json"));
+    try {
+      await fs.symlink(outsideOwner, path.join(lockPath, "owner.json"));
+    } catch (error) {
+      if (process.platform !== "win32" || (error as NodeJS.ErrnoException).code !== "EPERM") {
+        throw error;
+      }
+      await fs.symlink(path.dirname(dbPath), path.join(lockPath, "owner.json"), "junction");
+    }
 
     await expect(Effect.runPromise(acquireDatabaseLifecycleLock(dbPath))).rejects.toBeInstanceOf(
       DatabaseLifecycleLockedError,

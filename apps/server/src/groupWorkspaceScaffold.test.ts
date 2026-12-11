@@ -123,7 +123,14 @@ describe("cleanupGroupWorkspaceRoot", () => {
     await fs.writeFile(secretPath, "do not touch");
     const workspaceRoot = path.join(groupsRoot, "alpha");
     await writeInstructions(workspaceRoot);
-    await fs.symlink(secretPath, path.join(workspaceRoot, "link-to-secret"));
+    try {
+      await fs.symlink(secretPath, path.join(workspaceRoot, "link-to-secret"));
+    } catch (error) {
+      if (process.platform !== "win32" || (error as NodeJS.ErrnoException).code !== "EPERM") {
+        throw error;
+      }
+      await fs.symlink(outside, path.join(workspaceRoot, "link-to-secret"), "junction");
+    }
 
     const result = await Effect.runPromise(
       cleanupGroupWorkspaceRoot({ workspaceRoot, groupsWorkspaceRoot: groupsRoot }),
@@ -138,7 +145,7 @@ describe("cleanupGroupWorkspaceRoot", () => {
     const groupsRoot = await makeTempDir();
     const target = await makeTempDir("saint-target-");
     const workspaceRoot = path.join(groupsRoot, "alpha");
-    await fs.symlink(target, workspaceRoot);
+    await fs.symlink(target, workspaceRoot, process.platform === "win32" ? "junction" : "dir");
 
     const result = await Effect.runPromise(
       cleanupGroupWorkspaceRoot({ workspaceRoot, groupsWorkspaceRoot: groupsRoot }),

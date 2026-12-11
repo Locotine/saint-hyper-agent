@@ -43,7 +43,8 @@ describe("ensureIsolatedScratchWorkspace", () => {
     const root = resolveScratchWorkspacesRoot();
     const workspace = ensureIsolatedScratchWorkspace(ThreadId.makeUnsafe("default-root"));
     try {
-      expect(path.relative(process.cwd(), root).startsWith("..")).toBe(true);
+      const relativeToCwd = path.relative(process.cwd(), root);
+      expect(path.isAbsolute(relativeToCwd) || relativeToCwd.startsWith("..")).toBe(true);
       expect(path.relative(homedir(), root).startsWith("..")).toBe(false);
       expect(path.dirname(root)).toMatch(/\.saint-[a-f0-9]{16}$/);
       expect(workspace.startsWith(`${root}${path.sep}`)).toBe(true);

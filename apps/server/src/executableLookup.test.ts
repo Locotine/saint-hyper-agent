@@ -143,7 +143,7 @@ describe("executableCandidates", () => {
 });
 
 describe("isExecutableFile", () => {
-  it("requires the executable bit off Windows", () => {
+  it.skipIf(process.platform === "win32")("requires the executable bit off Windows", () => {
     const runnable = path.join(dir, "runnable");
     const plain = path.join(dir, "plain");
     writeFileSync(runnable, "#!/bin/sh\n", { mode: 0o755 });
@@ -171,21 +171,29 @@ describe("resolveExecutable", () => {
   it("returns the first PATH hit", () => {
     const second = mkdtempSync(path.join(os.tmpdir(), "saint-exec-lookup-2-"));
     try {
-      writeFileSync(path.join(second, "codex"), "#!/bin/sh\n", { mode: 0o755 });
+      const isWin = process.platform === "win32";
+      const fileName = isWin ? "codex.CMD" : "codex";
+      const content = isWin ? "@echo off\r\n" : "#!/bin/sh\n";
+      const platform: NodeJS.Platform = isWin ? "win32" : "darwin";
+      const env = {
+        PATH: `${dir}${path.delimiter}${second}`,
+        ...(isWin ? { PATHEXT: WINDOWS_PATHEXT } : {}),
+      };
+      writeFileSync(path.join(second, fileName), content, { mode: 0o755 });
       expect(
         resolveExecutable("codex", {
-          platform: "darwin",
-          env: { PATH: `${dir}:${second}` },
+          platform,
+          env,
         }),
-      ).toBe(path.join(second, "codex"));
+      ).toBe(path.join(second, fileName));
 
-      writeFileSync(path.join(dir, "codex"), "#!/bin/sh\n", { mode: 0o755 });
+      writeFileSync(path.join(dir, fileName), content, { mode: 0o755 });
       expect(
         resolveExecutable("codex", {
-          platform: "darwin",
-          env: { PATH: `${dir}:${second}` },
+          platform,
+          env,
         }),
-      ).toBe(path.join(dir, "codex"));
+      ).toBe(path.join(dir, fileName));
     } finally {
       rmSync(second, { recursive: true, force: true });
     }

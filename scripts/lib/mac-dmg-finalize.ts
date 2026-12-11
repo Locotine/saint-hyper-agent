@@ -6,7 +6,7 @@
 import { notarizeMacPayload, recordStapledPayload, runMacCommand } from "./mac-notarization.ts";
 import { existsSync, mkdtempSync, readdirSync, rmSync, statSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, posix } from "node:path";
 
 export interface MacDmgNotaryCredentials {
   readonly appleApiKey: string | undefined;
@@ -44,7 +44,7 @@ export function buildUnsignedMacDmgCommands(
   return [
     {
       command: "ditto",
-      args: [appBundlePath, join(imageRoot, `${productName}.app`)],
+      args: [appBundlePath, posix.join(imageRoot, `${productName}.app`)],
     },
     {
       command: "hdiutil",

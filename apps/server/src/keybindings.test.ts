@@ -316,7 +316,7 @@ it.layer(NodeServices.layer)("keybindings", (it) => {
         ...fs,
         exists: (target: string) =>
           Effect.gen(function* () {
-            if (!target.endsWith("/keybindings.json")) return yield* fs.exists(target);
+            if (!/[/\\]keybindings\.json$/.test(target)) return yield* fs.exists(target);
             reads += 1;
             if (reads === 1) {
               yield* Deferred.succeed(entered, undefined);
@@ -356,7 +356,7 @@ it.layer(NodeServices.layer)("keybindings", (it) => {
         ...fs,
         exists: (target: string) =>
           Effect.gen(function* () {
-            if (!target.endsWith("/keybindings.json")) return yield* fs.exists(target);
+            if (!/[/\\]keybindings\.json$/.test(target)) return yield* fs.exists(target);
             reads += 1;
             if (reads === 1) {
               yield* Deferred.succeed(entered, undefined);
@@ -1298,8 +1298,10 @@ it.layer(NodeServices.layer)("keybindings", (it) => {
     }).pipe(Effect.provide(makeKeybindingsLayer())),
   );
 
-  it.effect("fails when config directory is not writable", () =>
-    Effect.gen(function* () {
+  it.effect("fails when config directory is not writable", () => {
+    // Windows NTFS ignores POSIX chmod(dir, 0o500).
+    if (process.platform === "win32") return Effect.void;
+    return Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const { keybindingsConfigPath } = yield* ServerConfig;
       const { dirname } = yield* Path.Path;
@@ -1322,8 +1324,8 @@ it.layer(NodeServices.layer)("keybindings", (it) => {
       const persisted = yield* readKeybindingsConfig(keybindingsConfigPath);
       const persistedView = persisted.map(({ key, command }) => ({ key, command }));
       assert.deepEqual(persistedView, [{ key: "mod+j", command: "terminal.toggle" }]);
-    }).pipe(Effect.provide(makeKeybindingsLayer())),
-  );
+    }).pipe(Effect.provide(makeKeybindingsLayer()));
+  });
 
   it.effect("caches loaded resolved config across repeated reads", () =>
     Effect.gen(function* () {

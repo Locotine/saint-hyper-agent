@@ -2154,7 +2154,9 @@ it.effect("configure onto the same canonical library root returns promptly", () 
     // variant completing inside the suite timeout is the regression
     // assertion.
     const aliasLink = path.join(serverConfig.stateDir, "library-alias");
-    yield* Effect.promise(() => fs.symlink(defaultRoot, aliasLink, "dir"));
+    yield* Effect.promise(() =>
+      fs.symlink(defaultRoot, aliasLink, process.platform === "win32" ? "junction" : "dir"),
+    );
     let revision = 0;
     for (const libraryPath of [defaultRoot, `${defaultRoot}/`, aliasLink]) {
       revision += 1;
@@ -2941,11 +2943,22 @@ it.effect("libraryAdd copies in-workspace files and rejects escapes", () => {
     // A symlink inside the workspace that points outside it is rejected.
     const outsideFile = path.join(serverConfig.stateDir, "outside.txt");
     yield* Effect.promise(() => fs.writeFile(outsideFile, "secret"));
-    yield* Effect.promise(() => fs.symlink(outsideFile, path.join(memberWorkspace, "escape.txt")));
+    let escapeSourcePath = "escape.txt";
+    yield* Effect.promise(async () => {
+      try {
+        await fs.symlink(outsideFile, path.join(memberWorkspace, "escape.txt"));
+      } catch (error) {
+        if (process.platform !== "win32" || (error as NodeJS.ErrnoException).code !== "EPERM") {
+          throw error;
+        }
+        await fs.symlink(serverConfig.stateDir, path.join(memberWorkspace, "escape"), "junction");
+        escapeSourcePath = "escape/outside.txt";
+      }
+    });
     assert.equal(
       (yield* Effect.exit(
         service.libraryAdd(
-          { requestId: "req-lib-add-3", projectId: groupId, sourcePath: "escape.txt" },
+          { requestId: "req-lib-add-3", projectId: groupId, sourcePath: escapeSourcePath },
           memberPrincipal(),
         ),
       ))._tag,
@@ -4002,7 +4015,16 @@ it.effect("libraryAdd copies directories without symlinks, .git, or node_modules
     );
     const outsideFile = path.join(serverConfig.stateDir, "outside-secret.txt");
     yield* Effect.promise(() => fs.writeFile(outsideFile, "secret"));
-    yield* Effect.promise(() => fs.symlink(outsideFile, path.join(bundle, "escape.txt")));
+    yield* Effect.promise(async () => {
+      try {
+        await fs.symlink(outsideFile, path.join(bundle, "escape.txt"));
+      } catch (error) {
+        if (process.platform !== "win32" || (error as NodeJS.ErrnoException).code !== "EPERM") {
+          throw error;
+        }
+        await fs.symlink(serverConfig.stateDir, path.join(bundle, "escape.txt"), "junction");
+      }
+    });
     harness.threadShells[groupMemberThreadId] = {
       projectId: groupId,
       title: "Group member chat",

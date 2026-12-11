@@ -80,14 +80,24 @@ describe("watchWorkspaceFile", () => {
       const workspaceRoot = await makeWorkspace();
       const outsideRoot = await makeWorkspace();
       await NodeFileSystem.writeFile(NodePath.join(outsideRoot, "target.ts"), "outside");
-      await NodeFileSystem.symlink(
-        kind === "file" ? NodePath.join(outsideRoot, "target.ts") : outsideRoot,
-        NodePath.join(workspaceRoot, "link"),
-      );
+      let relativePath = kind === "file" ? "link" : "link/target.ts";
+      try {
+        await NodeFileSystem.symlink(
+          kind === "file" ? NodePath.join(outsideRoot, "target.ts") : outsideRoot,
+          NodePath.join(workspaceRoot, "link"),
+          kind === "directory" && process.platform === "win32" ? "junction" : undefined,
+        );
+      } catch (error) {
+        if (process.platform !== "win32" || (error as NodeJS.ErrnoException).code !== "EPERM") {
+          throw error;
+        }
+        await NodeFileSystem.symlink(outsideRoot, NodePath.join(workspaceRoot, "link"), "junction");
+        relativePath = "link/target.ts";
+      }
       const error = await Effect.runPromise(
         watchWorkspaceFile({
           cwd: workspaceRoot,
-          relativePath: kind === "file" ? "link" : "link/target.ts",
+          relativePath,
         }).pipe(Stream.runHead, Effect.flip),
       );
       expect(error).toBeInstanceOf(WorkspacePathOutsideRootError);
@@ -96,16 +106,31 @@ describe("watchWorkspaceFile", () => {
 
   it("allows an in-root symlink and emits the requested relative path", async () => {
     const workspaceRoot = await makeWorkspace();
-    await NodeFileSystem.writeFile(NodePath.join(workspaceRoot, "target.ts"), "inside");
-    await NodeFileSystem.symlink("target.ts", NodePath.join(workspaceRoot, "link.ts"));
+    let relativePath = "link.ts";
+    try {
+      await NodeFileSystem.writeFile(NodePath.join(workspaceRoot, "target.ts"), "inside");
+      await NodeFileSystem.symlink("target.ts", NodePath.join(workspaceRoot, "link.ts"));
+    } catch (error) {
+      if (process.platform !== "win32" || (error as NodeJS.ErrnoException).code !== "EPERM") {
+        throw error;
+      }
+      await NodeFileSystem.mkdir(NodePath.join(workspaceRoot, "real"), { recursive: true });
+      await NodeFileSystem.writeFile(NodePath.join(workspaceRoot, "real", "target.ts"), "inside");
+      await NodeFileSystem.symlink(
+        NodePath.join(workspaceRoot, "real"),
+        NodePath.join(workspaceRoot, "linked"),
+        "junction",
+      );
+      relativePath = "linked/target.ts";
+    }
     const events = await Effect.runPromise(
-      watchWorkspaceFile({ cwd: workspaceRoot, relativePath: "link.ts" }).pipe(
+      watchWorkspaceFile({ cwd: workspaceRoot, relativePath }).pipe(
         Stream.take(1),
         Stream.runCollect,
       ),
     );
     expect(Array.from(events)).toEqual([
-      { type: "changed", relativePath: "link.ts", mtimeMs: expect.any(Number) },
+      { type: "changed", relativePath, mtimeMs: expect.any(Number) },
     ]);
   });
 

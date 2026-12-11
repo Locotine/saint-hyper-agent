@@ -1,3 +1,4 @@
+import * as path from "node:path";
 import { ThreadId, TurnId, type ProviderSession } from "@saint/contracts";
 import { Deferred, Effect, Exit, Scope } from "effect";
 import { describe, expect, it } from "vitest";
@@ -198,7 +199,7 @@ describe("ACP adapter session support", () => {
         serverCwd: "/server",
         homeDir: "/home/test",
       }),
-    ).toBe("/explicit");
+    ).toBe(path.resolve("/explicit"));
     expect(
       resolveAcpSessionCwd({
         inputCwd: undefined,
@@ -206,14 +207,14 @@ describe("ACP adapter session support", () => {
         serverCwd: "/server",
         homeDir: "/home/test",
       }),
-    ).toBe("/session");
+    ).toBe(path.resolve("/session"));
     expect(
       resolveAcpSessionCwd({
         inputCwd: undefined,
         serverCwd: "/server",
         homeDir: "/home/test",
       }),
-    ).toBe("/server");
+    ).toBe(path.resolve("/server"));
   });
 
   it("runs the shared turn watchdog from adapter lifecycle state", async () => {

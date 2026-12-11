@@ -47,10 +47,10 @@ export function findMacBundleArchitectureMismatches(appBundle: string, arch: str
       if (!entry.isFile()) continue;
       const architectures = readMachOArchitectures(path);
       if (!architectures) continue;
-      const bundlePath = relative(appBundle, path);
+      const bundlePath = relative(appBundle, path).split(sep).join("/");
       const expected =
         bundlePath
-          .split(sep)
+          .split("/")
           .map((segment) => /^darwin-(arm64|x64)$/.exec(segment)?.[1])
           .findLast((declared) => declared !== undefined) ?? arch;
       if (!architectures.includes(expected))

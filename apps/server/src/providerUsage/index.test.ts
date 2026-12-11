@@ -3,6 +3,8 @@
 // of concurrent requests, forceRefresh bypass, and the shorter expiry for degraded snapshots —
 // so UI surfaces polling in parallel can't stampede the provider fetchers.
 
+import * as path from "node:path";
+
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { Effect, Layer } from "effect";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -287,8 +289,10 @@ describe("listProviderUsage account routing", () => {
         }).pipe(Effect.provide(usageTestLayer()), Effect.scoped),
       );
       const work = result.find((snapshot) => snapshot.instanceId === "codex_work");
-      expect(work?.source).toMatch(/\/codex-home-overlay\/accounts\/codex_work-[a-f0-9]{12}$/u);
-      expect(work?.source).not.toBe("/accounts/personal");
+      expect(work?.source).toMatch(
+        /[/\\]codex-home-overlay[/\\]accounts[/\\]codex_work-[a-f0-9]{12}$/u,
+      );
+      expect(work?.source).not.toBe(path.resolve("/accounts/personal"));
     },
   );
 
@@ -323,9 +327,10 @@ describe("listProviderUsage account routing", () => {
   });
 
   it("returns both configured accounts with their own homes and cached quotas", async () => {
+    const workHome = path.normalize("/accounts/work");
     fetchMock.mockImplementation(async (ctx) => ({
       ...okSnapshot(ctx.nowMs, ctx.env.CODEX_HOME),
-      limits: [{ window: "5h", usedPercent: ctx.env.CODEX_HOME === "/accounts/work" ? 72 : 21 }],
+      limits: [{ window: "5h", usedPercent: ctx.env.CODEX_HOME === workHome ? 72 : 21 }],
       resetCredits: { availableCount: 1, canUse: true },
     }));
     localUsageLinesMock.mockResolvedValue([{ label: "Tokens", value: "default total" }]);
@@ -349,7 +354,7 @@ describe("listProviderUsage account routing", () => {
       { instanceId: "codex", source: "/accounts/personal", limits: [{ usedPercent: 21 }] },
       {
         instanceId: "codex_work",
-        source: "/accounts/work",
+        source: workHome,
         limits: [{ usedPercent: 72 }],
         resetCredits: { canUse: false },
         usageLines: [],
@@ -378,7 +383,9 @@ describe("listProviderUsage account routing", () => {
         return yield* listProviderUsage({ provider: "codex" });
       }).pipe(Effect.provide(usageTestLayer()), Effect.scoped),
     );
-    expect(result).toMatchObject([{ instanceId: "codex_work", source: "/accounts/work" }]);
+    expect(result).toMatchObject([
+      { instanceId: "codex_work", source: path.normalize("/accounts/work") },
+    ]);
     expect(result).toHaveLength(1);
   });
 
@@ -440,7 +447,7 @@ describe("listProviderUsage account routing", () => {
     expect(
       result.snapshots.find((snapshot) => snapshot.instanceId === "codex_shadow"),
     ).toMatchObject({
-      source: `${result.homeDir}/accounts/shadow`,
+      source: path.join(result.homeDir, "accounts", "shadow"),
       usageLines: [{ label: "Marker", value: "shadow" }],
     });
   });

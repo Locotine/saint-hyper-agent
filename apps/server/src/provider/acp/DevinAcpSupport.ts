@@ -208,14 +208,15 @@ export function resolveDevinCredentialsPath(
   env: NodeJS.ProcessEnv = process.env,
   platform: NodeJS.Platform = process.platform,
 ): string | undefined {
+  const pathModule = platform === "win32" ? nodePath.win32 : nodePath.posix;
   const home = env.HOME?.trim() || env.USERPROFILE?.trim();
   if (platform === "win32") {
     const appData = env.APPDATA?.trim();
-    if (appData) return nodePath.join(appData, "devin", "credentials.toml");
+    if (appData) return pathModule.join(appData, "devin", "credentials.toml");
   }
   if (!home) return undefined;
-  const dataHome = env.XDG_DATA_HOME?.trim() || nodePath.join(home, ".local", "share");
-  return nodePath.join(dataHome, "devin", "credentials.toml");
+  const dataHome = env.XDG_DATA_HOME?.trim() || pathModule.join(home, ".local", "share");
+  return pathModule.join(dataHome, "devin", "credentials.toml");
 }
 
 export async function readDevinStoredCredentials(

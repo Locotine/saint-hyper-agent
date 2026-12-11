@@ -1,3 +1,5 @@
+import * as path from "node:path";
+
 import {
   CommandId,
   DEFAULT_PROVIDER_INTERACTION_MODE,
@@ -103,6 +105,7 @@ describe("project relocation", () => {
       decideOrchestrationCommand({ readModel: before, command: decodeCommand(relocation) }),
     );
     expect(Array.isArray(result)).toBe(true);
+    const expectedSubdir = path.join("/restored/repo", "packages", "app");
     expect(result).toMatchObject([
       {
         type: "project.meta-updated",
@@ -110,14 +113,14 @@ describe("project relocation", () => {
       },
       {
         type: "thread.meta-updated",
-        payload: { threadId: "thread-1", workingDirectory: "/restored/repo/packages/app" },
+        payload: { threadId: "thread-1", workingDirectory: expectedSubdir },
       },
     ]);
     const after = await apply(before, relocation);
     expect(after.threads[0]).toMatchObject({
       id: "thread-1",
       projectId: "project-1",
-      workingDirectory: "/restored/repo/packages/app",
+      workingDirectory: expectedSubdir,
       archivedAt,
     });
     expect(after.threads[0]!.messages).toEqual(before.threads[0]!.messages);
