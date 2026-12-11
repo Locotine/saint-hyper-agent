@@ -1195,6 +1195,7 @@ export const makeAgentGateway = Effect.gen(function* () {
   const fastFileTools = makeAgentGatewayFastFileTools({
     engine: createDefaultFastToolsEngine(),
     editorLanguage,
+    ledger,
     resolveWorkspaceRoot,
   });
   const projectAgentTools = makeProjectAgentTools({

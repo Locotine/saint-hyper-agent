@@ -1,12 +1,13 @@
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { Effect } from "effect";
 import { describe, expect, it } from "vitest";
 
-import type { EditorDiagnostic } from "@saint/contracts";
+import { LedgerHandle, type EditorDiagnostic } from "@saint/contracts";
 import { computeLineHash, createTsFastToolsEngine, formatAnchor } from "../fastTools/index.ts";
 import type { EditorLanguageShape } from "../editor/Services/EditorLanguage.ts";
+import type { LedgerPutHandleInput, LedgerShape } from "../ledger/Services/Ledger.ts";
 import { makeAgentGatewayFastFileTools } from "./fastFileTools.ts";
 import { filterToolsByCapability, type ToolContext, type ToolEntry } from "./toolRuntime.ts";
 import type { AgentGatewayCapability } from "./Services/AgentGatewaySessionRegistry.ts";
@@ -75,12 +76,14 @@ describe("makeAgentGatewayFastFileTools", () => {
         "saint_patch_symbol",
         "saint_replace_in_files",
         "saint_patch_json",
+        "saint_run_check",
       ]);
       for (const writeName of [
         "saint_patch_lines",
         "saint_patch_symbol",
         "saint_replace_in_files",
         "saint_patch_json",
+        "saint_run_check",
       ]) {
         const entry = tools.find((t) => t.definition.name === writeName)!;
         expect(entry.requiredCapability).toBe("workspace:write");
@@ -328,6 +331,88 @@ describe("makeAgentGatewayFastFileTools", () => {
       expect(fullBatch.json.ok).toBe(true);
       expect(fullBatch.json.executed).toBe(4);
       expect(fullBatch.json.results[3].result.content).toContain("export const a = 99;");
+    } finally {
+      await rm(workspace, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    }
+  });
+
+  it("runs allowlisted check commands via saint_run_check, filters output, and persists full log to Ledger", async () => {
+    const workspace = await mkdtemp(path.join(os.tmpdir(), "saint-fast-check-"));
+    try {
+      await mkdir(path.join(workspace, "subpkg"), { recursive: true });
+      const storedHandles: LedgerPutHandleInput[] = [];
+      const mockLedger: LedgerShape = {
+        append: () => Effect.die("unused"),
+        listByFlow: () => Effect.succeed([]),
+        verify: () => Effect.die("unused"),
+        exportJsonl: () => Effect.succeed(""),
+        putHandle: (entry) => {
+          storedHandles.push(entry);
+          return Effect.succeed(LedgerHandle.makeUnsafe(`log:deadbeef000${storedHandles.length}`));
+        },
+        getHandle: () => Effect.succeed(null),
+      };
+
+      const tools = makeAgentGatewayFastFileTools({
+        engine: createTsFastToolsEngine(),
+        ledger: mockLedger,
+        resolveWorkspaceRoot: () => Effect.succeed(workspace),
+      });
+      const ctx = makeToolContext(["thread:read", "workspace:write"]);
+
+      // Non-allowlisted command is rejected before spawning
+      const badCmd = await callTool(
+        tools,
+        "saint_run_check",
+        { command: "bash", args: ["-c", "echo nope"] },
+        ctx,
+      );
+      expect(badCmd.isError).toBe(true);
+      expect(badCmd.text).toContain("Unsupported check command");
+
+      // Escaping cwdSubdir is rejected before spawning
+      const badSubdir = await callTool(
+        tools,
+        "saint_run_check",
+        { command: "node", args: ["-e", "console.log('hi')"], cwdSubdir: "../outside" },
+        ctx,
+      );
+      expect(badSubdir.isError).toBe(true);
+      expect(badSubdir.text).toContain("escapes_workspace");
+
+      // Failing command with tsc-formatted stderr is parsed and full log is saved to Ledger
+      const failCheck = await callTool(
+        tools,
+        "saint_run_check",
+        {
+          command: "node",
+          args: [
+            "-e",
+            "for (let i = 0; i < 40; i++) console.log('noise line ' + i); console.error(\"src/demo.ts(7,3): error TS2322: Type 'string' is not assignable to type 'number'.\"); process.exit(1);",
+          ],
+          cwdSubdir: "subpkg",
+        },
+        ctx,
+      );
+      expect(failCheck.isError).toBe(false);
+      expect(failCheck.json.ok).toBe(false);
+      expect(failCheck.json.exitCode).toBe(1);
+      expect(failCheck.json.runner).toBe("tsc");
+      expect(failCheck.json.cwd).toBe("subpkg");
+      expect(failCheck.json.totalFailures).toBe(1);
+      expect(failCheck.json.failures[0]).toMatchObject({
+        title: "TS2322: Type 'string' is not assignable to type 'number'.",
+        location: "src/demo.ts:7:3",
+      });
+      expect(failCheck.json.fullLogHandle).toBe("log:deadbeef0001");
+      expect(failCheck.json.fullLogLines).toBeGreaterThanOrEqual(41);
+      expect(storedHandles).toHaveLength(1);
+      expect(storedHandles[0]).toMatchObject({
+        kind: "log",
+        taint: "untrusted",
+        createdBy: "thread:thread-1",
+      });
+      expect(storedHandles[0]!.content).toContain("noise line 39");
     } finally {
       await rm(workspace, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
     }

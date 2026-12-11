@@ -253,6 +253,7 @@ const SAINT_GATEWAY_OWNED_TOOL_NAMES = [
   "saint_patch_symbol",
   "saint_replace_in_files",
   "saint_patch_json",
+  "saint_run_check",
   // Grouped disclosure (mcpTransport.ts): the index and the dispatcher, whose
   // calls re-enter the same gated tools/call path as a direct call.
   "saint_tools",

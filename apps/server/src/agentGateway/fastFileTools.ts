@@ -4,7 +4,7 @@
 //          format-preserving JSON/JSONC/TOML patcher) as Agent Gateway MCP tools.
 // Layer: Agent gateway tools
 
-import { readFile } from "node:fs/promises";
+import { readFile, realpath, stat } from "node:fs/promises";
 import path from "node:path";
 
 import {
@@ -25,11 +25,16 @@ import {
   checkSyntaxTsFallback,
   diffNewDiagnostics,
   FastToolsError,
+  filterCheckLog,
   isLspEligiblePath,
   normalizeFastWorkspacePath,
   snapshotFileDiagnostics,
+  type CheckLogRunnerKind,
   type FastToolsEngine,
 } from "../fastTools/index.ts";
+import type { LedgerShape } from "../ledger/Services/Ledger.ts";
+import { runProcess } from "../processRunner.ts";
+import { isContainedPath, resolveRealPathWithinRoot } from "../workspace/realPathContainment.ts";
 import { mcpToolResultError, mcpToolResultJson } from "./protocol.ts";
 import { ToolInputError, errorText, readBooleanArg, readStringArg } from "./toolInput.ts";
 import {
@@ -42,6 +47,7 @@ import {
 export interface FastFileToolsInput {
   readonly engine: FastToolsEngine;
   readonly editorLanguage?: EditorLanguageShape | undefined;
+  readonly ledger?: LedgerShape | undefined;
   readonly resolveWorkspaceRoot: (context: ToolContext) => Effect.Effect<string | null>;
 }
 
@@ -168,7 +174,7 @@ function lspClientId(context: ToolContext): string {
 }
 
 export function makeAgentGatewayFastFileTools(input: FastFileToolsInput): ReadonlyArray<ToolEntry> {
-  const { engine, editorLanguage, resolveWorkspaceRoot } = input;
+  const { engine, editorLanguage, ledger, resolveWorkspaceRoot } = input;
 
   const requireWorkspaceCwd = (context: ToolContext): Effect.Effect<string, ToolInputError> =>
     resolveWorkspaceRoot(context).pipe(
@@ -1060,5 +1066,272 @@ export function makeAgentGatewayFastFileTools(input: FastFileToolsInput): Readon
       ),
   };
 
-  return [codeRead, codeSearch, batchTool, patchLines, patchSymbol, replaceInFiles, patchJson];
+  const ALLOWED_CHECK_COMMANDS = [
+    "bun",
+    "bunx",
+    "node",
+    "cargo",
+    "rustc",
+    "npm",
+    "npx",
+    "pnpm",
+    "vitest",
+    "tsc",
+    "tsgo",
+    "oxlint",
+  ] as const;
+  const ALLOWED_CHECK_COMMAND_SET = new Set<string>(ALLOWED_CHECK_COMMANDS);
+  const ALLOWED_CHECK_RUNNERS = [
+    "auto",
+    "vitest",
+    "tsc",
+    "cargo",
+    "oxlint",
+    "bun",
+    "generic",
+  ] as const;
+  const RUN_CHECK_MAX_ARGS = 40;
+  const RUN_CHECK_MAX_ARG_CHARS = 1_024;
+  const RUN_CHECK_DEFAULT_TIMEOUT_MS = 60_000;
+  const RUN_CHECK_MAX_TIMEOUT_MS = 300_000;
+  const RUN_CHECK_MAX_BUFFER_BYTES = 4 * 1024 * 1024;
+
+  const resolveWorkspaceDirectory = async (
+    workspaceRoot: string,
+    cwdSubdir?: string,
+  ): Promise<{ readonly cwd: string; readonly relativeDir: string }> => {
+    let canonicalRoot: string;
+    try {
+      canonicalRoot = await realpath(workspaceRoot);
+    } catch {
+      throw new FastToolsError("not_found", `Workspace root "${workspaceRoot}" does not exist.`);
+    }
+    if (!cwdSubdir || cwdSubdir === "." || cwdSubdir === "./") {
+      return { cwd: canonicalRoot, relativeDir: "." };
+    }
+    const normalizedSubdir = normalizeFastWorkspacePath(cwdSubdir);
+    const candidate = path.resolve(canonicalRoot, normalizedSubdir);
+    if (!isContainedPath(canonicalRoot, candidate)) {
+      throw new FastToolsError(
+        "escapes_workspace",
+        `Directory "${normalizedSubdir}" escapes the thread workspace.`,
+      );
+    }
+    let realDir: string | null;
+    try {
+      realDir = await resolveRealPathWithinRoot(canonicalRoot, candidate);
+    } catch (cause) {
+      const code = (cause as NodeJS.ErrnoException | null)?.code;
+      if (code === "ENOENT") {
+        throw new FastToolsError("not_found", `Directory "${normalizedSubdir}" does not exist.`);
+      }
+      throw new FastToolsError(
+        "internal",
+        `Unable to resolve "${normalizedSubdir}": ${cause instanceof Error ? cause.message : String(cause)}`,
+      );
+    }
+    if (!realDir) {
+      throw new FastToolsError(
+        "escapes_workspace",
+        `Directory "${normalizedSubdir}" resolves outside the thread workspace.`,
+      );
+    }
+    const dirStat = await stat(realDir).catch((cause) => {
+      throw new FastToolsError(
+        "not_found",
+        `Unable to stat "${normalizedSubdir}": ${cause instanceof Error ? cause.message : String(cause)}`,
+      );
+    });
+    if (!dirStat.isDirectory()) {
+      throw new FastToolsError("invalid_input", `Path "${normalizedSubdir}" is not a directory.`);
+    }
+    return { cwd: realDir, relativeDir: normalizedSubdir };
+  };
+
+  const runCheck: ToolEntry = {
+    requiredCapability: "workspace:write",
+    requiresActiveTurn: true,
+    definition: {
+      name: "saint_run_check",
+      description:
+        "Run a workspace test, typecheck, lint, or build command (allowlisted dev toolchains only, no shell) and return a compact ANSI-stripped failure summary instead of raw log walls. Full output is stored under fullLogHandle when available so you can page lines with saint_get.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          command: {
+            type: "string",
+            enum: [...ALLOWED_CHECK_COMMANDS],
+            description: "Allowlisted toolchain executable (no shell interpolation).",
+          },
+          args: {
+            type: "array",
+            maxItems: RUN_CHECK_MAX_ARGS,
+            items: { type: "string", maxLength: RUN_CHECK_MAX_ARG_CHARS },
+            description: "Explicit argv arguments passed directly to the executable.",
+          },
+          cwdSubdir: {
+            type: "string",
+            description: "Optional workspace-relative subdirectory to run the command in.",
+          },
+          runner: {
+            type: "string",
+            enum: [...ALLOWED_CHECK_RUNNERS],
+            description: "Log parser preset (default: auto-detect from output and command).",
+          },
+          timeoutMs: {
+            type: "integer",
+            minimum: 1_000,
+            maximum: RUN_CHECK_MAX_TIMEOUT_MS,
+            description: "Command timeout in milliseconds (default: 60000, max: 300000).",
+          },
+          maxFailures: {
+            type: "integer",
+            minimum: 1,
+            maximum: 100,
+            description: "Maximum failure entries returned in the summary (default: 30).",
+          },
+        },
+        required: ["command"],
+        additionalProperties: false,
+      },
+      annotations: {
+        title: "Run filtered check",
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: false,
+        openWorldHint: false,
+      },
+    },
+    handler: (args, context) =>
+      asToolResult(
+        Effect.gen(function* () {
+          const parsed = yield* readArgs(() => {
+            const command = readStringArg(args, "command", { required: true })!.trim();
+            if (!ALLOWED_CHECK_COMMAND_SET.has(command)) {
+              throw new ToolInputError(
+                `Unsupported check command "${command}". Allowed: ${ALLOWED_CHECK_COMMANDS.join(", ")}.`,
+              );
+            }
+            const rawArgs = args.args;
+            let argv: string[] = [];
+            if (rawArgs !== undefined) {
+              if (!Array.isArray(rawArgs) || rawArgs.length > RUN_CHECK_MAX_ARGS) {
+                throw new ToolInputError(
+                  `Argument "args" must be an array of at most ${RUN_CHECK_MAX_ARGS} strings.`,
+                );
+              }
+              argv = rawArgs.map((item, index) => {
+                if (typeof item !== "string") {
+                  throw new ToolInputError(`Argument "args[${index}]" must be a string.`);
+                }
+                if (item.includes("\0") || item.length > RUN_CHECK_MAX_ARG_CHARS) {
+                  throw new ToolInputError(
+                    `Argument "args[${index}]" must not contain NUL bytes and must be <= ${RUN_CHECK_MAX_ARG_CHARS} chars.`,
+                  );
+                }
+                return item;
+              });
+            }
+            const cwdSubdir = readStringArg(args, "cwdSubdir");
+            const rawRunner = readStringArg(args, "runner") ?? "auto";
+            if (!(ALLOWED_CHECK_RUNNERS as readonly string[]).includes(rawRunner)) {
+              throw new ToolInputError(
+                `Argument "runner" must be one of: ${ALLOWED_CHECK_RUNNERS.join(", ")}.`,
+              );
+            }
+            const runner = rawRunner as CheckLogRunnerKind | "auto";
+            const timeoutMs =
+              readIntArg(args, "timeoutMs", { min: 1_000, max: RUN_CHECK_MAX_TIMEOUT_MS }) ??
+              RUN_CHECK_DEFAULT_TIMEOUT_MS;
+            const maxFailures = readIntArg(args, "maxFailures", { min: 1, max: 100 });
+            return { command, args: argv, cwdSubdir, runner, timeoutMs, maxFailures };
+          });
+
+          const workspaceRoot = yield* requireWorkspaceCwd(context);
+          const resolved = yield* Effect.tryPromise({
+            try: () => resolveWorkspaceDirectory(workspaceRoot, parsed.cwdSubdir),
+            catch: toToolError,
+          });
+
+          const startedAt = Date.now();
+          const proc = yield* Effect.tryPromise({
+            try: () =>
+              runProcess(parsed.command, parsed.args, {
+                cwd: resolved.cwd,
+                allowNonZeroExit: true,
+                timeoutMs: parsed.timeoutMs,
+                maxBufferBytes: RUN_CHECK_MAX_BUFFER_BYTES,
+                outputMode: "truncate",
+              }),
+            catch: toToolError,
+          });
+          const durationMs = Date.now() - startedAt;
+
+          const filtered = filterCheckLog({
+            command: parsed.command,
+            args: parsed.args,
+            stdout: proc.stdout,
+            stderr: proc.stderr,
+            exitCode: proc.code,
+            timedOut: proc.timedOut,
+            runner: parsed.runner,
+            ...(parsed.maxFailures !== undefined ? { maxFailures: parsed.maxFailures } : {}),
+          });
+
+          const rawCombined =
+            proc.stdout && proc.stderr
+              ? `${proc.stdout}\n${proc.stderr}`
+              : proc.stdout || proc.stderr || "";
+          const fullLogLines =
+            rawCombined.length === 0 ? 0 : rawCombined.replaceAll("\r\n", "\n").split("\n").length;
+
+          let fullLogHandle: string | undefined;
+          if (ledger && rawCombined.length > 0) {
+            const provenance =
+              `saint_run_check:${parsed.command}${parsed.args.length > 0 ? ` ${parsed.args.join(" ")}` : ""}`.slice(
+                0,
+                200,
+              );
+            const stored = yield* ledger
+              .putHandle({
+                kind: "log",
+                content: rawCombined,
+                mime: "text/plain",
+                provenance,
+                taint: "untrusted",
+                createdBy: `thread:${context.callerThreadId}`,
+              })
+              .pipe(Effect.catch(() => Effect.succeed(null)));
+            if (stored) {
+              fullLogHandle = String(stored);
+            }
+          }
+
+          return {
+            ...filtered,
+            command: parsed.command,
+            cwd: resolved.relativeDir,
+            durationMs,
+            ...(proc.stdoutTruncated || proc.stderrTruncated ? { outputTruncated: true } : {}),
+            ...(fullLogHandle
+              ? {
+                  fullLogHandle,
+                  fullLogLines,
+                }
+              : {}),
+          };
+        }),
+      ),
+  };
+
+  return [
+    codeRead,
+    codeSearch,
+    batchTool,
+    patchLines,
+    patchSymbol,
+    replaceInFiles,
+    patchJson,
+    runCheck,
+  ];
 }

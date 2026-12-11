@@ -31,6 +31,15 @@ export {
 } from "./rustBridgeEngine.ts";
 export { createTsFastToolsEngine } from "./tsEngine.ts";
 export { checkSyntaxTsFallback } from "./outline.ts";
+export {
+  detectCheckLogRunner,
+  filterCheckLog,
+  stripAnsi,
+  type CheckLogRunnerKind,
+  type FilterCheckLogInput,
+  type FilteredCheckLogResult,
+  type FilteredLogFailure,
+} from "./logFilter.ts";
 export { diffNewDiagnostics, isLspEligiblePath, snapshotFileDiagnostics } from "./verify.ts";
 
 export function createDefaultFastToolsEngine(options?: {
