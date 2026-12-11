@@ -678,5 +678,162 @@ export function makeAgentGatewayFastFileTools(input: FastFileToolsInput): Readon
       ),
   };
 
-  return [codeRead, codeSearch, patchLines, replaceInFiles, patchJson];
+  const patchSymbol: ToolEntry = {
+    requiredCapability: "workspace:write",
+    requiresActiveTurn: true,
+    definition: {
+      name: "saint_patch_symbol",
+      description:
+        "Replace an entire named symbol (function, class, Class.method, interface, type, enum, struct, trait, impl, const) in place without line numbers or oldText. Uses optimistic ETag locking, preserves EOL/BOM, and verifies syntax + new TS/JS diagnostics. Empty content deletes the symbol. Full-access threads only.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          path: { type: "string", description: "Workspace-relative file path." },
+          symbol: {
+            type: "string",
+            description: 'Symbol name or Class.method (e.g. "calculateTotal" or "Calculator.add").',
+          },
+          content: {
+            type: "string",
+            description: "Replacement declaration lines for the symbol (empty string deletes it).",
+          },
+          etag: {
+            type: "string",
+            description: "Optional etag from saint_code_read for optimistic locking.",
+          },
+          verify: {
+            type: "boolean",
+            description:
+              "Run post-patch syntax + incremental TS/JS diagnostics check (default: true).",
+          },
+        },
+        required: ["path", "symbol", "content"],
+        additionalProperties: false,
+      },
+      annotations: { title: "Patch symbol by name", ...WRITE_TOOL_ANNOTATIONS },
+    },
+    handler: (args, context) =>
+      asToolResult(
+        Effect.gen(function* () {
+          const parsed = yield* readArgs(() => {
+            const relPath = normalizeFastWorkspacePath(
+              readStringArg(args, "path", { required: true })!,
+            );
+            const symbol = readStringArg(args, "symbol", { required: true })!;
+            if (typeof args.content !== "string") {
+              throw new ToolInputError('Argument "content" must be a string.');
+            }
+            const etag = readStringArg(args, "etag");
+            const verify = readBooleanArg(args, "verify") !== false;
+            return { path: relPath, symbol, content: args.content, etag, verify };
+          });
+          const cwd = yield* requireWorkspaceCwd(context);
+          const symRead = yield* Effect.tryPromise({
+            try: () =>
+              engine.read({
+                cwd,
+                path: parsed.path,
+                mode: "symbol",
+                symbol: parsed.symbol,
+              }),
+            catch: toToolError,
+          });
+          if (symRead.unchanged || symRead.mode !== "symbol" || !symRead.matchedSymbol) {
+            return yield* Effect.fail(
+              new ToolInputError(
+                `Unable to resolve symbol "${parsed.symbol}" in "${parsed.path}".`,
+              ),
+            );
+          }
+          if (parsed.etag !== undefined && parsed.etag !== symRead.etag) {
+            return {
+              ok: false,
+              stale: true,
+              path: symRead.path,
+              currentEtag: symRead.etag,
+              reason: `File "${symRead.path}" changed on disk (expected ETag ${parsed.etag}, current ${symRead.etag}).`,
+              symbol: symRead.matchedSymbol,
+            };
+          }
+          if (symRead.truncated || symRead.lines.length === 0) {
+            return yield* Effect.fail(
+              new ToolInputError(
+                `Symbol "${symRead.matchedSymbol.name}" spans too many lines (${symRead.matchedSymbol.startLine}..${symRead.matchedSymbol.endLine}); use saint_patch_lines for targeted edits.`,
+              ),
+            );
+          }
+          const startAnchor = symRead.lines[0]!.split("|", 1)[0]!;
+          const endAnchor = symRead.lines[symRead.lines.length - 1]!.split("|", 1)[0]!;
+
+          const shouldVerifyLsp =
+            parsed.verify && editorLanguage !== undefined && isLspEligiblePath(parsed.path);
+          const beforeDiags = shouldVerifyLsp
+            ? yield* Effect.promise(() =>
+                snapshotFileDiagnostics({
+                  editorLanguage,
+                  clientId: lspClientId(context),
+                  cwd,
+                  relativePath: parsed.path,
+                }),
+              )
+            : [];
+
+          const patched = yield* Effect.tryPromise({
+            try: () =>
+              engine.patchLines({
+                cwd,
+                path: parsed.path,
+                etag: symRead.etag,
+                edits: [{ start: startAnchor, end: endAnchor, content: parsed.content }],
+              }),
+            catch: toToolError,
+          });
+          if (!patched.ok) {
+            return patched;
+          }
+
+          let syntax = patched.syntax;
+          if (parsed.verify && isLspEligiblePath(parsed.path) && syntax.ok) {
+            const updatedText = yield* Effect.tryPromise({
+              try: () => readFile(path.resolve(cwd, parsed.path), "utf8"),
+              catch: toToolError,
+            }).pipe(Effect.catch(() => Effect.succeed(null)));
+            if (updatedText !== null) {
+              syntax = checkSyntaxTsFallback(parsed.path, updatedText);
+            }
+          }
+
+          const newDiagnostics = shouldVerifyLsp
+            ? diffNewDiagnostics(
+                beforeDiags,
+                yield* Effect.promise(() =>
+                  snapshotFileDiagnostics({
+                    editorLanguage,
+                    clientId: lspClientId(context),
+                    cwd,
+                    relativePath: parsed.path,
+                  }),
+                ),
+              )
+            : [];
+
+          return {
+            ok: true,
+            path: patched.path,
+            symbol: symRead.matchedSymbol.name,
+            replacedRange: {
+              startLine: symRead.matchedSymbol.startLine,
+              endLine: symRead.matchedSymbol.endLine,
+            },
+            linesAdded: patched.linesAdded,
+            linesRemoved: patched.linesRemoved,
+            newEtag: patched.newEtag,
+            syntax,
+            ...(shouldVerifyLsp ? { newDiagnostics } : {}),
+          };
+        }),
+      ),
+  };
+
+  return [codeRead, codeSearch, patchLines, patchSymbol, replaceInFiles, patchJson];
 }

@@ -249,6 +249,7 @@ const SAINT_GATEWAY_OWNED_TOOL_NAMES = [
   "saint_code_read",
   "saint_code_search",
   "saint_patch_lines",
+  "saint_patch_symbol",
   "saint_replace_in_files",
   "saint_patch_json",
   // Grouped disclosure (mcpTransport.ts): the index and the dispatcher, whose

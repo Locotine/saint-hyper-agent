@@ -70,10 +70,16 @@ describe("makeAgentGatewayFastFileTools", () => {
         "saint_code_read",
         "saint_code_search",
         "saint_patch_lines",
+        "saint_patch_symbol",
         "saint_replace_in_files",
         "saint_patch_json",
       ]);
-      for (const writeName of ["saint_patch_lines", "saint_replace_in_files", "saint_patch_json"]) {
+      for (const writeName of [
+        "saint_patch_lines",
+        "saint_patch_symbol",
+        "saint_replace_in_files",
+        "saint_patch_json",
+      ]) {
         const entry = tools.find((t) => t.definition.name === writeName)!;
         expect(entry.requiredCapability).toBe("workspace:write");
         expect(entry.requiresActiveTurn).toBe(true);
@@ -204,6 +210,45 @@ describe("makeAgentGatewayFastFileTools", () => {
       expect(await readFile(path.join(workspace, "package.json"), "utf8")).toContain(
         '"lint": "oxlint"',
       );
+
+      // 5. Patch symbol by name without line numbers or oldText
+      const symPatched = await callTool(
+        tools,
+        "saint_patch_symbol",
+        {
+          path: "app.ts",
+          symbol: "greet",
+          content: [
+            "export function greet(name: string): string {",
+            "  return `hello ${name}`;",
+            "}",
+          ].join("\n"),
+        },
+        ctx,
+      );
+      expect(symPatched.isError).toBe(false);
+      expect(symPatched.json.ok).toBe(true);
+      expect(symPatched.json.symbol).toBe("greet");
+      expect(symPatched.json.syntax.ok).toBe(true);
+      expect(symPatched.json.newDiagnostics).toEqual([]);
+      expect(await readFile(filePath, "utf8")).toContain("return `hello ${name}`;");
+
+      // Stale ETag on patch_symbol refuses without writing
+      const staleSym = await callTool(
+        tools,
+        "saint_patch_symbol",
+        {
+          path: "app.ts",
+          symbol: "greet",
+          etag: "0000000000000000",
+          content: "export function greet() { return ''; }",
+        },
+        ctx,
+      );
+      expect(staleSym.isError).toBe(false);
+      expect(staleSym.json.ok).toBe(false);
+      expect(staleSym.json.stale).toBe(true);
+      expect(await readFile(filePath, "utf8")).toContain("return `hello ${name}`;");
     } finally {
       await rm(workspace, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
     }
