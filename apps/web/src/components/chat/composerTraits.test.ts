@@ -9,10 +9,11 @@ import {
 
 describe("planComposerEffortCycle", () => {
   it.each([
+    ["auto", "low"],
     ["low", "medium"],
     ["medium", "high"],
     ["high", "xhigh"],
-    ["xhigh", "low"],
+    ["xhigh", "auto"],
   ] as const)("advances Codex effort from %s to %s", (current, next) => {
     const prompt = "Fix the flaky test";
     const selection = getComposerTraitSelection("codex", "gpt-5.5", prompt, {
@@ -62,7 +63,7 @@ describe("planComposerEffortCycle", () => {
 
   it.each([
     ["max", "ultracode"],
-    ["ultracode", "low"],
+    ["ultracode", "auto"],
   ] as const)(
     "skips prompt-injected Ultrathink from %s without rewriting the draft",
     (current, next) => {

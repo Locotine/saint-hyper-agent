@@ -7,6 +7,7 @@ import { AgentGatewaySessionRegistry } from "../../agentGateway/Services/AgentGa
 import { ComputerService } from "../../computer/Services/ComputerService";
 import { providerWorkspaceChanged } from "../projectRelocationPaths.ts";
 import { resolveForkSourceCutoff } from "../forkSourceCutoff.ts";
+import { resolveAutoModelSelectionEffort } from "../effortRouter.ts";
 // FILE: ProviderCommandReactor.ts
 // Purpose: Routes orchestration intents into provider sessions and maintains replay-safe context.
 // Layer: Orchestration provider reactor
@@ -2665,12 +2666,15 @@ const make = Effect.gen(function* () {
             ),
             Effect.catch(() => Effect.succeed(false)),
           );
+    const sessionStartModelSelection = resolveAutoModelSelectionEffort({
+      modelSelection: desiredRoutedModelSelection,
+    }).modelSelection;
     const providerSessionOptions = {
       threadId,
       providerInstanceId: desiredProviderInstanceId,
       ...(effectiveCwd ? { cwd: effectiveCwd } : {}),
       ...(additionalDirectories.length > 0 ? { additionalDirectories } : {}),
-      modelSelection: desiredRoutedModelSelection,
+      modelSelection: sessionStartModelSelection,
       providerOptions: resolvedProviderOptions,
       ...(options?.enableComputerControl !== undefined
         ? { enableComputerControl: options.enableComputerControl }
@@ -4012,7 +4016,7 @@ const make = Effect.gen(function* () {
       input.modelSelection ??
       threadSessionModelSelections.get(input.threadId) ??
       thread.modelSelection;
-    const modelForTurn =
+    const baseModelForTurn =
       sessionModelSwitch === "unsupported"
         ? activeSession.model !== undefined
           ? {
@@ -4021,6 +4025,11 @@ const make = Effect.gen(function* () {
             }
           : requestedModelSelection
         : requestedModelSelection;
+    const modelForTurn = resolveAutoModelSelectionEffort({
+      modelSelection: baseModelForTurn,
+      prompt: input.messageText,
+      previousTurnFailed: thread.latestTurn?.state === "error",
+    }).modelSelection;
     const providerTurnInput = {
       threadId: input.threadId,
       ...(normalizedAttachments.length > 0 ? { attachments: normalizedAttachments } : {}),

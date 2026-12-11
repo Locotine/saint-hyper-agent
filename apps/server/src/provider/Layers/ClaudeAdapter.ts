@@ -8193,7 +8193,18 @@ function makeClaudeAdapter(options?: ClaudeAdapterLiveOptions) {
         if (modelSelection) {
           const selectedCaps =
             turnCaps ?? getModelCapabilities("claudeAgent", modelSelection.model);
-          const requestedEffortOption = trimOrNull(modelSelection.options?.effort ?? null);
+          const rawRequestedEffortOption = trimOrNull(modelSelection.options?.effort ?? null);
+          // Defensive fallback: ProviderCommandReactor resolves `auto` per turn;
+          // if a direct caller still passes `auto`, map to a safe mid-level effort
+          // rather than rejecting it as an unsupported CLI effort.
+          const requestedEffortOption =
+            rawRequestedEffortOption === "auto"
+              ? hasEffortLevel(selectedCaps, "medium")
+                ? "medium"
+                : hasEffortLevel(selectedCaps, "high")
+                  ? "high"
+                  : null
+              : rawRequestedEffortOption;
           const validEffort =
             requestedEffortOption && hasEffortLevel(selectedCaps, requestedEffortOption)
               ? requestedEffortOption

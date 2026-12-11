@@ -1,4 +1,5 @@
 import {
+  AUTO_EFFORT_VALUE,
   CLAUDE_CODE_EFFORT_OPTIONS,
   CODEX_REASONING_EFFORT_OPTIONS,
   DEFAULT_MODEL_BY_PROVIDER,
@@ -13,7 +14,11 @@ import {
   type ServerProviderAuthStatus,
   type SaintProviderInstanceCatalog,
 } from "@saint/contracts";
-import { getClaudeContextWindowSuffix, stripClaudeContextWindowSuffix } from "@saint/shared/model";
+import {
+  AUTO_EFFORT_ROUTING_LEVELS,
+  getClaudeContextWindowSuffix,
+  stripClaudeContextWindowSuffix,
+} from "@saint/shared/model";
 import { defaultInstanceIdForProvider } from "@saint/shared/providerInstances";
 import { Effect } from "effect";
 
@@ -556,7 +561,10 @@ function validateOptionsWithoutCatalog(target: ModelSelection): void {
       case "effort": {
         const effort = normalizedEffortValue(value);
         const available = rule.allowedValues.map(String);
-        if (effort === undefined || !available.includes(effort)) {
+        const autoAllowed =
+          effort === AUTO_EFFORT_VALUE &&
+          (target.provider === "codex" || target.provider === "claudeAgent");
+        if (effort === undefined || (!autoAllowed && !available.includes(effort))) {
           failUnavailableOption(target, effort ?? optionId, available);
         }
         break;
@@ -603,6 +611,17 @@ function validateEffortOption(
   if (effort === undefined) failUnavailableOption(target, rule.key);
 
   const advertisedEfforts = descriptor.supportedReasoningEfforts?.map((entry) => entry.value);
+  const supportsAuto =
+    effort === AUTO_EFFORT_VALUE &&
+    (target.provider === "codex" || target.provider === "claudeAgent") &&
+    (advertisedEfforts === undefined ||
+      advertisedEfforts.length === 0 ||
+      advertisedEfforts.filter((entry) =>
+        (AUTO_EFFORT_ROUTING_LEVELS as readonly string[]).includes(entry),
+      ).length >= 2);
+  if (supportsAuto) {
+    return;
+  }
   if (advertisedEfforts && advertisedEfforts.length > 0 && !advertisedEfforts.includes(effort)) {
     failUnavailableOption(target, effort, advertisedEfforts);
   }

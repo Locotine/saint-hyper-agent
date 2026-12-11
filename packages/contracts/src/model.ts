@@ -2,6 +2,9 @@ import { Schema } from "effect";
 import { TrimmedNonEmptyString } from "./baseSchemas";
 import type { ProviderKind } from "./orchestration";
 
+export const AUTO_EFFORT_VALUE = "auto" as const;
+export type AutoEffortValue = typeof AUTO_EFFORT_VALUE;
+
 export const CODEX_REASONING_EFFORT_OPTIONS = ["low", "medium", "high", "xhigh"] as const;
 // Codex app-server can add model-specific efforts through runtime discovery.
 export type CodexReasoningEffort = string;
@@ -16,7 +19,7 @@ export const CLAUDE_CODE_EFFORT_OPTIONS = [
   ...CLAUDE_PROMPT_MODE_OPTIONS,
   ...CLAUDE_CODE_MODE_OPTIONS,
 ] as const;
-export type ClaudeCodeEffort = (typeof CLAUDE_CODE_EFFORT_OPTIONS)[number];
+export type ClaudeCodeEffort = (typeof CLAUDE_CODE_EFFORT_OPTIONS)[number] | AutoEffortValue;
 export const PI_THINKING_LEVEL_OPTIONS = [
   "off",
   "minimal",
@@ -120,7 +123,7 @@ export type CodexModelOptions = typeof CodexModelOptions.Type;
 
 export const ClaudeModelOptions = Schema.Struct({
   thinking: Schema.optional(Schema.Boolean),
-  effort: Schema.optional(Schema.Literals(CLAUDE_CODE_EFFORT_OPTIONS)),
+  effort: Schema.optional(Schema.Literals([...CLAUDE_CODE_EFFORT_OPTIONS, AUTO_EFFORT_VALUE])),
   fastMode: Schema.optional(Schema.Boolean),
   autoCompactWindow: Schema.optional(Schema.String),
   // Legacy persisted field. Normalization migrates this to autoCompactWindow.

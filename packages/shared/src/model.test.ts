@@ -42,6 +42,7 @@ import {
   getProviderOptionDescriptors,
   hasEffortLevel,
   resolveGrokEffortFamily,
+  supportsAutoEffortRouting,
 } from "./model";
 
 describe("parseCursorCliReasoningEffort", () => {
@@ -1232,6 +1233,52 @@ describe("modelSelectionsEqual", () => {
       modelSelectionsEqual(
         { provider: "codex", model: "gpt-5.4" },
         { provider: "codex", model: "gpt-5.4", instanceId: "codex_work" },
+      ),
+    ).toBe(false);
+  });
+});
+
+describe("Auto effort routing (D2)", () => {
+  it("enables Auto effort only for Codex and Claude models with >= 2 cache-safe levels", () => {
+    expect(supportsAutoEffortRouting("codex", getModelCapabilities("codex", "gpt-5.4"))).toBe(true);
+    expect(
+      supportsAutoEffortRouting(
+        "claudeAgent",
+        getModelCapabilities("claudeAgent", "claude-opus-4-8"),
+      ),
+    ).toBe(true);
+    expect(
+      supportsAutoEffortRouting(
+        "antigravity",
+        getModelCapabilities("antigravity", "Gemini 3.5 Flash"),
+      ),
+    ).toBe(false);
+    expect(supportsAutoEffortRouting("cursor", getModelCapabilities("cursor", "composer-2"))).toBe(
+      false,
+    );
+  });
+
+  it("prepends Auto option in provider option descriptors and preserves effort:'auto' without Claude restart", () => {
+    const claudeCaps = getModelCapabilities("claudeAgent", "claude-opus-4-8");
+    const descriptors = getProviderOptionDescriptors({
+      provider: "claudeAgent",
+      caps: claudeCaps,
+      selections: { effort: "auto" },
+    });
+    const effortDesc = descriptors.find((d) => d.id === "effort");
+    expect(effortDesc?.type).toBe("select");
+    if (effortDesc?.type === "select") {
+      expect(effortDesc.options[0]?.id).toBe("auto");
+      expect(effortDesc.options[0]?.label).toBe("Auto");
+      expect(effortDesc.currentValue).toBe("auto");
+    }
+    expect(normalizeClaudeModelOptions("claude-opus-4-8", { effort: "auto" }, claudeCaps)).toEqual({
+      effort: "auto",
+    });
+    expect(
+      claudeSelectionRequiresRestart(
+        { provider: "claudeAgent", model: "claude-opus-4-8", options: { effort: "medium" } },
+        { provider: "claudeAgent", model: "claude-opus-4-8", options: { effort: "auto" } },
       ),
     ).toBe(false);
   });

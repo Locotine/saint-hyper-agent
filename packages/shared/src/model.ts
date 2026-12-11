@@ -1,4 +1,5 @@
 import {
+  AUTO_EFFORT_VALUE,
   CLAUDE_CODE_EFFORT_OPTIONS,
   DEFAULT_MODEL_BY_PROVIDER,
   MODEL_CAPABILITIES_INDEX,
@@ -47,7 +48,36 @@ export interface SelectableModelOption {
   name: string;
 }
 
-const CLAUDE_CODE_EFFORT_SET: ReadonlySet<string> = new Set(CLAUDE_CODE_EFFORT_OPTIONS);
+const CLAUDE_CODE_EFFORT_SET: ReadonlySet<string> = new Set([
+  ...CLAUDE_CODE_EFFORT_OPTIONS,
+  AUTO_EFFORT_VALUE,
+]);
+/** Cache-safe per-turn effort levels routed by Auto effort (excludes spawn-fixed `max` and prompt prefixes). */
+export const AUTO_EFFORT_ROUTING_LEVELS = ["low", "medium", "high", "xhigh"] as const;
+export type AutoEffortRoutingLevel = (typeof AUTO_EFFORT_ROUTING_LEVELS)[number];
+
+const AUTO_EFFORT_ROUTING_LEVEL_SET: ReadonlySet<string> = new Set(AUTO_EFFORT_ROUTING_LEVELS);
+
+/**
+ * Only Codex and Claude Agent support switching effort per turn without
+ * restarting the session or invalidating prompt cache. Models must expose at
+ * least two cache-safe levels (`low`/`medium`/`high`/`xhigh`) for `auto` to
+ * have a meaningful ladder.
+ */
+export function supportsAutoEffortRouting(
+  provider: ProviderKind,
+  caps: ModelCapabilities,
+): boolean {
+  if (provider !== "codex" && provider !== "claudeAgent") {
+    return false;
+  }
+  const cacheSafeCount = caps.reasoningEffortLevels.filter(
+    (level) =>
+      AUTO_EFFORT_ROUTING_LEVEL_SET.has(level.value) &&
+      !caps.promptInjectedEffortLevels.includes(level.value),
+  ).length;
+  return cacheSafeCount >= 2;
+}
 const PI_THINKING_LEVEL_SET = new Set<PiThinkingLevel>([
   "off",
   "minimal",
@@ -580,6 +610,25 @@ export function getProviderOptionDescriptors(input: {
         ...(currentValue && currentValue !== "default" ? { currentValue } : {}),
       };
     }
+    if (
+      resolvedDescriptor.type === "select" &&
+      ((input.provider === "codex" && resolvedDescriptor.id === "reasoningEffort") ||
+        (input.provider === "claudeAgent" && resolvedDescriptor.id === "effort")) &&
+      supportsAutoEffortRouting(input.provider, input.caps) &&
+      !resolvedDescriptor.options.some((option) => option.id === AUTO_EFFORT_VALUE)
+    ) {
+      resolvedDescriptor = {
+        ...resolvedDescriptor,
+        options: [
+          {
+            id: AUTO_EFFORT_VALUE,
+            label: "Auto",
+            description: "Matches effort to task complexity and escalates after errors",
+          },
+          ...resolvedDescriptor.options,
+        ],
+      };
+    }
     return withProviderOptionCurrentValue(
       resolvedDescriptor,
       providerOptionSelectionValue(input.selections, descriptor.id),
@@ -890,7 +939,8 @@ export function normalizeClaudeModelOptions(
   const effort =
     resolvedEffort &&
     !isPromptInjected &&
-    hasEffortLevel(caps, resolvedEffort) &&
+    (hasEffortLevel(caps, resolvedEffort) ||
+      (resolvedEffort === AUTO_EFFORT_VALUE && supportsAutoEffortRouting("claudeAgent", caps))) &&
     resolvedEffort !== defaultReasoningEffort
       ? resolvedEffort
       : undefined;
@@ -932,7 +982,7 @@ export function resolveApiModelId(modelSelection: ModelSelection): string {
 export function getEffectiveClaudeCodeEffort(
   effort: ClaudeCodeEffort | null | undefined,
 ): ClaudeApiEffort | null {
-  if (!effort || effort === "ultrathink") {
+  if (!effort || effort === "ultrathink" || effort === AUTO_EFFORT_VALUE) {
     return null;
   }
   return effort === "ultracode" ? "xhigh" : effort;
