@@ -495,6 +495,42 @@ describe("composerDraftStore modelSelection", () => {
     expect(useComposerDraftStore.getState().stickyModelSelectionByProvider).toEqual({});
   });
 
+  it("persists Auto effort on Claude selections and preserves it across Claude model switches", () => {
+    const store = useComposerDraftStore.getState();
+
+    store.setModelSelection(
+      scopeLocalThread(threadId),
+      modelSelection("claudeAgent", "claude-sonnet-4-6"),
+    );
+
+    store.setProviderModelOptions(scopeLocalThread(threadId), "claudeAgent", {
+      effort: "auto",
+    });
+
+    expect(
+      useComposerDraftStore.getState().draftsByThreadId[scopeLocalThread(threadId)]
+        ?.modelSelectionByProvider.claudeAgent,
+    ).toEqual(
+      modelSelection("claudeAgent", "claude-sonnet-4-6", {
+        effort: "auto",
+      }),
+    );
+
+    store.setModelSelection(
+      scopeLocalThread(threadId),
+      modelSelection("claudeAgent", "claude-opus-4-6"),
+    );
+
+    expect(
+      useComposerDraftStore.getState().draftsByThreadId[scopeLocalThread(threadId)]
+        ?.modelSelectionByProvider.claudeAgent,
+    ).toEqual(
+      modelSelection("claudeAgent", "claude-opus-4-6", {
+        effort: "auto",
+      }),
+    );
+  });
+
   it("keeps explicit off/default codex overrides on the selection", () => {
     const store = useComposerDraftStore.getState();
 

@@ -3,6 +3,7 @@
 // Exports: Model state helpers used by persistence, actions, and the public facade.
 
 import {
+  AUTO_EFFORT_VALUE,
   GROK_REASONING_EFFORT_OPTIONS,
   ProviderInstanceId,
   ProviderKind,
@@ -30,6 +31,7 @@ import {
   normalizeOmpModelOptions,
   resolveModelSlugForProvider,
   resolveSelectableModel,
+  supportsAutoEffortRouting,
 } from "@saint/shared/model";
 import { resolveAppModelSelection } from "./appSettings";
 import type {
@@ -396,6 +398,7 @@ export function normalizeProviderModelOptions(
 
   const claudeThinking = booleanOrUndefined(claudeCandidate?.thinking);
   const claudeEffort: ClaudeCodeEffort | undefined =
+    claudeCandidate?.effort === AUTO_EFFORT_VALUE ||
     claudeCandidate?.effort === "low" ||
     claudeCandidate?.effort === "medium" ||
     claudeCandidate?.effort === "high" ||
@@ -933,9 +936,11 @@ export function resolveDefaultModelSelection(input: {
   if (!isDefaultModelProvider(provider) || !input.defaultModel) return null;
   const model = input.defaultModel;
   if (!getModelOptions(provider).some((option) => option.slug === model)) return null;
+  const caps = getModelCapabilities(provider, model);
   const effort =
     input.defaultEffort &&
-    hasEffortLevel(getModelCapabilities(provider, model), input.defaultEffort)
+    (hasEffortLevel(caps, input.defaultEffort) ||
+      (input.defaultEffort === AUTO_EFFORT_VALUE && supportsAutoEffortRouting(provider, caps)))
       ? input.defaultEffort
       : null;
   return provider === "claudeAgent"

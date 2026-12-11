@@ -973,4 +973,24 @@ describe("CLI-discovered Claude dispatch", () => {
     });
     expect(selection.effortLevels).toEqual([]);
   });
+
+  it("preserves explicit Auto effort for Claude and Codex dispatch", () => {
+    const claudeState = getComposerProviderState({
+      provider: "claudeAgent",
+      model: "claude-sonnet-4-6",
+      prompt: "",
+      modelOptions: { claudeAgent: { effort: "auto" } },
+    });
+    expect(claudeState.promptEffort).toBe("auto");
+    expect(claudeState.modelOptionsForDispatch).toEqual({ effort: "auto" });
+
+    const codexState = getComposerProviderState({
+      provider: "codex",
+      model: "gpt-5.5",
+      prompt: "",
+      modelOptions: { codex: { reasoningEffort: "auto" } },
+    });
+    expect(codexState.promptEffort).toBe("auto");
+    expect(codexState.modelOptionsForDispatch).toEqual({ reasoningEffort: "auto" });
+  });
 });

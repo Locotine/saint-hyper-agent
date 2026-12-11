@@ -4,6 +4,7 @@
 // Depends on: shared model capability helpers and provider model option types.
 
 import {
+  AUTO_EFFORT_VALUE,
   type ProviderOptionDescriptor,
   type ProviderKind,
   type ProviderModelDescriptor,
@@ -126,6 +127,7 @@ export function getComposerTraitSelection(
   const contextWindowOptions = selectOptions(contextWindowDescriptor);
   const defaultEffort =
     primarySelectDescriptor?.options.find((option) => option.isDefault)?.id ??
+    primarySelectDescriptor?.options.find((option) => option.id !== AUTO_EFFORT_VALUE)?.id ??
     primarySelectDescriptor?.options[0]?.id ??
     null;
   const defaultContextWindow =

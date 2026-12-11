@@ -270,4 +270,52 @@ describe("CLI-discovered Claude effort", () => {
       }),
     ).toBeNull();
   });
+
+  it("never falls back to Auto as defaultEffort when a runtime model omits isDefault", () => {
+    const runtimeModel = {
+      slug: "claude-sonnet-4-6",
+      name: "Claude Sonnet 4.6",
+      supportsThinkingToggle: false,
+      supportedReasoningEfforts: [{ value: "low" }, { value: "medium" }, { value: "high" }],
+      optionDescriptors: [
+        {
+          id: "effort",
+          label: "Reasoning",
+          type: "select" as const,
+          options: [
+            { id: "auto", label: "Auto" },
+            { id: "low", label: "Low" },
+            { id: "medium", label: "Medium" },
+            { id: "high", label: "High" },
+          ],
+        },
+      ],
+    };
+
+    const unselected = getComposerTraitSelection(
+      "claudeAgent",
+      "claude-sonnet-4-6",
+      "",
+      undefined,
+      runtimeModel,
+    );
+    expect(unselected.effortLevels.map((level) => level.value)).toEqual([
+      "auto",
+      "low",
+      "medium",
+      "high",
+    ]);
+    expect(unselected.defaultEffort).toBe("low");
+    expect(unselected.effort).toBe("low");
+
+    const autoSelected = getComposerTraitSelection(
+      "claudeAgent",
+      "claude-sonnet-4-6",
+      "",
+      { effort: "auto" },
+      runtimeModel,
+    );
+    expect(autoSelected.effort).toBe("auto");
+    expect(resolveComposerEffortLadderIndex(autoSelected)).toBe(0);
+  });
 });

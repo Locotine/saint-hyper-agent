@@ -1,5 +1,14 @@
-import type { ProviderKind, ProviderModelDescriptor } from "@saint/contracts";
-import { getModelCapabilities, hasEffortLevel, trimOrNull } from "@saint/shared/model";
+import {
+  AUTO_EFFORT_VALUE,
+  type ProviderKind,
+  type ProviderModelDescriptor,
+} from "@saint/contracts";
+import {
+  getModelCapabilities,
+  hasEffortLevel,
+  supportsAutoEffortRouting,
+  trimOrNull,
+} from "@saint/shared/model";
 
 export type CodexReasoningEffortSupport = "supported" | "unsupported" | "unknown";
 
@@ -18,13 +27,29 @@ export function classifyProviderReasoningEffortSupport(input: {
   }
 
   const runtimeEfforts = input.runtimeModel?.supportedReasoningEfforts;
+  const staticCapabilities = getModelCapabilities(input.provider, input.model);
   if (runtimeEfforts && runtimeEfforts.length > 0) {
+    if (effort === AUTO_EFFORT_VALUE) {
+      const runtimeCaps = {
+        ...staticCapabilities,
+        reasoningEffortLevels: runtimeEfforts.map((candidate) => ({
+          value: candidate.value,
+          label: candidate.label ?? candidate.value,
+        })),
+      };
+      return supportsAutoEffortRouting(input.provider, runtimeCaps) ? "supported" : "unsupported";
+    }
     return runtimeEfforts.some((candidate) => candidate.value === effort)
       ? "supported"
       : "unsupported";
   }
 
-  const staticCapabilities = getModelCapabilities(input.provider, input.model);
+  if (effort === AUTO_EFFORT_VALUE) {
+    return supportsAutoEffortRouting(input.provider, staticCapabilities)
+      ? "supported"
+      : "unsupported";
+  }
+
   if (staticCapabilities.reasoningEffortLevels.length === 0) {
     return "unknown";
   }

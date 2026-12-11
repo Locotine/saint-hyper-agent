@@ -78,6 +78,9 @@ describe("makeAgentGatewayFastFileTools", () => {
         "saint_patch_json",
         "saint_run_check",
       ]);
+      for (const tool of fullAccess) {
+        expect(tool.definition._meta).toEqual({ "anthropic/alwaysLoad": true });
+      }
       for (const writeName of [
         "saint_patch_lines",
         "saint_patch_symbol",

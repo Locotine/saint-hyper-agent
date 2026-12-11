@@ -4,6 +4,7 @@
 // Depends on: shared model helpers and runtime model discovery metadata.
 
 import {
+  AUTO_EFFORT_VALUE,
   type ModelSlug,
   type ProviderKind,
   type ProviderModelDescriptor,
@@ -23,6 +24,7 @@ import {
   normalizePiModelOptions,
   resolveDevinModelVariant,
   resolveLabeledOptionValue,
+  supportsAutoEffortRouting,
   trimOrNull,
 } from "@saint/shared/model";
 import { classifyCodexReasoningEffortSupport } from "../../lib/codexReasoningEffort";
@@ -62,9 +64,11 @@ export function getComposerProviderState(input: ComposerProviderStateInput): Com
         effort: rawEffort,
         ...(runtimeModel ? { runtimeModel } : {}),
       });
+      const isAutoEffort =
+        rawEffort === AUTO_EFFORT_VALUE && supportsAutoEffortRouting("codex", caps);
       const reasoningEffort =
         rawEffort &&
-        reasoningEffortSupport !== "unsupported" &&
+        (isAutoEffort || reasoningEffortSupport !== "unsupported") &&
         rawEffort !== defaultReasoningEffort
           ? rawEffort
           : undefined;
@@ -206,18 +210,21 @@ export function getComposerProviderState(input: ComposerProviderStateInput): Com
   const isPromptInjected = draftEffort
     ? caps.promptInjectedEffortLevels.includes(draftEffort)
     : false;
+  const isAutoDraftEffort =
+    draftEffort === AUTO_EFFORT_VALUE && supportsAutoEffortRouting(provider, caps);
   const promptEffort =
     provider === "opencode"
       ? resolveLabeledOptionValue(caps.variantOptions, draftEffort)
       : draftEffort &&
           !isPromptInjected &&
-          (provider === "codex"
-            ? classifyCodexReasoningEffortSupport({
-                model,
-                effort: draftEffort,
-                ...(runtimeModel ? { runtimeModel } : {}),
-              }) !== "unsupported"
-            : hasEffortLevel(caps, draftEffort))
+          (isAutoDraftEffort ||
+            (provider === "codex"
+              ? classifyCodexReasoningEffortSupport({
+                  model,
+                  effort: draftEffort,
+                  ...(runtimeModel ? { runtimeModel } : {}),
+                }) !== "unsupported"
+              : hasEffortLevel(caps, draftEffort)))
         ? draftEffort
         : defaultEffort && hasEffortLevel(caps, defaultEffort)
           ? defaultEffort

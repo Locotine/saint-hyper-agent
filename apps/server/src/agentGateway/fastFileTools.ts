@@ -51,6 +51,11 @@ export interface FastFileToolsInput {
   readonly resolveWorkspaceRoot: (context: ToolContext) => Effect.Effect<string | null>;
 }
 
+// Keep Saint's fast file tools eagerly loaded in Claude Code instead of
+// deferring them behind ToolSearch, so models immediately see hashline reads,
+// in-place patchers, batching, and filtered check execution alongside native tools.
+const FAST_FILE_TOOL_META = { "anthropic/alwaysLoad": true } as const;
+
 const toToolError = (error: unknown) => {
   if (error instanceof ToolInputError) return error;
   if (error instanceof FastToolsError)
@@ -215,6 +220,7 @@ export function makeAgentGatewayFastFileTools(input: FastFileToolsInput): Readon
         additionalProperties: false,
       },
       annotations: { title: "Fast code read", ...READ_ONLY_TOOL_ANNOTATIONS },
+      _meta: FAST_FILE_TOOL_META,
     },
     handler: (args, context) =>
       asToolResult(
@@ -317,6 +323,7 @@ export function makeAgentGatewayFastFileTools(input: FastFileToolsInput): Readon
         additionalProperties: false,
       },
       annotations: { title: "Fast code search", ...READ_ONLY_TOOL_ANNOTATIONS },
+      _meta: FAST_FILE_TOOL_META,
     },
     handler: (args, context) =>
       asToolResult(
@@ -423,6 +430,7 @@ export function makeAgentGatewayFastFileTools(input: FastFileToolsInput): Readon
         additionalProperties: false,
       },
       annotations: { title: "Patch lines by anchor", ...WRITE_TOOL_ANNOTATIONS },
+      _meta: FAST_FILE_TOOL_META,
     },
     handler: (args, context) =>
       asToolResult(
@@ -550,6 +558,7 @@ export function makeAgentGatewayFastFileTools(input: FastFileToolsInput): Readon
         additionalProperties: false,
       },
       annotations: { title: "Replace across files", ...WRITE_TOOL_ANNOTATIONS },
+      _meta: FAST_FILE_TOOL_META,
     },
     handler: (args, context) =>
       asToolResult(
@@ -648,6 +657,7 @@ export function makeAgentGatewayFastFileTools(input: FastFileToolsInput): Readon
         additionalProperties: false,
       },
       annotations: { title: "Patch JSON/JSONC/TOML", ...WRITE_TOOL_ANNOTATIONS },
+      _meta: FAST_FILE_TOOL_META,
     },
     handler: (args, context) =>
       asToolResult(
@@ -717,6 +727,7 @@ export function makeAgentGatewayFastFileTools(input: FastFileToolsInput): Readon
         additionalProperties: false,
       },
       annotations: { title: "Patch symbol by name", ...WRITE_TOOL_ANNOTATIONS },
+      _meta: FAST_FILE_TOOL_META,
     },
     handler: (args, context) =>
       asToolResult(
@@ -961,6 +972,7 @@ export function makeAgentGatewayFastFileTools(input: FastFileToolsInput): Readon
         idempotentHint: false,
         openWorldHint: false,
       },
+      _meta: FAST_FILE_TOOL_META,
     },
     handler: (args, context) =>
       asToolResult(
@@ -1201,6 +1213,7 @@ export function makeAgentGatewayFastFileTools(input: FastFileToolsInput): Readon
         idempotentHint: false,
         openWorldHint: false,
       },
+      _meta: FAST_FILE_TOOL_META,
     },
     handler: (args, context) =>
       asToolResult(

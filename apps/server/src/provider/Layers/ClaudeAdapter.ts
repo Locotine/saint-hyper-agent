@@ -1240,13 +1240,17 @@ function toPermissionMode(value: unknown): PermissionMode | undefined {
 function claudeModelCapabilities(model: ModelInfo): ModelCapabilities {
   const base = getModelCapabilities(PROVIDER, model.resolvedModel ?? model.value);
   const apiEfforts = model.supportsEffort === false ? [] : model.supportedEffortLevels;
-  const nativeEfforts: EffortOption[] | undefined = apiEfforts?.map((value) => ({
-    value,
-    label:
-      base.reasoningEffortLevels.find((level) => level.value === value)?.label ??
-      (value === "xhigh" ? "Extra High" : value.charAt(0).toUpperCase() + value.slice(1)),
-    controlSource: "api-effort",
-  }));
+  const nativeEfforts: EffortOption[] | undefined = apiEfforts?.map((value) => {
+    const baseOption = base.reasoningEffortLevels.find((level) => level.value === value);
+    return {
+      value,
+      label:
+        baseOption?.label ??
+        (value === "xhigh" ? "Extra High" : value.charAt(0).toUpperCase() + value.slice(1)),
+      controlSource: "api-effort",
+      ...(baseOption?.isDefault ? { isDefault: true as const } : {}),
+    };
+  });
   const modes = nativeEfforts?.length
     ? base.reasoningEffortLevels.filter((level) =>
         level.controlSource === "provider-setting"
