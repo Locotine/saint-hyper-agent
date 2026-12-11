@@ -11,6 +11,7 @@ use crate::appsnap::AppSnapHost;
 use crate::backend::BackendSupervisor;
 use crate::browser::BrowserManager;
 use crate::cua_host::CuaDriverHost;
+use crate::fast_tools_host::FastToolsHostManager;
 use crate::lan_relay::LanRelayManager;
 use crate::pty_host::PtyHostManager;
 use crate::remote_ssh::RemoteSshManager;
@@ -232,6 +233,7 @@ pub struct DesktopSharedState {
     pub awaiting_quit_ready_id: Mutex<Option<String>>,
     pub backend: Arc<BackendSupervisor>,
     pub pty_host: Arc<PtyHostManager>,
+    pub fast_tools_host: Arc<FastToolsHostManager>,
     pub browser: Arc<BrowserManager>,
     pub cua_host: Arc<CuaDriverHost>,
     pub appsnap: Arc<AppSnapHost>,
@@ -250,6 +252,7 @@ impl DesktopSharedState {
         // Hosts connected when the app last ran come back; their rows show any failure.
         remote_ssh.auto_connect_saved_hosts();
         let pty_host = Arc::new(PtyHostManager::new());
+        let fast_tools_host = Arc::new(FastToolsHostManager::start());
         let updater = Arc::new(UpdaterCoordinator::new());
         let backend = Arc::new(BackendSupervisor::new(paths.clone()));
         let lan_relay = Arc::new(LanRelayManager::new(
@@ -279,6 +282,7 @@ impl DesktopSharedState {
             awaiting_quit_ready_id: Mutex::new(None),
             backend,
             pty_host,
+            fast_tools_host,
             browser,
             cua_host,
             appsnap,

@@ -1,0 +1,99 @@
+{
+  "generatedAt": "2026-12-11T17:05:17.073Z",
+  "platform": "win32",
+  "schemaAndPolicy": {
+    "policyApprovalChars": 3880,
+    "policyFullAccessChars": 4011,
+    "fastToolsReadOnlyCount": 2,
+    "fastToolsReadOnlySchemaChars": 2222,
+    "fastToolsFullAccessCount": 5,
+    "fastToolsFullAccessSchemaChars": 6610
+  },
+  "payloadMetrics": {
+    "sampleFile": "apps/server/src/agentGateway/editorTools.ts",
+    "fullFileChars": 47672,
+    "outlineChars": 3260,
+    "symbolChars": 1350,
+    "unchangedChars": 115,
+    "outlineReductionPct": 93.2,
+    "symbolReductionPct": 97.2
+  },
+  "latency": {
+    "typescript": {
+      "backend": "typescript",
+      "readLines": {
+        "p50Ms": 0.72,
+        "p95Ms": 0.86,
+        "minMs": 0.61
+      },
+      "readOutline": {
+        "p50Ms": 4.91,
+        "p95Ms": 8.95,
+        "minMs": 3.3
+      },
+      "readSymbol": {
+        "p50Ms": 3.16,
+        "p95Ms": 4.57,
+        "minMs": 2.29
+      },
+      "searchScoped": {
+        "p50Ms": 324.11,
+        "p95Ms": 348,
+        "minMs": 297.09
+      },
+      "patchLines": {
+        "p50Ms": 1,
+        "p95Ms": 2.64,
+        "minMs": 0.89
+      },
+      "patchStructured": {
+        "p50Ms": 0.94,
+        "p95Ms": 1.06,
+        "minMs": 0.82
+      },
+      "syntaxCheck": {
+        "p50Ms": 3.01,
+        "p95Ms": 5.36,
+        "minMs": 2.22
+      }
+    },
+    "rustBridge": {
+      "backend": "rust-bridge",
+      "readLines": {
+        "p50Ms": 0.63,
+        "p95Ms": 0.79,
+        "minMs": 0.51
+      },
+      "readOutline": {
+        "p50Ms": 0.69,
+        "p95Ms": 0.9,
+        "minMs": 0.62
+      },
+      "readSymbol": {
+        "p50Ms": 0.72,
+        "p95Ms": 0.95,
+        "minMs": 0.61
+      },
+      "searchScoped": {
+        "p50Ms": 25.76,
+        "p95Ms": 29.63,
+        "minMs": 21.61
+      },
+      "patchLines": {
+        "p50Ms": 0.73,
+        "p95Ms": 0.86,
+        "minMs": 0.63
+      },
+      "patchStructured": {
+        "p50Ms": 0.78,
+        "p95Ms": 0.83,
+        "minMs": 0.61
+      },
+      "syntaxCheck": {
+        "p50Ms": 0.43,
+        "p95Ms": 0.57,
+        "minMs": 0.39
+      }
+    }
+  }
+}

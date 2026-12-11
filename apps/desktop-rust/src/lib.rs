@@ -9,6 +9,8 @@ mod badge;
 mod browser;
 mod cua_host;
 mod electron_storage;
+pub mod fast_tools;
+pub mod fast_tools_host;
 mod lan_relay;
 mod pty_host;
 mod remote_ssh;
@@ -313,6 +315,7 @@ fn cleanup_all_managed_resources(state: &DesktopSharedState) {
     let _ = state.window_state_persister.flush_sync();
     state.backend.begin_shutdown();
     state.pty_host.kill_all_sync();
+    state.fast_tools_host.stop_sync();
     state.lan_relay.stop_sync();
     state.remote_ssh.kill_all_tunnels();
     state.cua_host.kill_sync();
@@ -2872,6 +2875,8 @@ pub fn run() {
                     cua_host_socket: Some(state_for_server.cua_host.socket_path().to_string()),
                     pty_bridge_port: Some(state_for_server.pty_host.bridge_port()),
                     pty_bridge_token: Some(state_for_server.pty_host.bridge_token().to_string()),
+                    fast_tools_port: Some(state_for_server.fast_tools_host.bridge_port()),
+                    fast_tools_token: Some(state_for_server.fast_tools_host.bridge_token().to_string()),
                 };
                 for attempt in 1..=BACKEND_MAX_CONSECUTIVE_START_FAILURES {
                     if state_for_server.backend.is_shutting_down() {

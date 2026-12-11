@@ -54,6 +54,8 @@ pub struct SidecarRuntimeBridgeConfig {
     pub cua_host_socket: Option<String>,
     pub pty_bridge_port: Option<u16>,
     pub pty_bridge_token: Option<String>,
+    pub fast_tools_port: Option<u16>,
+    pub fast_tools_token: Option<String>,
 }
 
 #[cfg(unix)]
@@ -344,6 +346,14 @@ impl BackendSupervisor {
             if pty_port > 0 && !pty_token.is_empty() {
                 cmd.env("SAINT_RUST_PTY_PORT", pty_port.to_string())
                     .env("SAINT_RUST_PTY_TOKEN", pty_token);
+            }
+        }
+        if let (Some(fast_tools_port), Some(ref fast_tools_token)) =
+            (bridge.fast_tools_port, &bridge.fast_tools_token)
+        {
+            if fast_tools_port > 0 && !fast_tools_token.is_empty() {
+                cmd.env("SAINT_RUST_TOOLS_PORT", fast_tools_port.to_string())
+                    .env("SAINT_RUST_TOOLS_TOKEN", fast_tools_token);
             }
         }
 
