@@ -17,10 +17,17 @@ import { APP_DISPLAY_NAME } from "./branding";
 import { isElectron } from "./env";
 import { readDesktopWindowTranslucency } from "./lib/desktopWindowTranslucency";
 import { installGlassOverlayCutout } from "./lib/glassOverlayCutout";
+import { installPwaSafeAreaSync } from "./lib/pwaSafeArea";
 import { installRendererErrorDiagnostics } from "./lib/rendererErrorDiagnostics";
 
 const disposeRendererDiagnostics = installRendererErrorDiagnostics();
-if (import.meta.hot) import.meta.hot.dispose(() => disposeRendererDiagnostics?.());
+const disposePwaSafeAreaSync = installPwaSafeAreaSync();
+if (import.meta.hot) {
+  import.meta.hot.dispose(() => {
+    disposeRendererDiagnostics?.();
+    disposePwaSafeAreaSync();
+  });
+}
 
 // Before the first render: settings hooks read the stored rail on mount.
 revealHubsRailItemOnce();

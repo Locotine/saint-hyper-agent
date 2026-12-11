@@ -39,7 +39,7 @@ export function ExpandedImageOverlay({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 px-4 py-6 [-webkit-app-region:no-drag]"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 pt-[calc(1.5rem+var(--app-safe-area-top))] pr-[calc(1rem+var(--app-safe-area-right))] pb-[calc(1.5rem+var(--app-safe-area-bottom))] pl-[calc(1rem+var(--app-safe-area-left))] [-webkit-app-region:no-drag]"
       role="dialog"
       aria-modal="true"
       aria-label="Expanded image preview"

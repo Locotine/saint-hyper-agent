@@ -665,7 +665,7 @@ function ChatRouteLayout() {
   // would have gotten inside <Sidebar> (otherwise dragging to resize stops working).
   // `data-sidebar-side` on the provider selects the seam geometry.
   const mainContentShell = (
-    <div ref={setRouteColumn} className="relative flex h-dvh min-h-0 min-w-0 flex-1">
+    <div ref={setRouteColumn} className="relative flex h-full min-h-0 min-w-0 flex-1">
       <div aria-hidden className="app-rail-header-divider" />
       {isEditorView ? null : (
         <SidebarInstanceProvider side="left" resizable={THREAD_SIDEBAR_RESIZABLE}>
@@ -686,7 +686,7 @@ function ChatRouteLayout() {
       defaultOpen
       open={resolvedSidebarOpen}
       onOpenChange={handleSidebarOpenChange}
-      className="h-dvh overflow-hidden bg-[var(--app-rail-shell-background)]"
+      className="h-[var(--app-viewport-height)] min-h-0 overflow-hidden bg-[var(--app-rail-shell-background)] app-shell-safe-area"
       style={{ "--app-top-strip-height": `${CHAT_SURFACE_HEADER_HEIGHT_PX}px` } as CSSProperties}
       data-sidebar-side="left"
       data-sidebar-layout="rail"

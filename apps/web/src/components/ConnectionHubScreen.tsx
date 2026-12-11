@@ -415,7 +415,7 @@ export function ConnectionHubScreen() {
           role="dialog"
           aria-modal="true"
           aria-label="Saint host connections"
-          className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-background/95 p-4 backdrop-blur-sm"
+          className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-background/95 pt-[calc(1rem+var(--app-safe-area-top))] pr-[calc(1rem+var(--app-safe-area-right))] pb-[calc(1rem+var(--app-safe-area-bottom))] pl-[calc(1rem+var(--app-safe-area-left))] backdrop-blur-sm"
         >
           <div className="w-full max-w-lg rounded-2xl border border-border bg-card p-5 shadow-xl">
             <div className="mb-4 flex items-center gap-2.5">
@@ -434,7 +434,7 @@ export function ConnectionHubScreen() {
 
       {/* Non-blocking pill when an already-loaded session temporarily loses connection */}
       {transportDisconnected && threadsHydrated && !hubOpen ? (
-        <div className="pointer-events-none fixed inset-x-0 bottom-3 z-40 flex justify-center px-3 pb-[env(safe-area-inset-bottom)]">
+        <div className="pointer-events-none fixed inset-x-0 bottom-3 z-40 flex justify-center px-3 pb-[var(--app-safe-area-bottom)]">
           <div className="pointer-events-auto flex items-center gap-2.5 rounded-full border border-border/80 bg-popover/95 px-3.5 py-1.5 text-ui-xs text-foreground shadow-lg backdrop-blur">
             <Spinner className="size-3.5" />
             <span>Reconnecting to host…</span>

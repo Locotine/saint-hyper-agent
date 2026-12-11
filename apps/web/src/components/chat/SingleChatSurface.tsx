@@ -28,6 +28,7 @@ import { readEditorViewState, storeEditorViewState } from "../../editorViewState
 import { useBrowserPanelDesktopBridge } from "../../hooks/useBrowserPanelDesktopBridge";
 import { useDockPaneRuntimeActivation } from "../../hooks/useDockPaneRuntimeActivation";
 import { useHandleNewThread } from "../../hooks/useHandleNewThread";
+import { useIsMobile } from "../../hooks/useMediaQuery";
 import { useDevicePaneOpenRequests } from "../../hooks/useDeviceEventBridge";
 import { useDeviceSupport } from "../../hooks/useDeviceSupport";
 import { useRepoDiffTotals } from "../../hooks/useRepoDiffTotals";
@@ -252,6 +253,7 @@ export function SingleChatSurface(props: {
     gitCwd: workspaceRoot,
     isGitRepo: hasGitRepository,
   });
+  const isMobile = useIsMobile();
   const hasDeviceSupport = useDeviceSupport();
   const dockLauncherItems = resolveRightDockLauncherItems({
     hasWorkspace: workspaceRoot !== null,
@@ -611,12 +613,21 @@ export function SingleChatSurface(props: {
     });
   const handleReferenceInChat = (reference: ChatFileReference) => {
     appendChatFileReference(props.threadId, reference, chatHost.hostId);
+    if (isMobile) {
+      setDockOpen(props.threadId, false);
+    }
   };
   const handleAskWhyInChat = (reference: ChatFileReference) => {
     appendComposerPromptText(props.threadId, buildWhyLinesPrompt(reference), chatHost.hostId);
+    if (isMobile) {
+      setDockOpen(props.threadId, false);
+    }
   };
   const handleCommentInChat = (comment: FileCommentSelection) => {
     addChatFileComment(props.threadId, comment, chatHost.hostId);
+    if (isMobile) {
+      setDockOpen(props.threadId, false);
+    }
   };
 
   // Hover warm-up shared by both surfaces' file openers: file contents land in
@@ -718,6 +729,33 @@ export function SingleChatSurface(props: {
       });
     });
   };
+
+  const hasRoutePanelSearchIntent =
+    props.search.panel !== undefined ||
+    props.search.diff !== undefined ||
+    props.search.diffTurnId !== undefined ||
+    props.search.diffFilePath !== undefined;
+  // On mobile phones, the right dock opens as a full-width overlay sheet. Never auto-cover the
+  // chat with a stale persisted `open: true` dock when landing on or switching to a thread unless
+  // the route explicitly asked for a panel (e.g. `?panel=diff`).
+  const collapsedMobileDockThreadIdRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!isMobile) {
+      collapsedMobileDockThreadIdRef.current = null;
+      return;
+    }
+    if (collapsedMobileDockThreadIdRef.current === props.threadId) {
+      return;
+    }
+    collapsedMobileDockThreadIdRef.current = props.threadId;
+    if (hasRoutePanelSearchIntent) {
+      return;
+    }
+    const currentDock = selectRightDockState(props.threadId)(useRightDockStore.getState());
+    if (currentDock.open) {
+      setDockOpen(props.threadId, false);
+    }
+  }, [hasRoutePanelSearchIntent, isMobile, props.threadId, setDockOpen]);
 
   useEffect(() => {
     const { nextAppliedSearchKey, panelPatch } = resolveRoutePanelBootstrap({

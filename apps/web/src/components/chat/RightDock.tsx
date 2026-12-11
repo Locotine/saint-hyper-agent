@@ -19,7 +19,13 @@ import {
   EMPTY_PANE_ID_SET,
   reconcileKeepMountedPaneIds,
 } from "~/lib/dockPaneActivation";
-import { LayoutRightIcon, PanelCollapseIcon, PanelExpandIcon, PlusSignIcon } from "~/lib/icons";
+import {
+  LayoutRightIcon,
+  PanelCollapseIcon,
+  PanelExpandIcon,
+  PlusSignIcon,
+  XIcon,
+} from "~/lib/icons";
 import type {
   RightDockPane,
   RightDockPaneKind,
@@ -231,7 +237,7 @@ export function RightDock(props: RightDockProps) {
   const openWidthFraction = props.openWidthFraction ?? 0.5;
   const activePaneKind = activePane?.kind ?? null;
   useEffect(() => {
-    if (!props.state.open) {
+    if (isMobile || !props.state.open) {
       return;
     }
     const wrapper = contentRef.current?.closest<HTMLElement>("[data-slot='sidebar-wrapper']");
@@ -248,7 +254,7 @@ export function RightDock(props: RightDockProps) {
     if (openWidth > 0) {
       wrapper.style.setProperty("--sidebar-width", `${Math.max(minWidth, openWidth)}px`);
     }
-  }, [props.state.open, minWidth, openWidthFraction, activePaneKind]);
+  }, [isMobile, props.state.open, minWidth, openWidthFraction, activePaneKind]);
   // Mounted in id order rather than tab order: reordering the tabs must not move a pane's
   // DOM node, which would reload an embedded frame (the panes overlap, so order is unseen).
   const renderedPanes = props.state.panes
@@ -287,6 +293,8 @@ export function RightDock(props: RightDockProps) {
       defaultOpen={false}
       open={props.state.open}
       onOpenChange={props.onOpenChange}
+      openMobile={props.state.open}
+      onOpenMobileChange={props.onOpenChange}
       className="w-auto min-h-0 flex-none bg-transparent"
       style={{ "--sidebar-width": props.defaultWidth } as CSSProperties}
     >
@@ -399,13 +407,13 @@ export function RightDock(props: RightDockProps) {
             <IconButton
               variant="chrome"
               size="icon-xs"
-              label="Collapse panel"
-              tooltip="Collapse panel"
+              label={isMobile ? "Close panel" : "Collapse panel"}
+              tooltip={isMobile ? "Close panel" : "Collapse panel"}
               tooltipSide="bottom"
               className={DOCK_HEADER_ICON_BUTTON_CLASS}
               onClick={props.onCollapse}
             >
-              <LayoutRightIcon className="size-4" />
+              {isMobile ? <XIcon className="size-4" /> : <LayoutRightIcon className="size-4" />}
             </IconButton>
           </div>
           <div className="relative min-h-0 flex-1">

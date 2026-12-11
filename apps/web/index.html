@@ -59,6 +59,11 @@
         min-height: 100vh;
         min-height: 100dvh;
       }
+      @media (display-mode: standalone), (display-mode: fullscreen) {
+        #root {
+          min-height: 100vh;
+        }
+      }
       .app-boot-splash {
         position: fixed;
         inset: 0;

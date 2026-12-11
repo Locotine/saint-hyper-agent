@@ -633,14 +633,14 @@ function Toasts({ position: positionProp }: { position: ToastPosition }) {
         className={cn(
           "fixed z-[200] mx-auto flex w-[calc(100%-var(--toast-inset)*2)] max-w-sm [--toast-inset:--spacing(4)] sm:[--toast-inset:--spacing(8)]",
           // Vertical positioning; corner toasts clear the top bar
-          // (CHAT_SURFACE_HEADER_HEIGHT_PX, literal so Tailwind can scan it).
-          "data-[position=top-center]:top-4",
-          "data-[position=top-left]:top-[calc(var(--toast-inset)+44px)]",
-          "data-[position=top-right]:top-[calc(var(--toast-inset)+44px)]",
-          "data-[position*=bottom]:bottom-(--toast-inset)",
+          // (CHAT_SURFACE_HEADER_HEIGHT_PX, literal so Tailwind can scan it) + safe areas.
+          "data-[position=top-center]:top-[calc(1rem+var(--app-safe-area-top))]",
+          "data-[position=top-left]:top-[calc(var(--toast-inset)+44px+var(--app-safe-area-top))]",
+          "data-[position=top-right]:top-[calc(var(--toast-inset)+44px+var(--app-safe-area-top))]",
+          "data-[position*=bottom]:bottom-[calc(var(--toast-inset)+var(--app-safe-area-bottom))]",
           // Horizontal positioning
-          "data-[position*=left]:left-(--toast-inset)",
-          "data-[position*=right]:right-(--toast-inset)",
+          "data-[position*=left]:left-[calc(var(--toast-inset)+var(--app-safe-area-left))]",
+          "data-[position*=right]:right-[calc(var(--toast-inset)+var(--app-safe-area-right))]",
           "data-[position*=center]:-translate-x-1/2 data-[position*=center]:left-1/2",
         )}
         data-position={position}

@@ -204,7 +204,7 @@ function applyThemeState(state: ThemeState, suppressTransitions = false) {
 
   syncDesktopTheme(state.mode);
   syncDesktopWindowMaterial(cssVariableBuild.material, translucency.blur);
-  syncThemeColorMetaTag(variant);
+  syncThemeColorMetaTag(activeTheme.theme.surface, variant);
 
   if (suppressTransitions) {
     // Force a reflow so the no-transitions class takes effect before removal.
@@ -216,17 +216,49 @@ function applyThemeState(state: ThemeState, suppressTransitions = false) {
   }
 }
 
-function syncThemeColorMetaTag(variant: ThemeVariant) {
-  if (typeof document === "undefined") return;
-  const color = variant === "dark" ? "#0b0d12" : "#ffffff";
-  let meta = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]');
-  if (!meta) {
-    meta = document.createElement("meta");
-    meta.name = "theme-color";
-    document.head.appendChild(meta);
+function resolveShellThemeColorHex(surfaceHex: string, variant: ThemeVariant): string {
+  const fallback = variant === "dark" ? "#242424" : "#f7f7f7";
+  const cleaned = surfaceHex.trim().replace(/^#/, "");
+  if (!/^[0-9a-f]{6}$/i.test(cleaned)) {
+    return fallback;
   }
-  if (meta.content !== color) {
-    meta.content = color;
+  const r = Number.parseInt(cleaned.slice(0, 2), 16);
+  const g = Number.parseInt(cleaned.slice(2, 4), 16);
+  const b = Number.parseInt(cleaned.slice(4, 6), 16);
+  // Mirror `--app-rail-shell-tone`: 95% surface + 5% white in dark, 97% surface + 3% black in light.
+  const mix = (channel: number) =>
+    Math.round(variant === "dark" ? channel * 0.95 + 255 * 0.05 : channel * 0.97);
+  const toHex = (channel: number) =>
+    Math.max(0, Math.min(255, channel)).toString(16).padStart(2, "0");
+  return `#${toHex(mix(r))}${toHex(mix(g))}${toHex(mix(b))}`;
+}
+
+function syncThemeColorMetaTag(surfaceHex: string, variant: ThemeVariant) {
+  if (
+    typeof document === "undefined" ||
+    !document.head ||
+    typeof document.head.querySelectorAll !== "function"
+  ) {
+    return;
+  }
+  const color = resolveShellThemeColorHex(surfaceHex, variant);
+  const existing = document.head.querySelectorAll<HTMLMetaElement>('meta[name="theme-color"]');
+  let activeMeta: HTMLMetaElement | null = null;
+  for (const meta of existing) {
+    if (meta.dataset.saintThemeColor === "active") {
+      activeMeta = meta;
+    } else {
+      meta.remove();
+    }
+  }
+  if (!activeMeta) {
+    activeMeta = document.createElement("meta");
+    activeMeta.name = "theme-color";
+    activeMeta.dataset.saintThemeColor = "active";
+    document.head.appendChild(activeMeta);
+  }
+  if (activeMeta.content !== color) {
+    activeMeta.content = color;
   }
 }
 

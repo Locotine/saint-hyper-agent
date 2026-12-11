@@ -7,6 +7,7 @@ import { render } from "vitest-browser-react";
 
 import {
   Sidebar,
+  SidebarInset,
   SidebarProvider,
   SidebarTrigger,
   SIDEBAR_OFFCANVAS_MOTION_CLASS,
@@ -123,4 +124,89 @@ describe("sidebar toggles", () => {
       }
     },
   );
+
+  it("applies PWA safe-area top and bottom insets without clipping or double-padding on mobile portrait and landscape", async () => {
+    const root = document.documentElement;
+    await page.viewport(393, 852);
+    root.style.setProperty("--app-safe-area-top-fallback", "59px");
+    root.style.setProperty("--app-safe-area-bottom-fallback", "34px");
+
+    const screen = await render(
+      <SidebarProvider
+        defaultOpen
+        data-sidebar-layout="rail"
+        className="h-[var(--app-viewport-height)] min-h-0 overflow-hidden app-shell-safe-area"
+        style={{ "--app-top-strip-height": "44px" } as React.CSSProperties}
+      >
+        <Sidebar side="left" collapsible="offcanvas">
+          <div data-testid="mobile-sidebar-top">Mobile sidebar item</div>
+        </Sidebar>
+        <div className="relative flex h-full min-h-0 min-w-0 flex-1">
+          <div
+            data-testid="route-card"
+            className="chat-content-card relative flex h-dvh min-h-0 min-w-0 flex-1 overflow-hidden"
+          >
+            <SidebarInset className="h-dvh min-h-0 overflow-hidden">
+              <header data-testid="mobile-header" className="flex h-[44px] items-center px-3">
+                <SidebarTrigger aria-label="Open mobile drawer" />
+              </header>
+              <div className="flex-1" />
+              <footer data-testid="mobile-composer" className="h-12">
+                Composer
+              </footer>
+            </SidebarInset>
+          </div>
+        </div>
+      </SidebarProvider>,
+    );
+
+    try {
+      const headerRect = screen.container
+        .querySelector<HTMLElement>('[data-testid="mobile-header"]')!
+        .getBoundingClientRect();
+      const cardRect = screen.container
+        .querySelector<HTMLElement>('[data-testid="route-card"]')!
+        .getBoundingClientRect();
+      const composerRect = screen.container
+        .querySelector<HTMLElement>('[data-testid="mobile-composer"]')!
+        .getBoundingClientRect();
+
+      expect(headerRect.top).toBeCloseTo(59, 0);
+      expect(cardRect.bottom).toBeLessThanOrEqual(852 - 34);
+      expect(composerRect.bottom).toBeLessThanOrEqual(852 - 34);
+
+      await page.getByRole("button", { name: "Open mobile drawer" }).click();
+      await expect.element(page.getByTestId("mobile-sidebar-top")).toBeVisible();
+
+      const mobileSidebarTopRect = document
+        .querySelector<HTMLElement>('[data-testid="mobile-sidebar-top"]')!
+        .getBoundingClientRect();
+      // Exactly 59px from top (cleared once, never double-padded to 118px).
+      expect(mobileSidebarTopRect.top).toBeCloseTo(59, 0);
+
+      // Rotate to landscape (iPhone 15 Pro landscape: left=59, right=59, top=0, bottom=21).
+      await page.viewport(852, 393);
+      root.style.setProperty("--app-safe-area-top-fallback", "0px");
+      root.style.setProperty("--app-safe-area-right-fallback", "59px");
+      root.style.setProperty("--app-safe-area-bottom-fallback", "21px");
+      root.style.setProperty("--app-safe-area-left-fallback", "59px");
+
+      const landscapeCardRect = screen.container
+        .querySelector<HTMLElement>('[data-testid="route-card"]')!
+        .getBoundingClientRect();
+      const landscapeComposerRect = screen.container
+        .querySelector<HTMLElement>('[data-testid="mobile-composer"]')!
+        .getBoundingClientRect();
+
+      expect(landscapeCardRect.left).toBeGreaterThanOrEqual(59);
+      expect(landscapeCardRect.right).toBeLessThanOrEqual(852 - 59);
+      expect(landscapeComposerRect.bottom).toBeLessThanOrEqual(393 - 21);
+    } finally {
+      await screen.unmount();
+      root.style.removeProperty("--app-safe-area-top-fallback");
+      root.style.removeProperty("--app-safe-area-right-fallback");
+      root.style.removeProperty("--app-safe-area-bottom-fallback");
+      root.style.removeProperty("--app-safe-area-left-fallback");
+    }
+  });
 });

@@ -356,7 +356,7 @@ function RootRouteView() {
   if (!readLocalNativeApi()) {
     return (
       <>
-        <div className="flex h-screen flex-col bg-background text-foreground">
+        <div className="flex h-[var(--app-viewport-height)] flex-col bg-background text-foreground app-shell-safe-area">
           <div className="flex flex-1 items-center justify-center">
             <p className="text-ui leading-snug text-muted-foreground">
               Connecting to {APP_DISPLAY_NAME} server...
@@ -420,7 +420,7 @@ function TransportCompatibilityView({ issue }: { issue: WsCompatibilityError }) 
         : "Reload the app. If this repeats, restart Saint so the client and server use matching builds.";
 
   return (
-    <div className="relative flex min-h-screen items-center justify-center overflow-hidden bg-background px-4 py-10 text-foreground sm:px-6">
+    <div className="relative flex min-h-[var(--app-viewport-height)] items-center justify-center overflow-hidden bg-background px-4 py-10 text-foreground app-shell-safe-area sm:px-6">
       <div className="pointer-events-none absolute inset-0 opacity-80">
         <div className="absolute inset-x-0 top-0 h-44 bg-[radial-gradient(44rem_16rem_at_top,color-mix(in_srgb,var(--color-amber-500)_16%,transparent),transparent)]" />
         <div className="absolute inset-0 bg-[linear-gradient(145deg,color-mix(in_srgb,var(--background)_90%,var(--color-black))_0%,var(--background)_55%)]" />
@@ -978,7 +978,7 @@ function RootRouteErrorView({ error, reset }: ErrorComponentProps) {
   const details = errorDetails(error);
 
   return (
-    <div className="relative flex min-h-screen items-center justify-center overflow-hidden bg-background px-4 py-10 text-foreground sm:px-6">
+    <div className="relative flex min-h-[var(--app-viewport-height)] items-center justify-center overflow-hidden bg-background px-4 py-10 text-foreground app-shell-safe-area sm:px-6">
       <div className="pointer-events-none absolute inset-0 opacity-80">
         <div className="absolute inset-x-0 top-0 h-44 bg-[radial-gradient(44rem_16rem_at_top,color-mix(in_srgb,var(--color-red-500)_16%,transparent),transparent)]" />
         <div className="absolute inset-0 bg-[linear-gradient(145deg,color-mix(in_srgb,var(--background)_90%,var(--color-black))_0%,var(--background)_55%)]" />

@@ -22,6 +22,24 @@ import type { WhatsNewEntry } from "./logic";
 
 export const WHATS_NEW_ENTRIES: readonly WhatsNewEntry[] = [
   {
+    version: "1.4.2",
+    date: "Dec 11",
+    features: [
+      {
+        id: "mobile-pwa-safe-area-layout",
+        title: "Fixed mobile PWA top-edge clipping across iPhones, iPads & Android",
+        description:
+          "Installed standalone PWAs now clear the iPhone Dynamic Island, notch, status bar, Android edge-to-edge cutouts, and home indicator in both portrait and landscape — across the main header, composer, sidebar drawer, dialogs, toasts, and connection overlays — with automatic status-bar theme color matching.",
+      },
+      {
+        id: "mobile-right-sidebar-sheet",
+        title: "Enabled the Right Sidebar on mobile PWA & web",
+        description:
+          "Tapping the Right Sidebar toggle, diff badge, file link, or subagents pill on a phone now opens the full-height Right Dock sheet (Review/Diff, Files & Preview, Terminal, Git, PR, Subagents, Side chats) with safe-area padding, a clear Close button, and swipe-right dismissal.",
+      },
+    ],
+  },
+  {
     version: "1.4.1",
     date: "Dec 10",
     features: [

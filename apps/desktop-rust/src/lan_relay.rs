@@ -3330,7 +3330,7 @@ fn pairing_html_page(error_msg: Option<&str>) -> String {
 <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
 <title>Saint Mobile &amp; LAN Pairing</title>
 <style>
-  body {{ background:#0b0d12; color:#f3f4f6; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; display:flex; align-items:center; justify-content:center; min-height:100vh; margin:0; padding:16px; box-sizing:border-box; }}
+  body {{ background:#0b0d12; color:#f3f4f6; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; display:flex; align-items:center; justify-content:center; min-height:100vh; min-height:100dvh; margin:0; padding:calc(16px + env(safe-area-inset-top, 0px)) calc(16px + env(safe-area-inset-right, 0px)) calc(16px + env(safe-area-inset-bottom, 0px)) calc(16px + env(safe-area-inset-left, 0px)); box-sizing:border-box; }}
   .card {{ background:#131722; border:1px solid #262c3d; border-radius:14px; max-width:380px; width:100%; padding:24px; box-shadow:0 16px 40px rgba(0,0,0,0.45); }}
   h1 {{ font-size:18px; margin:0 0 8px; font-weight:600; }}
   p {{ font-size:14px; color:#9ca3af; margin:0 0 16px; line-height:1.45; }}

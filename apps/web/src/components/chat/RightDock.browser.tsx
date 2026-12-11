@@ -588,3 +588,84 @@ it("shows its panes as content tabs that close, keep their width, and reorder", 
   await expect.element(screen.getByText("Document b.md", { exact: true })).toBeVisible();
   await screen.unmount();
 });
+
+it("opens and closes as a safe-area-padded mobile sheet, launches panels, and adds tabs via menu", async () => {
+  const root = document.documentElement;
+  await page.viewport(393, 852);
+  root.style.setProperty("--app-safe-area-top-fallback", "59px");
+  root.style.setProperty("--app-safe-area-bottom-fallback", "34px");
+
+  const { useState } = await import("react");
+  const { closePaneInState, createDefaultRightDockState, openPaneInState, setDockOpenInState } =
+    await import("../../rightDockStore.logic");
+  const { resolveRightDockLauncherItems } = await import("./rightDockPaneMeta");
+  const launcherItems = resolveRightDockLauncherItems({
+    hasWorkspace: true,
+    hasGitRepository: true,
+    hasReview: true,
+  });
+
+  function MobileHarness() {
+    const [state, setState] = useState<RightDockThreadState>(() => createDefaultRightDockState());
+    return (
+      <div className="h-dvh w-full">
+        <button
+          type="button"
+          onClick={() => setState((current) => setDockOpenInState(current, !current.open))}
+        >
+          Toggle right sidebar
+        </button>
+        <RightDock
+          state={state}
+          minWidth={300}
+          defaultWidth="50vw"
+          shouldAcceptWidth={() => true}
+          addMenuKinds={launcherItems.map(({ kind }) => kind)}
+          launcherItems={launcherItems}
+          onSelectPane={(id) => setState((current) => ({ ...current, activePaneId: id }))}
+          onClosePane={(id) => setState((current) => closePaneInState(current, id))}
+          onCollapse={() => setState((current) => setDockOpenInState(current, false))}
+          onOpenChange={(open) => setState((current) => setDockOpenInState(current, open))}
+          onAddPane={(kind) =>
+            setState((current) => openPaneInState(current, { paneId: `${kind}-1`, kind }))
+          }
+          renderPane={(pane) => (
+            <div data-testid={`mobile-pane-${pane.kind}`}>Pane {pane.kind}</div>
+          )}
+        />
+      </div>
+    );
+  }
+
+  const screen = await renderDock(<MobileHarness />);
+  try {
+    expect(document.querySelector('[data-slot="sidebar"][data-mobile="true"]')).toBeNull();
+
+    await page.getByRole("button", { name: "Toggle right sidebar" }).click();
+    await expect.element(page.getByRole("button", { name: "Open Files" })).toBeVisible();
+
+    const sheetContent = document.querySelector<HTMLElement>("[data-right-dock-content]")!;
+    // Clears the 59px iPhone Dynamic Island once (never double-padded to 118px).
+    expect(sheetContent.getBoundingClientRect().top).toBeCloseTo(59, 0);
+    expect(sheetContent.getBoundingClientRect().bottom).toBeLessThanOrEqual(852 - 34);
+
+    // Launch a panel from the mobile launcher and verify it mounts inside the open sheet.
+    await page.getByRole("button", { name: "Open Files" }).click();
+    await expect.element(page.getByTestId("mobile-pane-explorer")).toBeVisible();
+
+    // Open the "+" Add panel menu above the mobile sheet and open Terminal.
+    await page.getByRole("button", { name: "Add panel" }).click();
+    await page.getByRole("menuitem", { name: "Terminal" }).click();
+    await expect.element(page.getByTestId("mobile-pane-terminal")).toBeVisible();
+
+    // Close via the mobile Close panel button and confirm the sheet dismisses cleanly.
+    await page.getByRole("button", { name: "Close panel" }).click();
+    await expect
+      .poll(() => document.querySelector('[data-slot="sidebar"][data-mobile="true"]'))
+      .toBeNull();
+  } finally {
+    await screen.unmount();
+    root.style.removeProperty("--app-safe-area-top-fallback");
+    root.style.removeProperty("--app-safe-area-bottom-fallback");
+  }
+});
