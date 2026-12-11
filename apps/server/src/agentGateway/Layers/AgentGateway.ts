@@ -85,6 +85,7 @@ import {
   readStringArg,
 } from "../toolInput.ts";
 import { WRITE_TOOL_ANNOTATIONS, type ToolContext, type ToolEntry } from "../toolRuntime.ts";
+import { SAINT_TOOL_GROUPS, type SaintToolGroup } from "../toolDisclosure.ts";
 import { makeAgentGatewayMcpTransport } from "../mcpTransport.ts";
 import { makeClientScopedSnapshotQuery } from "../clientScopedSnapshotQuery.ts";
 import {
@@ -110,6 +111,8 @@ import { makeAgentGatewayComputerBrowserTools } from "../computerBrowserTools.ts
 import { computerApprovalDisplayArgs } from "../computerApprovalDisplay.ts";
 import { makeAgentGatewayDeviceTools } from "../deviceTools.ts";
 import { makeAgentGatewayEditorTools } from "../editorTools.ts";
+import { makeAgentGatewayFastFileTools } from "../fastFileTools.ts";
+import { createDefaultFastToolsEngine } from "../../fastTools/index.ts";
 import { EditorDebug } from "../../editor/Services/EditorDebug.ts";
 import { EditorLanguage } from "../../editor/Services/EditorLanguage.ts";
 import { DeviceService } from "../../device/Services/DeviceService.ts";
@@ -1189,6 +1192,11 @@ export const makeAgentGateway = Effect.gen(function* () {
     editorDebug,
     resolveWorkspaceRoot,
   });
+  const fastFileTools = makeAgentGatewayFastFileTools({
+    engine: createDefaultFastToolsEngine(),
+    editorLanguage,
+    resolveWorkspaceRoot,
+  });
   const projectAgentTools = makeProjectAgentTools({
     projectAgent: projectAgentService,
   });
@@ -1702,6 +1710,7 @@ export const makeAgentGateway = Effect.gen(function* () {
     ...(sapBus && ledger ? makeAgentGatewaySapTools({ sap: sapBus, ledger }) : []),
     ...browserTools,
     ...editorTools,
+    ...fastFileTools,
     ...kanbanTools,
     // Same switch as the todo.* RPCs: a build without Tasks offers agents no to-do tools.
     ...(isServerBetaFeatureEnabled("tasks") ? todoTools : []),
@@ -1730,6 +1739,35 @@ export const makeAgentGateway = Effect.gen(function* () {
     ...(isServerGroupsEnabled() ? [...projectAgentTools, ...(hubGateway?.tools ?? [])] : []),
   ];
 
+  // Only what a session is likely to use is listed; the rest is reached through
+  // saint_tools + saint_tool_call. Claude's harness already defers MCP schemas
+  // behind its own tool search, so Claude sessions keep the full list.
+  const hiddenToolGroups = (context: Pick<ToolContext, "callerProvider" | "callerThreadId">) =>
+    Effect.gen(function* () {
+      if (context.callerProvider === "claudeAgent") return new Set<SaintToolGroup>();
+      const hidden = new Set<SaintToolGroup>(SAINT_TOOL_GROUPS);
+      const threadId = ThreadId.makeUnsafe(context.callerThreadId);
+      if (flowService) {
+        const step = yield* flowService
+          .nodeForThread(threadId)
+          .pipe(Effect.catch(() => Effect.succeed(null)));
+        if (step !== null) hidden.delete("flow");
+      }
+      if (isServerGroupsEnabled()) {
+        const principal = yield* projectAgentService
+          .resolvePrincipalForThread(threadId)
+          .pipe(Effect.catch(() => Effect.succeed(null)));
+        if (
+          principal?.kind === "coordinator" ||
+          principal?.kind === "worker" ||
+          principal?.kind === "group-member"
+        ) {
+          hidden.delete("hub");
+        }
+      }
+      return hidden;
+    });
+
   // The computer family by name, read off the unfiltered catalog above: a
   // caller whose session was never granted computer control still gets a
   // capability_denied (and the denial card) when it calls one of these by
@@ -1746,6 +1784,7 @@ export const makeAgentGateway = Effect.gen(function* () {
       snapshotQuery,
       clientScoped: serverConfig.clientScoped,
       tools,
+      hiddenToolGroups,
       onCapabilityDenied: surfaceCapabilityDenial,
       // Namespace-insensitive: a session that never saw the catalog reaches
       // for prefixed spellings (saint_computer_click,

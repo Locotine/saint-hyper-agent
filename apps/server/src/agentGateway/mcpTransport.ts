@@ -15,6 +15,7 @@ import {
   JSON_RPC_INVALID_REQUEST,
   JSON_RPC_METHOD_NOT_FOUND,
   mcpToolResultError,
+  mcpToolResultJson,
   parseMcpMessage,
   type JsonRpcId,
   type JsonRpcRequest,
@@ -28,8 +29,58 @@ import {
   type ToolEntry,
 } from "./toolRuntime.ts";
 import { errorText } from "./toolInput.ts";
+import {
+  isSaintToolGroup,
+  SAINT_TOOL_DISPATCH_TOOL,
+  SAINT_TOOL_GROUP_SUMMARIES,
+  SAINT_TOOL_GROUPS,
+  SAINT_TOOLS_INDEX_TOOL,
+  saintToolGroupFor,
+  type SaintToolGroup,
+} from "./toolDisclosure.ts";
 
 const MCP_MAX_BATCH_MESSAGES = 50;
+const NO_HIDDEN_TOOL_GROUPS: ReadonlySet<SaintToolGroup> = new Set();
+
+const SAINT_TOOLS_INDEX_DEFINITION: ToolEntry["definition"] = {
+  name: SAINT_TOOLS_INDEX_TOOL,
+  description: `List Saint tools that are not loaded directly (${SAINT_TOOL_GROUPS.join(", ")}). Without arguments returns each group and its tool names; with group returns each tool's exact description and input schema. Call them with ${SAINT_TOOL_DISPATCH_TOOL}.`,
+  inputSchema: {
+    type: "object",
+    properties: {
+      group: { type: "string", enum: [...SAINT_TOOL_GROUPS], description: "Group to describe." },
+    },
+    additionalProperties: false,
+  },
+  annotations: {
+    title: "Saint tool index",
+    readOnlyHint: true,
+    destructiveHint: false,
+    idempotentHint: true,
+    openWorldHint: false,
+  },
+};
+
+const SAINT_TOOL_DISPATCH_DEFINITION: ToolEntry["definition"] = {
+  name: SAINT_TOOL_DISPATCH_TOOL,
+  description: `Call a Saint tool listed by ${SAINT_TOOLS_INDEX_TOOL}: pass its exact name and arguments matching its schema. Permissions, approvals, and active-turn checks are the same as a direct call.`,
+  inputSchema: {
+    type: "object",
+    properties: {
+      name: { type: "string", description: `Exact tool name from ${SAINT_TOOLS_INDEX_TOOL}.` },
+      arguments: { type: "object", description: "Arguments matching that tool's input schema." },
+    },
+    required: ["name"],
+    additionalProperties: false,
+  },
+  annotations: {
+    title: "Saint tool call",
+    readOnlyHint: false,
+    destructiveHint: false,
+    idempotentHint: false,
+    openWorldHint: false,
+  },
+};
 
 type McpJsonRpcResponse = Record<string, unknown>;
 
@@ -131,6 +182,15 @@ export function makeAgentGatewayMcpTransport(input: {
     readonly toolName: string;
     readonly callerThreadId: string;
   }) => Effect.Effect<{ readonly allowed: boolean; readonly reason: string }>;
+  /**
+   * Tool groups this caller does not see in `tools/list`. Hidden tools stay
+   * callable through `saint_tool_call`, which re-enters the ordinary
+   * `tools/call` path, so capability, active-turn, approval and policy checks
+   * are identical to a direct call. Omitted: every permitted tool is listed.
+   */
+  readonly hiddenToolGroups?: (
+    context: Omit<ToolContext, "jsonRpcRequestId">,
+  ) => Effect.Effect<ReadonlySet<SaintToolGroup>>;
 }): AgentGatewayShape["handleMcpPost"] {
   const toolsByName = new Map(input.tools.map((tool) => [tool.definition.name, tool]));
   // The catalog is immutable after construction, so the sanitized `tools/list`
@@ -145,7 +205,56 @@ export function makeAgentGatewayMcpTransport(input: {
       inputSchema: sanitizeToolInputSchema(tool.definition.inputSchema) as Record<string, unknown>,
     });
   }
-  const handleRequest = (request: JsonRpcRequest, context: Omit<ToolContext, "jsonRpcRequestId">) =>
+  const servedDefinition = (tool: ToolEntry): ToolEntry["definition"] =>
+    servedDefinitionByToolName.get(tool.definition.name) ?? {
+      ...tool.definition,
+      inputSchema: sanitizeToolInputSchema(tool.definition.inputSchema) as Record<string, unknown>,
+    };
+  const permittedTools = (context: Omit<ToolContext, "jsonRpcRequestId">) =>
+    filterToolsByCapability(input.tools, context.callerCapabilities)
+      // Discovery-only tools stay callable by exact name — toolsByName
+      // is built from the unfiltered catalog — but do not advertise.
+      .filter((tool) => tool.discoveryOnly !== true);
+  const hiddenGroupsFor = (context: Omit<ToolContext, "jsonRpcRequestId">) =>
+    input.hiddenToolGroups
+      ? input.hiddenToolGroups(context)
+      : Effect.succeed(NO_HIDDEN_TOOL_GROUPS);
+  const describeTools = (args: Record<string, unknown>, permitted: ReadonlyArray<ToolEntry>) => {
+    if (args.group === undefined) {
+      return mcpToolResultJson({
+        groups: SAINT_TOOL_GROUPS.flatMap((group) => {
+          const tools = permitted
+            .filter((tool) => saintToolGroupFor(tool.definition.name) === group)
+            .map((tool) => tool.definition.name);
+          return tools.length === 0
+            ? []
+            : [{ group, summary: SAINT_TOOL_GROUP_SUMMARIES[group], tools }];
+        }),
+        next: `Call ${SAINT_TOOLS_INDEX_TOOL} with {group} for exact schemas, then ${SAINT_TOOL_DISPATCH_TOOL} {name, arguments}.`,
+      });
+    }
+    if (!isSaintToolGroup(args.group)) {
+      return mcpToolResultError(`Unknown group. Use one of: ${SAINT_TOOL_GROUPS.join(", ")}.`);
+    }
+    const group = args.group;
+    return mcpToolResultJson({
+      group,
+      tools: permitted
+        .filter((tool) => saintToolGroupFor(tool.definition.name) === group)
+        .map((tool) => {
+          const definition = servedDefinition(tool);
+          return {
+            name: definition.name,
+            description: definition.description,
+            inputSchema: definition.inputSchema,
+          };
+        }),
+    });
+  };
+  const handleRequest = (
+    request: JsonRpcRequest,
+    context: Omit<ToolContext, "jsonRpcRequestId">,
+  ): Effect.Effect<McpJsonRpcResponse> =>
     Effect.gen(function* () {
       switch (request.method) {
         case "initialize":
@@ -159,27 +268,62 @@ export function makeAgentGatewayMcpTransport(input: {
           );
         case "ping":
           return jsonRpcResult(request.id, {});
-        case "tools/list":
-          return jsonRpcResult(request.id, {
-            tools: filterToolsByCapability(input.tools, context.callerCapabilities)
-              // Discovery-only tools stay callable by exact name — toolsByName
-              // is built from the unfiltered catalog — but do not advertise.
-              .filter((tool) => tool.discoveryOnly !== true)
-              .map(
-                (tool) =>
-                  servedDefinitionByToolName.get(tool.definition.name) ?? {
-                    ...tool.definition,
-                    inputSchema: sanitizeToolInputSchema(tool.definition.inputSchema) as Record<
-                      string,
-                      unknown
-                    >,
-                  },
-              ),
+        case "tools/list": {
+          const permitted = permittedTools(context);
+          const hidden = yield* hiddenGroupsFor(context);
+          const listed = permitted.filter((tool) => {
+            const group = saintToolGroupFor(tool.definition.name);
+            return group === null || !hidden.has(group);
           });
+          return jsonRpcResult(request.id, {
+            tools: [
+              ...listed.map(servedDefinition),
+              // Only sessions with hidden tools need the index and dispatcher.
+              ...(listed.length < permitted.length
+                ? [SAINT_TOOLS_INDEX_DEFINITION, SAINT_TOOL_DISPATCH_DEFINITION]
+                : []),
+            ],
+          });
+        }
         case "tools/call": {
           const toolName = request.params.name;
           if (typeof toolName !== "string") {
             return jsonRpcError(request.id, JSON_RPC_INVALID_PARAMS, "Missing tool name.");
+          }
+          if (toolName === SAINT_TOOLS_INDEX_TOOL) {
+            return jsonRpcResult(
+              request.id,
+              describeTools(asRecord(request.params.arguments) ?? {}, permittedTools(context)),
+            );
+          }
+          if (toolName === SAINT_TOOL_DISPATCH_TOOL) {
+            const dispatch = asRecord(request.params.arguments) ?? {};
+            const innerName = dispatch.name;
+            if (
+              typeof innerName !== "string" ||
+              innerName.length === 0 ||
+              innerName === SAINT_TOOLS_INDEX_TOOL ||
+              innerName === SAINT_TOOL_DISPATCH_TOOL
+            ) {
+              return jsonRpcResult(
+                request.id,
+                mcpToolResultError(
+                  `${SAINT_TOOL_DISPATCH_TOOL} needs "name": an exact tool name from ${SAINT_TOOLS_INDEX_TOOL}.`,
+                ),
+              );
+            }
+            const innerArgs = dispatch.arguments === undefined ? {} : asRecord(dispatch.arguments);
+            if (innerArgs === null) {
+              return jsonRpcResult(
+                request.id,
+                mcpToolResultError(`${SAINT_TOOL_DISPATCH_TOOL} "arguments" must be an object.`),
+              );
+            }
+            // Re-enter the ordinary path: every check below applies unchanged.
+            return yield* handleRequest(
+              { ...request, params: { name: innerName, arguments: innerArgs } },
+              context,
+            );
           }
           const readCallerAuthorityError = () =>
             context.assertCallerTurnActive().pipe(

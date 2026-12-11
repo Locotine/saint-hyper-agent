@@ -2883,6 +2883,7 @@ const makeAntigravityAdapter = (dependencies: AntigravityAdapterDependencies = {
         // session fact is the only source.
         context.gatewayCapabilityInput = captureAgentGatewayCapabilityInput({
           enableComputerControl: context.enableComputerControl === true,
+          runtimeMode: context.session.runtimeMode,
         });
         if (context.activeProcess) {
           return yield* new ProviderAdapterValidationError({
@@ -2911,6 +2912,7 @@ const makeAntigravityAdapter = (dependencies: AntigravityAdapterDependencies = {
         const policyDeliveryState: SaintHarnessPolicyDeliveryState = {
           harnessPolicyDelivered: context.harnessPolicyDelivered,
           enableComputerControl: context.enableComputerControl,
+          workspaceWrite: context.session.runtimeMode === "full-access",
         };
         const providerPrompt = buildAntigravityTurnPrompt(policyDeliveryState, {
           prompt: normalizedPrompt,

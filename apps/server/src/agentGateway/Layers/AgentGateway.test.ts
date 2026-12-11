@@ -1486,6 +1486,38 @@ function toolErrorText(result: Record<string, unknown> | undefined): string {
   return content[0]?.text ?? "";
 }
 
+type ListedTool = {
+  name: string;
+  description?: string;
+  inputSchema: { properties?: Record<string, unknown>; required?: string[] };
+};
+
+/**
+ * Every tool a session can reach: the listed ones plus each group that
+ * saint_tools describes for saint_tool_call.
+ */
+function reachableTools(harness: GatewayHarness, token: string) {
+  return Effect.gen(function* () {
+    const list = yield* harness.postRaw({
+      authorizationHeader: `Bearer ${token}`,
+      body: { jsonrpc: "2.0", id: 1, method: "tools/list" },
+    });
+    const listed = (list.body as { result: { tools: ListedTool[] } }).result.tools;
+    if (!listed.some((tool) => tool.name === "saint_tools")) return { listed, reachable: listed };
+    const index = toolResultJson(
+      (yield* harness.callTool({ token, name: "saint_tools", args: {} })).result,
+    ) as { groups: Array<{ group: string }> };
+    const grouped: ListedTool[] = [];
+    for (const { group } of index.groups) {
+      const described = toolResultJson(
+        (yield* harness.callTool({ token, name: "saint_tools", args: { group } })).result,
+      ) as { tools: ListedTool[] };
+      grouped.push(...described.tools);
+    }
+    return { listed, reachable: [...listed, ...grouped] };
+  });
+}
+
 function makeClaudeGatewayRuntime(models: ModelInfo[]) {
   const queries: Array<{
     options: ClaudeQueryOptions;
@@ -1872,6 +1904,22 @@ describe("AgentGateway", () => {
     }).pipe(Effect.provide(gatewayLayer));
   });
 
+  it.effect("returns tool results as compact JSON without indentation tokens", () => {
+    const { gatewayLayer, makeHarness } = makeHarnessLayer(baseThreads);
+    return Effect.gen(function* () {
+      const harness = yield* makeHarness;
+      const called = yield* harness.callTool({
+        token: "token-parent",
+        name: "saint_capabilities",
+        args: {},
+      });
+      const text = (called.result?.content as Array<{ text: string }> | undefined)?.[0]?.text ?? "";
+      assert.isAbove(text.length, 0);
+      assert.notInclude(text, "\n");
+      assert.equal(text, JSON.stringify(JSON.parse(text)));
+    }).pipe(Effect.provide(gatewayLayer));
+  });
+
   it.effect("rejects malformed JSON-RPC ids before invoking a tool", () => {
     const { gatewayLayer, makeHarness } = makeHarnessLayer(baseThreads);
     return Effect.gen(function* () {
@@ -1975,13 +2023,8 @@ describe("AgentGateway", () => {
     const { gatewayLayer, makeHarness } = makeHarnessLayer(baseThreads);
     return Effect.gen(function* () {
       const harness = yield* makeHarness;
-      const list = yield* harness.postRaw({
-        authorizationHeader: "Bearer token-parent",
-        body: { jsonrpc: "2.0", id: 1, method: "tools/list" },
-      });
-      const names = (list.body as { result: { tools: Array<{ name: string }> } }).result.tools.map(
-        (tool) => tool.name,
-      );
+      const { reachable: visualReachable } = yield* reachableTools(harness, "token-parent");
+      const names = visualReachable.map((tool) => tool.name);
       assert.include(names, INLINE_VISUAL_TOOL_NAME);
 
       const args = { title: "Latency", html: "<svg width='10' height='10'></svg>", height: 240 };
@@ -2311,24 +2354,16 @@ describe("AgentGateway", () => {
       assert.isBelow(String(initResult.instructions).length, 200);
       assert.notInclude(String(initResult.instructions), "[Saint harness policy");
 
-      const list = yield* harness.postRaw({
-        authorizationHeader: "Bearer token-parent",
-        body: { jsonrpc: "2.0", id: 2, method: "tools/list" },
-      });
-      const tools = (
-        list.body as {
-          result: {
-            tools: Array<{
-              name: string;
-              description?: string;
-              inputSchema: {
-                properties?: Record<string, unknown>;
-                required?: string[];
-              };
-            }>;
-          };
-        }
-      ).result.tools;
+      const { listed, reachable: tools } = yield* reachableTools(harness, "token-parent");
+      // Rarely used groups stay reachable through saint_tools + saint_tool_call.
+      assert.includeMembers(
+        listed.map((tool) => tool.name),
+        ["saint_list_threads", "saint_create_threads", "saint_tools", "saint_tool_call"],
+      );
+      assert.notInclude(
+        listed.map((tool) => tool.name),
+        "saint_read_kanban_board",
+      );
       const names = tools.map((tool) => tool.name);
       assert.includeMembers(names, [
         "saint_context",

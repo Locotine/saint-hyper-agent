@@ -986,8 +986,9 @@ describe("ClaudeAdapterLive", () => {
           enableComputerControl,
         });
 
+        // Full-access sessions also lease Saint-owned workspace writes.
         assert.deepEqual(gateway.leasedCapabilities, [
-          enableComputerControl ? ["computer:control"] : [],
+          enableComputerControl ? ["computer:control", "workspace:write"] : ["workspace:write"],
         ]);
       }).pipe(
         Effect.provideService(Random.Random, makeDeterministicRandomService()),

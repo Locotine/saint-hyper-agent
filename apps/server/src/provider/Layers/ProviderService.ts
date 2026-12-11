@@ -123,6 +123,7 @@ import {
 } from "../../agentGateway/sessionLease.ts";
 import { ServerSettingsService } from "../../serverSettings.ts";
 import { ServerSecretStore } from "../../auth/Services/ServerSecretStore.ts";
+import { makeSaintToolDispatchProjector } from "../saintToolDispatchProjection.ts";
 import {
   codexSharedContinuationGeneration,
   codexSharedContinuationIdentityIsSafeMigration,
@@ -2713,7 +2714,9 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
     yield* Effect.forEach(adapters, (adapter) =>
       runProviderRuntimeEventPump({
         provider: adapter.provider,
-        stream: adapter.streamEvents,
+        // Hidden gateway tools run through saint_tool_call; present each call
+        // as the tool it reached before anything is journaled or rendered.
+        stream: adapter.streamEvents.pipe(Stream.map(makeSaintToolDispatchProjector())),
         batchAssistantText:
           options?.persistRuntimeEvent !== undefined &&
           adapter.runtimeEventDelivery === "fresh-ids-once",

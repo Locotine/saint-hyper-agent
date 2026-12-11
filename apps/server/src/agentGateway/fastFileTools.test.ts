@@ -1,0 +1,211 @@
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { Effect } from "effect";
+import { describe, expect, it } from "vitest";
+
+import type { EditorDiagnostic } from "@saint/contracts";
+import { computeLineHash, createTsFastToolsEngine, formatAnchor } from "../fastTools/index.ts";
+import type { EditorLanguageShape } from "../editor/Services/EditorLanguage.ts";
+import { makeAgentGatewayFastFileTools } from "./fastFileTools.ts";
+import { filterToolsByCapability, type ToolContext, type ToolEntry } from "./toolRuntime.ts";
+import type { AgentGatewayCapability } from "./Services/AgentGatewaySessionRegistry.ts";
+
+function makeToolContext(capabilities: readonly AgentGatewayCapability[]): ToolContext {
+  return {
+    principal: {
+      kind: "provider-session",
+      sessionKey: "session-1",
+      threadId: "thread-1",
+      provider: "antigravity",
+      turnId: "turn-1",
+    },
+    callerThreadId: "thread-1",
+    callerThreadLabel: "Fast Tools Test",
+    callerSessionKey: "session-1",
+    callerProvider: "antigravity",
+    callerCapabilities: new Set(capabilities),
+    callerTurnId: "turn-1",
+    assertCallerTurnActive: () => Effect.void,
+    jsonRpcRequestId: 1,
+  };
+}
+
+async function callTool(
+  tools: ReadonlyArray<ToolEntry>,
+  name: string,
+  args: Record<string, unknown>,
+  context: ToolContext,
+) {
+  const tool = tools.find((entry) => entry.definition.name === name);
+  if (!tool) throw new Error(`Missing tool ${name}`);
+  const result = await Effect.runPromise(tool.handler(args, context));
+  const text = result.content[0]?.type === "text" ? result.content[0].text : "";
+  return { isError: result.isError === true, text, json: result.isError ? null : JSON.parse(text) };
+}
+
+describe("makeAgentGatewayFastFileTools", () => {
+  it("hides all write tools unless workspace:write is granted", async () => {
+    const workspace = await mkdtemp(path.join(os.tmpdir(), "saint-fast-cap-"));
+    try {
+      const tools = makeAgentGatewayFastFileTools({
+        engine: createTsFastToolsEngine(),
+        resolveWorkspaceRoot: () => Effect.succeed(workspace),
+      });
+
+      const readOnly = filterToolsByCapability(
+        tools,
+        new Set<AgentGatewayCapability>(["thread:read"]),
+      );
+      expect(readOnly.map((t) => t.definition.name)).toEqual([
+        "saint_code_read",
+        "saint_code_search",
+      ]);
+
+      const fullAccess = filterToolsByCapability(
+        tools,
+        new Set<AgentGatewayCapability>(["thread:read", "workspace:write"]),
+      );
+      expect(fullAccess.map((t) => t.definition.name)).toEqual([
+        "saint_code_read",
+        "saint_code_search",
+        "saint_patch_lines",
+        "saint_replace_in_files",
+        "saint_patch_json",
+      ]);
+      for (const writeName of ["saint_patch_lines", "saint_replace_in_files", "saint_patch_json"]) {
+        const entry = tools.find((t) => t.definition.name === writeName)!;
+        expect(entry.requiredCapability).toBe("workspace:write");
+        expect(entry.requiresActiveTurn).toBe(true);
+      }
+    } finally {
+      await rm(workspace, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    }
+  });
+
+  it("supports outline -> anchor patch -> incremental LSP diagnostics reporting only new errors", async () => {
+    const workspace = await mkdtemp(path.join(os.tmpdir(), "saint-fast-mcp-"));
+    try {
+      const filePath = path.join(workspace, "app.ts");
+      await writeFile(
+        filePath,
+        ["export function greet(name: string): string {", '  return "hi " + name;', "}", ""].join(
+          "\n",
+        ),
+        "utf8",
+      );
+
+      // Mock warm LSP reporting one pre-existing warning plus an error only when `badVar` appears.
+      const mockLsp: EditorLanguageShape = {
+        request: async (_clientId, input) => {
+          const contents = input.documents[0]?.contents ?? "";
+          const diagnostics: EditorDiagnostic[] = [
+            {
+              start: 0,
+              length: 6,
+              severity: "warning",
+              message: "Pre-existing warning",
+              code: 6133,
+              unnecessary: false,
+              deprecated: false,
+            },
+          ];
+          const badIdx = contents.indexOf("badVar");
+          if (badIdx >= 0) {
+            diagnostics.push({
+              start: badIdx,
+              length: 6,
+              severity: "error",
+              message: "Cannot find name 'badVar'.",
+              code: 2304,
+              unnecessary: false,
+              deprecated: false,
+            });
+          }
+          return { version: 1, diagnostics };
+        },
+        dispose: () => undefined,
+      };
+
+      const tools = makeAgentGatewayFastFileTools({
+        engine: createTsFastToolsEngine(),
+        editorLanguage: mockLsp,
+        resolveWorkspaceRoot: () => Effect.succeed(workspace),
+      });
+      const ctx = makeToolContext(["thread:read", "workspace:write"]);
+
+      // 1. Outline read
+      const outline = await callTool(
+        tools,
+        "saint_code_read",
+        { path: "app.ts", mode: "outline" },
+        ctx,
+      );
+      expect(outline.isError).toBe(false);
+      expect(outline.json.symbols).toHaveLength(1);
+      expect(outline.json.symbols[0].name).toBe("greet");
+
+      // 2. Patch with badVar -> syntax OK, newDiagnostics reports ONLY the newly introduced TS2304
+      const line2Anchor = formatAnchor(2, '  return "hi " + name;');
+      const patched = await callTool(
+        tools,
+        "saint_patch_lines",
+        {
+          path: "app.ts",
+          etag: outline.json.etag,
+          edits: [{ start: line2Anchor, content: "  return badVar;" }],
+        },
+        ctx,
+      );
+      expect(patched.isError).toBe(false);
+      expect(patched.json.ok).toBe(true);
+      expect(patched.json.syntax.ok).toBe(true);
+      expect(patched.json.newDiagnostics).toHaveLength(1);
+      expect(patched.json.newDiagnostics[0]).toMatchObject({
+        severity: "error",
+        code: 2304,
+        line: 2,
+        message: "Cannot find name 'badVar'.",
+      });
+
+      // 3. Stale anchor retry returns fresh window containing updated hash for line 2
+      const stale = await callTool(
+        tools,
+        "saint_patch_lines",
+        {
+          path: "app.ts",
+          edits: [{ start: line2Anchor, content: "  return name;" }],
+        },
+        ctx,
+      );
+      expect(stale.isError).toBe(false);
+      expect(stale.json.ok).toBe(false);
+      expect(stale.json.stale).toBe(true);
+      expect(stale.json.windows[0].lines).toContain(
+        `2#${computeLineHash("  return badVar;")}|  return badVar;`,
+      );
+
+      // 4. Patch JSON preserves comments via saint_patch_json
+      await writeFile(
+        path.join(workspace, "package.json"),
+        '{\n  "name": "demo",\n  "scripts": {\n    "test": "vitest"\n  }\n}\n',
+      );
+      const patchedJson = await callTool(
+        tools,
+        "saint_patch_json",
+        {
+          path: "package.json",
+          ops: [{ op: "set", pointer: "/scripts/lint", value: "oxlint" }],
+        },
+        ctx,
+      );
+      expect(patchedJson.isError).toBe(false);
+      expect(patchedJson.json.ok).toBe(true);
+      expect(await readFile(path.join(workspace, "package.json"), "utf8")).toContain(
+        '"lint": "oxlint"',
+      );
+    } finally {
+      await rm(workspace, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    }
+  });
+});

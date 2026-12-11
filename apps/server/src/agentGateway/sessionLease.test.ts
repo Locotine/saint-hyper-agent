@@ -7,6 +7,7 @@ import {
   AGENT_GATEWAY_NO_CAPABILITIES,
   agentGatewayCapabilitiesFor,
   cancelAgentGatewayTurn,
+  captureAgentGatewayCapabilityInput,
   releaseAgentGatewaySessionLeaseOnInterrupt,
   startAgentGatewaySessionLeaseExitWatcher,
   withAgentGatewayTurnCancellation,
@@ -297,6 +298,8 @@ describe("AgentGatewaySessionLease", () => {
   it.each([
     { name: "computer control off", input: { enableComputerControl: false } },
     { name: "no capabilities", input: AGENT_GATEWAY_NO_CAPABILITIES },
+    { name: "approval-required mode", input: { runtimeMode: "approval-required" as const } },
+    { name: "auto mode", input: { runtimeMode: "auto" as const } },
   ])("issues a base credential with no extra capabilities for $name", ({ input }) => {
     const connectionForThread = vi.fn(() => ({
       url: "http://127.0.0.1:48123/mcp",
@@ -312,6 +315,22 @@ describe("AgentGatewaySessionLease", () => {
     expect(agentGatewayCapabilitiesFor(input)).toEqual([]);
     expect(connectionForThread).toHaveBeenCalledWith("thread-base", "codex");
     lease?.release();
+  });
+
+  it("grants Saint-owned workspace writes only to full-access sessions and keeps them on re-lease", () => {
+    expect(agentGatewayCapabilitiesFor({ runtimeMode: "full-access" })).toEqual([
+      "workspace:write",
+    ]);
+    const captured = captureAgentGatewayCapabilityInput({
+      enableComputerControl: true,
+      runtimeMode: "full-access",
+    });
+    expect(agentGatewayCapabilitiesFor(captured)).toEqual(["computer:control", "workspace:write"]);
+    expect(
+      agentGatewayCapabilitiesFor(
+        captureAgentGatewayCapabilityInput({ enableComputerControl: false }),
+      ),
+    ).toEqual([]);
   });
 
   it("keeps replacement runtimes on independent leases", () => {

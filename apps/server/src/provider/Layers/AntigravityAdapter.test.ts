@@ -396,7 +396,10 @@ describe("Antigravity CLI integration helpers", () => {
           expect(credentials.exchangeStdioBootstrapToken(bootstrapB!)).toBe("turn-session-2");
           yield* waitUntilReady;
           expect(revokedTokens).toEqual(["turn-session-1", "turn-session-2"]);
-          expect(leasedCapabilities).toEqual([["computer:control"], ["computer:control"]]);
+          expect(leasedCapabilities).toEqual([
+            ["computer:control", "workspace:write"],
+            ["computer:control", "workspace:write"],
+          ]);
           yield* adapter.stopSession(threadId);
         }).pipe(
           Effect.provide(
@@ -1925,7 +1928,7 @@ describe("Antigravity CLI integration helpers", () => {
           ),
         ),
       );
-      expect(leasedCapabilities).toEqual([["computer:control"]]);
+      expect(leasedCapabilities).toEqual([["computer:control", "workspace:write"]]);
       expect(error).toMatchObject({ _tag: "ProviderAdapterRequestError", method: "turn/prepare" });
       const detail = (error as unknown as { detail: string }).detail;
       expect(detail).toContain("expected gateway capabilities");

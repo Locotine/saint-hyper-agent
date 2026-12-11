@@ -1784,8 +1784,9 @@ describe("OpenCodeAdapter runtime lifecycle", () => {
         enableComputerControl,
       );
       expect(JSON.stringify(runtime.promptCalls[1])).not.toContain("## Saint computer use");
+      // Full-access sessions also lease Saint-owned workspace writes.
       expect(gateway.leasedCapabilities).toEqual([
-        enableComputerControl ? ["computer:control"] : [],
+        enableComputerControl ? ["computer:control", "workspace:write"] : ["workspace:write"],
       ]);
     },
   );

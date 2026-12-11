@@ -10,16 +10,17 @@ import {
 } from "./harnessPolicy.ts";
 
 describe("Saint harness policy", () => {
-  it("defers duplicate automation authoring text while preserving tool routing and run rules", () => {
+  it("leaves automation authoring detail to the automation tool descriptions", () => {
     const inline = renderSaintHarnessPolicy({ gatewayControlAvailable: true });
     const deferred = renderSaintHarnessPolicy({
       gatewayControlAvailable: true,
       automationAuthoring: "tool-descriptions",
     });
-    assert.equal(deferred, inline.replace(`${AUTOMATION_AUTHORING_GUIDANCE}\n`, ""));
-    assert.include(deferred, "saint_create_automation");
-    assert.include(deferred, "saint_view_automation");
-    assert.include(deferred, "saint_report_automation_result");
+    assert.equal(deferred, inline);
+    assert.notInclude(inline, AUTOMATION_AUTHORING_GUIDANCE);
+    assert.include(inline, "saint_create_automation");
+    assert.include(inline, "saint_update_automation_memory");
+    assert.include(inline, "saint_report_automation_result");
   });
 
   it("includes honest completion evidence and opt-in delegated E2E testing", () => {
@@ -58,11 +59,17 @@ describe("Saint harness policy", () => {
     assert.notInclude(policy, "BrowserInterruptedByHuman");
     assert.notInclude(policy, "start with browser_open");
     assert.include(policy, "do not create Saint threads");
-    assert.include(policy, "specific 3–8 word outcome label");
-    assert.include(policy, "Assume no chat context");
-    assert.include(policy, "notify-versus-silent criteria");
     assert.include(policy, 'later manual follow-up such as "continue"');
     assert.include(policy, "Never call this tool for a manual follow-up turn");
+  });
+
+  it("asks every session to work directly and stop once verified", () => {
+    for (const gatewayControlAvailable of [true, false]) {
+      const policy = renderSaintHarnessPolicy({ gatewayControlAvailable });
+      assert.include(policy, "do not restate the request");
+      assert.include(policy, "call a tool instead of speculating");
+      assert.include(policy, "once checks pass, stop and report");
+    }
   });
 
   it("asks agents to emit known absolute file URLs instead of invented relative links", () => {
@@ -127,7 +134,7 @@ describe("Saint harness policy", () => {
   });
 
   it("routes iOS work to device tools without embedding per-tool instructions", () => {
-    const policy = renderSaintHarnessPolicy({ gatewayControlAvailable: true });
+    const policy = renderSaintHarnessPolicy({ gatewayControlAvailable: true, deviceControl: true });
     assert.include(policy, "any-language iOS app or simulator request");
     assert.include(policy, "call device_* directly and autonomously");
     assert.include(policy, "never use xcrun simctl");
@@ -135,6 +142,15 @@ describe("Saint harness policy", () => {
     assert.include(policy, "user watches the streamed pane");
     assert.notInclude(policy, "device_list first");
     assert.notInclude(policy, "com.apple.Preferences");
+  });
+
+  it("omits iOS device guidance where the server cannot offer device tools", () => {
+    const policy = renderSaintHarnessPolicy({
+      gatewayControlAvailable: true,
+      deviceControl: false,
+    });
+    assert.notInclude(policy, "device_*");
+    assert.notInclude(policy, "iOS");
   });
 
   it("keeps hub roles out of reach of a worker without loosening normal conversations", () => {
@@ -155,12 +171,31 @@ describe("Saint harness policy", () => {
   });
 
   it("keeps the gateway policy below its prompt budget", () => {
-    // Role guidance adds one line; keep the optional visual guidance in its own budget.
-    assert.isAtMost(renderSaintHarnessPolicy({ gatewayControlAvailable: true }).length, 6_250);
+    // Worst case: device guidance (macOS servers) plus optional visual guidance.
     assert.isAtMost(
-      renderSaintHarnessPolicy({ gatewayControlAvailable: true, inlineVisuals: true }).length,
-      6_380,
+      renderSaintHarnessPolicy({ gatewayControlAvailable: true, deviceControl: true }).length,
+      4_150,
     );
+    assert.isAtMost(
+      renderSaintHarnessPolicy({
+        gatewayControlAvailable: true,
+        deviceControl: true,
+        inlineVisuals: true,
+      }).length,
+      4_250,
+    );
+  });
+
+  it("points grouped sessions to saint_tools and saint_tool_call only when tools are grouped", () => {
+    const grouped = renderSaintHarnessPolicy({ gatewayControlAvailable: true });
+    assert.include(grouped, "saint_tools {group}");
+    assert.include(grouped, "saint_tool_call {name, arguments}");
+    for (const policy of [
+      renderSaintHarnessPolicy({ gatewayControlAvailable: true, toolDisclosure: "all" }),
+      renderSaintHarnessPolicy({ gatewayControlAvailable: false }),
+    ]) {
+      assert.notInclude(policy, "saint_tool_call");
+    }
   });
 
   it("points to saint_show_visual only when the session can call it", () => {
@@ -173,6 +208,19 @@ describe("Saint harness policy", () => {
     assert.notInclude(
       renderSaintHarnessPolicy({ gatewayControlAvailable: false, inlineVisuals: true }),
       visualLine,
+    );
+  });
+
+  it("advertises fast patch tool guidance only when workspaceWrite is granted", () => {
+    const patchLine = "saint_patch_lines/saint_patch_json";
+    assert.include(
+      renderSaintHarnessPolicy({ gatewayControlAvailable: true, workspaceWrite: true }),
+      patchLine,
+    );
+    assert.notInclude(renderSaintHarnessPolicy({ gatewayControlAvailable: true }), patchLine);
+    assert.notInclude(
+      renderSaintHarnessPolicy({ gatewayControlAvailable: false, workspaceWrite: true }),
+      patchLine,
     );
   });
 

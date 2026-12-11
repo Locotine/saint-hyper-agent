@@ -398,7 +398,7 @@ validationLayer("CodexAdapterLive validation", (it) => {
         runtimeMode: "full-access",
         // The manager owns Codex session restarts, so it carries the capability
         // facts its gateway lease derives from.
-        agentGatewayCapabilityInput: { enableComputerControl: false },
+        agentGatewayCapabilityInput: { enableComputerControl: false, runtimeMode: "full-access" },
       });
     }),
   );
@@ -416,7 +416,7 @@ validationLayer("CodexAdapterLive validation", (it) => {
 
       assert.deepStrictEqual(
         validationManager.startSessionImpl.mock.calls[0]?.[0]?.agentGatewayCapabilityInput,
-        { enableComputerControl: true },
+        { enableComputerControl: true, runtimeMode: "full-access" },
       );
     }),
   );
@@ -438,7 +438,7 @@ validationLayer("CodexAdapterLive validation", (it) => {
         threadId: asThreadId("thread-import"),
         forkSourceResumeCursor,
         runtimeMode: "full-access",
-        agentGatewayCapabilityInput: { enableComputerControl: false },
+        agentGatewayCapabilityInput: { enableComputerControl: false, runtimeMode: "full-access" },
       });
     }),
   );

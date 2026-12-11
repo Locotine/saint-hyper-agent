@@ -1,4 +1,4 @@
-import { mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -13,6 +13,7 @@ import {
   utf16OffsetToLineCharacter,
 } from "./editorTools.ts";
 import type { ToolContext, ToolEntry } from "./toolRuntime.ts";
+import { applyTextEdits, applyWorkspaceFileEdits } from "./workspaceFileEdits.ts";
 
 const cleanupDirs: string[] = [];
 const cleanupServices: EditorLanguageService[] = [];
@@ -172,13 +173,143 @@ describe("makeAgentGatewayEditorTools (LSP)", () => {
     expect(editFiles).toContain("main.ts");
   });
 
+  it("applies a rename in place only for full-access sessions and reports remaining errors", async () => {
+    const workspace = await mkdtemp(path.join(tmpdir(), "saint-editor-apply-"));
+    cleanupDirs.push(workspace);
+    await writeFile(
+      path.join(workspace, "tsconfig.json"),
+      JSON.stringify({
+        compilerOptions: { target: "ES2022", module: "ESNext", strict: true, noEmit: true },
+        include: ["*.ts"],
+      }),
+    );
+    const mathSource =
+      "export function computeTotal(price: number, qty: number): number {\r\n  return price * qty;\r\n}\r\n";
+    await writeFile(path.join(workspace, "math.ts"), mathSource);
+    await writeFile(
+      path.join(workspace, "main.ts"),
+      'import { computeTotal } from "./math";\nexport const total: string = computeTotal(10, 3);\n',
+    );
+
+    const languageService = new EditorLanguageService();
+    cleanupServices.push(languageService);
+    const tools = makeAgentGatewayEditorTools({
+      editorLanguage: languageService,
+      resolveWorkspaceRoot: () => Effect.succeed(workspace),
+    });
+    const renameArgs = {
+      relativePath: "math.ts",
+      operation: "rename",
+      line: 1,
+      character: 17,
+      newName: "calculateTotal",
+      apply: true,
+    };
+
+    // Approval-required sessions never get workspace:write: nothing is written.
+    const refused = await callTool(tools, "saint_lsp_refactor", renameArgs);
+    expect(refused.isError).toBe(true);
+    expect(await readFile(path.join(workspace, "math.ts"), "utf8")).toBe(mathSource);
+
+    const context = makeToolContext();
+    const applied = await callTool(tools, "saint_lsp_refactor", renameArgs, {
+      ...context,
+      callerCapabilities: new Set([...context.callerCapabilities, "workspace:write"]),
+    });
+    expect(applied.isError).toBe(false);
+    expect(applied.payload.applied).toBe(true);
+    expect(
+      (applied.payload.files as Array<{ relativePath: string }>).map((f) => f.relativePath),
+    ).toEqual(expect.arrayContaining(["math.ts", "main.ts"]));
+    // CRLF line endings survive the in-place edit.
+    expect(await readFile(path.join(workspace, "math.ts"), "utf8")).toBe(
+      mathSource.replace("computeTotal", "calculateTotal"),
+    );
+    expect(await readFile(path.join(workspace, "main.ts"), "utf8")).toContain(
+      "calculateTotal(10, 3)",
+    );
+    // The pre-existing type error in main.ts is reported without another call.
+    const errors = applied.payload.errors as Array<{ relativePath: string; code: number }>;
+    expect(errors.some((error) => error.relativePath === "main.ts" && error.code === 2322)).toBe(
+      true,
+    );
+  });
+});
+
+describe("applyWorkspaceFileEdits", () => {
+  it("writes nothing when any file changed after the edits were computed", async () => {
+    const workspace = await mkdtemp(path.join(tmpdir(), "saint-file-edits-"));
+    cleanupDirs.push(workspace);
+    await writeFile(path.join(workspace, "a.ts"), "const a = 1;\n");
+    await writeFile(path.join(workspace, "b.ts"), "const b = 2;\n");
+
+    await expect(
+      applyWorkspaceFileEdits(workspace, [
+        {
+          relativePath: "a.ts",
+          expectedContents: "const a = 1;\n",
+          edits: [{ start: 6, length: 1, newText: "x" }],
+        },
+        {
+          relativePath: "b.ts",
+          expectedContents: "const b = 3;\n",
+          edits: [{ start: 6, length: 1, newText: "y" }],
+        },
+      ]),
+    ).rejects.toMatchObject({ code: "stale_file" });
+    expect(await readFile(path.join(workspace, "a.ts"), "utf8")).toBe("const a = 1;\n");
+  });
+
+  it("rejects paths outside the workspace", async () => {
+    const workspace = await mkdtemp(path.join(tmpdir(), "saint-file-edits-root-"));
+    const outside = await mkdtemp(path.join(tmpdir(), "saint-file-edits-out-"));
+    cleanupDirs.push(workspace, outside);
+    await writeFile(path.join(outside, "secret.ts"), "secret\n");
+    await expect(
+      applyWorkspaceFileEdits(workspace, [
+        {
+          relativePath: path.relative(workspace, path.join(outside, "secret.ts")),
+          expectedContents: "secret\n",
+          edits: [{ start: 0, length: 6, newText: "leak" }],
+        },
+      ]),
+    ).rejects.toMatchObject({ code: "escapes_workspace" });
+    expect(await readFile(path.join(outside, "secret.ts"), "utf8")).toBe("secret\n");
+  });
+
+  it("applies multiple edits back to front and refuses overlaps", () => {
+    expect(
+      applyTextEdits("abcdef", [
+        { start: 0, length: 1, newText: "A" },
+        { start: 4, length: 2, newText: "EF!" },
+      ]),
+    ).toBe("AbcdEF!");
+    expect(() =>
+      applyTextEdits("abcdef", [
+        { start: 0, length: 3, newText: "x" },
+        { start: 2, length: 2, newText: "y" },
+      ]),
+    ).toThrow(/overlap/);
+  });
+});
+
+describe("makeAgentGatewayEditorTools (LSP path containment)", () => {
   it("blocks path traversal and symlink escapes outside the workspace", async () => {
     const workspace = await mkdtemp(path.join(tmpdir(), "saint-editor-escape-ws-"));
     const outside = await mkdtemp(path.join(tmpdir(), "saint-editor-escape-out-"));
     cleanupDirs.push(workspace, outside);
     const secretFile = path.join(outside, "secret.ts");
     await writeFile(secretFile, "export const secret = 42;\n");
-    await symlink(secretFile, path.join(workspace, "leak.ts"));
+    let escapeRelativePath = "leak.ts";
+    try {
+      await symlink(secretFile, path.join(workspace, "leak.ts"));
+    } catch (error) {
+      if (process.platform !== "win32" || (error as NodeJS.ErrnoException).code !== "EPERM") {
+        throw error;
+      }
+      await symlink(outside, path.join(workspace, "leak"), "junction");
+      escapeRelativePath = "leak/secret.ts";
+    }
 
     const languageService = new EditorLanguageService();
     cleanupServices.push(languageService);
@@ -193,7 +324,7 @@ describe("makeAgentGatewayEditorTools (LSP)", () => {
     expect(traversal.isError).toBe(true);
 
     const symEscape = await callTool(tools, "saint_lsp_diagnostics", {
-      relativePath: "leak.ts",
+      relativePath: escapeRelativePath,
     });
     expect(symEscape.isError).toBe(true);
   });

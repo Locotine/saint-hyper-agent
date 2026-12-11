@@ -245,6 +245,16 @@ const SAINT_GATEWAY_OWNED_TOOL_NAMES = [
   "device_tap",
   "device_type",
   "device_wait",
+  // Fast file tools (fastFileTools.ts): read tools use thread:read; write tools require workspace:write.
+  "saint_code_read",
+  "saint_code_search",
+  "saint_patch_lines",
+  "saint_replace_in_files",
+  "saint_patch_json",
+  // Grouped disclosure (mcpTransport.ts): the index and the dispatcher, whose
+  // calls re-enter the same gated tools/call path as a direct call.
+  "saint_tools",
+  "saint_tool_call",
 ] as const;
 
 /** Every tool name the agent gateway serves, from the shared catalogs. */

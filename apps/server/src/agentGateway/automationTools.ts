@@ -378,7 +378,7 @@ export function makeAgentGatewayAutomationTools(
           fastInterval: {
             type: "boolean",
             description:
-              "Required to acknowledge a sub-minute schedule. Such runs remain capped at 10 iterations.",
+              "Required to acknowledge a sub-minute schedule; set it only when the user explicitly accepts a sub-minute bounded loop. Such runs remain capped at 10 iterations.",
           },
           suggested: {
             type: "boolean",

@@ -85,8 +85,12 @@ export function mcpToolResultError(text: string): McpToolCallResult {
   return { content: [{ type: "text", text }], isError: true };
 }
 
+/**
+ * Tool results are read by models, not people: indentation only adds prompt
+ * tokens (often a third of the payload) without adding information.
+ */
 export function mcpToolResultJson(value: unknown): McpToolCallResult {
-  return { content: [{ type: "text", text: JSON.stringify(value, null, 2) }] };
+  return { content: [{ type: "text", text: JSON.stringify(value) }] };
 }
 
 export function jsonRpcResult(id: JsonRpcId, result: unknown): Record<string, unknown> {

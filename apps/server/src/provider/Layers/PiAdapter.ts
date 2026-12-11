@@ -3667,6 +3667,7 @@ const makePiAdapter = (options?: PiAdapterLiveOptions) =>
           // carry no per-turn override; the session fact is the only source.
           context.gatewayCapabilityInput = captureAgentGatewayCapabilityInput({
             enableComputerControl: context.enableComputerControl === true,
+            runtimeMode: context.session.runtimeMode,
           });
           if (
             context.pendingAbortTurnId !== undefined &&
@@ -3723,6 +3724,7 @@ const makePiAdapter = (options?: PiAdapterLiveOptions) =>
           // rotates from current facts.
           context.gatewayCapabilityInput = captureAgentGatewayCapabilityInput({
             enableComputerControl: context.enableComputerControl === true,
+            runtimeMode: context.session.runtimeMode,
           });
           if (
             context.pendingAbortTurnId !== undefined &&

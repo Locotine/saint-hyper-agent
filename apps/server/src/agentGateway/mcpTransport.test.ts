@@ -20,6 +20,7 @@ import {
   type AgentGatewaySessionLeaseOptions,
 } from "./sessionLease.ts";
 import type { ToolEntry } from "./toolRuntime.ts";
+import { type SaintToolGroup } from "./toolDisclosure.ts";
 
 const NOW = "2026-07-22T03:00:00.000Z";
 
@@ -117,6 +118,7 @@ function makeTransport(input: {
   /** Computer family names threaded to the transport (absent from tools). */
   readonly computerToolNames?: ReadonlyArray<string>;
   readonly onCapabilityDenied?: (denial: McpTransportTestDenial) => Effect.Effect<void>;
+  readonly hiddenToolGroups?: ReadonlySet<SaintToolGroup>;
 }) {
   const threads = new Map(input.threads.map((thread) => [String(thread.id), thread]));
   let nextSession = 0;
@@ -207,6 +209,9 @@ function makeTransport(input: {
       return thread ? Effect.succeed(thread) : Effect.fail(new Error("missing thread"));
     },
     ...(input.onCapabilityDenied ? { onCapabilityDenied: input.onCapabilityDenied } : {}),
+    ...(input.hiddenToolGroups
+      ? { hiddenToolGroups: () => Effect.succeed(input.hiddenToolGroups!) }
+      : {}),
     ...(input.computerToolNames
       ? {
           isComputerToolName: (toolName: string) => input.computerToolNames!.includes(toolName),
@@ -262,6 +267,132 @@ function makeTransport(input: {
 
 const post = (transport: ReturnType<typeof makeTransport>, token: string, body: unknown) =>
   transport({ authorizationHeader: `Bearer ${transport.resolveToken(token)}`, body });
+
+describe("makeAgentGatewayMcpTransport grouped tool disclosure", () => {
+  const echoTool = (name: string, requiredCapability: ToolEntry["requiredCapability"]) =>
+    ({
+      definition: {
+        name,
+        description: `${name} description`,
+        inputSchema: { type: "object", properties: { value: { type: "string" } } },
+      },
+      requiredCapability,
+      handler: (args: Record<string, unknown>) =>
+        Effect.succeed({
+          content: [{ type: "text" as const, text: JSON.stringify({ name, args }) }],
+        }),
+    }) satisfies ToolEntry;
+  const tools = [
+    echoTool("saint_list_threads", "thread:read"),
+    echoTool("saint_read_kanban_board", "thread:read"),
+    echoTool("browser_open", "browser:control"),
+  ];
+  const listNames = (response: { readonly body?: unknown }) =>
+    ((response.body as { result?: { tools?: Array<{ name: string }> } }).result?.tools ?? []).map(
+      (tool) => tool.name,
+    );
+  const resultText = (response: { readonly body?: unknown }) =>
+    (response.body as { result?: { content?: Array<{ text: string }>; isError?: boolean } }).result;
+
+  it.effect("lists core tools plus the index and dispatcher, and lists everything otherwise", () =>
+    Effect.gen(function* () {
+      const body = { jsonrpc: "2.0", id: 1, method: "tools/list" };
+      const grouped = makeTransport({
+        threads: [makeThread("thread-grouped")],
+        tools,
+        hiddenToolGroups: new Set<SaintToolGroup>(["kanban", "browser"]),
+      });
+      assert.deepEqual(listNames(yield* post(grouped, "token-1", body)), [
+        "saint_list_threads",
+        "saint_tools",
+        "saint_tool_call",
+      ]);
+      const direct = makeTransport({ threads: [makeThread("thread-direct")], tools });
+      assert.deepEqual(listNames(yield* post(direct, "token-1", body)), [
+        "saint_list_threads",
+        "saint_read_kanban_board",
+        "browser_open",
+      ]);
+    }),
+  );
+
+  it.effect("describes a hidden group with exact schemas and dispatches to it", () =>
+    Effect.gen(function* () {
+      const transport = makeTransport({
+        threads: [makeThread("thread-dispatch")],
+        tools,
+        hiddenToolGroups: new Set<SaintToolGroup>(["kanban", "browser"]),
+      });
+      const index = resultText(
+        yield* post(transport, "token-1", {
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: { name: "saint_tools", arguments: { group: "kanban" } },
+        }),
+      );
+      const described = JSON.parse(index?.content?.[0]?.text ?? "{}") as {
+        tools: Array<{ name: string; inputSchema: unknown }>;
+      };
+      assert.deepEqual(
+        described.tools.map((tool) => tool.name),
+        ["saint_read_kanban_board"],
+      );
+
+      const called = resultText(
+        yield* post(transport, "token-1", {
+          jsonrpc: "2.0",
+          id: 2,
+          method: "tools/call",
+          params: {
+            name: "saint_tool_call",
+            arguments: { name: "saint_read_kanban_board", arguments: { value: "x" } },
+          },
+        }),
+      );
+      assert.deepEqual(JSON.parse(called?.content?.[0]?.text ?? "{}"), {
+        name: "saint_read_kanban_board",
+        args: { value: "x" },
+      });
+    }),
+  );
+
+  it.effect("keeps capability checks and refuses to dispatch the dispatcher", () =>
+    Effect.gen(function* () {
+      const denials: McpTransportTestDenial[] = [];
+      const transport = makeTransport({
+        threads: [makeThread("thread-denied")],
+        tools: [...tools, echoTool("saint_create_todo", "workspace:write")],
+        hiddenToolGroups: new Set<SaintToolGroup>(["todo"]),
+        onCapabilityDenied: (denial) => Effect.sync(() => void denials.push(denial)),
+      });
+      const denied = resultText(
+        yield* post(transport, "token-1", {
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: { name: "saint_tool_call", arguments: { name: "saint_create_todo" } },
+        }),
+      );
+      assert.isTrue(denied?.isError === true);
+      assert.include(denied?.content?.[0]?.text ?? "", "capability_denied");
+      assert.deepEqual(
+        denials.map((denial) => denial.toolName),
+        ["saint_create_todo"],
+      );
+
+      const nested = resultText(
+        yield* post(transport, "token-1", {
+          jsonrpc: "2.0",
+          id: 2,
+          method: "tools/call",
+          params: { name: "saint_tool_call", arguments: { name: "saint_tool_call" } },
+        }),
+      );
+      assert.isTrue(nested?.isError === true);
+    }),
+  );
+});
 
 describe("makeAgentGatewayMcpTransport cancellation", () => {
   it.effect(

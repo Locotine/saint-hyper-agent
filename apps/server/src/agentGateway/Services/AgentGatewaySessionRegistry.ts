@@ -10,7 +10,9 @@ export type AgentGatewayCapability =
   | "device:control"
   | "computer:control"
   | "flow:write"
-  | "sap:send";
+  | "sap:send"
+  /** Saint-owned tools may write workspace files directly (full-access threads only). */
+  | "workspace:write";
 
 export interface AgentGatewaySessionIdentity {
   readonly sessionKey: string;

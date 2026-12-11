@@ -19,6 +19,7 @@ import type { EditorDebugShape } from "../editor/Services/EditorDebug.ts";
 import type { EditorLanguageShape } from "../editor/Services/EditorLanguage.ts";
 import { mcpToolResultError, mcpToolResultJson } from "./protocol.ts";
 import { ToolInputError, errorText, readBooleanArg, readStringArg } from "./toolInput.ts";
+import { applyWorkspaceFileEdits } from "./workspaceFileEdits.ts";
 import {
   READ_ONLY_TOOL_ANNOTATIONS,
   WRITE_TOOL_ANNOTATIONS,
@@ -27,6 +28,8 @@ import {
 } from "./toolRuntime.ts";
 
 const MAX_SOURCE_FILE_BYTES = 2_000_000;
+const MAX_POST_APPLY_DIAGNOSTIC_FILES = 20;
+const LSP_SOURCE_FILE_PATTERN = /\.(?:[cm]?[jt]s|[jt]sx)$/i;
 const MAX_DEBUG_POLL_WAIT_MS = 5_000;
 const DEBUG_POLL_STEP_MS = 100;
 
@@ -275,6 +278,51 @@ export function makeAgentGatewayEditorTools(input: EditorToolsInput): ReadonlyAr
 
   const lspClientId = (context: ToolContext) => `agent-lsp:${context.callerThreadId}`;
   const debugOwnerId = (context: ToolContext) => `agent-debug:${context.callerThreadId}`;
+
+  /** Errors left in files Saint just wrote, so the agent needs no extra check turn. */
+  const collectErrorDiagnostics = (
+    context: ToolContext,
+    cwd: string,
+    relativePaths: ReadonlyArray<string>,
+  ) =>
+    Effect.gen(function* () {
+      if (!editorLanguage) return [];
+      const errors: Array<{
+        relativePath: string;
+        line: number;
+        character: number;
+        code: number;
+        message: string;
+      }> = [];
+      for (const relativePath of relativePaths
+        .filter((file) => LSP_SOURCE_FILE_PATTERN.test(file))
+        .slice(0, MAX_POST_APPLY_DIAGNOSTIC_FILES)) {
+        const diagnostics = yield* Effect.tryPromise(async () => {
+          const contents = await readWorkspaceFileContents(cwd, relativePath);
+          const response = await editorLanguage.request(lspClientId(context), {
+            cwd,
+            relativePath,
+            documents: [{ relativePath, contents, version: Date.now() }],
+            operation: "diagnostics",
+            offset: 0,
+            length: 0,
+          });
+          return (response.diagnostics ?? [])
+            .filter((diagnostic) => diagnostic.severity === "error")
+            .map((diagnostic) => formatDiagnosticForAgent(diagnostic, contents));
+        }).pipe(Effect.orElseSucceed(() => []));
+        for (const diagnostic of diagnostics) {
+          errors.push({
+            relativePath,
+            line: diagnostic.line,
+            character: diagnostic.character,
+            code: diagnostic.code,
+            message: diagnostic.message,
+          });
+        }
+      }
+      return errors;
+    });
 
   if (editorLanguage) {
     const lspDiagnostics: ToolEntry = {
@@ -602,7 +650,7 @@ export function makeAgentGatewayEditorTools(input: EditorToolsInput): ReadonlyAr
       definition: {
         name: "saint_lsp_refactor",
         description:
-          "Compute compiler-exact TypeScript/JavaScript refactoring edits without writing to disk: rename a symbol across files, list quick-fix code actions at a range, or organize imports. Apply returned edits with your file edit tool.",
+          "Compiler-exact TypeScript/JavaScript refactoring: rename a symbol across files, list quick-fix code actions at a range, or organize imports. By default returns the edits without writing. With apply:true (full-access threads) Saint writes them to disk in one all-or-nothing step and reports remaining errors in the changed files, so you do not retype them; for codeActions also pass actionIndex.",
         inputSchema: {
           type: "object",
           properties: {
@@ -637,11 +685,29 @@ export function makeAgentGatewayEditorTools(input: EditorToolsInput): ReadonlyAr
               maxLength: 256,
               description: "New identifier name (required when operation is rename).",
             },
+            apply: {
+              type: "boolean",
+              description:
+                "Write the edits to disk instead of returning them. Requires a full-access thread.",
+            },
+            actionIndex: {
+              type: "integer",
+              minimum: 0,
+              description:
+                "0-based index of the code action to apply (required with apply for codeActions).",
+            },
           },
           required: ["relativePath", "operation"],
           additionalProperties: false,
         },
-        annotations: { title: "LSP refactor preview", ...READ_ONLY_TOOL_ANNOTATIONS },
+        annotations: {
+          title: "LSP refactor",
+          // Previews are read-only; apply:true writes compiler-computed edits.
+          readOnlyHint: false,
+          destructiveHint: false,
+          idempotentHint: false,
+          openWorldHint: false,
+        },
       },
       handler: (args, context) =>
         asToolResult(
@@ -674,6 +740,16 @@ export function makeAgentGatewayEditorTools(input: EditorToolsInput): ReadonlyAr
               const newName = readStringArg(args, "newName", {
                 required: typedOperation === "rename",
               });
+              const apply = readBooleanArg(args, "apply") === true;
+              const actionIndex = readIntArg(args, "actionIndex", {
+                required: apply && typedOperation === "codeActions",
+                min: 0,
+              });
+              if (apply && !context.callerCapabilities.has("workspace:write")) {
+                throw new ToolInputError(
+                  "apply:true needs a full-access thread. Nothing was written; call again without apply and use your own file edit tool.",
+                );
+              }
               return {
                 relativePath,
                 operation: typedOperation,
@@ -682,6 +758,8 @@ export function makeAgentGatewayEditorTools(input: EditorToolsInput): ReadonlyAr
                 endLine,
                 endCharacter,
                 newName,
+                apply,
+                actionIndex,
               };
             });
             const cwd = yield* requireWorkspaceCwd(context);
@@ -711,6 +789,37 @@ export function makeAgentGatewayEditorTools(input: EditorToolsInput): ReadonlyAr
                 }),
               catch: toToolError,
             });
+            if (parsed.apply) {
+              let fileEdits: ReadonlyArray<EditorFileEdits>;
+              if (parsed.operation === "codeActions") {
+                const action = (result.actions ?? [])[parsed.actionIndex ?? -1];
+                if (!action) {
+                  return yield* Effect.fail(
+                    new ToolInputError(
+                      `No code action at index ${parsed.actionIndex}; ${(result.actions ?? []).length} available. Nothing was written.`,
+                    ),
+                  );
+                }
+                fileEdits = action.edits;
+              } else {
+                fileEdits = result.edits ?? [];
+              }
+              const files = yield* Effect.tryPromise({
+                try: () => applyWorkspaceFileEdits(cwd, fileEdits),
+                catch: toToolError,
+              });
+              const errors = yield* collectErrorDiagnostics(
+                context,
+                cwd,
+                files.map((file) => file.relativePath),
+              );
+              return {
+                operation: parsed.operation,
+                applied: true,
+                files,
+                errors,
+              };
+            }
             if (parsed.operation === "codeActions") {
               return {
                 operation: parsed.operation,

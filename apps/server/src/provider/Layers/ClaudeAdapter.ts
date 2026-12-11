@@ -1625,6 +1625,7 @@ const CLAUDE_INTERRUPT_TIMEOUT = Duration.seconds(10);
 export const buildEmbeddedClaudeSystemPromptAppend = (
   gatewayControlAvailable: boolean,
   enableComputerControl = false,
+  workspaceWrite = false,
 ) =>
   [
     "You are running inside Saint, a coding app that embeds the Claude Agent SDK.",
@@ -1636,7 +1637,10 @@ export const buildEmbeddedClaudeSystemPromptAppend = (
     renderSaintHarnessPolicy({
       gatewayControlAvailable,
       enableComputerControl,
+      workspaceWrite,
       automationAuthoring: "tool-descriptions",
+      // Claude's harness defers MCP schemas itself; the gateway lists every tool.
+      toolDisclosure: "all",
     }),
   ].join("\n");
 
@@ -7528,6 +7532,7 @@ function makeClaudeAdapter(options?: ClaudeAdapterLiveOptions) {
             append: buildEmbeddedClaudeSystemPromptAppend(
               agentGatewayCredentials !== undefined,
               input.enableComputerControl === true,
+              input.runtimeMode === "full-access",
             ),
             // Strip per-user dynamic sections (working directory, auto-memory
             // path) into the first user message so the cached system-prompt

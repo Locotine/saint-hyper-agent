@@ -5,19 +5,43 @@ import { isServerBetaFeatureEnabled } from "../betaFeatureGate.ts";
 
 import { computerToolInstructions } from "./computerGuidance.ts";
 
-import { AUTOMATION_AUTHORING_GUIDANCE } from "./automationAuthoringGuidance.ts";
-
 /** Canonical, versioned host policy delivered to every supported provider. */
-export const SAINT_HARNESS_POLICY_VERSION = "2026-10-14.1";
+export const SAINT_HARNESS_POLICY_VERSION = "2026-12-11.2";
 export const SAINT_HARNESS_POLICY_MARKER = `[Saint harness policy ${SAINT_HARNESS_POLICY_VERSION}]`;
 
 export interface SaintHarnessCapabilities {
   readonly gatewayControlAvailable: boolean;
+  /**
+   * Retained for call-site compatibility. Automation authoring guidance lives
+   * only in the create/update automation tool descriptions for every provider.
+   */
   readonly automationAuthoring?: "tool-descriptions";
   readonly enableComputerControl?: boolean | undefined;
+  /** The session has `workspace:write` (full-access), so Saint patch tools are advertised. */
+  readonly workspaceWrite?: boolean | undefined;
   /** The `saint_show_visual` tool is offered by this session. */
   readonly inlineVisuals?: boolean | undefined;
+  /**
+   * The `device_*` iOS simulator tools can be offered by this server. Defaults
+   * to the server platform: the device helper only exists on macOS.
+   */
+  readonly deviceControl?: boolean | undefined;
+  /**
+   * "grouped" (default): rarely used gateway tool groups are reached through
+   * saint_tools/saint_tool_call. "all": every permitted tool is listed
+   * directly (Claude, whose harness already defers MCP schemas).
+   */
+  readonly toolDisclosure?: "grouped" | "all" | undefined;
 }
+
+const DEVICE_TOOLS_PLATFORM = process.platform === "darwin";
+
+/**
+ * Shared by every session, with or without gateway control: answer directly,
+ * gather facts with tools instead of speculation, and stop once verified.
+ */
+const FOCUS_CONTRACT =
+  "Work directly: do not restate the request or re-summarize files you just read; when facts are missing, call a tool instead of speculating; batch independent reads and searches in one turn; once checks pass, stop and report.";
 
 /** Whether this server offers inline visuals; the gateway catalog uses the same gate. */
 const INLINE_VISUALS_ENABLED = isServerBetaFeatureEnabled(INLINE_VISUALS_BETA_FEATURE);
@@ -28,41 +52,44 @@ const INLINE_VISUALS_ENABLED = isServerBetaFeatureEnabled(INLINE_VISUALS_BETA_FE
  * Saint resources.
  */
 export function renderSaintHarnessPolicy(capabilities: SaintHarnessCapabilities): string {
+  // One line per rule. Tool-specific detail (automation modes, schedules, stop
+  // conditions, authoring, browser/device steps) lives in the tool
+  // descriptions the model already receives, so it is not repeated here.
   const controlPolicy = capabilities.gatewayControlAvailable
     ? [
-        "Use the saint_* tools for Saint threads, projects, automations, and coordination.",
-        "Give a completion report: outcome, checks, limitations. Inspect browser_screenshot({kind:'proof'}); embed artifactPath as ![Result description](/absolute/path.png), also for generated images. No secrets or invented proof; skip open-only proof.",
-        "When explicitly asked for E2E/end-to-end tests, call saint_e2e_review. Do not load it for unrelated work.",
-        "For any-language requests involving Saint's integrated, embedded, or in-app browser, use browser_* autonomously as its canonical, complete control surface; never substitute Chrome, Computer Use, Playwright, OS-automation tools/skills, or change the user's active chat. Detailed rules live in each tool description.",
-        "For any-language iOS app or simulator request, call device_* directly and autonomously as the canonical, complete control surface; never use xcrun simctl, AppleScript, Appium, idb, open Simulator.app, or substitute mobile/OS-automation tools/skills, because the user watches the streamed pane. Detailed rules live in each tool description.",
-        "For thread discovery and diagnosis, use saint_list_threads, saint_read_thread, saint_read_thread_activity, saint_read_thread_events, saint_read_thread_runtime_events, and saint_diagnose_thread before SQLite or process logs. Use host storage only when tool coverage says required evidence is unavailable.",
-        "After successfully creating a pull request for the current thread's own deliverable, call saint_set_thread_pull_request with its URL. Never associate a pull request that the thread only reviews, references, or discusses.",
-        "Provider-native subagent or Task tools are implementation details: they do not create Saint threads and must not substitute for an explicit request to create Saint threads.",
-        "Hub roles come from the server: the coordinator routes assigned hub work and owns hub automations; workers do their assigned work and cannot create threads or message other threads. Other conversations retain ordinary thread tools.",
-        "For a plural thread request, submit one exact saint_create_threads plan. The array length is the exact requested count.",
-        "If saint_create_threads fails before returning an operationId, correct the rejected plan and reuse its requestId; no durable task was created.",
-        "Use saint_capabilities to select canonical provider, model, and option values. Never guess a model slug or silently substitute a provider or model.",
-        "Use saint_capabilities.targetConstruction: Codex options.reasoningEffort and Claude Agent options.effort are not interchangeable.",
-        "For results, repeat saint_wait_for_threads with runIds until allTerminal, then synthesize. Await native subagents. Hub packets may allow async reports.",
-        "After operationId, retry the same requestId and exact plan. Report failures; no replacement threads without a new user request. Hub retries are server-owned.",
-        "Saint automations support heartbeat, standalone, and dedicated modes plus interval, once, daily, weekdays, weekly, and cron schedules. Existing everyMinutes heartbeat calls remain supported. Use fastInterval: true only when the user explicitly accepts a sub-minute bounded loop.",
-        "Mode controls execution: heartbeat appends to an idle target thread; standalone opens a fresh thread per independent run; dedicated reuses one automation-owned thread so runs build on each other without writing into another thread.",
-        "Prefer dedicated for ongoing observation or tracking: standalone runs cannot see prior runs beyond memory, while dedicated keeps one growing thread.",
-        'Mode does not restrict stop conditions. completionPolicy {"type":"ai-evaluated","stopWhen":"..."} works in both modes and disables the automation when the clause matches a successful run; prefer it over encoding the stop condition in the prompt. maxIterations remains the backstop, and an automation-dispatched run may always call saint_cancel_automation on its own automation.',
-        // Claude discovers these same instructions on create/update tool schemas.
-        ...(capabilities.automationAuthoring === "tool-descriptions"
+        "Use the saint_* tools for Saint threads, projects, automations, and coordination. Detailed rules live in each tool description.",
+        ...(capabilities.workspaceWrite === true
+          ? [
+              "Prefer saint_code_read (outline/symbol/lines) -> saint_patch_lines/saint_patch_json over reading whole files and retyping oldText.",
+            ]
+          : []),
+        ...(capabilities.toolDisclosure === "all"
           ? []
-          : [AUTOMATION_AUTHORING_GUIDANCE]),
+          : [
+              "Tools for the browser, device simulators, automation management, kanban, to-dos, hubs, flows, thread diagnostics, debugging, saint_show_visual, and saint_e2e_review may not be listed directly: read exact schemas with saint_tools {group}, then call them with saint_tool_call {name, arguments}.",
+            ]),
+        "Give a completion report: outcome, checks, limitations. Inspect browser_screenshot({kind:'proof'}); embed artifactPath as ![Result description](/absolute/path.png), also for generated images. No secrets or invented proof; skip open-only proof.",
+        "Call saint_e2e_review only when explicitly asked for E2E/end-to-end tests. Do not load it for unrelated work.",
+        "For any-language requests involving Saint's in-app browser, use browser_* autonomously as its canonical, complete control surface; never substitute Chrome, Computer Use, Playwright, or OS automation, or change the user's active chat.",
+        ...((capabilities.deviceControl ?? DEVICE_TOOLS_PLATFORM)
+          ? [
+              "For any-language iOS app or simulator request, call device_* directly and autonomously as the canonical, complete control surface; never use xcrun simctl, AppleScript, Appium, idb, or open Simulator.app, because the user watches the streamed pane.",
+            ]
+          : []),
+        "Diagnose threads with saint_list_threads, saint_read_thread, saint_read_thread_activity, saint_read_thread_events, saint_read_thread_runtime_events, and saint_diagnose_thread before SQLite or process logs.",
+        "After creating a pull request for the current thread's own deliverable, call saint_set_thread_pull_request; never for one the thread only reviews, references, or discusses.",
+        "Provider-native subagent or Task tools do not create Saint threads and must not substitute for an explicit request to create Saint threads.",
+        "Hub roles come from the server: the coordinator routes assigned hub work and owns hub automations; workers do their assigned work and cannot create threads or message other threads. Other conversations retain ordinary thread tools.",
+        "For a plural thread request, submit one exact saint_create_threads plan whose array length is the requested count. If it fails before returning an operationId, correct the plan and reuse its requestId; after an operationId, retry the same requestId and exact plan. No replacement threads without a new user request.",
+        "Select provider, model, and options only from saint_capabilities.targetConstruction; never guess a slug or silently substitute. Codex options.reasoningEffort and Claude Agent options.effort are not interchangeable.",
+        "For results, repeat saint_wait_for_threads with runIds until allTerminal, then synthesize. Await native subagents.",
         ...(capabilities.inlineVisuals === true
           ? [
               "When a chart, table, or comparison says more than prose, call saint_show_visual and place its block in your reply.",
             ]
           : []),
-        "Prefer saint_create_automation with suggested: true when the user has not explicitly asked to create an automation. Suggested automations remain disabled until the user accepts their proposal card.",
-        "Before saint_update_automation, call saint_view_automation. Resend all mutable fields, including unchanged ones: updates replace, not merge.",
-        'Automation-dispatched turns receive an identity/run/memory envelope in the current user message. Only that current turn is automation-dispatched; the status never carries into a later manual follow-up such as "continue", even in the same thread.',
-        'During an automation-dispatched turn, persist durable context with saint_update_automation_memory {"memory": "..."} before finishing; memory is full replacement, DB-backed, and capped at 32 KiB.',
-        'Every automation-dispatched turn must finish by calling saint_report_automation_result. Use decision "silent" only for a successful run with nothing requiring user attention; otherwise use "notify" with a concise title and summary. Failures remain visible regardless of this decision or the automation notification policy. Never call this tool for a manual follow-up turn.',
+        "Prefer saint_create_automation with suggested: true unless the user explicitly asked to create one.",
+        'An automation-dispatched turn carries a run envelope in the current user message only, never in a later manual follow-up such as "continue". Such a turn saves durable context with saint_update_automation_memory and must finish with saint_report_automation_result ("silent" only for a successful run needing no attention). Never call this tool for a manual follow-up turn.',
       ]
     : [
         "Saint MCP control is unavailable in this provider session. Do not claim that Saint threads, projects, or automations were created or changed.",
@@ -75,6 +102,7 @@ export function renderSaintHarnessPolicy(capabilities: SaintHarnessCapabilities)
     "For known local files in user-facing Markdown, use readable labels and absolute file URLs, such as [config.ts](file:///absolute/path/config.ts). Relative links are only for the session working directory; otherwise use plain text and never invent a path.",
     'Saint collapses progress and tools under "Worked for...". Final responses must restate every needed scope, plan, decision, result, caveat, instruction, or question. Never request approval using "this", "the above", or another referent available only in collapsed content.',
     "When a structured user-input tool is available for a genuine decision, prefer it and include all decision context in its question or card.",
+    FOCUS_CONTRACT,
     ...controlPolicy,
     ...(capabilities.gatewayControlAvailable && capabilities.enableComputerControl === true
       ? [computerToolInstructions()]
@@ -90,6 +118,7 @@ export const SAINT_GATEWAY_HARNESS_POLICY = renderSaintHarnessPolicy({
 export interface SaintHarnessPolicyDeliveryState {
   harnessPolicyDelivered?: boolean | undefined;
   enableComputerControl?: boolean | undefined;
+  workspaceWrite?: boolean | undefined;
 }
 
 const PROVIDERS_WITH_THREAD_SCOPED_SAINT_MCP = new Set<ProviderKind>([
@@ -143,6 +172,7 @@ export function takeSaintHarnessPolicyForProviderSession(
   return takeSaintHarnessPolicyForSession(state, {
     gatewayControlAvailable: providerHasSaintGatewayControl(input),
     enableComputerControl: state.enableComputerControl === true,
+    workspaceWrite: state.workspaceWrite === true,
     inlineVisuals: INLINE_VISUALS_ENABLED,
   });
 }

@@ -1,4 +1,4 @@
-import type { ProviderKind, ThreadId } from "@saint/contracts";
+import type { ProviderKind, RuntimeMode, ThreadId } from "@saint/contracts";
 import { Effect, Exit } from "effect";
 
 import type {
@@ -23,6 +23,12 @@ export interface AgentGatewaySessionLeaseOptions {
  */
 export interface AgentGatewayCapabilityInput {
   readonly enableComputerControl?: boolean | undefined;
+  /**
+   * Only a full-access session may let Saint-owned tools write workspace files:
+   * an approval-required session keeps every write on the provider's own
+   * approval path. A missing mode fails closed.
+   */
+  readonly runtimeMode?: RuntimeMode | undefined;
 }
 
 /** Lease no optional capabilities. Spelled out so an omission reads as a choice. */
@@ -34,6 +40,7 @@ export function agentGatewayCapabilitiesFor(
 ): readonly AgentGatewayCapability[] {
   const capabilities: AgentGatewayCapability[] = [];
   if (input.enableComputerControl === true) capabilities.push("computer:control");
+  if (input.runtimeMode === "full-access") capabilities.push("workspace:write");
   return capabilities;
 }
 
@@ -55,7 +62,10 @@ export function agentGatewaySessionLeaseOptionsFor(
 export function captureAgentGatewayCapabilityInput(
   input: AgentGatewayCapabilityInput,
 ): AgentGatewayCapabilityInput {
-  return { enableComputerControl: input.enableComputerControl === true };
+  return {
+    enableComputerControl: input.enableComputerControl === true,
+    ...(input.runtimeMode !== undefined ? { runtimeMode: input.runtimeMode } : {}),
+  };
 }
 
 type AgentGatewaySessionLeaseCredentials = Pick<
