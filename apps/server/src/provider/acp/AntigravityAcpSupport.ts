@@ -327,10 +327,17 @@ export function resolveAntigravityAcpModelChoice(input: {
 
   const isGeminiModel = /^gemini\b/iu.test(displayModel);
   const fastModeEffort = input.modelOptions?.fastMode === true && isGeminiModel ? "low" : undefined;
+  const requestedOptionEffort = input.modelOptions?.reasoningEffort?.trim().toLowerCase();
+  const resolvedOptionEffort =
+    requestedOptionEffort === "auto"
+      ? isGeminiModel
+        ? ANTIGRAVITY_DEFAULT_THOUGHT_LEVEL
+        : undefined
+      : requestedOptionEffort;
   const explicitEffort =
     parsedRequested?.effort?.trim().toLowerCase() ??
     fastModeEffort ??
-    input.modelOptions?.reasoningEffort?.trim().toLowerCase() ??
+    resolvedOptionEffort ??
     (isGeminiModel ? ANTIGRAVITY_DEFAULT_THOUGHT_LEVEL : undefined);
 
   return {
@@ -396,9 +403,14 @@ export function applyAntigravityAcpModelSelection<E>(input: {
       const allowedThoughtLevels = new Set(
         flattenConfigOptions(thoughtConfig.options).map((option) => option.value),
       );
-      if (allowedThoughtLevels.has(choice.desiredThoughtLevel)) {
-        yield* setOption(thoughtConfig.id, choice.desiredThoughtLevel);
-        appliedThoughtLevel = choice.desiredThoughtLevel;
+      const effectiveThoughtLevel = allowedThoughtLevels.has(choice.desiredThoughtLevel)
+        ? choice.desiredThoughtLevel
+        : choice.desiredThoughtLevel === "xhigh" && allowedThoughtLevels.has("high")
+          ? "high"
+          : undefined;
+      if (effectiveThoughtLevel) {
+        yield* setOption(thoughtConfig.id, effectiveThoughtLevel);
+        appliedThoughtLevel = effectiveThoughtLevel;
       }
     }
 

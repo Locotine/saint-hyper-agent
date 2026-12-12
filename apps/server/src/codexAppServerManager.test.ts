@@ -3064,10 +3064,21 @@ describe("sendTurn", () => {
         settings: {
           model: "gpt-5.3-codex",
           reasoning_effort: "medium",
-          developer_instructions: CODEX_DEFAULT_MODE_DEVELOPER_INSTRUCTIONS,
+          developer_instructions: buildCodexCollaborationMode({
+            interactionMode: "debug",
+            model: "gpt-5.3-codex",
+            workspaceWrite: true,
+          })!.settings.developer_instructions,
         },
       },
     });
+    expect(
+      buildCodexCollaborationMode({
+        interactionMode: "default",
+        model: "gpt-5.3-codex",
+        workspaceWrite: true,
+      })!.settings.developer_instructions,
+    ).toContain("saint_repo_map");
   });
 
   it("keeps the session model when interaction mode is set without an explicit model", async () => {

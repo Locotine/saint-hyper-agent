@@ -915,10 +915,11 @@ export function resolveAntigravityCliModelLabel(
   if (!parsed) return model;
   const fastModeEffort =
     options?.fastMode === true && /^gemini\b/iu.test(parsed.model) ? "low" : undefined;
+  const optionEffort = options?.reasoningEffort?.trim().toLowerCase();
   const effort =
     parsed.effort ??
     fastModeEffort ??
-    options?.reasoningEffort?.trim().toLowerCase() ??
+    (optionEffort && optionEffort !== "auto" ? optionEffort : undefined) ??
     discoveredDefaultEffort?.trim().toLowerCase() ??
     DEFAULT_EFFORT_BY_MODEL[parsed.model];
   // Always rebuild the CLI display label. Returning the raw input would preserve

@@ -203,6 +203,7 @@ interface PendingUserInput {
 
 interface OmpSessionContext {
   harnessPolicyDelivered?: boolean;
+  workspaceWrite?: boolean;
   readonly gatewaySessionLease?: AgentGatewaySessionLease;
   readonly threadId: ThreadId;
   readonly lifecycleGeneration?: string;
@@ -1662,6 +1663,7 @@ export function makeOmpAdapter(
             issue: "Turn requires non-empty text or attachments.",
           });
         }
+        ctx.workspaceWrite = ctx.session.runtimeMode === "full-access";
         const harnessPolicy = takeOmpSaintHarnessPolicyTextPart(
           ctx,
           agentGatewayCredentials !== undefined,

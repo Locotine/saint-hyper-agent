@@ -4233,6 +4233,7 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
           {
             ...(context.harnessPolicyDelivered ? { harnessPolicyDelivered: true } : {}),
             enableComputerControl: context.enableComputerControl === true,
+            workspaceWrite: context.session.runtimeMode === "full-access",
           },
           {
             provider,

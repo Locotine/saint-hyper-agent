@@ -59,16 +59,16 @@ export type AutoEffortRoutingLevel = (typeof AUTO_EFFORT_ROUTING_LEVELS)[number]
 const AUTO_EFFORT_ROUTING_LEVEL_SET: ReadonlySet<string> = new Set(AUTO_EFFORT_ROUTING_LEVELS);
 
 /**
- * Only Codex and Claude Agent support switching effort per turn without
- * restarting the session or invalidating prompt cache. Models must expose at
- * least two cache-safe levels (`low`/`medium`/`high`/`xhigh`) for `auto` to
- * have a meaningful ladder.
+ * Codex, Claude Agent, and Antigravity (ACP `thought_level`) support switching
+ * effort per turn without restarting the session or invalidating prompt cache.
+ * Models must expose at least two cache-safe levels (`low`/`medium`/`high`/`xhigh`)
+ * for `auto` to have a meaningful ladder.
  */
 export function supportsAutoEffortRouting(
   provider: ProviderKind,
   caps: ModelCapabilities,
 ): boolean {
-  if (provider !== "codex" && provider !== "claudeAgent") {
+  if (provider !== "codex" && provider !== "claudeAgent" && provider !== "antigravity") {
     return false;
   }
   const cacheSafeCount = caps.reasoningEffortLevels.filter(
@@ -613,7 +613,8 @@ export function getProviderOptionDescriptors(input: {
     if (
       resolvedDescriptor.type === "select" &&
       ((input.provider === "codex" && resolvedDescriptor.id === "reasoningEffort") ||
-        (input.provider === "claudeAgent" && resolvedDescriptor.id === "effort")) &&
+        (input.provider === "claudeAgent" && resolvedDescriptor.id === "effort") ||
+        (input.provider === "antigravity" && resolvedDescriptor.id === "reasoningEffort")) &&
       supportsAutoEffortRouting(input.provider, input.caps) &&
       !resolvedDescriptor.options.some((option) => option.id === AUTO_EFFORT_VALUE)
     ) {
@@ -649,11 +650,23 @@ export function getProviderOptionCurrentValue(
 }
 
 const ANTIGRAVITY_GEMINI_CAPABILITIES: ModelCapabilities = {
-  reasoningEffortLevels: [],
+  reasoningEffortLevels: [
+    { value: "low", label: "Low" },
+    { value: "medium", label: "Medium", isDefault: true },
+    { value: "high", label: "High" },
+  ],
   supportsFastMode: true,
   supportsThinkingToggle: false,
   contextWindowOptions: [],
   promptInjectedEffortLevels: [],
+};
+
+const ANTIGRAVITY_GEMINI_XHIGH_CAPABILITIES: ModelCapabilities = {
+  ...ANTIGRAVITY_GEMINI_CAPABILITIES,
+  reasoningEffortLevels: [
+    ...ANTIGRAVITY_GEMINI_CAPABILITIES.reasoningEffortLevels,
+    { value: "xhigh", label: "Extra High" },
+  ],
 };
 
 // ── Data-driven capability resolver ───────────────────────────────────
@@ -671,7 +684,9 @@ export function getModelCapabilities(
     return MODEL_CAPABILITIES_INDEX[provider][slug];
   }
   if (provider === "antigravity" && slug && /^gemini\b/iu.test(slug)) {
-    return ANTIGRAVITY_GEMINI_CAPABILITIES;
+    return /\b(?:neon|hydrogen)\b/iu.test(slug)
+      ? ANTIGRAVITY_GEMINI_XHIGH_CAPABILITIES
+      : ANTIGRAVITY_GEMINI_CAPABILITIES;
   }
   if (provider === "grok" && slug) {
     // Grok exposes reasoning effort as a provider-level CLI option, while its
@@ -1093,7 +1108,9 @@ export function normalizeAntigravityModelOptions(
   const rawReasoningEffort = trimOrNull(modelOptions?.reasoningEffort);
   const reasoningEffort =
     rawReasoningEffort &&
-    hasEffortLevel(capabilities, rawReasoningEffort) &&
+    (hasEffortLevel(capabilities, rawReasoningEffort) ||
+      (rawReasoningEffort === AUTO_EFFORT_VALUE &&
+        supportsAutoEffortRouting("antigravity", capabilities))) &&
     rawReasoningEffort !== getDefaultEffort(capabilities)
       ? rawReasoningEffort
       : undefined;

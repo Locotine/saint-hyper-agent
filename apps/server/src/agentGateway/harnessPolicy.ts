@@ -44,7 +44,8 @@ const FOCUS_CONTRACT =
   "Work directly: do not restate the request or re-summarize files you just read; when facts are missing, call a tool instead of speculating; batch independent reads and searches in one turn; once checks pass, stop and report.";
 
 /** Whether this server offers inline visuals; the gateway catalog uses the same gate. */
-const INLINE_VISUALS_ENABLED = isServerBetaFeatureEnabled(INLINE_VISUALS_BETA_FEATURE);
+export const SAINT_INLINE_VISUALS_ENABLED = isServerBetaFeatureEnabled(INLINE_VISUALS_BETA_FEATURE);
+const INLINE_VISUALS_ENABLED = SAINT_INLINE_VISUALS_ENABLED;
 
 /**
  * Render one truthful policy. Providers without a safely thread-scoped MCP
@@ -60,7 +61,7 @@ export function renderSaintHarnessPolicy(capabilities: SaintHarnessCapabilities)
         "Use the saint_* tools for Saint threads, projects, automations, and coordination. Detailed rules live in each tool description.",
         ...(capabilities.workspaceWrite === true
           ? [
-              "Prefer saint_code_read (outline/symbol/lines), saint_code_search, saint_patch_lines/saint_patch_json/saint_patch_symbol/saint_replace_in_files, saint_batch, and saint_run_check over native full-file reads, oldText rewrites, or raw test logs.",
+              "Start unfamiliar workspaces with saint_repo_map, then prefer saint_code_read (outline/symbol/lines), saint_code_search, saint_patch_lines/saint_patch_json/saint_patch_symbol/saint_replace_in_files, saint_batch, and saint_run_check over native full-file reads, oldText rewrites, or raw test logs.",
             ]
           : []),
         ...(capabilities.toolDisclosure === "all"

@@ -563,7 +563,9 @@ function validateOptionsWithoutCatalog(target: ModelSelection): void {
         const available = rule.allowedValues.map(String);
         const autoAllowed =
           effort === AUTO_EFFORT_VALUE &&
-          (target.provider === "codex" || target.provider === "claudeAgent");
+          (target.provider === "codex" ||
+            target.provider === "claudeAgent" ||
+            target.provider === "antigravity");
         if (effort === undefined || (!autoAllowed && !available.includes(effort))) {
           failUnavailableOption(target, effort ?? optionId, available);
         }
@@ -613,7 +615,9 @@ function validateEffortOption(
   const advertisedEfforts = descriptor.supportedReasoningEfforts?.map((entry) => entry.value);
   const supportsAuto =
     effort === AUTO_EFFORT_VALUE &&
-    (target.provider === "codex" || target.provider === "claudeAgent") &&
+    (target.provider === "codex" ||
+      target.provider === "claudeAgent" ||
+      target.provider === "antigravity") &&
     (advertisedEfforts === undefined ||
       advertisedEfforts.length === 0 ||
       advertisedEfforts.filter((entry) =>

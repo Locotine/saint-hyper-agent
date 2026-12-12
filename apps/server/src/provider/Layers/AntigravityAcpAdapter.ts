@@ -620,6 +620,7 @@ interface AntigravityBackgroundTaskRecord {
 interface AntigravityAcpSessionContext {
   harnessPolicyDelivered?: boolean;
   readonly enableComputerControl?: boolean;
+  workspaceWrite?: boolean;
   readonly capabilityInput: AgentGatewayCapabilityInput;
   gatewaySessionLease?: AgentGatewaySessionLease;
   gatewayCredentialRetired: boolean;
@@ -1390,6 +1391,7 @@ const makeAntigravityAcpAdapter = (options?: AntigravityAcpAdapterLiveOptions) =
 
           ctx = {
             enableComputerControl: input.enableComputerControl === true,
+            workspaceWrite: input.runtimeMode === "full-access",
             capabilityInput: captureAgentGatewayCapabilityInput(input),
             ...(gatewaySessionLease ? { gatewaySessionLease } : {}),
             gatewayCredentialRetired: false,
@@ -2014,6 +2016,7 @@ const makeAntigravityAcpAdapter = (options?: AntigravityAcpAdapterLiveOptions) =
               issue: "A prompt or file attachment is required.",
             });
           }
+          ctx.workspaceWrite = ctx.session.runtimeMode === "full-access";
           const harnessPolicy = takeAntigravitySaintHarnessPolicyTextPart(
             ctx,
             agentGatewayCredentials !== undefined,

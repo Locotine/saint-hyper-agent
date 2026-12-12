@@ -1239,12 +1239,27 @@ describe("modelSelectionsEqual", () => {
 });
 
 describe("Auto effort routing (D2)", () => {
-  it("enables Auto effort only for Codex and Claude models with >= 2 cache-safe levels", () => {
+  it("enables Auto effort for Codex, Claude, and Antigravity Gemini models with >= 2 cache-safe levels", () => {
     expect(supportsAutoEffortRouting("codex", getModelCapabilities("codex", "gpt-5.4"))).toBe(true);
+    expect(supportsAutoEffortRouting("codex", getModelCapabilities("codex", "gpt-6-astra"))).toBe(
+      true,
+    );
     expect(
       supportsAutoEffortRouting(
         "claudeAgent",
-        getModelCapabilities("claudeAgent", "claude-opus-4-8"),
+        getModelCapabilities("claudeAgent", "claude-opus-5-5"),
+      ),
+    ).toBe(true);
+    expect(
+      supportsAutoEffortRouting(
+        "claudeAgent",
+        getModelCapabilities("claudeAgent", "claude-sonnet-5-5"),
+      ),
+    ).toBe(true);
+    expect(
+      supportsAutoEffortRouting(
+        "claudeAgent",
+        getModelCapabilities("claudeAgent", "claude-fable-5-2"),
       ),
     ).toBe(true);
     expect(
@@ -1252,10 +1267,53 @@ describe("Auto effort routing (D2)", () => {
         "antigravity",
         getModelCapabilities("antigravity", "Gemini 3.5 Flash"),
       ),
+    ).toBe(true);
+    expect(
+      supportsAutoEffortRouting(
+        "antigravity",
+        getModelCapabilities("antigravity", "Gemini 4 Carbon"),
+      ),
+    ).toBe(true);
+    expect(
+      supportsAutoEffortRouting(
+        "antigravity",
+        getModelCapabilities("antigravity", "Gemini 4 Neon"),
+      ),
+    ).toBe(true);
+    expect(
+      supportsAutoEffortRouting(
+        "antigravity",
+        getModelCapabilities("antigravity", "Claude Sonnet 5.5"),
+      ),
     ).toBe(false);
     expect(supportsAutoEffortRouting("cursor", getModelCapabilities("cursor", "composer-2"))).toBe(
       false,
     );
+  });
+
+  it("prepends Auto option for Antigravity Gemini models and preserves reasoningEffort:'auto'", () => {
+    const neonCaps = getModelCapabilities("antigravity", "Gemini 4 Neon");
+    const descriptors = getProviderOptionDescriptors({
+      provider: "antigravity",
+      caps: neonCaps,
+      selections: { reasoningEffort: "auto" },
+    });
+    const effortDesc = descriptors.find((d) => d.id === "reasoningEffort");
+    expect(effortDesc?.type).toBe("select");
+    if (effortDesc?.type === "select") {
+      expect(effortDesc.options[0]?.id).toBe("auto");
+      expect(effortDesc.options.map((o) => o.id)).toEqual([
+        "auto",
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+      ]);
+      expect(effortDesc.currentValue).toBe("auto");
+    }
+    expect(
+      normalizeAntigravityModelOptions("Gemini 4 Neon", { reasoningEffort: "auto" }, neonCaps),
+    ).toEqual({ reasoningEffort: "auto" });
   });
 
   it("prepends Auto option in provider option descriptors and preserves effort:'auto' without Claude restart", () => {

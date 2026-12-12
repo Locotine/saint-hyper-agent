@@ -335,6 +335,7 @@ interface PendingUserInput {
 interface GrokSessionContext {
   harnessPolicyDelivered?: boolean;
   readonly enableComputerControl?: boolean;
+  workspaceWrite?: boolean;
   readonly gatewaySessionLease?: AgentGatewaySessionLease;
   readonly threadId: ThreadId;
   readonly lifecycleGeneration?: string;
@@ -1937,6 +1938,7 @@ export function makeGrokAdapter(
             issue: "Turn requires non-empty text or attachments.",
           });
         }
+        ctx.workspaceWrite = ctx.session.runtimeMode === "full-access";
         const harnessPolicy = takeGrokSaintHarnessPolicyTextPart(
           ctx,
           agentGatewayCredentials !== undefined,

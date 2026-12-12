@@ -73,6 +73,7 @@ import {
 } from "./agentGateway/computerToolPermission.ts";
 import {
   SAINT_GATEWAY_HARNESS_POLICY,
+  SAINT_INLINE_VISUALS_ENABLED,
   renderSaintHarnessPolicy,
 } from "./agentGateway/harnessPolicy.ts";
 import {
@@ -969,6 +970,7 @@ function buildCodexInitializeParams() {
 
 export function buildCodexCollaborationMode(input: {
   readonly enableComputerControl?: boolean;
+  readonly workspaceWrite?: boolean;
   readonly interactionMode?: ProviderInteractionMode;
   readonly model?: string;
   readonly effort?: string;
@@ -991,21 +993,23 @@ export function buildCodexCollaborationMode(input: {
     nativeMode === "plan"
       ? CODEX_PLAN_MODE_DEVELOPER_INSTRUCTIONS
       : CODEX_DEFAULT_MODE_DEVELOPER_INSTRUCTIONS;
+  const needsCustomPolicy = input.enableComputerControl === true || input.workspaceWrite === true;
   return {
     mode: nativeMode,
     settings: {
       model,
       reasoning_effort: input.effort ?? "medium",
-      developer_instructions:
-        input.enableComputerControl === true
-          ? instructions.replace(
-              SAINT_GATEWAY_HARNESS_POLICY,
-              renderSaintHarnessPolicy({
-                gatewayControlAvailable: true,
-                enableComputerControl: true,
-              }),
-            )
-          : instructions,
+      developer_instructions: needsCustomPolicy
+        ? instructions.replace(
+            SAINT_GATEWAY_HARNESS_POLICY,
+            renderSaintHarnessPolicy({
+              gatewayControlAvailable: true,
+              inlineVisuals: SAINT_INLINE_VISUALS_ENABLED,
+              ...(input.enableComputerControl === true ? { enableComputerControl: true } : {}),
+              ...(input.workspaceWrite === true ? { workspaceWrite: true } : {}),
+            }),
+          )
+        : instructions,
     },
   };
 }
@@ -1859,6 +1863,9 @@ export class CodexAppServerManager extends EventEmitter<CodexAppServerManagerEve
     }
     const collaborationMode = buildCodexCollaborationMode({
       enableComputerControl: context.enableComputerControl === true,
+      ...(context.session.runtimeMode === "full-access" && input.interactionMode !== "plan"
+        ? { workspaceWrite: true }
+        : {}),
       ...(input.interactionMode !== undefined ? { interactionMode: input.interactionMode } : {}),
       ...(normalizedModel !== undefined ? { model: normalizedModel } : {}),
       ...(input.effort !== undefined ? { effort: input.effort } : {}),

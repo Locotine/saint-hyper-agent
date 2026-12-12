@@ -253,6 +253,7 @@ interface PendingUserInput {
 interface CursorSessionContext {
   harnessPolicyDelivered?: boolean;
   readonly enableComputerControl?: boolean;
+  workspaceWrite?: boolean;
   readonly gatewaySessionLease?: AgentGatewaySessionLease;
   readonly threadId: ThreadId;
   readonly lifecycleGeneration?: string;
@@ -1411,6 +1412,7 @@ export function makeCursorAdapter(
             issue: "Turn requires non-empty text or attachments.",
           });
         }
+        ctx.workspaceWrite = ctx.session.runtimeMode === "full-access";
         const harnessPolicy = takeCursorSaintHarnessPolicyTextPart(
           ctx,
           agentGatewayCredentials !== undefined,

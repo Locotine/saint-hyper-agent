@@ -4088,6 +4088,7 @@ export function makeDevinAdapter(
           });
         }
 
+        ctx.workspaceWrite = ctx.session.runtimeMode === "full-access";
         const harnessPolicy = takeDevinSaintHarnessPolicyTextPart(
           ctx,
           ctx.devinSessionConfig?.installed === true,

@@ -1,8 +1,8 @@
 // FILE: effortRouter.ts
 // Purpose: Rule-based per-turn effort router for providers that switch effort
-//          without restarting or invalidating prompt cache (Codex, Claude Agent).
-//          Maps `auto` to a cache-safe level (low/medium/high/xhigh) based on
-//          prompt complexity and escalates +1 step after a failed turn or retry.
+//          without restarting or invalidating prompt cache (Codex, Claude Agent,
+//          Antigravity ACP). Maps `auto` to a cache-safe level (low/medium/high/xhigh)
+//          based on prompt complexity and escalates +1 step after a failed turn or retry.
 // Layer: Server orchestration helper
 
 import {
@@ -41,7 +41,7 @@ const SIMPLE_TASK_RE =
   /\b(typo|rename|comment|docstring|format|one[- ]line|single[- ]line|quick\s+question|what\s+is|explain|summarize|list\s+files|đơn\s*giản|sửa\s*1\s*dòng|đổi\s*tên|giải\s*thích\s*ngắn|tóm\s*tắt)\b/iu;
 
 function availableCacheSafeLevels(
-  provider: "codex" | "claudeAgent",
+  provider: "codex" | "claudeAgent" | "antigravity",
   model: string,
   runtimeModel?: ProviderModelDescriptor,
 ): readonly AutoEffortRoutingLevel[] {
@@ -127,8 +127,8 @@ function selectCacheSafeLevel(
 
 /**
  * Resolves `auto` effort into a concrete cache-safe effort level for a single
- * turn on Codex or Claude Agent. Leaves non-`auto` selections and all other
- * providers completely untouched.
+ * turn on Codex, Claude Agent, or Antigravity. Leaves non-`auto` selections
+ * and all other providers completely untouched.
  */
 export function resolveAutoModelSelectionEffort(
   input: ResolveAutoEffortInput,
@@ -140,8 +140,11 @@ export function resolveAutoModelSelectionEffort(
   const isClaudeAuto =
     modelSelection.provider === "claudeAgent" &&
     modelSelection.options?.effort === AUTO_EFFORT_VALUE;
+  const isAntigravityAuto =
+    modelSelection.provider === "antigravity" &&
+    modelSelection.options?.reasoningEffort === AUTO_EFFORT_VALUE;
 
-  if (!isCodexAuto && !isClaudeAuto) {
+  if (!isCodexAuto && !isClaudeAuto && !isAntigravityAuto) {
     return { modelSelection, routed: false };
   }
 
@@ -156,7 +159,7 @@ export function resolveAutoModelSelectionEffort(
   const resolvedEffort = selectCacheSafeLevel(levels, targetTier);
   const resolvedReason = escalate ? `${reason}+escalated` : reason;
 
-  if (modelSelection.provider === "codex") {
+  if (modelSelection.provider === "codex" || modelSelection.provider === "antigravity") {
     return {
       modelSelection: {
         ...modelSelection,

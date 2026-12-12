@@ -72,10 +72,13 @@ const SAMPLE_CONFIG_OPTIONS: ReadonlyArray<Acp.SessionConfigOption> = [
 
 describe("AntigravityAcpAdapter helpers", () => {
   it("delivers private scoped harness policy once per session", () => {
-    const state: { harnessPolicyDelivered?: boolean } = {};
-    expect(takeAntigravitySaintHarnessPolicyTextPart(state, true)?.text).toContain(
-      SAINT_HARNESS_POLICY_MARKER,
-    );
+    const state: { harnessPolicyDelivered?: boolean; workspaceWrite?: boolean } = {
+      workspaceWrite: true,
+    };
+    const first = takeAntigravitySaintHarnessPolicyTextPart(state, true)?.text ?? "";
+    expect(first).toContain(SAINT_HARNESS_POLICY_MARKER);
+    expect(first).toContain("saint_repo_map");
+    expect(first).toContain("saint_patch_lines");
     expect(takeAntigravitySaintHarnessPolicyTextPart(state, true)).toBeNull();
   });
 

@@ -299,7 +299,20 @@ describe("getComposerProviderState", () => {
         { reasoningEffort: "high" },
         ANTIGRAVITY_RUNTIME_GEMINI_WITH_REASONING,
       ).effortLevels.map((effort) => effort.value),
-    ).toEqual(["low", "medium", "high"]);
+    ).toEqual(["auto", "low", "medium", "high"]);
+    expect(
+      getComposerProviderState({
+        provider: "antigravity",
+        model: "Gemini 3.5 Flash",
+        runtimeModel: ANTIGRAVITY_RUNTIME_GEMINI_WITH_REASONING,
+        prompt: "",
+        modelOptions: { antigravity: { reasoningEffort: "auto" } },
+      }),
+    ).toEqual({
+      provider: "antigravity",
+      promptEffort: "auto",
+      modelOptionsForDispatch: { reasoningEffort: "auto" },
+    });
     expect(
       renderToStaticMarkup(
         <TraitsPicker

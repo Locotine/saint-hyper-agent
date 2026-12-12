@@ -226,6 +226,7 @@ interface PendingUserInput {
 interface DroidSessionContext {
   harnessPolicyDelivered?: boolean;
   readonly enableComputerControl?: boolean;
+  workspaceWrite?: boolean;
   readonly gatewaySessionLease?: AgentGatewaySessionLease;
   readonly threadId: ThreadId;
   readonly lifecycleGeneration?: string;
@@ -1569,6 +1570,7 @@ export function makeDroidAdapter(
             issue: "Turn requires non-empty text or attachments.",
           });
         }
+        ctx.workspaceWrite = ctx.session.runtimeMode === "full-access";
         const harnessPolicy = takeDroidSaintHarnessPolicyTextPart(
           ctx,
           agentGatewayCredentials !== undefined,

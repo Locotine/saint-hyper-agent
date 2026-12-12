@@ -68,6 +68,7 @@ export const LegacyCodexFields = Schema.Struct({
 export type LegacyCodexFields = typeof LegacyCodexFields.Type;
 
 const ANTIGRAVITY_REASONING_EFFORT_SET = new Set([
+  AUTO_EFFORT_VALUE,
   "low",
   "medium",
   "high",

@@ -14,14 +14,62 @@ describe("orchestration/effortRouter", () => {
       routed: false,
     });
 
-    const agy = {
-      provider: "antigravity" as const,
-      model: "Gemini 3.5 Flash",
+    const cursor = {
+      provider: "cursor" as const,
+      model: "composer-2",
       options: { reasoningEffort: "auto" },
     };
-    expect(resolveAutoModelSelectionEffort({ modelSelection: agy, prompt: "hi" })).toEqual({
-      modelSelection: agy,
+    expect(resolveAutoModelSelectionEffort({ modelSelection: cursor, prompt: "hi" })).toEqual({
+      modelSelection: cursor,
       routed: false,
+    });
+  });
+
+  it("routes Antigravity Gemini models dynamically across low/medium/high and xhigh on Neon/Hydrogen", () => {
+    const carbon = {
+      provider: "antigravity" as const,
+      model: "Gemini 4 Carbon",
+      options: { reasoningEffort: "auto" },
+    };
+    expect(
+      resolveAutoModelSelectionEffort({
+        modelSelection: carbon,
+        prompt: "Fix the typo in README.md",
+      }),
+    ).toMatchObject({
+      routed: true,
+      resolvedEffort: "low",
+      modelSelection: { options: { reasoningEffort: "low" } },
+    });
+    expect(
+      resolveAutoModelSelectionEffort({
+        modelSelection: carbon,
+        prompt:
+          "Audit the security architecture and refactor the multi-file concurrency deadlock across the workspace.",
+        previousTurnFailed: true,
+      }),
+    ).toMatchObject({
+      routed: true,
+      resolvedEffort: "high",
+      modelSelection: { options: { reasoningEffort: "high" } },
+    });
+
+    const neon = {
+      provider: "antigravity" as const,
+      model: "Gemini 4 Neon",
+      options: { reasoningEffort: "auto" },
+    };
+    expect(
+      resolveAutoModelSelectionEffort({
+        modelSelection: neon,
+        prompt:
+          "Audit the security architecture and refactor the multi-file concurrency deadlock across the workspace.",
+        previousTurnFailed: true,
+      }),
+    ).toMatchObject({
+      routed: true,
+      resolvedEffort: "xhigh",
+      modelSelection: { options: { reasoningEffort: "xhigh" } },
     });
   });
 

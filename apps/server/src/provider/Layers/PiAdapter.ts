@@ -402,6 +402,7 @@ const loadPiCodingAgentModule: () => Promise<PiCodingAgentModule> = lazyModule(
 interface PiSessionContext {
   harnessPolicyDelivered?: boolean;
   readonly enableComputerControl?: boolean;
+  workspaceWrite?: boolean;
   /**
    * Whether the CURRENT gateway rotation exposes Saint control. Recomputed on
    * every credential rotation, never inherited blindly from session start.
@@ -2666,11 +2667,13 @@ const makePiAdapter = (options?: PiAdapterLiveOptions) =>
       completePrompt(context, turnId, context.activeTurnErrorMessage);
     };
 
-    const buildProviderText = (context: PiSessionContext, text: string) =>
-      buildPiTurnPrompt(context, {
+    const buildProviderText = (context: PiSessionContext, text: string) => {
+      context.workspaceWrite = context.session.runtimeMode === "full-access";
+      return buildPiTurnPrompt(context, {
         text,
         gatewayControlAvailable: context.gatewayControlAvailable,
       });
+    };
 
     const sendTurnBusyError = () =>
       new ProviderAdapterValidationError({
