@@ -3487,6 +3487,109 @@ describe("ClaudeAdapterLive", () => {
       Effect.provide(harness.layer),
     );
   });
+  it.effect(
+    "marks SDK 0.3.296 default async_launched Agent subagents as background and preserves name and effort",
+    () => {
+      const harness = makeHarness();
+      return Effect.gen(function* () {
+        const adapter = yield* ClaudeAdapter;
+        const runtimeEventsFiber = yield* adapter.streamEvents.pipe(
+          Stream.takeUntil(
+            (event) =>
+              event.type === "turn.completed" && event.providerRefs?.providerThreadId === undefined,
+          ),
+          Stream.runCollect,
+          Effect.forkChild,
+        );
+        const session = yield* adapter.startSession({
+          threadId: THREAD_ID,
+          provider: "claudeAgent",
+          runtimeMode: "full-access",
+        });
+
+        yield* adapter.sendTurn({
+          threadId: session.threadId,
+          input: "audit responsive pages in background",
+          attachments: [],
+        });
+
+        harness.query.emit({
+          type: "stream_event",
+          session_id: "sdk-session-default-bg-agent",
+          uuid: "stream-default-bg-1",
+          parent_tool_use_id: null,
+          event: {
+            type: "content_block_start",
+            index: 0,
+            content_block: {
+              type: "tool_use",
+              id: "tool-agent-default-bg-1",
+              name: "Agent",
+              input: {
+                name: "Atlas",
+                description: "Audit responsive CSS",
+                prompt: "Audit 10 responsive breakpoints",
+                subagent_type: "general-purpose",
+                effort: "high",
+                // Note: `run_in_background` intentionally omitted (SDK 0.3.296 default is background).
+              },
+            },
+          },
+        } as unknown as SDKMessage);
+
+        harness.query.emit({
+          type: "user",
+          session_id: "sdk-session-default-bg-agent",
+          uuid: "user-default-bg-result-1",
+          parent_tool_use_id: null,
+          tool_use_result: {
+            status: "async_launched",
+            agentId: "agent-atlas-1",
+            description: "Audit responsive CSS",
+            prompt: "Audit 10 responsive breakpoints",
+          },
+          message: {
+            role: "user",
+            content: [
+              {
+                type: "tool_result",
+                tool_use_id: "tool-agent-default-bg-1",
+                content: "Async agent launched successfully.",
+              },
+            ],
+          },
+        } as unknown as SDKMessage);
+
+        harness.query.emit({
+          type: "result",
+          subtype: "success",
+          is_error: false,
+          errors: [],
+          session_id: "sdk-session-default-bg-agent",
+          uuid: "result-default-bg-1",
+        } as unknown as SDKMessage);
+
+        const runtimeEvents = Array.from(yield* Fiber.join(runtimeEventsFiber));
+        const collabCompleted = runtimeEvents.find(
+          (event) =>
+            event.type === "item.completed" &&
+            event.itemId === "tool-agent-default-bg-1" &&
+            event.payload.itemType === "collab_agent_tool_call",
+        );
+        assert.equal(collabCompleted?.type, "item.completed");
+        if (collabCompleted?.type === "item.completed") {
+          const data = collabCompleted.payload.data as Record<string, unknown>;
+          assert.equal(data.receiverThreadId, "tool-agent-default-bg-1");
+          assert.equal(data.nickname, "Atlas");
+          assert.equal(data.effort, "high");
+          assert.equal(data.background, true);
+        }
+      }).pipe(
+        Effect.provideService(Random.Random, makeDeterministicRandomService()),
+        Effect.provide(harness.layer),
+      );
+    },
+  );
 
   it.effect("keeps async Bash progress on the parent thread", () => {
     const harness = makeHarness();

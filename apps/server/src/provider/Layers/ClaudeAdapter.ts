@@ -1567,17 +1567,30 @@ function subagentReceiverData(
 ): Record<string, unknown> {
   const {
     subagent_type: subagentType,
+    name,
     description,
     prompt,
     model,
+    effort: rawInputEffort,
     run_in_background: runInBackground,
   } = tool.input;
+  const explicitName = typeof name === "string" && name.trim().length > 0 ? name.trim() : undefined;
+  const explicitEffort =
+    typeof rawInputEffort === "string" && rawInputEffort.trim().length > 0
+      ? rawInputEffort.trim()
+      : undefined;
   const effort =
-    typeof subagentType === "string" ? claudeWorkerEffortFromSubagentType(subagentType) : undefined;
+    explicitEffort ??
+    (typeof subagentType === "string"
+      ? claudeWorkerEffortFromSubagentType(subagentType)
+      : undefined);
+  const nickname =
+    explicitName ??
+    (typeof description === "string" && description.trim().length > 0 ? description : undefined);
   return {
     receiverThreadId: tool.itemId,
     ...(typeof subagentType === "string" ? { agentType: subagentType } : {}),
-    ...(typeof description === "string" ? { nickname: description } : {}),
+    ...(nickname !== undefined ? { nickname } : {}),
     ...(typeof prompt === "string" ? { prompt } : {}),
     ...(typeof model === "string" ? { model } : {}),
     ...(effort ? { effort } : {}),
@@ -4669,6 +4682,15 @@ function makeClaudeAdapter(options?: ClaudeAdapterLiveOptions) {
           const [index, tool] = toolEntry;
           const itemStatus = toolResult.isError ? "failed" : "completed";
           const isSubagentLaunch = tool.toolName === "Task" || tool.toolName === "Agent";
+          const structuredLaunchStatus =
+            isSubagentLaunch &&
+            toolResult.structuredResult !== null &&
+            typeof toolResult.structuredResult === "object"
+              ? (toolResult.structuredResult as { status?: unknown }).status
+              : undefined;
+          const isAsyncSubagentLaunch =
+            structuredLaunchStatus === "async_launched" ||
+            structuredLaunchStatus === "remote_launched";
           // A user-stopped task returns an error-shaped tool_result; the settled
           // status stamps a per-agent state so the row reads "Stopped" (or
           // "Failed"), not whatever the tool_result shape implies.
@@ -4676,6 +4698,7 @@ function makeClaudeAdapter(options?: ClaudeAdapterLiveOptions) {
             ? subagentRoot.settledSubagentToolUseIds.get(tool.itemId)
             : undefined;
           const toolData = toolLifecycleEventData(tool, {
+            ...(isAsyncSubagentLaunch ? { background: true } : {}),
             result: toolResult.block,
             ...(settledStatus !== undefined && settledStatus !== "completed"
               ? { agentStates: { [tool.itemId]: { status: settledStatus } } }

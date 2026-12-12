@@ -121,6 +121,12 @@ import {
   readLatestAntigravityTranscriptStepTokens,
   resolveAntigravityCliBinaryPath,
 } from "../acp/AntigravityAcpSupport.ts";
+import {
+  enrichAntigravitySubagentToolCall,
+  extractAntigravitySendMessageRecipient,
+  extractAntigravitySubagentConversationId,
+  pollAntigravitySubagentTranscript,
+} from "../acp/AntigravitySubagentSupport.ts";
 import { forkViaAcpRuntime } from "../acp/acpFork.ts";
 import { acpConfiguredMcpServerStatuses } from "../acp/acpMcpStatus.ts";
 import { makeSessionTeardownGate } from "../acp/SessionTeardownGate.ts";
@@ -465,7 +471,12 @@ export function isAntigravityAsyncSubagentLaunched(toolCall: AcpToolCallState): 
     return false;
   }
   const rawOutput = toolCall.data.rawOutput;
-  if (isRecord(rawOutput) && typeof rawOutput.conversationId === "string") {
+  if (
+    isRecord(rawOutput) &&
+    (typeof rawOutput.conversationId === "string" ||
+      typeof rawOutput.conversation_id === "string" ||
+      typeof rawOutput.ConversationId === "string")
+  ) {
     const status = typeof rawOutput.status === "string" ? rawOutput.status.toLowerCase() : "";
     if (status !== "completed" && status !== "failed" && status !== "cancelled") {
       return true;
@@ -475,7 +486,7 @@ export function isAntigravityAsyncSubagentLaunched(toolCall: AcpToolCallState): 
   if (outputText.length === 0) {
     return false;
   }
-  return /running in the background|runs in the background|launched.*background|conversationid\s*[:=]/iu.test(
+  return /running in the background|runs in the background|launched.*background|conversation[\s_]*id\s*[:=]/iu.test(
     outputText,
   );
 }
@@ -485,7 +496,14 @@ export function extractAntigravityBackgroundExternalId(
 ): string | undefined {
   const rawOutput = toolCall.data.rawOutput;
   if (isRecord(rawOutput)) {
-    for (const key of ["taskId", "TaskId", "conversationId", "ConversationId", "id"]) {
+    for (const key of [
+      "taskId",
+      "TaskId",
+      "conversationId",
+      "conversation_id",
+      "ConversationId",
+      "id",
+    ]) {
       const value = rawOutput[key];
       if (typeof value === "string" && value.trim().length > 0) {
         return value.trim();
@@ -497,7 +515,7 @@ export function extractAntigravityBackgroundExternalId(
   if (taskMatch?.[1]) {
     return taskMatch[1];
   }
-  const conversationMatch = /conversation\s*id\s*[:=]\s*["']?([A-Za-z0-9/_:-]+)["']?/iu.exec(
+  const conversationMatch = /conversation[\s_]*id\s*[:=]\s*["']?([A-Za-z0-9/_:-]+)["']?/iu.exec(
     outputText,
   );
   if (conversationMatch?.[1]) {
@@ -598,6 +616,9 @@ export interface AntigravityAcpAdapterLiveOptions {
   readonly nativeEventLogPath?: string;
   readonly nativeEventLogger?: EventNdjsonLogger;
   readonly makeRuntime?: typeof makeAntigravityAcpRuntime;
+  readonly homeDir?: string;
+  readonly geminiConfigDir?: string;
+  readonly subagentPollIntervalMs?: number;
 }
 
 interface PendingApproval {
@@ -613,6 +634,7 @@ interface AntigravityBackgroundTaskRecord {
   readonly taskId: string;
   readonly kind: "subagent" | "command" | "workflow" | "schedule";
   readonly turnId: TurnId;
+  readonly toolUseId?: string | undefined;
   readonly externalId?: string | undefined;
   readonly description?: string | undefined;
 }
@@ -663,6 +685,18 @@ interface AntigravityAcpSessionContext {
   readonly nestedTaskLifecycleByToolCallId: Map<string, "active" | "completed">;
   /** Background tasks/subagents surviving past their launching tool call / turn. */
   readonly activeBackgroundTasks: Map<string, AntigravityBackgroundTaskRecord>;
+  readonly subagentTranscriptPollers: Map<
+    string,
+    {
+      readonly subagentId: string;
+      readonly conversationId: string;
+      readonly stopSignal: { stopped: boolean };
+    }
+  >;
+  readonly subagentTaskIdByConversationId: Map<
+    string,
+    { readonly taskId: string; readonly subagentId: string; readonly description?: string }
+  >;
   backgroundTaskExpiryTimer: ReturnType<typeof setTimeout> | undefined;
   /** True when the active turn launched a subagent or background command that may run quietly. */
   turnHasNestedWork: boolean;
@@ -783,6 +817,11 @@ const makeAntigravityAcpAdapter = (options?: AntigravityAcpAdapterLiveOptions) =
     ) =>
       Effect.gen(function* () {
         for (const taskId of taskIds) {
+          const poller = ctx.subagentTranscriptPollers.get(taskId);
+          if (poller) {
+            poller.stopSignal.stopped = true;
+            ctx.subagentTranscriptPollers.delete(taskId);
+          }
           const tracked = ctx.activeBackgroundTasks.get(taskId);
           if (!tracked) {
             continue;
@@ -798,6 +837,7 @@ const makeAntigravityAcpAdapter = (options?: AntigravityAcpAdapterLiveOptions) =
             turnId: tracked.turnId,
             payload: {
               taskId: RuntimeTaskId.makeUnsafe(taskId),
+              ...(tracked.toolUseId ? { toolUseId: tracked.toolUseId } : {}),
               status,
             },
           });
@@ -826,6 +866,80 @@ const makeAntigravityAcpAdapter = (options?: AntigravityAcpAdapterLiveOptions) =
       ctx.backgroundTaskExpiryTimer = timer;
     };
 
+    const startSubagentTranscriptPoller = (
+      ctx: AntigravityAcpSessionContext,
+      input: {
+        readonly taskId: string;
+        readonly subagentId: string;
+        readonly conversationId: string;
+      },
+    ) =>
+      Effect.gen(function* () {
+        const existing = ctx.subagentTranscriptPollers.get(input.taskId);
+        if (
+          existing &&
+          !existing.stopSignal.stopped &&
+          existing.conversationId === input.conversationId
+        ) {
+          return;
+        }
+        if (existing) {
+          existing.stopSignal.stopped = true;
+          ctx.subagentTranscriptPollers.delete(input.taskId);
+        }
+        const stopSignal = { stopped: false };
+        ctx.subagentTranscriptPollers.set(input.taskId, {
+          subagentId: input.subagentId,
+          conversationId: input.conversationId,
+          stopSignal,
+        });
+        const rootProviderParentId =
+          typeof ctx.session.resumeCursor === "string" && ctx.session.resumeCursor.trim().length > 0
+            ? ctx.session.resumeCursor.trim()
+            : String(ctx.threadId);
+
+        yield* pollAntigravitySubagentTranscript({
+          callbacks: {
+            threadId: ctx.threadId,
+            rootProviderParentId,
+            homeDir: options?.homeDir ?? serverConfig.homeDir,
+            geminiConfigDir: options?.geminiConfigDir ?? process.env.GEMINI_CONFIG_DIR,
+            pollIntervalMs: options?.subagentPollIntervalMs,
+            makeEventStamp,
+            emitEvent: (runtimeEvent) => offerRuntimeEvent(ctx.lifecycleGeneration, runtimeEvent),
+            onRootSubagentSettled: (_settledSubagentId, settledStatus) =>
+              Effect.gen(function* () {
+                ctx.subagentTranscriptPollers.delete(input.taskId);
+                yield* settleTrackedBackgroundTasks(ctx, [input.taskId], settledStatus);
+              }),
+          },
+          subagentId: input.subagentId,
+          conversationId: input.conversationId,
+          stopSignal,
+        }).pipe(Effect.forkIn(ctx.scope), Effect.asVoid);
+      });
+
+    const prepareAntigravityToolCallForTurn = (
+      turnId: TurnId,
+      toolCall: AcpToolCallState,
+    ): AcpToolCallState => {
+      if (!isAntigravityNestedTaskToolCall(toolCall)) {
+        return toolCall;
+      }
+      const scopedSubagentId = scopeAntigravityRuntimeItemIdForTurn(turnId, toolCall.toolCallId);
+      const conversationId = extractAntigravitySubagentConversationId(toolCall);
+      const isBackground =
+        toolCall.status !== "completed" && toolCall.status !== "failed"
+          ? true
+          : isAntigravityAsyncSubagentLaunched(toolCall);
+      return enrichAntigravitySubagentToolCall({
+        toolCall,
+        subagentId: scopedSubagentId,
+        isBackground,
+        conversationId,
+      });
+    };
+
     const emitNestedTaskLifecycle = (
       ctx: AntigravityAcpSessionContext,
       toolCall: AcpToolCallState,
@@ -850,6 +964,50 @@ const makeAntigravityAcpAdapter = (options?: AntigravityAcpAdapterLiveOptions) =
             )
             .map((entry) => entry.taskId);
           yield* settleTrackedBackgroundTasks(ctx, matchedTaskIds, "completed");
+        }
+
+        // Resuming an existing subagent via `send_message({ Recipient: conversationId })`
+        // re-arms its background task and transcript poller.
+        if (toolCall.status === "completed") {
+          const recipientConvId = extractAntigravitySendMessageRecipient(toolCall);
+          const knownRecipient = recipientConvId
+            ? ctx.subagentTaskIdByConversationId.get(recipientConvId)
+            : undefined;
+          if (
+            recipientConvId &&
+            knownRecipient &&
+            !ctx.activeBackgroundTasks.has(knownRecipient.taskId)
+          ) {
+            ctx.turnHasNestedWork = true;
+            ctx.nestedTaskLifecycleByToolCallId.set(knownRecipient.taskId, "active");
+            yield* offerRuntimeEvent(ctx.lifecycleGeneration, {
+              type: "task.started",
+              ...(yield* makeEventStamp()),
+              provider: PROVIDER,
+              threadId: ctx.threadId,
+              turnId,
+              payload: {
+                taskId: RuntimeTaskId.makeUnsafe(knownRecipient.taskId),
+                toolUseId: knownRecipient.subagentId,
+                taskType: "subagent",
+                ...(knownRecipient.description ? { description: knownRecipient.description } : {}),
+              },
+            });
+            ctx.activeBackgroundTasks.set(knownRecipient.taskId, {
+              taskId: knownRecipient.taskId,
+              kind: "subagent",
+              turnId,
+              toolUseId: knownRecipient.subagentId,
+              externalId: recipientConvId,
+              ...(knownRecipient.description ? { description: knownRecipient.description } : {}),
+            });
+            refreshBackgroundTaskExpiryTimer(ctx);
+            yield* startSubagentTranscriptPoller(ctx, {
+              taskId: knownRecipient.taskId,
+              subagentId: knownRecipient.subagentId,
+              conversationId: recipientConvId,
+            });
+          }
         }
 
         if (isAntigravityBackgroundCommandToolCall(toolCall)) {
@@ -900,16 +1058,23 @@ const makeAntigravityAcpAdapter = (options?: AntigravityAcpAdapterLiveOptions) =
           return;
         }
         ctx.turnHasNestedWork = true;
+        const scopedSubagentId = scopeAntigravityRuntimeItemIdForTurn(turnId, toolCall.toolCallId);
+        const rawInput = toolCall.data.rawInput;
+        const subagentType =
+          isRecord(rawInput) && typeof rawInput.TypeName === "string" && rawInput.TypeName.trim()
+            ? rawInput.TypeName.trim()
+            : undefined;
         const previous = ctx.nestedTaskLifecycleByToolCallId.get(toolCall.toolCallId);
         const terminal = toolCall.status === "completed" || toolCall.status === "failed";
         if (terminal) {
           // Asynchronous `invoke_subagent` launches return immediately with a
           // `conversationId` while the subagent continues running in the `agy acp`
           // process. Keep it registered as a live background task so Saint's idle
-          // reaper and Host Economy do not kill the process underneath it.
+          // reaper and Host Economy do not kill the process underneath it, and tail
+          // its `brain/<conversationId>/.system_generated/logs/transcript.jsonl`.
           if (isAntigravityAsyncSubagentLaunched(toolCall)) {
-            const externalId = extractAntigravityBackgroundExternalId(toolCall);
-            const rawInput = toolCall.data.rawInput;
+            const conversationId = extractAntigravitySubagentConversationId(toolCall);
+            const externalId = conversationId ?? extractAntigravityBackgroundExternalId(toolCall);
             const description =
               isRecord(rawInput) && typeof rawInput.Role === "string" && rawInput.Role.trim()
                 ? rawInput.Role.trim()
@@ -924,7 +1089,9 @@ const makeAntigravityAcpAdapter = (options?: AntigravityAcpAdapterLiveOptions) =
                 turnId,
                 payload: {
                   taskId: RuntimeTaskId.makeUnsafe(toolCall.toolCallId),
+                  toolUseId: scopedSubagentId,
                   taskType: "subagent",
+                  ...(subagentType ? { subagentType } : {}),
                   ...(description ? { description } : {}),
                 },
               });
@@ -933,14 +1100,32 @@ const makeAntigravityAcpAdapter = (options?: AntigravityAcpAdapterLiveOptions) =
               taskId: toolCall.toolCallId,
               kind: "subagent",
               turnId,
+              toolUseId: scopedSubagentId,
               ...(externalId ? { externalId } : {}),
               ...(description ? { description } : {}),
             });
             refreshBackgroundTaskExpiryTimer(ctx);
+            if (conversationId) {
+              ctx.subagentTaskIdByConversationId.set(conversationId, {
+                taskId: toolCall.toolCallId,
+                subagentId: scopedSubagentId,
+                ...(description ? { description } : {}),
+              });
+              yield* startSubagentTranscriptPoller(ctx, {
+                taskId: toolCall.toolCallId,
+                subagentId: scopedSubagentId,
+                conversationId,
+              });
+            }
             return;
           }
           ctx.activeNestedTaskToolCallIds.delete(toolCall.toolCallId);
           ctx.activeBackgroundTasks.delete(toolCall.toolCallId);
+          const poller = ctx.subagentTranscriptPollers.get(toolCall.toolCallId);
+          if (poller) {
+            poller.stopSignal.stopped = true;
+            ctx.subagentTranscriptPollers.delete(toolCall.toolCallId);
+          }
           if (ctx.activeBackgroundTasks.size === 0) {
             clearBackgroundTaskExpiryTimer(ctx);
           }
@@ -956,6 +1141,7 @@ const makeAntigravityAcpAdapter = (options?: AntigravityAcpAdapterLiveOptions) =
             turnId,
             payload: {
               taskId: RuntimeTaskId.makeUnsafe(toolCall.toolCallId),
+              toolUseId: scopedSubagentId,
               status: toolCall.status === "failed" ? "failed" : "completed",
               ...(toolCall.detail ? { summary: toolCall.detail } : {}),
             },
@@ -968,7 +1154,6 @@ const makeAntigravityAcpAdapter = (options?: AntigravityAcpAdapterLiveOptions) =
           return;
         }
         ctx.nestedTaskLifecycleByToolCallId.set(toolCall.toolCallId, "active");
-        const rawInput = toolCall.data.rawInput;
         const description =
           isRecord(rawInput) && typeof rawInput.Role === "string" && rawInput.Role.trim()
             ? rawInput.Role.trim()
@@ -985,7 +1170,9 @@ const makeAntigravityAcpAdapter = (options?: AntigravityAcpAdapterLiveOptions) =
           turnId,
           payload: {
             taskId: RuntimeTaskId.makeUnsafe(toolCall.toolCallId),
+            toolUseId: scopedSubagentId,
             taskType: "subagent",
+            ...(subagentType ? { subagentType } : {}),
             ...(description ? { description } : {}),
           },
         });
@@ -1015,6 +1202,10 @@ const makeAntigravityAcpAdapter = (options?: AntigravityAcpAdapterLiveOptions) =
         Effect.gen(function* () {
           if (!ctx.stopped) {
             ctx.stopped = true;
+            for (const poller of ctx.subagentTranscriptPollers.values()) {
+              poller.stopSignal.stopped = true;
+            }
+            ctx.subagentTranscriptPollers.clear();
             clearBackgroundTaskExpiryTimer(ctx);
             if (ctx.activeBackgroundTasks.size > 0) {
               const remainingTaskIds = Array.from(ctx.activeBackgroundTasks.keys());
@@ -1432,6 +1623,8 @@ const makeAntigravityAcpAdapter = (options?: AntigravityAcpAdapterLiveOptions) =
             activeNestedTaskToolCallIds: new Set(),
             nestedTaskLifecycleByToolCallId: new Map(),
             activeBackgroundTasks: new Map(),
+            subagentTranscriptPollers: new Map(),
+            subagentTaskIdByConversationId: new Map(),
             backgroundTaskExpiryTimer: undefined,
             turnHasNestedWork: false,
             totalProcessedTokens: 0,
@@ -1534,7 +1727,7 @@ const makeAntigravityAcpAdapter = (options?: AntigravityAcpAdapterLiveOptions) =
                           toolCall: scopeAcpToolCallStateForTurn(
                             PROVIDER,
                             lateTurnId,
-                            event.toolCall,
+                            prepareAntigravityToolCallForTurn(lateTurnId, event.toolCall),
                           ),
                           rawPayload: event.rawPayload,
                         }),
@@ -1569,7 +1762,7 @@ const makeAntigravityAcpAdapter = (options?: AntigravityAcpAdapterLiveOptions) =
                         toolCall: scopeAcpToolCallStateForTurn(
                           PROVIDER,
                           activeTurnId,
-                          event.toolCall,
+                          prepareAntigravityToolCallForTurn(activeTurnId, event.toolCall),
                         ),
                         rawPayload: event.rawPayload,
                       }),

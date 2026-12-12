@@ -3,6 +3,10 @@ import type * as Acp from "@agentclientprotocol/sdk";
 import { type ProviderRuntimeEvent, ThreadId, TurnId } from "@saint/contracts";
 import { Deferred, Effect, Fiber, Layer, Option, Queue, Stream } from "effect";
 import { describe, expect, it } from "vitest";
+import * as nodeFs from "node:fs/promises";
+import * as nodeOs from "node:os";
+import * as nodePath from "node:path";
+import { collectSubagentProviderThreadIds } from "@saint/shared/subagents";
 
 import { SAINT_HARNESS_POLICY_MARKER } from "../../agentGateway/harnessPolicy.ts";
 import { ServerConfig } from "../../config.ts";
@@ -1950,5 +1954,425 @@ describe("AntigravityAcpAdapter MCP status and Saint-handled slash commands", ()
         expect(promptTexts[0]).toContain("why is /usage slow?");
       }).pipe(Effect.scoped, Effect.provide(layer)),
     );
+  });
+
+  it("enriches invoke_subagent into collab cards and streams live child + nested subagent transcripts", async () => {
+    const tempRoot = await nodeFs.mkdtemp(nodePath.join(nodeOs.tmpdir(), "saint-agy-subagents-"));
+    try {
+      const outerConvId = "conv-outer-subagent-1";
+      const nestedConvId = "conv-nested-subagent-2";
+      const outerLogsDir = nodePath.join(
+        tempRoot,
+        "antigravity-cli",
+        "brain",
+        outerConvId,
+        ".system_generated",
+        "logs",
+      );
+      const nestedLogsDir = nodePath.join(
+        tempRoot,
+        "antigravity-cli",
+        "brain",
+        nestedConvId,
+        ".system_generated",
+        "logs",
+      );
+      await nodeFs.mkdir(outerLogsDir, { recursive: true });
+      await nodeFs.mkdir(nestedLogsDir, { recursive: true });
+
+      // Nested grandchild transcript: runs a read tool and finishes with its report.
+      const nestedLines = [
+        JSON.stringify({
+          step_index: 0,
+          source: "USER_EXPLICIT",
+          type: "USER_INPUT",
+          status: "DONE",
+          content: "<USER_REQUEST>\nVerify mobile 320px navbar overflow\n</USER_REQUEST>",
+        }),
+        JSON.stringify({
+          step_index: 1,
+          source: "MODEL",
+          type: "PLANNER_RESPONSE",
+          status: "DONE",
+          model: "gemini-3.8-flash",
+          input_tokens: 1200,
+          cache_read_tokens: 400,
+          output_tokens: 80,
+          thinking: "Checking mobile 320px layout rules.",
+          tool_calls: [
+            {
+              name: "read_file",
+              args: { Path: JSON.stringify("src/ds/navbar.css") },
+            },
+          ],
+        }),
+        JSON.stringify({
+          step_index: 2,
+          source: "MODEL",
+          type: "GENERIC",
+          status: "DONE",
+          content:
+            "Created At: 2026-12-12T19:00:01+07:00\nCompleted At: 2026-12-12T19:00:02+07:00\n.ds-navbar { overflow-x: clip; }",
+        }),
+        JSON.stringify({
+          step_index: 3,
+          source: "MODEL",
+          type: "PLANNER_RESPONSE",
+          status: "DONE",
+          model: "gemini-3.8-flash",
+          input_tokens: 1500,
+          cache_read_tokens: 1200,
+          output_tokens: 60,
+          content: "320px navbar verified clean with zero horizontal overflow.",
+        }),
+      ];
+      await nodeFs.writeFile(
+        nodePath.join(nestedLogsDir, "transcript.jsonl"),
+        `${nestedLines.join("\n")}\n`,
+        "utf8",
+      );
+
+      // Outer child transcript: spawns nested subagent, runs a tool, and finishes with truncated content backed by transcript_full.jsonl.
+      const outerCompactLines = [
+        JSON.stringify({
+          step_index: 0,
+          source: "USER_EXPLICIT",
+          type: "USER_INPUT",
+          status: "DONE",
+          content:
+            "<USER_REQUEST>\n<saint_host_context>\npolicy\n</saint_host_context>Audit responsive breakpoints across pages\n</USER_REQUEST>",
+        }),
+        JSON.stringify({
+          step_index: 1,
+          source: "MODEL",
+          type: "PLANNER_RESPONSE",
+          status: "DONE",
+          model: "gemini-4-argon",
+          input_tokens: 2400,
+          cache_read_tokens: 800,
+          output_tokens: 140,
+          thinking: "Delegating 320px navbar check to a nested helper.",
+          tool_calls: [
+            {
+              name: "invoke_subagent",
+              args: {
+                TypeName: JSON.stringify("research"),
+                Role: JSON.stringify("Mobile Navbar Checker"),
+                Model: JSON.stringify("flash"),
+                Prompt: JSON.stringify("Verify mobile 320px navbar overflow"),
+              },
+            },
+          ],
+        }),
+        JSON.stringify({
+          step_index: 2,
+          source: "MODEL",
+          type: "GENERIC",
+          status: "DONE",
+          content: `Created At: 2026-12-12T19:00:00+07:00\nCompleted At: 2026-12-12T19:00:01+07:00\nSubagent launched successfully (conversation_id: ${nestedConvId})`,
+        }),
+        JSON.stringify({
+          step_index: 3,
+          source: "MODEL",
+          type: "PLANNER_RESPONSE",
+          status: "DONE",
+          model: "gemini-4-argon",
+          input_tokens: 2900,
+          cache_read_tokens: 2400,
+          output_tokens: 110,
+          content: "Responsive audit complete <truncated>",
+          truncated_fields: ["content"],
+        }),
+      ];
+      const outerFullLines = [
+        outerCompactLines[0]!,
+        outerCompactLines[1]!,
+        outerCompactLines[2]!,
+        JSON.stringify({
+          step_index: 3,
+          source: "MODEL",
+          type: "PLANNER_RESPONSE",
+          status: "DONE",
+          model: "gemini-4-argon",
+          input_tokens: 2900,
+          cache_read_tokens: 2400,
+          output_tokens: 110,
+          content: "Responsive audit complete across all 10 breakpoints with nested verification.",
+        }),
+      ];
+      await nodeFs.writeFile(
+        nodePath.join(outerLogsDir, "transcript.jsonl"),
+        `${outerCompactLines.join("\n")}\n`,
+        "utf8",
+      );
+      await nodeFs.writeFile(
+        nodePath.join(outerLogsDir, "transcript_full.jsonl"),
+        `${outerFullLines.join("\n")}\n`,
+        "utf8",
+      );
+
+      const eventQueue = await Effect.runPromise(Queue.unbounded<AcpParsedSessionEvent>());
+      let enqueuedCount = 0;
+      const offer = (ev: AcpParsedSessionEvent) =>
+        Queue.offer(eventQueue, ev).pipe(
+          Effect.tap(() =>
+            Effect.sync(() => {
+              enqueuedCount += 1;
+            }),
+          ),
+          Effect.asVoid,
+        );
+
+      const mockRuntime: AcpSessionRuntimeShape = {
+        handleRequestPermission: () => Effect.void,
+        handleElicitation: () => Effect.void,
+        handleReadTextFile: () => Effect.void,
+        handleWriteTextFile: () => Effect.void,
+        handleCreateTerminal: () => Effect.void,
+        handleTerminalOutput: () => Effect.void,
+        handleTerminalWaitForExit: () => Effect.void,
+        handleTerminalKill: () => Effect.void,
+        handleTerminalRelease: () => Effect.void,
+        handleSessionUpdate: () => Effect.void,
+        handleElicitationComplete: () => Effect.void,
+        handleExtRequest: () => Effect.void,
+        handleExtNotification: () => Effect.void,
+        start: () =>
+          Effect.succeed({
+            sessionId: "root-agy-session-1",
+            initializeResult: {
+              protocolVersion: 1,
+              agentCapabilities: { loadSession: true },
+            },
+            sessionSetupResult: {
+              sessionId: "root-agy-session-1",
+              configOptions: [...SAMPLE_CONFIG_OPTIONS],
+            },
+            modelConfigId: "model",
+            sessionSetupMethod: "new" as const,
+          }),
+        prompt: () =>
+          Effect.gen(function* () {
+            yield* offer({
+              _tag: "ToolCallUpdated",
+              toolCall: {
+                toolCallId: "default_api:invoke_subagent_0",
+                kind: "agent",
+                status: "inProgress",
+                title: "Responsive Breakpoint Auditor",
+                data: {
+                  toolCallId: "default_api:invoke_subagent_0",
+                  kind: "agent",
+                  tool: "task",
+                  prompt: "Audit responsive breakpoints across pages",
+                  rawInput: {
+                    TypeName: "research",
+                    Role: "Responsive Breakpoint Auditor",
+                    Prompt: "Audit responsive breakpoints across pages",
+                    Model: "inherit",
+                  },
+                },
+              },
+              rawPayload: {},
+            });
+            yield* offer({
+              _tag: "ToolCallUpdated",
+              toolCall: {
+                toolCallId: "default_api:invoke_subagent_0",
+                kind: "agent",
+                status: "completed",
+                title: "Responsive Breakpoint Auditor",
+                data: {
+                  toolCallId: "default_api:invoke_subagent_0",
+                  kind: "agent",
+                  tool: "task",
+                  prompt: "Audit responsive breakpoints across pages",
+                  rawInput: {
+                    TypeName: "research",
+                    Role: "Responsive Breakpoint Auditor",
+                    Prompt: "Audit responsive breakpoints across pages",
+                    Model: "inherit",
+                  },
+                  rawOutput: {
+                    output: `Subagent launched successfully (conversation_id: ${outerConvId})`,
+                  },
+                },
+              },
+              rawPayload: {},
+            });
+            return { stopReason: "end_turn" as const };
+          }),
+        cancel: Effect.void,
+        setModel: () => Effect.void,
+        setConfigOption: () => Effect.succeed({ configOptions: [...SAMPLE_CONFIG_OPTIONS] }),
+        setMode: () => Effect.succeed({}),
+        reloadSession: () => Effect.succeed(true),
+        getEvents: () => Stream.fromQueue(eventQueue),
+        getConfigOptions: Effect.sync(() => [...SAMPLE_CONFIG_OPTIONS]),
+        getAvailableCommands: Effect.succeed([]),
+        getModeState: Effect.succeed({
+          currentModeId: "default",
+          availableModes: [{ id: "default", name: "Default" }],
+        }),
+        awaitLoadReplayReady: Effect.void,
+        sessionUpdatesEnqueuedCount: Effect.sync(() => enqueuedCount),
+        awaitExit: Effect.never,
+        supportsSessionFork: Effect.succeed(false),
+        supportsSessionRecovery: Effect.succeed(true),
+        getSessionEpoch: () =>
+          Effect.succeed({ generation: 1, activeSessionId: Option.some("root-agy-session-1") }),
+        getPendingSessionNotificationCount: () => Effect.succeed(0),
+        forkSession: () => Effect.die("unexpected fork"),
+        closeSession: () => Effect.void,
+        request: () => Effect.die("unexpected request"),
+        notify: () => Effect.void,
+      };
+
+      const testLayer = makeAntigravityAcpAdapterLive({
+        makeRuntime: () => Effect.succeed(mockRuntime),
+        geminiConfigDir: tempRoot,
+        subagentPollIntervalMs: 15,
+      }).pipe(
+        Layer.provideMerge(Layer.succeed(ServerConfig, TEST_SERVER_CONFIG)),
+        Layer.provideMerge(NodeServices.layer),
+      );
+
+      const events: ProviderRuntimeEvent[] = [];
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          const adapter = yield* AntigravityAdapter;
+          const collector = yield* Stream.runForEach(adapter.streamEvents, (event) =>
+            Effect.sync(() => {
+              events.push(event);
+            }),
+          ).pipe(Effect.forkChild);
+
+          const threadId = ThreadId.makeUnsafe("thread-antigravity-subagent-tree");
+          yield* adapter.startSession({
+            threadId,
+            provider: "antigravity",
+            runtimeMode: "full-access",
+            cwd: "/tmp/workspace",
+            modelSelection: { provider: "antigravity", model: "gemini-4-argon" },
+          });
+
+          const turn = yield* adapter.sendTurn({
+            threadId,
+            input: "Audit responsive breakpoints",
+            modelSelection: { provider: "antigravity", model: "gemini-4-argon" },
+          });
+
+          const outerSubagentId = scopeAntigravityRuntimeItemIdForTurn(
+            turn.turnId,
+            "default_api:invoke_subagent_0",
+          );
+          const nestedSubagentId = `${outerSubagentId}:nested:1:0`;
+
+          // Wait until both the nested grandchild task and the outer subagent task complete.
+          let guard = 0;
+          while (
+            !events.some(
+              (e) =>
+                e.type === "task.completed" && e.payload.taskId === "default_api:invoke_subagent_0",
+            ) &&
+            guard < 200
+          ) {
+            guard += 1;
+            yield* Effect.sleep(15);
+          }
+
+          // 1. Root collab_agent_tool_call carries receiverThreadIds recognized by @saint/shared/subagents
+          const rootCollabCompleted = events.find(
+            (e) =>
+              e.type === "item.completed" &&
+              e.providerRefs === undefined &&
+              e.payload.itemType === "collab_agent_tool_call",
+          );
+          expect(rootCollabCompleted).toBeDefined();
+          if (rootCollabCompleted?.type === "item.completed") {
+            const data = rootCollabCompleted.payload.data as Record<string, unknown>;
+            expect(collectSubagentProviderThreadIds(data)).toEqual([outerSubagentId]);
+            expect(data.nickname).toBe("Responsive Breakpoint Auditor");
+            expect(data.agentType).toBe("research");
+            expect(data.background).toBe(true);
+            expect(data.agentId).toBe(outerConvId);
+          }
+
+          // 2. Outer child thread receives brief, reasoning, nested collab launch, full untruncated assistant text, and token usage
+          const outerChildEvents = events.filter(
+            (e) =>
+              e.providerRefs?.providerThreadId === outerSubagentId &&
+              e.providerRefs?.providerParentThreadId === "root-agy-session-1",
+          );
+          expect(
+            outerChildEvents.some(
+              (e) =>
+                e.type === "item.completed" &&
+                e.payload.itemType === "user_message" &&
+                e.payload.detail === "Audit responsive breakpoints across pages",
+            ),
+          ).toBe(true);
+          expect(
+            outerChildEvents.some(
+              (e) =>
+                e.type === "content.delta" &&
+                e.payload.streamKind === "assistant_text" &&
+                e.payload.delta.includes("across all 10 breakpoints with nested verification"),
+            ),
+          ).toBe(true);
+          expect(outerChildEvents.some((e) => e.type === "thread.token-usage.updated")).toBe(true);
+
+          // 3. Outer child's nested `invoke_subagent` carries outerSubagentId in providerRefs so ingestion nests grandchild under outer child
+          const nestedCollabLaunch = outerChildEvents.find(
+            (e) => e.type === "item.completed" && e.payload.itemType === "collab_agent_tool_call",
+          );
+          expect(nestedCollabLaunch).toBeDefined();
+          if (nestedCollabLaunch?.type === "item.completed") {
+            const nestedData = nestedCollabLaunch.payload.data as Record<string, unknown>;
+            expect(collectSubagentProviderThreadIds(nestedData)).toEqual([nestedSubagentId]);
+            expect(nestedData.nickname).toBe("Mobile Navbar Checker");
+          }
+          expect(
+            outerChildEvents.some(
+              (e) =>
+                e.type === "task.completed" &&
+                e.payload.toolUseId === nestedSubagentId &&
+                e.payload.status === "completed",
+            ),
+          ).toBe(true);
+
+          // 4. Nested grandchild thread receives its own brief, read_file tool call, and final assistant text
+          const nestedChildEvents = events.filter(
+            (e) =>
+              e.providerRefs?.providerThreadId === nestedSubagentId &&
+              e.providerRefs?.providerParentThreadId === "root-agy-session-1",
+          );
+          expect(
+            nestedChildEvents.some(
+              (e) =>
+                e.type === "content.delta" &&
+                e.payload.streamKind === "assistant_text" &&
+                e.payload.delta.includes("320px navbar verified clean"),
+            ),
+          ).toBe(true);
+
+          // 5. Outer task.completed carries toolUseId === outerSubagentId so SubagentRunCard settles cleanly
+          const outerTaskCompleted = events.find(
+            (e) =>
+              e.type === "task.completed" && e.payload.taskId === "default_api:invoke_subagent_0",
+          );
+          expect(outerTaskCompleted).toBeDefined();
+          if (outerTaskCompleted?.type === "task.completed") {
+            expect(outerTaskCompleted.payload.toolUseId).toBe(outerSubagentId);
+            expect(outerTaskCompleted.payload.status).toBe("completed");
+          }
+
+          yield* adapter.stopSession(threadId);
+          yield* Fiber.interrupt(collector);
+        }).pipe(Effect.provide(testLayer)),
+      );
+    } finally {
+      await nodeFs.rm(tempRoot, { recursive: true, force: true });
+    }
   });
 });
