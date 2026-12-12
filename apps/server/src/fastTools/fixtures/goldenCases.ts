@@ -35,6 +35,8 @@ export interface GoldenParitySnapshot {
   readonly structuredToml: unknown;
   readonly structuredTomlAfter: string;
   readonly syntaxErrorResult: unknown;
+  readonly repoMapResult: unknown;
+  readonly searchLongLine: unknown;
 }
 
 /**
@@ -56,7 +58,10 @@ async function createGoldenWorkspace(): Promise<{
   await mkdir(outside, { recursive: true });
 
   await writeFile(path.join(outside, "secret.txt"), "TOP_SECRET\n", "utf8");
-  await writeFile(path.join(workspace, ".git", "config"), "[core]\n\trepositoryformatversion = 0\n");
+  await writeFile(
+    path.join(workspace, ".git", "config"),
+    "[core]\n\trepositoryformatversion = 0\n",
+  );
   await writeFile(path.join(workspace, ".gitignore"), "ignored_dir/\n*.log\n", "utf8");
   await writeFile(path.join(workspace, "ignored_dir", "skip.ts"), "export const NEEDLE = 1;\n");
   await writeFile(path.join(workspace, "debug.log"), "NEEDLE in log\n");
@@ -112,6 +117,7 @@ async function createGoldenWorkspace(): Promise<{
     [
       'import { TOKEN_OLD } from "./helper";',
       "export const label = TOKEN_OLD + ':' + TOKEN_OLD;",
+      `export const longMinified = "${"a".repeat(200)}CLIP_MARKER_CENTER${"b".repeat(200)}";`,
       "",
     ].join("\n"),
     "utf8",
@@ -222,7 +228,9 @@ export async function runGoldenSuite(engine: FastToolsEngine): Promise<GoldenPar
     const rawMathBytes = await readFile(path.join(workspace, "src", "math.ts"));
     expect(readLines.etag).toBe(computeFileEtag(rawMathBytes));
     expect(readLines.lines).toHaveLength(10);
-    expect(readLines.lines[0]).toBe(`1#${computeLineHash('import { helper } from "./helper";')}|import { helper } from "./helper";`);
+    expect(readLines.lines[0]).toBe(
+      `1#${computeLineHash('import { helper } from "./helper";')}|import { helper } from "./helper";`,
+    );
     expect(readLines.truncated).toBe(true);
 
     const readUnchanged = await engine.read({
@@ -251,7 +259,8 @@ export async function runGoldenSuite(engine: FastToolsEngine): Promise<GoldenPar
     ]);
 
     const outlineRs = await engine.read({ cwd: workspace, path: "src/lib.rs", mode: "outline" });
-    if (outlineRs.unchanged || outlineRs.mode !== "outline") throw new Error("Expected Rust outline");
+    if (outlineRs.unchanged || outlineRs.mode !== "outline")
+      throw new Error("Expected Rust outline");
     expect(outlineRs.imports).toEqual(["use std::path::Path;"]);
     expect(outlineRs.symbols.map((s) => `${s.kind}:${s.name}`)).toEqual([
       "struct:Config",
@@ -259,7 +268,8 @@ export async function runGoldenSuite(engine: FastToolsEngine): Promise<GoldenPar
     ]);
 
     const outlinePy = await engine.read({ cwd: workspace, path: "src/script.py", mode: "outline" });
-    if (outlinePy.unchanged || outlinePy.mode !== "outline") throw new Error("Expected Python outline");
+    if (outlinePy.unchanged || outlinePy.mode !== "outline")
+      throw new Error("Expected Python outline");
     expect(outlinePy.imports).toEqual(["import os"]);
     expect(outlinePy.symbols.map((s) => `${s.kind}:${s.name}`)).toEqual([
       "class:Runner",
@@ -273,7 +283,8 @@ export async function runGoldenSuite(engine: FastToolsEngine): Promise<GoldenPar
       mode: "symbol",
       symbol: "add",
     });
-    if (readSymbol.unchanged || readSymbol.mode !== "symbol") throw new Error("Expected symbol read");
+    if (readSymbol.unchanged || readSymbol.mode !== "symbol")
+      throw new Error("Expected symbol read");
     expect(readSymbol.matchedSymbol?.name).toBe("Calculator.add");
     expect(readSymbol.startLine).toBe(8);
     expect(readSymbol.endLine).toBe(11);
@@ -445,7 +456,33 @@ export async function runGoldenSuite(engine: FastToolsEngine): Promise<GoldenPar
     expect(syntaxErrorResult.ok).toBe(false);
     expect(syntaxErrorResult.errors.length).toBeGreaterThan(0);
 
-    // 9. Verify FastToolsError type is preserved
+    // 9. Repo map (PageRank-ranked symbol map) + 240-char centered search window clipping
+    const repoMapResult = await engine.repoMap({
+      cwd: workspace,
+      focusPaths: ["src/math.ts"],
+      budgetTokens: 1_000,
+    });
+    expect(repoMapResult.filesIncluded).toBeGreaterThanOrEqual(3);
+    expect(repoMapResult.map).toContain("src/math.ts:");
+    expect(repoMapResult.map).toContain("src/helper.ts:");
+    expect(repoMapResult.map).toContain("Calculator");
+
+    const searchLongLine = await engine.search({
+      cwd: workspace,
+      query: "CLIP_MARKER_CENTER",
+      glob: "src/**/*.ts",
+    });
+    expect(searchLongLine.totalMatches).toBe(1);
+    const clippedMatch = searchLongLine.matches[0]!;
+    expect(clippedMatch.text).toContain("CLIP_MARKER_CENTER");
+    expect(clippedMatch.text.startsWith("…")).toBe(true);
+    expect(clippedMatch.text.endsWith("…")).toBe(true);
+    expect(clippedMatch.text.length).toBeLessThanOrEqual(244);
+    // Hash must still match the full unclipped line so saint_patch_lines anchors work!
+    const fullLongLine = `export const longMinified = "${"a".repeat(200)}CLIP_MARKER_CENTER${"b".repeat(200)}";`;
+    expect(clippedMatch.hash).toBe(computeLineHash(fullLongLine));
+
+    // 10. Verify FastToolsError type is preserved
     try {
       await engine.read({ cwd: workspace, path: "does-not-exist.ts", mode: "lines" });
       throw new Error("Expected not_found");
@@ -476,6 +513,8 @@ export async function runGoldenSuite(engine: FastToolsEngine): Promise<GoldenPar
       structuredToml,
       structuredTomlAfter,
       syntaxErrorResult,
+      repoMapResult,
+      searchLongLine,
     };
   } finally {
     await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });

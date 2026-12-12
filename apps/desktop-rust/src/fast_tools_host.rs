@@ -19,6 +19,7 @@ use crate::fast_tools::patch::{execute_patch_lines, FastToolsPatchLinesRequest};
 use crate::fast_tools::paths::read_workspace_text_file;
 use crate::fast_tools::read::{execute_read, FastToolsReadRequest};
 use crate::fast_tools::replace::{execute_replace_in_files, FastToolsReplaceInFilesRequest};
+use crate::fast_tools::repomap::{execute_repo_map, FastToolsRepoMapRequest};
 use crate::fast_tools::search::{execute_search, FastToolsSearchRequest};
 use crate::fast_tools::structured::{execute_patch_structured, FastToolsPatchStructuredRequest};
 use crate::fast_tools::syntax::check_syntax_text;
@@ -155,6 +156,14 @@ fn dispatch_sync_op(op: &str, params: JsonValue) -> Result<JsonValue, FastToolsE
             })?;
             let loaded = read_workspace_text_file(&req.cwd, &req.path)?;
             let res = check_syntax_text(&loaded.file.relative_path, &loaded.text);
+            serde_json::to_value(res)
+                .map_err(|err| FastToolsError::new("internal", format!("Serialize error: {err}")))
+        }
+        "repoMap" => {
+            let req: FastToolsRepoMapRequest = serde_json::from_value(params).map_err(|err| {
+                FastToolsError::new("invalid_input", format!("Invalid repoMap params: {err}"))
+            })?;
+            let res = execute_repo_map(&req)?;
             serde_json::to_value(res)
                 .map_err(|err| FastToolsError::new("internal", format!("Serialize error: {err}")))
         }

@@ -246,6 +246,7 @@ const SAINT_GATEWAY_OWNED_TOOL_NAMES = [
   "device_type",
   "device_wait",
   // Fast file tools (fastFileTools.ts): read tools use thread:read; write tools require workspace:write.
+  "saint_repo_map",
   "saint_code_read",
   "saint_code_search",
   "saint_batch",

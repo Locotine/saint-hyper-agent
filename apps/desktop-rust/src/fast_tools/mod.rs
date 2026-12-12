@@ -8,6 +8,7 @@ pub mod patch;
 pub mod paths;
 pub mod read;
 pub mod replace;
+pub mod repomap;
 pub mod search;
 pub mod structured;
 pub mod syntax;
@@ -25,6 +26,9 @@ pub const FAST_TOOLS_MAX_SEARCH_CONTEXT: usize = 3;
 pub const FAST_TOOLS_MAX_EDITS_PER_PATCH: usize = 200;
 pub const FAST_TOOLS_MAX_REPLACE_FILES: usize = 200;
 pub const FAST_TOOLS_MAX_STRUCTURED_OPS: usize = 100;
+pub const FAST_TOOLS_DEFAULT_REPO_MAP_BUDGET_TOKENS: usize = 1_500;
+pub const FAST_TOOLS_MAX_REPO_MAP_BUDGET_TOKENS: usize = 8_000;
+pub const FAST_TOOLS_MAX_SEARCH_LINE_CHARS: usize = 240;
 
 #[derive(Debug, Clone)]
 pub struct FastToolsError {

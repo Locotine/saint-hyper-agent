@@ -29,11 +29,13 @@ export {
   RustBridgeTransportError,
   type RustFastToolsBridgeConfig,
 } from "./rustBridgeEngine.ts";
-export { createTsFastToolsEngine } from "./tsEngine.ts";
+export { createTsFastToolsEngine, walkWorkspaceFiles } from "./tsEngine.ts";
 export { checkSyntaxTsFallback } from "./outline.ts";
 export {
+  collapseRepeatedLines,
   detectCheckLogRunner,
   filterCheckLog,
+  simulateCarriageReturns,
   stripAnsi,
   type CheckLogRunnerKind,
   type FilterCheckLogInput,

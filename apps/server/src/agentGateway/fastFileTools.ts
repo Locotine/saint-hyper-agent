@@ -8,8 +8,10 @@ import { readFile, realpath, stat } from "node:fs/promises";
 import path from "node:path";
 
 import {
+  FAST_TOOLS_DEFAULT_REPO_MAP_BUDGET_TOKENS,
   FAST_TOOLS_MAX_EDITS_PER_PATCH,
   FAST_TOOLS_MAX_REPLACE_FILES,
+  FAST_TOOLS_MAX_REPO_MAP_BUDGET_TOKENS,
   FAST_TOOLS_MAX_SEARCH_CONTEXT,
   FAST_TOOLS_MAX_SEARCH_LIMIT,
   FAST_TOOLS_MAX_STRUCTURED_OPS,
@@ -29,6 +31,7 @@ import {
   isLspEligiblePath,
   normalizeFastWorkspacePath,
   snapshotFileDiagnostics,
+  walkWorkspaceFiles,
   type CheckLogRunnerKind,
   type FastToolsEngine,
 } from "../fastTools/index.ts";
@@ -178,8 +181,284 @@ function lspClientId(context: ToolContext): string {
   return `gateway-fast:${context.callerThreadId}`;
 }
 
+const MAX_CACHED_THREADS = 64;
+const MAX_CACHED_FILES_PER_THREAD = 64;
+const MAX_CACHED_FILE_CHARS = 256 * 1024;
+const DELTA_MIN_FILE_LINES = 12;
+const DELTA_CONTEXT_LINES = 2;
+
+interface ThreadReadSnapshot {
+  readonly etag: string;
+  readonly totalLines: number;
+  readonly lines: ReadonlyArray<string> | null;
+}
+
+function stripAnchorPrefix(anchoredLine: string): string {
+  const sep = anchoredLine.indexOf("|");
+  return sep >= 0 ? anchoredLine.slice(sep + 1) : anchoredLine;
+}
+
+/**
+ * Compute a compact line-level delta between two full-file anchored reads.
+ * Preserves fresh `L#hh|code` anchors on every changed/context line so the
+ * caller can immediately patch without re-reading the file.
+ * Returns null if the delta is not meaningfully smaller than the full file.
+ */
+function computeAnchoredDelta(
+  prevLines: ReadonlyArray<string>,
+  nextLines: ReadonlyArray<string>,
+): { readonly content: string; readonly changedLines: number } | null {
+  if (nextLines.length < DELTA_MIN_FILE_LINES) return null;
+
+  const prevRaw = prevLines.map(stripAnchorPrefix);
+  const nextRaw = nextLines.map(stripAnchorPrefix);
+
+  // Fast trim of identical prefix and suffix.
+  let prefix = 0;
+  const minLen = Math.min(prevRaw.length, nextRaw.length);
+  while (prefix < minLen && prevRaw[prefix] === nextRaw[prefix]) {
+    prefix += 1;
+  }
+  let suffix = 0;
+  while (
+    suffix < prevRaw.length - prefix &&
+    suffix < nextRaw.length - prefix &&
+    prevRaw[prevRaw.length - 1 - suffix] === nextRaw[nextRaw.length - 1 - suffix]
+  ) {
+    suffix += 1;
+  }
+
+  const oldMidEnd = prevRaw.length - suffix;
+  const newMidEnd = nextRaw.length - suffix;
+  if (prefix === oldMidEnd && prefix === newMidEnd) return null;
+
+  // Build changed line flags within the modified middle region by matching equal lines greedily
+  // (using a bounded lookahead so O(N) stays sub-millisecond even on large files).
+  const changedNewIndices = new Set<number>();
+  const removedBeforeNew = new Map<number, string[]>();
+  let oi = prefix;
+  let ni = prefix;
+  const LOOKAHEAD = 16;
+
+  while (oi < oldMidEnd || ni < newMidEnd) {
+    if (oi < oldMidEnd && ni < newMidEnd && prevRaw[oi] === nextRaw[ni]) {
+      oi += 1;
+      ni += 1;
+      continue;
+    }
+    let matched = false;
+    for (let dist = 1; dist <= LOOKAHEAD && !matched; dist += 1) {
+      if (ni + dist < newMidEnd && oi < oldMidEnd && prevRaw[oi] === nextRaw[ni + dist]) {
+        for (let k = 0; k < dist; k += 1) changedNewIndices.add(ni + k);
+        ni += dist;
+        matched = true;
+      } else if (oi + dist < oldMidEnd && ni < newMidEnd && prevRaw[oi + dist] === nextRaw[ni]) {
+        const list = removedBeforeNew.get(ni) ?? [];
+        for (let k = 0; k < dist; k += 1) list.push(prevRaw[oi + k]!);
+        removedBeforeNew.set(ni, list);
+        oi += dist;
+        matched = true;
+      }
+    }
+    if (!matched) {
+      if (oi < oldMidEnd) {
+        const list = removedBeforeNew.get(ni) ?? [];
+        list.push(prevRaw[oi]!);
+        removedBeforeNew.set(ni, list);
+        oi += 1;
+      }
+      if (ni < newMidEnd) {
+        changedNewIndices.add(ni);
+        ni += 1;
+      }
+    }
+  }
+
+  const included = new Set<number>();
+  for (const idx of changedNewIndices) {
+    for (
+      let k = Math.max(0, idx - DELTA_CONTEXT_LINES);
+      k <= Math.min(nextLines.length - 1, idx + DELTA_CONTEXT_LINES);
+      k += 1
+    ) {
+      included.add(k);
+    }
+  }
+  for (const anchorIdx of removedBeforeNew.keys()) {
+    for (
+      let k = Math.max(0, anchorIdx - DELTA_CONTEXT_LINES);
+      k <= Math.min(nextLines.length - 1, anchorIdx + DELTA_CONTEXT_LINES - 1);
+      k += 1
+    ) {
+      included.add(k);
+    }
+  }
+
+  const sortedIndices = [...included].sort((a, b) => a - b);
+  const outLines: string[] = [];
+  let prevIdx = -2;
+  for (const idx of sortedIndices) {
+    if (prevIdx >= 0 && idx > prevIdx + 1) {
+      outLines.push(`... (${idx - prevIdx - 1} unchanged lines omitted) ...`);
+    } else if (prevIdx === -2 && idx > 0) {
+      outLines.push(`... (${idx} unchanged lines omitted) ...`);
+    }
+    const removed = removedBeforeNew.get(idx);
+    if (removed) {
+      for (const delLine of removed) {
+        outLines.push(`- ${delLine}`);
+      }
+    }
+    outLines.push(nextLines[idx]!);
+    prevIdx = idx;
+  }
+  const trailingRemoved = removedBeforeNew.get(nextLines.length);
+  if (trailingRemoved) {
+    for (const delLine of trailingRemoved) {
+      outLines.push(`- ${delLine}`);
+    }
+  }
+  if (prevIdx >= 0 && prevIdx < nextLines.length - 1) {
+    outLines.push(`... (${nextLines.length - 1 - prevIdx} unchanged lines omitted) ...`);
+  }
+
+  if (outLines.length === 0 || outLines.length >= Math.floor(nextLines.length * 0.7)) {
+    return null;
+  }
+
+  const removedCount = [...removedBeforeNew.values()].reduce((acc, list) => acc + list.length, 0);
+  return {
+    content: outLines.join("\n"),
+    changedLines: changedNewIndices.size + removedCount,
+  };
+}
+
+function levenshteinDistance(a: string, b: string): number {
+  const m = a.length;
+  const n = b.length;
+  if (m === 0) return n;
+  if (n === 0) return m;
+  let prev = Array.from({ length: n + 1 }, (_, i) => i);
+  let curr = new Array<number>(n + 1).fill(0);
+  for (let i = 1; i <= m; i += 1) {
+    curr[0] = i;
+    const ca = a.charCodeAt(i - 1);
+    for (let j = 1; j <= n; j += 1) {
+      const cost = ca === b.charCodeAt(j - 1) ? 0 : 1;
+      curr[j] = Math.min(prev[j]! + 1, curr[j - 1]! + 1, prev[j - 1]! + cost);
+    }
+    const swap = prev;
+    prev = curr;
+    curr = swap;
+  }
+  return prev[n]!;
+}
+
+async function suggestClosestWorkspacePaths(
+  cwd: string,
+  requestedPath: string,
+  limit = 5,
+): Promise<string[]> {
+  try {
+    const { files } = await walkWorkspaceFiles(cwd);
+    const reqNorm = requestedPath.replaceAll("\\", "/").toLowerCase();
+    const reqBase = path.posix.basename(reqNorm);
+    const reqStem = reqBase.replace(/\.[^.]+$/, "");
+    const scored: Array<{ readonly relPath: string; readonly score: number }> = [];
+    const maxScan = Math.min(files.length, 2_000);
+
+    for (let i = 0; i < maxScan; i += 1) {
+      const rel = files[i]!.relativePath;
+      const lower = rel.toLowerCase();
+      const base = path.posix.basename(lower);
+      const stem = base.replace(/\.[^.]+$/, "");
+
+      let score = 0;
+      if (base === reqBase) {
+        score = 100;
+      } else if (stem === reqStem && reqStem.length >= 2) {
+        score = 85;
+      } else if (base.includes(reqStem) || reqBase.includes(stem)) {
+        if (Math.min(base.length, reqBase.length) >= 3) {
+          score = 65;
+        }
+      }
+
+      if (score === 0 && Math.abs(base.length - reqBase.length) <= 4) {
+        const dist = levenshteinDistance(base, reqBase);
+        const maxBase = Math.max(base.length, reqBase.length);
+        if (maxBase > 0 && dist <= Math.max(2, Math.floor(maxBase * 0.4))) {
+          score = Math.round((1 - dist / maxBase) * 70);
+        }
+      }
+
+      if (score === 0 && lower.endsWith(reqNorm)) {
+        score = 80;
+      }
+
+      if (score > 0) {
+        // Tie-break by full-path proximity
+        const fullDist = levenshteinDistance(lower, reqNorm);
+        const tieBreak = Math.max(0, 10 - Math.min(10, Math.floor(fullDist / 4)));
+        scored.push({ relPath: rel, score: score + tieBreak * 0.1 });
+      }
+    }
+
+    scored.sort((a, b) => b.score - a.score || a.relPath.localeCompare(b.relPath));
+    return scored.slice(0, limit).map((item) => item.relPath);
+  } catch {
+    return [];
+  }
+}
+
+function parseFocusPathsArg(args: Record<string, unknown>): string[] | undefined {
+  const raw = args.focusPaths;
+  if (raw === undefined || raw === null) return undefined;
+  if (!Array.isArray(raw) || raw.length > 20) {
+    throw new ToolInputError('Argument "focusPaths" must be an array of at most 20 strings.');
+  }
+  return raw.map((item, index) => {
+    if (typeof item !== "string" || item.trim().length === 0) {
+      throw new ToolInputError(`Argument "focusPaths[${index}]" must be a non-empty string.`);
+    }
+    return normalizeFastWorkspacePath(item);
+  });
+}
+
 export function makeAgentGatewayFastFileTools(input: FastFileToolsInput): ReadonlyArray<ToolEntry> {
   const { engine, editorLanguage, ledger, resolveWorkspaceRoot } = input;
+  const threadReadCache = new Map<string, Map<string, ThreadReadSnapshot>>();
+
+  const getThreadFileCache = (threadId: string): Map<string, ThreadReadSnapshot> => {
+    let cache = threadReadCache.get(threadId);
+    if (cache) {
+      // Touch LRU position
+      threadReadCache.delete(threadId);
+      threadReadCache.set(threadId, cache);
+      return cache;
+    }
+    cache = new Map<string, ThreadReadSnapshot>();
+    threadReadCache.set(threadId, cache);
+    if (threadReadCache.size > MAX_CACHED_THREADS) {
+      const oldest = threadReadCache.keys().next().value;
+      if (oldest !== undefined) threadReadCache.delete(oldest);
+    }
+    return cache;
+  };
+
+  const setThreadReadSnapshot = (
+    threadId: string,
+    cacheKey: string,
+    snapshot: ThreadReadSnapshot,
+  ): void => {
+    const cache = getThreadFileCache(threadId);
+    cache.delete(cacheKey);
+    cache.set(cacheKey, snapshot);
+    if (cache.size > MAX_CACHED_FILES_PER_THREAD) {
+      const oldest = cache.keys().next().value;
+      if (oldest !== undefined) cache.delete(oldest);
+    }
+  };
 
   const requireWorkspaceCwd = (context: ToolContext): Effect.Effect<string, ToolInputError> =>
     resolveWorkspaceRoot(context).pipe(
@@ -190,12 +469,71 @@ export function makeAgentGatewayFastFileTools(input: FastFileToolsInput): Readon
       ),
     );
 
+  const repoMapTool: ToolEntry = {
+    requiredCapability: "thread:read",
+    definition: {
+      name: "saint_repo_map",
+      description:
+        "Build a compact PageRank-ranked repository symbol map (file paths + top symbol signatures and line numbers) fitting within a token budget. Use this first to orient in a workspace instead of listing directories or reading many files.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          glob: {
+            type: "string",
+            description: 'Optional workspace-relative glob filter (e.g. "src/**/*.ts").',
+          },
+          focusPaths: {
+            type: "array",
+            maxItems: 20,
+            items: { type: "string" },
+            description:
+              "Optional workspace-relative file paths to prioritize (5x PageRank personalization boost).",
+          },
+          budgetTokens: {
+            type: "integer",
+            minimum: 200,
+            maximum: FAST_TOOLS_MAX_REPO_MAP_BUDGET_TOKENS,
+            description: `Token budget for the rendered map (default: ${FAST_TOOLS_DEFAULT_REPO_MAP_BUDGET_TOKENS}, max: ${FAST_TOOLS_MAX_REPO_MAP_BUDGET_TOKENS}).`,
+          },
+        },
+        additionalProperties: false,
+      },
+      annotations: { title: "Repository symbol map", ...READ_ONLY_TOOL_ANNOTATIONS },
+      _meta: FAST_FILE_TOOL_META,
+    },
+    handler: (args, context) =>
+      asToolResult(
+        Effect.gen(function* () {
+          const parsed = yield* readArgs(() => {
+            const glob = readStringArg(args, "glob");
+            const focusPaths = parseFocusPathsArg(args);
+            const budgetTokens = readIntArg(args, "budgetTokens", {
+              min: 200,
+              max: FAST_TOOLS_MAX_REPO_MAP_BUDGET_TOKENS,
+            });
+            return { glob, focusPaths, budgetTokens };
+          });
+          const cwd = yield* requireWorkspaceCwd(context);
+          return yield* Effect.tryPromise({
+            try: () =>
+              engine.repoMap({
+                cwd,
+                ...(parsed.glob !== undefined ? { glob: parsed.glob } : {}),
+                ...(parsed.focusPaths !== undefined ? { focusPaths: parsed.focusPaths } : {}),
+                ...(parsed.budgetTokens !== undefined ? { budgetTokens: parsed.budgetTokens } : {}),
+              }),
+            catch: toToolError,
+          });
+        }),
+      ),
+  };
+
   const codeRead: ToolEntry = {
     requiredCapability: "thread:read",
     definition: {
       name: "saint_code_read",
       description:
-        "Fast workspace-confined code reader returning etag and hash-anchored lines (L#hh|code) ready for saint_patch_lines. Use mode:'outline' for imports + symbol signatures/spans, mode:'symbol' for one named symbol, or mode:'lines' for a bounded line range. Pass ifNoneMatch with a prior etag to get UNCHANGED with zero body tokens.",
+        "Fast workspace-confined code reader returning etag and hash-anchored lines (L#hh|code) ready for saint_patch_lines. Use mode:'outline' for imports + symbol signatures/spans, mode:'symbol' for one named symbol, or mode:'lines' for a bounded line range. Automatic per-thread delta re-read returns unchanged:true or compact anchored hunks when re-reading a file already read in this thread (pass full:true to force full content).",
       inputSchema: {
         type: "object",
         properties: {
@@ -214,6 +552,11 @@ export function makeAgentGatewayFastFileTools(input: FastFileToolsInput): Readon
           ifNoneMatch: {
             type: "string",
             description: "Previous etag; returns unchanged:true when the file has not changed.",
+          },
+          full: {
+            type: "boolean",
+            description:
+              "Force full content instead of automatic unchanged/delta summary on repeat full-file reads (default: false).",
           },
         },
         required: ["path"],
@@ -238,20 +581,50 @@ export function makeAgentGatewayFastFileTools(input: FastFileToolsInput): Readon
             const end = readIntArg(args, "end", { min: 1 });
             const symbol = readStringArg(args, "symbol", { required: mode === "symbol" });
             const ifNoneMatch = readStringArg(args, "ifNoneMatch");
-            return { path: relPath, mode, start, end, symbol, ifNoneMatch };
+            const full = readBooleanArg(args, "full") === true;
+            return { path: relPath, mode, start, end, symbol, ifNoneMatch, full };
           });
           const cwd = yield* requireWorkspaceCwd(context);
+          const autoDeltaEligible =
+            parsed.mode === "lines" &&
+            parsed.start === undefined &&
+            parsed.end === undefined &&
+            parsed.ifNoneMatch === undefined &&
+            !parsed.full;
+          const cacheKey = `${cwd}\0${parsed.path}`;
+          const prevSnapshot = autoDeltaEligible
+            ? threadReadCache.get(context.callerThreadId)?.get(cacheKey)
+            : undefined;
+
           const result = yield* Effect.tryPromise({
-            try: () =>
-              engine.read({
-                cwd,
-                path: parsed.path,
-                mode: parsed.mode,
-                ...(parsed.start !== undefined ? { start: parsed.start } : {}),
-                ...(parsed.end !== undefined ? { end: parsed.end } : {}),
-                ...(parsed.symbol !== undefined ? { symbol: parsed.symbol } : {}),
-                ...(parsed.ifNoneMatch !== undefined ? { ifNoneMatch: parsed.ifNoneMatch } : {}),
-              }),
+            try: async () => {
+              try {
+                return await engine.read({
+                  cwd,
+                  path: parsed.path,
+                  mode: parsed.mode,
+                  ...(parsed.start !== undefined ? { start: parsed.start } : {}),
+                  ...(parsed.end !== undefined ? { end: parsed.end } : {}),
+                  ...(parsed.symbol !== undefined ? { symbol: parsed.symbol } : {}),
+                  ...(parsed.ifNoneMatch !== undefined
+                    ? { ifNoneMatch: parsed.ifNoneMatch }
+                    : prevSnapshot !== undefined
+                      ? { ifNoneMatch: prevSnapshot.etag }
+                      : {}),
+                });
+              } catch (err) {
+                if (err instanceof FastToolsError && err.code === "not_found") {
+                  const suggestions = await suggestClosestWorkspacePaths(cwd, parsed.path);
+                  if (suggestions.length > 0) {
+                    throw new FastToolsError(
+                      "not_found",
+                      `${err.message} Did you mean: ${suggestions.join(", ")}?`,
+                    );
+                  }
+                }
+                throw err;
+              }
+            },
             catch: toToolError,
           });
           if (result.unchanged) {
@@ -260,6 +633,11 @@ export function makeAgentGatewayFastFileTools(input: FastFileToolsInput): Readon
               path: result.path,
               etag: result.etag,
               totalLines: result.totalLines,
+              ...(prevSnapshot !== undefined && parsed.ifNoneMatch === undefined
+                ? {
+                    note: "Unchanged since previous read in this thread. Pass full:true to re-read full content.",
+                  }
+                : {}),
             };
           }
           if (result.mode === "outline") {
@@ -272,6 +650,36 @@ export function makeAgentGatewayFastFileTools(input: FastFileToolsInput): Readon
               symbols: result.symbols,
             };
           }
+
+          if (parsed.mode === "lines" && parsed.start === undefined && parsed.end === undefined) {
+            const fullTextChars = result.lines.reduce((acc, line) => acc + line.length + 1, 0);
+            const canStoreLines =
+              !result.truncated &&
+              result.startLine === 1 &&
+              result.endLine === result.totalLines &&
+              fullTextChars <= MAX_CACHED_FILE_CHARS;
+            const nextSnapshot: ThreadReadSnapshot = {
+              etag: result.etag,
+              totalLines: result.totalLines,
+              lines: canStoreLines ? result.lines : null,
+            };
+            setThreadReadSnapshot(context.callerThreadId, cacheKey, nextSnapshot);
+
+            if (autoDeltaEligible && prevSnapshot?.lines && canStoreLines) {
+              const delta = computeAnchoredDelta(prevSnapshot.lines, result.lines);
+              if (delta) {
+                return {
+                  path: result.path,
+                  etag: result.etag,
+                  totalLines: result.totalLines,
+                  delta: true,
+                  changedLines: delta.changedLines,
+                  content: delta.content,
+                };
+              }
+            }
+          }
+
           return {
             path: result.path,
             etag: result.etag,
@@ -852,7 +1260,15 @@ export function makeAgentGatewayFastFileTools(input: FastFileToolsInput): Readon
       ),
   };
 
-  const baseTools = [codeRead, codeSearch, patchLines, patchSymbol, replaceInFiles, patchJson];
+  const baseTools = [
+    repoMapTool,
+    codeRead,
+    codeSearch,
+    patchLines,
+    patchSymbol,
+    replaceInFiles,
+    patchJson,
+  ];
   const batchableByName = new Map<string, ToolEntry>(
     baseTools.map((entry) => [entry.definition.name, entry]),
   );
@@ -931,7 +1347,7 @@ export function makeAgentGatewayFastFileTools(input: FastFileToolsInput): Readon
     definition: {
       name: "saint_batch",
       description:
-        "Execute up to 20 fast code/file tool calls (saint_code_read, saint_code_search, saint_patch_lines, saint_patch_symbol, saint_patch_json, saint_replace_in_files) in one turn. Consecutive read/search calls run in parallel; write calls run sequentially in order with full per-call capability and active-turn checks.",
+        "Execute up to 20 fast code/file tool calls (saint_repo_map, saint_code_read, saint_code_search, saint_patch_lines, saint_patch_symbol, saint_patch_json, saint_replace_in_files) in one turn. Consecutive read/search calls run in parallel; write calls run sequentially in order with full per-call capability and active-turn checks.",
       inputSchema: {
         type: "object",
         properties: {
@@ -1096,6 +1512,7 @@ export function makeAgentGatewayFastFileTools(input: FastFileToolsInput): Readon
   const ALLOWED_CHECK_RUNNERS = [
     "auto",
     "vitest",
+    "node-test",
     "tsc",
     "cargo",
     "oxlint",
@@ -1338,6 +1755,7 @@ export function makeAgentGatewayFastFileTools(input: FastFileToolsInput): Readon
   };
 
   return [
+    repoMapTool,
     codeRead,
     codeSearch,
     batchTool,

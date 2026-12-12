@@ -12,6 +12,8 @@ import type {
   FastToolsReadResponse,
   FastToolsReplaceInFilesRequest,
   FastToolsReplaceInFilesResponse,
+  FastToolsRepoMapRequest,
+  FastToolsRepoMapResponse,
   FastToolsSearchRequest,
   FastToolsSearchResponse,
   FastToolsSyntaxCheckRequest,
@@ -23,12 +25,11 @@ export interface FastToolsEngine {
   read(request: FastToolsReadRequest): Promise<FastToolsReadResponse>;
   search(request: FastToolsSearchRequest): Promise<FastToolsSearchResponse>;
   patchLines(request: FastToolsPatchLinesRequest): Promise<FastToolsPatchLinesResponse>;
-  replaceInFiles(
-    request: FastToolsReplaceInFilesRequest,
-  ): Promise<FastToolsReplaceInFilesResponse>;
+  replaceInFiles(request: FastToolsReplaceInFilesRequest): Promise<FastToolsReplaceInFilesResponse>;
   patchStructured(
     request: FastToolsPatchStructuredRequest,
   ): Promise<FastToolsPatchStructuredResponse>;
   syntaxCheck(request: FastToolsSyntaxCheckRequest): Promise<FastToolsSyntaxResult>;
+  repoMap(request: FastToolsRepoMapRequest): Promise<FastToolsRepoMapResponse>;
   dispose?: () => void;
 }

@@ -20,6 +20,8 @@ import {
   type FastToolsReadResponse,
   type FastToolsReplaceInFilesRequest,
   type FastToolsReplaceInFilesResponse,
+  type FastToolsRepoMapRequest,
+  type FastToolsRepoMapResponse,
   type FastToolsSearchRequest,
   type FastToolsSearchResponse,
   type FastToolsSyntaxCheckRequest,
@@ -219,7 +221,9 @@ class RustBridgeConnection {
         });
 
         socket.on("error", (err: Error) => {
-          this.resetSocket(new RustBridgeTransportError(`Rust bridge socket error: ${err.message}`));
+          this.resetSocket(
+            new RustBridgeTransportError(`Rust bridge socket error: ${err.message}`),
+          );
         });
 
         socket.on("close", () => {
@@ -284,7 +288,11 @@ class RustBridgeConnection {
         if (this.pending.size === 0) {
           this.socket?.unref();
         }
-        reject(new RustBridgeTransportError(`Rust bridge request "${op}" timed out after ${timeoutMs}ms.`));
+        reject(
+          new RustBridgeTransportError(
+            `Rust bridge request "${op}" timed out after ${timeoutMs}ms.`,
+          ),
+        );
       }, timeoutMs);
 
       this.pending.set(id, {
@@ -312,7 +320,9 @@ class RustBridgeConnection {
   }
 }
 
-export function createRustBridgeFastToolsEngine(config: RustFastToolsBridgeConfig): FastToolsEngine {
+export function createRustBridgeFastToolsEngine(
+  config: RustFastToolsBridgeConfig,
+): FastToolsEngine {
   const connection = new RustBridgeConnection(config);
   return {
     backend: "rust",
@@ -328,6 +338,8 @@ export function createRustBridgeFastToolsEngine(config: RustFastToolsBridgeConfi
       connection.call<FastToolsPatchStructuredResponse>("patchStructured", request),
     syntaxCheck: (request: FastToolsSyntaxCheckRequest) =>
       connection.call<FastToolsSyntaxResult>("syntaxCheck", request),
+    repoMap: (request: FastToolsRepoMapRequest) =>
+      connection.call<FastToolsRepoMapResponse>("repoMap", request),
     dispose: () => connection.dispose(),
   };
 }
@@ -374,11 +386,24 @@ export function createResilientFastToolsEngine(input: {
 
   return {
     backend: input.primary.backend,
-    read: (req) => run("read", () => input.primary.read(req), () => input.fallback.read(req)),
+    read: (req) =>
+      run(
+        "read",
+        () => input.primary.read(req),
+        () => input.fallback.read(req),
+      ),
     search: (req) =>
-      run("search", () => input.primary.search(req), () => input.fallback.search(req)),
+      run(
+        "search",
+        () => input.primary.search(req),
+        () => input.fallback.search(req),
+      ),
     patchLines: (req) =>
-      run("patchLines", () => input.primary.patchLines(req), () => input.fallback.patchLines(req)),
+      run(
+        "patchLines",
+        () => input.primary.patchLines(req),
+        () => input.fallback.patchLines(req),
+      ),
     replaceInFiles: (req) =>
       run(
         "replaceInFiles",
@@ -396,6 +421,12 @@ export function createResilientFastToolsEngine(input: {
         "syntaxCheck",
         () => input.primary.syntaxCheck(req),
         () => input.fallback.syntaxCheck(req),
+      ),
+    repoMap: (req) =>
+      run(
+        "repoMap",
+        () => input.primary.repoMap(req),
+        () => input.fallback.repoMap(req),
       ),
     dispose: () => {
       input.primary.dispose?.();

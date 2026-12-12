@@ -67,24 +67,32 @@ describe("RustBridgeFastToolsEngine protocol & fallback resilience", () => {
               socket.end();
             }
           } else {
-            const req = JSON.parse(line) as { id: string; op: string; params: Record<string, unknown> };
+            const req = JSON.parse(line) as {
+              id: string;
+              op: string;
+              params: Record<string, unknown>;
+            };
             void (async () => {
               try {
                 let result: unknown;
                 if (req.op === "read") result = await tsEngine.read(req.params as never);
                 else if (req.op === "search") result = await tsEngine.search(req.params as never);
-                else if (req.op === "patchLines") result = await tsEngine.patchLines(req.params as never);
+                else if (req.op === "patchLines")
+                  result = await tsEngine.patchLines(req.params as never);
                 else if (req.op === "replaceInFiles")
                   result = await tsEngine.replaceInFiles(req.params as never);
                 else if (req.op === "patchStructured")
                   result = await tsEngine.patchStructured(req.params as never);
                 else if (req.op === "syntaxCheck")
                   result = await tsEngine.syntaxCheck(req.params as never);
+                else if (req.op === "repoMap") result = await tsEngine.repoMap(req.params as never);
                 socket.write(`${JSON.stringify({ id: req.id, ok: true, result })}\n`);
               } catch (error) {
                 const code = error instanceof FastToolsError ? error.code : "internal";
                 const message = error instanceof Error ? error.message : String(error);
-                socket.write(`${JSON.stringify({ id: req.id, ok: false, error: { code, message } })}\n`);
+                socket.write(
+                  `${JSON.stringify({ id: req.id, ok: false, error: { code, message } })}\n`,
+                );
               }
             })();
           }
@@ -257,6 +265,8 @@ describe("RustBridgeFastToolsEngine protocol & fallback resilience", () => {
       expect(rustSnap.structuredToml).toEqual(tsSnap.structuredToml);
       expect(rustSnap.structuredTomlAfter).toBe(tsSnap.structuredTomlAfter);
       expect((rustSnap.syntaxErrorResult as { ok: boolean }).ok).toBe(false);
+      expect(rustSnap.repoMapResult).toEqual(tsSnap.repoMapResult);
+      expect(rustSnap.searchLongLine).toEqual(tsSnap.searchLongLine);
     } finally {
       rustEngine.dispose?.();
       child.stdin.end();

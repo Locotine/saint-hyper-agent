@@ -59,6 +59,7 @@ describe("makeAgentGatewayFastFileTools", () => {
         new Set<AgentGatewayCapability>(["thread:read"]),
       );
       expect(readOnly.map((t) => t.definition.name)).toEqual([
+        "saint_repo_map",
         "saint_code_read",
         "saint_code_search",
         "saint_batch",
@@ -69,6 +70,7 @@ describe("makeAgentGatewayFastFileTools", () => {
         new Set<AgentGatewayCapability>(["thread:read", "workspace:write"]),
       );
       expect(fullAccess.map((t) => t.definition.name)).toEqual([
+        "saint_repo_map",
         "saint_code_read",
         "saint_code_search",
         "saint_batch",
@@ -416,6 +418,102 @@ describe("makeAgentGatewayFastFileTools", () => {
         createdBy: "thread:thread-1",
       });
       expect(storedHandles[0]!.content).toContain("noise line 39");
+    } finally {
+      await rm(workspace, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    }
+  });
+
+  it("exposes saint_repo_map, automatic per-thread delta re-reads, and fuzzy path suggestions", async () => {
+    const workspace = await mkdtemp(path.join(os.tmpdir(), "saint-fast-repomap-delta-"));
+    try {
+      await mkdir(path.join(workspace, "src"), { recursive: true });
+      const longBody = Array.from({ length: 30 }, (_, i) => `export const item_${i} = ${i};`).join(
+        "\n",
+      );
+      await writeFile(
+        path.join(workspace, "src", "engine.ts"),
+        `export function runEngine(x: number): number {\n  return x + 1;\n}\n${longBody}\n`,
+        "utf8",
+      );
+      await writeFile(
+        path.join(workspace, "src", "caller.ts"),
+        'import { runEngine } from "./engine";\nexport const result = runEngine(41);\n',
+        "utf8",
+      );
+
+      const tools = makeAgentGatewayFastFileTools({
+        engine: createTsFastToolsEngine(),
+        resolveWorkspaceRoot: () => Effect.succeed(workspace),
+      });
+      const ctx = makeToolContext(["thread:read", "workspace:write"]);
+
+      // 1. saint_repo_map ranks referenced symbols and fits inside budgetTokens
+      const mapRes = await callTool(
+        tools,
+        "saint_repo_map",
+        { focusPaths: ["src/caller.ts"], budgetTokens: 800 },
+        ctx,
+      );
+      expect(mapRes.isError).toBe(false);
+      expect(mapRes.json.filesIncluded).toBe(2);
+      expect(mapRes.json.map).toContain("src/engine.ts:");
+      expect(mapRes.json.map).toContain("runEngine");
+
+      // 2. Automatic per-thread delta re-read: first read full -> second read unchanged -> after patch returns compact anchored delta -> full:true returns full file
+      const firstRead = await callTool(tools, "saint_code_read", { path: "src/engine.ts" }, ctx);
+      expect(firstRead.isError).toBe(false);
+      expect(firstRead.json.unchanged).toBeUndefined();
+      expect(firstRead.json.content).toContain("export const item_29 = 29;");
+
+      const repeatUnchanged = await callTool(
+        tools,
+        "saint_code_read",
+        { path: "src/engine.ts" },
+        ctx,
+      );
+      expect(repeatUnchanged.isError).toBe(false);
+      expect(repeatUnchanged.json.unchanged).toBe(true);
+      expect(repeatUnchanged.json.content).toBeUndefined();
+
+      // Modify line 2 via saint_patch_lines
+      const patchRes = await callTool(
+        tools,
+        "saint_patch_lines",
+        {
+          path: "src/engine.ts",
+          edits: [{ start: formatAnchor(2, "  return x + 1;"), content: "  return x + 42;" }],
+        },
+        ctx,
+      );
+      expect(patchRes.json.ok).toBe(true);
+
+      // Re-read returns compact delta containing fresh anchor for changed line
+      const deltaRead = await callTool(tools, "saint_code_read", { path: "src/engine.ts" }, ctx);
+      expect(deltaRead.isError).toBe(false);
+      expect(deltaRead.json.delta).toBe(true);
+      expect(deltaRead.json.changedLines).toBeGreaterThanOrEqual(1);
+      expect(deltaRead.json.content).toContain(
+        `2#${computeLineHash("  return x + 42;")}|  return x + 42;`,
+      );
+      expect(deltaRead.json.content).toContain("unchanged lines omitted");
+
+      // full:true bypasses unchanged/delta and returns full content
+      const forcedFull = await callTool(
+        tools,
+        "saint_code_read",
+        { path: "src/engine.ts", full: true },
+        ctx,
+      );
+      expect(forcedFull.isError).toBe(false);
+      expect(forcedFull.json.unchanged).toBeUndefined();
+      expect(forcedFull.json.delta).toBeUndefined();
+      expect(forcedFull.json.content).toContain("export const item_29 = 29;");
+
+      // 3. Fuzzy "Did you mean?" path suggestion on not_found
+      const missing = await callTool(tools, "saint_code_read", { path: "src/engne.ts" }, ctx);
+      expect(missing.isError).toBe(true);
+      expect(missing.text).toContain("Did you mean:");
+      expect(missing.text).toContain("src/engine.ts");
     } finally {
       await rm(workspace, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
     }

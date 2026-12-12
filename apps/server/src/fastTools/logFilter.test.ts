@@ -1,6 +1,12 @@
 import { describe, expect, it } from "vitest";
 
-import { detectCheckLogRunner, filterCheckLog, stripAnsi } from "./logFilter.ts";
+import {
+  collapseRepeatedLines,
+  detectCheckLogRunner,
+  filterCheckLog,
+  simulateCarriageReturns,
+  stripAnsi,
+} from "./logFilter.ts";
 
 describe("fastTools/logFilter", () => {
   it("strips ANSI color and cursor sequences", () => {
@@ -259,5 +265,46 @@ describe("fastTools/logFilter", () => {
     expect(res.totalFailures).toBe(12);
     expect(res.failures).toHaveLength(5);
     expect(res.truncatedFailures).toBe(true);
+  });
+
+  it("simulates carriage-return progress overwrites and collapses repeated log lines", () => {
+    expect(
+      simulateCarriageReturns("Downloading 10%\rDownloading 50%\rDownloading 100%\nDone"),
+    ).toBe("Downloading 100%\nDone");
+    expect(collapseRepeatedLines("warn: retry\nwarn: retry\nwarn: retry\nok")).toBe(
+      "warn: retry [repeated ×3]\nok",
+    );
+  });
+
+  it("detects and extracts failures from node --test TAP/spec output", () => {
+    const stdout = [
+      "✔ adds two numbers (1.2ms)",
+      "✖ multiplies negative numbers (2.1ms)",
+      "  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:",
+      "  -6 !== 6",
+      "      at TestContext.<anonymous> (src/math.test.mjs:18:10)",
+      "      at node:internal/test_runner/test:900:12",
+      "ℹ tests 20",
+      "ℹ pass 19",
+      "ℹ fail 1",
+    ].join("\n");
+
+    expect(detectCheckLogRunner("node", ["--test"], stdout)).toBe("node-test");
+    const res = filterCheckLog({
+      command: "node",
+      args: ["--test"],
+      stdout,
+      stderr: "",
+      exitCode: 1,
+    });
+    expect(res.ok).toBe(false);
+    expect(res.runner).toBe("node-test");
+    expect(res.totalFailures).toBe(1);
+    expect(res.failures[0]).toMatchObject({
+      title: "multiplies negative numbers (2.1ms)",
+      location: "src/math.test.mjs:18:10",
+    });
+    expect(res.summary).toContain("tests 20");
+    expect(res.summary).toContain("fail 1");
   });
 });

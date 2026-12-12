@@ -18,8 +18,26 @@ use super::hashline::{compute_line_hash, format_hash_line, is_likely_binary_byte
 use super::paths::is_contained_path;
 use super::{
     FastToolsError, FAST_TOOLS_DEFAULT_SEARCH_LIMIT, FAST_TOOLS_MAX_FILE_BYTES,
-    FAST_TOOLS_MAX_SEARCH_CONTEXT, FAST_TOOLS_MAX_SEARCH_LIMIT,
+    FAST_TOOLS_MAX_SEARCH_CONTEXT, FAST_TOOLS_MAX_SEARCH_LIMIT, FAST_TOOLS_MAX_SEARCH_LINE_CHARS,
 };
+
+fn clip_search_line(line: &str, match_byte_start: usize, max_chars: usize) -> String {
+    let total_chars = line.chars().count();
+    if total_chars <= max_chars {
+        return line.to_string();
+    }
+    let chars: Vec<char> = line.chars().collect();
+    let clamped_byte = match_byte_start.min(line.len());
+    let hit_char = line[..clamped_byte].chars().count();
+    let half = max_chars / 2;
+    let start = hit_char.saturating_sub(half);
+    let end = (start + max_chars).min(chars.len());
+    let adjusted_start = end.saturating_sub(max_chars);
+    let slice: String = chars[adjusted_start..end].iter().collect();
+    let prefix = if adjusted_start > 0 { "…" } else { "" };
+    let suffix = if end < chars.len() { "…" } else { "" };
+    format!("{prefix}{slice}{suffix}")
+}
 
 const DEFAULT_IGNORED_DIRS: &[&str] = &[
     ".git",
@@ -392,9 +410,9 @@ pub fn execute_search(
             let mut local_matches = Vec::new();
             let mut local_count = 0usize;
             for (idx, line_text) in split.lines.iter().enumerate() {
-                if !matcher.is_match(line_text.as_bytes()).unwrap_or(false) {
+                let Ok(Some(found)) = matcher.find(line_text.as_bytes()) else {
                     continue;
-                }
+                };
                 local_count += 1;
                 let line_number = idx + 1;
                 let before = if context > 0 && idx > 0 {
@@ -421,7 +439,7 @@ pub fn execute_search(
                     path: rel_posix.clone(),
                     line: line_number,
                     hash: compute_line_hash(line_text),
-                    text: line_text.clone(),
+                    text: clip_search_line(line_text, found.start(), FAST_TOOLS_MAX_SEARCH_LINE_CHARS),
                     before,
                     after,
                 });

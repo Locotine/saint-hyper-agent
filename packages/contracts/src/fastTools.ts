@@ -18,6 +18,9 @@ export const FAST_TOOLS_MAX_SEARCH_CONTEXT = 3;
 export const FAST_TOOLS_MAX_EDITS_PER_PATCH = 200;
 export const FAST_TOOLS_MAX_REPLACE_FILES = 200;
 export const FAST_TOOLS_MAX_STRUCTURED_OPS = 100;
+export const FAST_TOOLS_DEFAULT_REPO_MAP_BUDGET_TOKENS = 1_500;
+export const FAST_TOOLS_MAX_REPO_MAP_BUDGET_TOKENS = 8_000;
+export const FAST_TOOLS_MAX_SEARCH_LINE_CHARS = 240;
 
 export const FAST_TOOLS_ANCHOR_PATTERN = /^(?:0#00|[1-9]\d*#[0-9a-z]{2})$/;
 
@@ -372,7 +375,31 @@ export const FastToolsPatchStructuredResponse = Schema.Union([
 export type FastToolsPatchStructuredResponse = typeof FastToolsPatchStructuredResponse.Type;
 
 // ---------------------------------------------------------------------------
-// 7. Bridge Wire Envelope (line-delimited JSON over 127.0.0.1 TCP)
+// 7. Repo Map (PageRank-ranked workspace structural map)
+// ---------------------------------------------------------------------------
+
+export const FastToolsRepoMapRequest = Schema.Struct({
+  cwd: FastPath,
+  budgetTokens: Schema.optional(
+    PositiveInt.check(Schema.isLessThanOrEqualTo(FAST_TOOLS_MAX_REPO_MAP_BUDGET_TOKENS)),
+  ),
+  focusPaths: Schema.optional(Schema.Array(FastPath).check(Schema.isMaxLength(20))),
+  glob: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(512))),
+});
+export type FastToolsRepoMapRequest = typeof FastToolsRepoMapRequest.Type;
+
+export const FastToolsRepoMapResponse = Schema.Struct({
+  filesScanned: NonNegativeInt,
+  filesIncluded: NonNegativeInt,
+  symbolsIncluded: NonNegativeInt,
+  totalSymbols: NonNegativeInt,
+  truncated: Schema.Boolean,
+  map: Schema.String,
+});
+export type FastToolsRepoMapResponse = typeof FastToolsRepoMapResponse.Type;
+
+// ---------------------------------------------------------------------------
+// 8. Bridge Wire Envelope (line-delimited JSON over 127.0.0.1 TCP)
 // ---------------------------------------------------------------------------
 
 export const FastToolsBridgeOp = Schema.Literals([
@@ -382,6 +409,7 @@ export const FastToolsBridgeOp = Schema.Literals([
   "replaceInFiles",
   "patchStructured",
   "syntaxCheck",
+  "repoMap",
 ]);
 export type FastToolsBridgeOp = typeof FastToolsBridgeOp.Type;
 

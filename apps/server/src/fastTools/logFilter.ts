@@ -3,7 +3,14 @@
 //          noise and passing walls, keeping structured failure summaries for fast agent turns.
 // Layer: Fast Tools core
 
-export type CheckLogRunnerKind = "vitest" | "tsc" | "cargo" | "oxlint" | "bun" | "generic";
+export type CheckLogRunnerKind =
+  | "vitest"
+  | "node-test"
+  | "tsc"
+  | "cargo"
+  | "oxlint"
+  | "bun"
+  | "generic";
 
 export interface FilterCheckLogInput {
   readonly command: string;
@@ -55,8 +62,46 @@ export function stripAnsi(text: string): string {
   return text.replace(ANSI_ESCAPE_RE, "");
 }
 
+/** Retain the final frame of progress-bar `\r` overwrites on each line. */
+export function simulateCarriageReturns(text: string): string {
+  return text
+    .split("\n")
+    .map((rawLine) => {
+      const withoutCr = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+      if (!withoutCr.includes("\r")) return withoutCr;
+      const segments = withoutCr.split("\r");
+      for (let i = segments.length - 1; i >= 0; i -= 1) {
+        if (segments[i]!.length > 0) return segments[i]!;
+      }
+      return "";
+    })
+    .join("\n");
+}
+
+/** Collapse consecutive identical lines into `<line> [repeated ×N]`. */
+export function collapseRepeatedLines(text: string): string {
+  const out: string[] = [];
+  let prev: string | undefined;
+  let count = 0;
+  const flush = () => {
+    if (prev === undefined) return;
+    out.push(count > 1 ? `${prev} [repeated ×${count}]` : prev);
+  };
+  for (const line of text.split("\n")) {
+    if (line === prev) {
+      count += 1;
+    } else {
+      flush();
+      prev = line;
+      count = 1;
+    }
+  }
+  flush();
+  return out.join("\n");
+}
+
 function normalizeText(text: string): string {
-  return stripAnsi(text).replaceAll("\r\n", "\n").replaceAll("\r", "\n");
+  return collapseRepeatedLines(stripAnsi(simulateCarriageReturns(text)));
 }
 
 function clipLine(line: string, maxChars = MAX_LINE_CHARS): string {
@@ -119,10 +164,17 @@ export function detectCheckLogRunner(
   ) {
     return "cargo";
   }
+  if (
+    /(?:^|\n)ℹ\s+tests\s+\d+/.test(combinedClean) ||
+    /(?:^|\n)✖\s+failing tests:/.test(combinedClean)
+  ) {
+    return "node-test";
+  }
 
   const cmd = command.trim().toLowerCase();
   const joinedArgs = args.join(" ").toLowerCase();
   if (cmd === "vitest" || joinedArgs.includes("vitest")) return "vitest";
+  if (cmd === "node" && /\B--test\b/.test(joinedArgs)) return "node-test";
   if (cmd === "tsc" || cmd === "tsgo" || /\b(?:tsc|tsgo|typecheck)\b/.test(joinedArgs)) {
     return "tsc";
   }
@@ -541,6 +593,104 @@ function filterOxlint(
   };
 }
 
+function filterNodeTest(
+  clean: string,
+  ok: boolean,
+  maxFailures: number,
+  maxDetailLines: number,
+): {
+  readonly summary: string;
+  readonly failures: readonly FilteredLogFailure[];
+  readonly totalFailures: number;
+  readonly tail?: readonly string[] | undefined;
+} {
+  const lines = clean.split("\n");
+  const metrics: string[] = [];
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (/^ℹ\s+(?:tests|suites|pass|fail|duration_ms)\s+\S/.test(trimmed)) {
+      metrics.push(trimmed.replace(/^ℹ\s+/, ""));
+    }
+  }
+  const latestSummary = metrics.slice(-5).join(" | ");
+  if (ok) {
+    return {
+      summary: latestSummary ? `node --test: ${latestSummary}` : "node --test: passed",
+      failures: [],
+      totalFailures: 0,
+    };
+  }
+
+  const allFailures: FilteredLogFailure[] = [];
+  const failSectionIdx = lines.findIndex((line) => line.trim() === "✖ failing tests:");
+  const scanLines = failSectionIdx >= 0 ? lines.slice(failSectionIdx + 1) : lines;
+  let pendingLocation: string | undefined;
+  let i = 0;
+  while (i < scanLines.length) {
+    const trimmed = scanLines[i]!.trim();
+    const locMatch = /^test at\s+(.+)$/.exec(trimmed);
+    if (locMatch) {
+      pendingLocation = locMatch[1]!.trim();
+      i += 1;
+      continue;
+    }
+    const failMatch = /^✖\s+(.+)$/.exec(trimmed);
+    if (!failMatch) {
+      i += 1;
+      continue;
+    }
+    const title = clipLine(failMatch[1]!.trim());
+    let location = pendingLocation;
+    pendingLocation = undefined;
+    const detail: string[] = [];
+    i += 1;
+    while (i < scanLines.length) {
+      const next = scanLines[i]!.trim();
+      if (
+        next.startsWith("test at ") ||
+        next.startsWith("✖ ") ||
+        next.startsWith("✔ ") ||
+        next.startsWith("ℹ ")
+      ) {
+        break;
+      }
+      if (!location && !next.includes("node:internal/")) {
+        const stackLoc = /\(([^()\s]+:\d+:\d+)\)|^at\s+([^()\s]+:\d+:\d+)/.exec(next);
+        if (stackLoc) {
+          location = stackLoc[1] ?? stackLoc[2];
+        }
+      }
+      if (next.length > 0 && !next.includes("node:internal/") && detail.length < maxDetailLines) {
+        detail.push(clipLine(next));
+      }
+      i += 1;
+    }
+    allFailures.push({
+      title,
+      ...(location ? { location } : {}),
+      detail,
+    });
+  }
+
+  if (allFailures.length === 0) {
+    const generic = filterGeneric(clean, false, maxFailures, maxDetailLines);
+    return {
+      summary: latestSummary ? `node --test: ${latestSummary}` : generic.summary,
+      failures: generic.failures,
+      totalFailures: generic.totalFailures,
+      tail: generic.tail,
+    };
+  }
+
+  return {
+    summary: latestSummary
+      ? `node --test: ${latestSummary}`
+      : `node --test: ${allFailures.length} failure(s)`,
+    failures: allFailures.slice(0, maxFailures),
+    totalFailures: allFailures.length,
+  };
+}
+
 const GENERIC_ERROR_LINE_RE =
   /\b(error|failed|failure|exception|panic|panicked|assertionerror|typeerror|syntaxerror|referenceerror|enoent|eaddrinuse)\b/i;
 
@@ -613,13 +763,15 @@ export function filterCheckLog(input: FilterCheckLogInput): FilteredCheckLogResu
   const extracted =
     runner === "vitest"
       ? filterVitest(clean, ok, maxFailures, maxDetailLines)
-      : runner === "tsc"
-        ? filterTsc(clean, ok, maxFailures, maxDetailLines)
-        : runner === "cargo"
-          ? filterCargo(clean, ok, maxFailures, maxDetailLines)
-          : runner === "oxlint"
-            ? filterOxlint(clean, ok, maxFailures, maxDetailLines)
-            : filterGeneric(clean, ok, maxFailures, maxDetailLines);
+      : runner === "node-test"
+        ? filterNodeTest(clean, ok, maxFailures, maxDetailLines)
+        : runner === "tsc"
+          ? filterTsc(clean, ok, maxFailures, maxDetailLines)
+          : runner === "cargo"
+            ? filterCargo(clean, ok, maxFailures, maxDetailLines)
+            : runner === "oxlint"
+              ? filterOxlint(clean, ok, maxFailures, maxDetailLines)
+              : filterGeneric(clean, ok, maxFailures, maxDetailLines);
 
   const summary = timedOut ? `timed out: ${extracted.summary}` : extracted.summary;
 
