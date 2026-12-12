@@ -4,7 +4,7 @@
 // Depends on: node:fs and node:path only.
 
 import { accessSync, constants, readdirSync, statSync } from "node:fs";
-import { extname, join, posix, win32 } from "node:path";
+import { extname, posix, win32 } from "node:path";
 
 export interface ExecutableLookupOptions {
   /** Defaults to `process.platform`. Injectable for cross-platform tests. */
@@ -143,6 +143,27 @@ function resolveLookupContext(options: ExecutableLookupOptions): ExecutableLooku
   };
 }
 
+function isWindowsStylePath(value: string): boolean {
+  return value.includes("\\") || /^[A-Za-z]:/.test(value) || value.startsWith("//");
+}
+
+function joinCandidatePath(directory: string, name: string, platform: NodeJS.Platform): string {
+  if (platform !== "win32") {
+    return posix.join(directory, name);
+  }
+  // Cross-platform tests on POSIX hosts pass real POSIX temp directories
+  // (e.g. `/tmp/...`) with `platform: "win32"`. Preserve POSIX separators for
+  // non-Windows directories so host fs/exec calls succeed on Linux/macOS while
+  // keeping native `win32.join` semantics for Windows paths.
+  if (directory.startsWith("/") && !isWindowsStylePath(directory)) {
+    return posix.join(directory, name);
+  }
+  if (process.platform !== "win32" && !isWindowsStylePath(directory)) {
+    return posix.join(directory, name);
+  }
+  return win32.join(directory, name);
+}
+
 /**
  * The filesystem location a candidate is checked at. Candidates keep their
  * launch-facing form (a relative `./bin/tool` stays relative so the child
@@ -150,9 +171,14 @@ function resolveLookupContext(options: ExecutableLookupOptions): ExecutableLooku
  * wherever the server happens to be running.
  */
 function candidateStatPath(filePath: string, context: ExecutableLookupContext): string {
-  const pathModule = context.platform === "win32" ? win32 : posix;
+  const base = context.cwd ?? process.cwd();
+  const pathModule =
+    context.platform === "win32" &&
+    (process.platform === "win32" || isWindowsStylePath(filePath) || isWindowsStylePath(base))
+      ? win32
+      : posix;
   if (pathModule.isAbsolute(filePath)) return filePath;
-  return pathModule.resolve(context.cwd ?? process.cwd(), filePath);
+  return pathModule.resolve(base, filePath);
 }
 
 function lookupPathEntries(context: ExecutableLookupContext): string[] {
@@ -184,10 +210,9 @@ function* candidatesIn(
     return;
   }
 
-  const pathModule = context.platform === "win32" ? win32 : posix;
   for (const directory of lookupPathEntries(context)) {
     for (const name of names) {
-      yield { directory, path: pathModule.join(directory, name) };
+      yield { directory, path: joinCandidatePath(directory, name, context.platform) };
     }
   }
 }
@@ -309,7 +334,7 @@ export function createBatchExecutableResolver(
         if (listing !== null && isListingFilterable(name) && !listing.has(name.toLowerCase())) {
           continue;
         }
-        const candidatePath = join(directory, name);
+        const candidatePath = joinCandidatePath(directory, name, context.platform);
         if (isExecutableFileIn(candidatePath, context)) {
           return candidatePath;
         }

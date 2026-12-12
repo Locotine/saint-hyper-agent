@@ -75,6 +75,21 @@ describe("createBatchExecutableResolver", () => {
     ]).toEqual([{ directory: "/working", path: "/working/tool" }]);
   });
 
+  it("preserves POSIX separators for POSIX PATH entries during cross-platform win32 lookup", () => {
+    expect([
+      ...executableCandidates("tool", {
+        platform: "win32",
+        cwd: "/working",
+        env: { PATH: "/tmp/bin;C:\\Windows\\System32", PATHEXT: ".CMD" },
+      }),
+    ]).toEqual([
+      { directory: "/tmp/bin", path: "/tmp/bin/tool.CMD" },
+      { directory: "/tmp/bin", path: "/tmp/bin/tool.cmd" },
+      { directory: "C:\\Windows\\System32", path: "C:\\Windows\\System32\\tool.CMD" },
+      { directory: "C:\\Windows\\System32", path: "C:\\Windows\\System32\\tool.cmd" },
+    ]);
+  });
+
   it("matches resolveExecutable across PATH order, PATHEXT, and missing entries", () => {
     const first = makeTempDir();
     const second = makeTempDir();
