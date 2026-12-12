@@ -1043,7 +1043,7 @@ export function createTsFastToolsEngine(): FastToolsEngine {
       const focusSet = new Set(
         (request.focusPaths ?? []).map((p) => p.trim().replaceAll("\\", "/").replace(/^\.\//, "")),
       );
-      const personalization = Array.from({ length: n }, (_, i) =>
+      const personalization: number[] = Array.from({ length: n }, (_, i) =>
         focusSet.size > 0 && focusSet.has(entries[i]!.relPath) ? 5.0 : 1.0,
       );
       const pSum = Math.max(
