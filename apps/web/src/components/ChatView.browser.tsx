@@ -8896,6 +8896,7 @@ describe("ChatView transcript geometry (full app)", () => {
       for (const [effort, label] of [
         ["high", "High"],
         ["xhigh", "Extra High"],
+        ["auto", "Auto"],
         ["low", "Low"],
       ] as const) {
         const event = new KeyboardEvent("keydown", {

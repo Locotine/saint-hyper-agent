@@ -1,18 +1,66 @@
 ---
 name: verify
-description: Run an isolated Saint instance and verify UI behavior with real provider sessions.
+description: Verify Saint CI/release parity (including Fast Harness & Rust bridge) and run an isolated Saint instance for real-provider runtime verification.
 ---
 
-# Verify: run Saint locally for runtime verification
+# Verify: CI/Release Parity & Local Runtime Verification
 
-How to launch an isolated Saint instance (server + web) to observe UI changes, without touching `~/.saint` or the default dev ports.
+Two-part verification flow for Saint + Fast Harness:
 
-## Launch
+1. **Pre-push CI & Tauri release gate** — ensures a green `/verify` prevents failures in `.github/workflows/ci.yml` and `.github/workflows/release-tauri.yml`.
+2. **Isolated runtime verification** — launches an isolated Saint server + web (+ optional live Rust `fast_tools_bridge`) without touching `~/.saint` or default dev ports.
+
+## 1. Pre-Push CI & Fast Harness Parity Gate
+
+Run the unified Fast Harness verification gate before committing or pushing:
 
 ```bash
+# Standard pre-push gate (Ubuntu-LF oxfmt, brand/windows-runtime/migrations/lint/typecheck,
+# Cargo.lock + check:rust + test:rust, live TS<->Rust bit-for-bit parity, 12-task benchmark,
+# and Chromium effort/composer CI browser tests):
+bun run verify:fast-harness
+
+# Full pre-push + release-readiness gate (adds web/server/preloadBridge/remote-install builds,
+# node-pty smoke, and Windows process regression tests on Windows):
+bun run verify:fast-harness -- --full
+
+# Fast inner-loop without Chromium browser tests:
+bun run verify:fast-harness -- --skip-browser
+
+# Optional: also compile the standalone saint-server sidecar binary:
+bun run verify:fast-harness -- --full --sidecar
+```
+
+### What `.github/workflows/ci.yml` + `release-tauri.yml` check (and why `verify:fast-harness` catches it)
+
+| CI / Release Lane                                                                               | Covered by `verify:fast-harness`                                                                | Notes                                                                                                                                                                                                                |
+| ----------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `static-fast` (`fmt:check`, `brand:check`, `windows-runtime:check`, `lint`)                     | Yes (always)                                                                                    | Normalizes changed files `CRLF -> LF` in a temp dir before running `oxfmt --check`, matching Ubuntu CI even on Windows checkouts.                                                                                    |
+| `static-typecheck` (`bun run typecheck`)                                                        | Yes (always)                                                                                    | Native `tsgo` across all 6 workspace packages.                                                                                                                                                                       |
+| `migration_lineage` (`bun run migrations:check`)                                                | Yes (always)                                                                                    | Checks all released migration tags.                                                                                                                                                                                  |
+| `unit` (`@saint/contracts`, `@saint/shared`, `@saint/cli`, `@saint/web`, `@saint/desktop-rust`) | Fast Harness core suites + `--full` windows_process                                             | For broad non-Fast-Harness refactors, also run `bun run test` (or shard `@saint/cli` with `--shard=1/3..3/3`).                                                                                                       |
+| `browser` (`components` + `chat-workflows`)                                                     | Effort & composer suites (`TraitsPicker`, `ComposerModelPicker`, `ChatView` `Shift+Tab`/effort) | Always pass `--project=<name>` to `test:browser:ci` to avoid port `51100` collision across browser projects on Windows.                                                                                              |
+| `build` (`apps/web build`, `apps/desktop-rust build:bridge`)                                    | Yes (`--full`)                                                                                  | Verifies `apps/desktop-rust/dist-bridge/preloadBridge.iife.js` exports `desktopBridge`.                                                                                                                              |
+| `windows_process` (`node-pty` + Windows shared/server tests)                                    | Yes (`--full` on Windows)                                                                       | Matches exact test file list in `ci.yml`.                                                                                                                                                                            |
+| `release-tauri.yml` `preflight` (`Cargo.lock`, `apps/desktop-rust test`, `test:rust`)           | Yes (always)                                                                                    | `ci.yml` does **not** run `cargo test`; `verify:fast-harness` always runs `cargo metadata --locked`, `check:rust`, `test:rust`, and builds `fast_tools_bridge` so Rust regressions never wait until release tagging. |
+| `release-tauri.yml` `build_tauri` (`build:remote-install`, `build-server-sidecar.ts`)           | `--full` / `--sidecar`                                                                          | `fast_tools_host` compiles directly into `saint-desktop` (pure Rust, no extra sidecar, no `tauri.conf.json` change).                                                                                                 |
+
+## 2. Isolated Runtime Launch (with optional live Rust Fast Tools bridge)
+
+How to launch an isolated Saint instance (server + web) to observe UI and Fast Harness behavior, without touching `~/.saint` or the default dev ports.
+
+```bash
+# 0. (Optional, recommended for Fast Harness runtime parity with packaged desktop)
+# Build and start the standalone Rust fast_tools_host loopback bridge:
+cargo build --manifest-path apps/desktop-rust/Cargo.toml --release --example fast_tools_bridge
+# Running `apps/desktop-rust/target/release/examples/fast_tools_bridge(.exe)` prints one JSON line:
+#   {"port": <PORT>, "token": "<TOKEN>"}
+# Keep its stdin open while the isolated server runs, and pass SAINT_RUST_TOOLS_PORT / SAINT_RUST_TOOLS_TOKEN below.
+
 # 1. Server (from the directory you want as the workspace/project cwd):
 SAINT_HOME=<scratch>/saint-home \
 SAINT_PORT=3899 SAINT_MODE=web SAINT_NO_BROWSER=1 \
+SAINT_RUST_TOOLS_PORT=<BRIDGE_PORT> SAINT_RUST_TOOLS_TOKEN=<BRIDGE_TOKEN> \
 VITE_DEV_SERVER_URL=http://localhost:5899 \
 bun <repo>/apps/server/src/index.ts &
 
@@ -22,13 +70,25 @@ cd <repo>/apps/web && PORT=5899 VITE_WS_URL=ws://localhost:3899 bun run dev &
 
 Then open http://localhost:5899/.
 
-This launches only `apps/server` and `apps/web`. It never builds the desktop app; the desktop shell is `apps/desktop-rust` (Tauri), and `apps/desktop` (Electron) no longer exists.
+This launches only `apps/server` and `apps/web` (plus the optional `fast_tools_bridge` loopback host). It never builds the desktop app; the desktop shell is `apps/desktop-rust` (Tauri), and `apps/desktop` (Electron) no longer exists.
+
+### Fast Harness Runtime Verification Checklist (Real Provider Sessions)
+
+When verifying Fast Harness changes in the isolated instance:
+
+- **Rust bridge active vs fallback**: Confirm `saint_repo_map`, `saint_code_read`, `saint_code_search`, `saint_write_file`, `saint_patch_lines`, `saint_replace_in_files`, `saint_patch_structured`, `saint_batch`, and `saint_run_check` succeed with `SAINT_RUST_TOOLS_PORT`/`TOKEN` set, and also degrade transparently to the TS fallback engine when the bridge env vars are unset.
+- **Auto effort routing**: Verify `Auto` appears and persists in the composer effort picker for Codex, Claude, and Antigravity models (including `Shift+Tab` cycling), and confirm trivial prompts route to low/minimal effort while complex architectural prompts escalate cleanly.
+- **Tool telemetry**: Inspect the isolated `<SAINT_HOME>` SQLite/thread activity (`saint_read_thread_activity`) to verify Fast Tools are dispatched directly rather than shell writes (`cat >`, `Set-Content`, `node -e`) and that `saint_run_check` returns condensed failure logs.
 
 ## Cleanup
 
-Stop both processes, then check `git status`. The vite dev server's TanStack Router plugin can regenerate `apps/web/src/routeTree.gen.ts` with a different route order on Windows; restore it with `git checkout -- apps/web/src/routeTree.gen.ts` unless the change under test adds or removes routes. Never commit verification artifacts.
+Stop all launched processes (`apps/web`, `apps/server`, and `fast_tools_bridge` if started), then check `git status`. The vite dev server's TanStack Router plugin can regenerate `apps/web/src/routeTree.gen.ts` with a different route order on Windows; restore it with `git checkout -- apps/web/src/routeTree.gen.ts` unless the change under test adds or removes routes. Never commit verification artifacts (`benchmarks/fast-harness/results/*.json` unless deliberately updating baseline measurements; pass `--no-write` when running `benchmarks/fast-harness/run-tasks.ts` during checks).
 
 ## Gotchas
+
+- **Windows `oxfmt --check` CRLF noise**: On Windows checkouts with `core.autocrlf=true`, raw `bun run fmt:check` reports CRLF diffs on untouched files, masking real formatting bugs that fail Ubuntu CI's `static-fast`. Always use `bun run verify:fast-harness` (which runs LF-normalized `oxfmt --check` on changed files) before pushing.
+- **Browser CI port `51100` collision**: Running `bun run --cwd apps/web test:browser:ci` without `--project=<name>` launches multiple browser projects concurrently against port `51100` on Windows. Always pass `--project=components`, `--project=chat-workflows`, `--project=chat-projects`, or `--project=chat-follow` (matching `ci.yml`).
+- **`ci-contracts.test.mjs` on Windows**: `.github/scripts/ci-contracts.test.mjs` parses `.github/workflows/ci.yml` with `\n` line endings and runs `bash`; it runs authoritatively on Ubuntu CI (`static-fast`). Keep `.github/workflows/ci.yml` LF-formatted if you edit it.
 
 - Preflight the ports before launching: run `lsof -nP -iTCP:<port> -sTCP:LISTEN` (Windows: `netstat -ano | rg ":<port> "`) on both the server and web ports (check IPv4 and IPv6 listeners — a `:::port` entry collides even when `127.0.0.1` looks free). If you use `scripts/dev-runner.ts dev`, read its dry-run output for the real port map first.
 - `SAINT_AUTH_TOKEN` is inherited from the launching shell: a server started with it set requires auth the web client does not have, which produces a healthy-but-disconnected UI. Unset it in the isolated test process only — never strip it from production policy.

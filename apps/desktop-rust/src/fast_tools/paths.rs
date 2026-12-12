@@ -6,6 +6,7 @@
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
 use std::time::Duration;
 use uuid::Uuid;
 

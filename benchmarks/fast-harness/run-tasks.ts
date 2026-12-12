@@ -369,6 +369,10 @@ async function runSuiteOnEngine(label: string, engine: FastToolsEngine) {
 }
 
 async function main() {
+  const args = new Set(process.argv.slice(2));
+  const noWrite = args.has("--no-write") || args.has("--check");
+  const requireRust = args.has("--require-rust");
+
   const tsRun = await runSuiteOnEngine("ts-fallback", createTsFastToolsEngine());
   const defaultBin = path.join(
     REPO_ROOT,
@@ -384,6 +388,12 @@ async function main() {
       bridge.stop();
     }
   } catch (err) {
+    if (requireRust) {
+      throw new Error(
+        `Rust fast_tools_bridge required (--require-rust) but unavailable: ${err instanceof Error ? err.message : String(err)}`,
+        { cause: err },
+      );
+    }
     console.warn(`Skipping Rust bridge run (${err instanceof Error ? err.message : String(err)})`);
   }
 
@@ -393,14 +403,20 @@ async function main() {
     tsFallback: tsRun,
     rustBridge: rustRun,
   };
-  await mkdir(path.join(REPO_ROOT, "benchmarks/fast-harness/results"), { recursive: true });
-  await writeFile(
-    path.join(REPO_ROOT, "benchmarks/fast-harness/results/phase3.json"),
-    `${JSON.stringify(report, null, 2)}\n`,
-    "utf8",
-  );
+  if (!noWrite) {
+    await mkdir(path.join(REPO_ROOT, "benchmarks/fast-harness/results"), { recursive: true });
+    await writeFile(
+      path.join(REPO_ROOT, "benchmarks/fast-harness/results/phase3.json"),
+      `${JSON.stringify(report, null, 2)}\n`,
+      "utf8",
+    );
+  }
   console.log(JSON.stringify(report, null, 2));
-  if (tsRun.passed !== tsRun.total || (rustRun && rustRun.passed !== rustRun.total)) {
+  if (
+    tsRun.passed !== tsRun.total ||
+    (requireRust && !rustRun) ||
+    (rustRun && rustRun.passed !== rustRun.total)
+  ) {
     process.exitCode = 1;
   }
 }
