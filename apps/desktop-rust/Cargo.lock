@@ -3688,7 +3688,9 @@ dependencies = [
  "toml_edit 0.22.27",
  "url",
  "uuid",
+ "webview2-com",
  "window-vibrancy 0.6.0",
+ "windows",
  "xxhash-rust",
 ]
 

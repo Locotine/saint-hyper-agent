@@ -224,6 +224,14 @@ function verifyPreloadBridgeArtifact(): string {
   return "preloadBridge.iife.js verified";
 }
 
+function resolveBrowserHostBridgeBinary(): string {
+  const ext = process.platform === "win32" ? ".exe" : "";
+  return path.join(
+    REPO_ROOT,
+    `apps/desktop-rust/target/release/examples/browser_host_bridge${ext}`,
+  );
+}
+
 function resolveFastToolsBridgeBinary(): string {
   const ext = process.platform === "win32" ? ".exe" : "";
   return path.join(REPO_ROOT, `apps/desktop-rust/target/release/examples/fast_tools_bridge${ext}`);
@@ -283,17 +291,21 @@ async function main() {
   await runStep("Rust unit tests (fast_tools + fast_tools_host + desktop core)", () =>
     runCommand(BUN_BIN, ["run", "--cwd", "apps/desktop-rust", "test:rust"]),
   );
-  await runStep("Build live Rust fast_tools_bridge example", () => {
+  await runStep("Build live Rust fast_tools_bridge & browser_host_bridge examples", () => {
     runCommand(
       CARGO_BIN,
-      ["build", "--release", "--example", "fast_tools_bridge"],
+      ["build", "--release", "--example", "fast_tools_bridge", "--example", "browser_host_bridge"],
       path.join(REPO_ROOT, "apps/desktop-rust"),
     );
-    const binPath = resolveFastToolsBridgeBinary();
-    if (!fs.existsSync(binPath)) {
-      throw new Error(`Expected Rust fast_tools_bridge binary at ${binPath}`);
+    const fastBinPath = resolveFastToolsBridgeBinary();
+    const browserBinPath = resolveBrowserHostBridgeBinary();
+    if (!fs.existsSync(fastBinPath)) {
+      throw new Error(`Expected Rust fast_tools_bridge binary at ${fastBinPath}`);
     }
-    return path.relative(REPO_ROOT, binPath);
+    if (!fs.existsSync(browserBinPath)) {
+      throw new Error(`Expected Rust browser_host_bridge binary at ${browserBinPath}`);
+    }
+    return `${path.relative(REPO_ROOT, fastBinPath)}, ${path.relative(REPO_ROOT, browserBinPath)}`;
   });
 
   // 3. Fast Harness TS + live TS<->Rust bit-for-bit parity suites
@@ -323,6 +335,8 @@ async function main() {
       "src/fastTools/fastTools.test.ts",
       "src/fastTools/logFilter.test.ts",
       "src/agentGateway/fastFileTools.test.ts",
+      "src/agentGateway/browserTools.test.ts",
+      "src/browserAutomation/browserHostRpcClient.test.ts",
       "src/agentGateway/Layers/AgentGateway.test.ts",
       "src/agentGateway/harnessPolicy.test.ts",
       "src/agentGateway/editorTools.test.ts",

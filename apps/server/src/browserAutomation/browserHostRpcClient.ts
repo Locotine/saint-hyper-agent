@@ -102,42 +102,61 @@ class BrowserHostRpcConnection {
     timeoutMs: number,
     signal?: AbortSignal,
   ): Promise<BrowserHostRpcConnection> {
-    return new Promise((resolve, reject) => {
-      const socket = Net.createConnection(path);
-      const cleanup = () => {
-        clearTimeout(timer);
-        socket.removeListener("error", onError);
-        signal?.removeEventListener("abort", onAbort);
-      };
-      const timer = setTimeout(
-        () => {
+    const connectDeadline = performance.now() + Math.min(timeoutMs, CONNECT_TIMEOUT_MS);
+    const attemptConnect = (attempt: number): Promise<BrowserHostRpcConnection> =>
+      new Promise((resolve, reject) => {
+        const remaining = Math.max(0, connectDeadline - performance.now());
+        if (remaining <= 0) {
+          reject(new BrowserHostRpcError("timeout", "Browser host connection timed out."));
+          return;
+        }
+        const socket = Net.createConnection(path);
+        const cleanup = () => {
+          clearTimeout(timer);
+          socket.removeListener("error", onError);
+          signal?.removeEventListener("abort", onAbort);
+        };
+        const timer = setTimeout(() => {
           cleanup();
           socket.destroy();
           reject(new BrowserHostRpcError("timeout", "Browser host connection timed out."));
-        },
-        Math.min(timeoutMs, CONNECT_TIMEOUT_MS),
-      );
-      const onError = (error: Error) => {
-        cleanup();
-        socket.destroy();
-        reject(new BrowserHostRpcError("unavailable", error.message));
-      };
-      const onAbort = () => {
-        cleanup();
-        socket.destroy();
-        reject(new BrowserHostRpcError("timeout", "Browser host connection was cancelled."));
-      };
-      socket.once("error", onError);
-      signal?.addEventListener("abort", onAbort, { once: true });
-      if (signal?.aborted) {
-        onAbort();
-        return;
-      }
-      socket.once("connect", () => {
-        cleanup();
-        resolve(new BrowserHostRpcConnection(socket));
+        }, remaining);
+        const onError = (error: NodeJS.ErrnoException) => {
+          cleanup();
+          socket.destroy();
+          // Windows named pipes can briefly return EBUSY/EAGAIN during concurrent
+          // instance handoff; retry boundedly within the monotonic connect budget.
+          const isTransientPipeBusy =
+            process.platform === "win32" &&
+            (error.code === "EBUSY" || error.code === "EAGAIN") &&
+            attempt < 4 &&
+            connectDeadline - performance.now() > 30;
+          if (isTransientPipeBusy) {
+            setTimeout(() => {
+              void attemptConnect(attempt + 1).then(resolve, reject);
+            }, 25);
+            return;
+          }
+          reject(new BrowserHostRpcError("unavailable", error.message));
+        };
+        const onAbort = () => {
+          cleanup();
+          socket.destroy();
+          reject(new BrowserHostRpcError("timeout", "Browser host connection was cancelled."));
+        };
+        socket.once("error", onError);
+        signal?.addEventListener("abort", onAbort, { once: true });
+        if (signal?.aborted) {
+          onAbort();
+          return;
+        }
+        socket.once("connect", () => {
+          cleanup();
+          resolve(new BrowserHostRpcConnection(socket));
+        });
       });
-    });
+
+    return attemptConnect(0);
   }
 
   request(

@@ -6,7 +6,7 @@
 mod appsnap;
 mod backend;
 mod badge;
-mod browser;
+pub mod browser;
 mod cua_host;
 mod electron_storage;
 pub mod fast_tools;
@@ -2508,14 +2508,15 @@ async fn desktop_browser_request_copy_link(
 fn desktop_browser_copy_screenshot_to_clipboard(_input: BrowserTabInput) {}
 
 #[tauri::command]
-fn desktop_browser_capture_screenshot(
-    _input: BrowserTabInput,
+async fn desktop_browser_capture_screenshot(
+    app: tauri::AppHandle,
+    state: State<'_, Arc<DesktopSharedState>>,
+    input: BrowserTabInput,
 ) -> Result<BrowserCaptureScreenshotResult, String> {
-    // 1x1 valid PNG fallback when offscreen native capture is not active
-    use base64::Engine as _;
-    let png_bytes = base64::engine::general_purpose::STANDARD
-        .decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=")
-        .unwrap_or_default();
+    let png_bytes = state
+        .browser
+        .capture_tab_screenshot_png(Some(&app), &input.tab_id, 5_000)
+        .await;
     Ok(BrowserCaptureScreenshotResult {
         name: "browser-screenshot.png".to_string(),
         mime_type: "image/png".to_string(),

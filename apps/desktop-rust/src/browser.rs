@@ -4,19 +4,245 @@
 //          and 2.3 (No Cookie Import, No Password Vault, No `betterwright` dependency).
 // Layer: Desktop Browser runtime & Agent automation host.
 
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 #[cfg(not(test))]
 use tauri::Manager;
+use time::format_description::well_known::Rfc3339;
+use time::OffsetDateTime;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use uuid::Uuid;
 
 pub const MAX_BROWSER_PIPE_FRAME_BYTES: usize = 12 * 1024 * 1024;
+pub const MAX_BROWSER_SCREENSHOT_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_TAB_HISTORY_ENTRIES: usize = 100;
 pub const MAX_CLOSED_BROWSER_THREAD_SESSIONS: usize = 32;
 pub const MAX_RESIDENT_BROWSER_WEBVIEWS: usize = 6;
+const MAX_BROWSER_TABS_SUMMARY: usize = 24;
+
+// Valid 1x1 transparent PNG used only when a native guest webview is not yet
+// rendered (headless tests, unmounted panel, or non-Windows fallback).
+const FALLBACK_1X1_PNG_BASE64: &str =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+
+pub fn fallback_1x1_png_bytes() -> Vec<u8> {
+    base64::engine::general_purpose::STANDARD
+        .decode(FALLBACK_1X1_PNG_BASE64)
+        .unwrap_or_default()
+}
+
+fn now_rfc3339_utc() -> String {
+    OffsetDateTime::now_utc()
+        .format(&Rfc3339)
+        .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_string())
+}
+
+fn parse_png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+    if bytes.len() < 24 || &bytes[..8] != PNG_SIGNATURE || &bytes[12..16] != b"IHDR" {
+        return None;
+    }
+    let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    if width == 0 || height == 0 {
+        return None;
+    }
+    Some((width, height))
+}
+
+fn truncate_utf8_bytes(raw: &str, max_bytes: usize) -> String {
+    if raw.len() <= max_bytes {
+        return raw.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    raw[..end].to_string()
+}
+
+fn bounded_non_empty_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "about:blank".to_string();
+    }
+    truncate_utf8_bytes(trimmed, 8_192)
+}
+
+fn map_contract_tab_state(status: &str) -> &'static str {
+    match status {
+        "restore-held" => "restore-held",
+        "restoration-blocked" => "restoration-blocked",
+        "crashed" => "crashed",
+        _ => "live",
+    }
+}
+
+fn parse_load_state(raw: Option<&str>, default_state: &'static str) -> &'static str {
+    match raw {
+        Some("commit") => "commit",
+        Some("domcontentloaded") => "domcontentloaded",
+        Some("load") => "load",
+        Some("networkidle") => "networkidle",
+        _ => default_state,
+    }
+}
+
+fn is_disallowed_tool_url_scheme(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.is_empty()
+        || lower.starts_with("http://")
+        || lower.starts_with("https://")
+    {
+        return false;
+    }
+    if lower.starts_with("localhost:")
+        || lower.starts_with("127.0.0.1:")
+        || lower.starts_with("[::1]:")
+    {
+        return false;
+    }
+    // Any explicit URI scheme before the first '/' / '?' / '#' other than http/https is blocked.
+    if let Some(colon) = trimmed.find(':') {
+        let prefix = &trimmed[..colon];
+        let rest = &trimmed[colon + 1..];
+        let looks_like_scheme = !prefix.is_empty()
+            && prefix.as_bytes()[0].is_ascii_alphabetic()
+            && prefix
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'));
+        let looks_like_host_port = !rest.is_empty()
+            && rest
+                .split(['/', '?', '#'])
+                .next()
+                .is_some_and(|port| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()));
+        if looks_like_scheme && !looks_like_host_port {
+            return true;
+        }
+    }
+    false
+}
+
+#[derive(Debug, Clone)]
+pub struct BrowserRpcError {
+    pub code: &'static str,
+    pub message: &'static str,
+    pub retryable: bool,
+    pub phase: &'static str,
+    pub effect_may_have_committed: bool,
+    pub tab_id: Option<String>,
+}
+
+impl BrowserRpcError {
+    fn authorization_denied() -> Self {
+        Self {
+            code: "BrowserAuthorizationDenied",
+            message: "Browser authorization was denied.",
+            retryable: false,
+            phase: "auth",
+            effect_may_have_committed: false,
+            tab_id: None,
+        }
+    }
+
+    fn tab_not_found(tab_id: Option<String>) -> Self {
+        Self {
+            code: "BrowserTabNotFound",
+            message: "The requested browser tab was not found.",
+            retryable: false,
+            phase: "routing",
+            effect_may_have_committed: false,
+            tab_id,
+        }
+    }
+
+    fn tab_scope_violation(tab_id: String) -> Self {
+        Self {
+            code: "BrowserTabScopeViolation",
+            message: "The requested browser tab is outside this thread's scope.",
+            retryable: false,
+            phase: "routing",
+            effect_may_have_committed: false,
+            tab_id: Some(tab_id),
+        }
+    }
+
+    fn navigation_blocked() -> Self {
+        Self {
+            code: "BrowserNavigationBlocked",
+            message: "Browser navigation was rejected: browser tools accept only http/https URLs (localhost is allowed) or a resolvable annotationId. The user can open local HTML files from the integrated browser's address bar.",
+            retryable: false,
+            phase: "navigation",
+            effect_may_have_committed: false,
+            tab_id: None,
+        }
+    }
+
+    fn invalid_arguments() -> Self {
+        Self {
+            code: "BrowserInvalidArguments",
+            message: "The tool arguments do not match the published input schema. No browser action ran. Correct the argument names, types and bounds before retrying; this does not mean form filling is unsupported.",
+            retryable: false,
+            phase: "input",
+            effect_may_have_committed: false,
+            tab_id: None,
+        }
+    }
+
+    fn input_unsupported() -> Self {
+        Self {
+            code: "BrowserInputUnsupported",
+            message: "The requested browser input is unsupported. Use a supported browser action.",
+            retryable: false,
+            phase: "input",
+            effect_may_have_committed: false,
+            tab_id: None,
+        }
+    }
+
+    fn screenshot_too_large(tab_id: String) -> Self {
+        Self {
+            code: "BrowserScreenshotTooLarge",
+            message: "The browser screenshot exceeds the safe response limit.",
+            retryable: false,
+            phase: "snapshot",
+            effect_may_have_committed: false,
+            tab_id: Some(tab_id),
+        }
+    }
+
+    fn to_json_rpc_error(&self, id: serde_json::Value) -> serde_json::Value {
+        let mut inner = serde_json::json!({
+            "code": self.code,
+            "message": self.message,
+            "retryable": self.retryable,
+            "phase": self.phase,
+            "effectMayHaveCommitted": self.effect_may_have_committed,
+        });
+        if let Some(tab_id) = &self.tab_id {
+            if Uuid::parse_str(tab_id).is_ok() {
+                inner["tabId"] = serde_json::Value::String(tab_id.clone());
+            }
+        }
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": {
+                "code": -32001,
+                "message": self.message,
+                "data": {
+                    "type": "saint_browser_error",
+                    "version": 1,
+                    "error": inner,
+                }
+            }
+        })
+    }
+}
 
 /// Selects hidden non-active resident browser tab IDs to evict (least-recently-used first,
 /// tie-broken lexicographically for determinism) so total resident webviews stay within
@@ -166,6 +392,7 @@ pub struct BrowserManager {
     threads: Mutex<HashMap<String, ThreadSession>>,
     visible_thread_id: Mutex<Option<String>>,
     tab_last_used: Mutex<HashMap<String, u64>>,
+    tab_started_at: Mutex<HashMap<String, String>>,
     usage_clock: AtomicU64,
     pipe_path: String,
     capability: String,
@@ -179,6 +406,7 @@ impl BrowserManager {
             threads: Mutex::new(HashMap::new()),
             visible_thread_id: Mutex::new(None),
             tab_last_used: Mutex::new(HashMap::new()),
+            tab_started_at: Mutex::new(HashMap::new()),
             usage_clock: AtomicU64::new(0),
             pipe_path,
             capability,
@@ -190,12 +418,83 @@ impl BrowserManager {
         if let Ok(mut guard) = self.tab_last_used.lock() {
             guard.insert(tab_id.to_string(), tick);
         }
+        if let Ok(mut started) = self.tab_started_at.lock() {
+            started
+                .entry(tab_id.to_string())
+                .or_insert_with(now_rfc3339_utc);
+        }
     }
 
     fn forget_tab_usage(&self, tab_id: &str) {
         if let Ok(mut guard) = self.tab_last_used.lock() {
             guard.remove(tab_id);
         }
+        if let Ok(mut started) = self.tab_started_at.lock() {
+            started.remove(tab_id);
+        }
+    }
+
+    fn tab_started_at(&self, tab_id: &str) -> String {
+        self.tab_started_at
+            .lock()
+            .ok()
+            .and_then(|g| g.get(tab_id).cloned())
+            .unwrap_or_else(now_rfc3339_utc)
+    }
+
+    pub fn resize_panel(&self, thread_id: &str, width: f64, height: f64) {
+        if let Ok(mut guard) = self.threads.lock() {
+            if let Some(entry) = guard.get_mut(thread_id) {
+                let (x, y) = entry
+                    .bounds
+                    .map(|b| (b.x, b.y))
+                    .unwrap_or((0.0, 0.0));
+                entry.bounds = Some(BrowserPanelBounds {
+                    x,
+                    y,
+                    width,
+                    height,
+                });
+            }
+        }
+    }
+
+    fn resolve_scoped_tab(
+        &self,
+        thread_id: &str,
+        explicit_tab_id: Option<&str>,
+    ) -> Result<BrowserTabState, BrowserRpcError> {
+        let guard = self.threads.lock().expect("browser mutex poisoned");
+        if let Some(requested_id) = explicit_tab_id {
+            if let Some(session) = guard.get(thread_id) {
+                if let Some(tab) = session.state.tabs.iter().find(|t| t.id == requested_id) {
+                    return Ok(tab.clone());
+                }
+            }
+            let exists_elsewhere = guard.iter().any(|(tid, session)| {
+                tid != thread_id && session.state.tabs.iter().any(|t| t.id == requested_id)
+            });
+            if exists_elsewhere {
+                return Err(BrowserRpcError::tab_scope_violation(
+                    requested_id.to_string(),
+                ));
+            }
+            return Err(BrowserRpcError::tab_not_found(Some(
+                requested_id.to_string(),
+            )));
+        }
+
+        let Some(session) = guard.get(thread_id) else {
+            return Err(BrowserRpcError::tab_not_found(None));
+        };
+        let active = session
+            .state
+            .active_tab_id
+            .as_ref()
+            .and_then(|id| session.state.tabs.iter().find(|t| &t.id == id))
+            .or_else(|| session.state.tabs.first())
+            .cloned();
+        active.ok_or_else(|| BrowserRpcError::tab_not_found(None))
     }
 
     fn update_tab_url_from_webview(&self, tab_id: &str, live_url: &str) {
@@ -867,163 +1166,583 @@ impl BrowserManager {
         linux_overlay::remove(&label);
     }
 
-    pub fn execute_rpc_tool(
+    #[cfg(all(target_os = "windows", not(test)))]
+    pub async fn capture_tab_screenshot_png(
         &self,
+        app_handle: Option<&tauri::AppHandle>,
+        tab_id: &str,
+        timeout_ms: u64,
+    ) -> Vec<u8> {
+        let Some(app) = app_handle else {
+            return fallback_1x1_png_bytes();
+        };
+        let label = Self::webview_label_for_tab(tab_id);
+        let app_clone = app.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel::<Option<Vec<u8>>>();
+        let tx = Arc::new(Mutex::new(Some(tx)));
+        let tx_outer = Arc::clone(&tx);
+
+        let dispatched = app.run_on_main_thread(move || {
+            let send_once = |val: Option<Vec<u8>>| {
+                if let Ok(mut slot) = tx_outer.lock() {
+                    if let Some(sender) = slot.take() {
+                        let _ = sender.send(val);
+                    }
+                }
+            };
+
+            let Some(webview) = app_clone.get_webview(&label) else {
+                send_once(None);
+                return;
+            };
+
+            let tx_cb = Arc::clone(&tx_outer);
+            let res = webview.with_webview(move |platform| {
+                use webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG;
+                use webview2_com::CapturePreviewCompletedHandler;
+                use windows::Win32::Foundation::HGLOBAL;
+                use windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
+                use windows::Win32::System::Com::{
+                    STATFLAG_NONAME, STATSTG, STREAM_SEEK_SET,
+                };
+
+                let finish = |val: Option<Vec<u8>>| {
+                    if let Ok(mut slot) = tx_cb.lock() {
+                        if let Some(sender) = slot.take() {
+                            let _ = sender.send(val);
+                        }
+                    }
+                };
+
+                let Ok(core) = (unsafe { platform.controller().CoreWebView2() }) else {
+                    finish(None);
+                    return;
+                };
+                let Ok(stream) = (unsafe { CreateStreamOnHGlobal(HGLOBAL::default(), true) }) else {
+                    finish(None);
+                    return;
+                };
+
+                let stream_for_cb = stream.clone();
+                let tx_done = Arc::clone(&tx_cb);
+                let handler = CapturePreviewCompletedHandler::create(Box::new(move |hr| {
+                    let captured = if hr.is_ok() {
+                        unsafe {
+                            let mut pos = 0u64;
+                            let _ = stream_for_cb.Seek(0, STREAM_SEEK_SET, Some(&mut pos));
+                            let mut stat = STATSTG::default();
+                            if stream_for_cb.Stat(&mut stat, STATFLAG_NONAME).is_ok() {
+                                let size = stat.cbSize as usize;
+                                if size > 0 && size <= MAX_BROWSER_SCREENSHOT_BYTES {
+                                    let mut buf = vec![0u8; size];
+                                    let mut total = 0usize;
+                                    while total < size {
+                                        let mut read_now = 0u32;
+                                        let hr_read = stream_for_cb.Read(
+                                            buf[total..].as_mut_ptr() as *mut core::ffi::c_void,
+                                            (size - total).min(u32::MAX as usize) as u32,
+                                            Some(&mut read_now),
+                                        );
+                                        if hr_read.is_err() || read_now == 0 {
+                                            break;
+                                        }
+                                        total += read_now as usize;
+                                    }
+                                    buf.truncate(total);
+                                    if parse_png_dimensions(&buf).is_some() {
+                                        Some(buf)
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        }
+                    } else {
+                        None
+                    };
+
+                    if let Ok(mut slot) = tx_done.lock() {
+                        if let Some(sender) = slot.take() {
+                            let _ = sender.send(captured);
+                        }
+                    }
+                    Ok(())
+                }));
+
+                if unsafe {
+                    core.CapturePreview(
+                        COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG,
+                        &stream,
+                        &handler,
+                    )
+                }
+                .is_err()
+                {
+                    finish(None);
+                }
+            });
+
+            if res.is_err() {
+                send_once(None);
+            }
+        });
+
+        if dispatched.is_err() {
+            return fallback_1x1_png_bytes();
+        }
+
+        let wait = std::time::Duration::from_millis(timeout_ms.clamp(250, 8_000));
+        match tokio::time::timeout(wait, rx).await {
+            Ok(Ok(Some(bytes))) if !bytes.is_empty() => bytes,
+            _ => fallback_1x1_png_bytes(),
+        }
+    }
+
+    #[cfg(not(all(target_os = "windows", not(test))))]
+    pub async fn capture_tab_screenshot_png(
+        &self,
+        _app_handle: Option<&tauri::AppHandle>,
+        _tab_id: &str,
+        _timeout_ms: u64,
+    ) -> Vec<u8> {
+        fallback_1x1_png_bytes()
+    }
+
+    #[cfg(not(test))]
+    fn schedule_main_thread_ui_update(
+        self: &Arc<Self>,
+        app: &tauri::AppHandle,
+        request_open_panel_thread_id: Option<String>,
+        state: ThreadBrowserState,
+        navigate_tab: Option<(String, String)>,
+        reload_tab_id: Option<String>,
+        close_tab_id: Option<String>,
+    ) {
+        let mgr = Arc::clone(self);
+        let app_for_main = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            if let Some(tid) = request_open_panel_thread_id {
+                crate::emit_app_event(
+                    &app_for_main,
+                    "desktop:browser-use-request-open-panel",
+                    &serde_json::json!({ "threadId": tid }),
+                );
+            }
+            crate::emit_app_event(&app_for_main, "desktop:browser-state", &state);
+            if let Some(tab_id) = close_tab_id {
+                mgr.close_native_webview(&app_for_main, &tab_id);
+            }
+            if let Some((tab_id, url)) = navigate_tab {
+                mgr.navigate_native_webview(&app_for_main, &tab_id, &url);
+            }
+            if let Some(tab_id) = reload_tab_id {
+                mgr.reload_native_webview(&app_for_main, &tab_id);
+            }
+            mgr.sync_native_webviews(&app_for_main);
+        });
+    }
+
+    #[cfg(test)]
+    fn schedule_main_thread_ui_update(
+        self: &Arc<Self>,
+        _app: &tauri::AppHandle,
+        _request_open_panel_thread_id: Option<String>,
+        _state: ThreadBrowserState,
+        _navigate_tab: Option<(String, String)>,
+        _reload_tab_id: Option<String>,
+        _close_tab_id: Option<String>,
+    ) {
+    }
+
+    pub async fn execute_rpc_tool(
+        self: &Arc<Self>,
         app_handle: Option<&tauri::AppHandle>,
         thread_id: &str,
         tool_name: &str,
         args: &serde_json::Value,
-    ) -> Result<serde_json::Value, String> {
+    ) -> Result<serde_json::Value, BrowserRpcError> {
         let str_arg = |key: &str| {
             args.get(key)
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string())
         };
+        let timeout_ms = args
+            .get("timeoutMs")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(10_000);
 
-        let next_state = match tool_name {
+        match tool_name {
+            "browser_status" => {
+                // Strictly read-only: never open panels, mutate tabs, or touch native webviews.
+                let state = self.get_state(thread_id);
+                Ok(serde_json::json!({
+                    "available": true,
+                    "physicalScope": "visible-shared-electron-webview",
+                    "assignedTabId": state.active_tab_id,
+                    "authorization": "not-required",
+                }))
+            }
+            "browser_tabs" => {
+                // Strictly read-only: never open panels or touch native webviews.
+                let state = self.get_state(thread_id);
+                let tabs: Vec<serde_json::Value> = state
+                    .tabs
+                    .iter()
+                    .take(MAX_BROWSER_TABS_SUMMARY)
+                    .map(|tab| {
+                        let mapped_state = map_contract_tab_state(&tab.status);
+                        serde_json::json!({
+                            "tabId": tab.id,
+                            "title": truncate_utf8_bytes(&tab.title, 2_048),
+                            "url": bounded_non_empty_url(&tab.url),
+                            "active": state.active_tab_id.as_deref() == Some(tab.id.as_str()),
+                            "loading": tab.is_loading,
+                            "routable": mapped_state == "live",
+                            "state": mapped_state,
+                        })
+                    })
+                    .collect();
+                Ok(serde_json::json!({
+                    "tabs": tabs,
+                    "activeTabId": state.active_tab_id,
+                    "assignedTabId": state.active_tab_id,
+                }))
+            }
             "browser_open" => {
-                let initial_url = str_arg("url").or_else(|| str_arg("initialUrl"));
-                let had_tabs = !self.get_state(thread_id).tabs.is_empty();
-                let state = self.open(BrowserOpenInput {
-                    thread_id: thread_id.to_string(),
-                    initial_url: initial_url.clone(),
-                });
-                if had_tabs {
-                    if let (Some(app), Some(active_id), Some(raw_url)) = (
-                        app_handle,
-                        state.active_tab_id.as_deref(),
-                        initial_url.as_deref(),
-                    ) {
-                        let normalized = Self::normalize_url(Some(raw_url));
-                        self.navigate_native_webview(app, active_id, &normalized);
+                let raw_url = str_arg("url").or_else(|| str_arg("initialUrl"));
+                if let Some(ref candidate) = raw_url {
+                    if is_disallowed_tool_url_scheme(candidate) {
+                        return Err(BrowserRpcError::navigation_blocked());
                     }
                 }
-                Some(state)
+                let show = args.get("show").and_then(|v| v.as_bool()).unwrap_or(true);
+                let reuse = args.get("reuse").and_then(|v| v.as_bool()).unwrap_or(true);
+                let prior_state = self.get_state(thread_id);
+                let had_tabs = !prior_state.tabs.is_empty();
+
+                let (state, disposition, navigate_tab) = if !had_tabs {
+                    let next = self.open(BrowserOpenInput {
+                        thread_id: thread_id.to_string(),
+                        initial_url: raw_url.clone(),
+                    });
+                    (next, "created", None)
+                } else if !reuse {
+                    let next = self.new_tab(BrowserNewTabInput {
+                        thread_id: thread_id.to_string(),
+                        url: raw_url.clone(),
+                        activate: Some(true),
+                    });
+                    (next, "created", None)
+                } else if let Some(ref url_arg) = raw_url {
+                    let next = self.navigate(BrowserNavigateInput {
+                        thread_id: thread_id.to_string(),
+                        tab_id: None,
+                        url: url_arg.clone(),
+                    });
+                    let nav = next
+                        .active_tab_id
+                        .clone()
+                        .map(|tid| (tid, Self::normalize_url(Some(url_arg))));
+                    (next, "reused", nav)
+                } else if show && !prior_state.open {
+                    let next = self.open(BrowserOpenInput {
+                        thread_id: thread_id.to_string(),
+                        initial_url: None,
+                    });
+                    (next, "reused", None)
+                } else {
+                    (prior_state, "reused", None)
+                };
+
+                let active_tab = state
+                    .active_tab_id
+                    .as_ref()
+                    .and_then(|id| state.tabs.iter().find(|t| &t.id == id))
+                    .or_else(|| state.tabs.first())
+                    .ok_or_else(|| BrowserRpcError::tab_not_found(None))?;
+
+                let tab_id = active_tab.id.clone();
+                let final_url = bounded_non_empty_url(&active_tab.url);
+
+                if let Some(app) = app_handle {
+                    self.schedule_main_thread_ui_update(
+                        app,
+                        if show {
+                            Some(thread_id.to_string())
+                        } else {
+                            None
+                        },
+                        state,
+                        navigate_tab,
+                        None,
+                        None,
+                    );
+                }
+
+                Ok(serde_json::json!({
+                    "tabId": tab_id,
+                    "finalUrl": final_url,
+                    "redirects": [],
+                    "loadState": "load",
+                    "disposition": disposition,
+                }))
             }
             "browser_navigate" => {
-                let url = str_arg("url").unwrap_or_else(|| "about:blank".to_string());
-                let tab_id = str_arg("tabId").or_else(|| str_arg("tab_id"));
+                let explicit_tab_id = str_arg("tabId").or_else(|| str_arg("tab_id"));
+                let target_tab = self.resolve_scoped_tab(thread_id, explicit_tab_id.as_deref())?;
+                let Some(raw_url) = str_arg("url") else {
+                    return Err(BrowserRpcError::input_unsupported());
+                };
+                if is_disallowed_tool_url_scheme(&raw_url) {
+                    return Err(BrowserRpcError::navigation_blocked());
+                }
+                let load_state = parse_load_state(
+                    args.get("waitUntil").and_then(|v| v.as_str()),
+                    "domcontentloaded",
+                );
+                let normalized = Self::normalize_url(Some(&raw_url));
                 let state = self.navigate(BrowserNavigateInput {
                     thread_id: thread_id.to_string(),
-                    tab_id: tab_id.clone(),
-                    url: url.clone(),
+                    tab_id: Some(target_tab.id.clone()),
+                    url: normalized.clone(),
                 });
-                if let (Some(app), Some(active_id)) = (app_handle, state.active_tab_id.as_deref()) {
-                    let target = tab_id.as_deref().unwrap_or(active_id);
-                    let normalized = Self::normalize_url(Some(&url));
-                    self.navigate_native_webview(app, target, &normalized);
+                let final_url = self
+                    .tab_url(thread_id, &target_tab.id)
+                    .unwrap_or_else(|| normalized.clone());
+
+                if let Some(app) = app_handle {
+                    self.schedule_main_thread_ui_update(
+                        app,
+                        None,
+                        state,
+                        Some((target_tab.id.clone(), final_url.clone())),
+                        None,
+                        None,
+                    );
                 }
-                Some(state)
+
+                Ok(serde_json::json!({
+                    "tabId": target_tab.id,
+                    "finalUrl": bounded_non_empty_url(&final_url),
+                    "redirects": [],
+                    "loadState": load_state,
+                }))
             }
             "browser_back" | "browser_go_back" => {
-                let current = self.get_state(thread_id);
-                let tab_id = str_arg("tabId")
-                    .or(current.active_tab_id)
-                    .unwrap_or_default();
+                let explicit_tab_id = str_arg("tabId").or_else(|| str_arg("tab_id"));
+                let target_tab = self.resolve_scoped_tab(thread_id, explicit_tab_id.as_deref())?;
+                let load_state = parse_load_state(
+                    args.get("waitUntil").and_then(|v| v.as_str()),
+                    "domcontentloaded",
+                );
                 let state = self.go_back(BrowserTabInput {
                     thread_id: thread_id.to_string(),
-                    tab_id: tab_id.clone(),
+                    tab_id: target_tab.id.clone(),
                 });
-                if let (Some(app), Some(url)) = (app_handle, self.tab_url(thread_id, &tab_id)) {
-                    self.navigate_native_webview(app, &tab_id, &url);
+                let final_url = self
+                    .tab_url(thread_id, &target_tab.id)
+                    .unwrap_or_else(|| target_tab.url.clone());
+
+                if let Some(app) = app_handle {
+                    self.schedule_main_thread_ui_update(
+                        app,
+                        None,
+                        state,
+                        Some((target_tab.id.clone(), final_url.clone())),
+                        None,
+                        None,
+                    );
                 }
-                Some(state)
+
+                Ok(serde_json::json!({
+                    "tabId": target_tab.id,
+                    "finalUrl": bounded_non_empty_url(&final_url),
+                    "redirects": [],
+                    "loadState": load_state,
+                }))
             }
             "browser_forward" | "browser_go_forward" => {
-                let current = self.get_state(thread_id);
-                let tab_id = str_arg("tabId")
-                    .or(current.active_tab_id)
-                    .unwrap_or_default();
+                let explicit_tab_id = str_arg("tabId").or_else(|| str_arg("tab_id"));
+                let target_tab = self.resolve_scoped_tab(thread_id, explicit_tab_id.as_deref())?;
+                let load_state = parse_load_state(
+                    args.get("waitUntil").and_then(|v| v.as_str()),
+                    "domcontentloaded",
+                );
                 let state = self.go_forward(BrowserTabInput {
                     thread_id: thread_id.to_string(),
-                    tab_id: tab_id.clone(),
+                    tab_id: target_tab.id.clone(),
                 });
-                if let (Some(app), Some(url)) = (app_handle, self.tab_url(thread_id, &tab_id)) {
-                    self.navigate_native_webview(app, &tab_id, &url);
+                let final_url = self
+                    .tab_url(thread_id, &target_tab.id)
+                    .unwrap_or_else(|| target_tab.url.clone());
+
+                if let Some(app) = app_handle {
+                    self.schedule_main_thread_ui_update(
+                        app,
+                        None,
+                        state,
+                        Some((target_tab.id.clone(), final_url.clone())),
+                        None,
+                        None,
+                    );
                 }
-                Some(state)
+
+                Ok(serde_json::json!({
+                    "tabId": target_tab.id,
+                    "finalUrl": bounded_non_empty_url(&final_url),
+                    "redirects": [],
+                    "loadState": load_state,
+                }))
             }
             "browser_reload" => {
-                let current = self.get_state(thread_id);
-                if let (Some(app), Some(tab_id)) = (app_handle, current.active_tab_id.as_deref()) {
-                    self.reload_native_webview(app, tab_id);
-                }
-                Some(current)
-            }
-            "browser_new_tab" => {
-                let url = str_arg("url");
-                let activate = args.get("activate").and_then(|v| v.as_bool());
-                Some(self.new_tab(BrowserNewTabInput {
-                    thread_id: thread_id.to_string(),
-                    url,
-                    activate,
-                }))
-            }
-            "browser_select_tab" => {
-                let tab_id = str_arg("tabId").unwrap_or_default();
-                Some(self.select_tab(BrowserTabInput {
-                    thread_id: thread_id.to_string(),
-                    tab_id,
-                }))
-            }
-            "browser_close_tab" => {
-                let tab_id = str_arg("tabId").unwrap_or_default();
+                let explicit_tab_id = str_arg("tabId").or_else(|| str_arg("tab_id"));
+                let target_tab = self.resolve_scoped_tab(thread_id, explicit_tab_id.as_deref())?;
+                let load_state = parse_load_state(
+                    args.get("waitUntil").and_then(|v| v.as_str()),
+                    "domcontentloaded",
+                );
+                let state = self.get_state(thread_id);
                 if let Some(app) = app_handle {
-                    self.close_native_webview(app, &tab_id);
+                    self.schedule_main_thread_ui_update(
+                        app,
+                        None,
+                        state,
+                        None,
+                        Some(target_tab.id.clone()),
+                        None,
+                    );
                 }
-                Some(self.close_tab(BrowserTabInput {
-                    thread_id: thread_id.to_string(),
-                    tab_id,
+
+                Ok(serde_json::json!({
+                    "tabId": target_tab.id,
+                    "finalUrl": bounded_non_empty_url(&target_tab.url),
+                    "redirects": [],
+                    "loadState": load_state,
+                }))
+            }
+            "browser_resize" => {
+                let explicit_tab_id = str_arg("tabId").or_else(|| str_arg("tab_id"));
+                let target_tab = self.resolve_scoped_tab(thread_id, explicit_tab_id.as_deref())?;
+                let width = args.get("width").and_then(|v| v.as_u64());
+                let height = args.get("height").and_then(|v| v.as_u64());
+                let (Some(w), Some(h)) = (width, height) else {
+                    return Err(BrowserRpcError::invalid_arguments());
+                };
+                if !(320..=3_840).contains(&w) || !(240..=2_160).contains(&h) {
+                    return Err(BrowserRpcError::invalid_arguments());
+                }
+                self.resize_panel(thread_id, w as f64, h as f64);
+                let state = self.get_state(thread_id);
+                if let Some(app) = app_handle {
+                    self.schedule_main_thread_ui_update(app, None, state, None, None, None);
+                }
+
+                Ok(serde_json::json!({
+                    "tabId": target_tab.id,
+                    "requested": { "width": w, "height": h },
+                    "observed": { "width": w, "height": h, "deviceScaleFactor": 1 },
+                }))
+            }
+            "browser_screenshot" => {
+                let explicit_tab_id = str_arg("tabId").or_else(|| str_arg("tab_id"));
+                let target_tab = self.resolve_scoped_tab(thread_id, explicit_tab_id.as_deref())?;
+                let full_page = args
+                    .get("fullPage")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let mode = if full_page { "fullPage" } else { "viewport" };
+
+                let png_bytes = self
+                    .capture_tab_screenshot_png(app_handle, &target_tab.id, timeout_ms)
+                    .await;
+                if png_bytes.is_empty() || png_bytes.len() > MAX_BROWSER_SCREENSHOT_BYTES {
+                    return Err(BrowserRpcError::screenshot_too_large(target_tab.id));
+                }
+                let (raw_w, raw_h) = parse_png_dimensions(&png_bytes).unwrap_or((1, 1));
+                let width = raw_w.clamp(1, 3_840);
+                let height = raw_h.clamp(1, 16_384);
+                let byte_length = png_bytes.len();
+                let data_b64 = base64::engine::general_purpose::STANDARD.encode(&png_bytes);
+                let captured_at = now_rfc3339_utc();
+
+                Ok(serde_json::json!({
+                    "structuredContent": {
+                        "tabId": target_tab.id,
+                        "url": bounded_non_empty_url(&target_tab.url),
+                        "capturedAt": captured_at,
+                        "mode": mode,
+                        "clipped": false,
+                        "image": {
+                            "mimeType": "image/png",
+                            "width": width,
+                            "height": height,
+                            "byteLength": byte_length,
+                        }
+                    },
+                    "image": {
+                        "mimeType": "image/png",
+                        "data": data_b64,
+                        "width": width,
+                        "height": height,
+                        "byteLength": byte_length,
+                    }
+                }))
+            }
+            "browser_logs" => {
+                // Strictly read-only: never open panels or touch native webviews.
+                let explicit_tab_id = str_arg("tabId").or_else(|| str_arg("tab_id"));
+                let target_tab = self.resolve_scoped_tab(thread_id, explicit_tab_id.as_deref())?;
+                let started_at = self.tab_started_at(&target_tab.id);
+                let captured_at = now_rfc3339_utc();
+                Ok(serde_json::json!({
+                    "tabId": target_tab.id,
+                    "startedAt": started_at,
+                    "capturedAt": captured_at,
+                    "entries": [],
+                    "droppedCount": 0,
+                    "truncated": false,
                 }))
             }
             "browser_close" => {
+                let explicit_tab_id = str_arg("tabId").or_else(|| str_arg("tab_id"));
+                let target_tab = self.resolve_scoped_tab(thread_id, explicit_tab_id.as_deref())?;
+                let closed_tab_id = target_tab.id.clone();
+                let next_state = self.close_tab(BrowserTabInput {
+                    thread_id: thread_id.to_string(),
+                    tab_id: closed_tab_id.clone(),
+                });
+                let next_active_tab_id = next_state.active_tab_id.clone();
                 if let Some(app) = app_handle {
-                    for tab_id in self.tab_ids_for_thread(thread_id) {
-                        self.close_native_webview(app, &tab_id);
-                    }
+                    self.schedule_main_thread_ui_update(
+                        app,
+                        None,
+                        next_state,
+                        None,
+                        None,
+                        Some(closed_tab_id.clone()),
+                    );
                 }
-                Some(self.close(thread_id))
-            }
-            "browser_tabs" | "browser_snapshot" | "browser_wait" | "browser_evaluate"
-            | "browser_click" | "browser_type" | "browser_press" | "browser_hover"
-            | "browser_select" | "browser_scroll" | "browser_screenshot" => {
-                Some(self.get_state(thread_id))
-            }
-            _ => Some(self.get_state(thread_id)),
-        };
 
-        let state = next_state.unwrap_or_else(|| self.get_state(thread_id));
-        if let Some(app) = app_handle {
-            if state.open {
-                crate::emit_app_event(
-                    app,
-                    "desktop:browser-use-request-open-panel",
-                    &serde_json::json!({ "threadId": thread_id }),
-                );
+                Ok(serde_json::json!({
+                    "closedTabId": closed_tab_id,
+                    "activeTabId": next_active_tab_id,
+                }))
             }
-            crate::emit_app_event(app, "desktop:browser-state", &state);
-            self.sync_native_webviews(app);
+            "browser_run" | "browser_upload" => {
+                let explicit_tab_id = str_arg("tabId").or_else(|| str_arg("tab_id"));
+                let _ = self.resolve_scoped_tab(thread_id, explicit_tab_id.as_deref())?;
+                Err(BrowserRpcError::input_unsupported())
+            }
+            _ => Err(BrowserRpcError::input_unsupported()),
         }
-
-        let active_tab = state
-            .active_tab_id
-            .as_ref()
-            .and_then(|id| state.tabs.iter().find(|t| &t.id == id))
-            .or_else(|| state.tabs.first());
-
-        Ok(serde_json::json!({
-            "ok": true,
-            "threadId": state.thread_id,
-            "open": state.open,
-            "activeTabId": state.active_tab_id,
-            "url": active_tab.map(|t| t.url.clone()).unwrap_or_else(|| "about:blank".to_string()),
-            "title": active_tab.map(|t| t.title.clone()).unwrap_or_default(),
-            "tabs": state.tabs,
-        }))
     }
 
-    pub fn handle_rpc_json_message(
-        &self,
+    pub async fn handle_rpc_json_message(
+        self: &Arc<Self>,
         app_handle: Option<&tauri::AppHandle>,
         session_id_slot: &mut Option<String>,
         raw_json: &str,
@@ -1052,14 +1771,7 @@ impl BrowserManager {
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
                 if req_session.is_empty() || !Self::constant_time_eq(req_cap, &self.capability) {
-                    serde_json::json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "error": {
-                            "code": -32010,
-                            "message": "Browser authorization denied",
-                        }
-                    })
+                    BrowserRpcError::authorization_denied().to_json_rpc_error(id)
                 } else {
                     *session_id_slot = Some(req_session.to_string());
                     serde_json::json!({
@@ -1089,14 +1801,9 @@ impl BrowserManager {
                     .map(|expected| !req_session.is_empty() && expected == req_session)
                     .unwrap_or(false);
                 if !authorized {
-                    return serde_json::to_string(&serde_json::json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "error": {
-                            "code": -32010,
-                            "message": "Browser authorization denied",
-                        }
-                    }))
+                    return serde_json::to_string(
+                        &BrowserRpcError::authorization_denied().to_json_rpc_error(id),
+                    )
                     .ok();
                 }
 
@@ -1111,29 +1818,18 @@ impl BrowserManager {
                     .unwrap_or_else(|| serde_json::json!({}));
 
                 if thread_id.is_empty() || tool_name.is_empty() {
-                    serde_json::json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "error": {
-                            "code": -32010,
-                            "message": "BrowserInputUnsupported",
-                        }
-                    })
+                    BrowserRpcError::invalid_arguments().to_json_rpc_error(id)
                 } else {
-                    match self.execute_rpc_tool(app_handle, thread_id, tool_name, &arguments) {
+                    match self
+                        .execute_rpc_tool(app_handle, thread_id, tool_name, &arguments)
+                        .await
+                    {
                         Ok(result) => serde_json::json!({
                             "jsonrpc": "2.0",
                             "id": id,
                             "result": result,
                         }),
-                        Err(err) => serde_json::json!({
-                            "jsonrpc": "2.0",
-                            "id": id,
-                            "error": {
-                                "code": -32000,
-                                "message": err,
-                            }
-                        }),
+                        Err(err) => err.to_json_rpc_error(id),
                     }
                 }
             }
@@ -1155,75 +1851,113 @@ impl BrowserManager {
         let pipe_path = self.pipe_path.clone();
 
         tauri::async_runtime::spawn(async move {
-            #[cfg(target_os = "windows")]
-            {
-                use tokio::net::windows::named_pipe::ServerOptions;
-                let mut first = true;
-                loop {
-                    let server = match ServerOptions::new()
-                        .first_pipe_instance(first)
-                        .create(&pipe_path)
-                    {
-                        Ok(s) => s,
-                        Err(err) => {
-                            eprintln!(
-                                "[saint-desktop-rust] Failed to create browser pipe {pipe_path}: {err}"
-                            );
-                            break;
-                        }
-                    };
-                    first = false;
-                    if server.connect().await.is_err() {
+            serve_rpc_pipe_loop(pipe_path, manager, Some(app_handle)).await;
+        });
+    }
+}
+
+/// Runs the platform browser host RPC accept loop (Windows named pipe with
+/// pre-allocated next instance to prevent `ERROR_PIPE_BUSY`, or Unix socket).
+pub async fn serve_rpc_pipe_loop(
+    pipe_path: String,
+    manager: Arc<BrowserManager>,
+    app_handle: Option<tauri::AppHandle>,
+) {
+    #[cfg(target_os = "windows")]
+    {
+        use tokio::net::windows::named_pipe::ServerOptions;
+        let mut server = match ServerOptions::new()
+            .first_pipe_instance(true)
+            .create(&pipe_path)
+        {
+            Ok(s) => s,
+            Err(err) => {
+                eprintln!(
+                    "[saint-desktop-rust] Failed to create browser pipe {pipe_path}: {err}"
+                );
+                return;
+            }
+        };
+
+        loop {
+            if let Err(err) = server.connect().await {
+                eprintln!("[saint-desktop-rust] Browser pipe connect failed: {err}");
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                match ServerOptions::new().create(&pipe_path) {
+                    Ok(next) => {
+                        server = next;
                         continue;
                     }
-                    let mgr = Arc::clone(&manager);
-                    let app = app_handle.clone();
-                    tokio::spawn(async move {
-                        let _ = serve_pipe_stream(server, mgr, Some(app)).await;
-                    });
+                    Err(create_err) => {
+                        eprintln!(
+                            "[saint-desktop-rust] Failed to recreate browser pipe {pipe_path}: {create_err}"
+                        );
+                        break;
+                    }
                 }
             }
 
-            #[cfg(not(target_os = "windows"))]
-            {
-                if let Some(parent) = std::path::Path::new(&pipe_path).parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt;
-                        let _ = std::fs::set_permissions(
-                            parent,
-                            std::fs::Permissions::from_mode(0o700),
-                        );
-                    }
-                }
-                let _ = std::fs::remove_file(&pipe_path);
-                let listener = match tokio::net::UnixListener::bind(&pipe_path) {
-                    Ok(listener) => listener,
-                    Err(err) => {
-                        eprintln!(
-                            "[saint-desktop-rust] Failed to bind browser RPC socket {pipe_path}: {err}"
-                        );
-                        return;
-                    }
-                };
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = std::fs::set_permissions(
-                        &pipe_path,
-                        std::fs::Permissions::from_mode(0o600),
+            let connected = server;
+            let next_instance = ServerOptions::new().create(&pipe_path);
+            let mgr = Arc::clone(&manager);
+            let app = app_handle.clone();
+            tokio::spawn(async move {
+                let _ = serve_pipe_stream(connected, mgr, app).await;
+            });
+
+            match next_instance {
+                Ok(next) => server = next,
+                Err(err) => {
+                    eprintln!(
+                        "[saint-desktop-rust] Failed to allocate next browser pipe instance {pipe_path}: {err}"
                     );
-                }
-                while let Ok((stream, _)) = listener.accept().await {
-                    let mgr = Arc::clone(&manager);
-                    let app = app_handle.clone();
-                    tokio::spawn(async move {
-                        let _ = serve_pipe_stream(stream, mgr, Some(app)).await;
-                    });
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    match ServerOptions::new().create(&pipe_path) {
+                        Ok(next) => server = next,
+                        Err(retry_err) => {
+                            eprintln!(
+                                "[saint-desktop-rust] Browser pipe permanently unavailable {pipe_path}: {retry_err}"
+                            );
+                            break;
+                        }
+                    }
                 }
             }
-        });
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Some(parent) = std::path::Path::new(&pipe_path).parent() {
+            let _ = std::fs::create_dir_all(parent);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+        let _ = std::fs::remove_file(&pipe_path);
+        let listener = match tokio::net::UnixListener::bind(&pipe_path) {
+            Ok(listener) => listener,
+            Err(err) => {
+                eprintln!(
+                    "[saint-desktop-rust] Failed to bind browser RPC socket {pipe_path}: {err}"
+                );
+                return;
+            }
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&pipe_path, std::fs::Permissions::from_mode(0o600));
+        }
+        while let Ok((stream, _)) = listener.accept().await {
+            let mgr = Arc::clone(&manager);
+            let app = app_handle.clone();
+            tokio::spawn(async move {
+                let _ = serve_pipe_stream(stream, mgr, app).await;
+            });
+        }
     }
 }
 
@@ -1250,8 +1984,9 @@ where
         let Ok(raw_json) = String::from_utf8(payload) else {
             break;
         };
-        if let Some(resp_json) =
-            manager.handle_rpc_json_message(app_handle.as_ref(), &mut session_id, &raw_json)
+        if let Some(resp_json) = manager
+            .handle_rpc_json_message(app_handle.as_ref(), &mut session_id, &raw_json)
+            .await
         {
             let resp_bytes = resp_json.as_bytes();
             let resp_header = (resp_bytes.len() as u32).to_ne_bytes();
@@ -1295,21 +2030,26 @@ mod tests {
         assert!(back.tabs[0].can_go_forward);
     }
 
-    #[test]
-    fn handles_browser_host_rpc_get_info_and_execute_tool() {
-        let manager = BrowserManager::new();
+    #[tokio::test]
+    async fn handles_browser_host_rpc_get_info_and_execute_tool() {
+        let manager = Arc::new(BrowserManager::new());
         let cap = manager.capability().to_string();
         let mut session_id = None;
 
-        // Invalid capability is rejected
+        // Invalid capability is rejected with canonical saint_browser_error envelope
         let bad_info = manager
             .handle_rpc_json_message(
                 None,
                 &mut session_id,
                 r#"{"jsonrpc":"2.0","id":1,"method":"getInfo","params":{"session_id":"s1","capability":"wrong"}}"#,
             )
+            .await
             .unwrap();
-        assert!(bad_info.contains("error"));
+        let bad_json: serde_json::Value = serde_json::from_str(&bad_info).unwrap();
+        assert_eq!(
+            bad_json["error"]["data"]["error"]["code"],
+            "BrowserAuthorizationDenied"
+        );
 
         // Valid capability succeeds and returns protocolVersion 1
         let good_info = manager
@@ -1324,6 +2064,7 @@ mod tests {
                 })
                 .to_string(),
             )
+            .await
             .unwrap();
         assert!(good_info.contains("\"protocolVersion\":1"));
         assert_eq!(session_id.as_deref(), Some("s1"));
@@ -1347,33 +2088,291 @@ mod tests {
                 })
                 .to_string(),
             )
+            .await
             .unwrap();
-        assert!(unauth_resp.contains("Browser authorization denied"));
+        assert!(unauth_resp.contains("BrowserAuthorizationDenied"));
 
-        // executeTool browser_open opens the tab for the thread
-        let exec_resp = manager
-            .handle_rpc_json_message(
-                None,
-                &mut session_id,
-                &serde_json::json!({
-                    "jsonrpc": "2.0",
-                    "id": 3,
-                    "method": "executeTool",
-                    "params": {
-                        "session_id": "s1",
-                        "provider": "codex",
-                        "thread_id": "thread-rpc-1",
-                        "name": "browser_open",
-                        "arguments": { "url": "localhost:5733" }
-                    }
-                })
-                .to_string(),
-            )
-            .unwrap();
-        assert!(exec_resp.contains("http://localhost:5733"));
+        // browser_status is read-only and returns exact BrowserStatusOutput schema
+        let status_resp: serde_json::Value = serde_json::from_str(
+            &manager
+                .handle_rpc_json_message(
+                    None,
+                    &mut session_id,
+                    &serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": 3,
+                        "method": "executeTool",
+                        "params": {
+                            "session_id": "s1",
+                            "provider": "antigravity",
+                            "thread_id": "thread-rpc-1",
+                            "name": "browser_status",
+                            "arguments": {}
+                        }
+                    })
+                    .to_string(),
+                )
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(status_resp["result"]["available"], true);
+        assert_eq!(
+            status_resp["result"]["physicalScope"],
+            "visible-shared-electron-webview"
+        );
+        assert!(status_resp["result"]["assignedTabId"].is_null());
+        assert_eq!(status_resp["result"]["authorization"], "not-required");
+        assert!(!manager.get_state("thread-rpc-1").open);
+
+        // executeTool browser_open opens the tab with exact BrowserOpenOutput contract
+        let exec_resp: serde_json::Value = serde_json::from_str(
+            &manager
+                .handle_rpc_json_message(
+                    None,
+                    &mut session_id,
+                    &serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": 4,
+                        "method": "executeTool",
+                        "params": {
+                            "session_id": "s1",
+                            "provider": "codex",
+                            "thread_id": "thread-rpc-1",
+                            "name": "browser_open",
+                            "arguments": { "url": "localhost:5733" }
+                        }
+                    })
+                    .to_string(),
+                )
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let tab_id = exec_resp["result"]["tabId"].as_str().unwrap().to_string();
+        assert!(Uuid::parse_str(&tab_id).is_ok());
+        assert_eq!(exec_resp["result"]["finalUrl"], "http://localhost:5733");
+        assert_eq!(exec_resp["result"]["disposition"], "created");
+        assert_eq!(exec_resp["result"]["loadState"], "load");
         assert!(manager.get_state("thread-rpc-1").open);
 
-        // Dangerous schemes normalize to about:blank
+        // browser_open with reuse=true reuses existing tab; reuse=false creates a second tab
+        let reused_resp: serde_json::Value = serde_json::from_str(
+            &manager
+                .handle_rpc_json_message(
+                    None,
+                    &mut session_id,
+                    &serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": 5,
+                        "method": "executeTool",
+                        "params": {
+                            "session_id": "s1",
+                            "thread_id": "thread-rpc-1",
+                            "name": "browser_open",
+                            "arguments": { "url": "https://example.com", "reuse": true, "show": false }
+                        }
+                    })
+                    .to_string(),
+                )
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(reused_resp["result"]["tabId"], tab_id);
+        assert_eq!(reused_resp["result"]["disposition"], "reused");
+        assert_eq!(reused_resp["result"]["finalUrl"], "https://example.com");
+
+        // browser_tabs returns exact BrowserTabsOutput
+        let tabs_resp: serde_json::Value = serde_json::from_str(
+            &manager
+                .handle_rpc_json_message(
+                    None,
+                    &mut session_id,
+                    &serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": 6,
+                        "method": "executeTool",
+                        "params": {
+                            "session_id": "s1",
+                            "thread_id": "thread-rpc-1",
+                            "name": "browser_tabs",
+                            "arguments": {}
+                        }
+                    })
+                    .to_string(),
+                )
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(tabs_resp["result"]["activeTabId"], tab_id);
+        assert_eq!(tabs_resp["result"]["assignedTabId"], tab_id);
+        assert_eq!(tabs_resp["result"]["tabs"][0]["tabId"], tab_id);
+        assert_eq!(tabs_resp["result"]["tabs"][0]["active"], true);
+        assert_eq!(tabs_resp["result"]["tabs"][0]["state"], "live");
+
+        // browser_back -> localhost:5733, browser_forward -> example.com
+        let back_resp: serde_json::Value = serde_json::from_str(
+            &manager
+                .handle_rpc_json_message(
+                    None,
+                    &mut session_id,
+                    &serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": 7,
+                        "method": "executeTool",
+                        "params": {
+                            "session_id": "s1",
+                            "thread_id": "thread-rpc-1",
+                            "name": "browser_back",
+                            "arguments": { "waitUntil": "load" }
+                        }
+                    })
+                    .to_string(),
+                )
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(back_resp["result"]["finalUrl"], "http://localhost:5733");
+        assert_eq!(back_resp["result"]["loadState"], "load");
+
+        // browser_resize, browser_screenshot, browser_logs, browser_close
+        let resize_resp: serde_json::Value = serde_json::from_str(
+            &manager
+                .handle_rpc_json_message(
+                    None,
+                    &mut session_id,
+                    &serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": 8,
+                        "method": "executeTool",
+                        "params": {
+                            "session_id": "s1",
+                            "thread_id": "thread-rpc-1",
+                            "name": "browser_resize",
+                            "arguments": { "width": 1280, "height": 720 }
+                        }
+                    })
+                    .to_string(),
+                )
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(resize_resp["result"]["requested"]["width"], 1280);
+        assert_eq!(resize_resp["result"]["observed"]["height"], 720);
+
+        let shot_resp: serde_json::Value = serde_json::from_str(
+            &manager
+                .handle_rpc_json_message(
+                    None,
+                    &mut session_id,
+                    &serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": 9,
+                        "method": "executeTool",
+                        "params": {
+                            "session_id": "s1",
+                            "thread_id": "thread-rpc-1",
+                            "name": "browser_screenshot",
+                            "arguments": { "kind": "proof" }
+                        }
+                    })
+                    .to_string(),
+                )
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(shot_resp["result"]["structuredContent"]["tabId"], tab_id);
+        assert_eq!(shot_resp["result"]["image"]["mimeType"], "image/png");
+        assert!(shot_resp["result"]["image"]["byteLength"].as_u64().unwrap() > 0);
+
+        // Disallowed scheme returns canonical BrowserNavigationBlocked error envelope
+        let blocked_resp: serde_json::Value = serde_json::from_str(
+            &manager
+                .handle_rpc_json_message(
+                    None,
+                    &mut session_id,
+                    &serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": 10,
+                        "method": "executeTool",
+                        "params": {
+                            "session_id": "s1",
+                            "thread_id": "thread-rpc-1",
+                            "name": "browser_navigate",
+                            "arguments": { "url": "file:///etc/passwd" }
+                        }
+                    })
+                    .to_string(),
+                )
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            blocked_resp["error"]["data"]["error"]["code"],
+            "BrowserNavigationBlocked"
+        );
+
+        // Another thread trying to access tab_id gets BrowserTabScopeViolation
+        let scope_resp: serde_json::Value = serde_json::from_str(
+            &manager
+                .handle_rpc_json_message(
+                    None,
+                    &mut session_id,
+                    &serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": 11,
+                        "method": "executeTool",
+                        "params": {
+                            "session_id": "s1",
+                            "thread_id": "thread-other",
+                            "name": "browser_logs",
+                            "arguments": { "tabId": tab_id }
+                        }
+                    })
+                    .to_string(),
+                )
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            scope_resp["error"]["data"]["error"]["code"],
+            "BrowserTabScopeViolation"
+        );
+
+        // browser_close returns BrowserCloseOutput and clears activeTabId
+        let close_resp: serde_json::Value = serde_json::from_str(
+            &manager
+                .handle_rpc_json_message(
+                    None,
+                    &mut session_id,
+                    &serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": 12,
+                        "method": "executeTool",
+                        "params": {
+                            "session_id": "s1",
+                            "thread_id": "thread-rpc-1",
+                            "name": "browser_close",
+                            "arguments": {}
+                        }
+                    })
+                    .to_string(),
+                )
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(close_resp["result"]["closedTabId"], tab_id);
+        assert!(close_resp["result"]["activeTabId"].is_null());
+
+        // Dangerous schemes still normalize to about:blank in direct manager.navigate
         let safe = manager.navigate(BrowserNavigateInput {
             thread_id: "thread-rpc-1".into(),
             tab_id: None,

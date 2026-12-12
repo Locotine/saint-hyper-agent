@@ -1,6 +1,11 @@
+import { spawn } from "node:child_process";
+import { access } from "node:fs/promises";
+import path from "node:path";
+
 import { describe, expect, it, vi } from "vitest";
 import { Effect } from "effect";
 
+import { makeBrowserAutomationHost } from "../browserAutomation/Layers/BrowserAutomationHost.ts";
 import type { BrowserAutomationHostShape } from "../browserAutomation/Services/BrowserAutomationHost.ts";
 import { makeAgentGatewayBrowserTools, normalizeGatewayBrowserArguments } from "./browserTools.ts";
 import type { ToolContext } from "./toolRuntime.ts";
@@ -464,5 +469,221 @@ describe("agent gateway browser tools", () => {
       error: { code: "BrowserInvalidArguments", phase: "input" },
     });
     expect(execute).not.toHaveBeenCalled();
+  });
+
+  it("validates every browser_* tool end-to-end against the live Rust BrowserManager pipe when built", async () => {
+    const repoRoot = path.resolve(import.meta.dirname, "../../../..");
+    const ext = process.platform === "win32" ? ".exe" : "";
+    const candidates = [
+      path.join(repoRoot, `apps/desktop-rust/target/release/examples/browser_host_bridge${ext}`),
+      path.join(repoRoot, `apps/desktop-rust/target/debug/examples/browser_host_bridge${ext}`),
+    ];
+    let binaryPath: string | null = null;
+    for (const candidate of candidates) {
+      try {
+        await access(candidate);
+        binaryPath = candidate;
+        break;
+      } catch {
+        // try next
+      }
+    }
+    if (!binaryPath) {
+      return;
+    }
+
+    const child = spawn(binaryPath, [], { stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
+    const handshake = await new Promise<{ pipePath: string; capability: string }>(
+      (resolve, reject) => {
+        let stdout = "";
+        let stderr = "";
+        const timer = setTimeout(() => {
+          child.kill();
+          reject(new Error(`Timed out starting Rust browser_host_bridge: ${stderr}`));
+        }, 10_000);
+        child.stdout.setEncoding("utf8");
+        child.stderr.setEncoding("utf8");
+        child.stderr.on("data", (chunk: string) => {
+          stderr += chunk;
+        });
+        child.stdout.on("data", (chunk: string) => {
+          stdout += chunk;
+          const nl = stdout.indexOf("\n");
+          if (nl >= 0) {
+            clearTimeout(timer);
+            resolve(
+              JSON.parse(stdout.slice(0, nl).trim()) as { pipePath: string; capability: string },
+            );
+          }
+        });
+      },
+    );
+
+    const host = makeBrowserAutomationHost({
+      SAINT_BROWSER_HOST_PIPE_PATH: handshake.pipePath,
+      SAINT_BROWSER_HOST_CAPABILITY: handshake.capability,
+    });
+    expect(host.available).toBe(true);
+    const saveProof = vi.fn(async () => "/tmp/live-rust-browser-proof.png");
+    const tools = makeAgentGatewayBrowserTools(host, { saveProof });
+    const toolByName = (name: string) => tools.find((tool) => tool.definition.name === name)!;
+
+    try {
+      // 1. Concurrent 10-way browser_status burst over real Windows Named Pipe / Unix socket
+      const burst = await Promise.all(
+        Array.from({ length: 10 }, (_, idx) =>
+          Effect.runPromise(
+            toolByName("browser_status").handler({}, { ...context, jsonRpcRequestId: idx + 1 }),
+          ),
+        ),
+      );
+      for (const res of burst) {
+        expect(res.isError).not.toBe(true);
+        expect(res.structuredContent).toEqual({
+          available: true,
+          physicalScope: "visible-shared-electron-webview",
+          assignedTabId: null,
+          authorization: "not-required",
+        });
+      }
+
+      // 2. browser_tabs (empty)
+      const emptyTabs = await Effect.runPromise(toolByName("browser_tabs").handler({}, context));
+      expect(emptyTabs.isError).not.toBe(true);
+      expect(emptyTabs.structuredContent).toEqual({
+        tabs: [],
+        activeTabId: null,
+        assignedTabId: null,
+      });
+
+      // 3. browser_open creates tab, then reuses it when reuse=true
+      const opened = await Effect.runPromise(
+        toolByName("browser_open").handler({ url: "http://localhost:5921" }, context),
+      );
+      expect(opened.isError).not.toBe(true);
+      expect(opened.structuredContent).toMatchObject({
+        finalUrl: "http://localhost:5921",
+        disposition: "created",
+        loadState: "load",
+        redirects: [],
+      });
+      const tabId = (opened.structuredContent as { tabId: string }).tabId;
+
+      const reused = await Effect.runPromise(
+        toolByName("browser_open").handler({ show: false, reuse: true }, context),
+      );
+      expect(reused.isError).not.toBe(true);
+      expect(reused.structuredContent).toMatchObject({
+        tabId,
+        disposition: "reused",
+        finalUrl: "http://localhost:5921",
+      });
+
+      // 4. browser_navigate -> browser_back -> browser_forward -> browser_reload
+      const nav = await Effect.runPromise(
+        toolByName("browser_navigate").handler({ url: "https://example.com" }, context),
+      );
+      expect(nav.isError).not.toBe(true);
+      expect(nav.structuredContent).toMatchObject({
+        tabId,
+        finalUrl: "https://example.com",
+      });
+
+      const back = await Effect.runPromise(toolByName("browser_back").handler({}, context));
+      expect(back.isError).not.toBe(true);
+      expect(back.structuredContent).toMatchObject({
+        tabId,
+        finalUrl: "http://localhost:5921",
+      });
+
+      const fwd = await Effect.runPromise(toolByName("browser_forward").handler({}, context));
+      expect(fwd.isError).not.toBe(true);
+      expect(fwd.structuredContent).toMatchObject({
+        tabId,
+        finalUrl: "https://example.com",
+      });
+
+      const reloaded = await Effect.runPromise(toolByName("browser_reload").handler({}, context));
+      expect(reloaded.isError).not.toBe(true);
+      expect(reloaded.structuredContent).toMatchObject({
+        tabId,
+        finalUrl: "https://example.com",
+      });
+
+      // 5. browser_resize, browser_screenshot (proof), browser_logs
+      const resized = await Effect.runPromise(
+        toolByName("browser_resize").handler({ width: 1280, height: 720 }, context),
+      );
+      expect(resized.isError).not.toBe(true);
+      expect(resized.structuredContent).toEqual({
+        tabId,
+        requested: { width: 1280, height: 720 },
+        observed: { width: 1280, height: 720, deviceScaleFactor: 1 },
+      });
+
+      const shot = await Effect.runPromise(
+        toolByName("browser_screenshot").handler({ kind: "proof" }, context),
+      );
+      expect(shot.isError).not.toBe(true);
+      expect(shot.structuredContent).toMatchObject({
+        tabId,
+        url: "https://example.com",
+        mode: "viewport",
+        clipped: false,
+        artifactPath: "/tmp/live-rust-browser-proof.png",
+        image: { mimeType: "image/png" },
+      });
+      expect(shot.content[1]).toMatchObject({ type: "image", mimeType: "image/png" });
+
+      const logs = await Effect.runPromise(toolByName("browser_logs").handler({}, context));
+      expect(logs.isError).not.toBe(true);
+      expect(logs.structuredContent).toMatchObject({
+        tabId,
+        entries: [],
+        droppedCount: 0,
+        truncated: false,
+      });
+
+      // 6. Cross-thread scope violation & disallowed file: URL & unsupported browser_run
+      const crossThread = await Effect.runPromise(
+        toolByName("browser_logs").handler(
+          { tabId },
+          { ...context, callerThreadId: "thread-other" },
+        ),
+      );
+      expect(crossThread.isError).toBe(true);
+      expect(
+        JSON.parse(crossThread.content[0]?.type === "text" ? crossThread.content[0].text : "null"),
+      ).toMatchObject({ error: { code: "BrowserTabScopeViolation" } });
+
+      const blocked = await Effect.runPromise(
+        toolByName("browser_navigate").handler({ url: "file:///etc/passwd" }, context),
+      );
+      expect(blocked.isError).toBe(true);
+      expect(
+        JSON.parse(blocked.content[0]?.type === "text" ? blocked.content[0].text : "null"),
+      ).toMatchObject({ error: { code: "BrowserNavigationBlocked" } });
+
+      const runUnsupported = await Effect.runPromise(
+        toolByName("browser_run").handler({ code: "return 1" }, context),
+      );
+      expect(runUnsupported.isError).toBe(true);
+      expect(
+        JSON.parse(
+          runUnsupported.content[0]?.type === "text" ? runUnsupported.content[0].text : "null",
+        ),
+      ).toMatchObject({ error: { code: "BrowserInputUnsupported" } });
+
+      // 7. browser_close
+      const closed = await Effect.runPromise(toolByName("browser_close").handler({}, context));
+      expect(closed.isError).not.toBe(true);
+      expect(closed.structuredContent).toEqual({
+        closedTabId: tabId,
+        activeTabId: null,
+      });
+    } finally {
+      child.stdin.end();
+      child.kill();
+    }
   });
 });
