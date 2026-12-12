@@ -13,7 +13,16 @@ import type {
 } from "@saint/contracts";
 import { formatAnchor } from "./hashline.ts";
 
-export type FastToolsLanguage = "typescript" | "tsx" | "javascript" | "jsx" | "rust" | "python" | "json" | "jsonc" | "toml";
+export type FastToolsLanguage =
+  | "typescript"
+  | "tsx"
+  | "javascript"
+  | "jsx"
+  | "rust"
+  | "python"
+  | "json"
+  | "jsonc"
+  | "toml";
 
 export function detectFastToolsLanguage(filePath: string): FastToolsLanguage | null {
   const ext = path.extname(filePath).toLowerCase();
@@ -87,8 +96,7 @@ function extractTsOutline(
   const imports: string[] = [];
   const symbols: FastToolsOutlineSymbol[] = [];
 
-  const lineOf = (pos: number): number =>
-    sourceFile.getLineAndCharacterOfPosition(pos).line + 1;
+  const lineOf = (pos: number): number => sourceFile.getLineAndCharacterOfPosition(pos).line + 1;
 
   const pushSymbol = (kind: string, name: string, node: ts.Node) => {
     const startPos = node.getStart(sourceFile);

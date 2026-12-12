@@ -31,7 +31,10 @@ function percentile(sorted: readonly number[], p: number): number {
   return Number(sorted[idx]!.toFixed(2));
 }
 
-async function benchOp(iterations: number, fn: () => Promise<unknown>): Promise<{
+async function benchOp(
+  iterations: number,
+  fn: () => Promise<unknown>,
+): Promise<{
   readonly p50Ms: number;
   readonly p95Ms: number;
   readonly minMs: number;

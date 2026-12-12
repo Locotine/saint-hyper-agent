@@ -45,13 +45,29 @@ export function xxh32(bytes: Uint8Array, seed = 0): number {
     let v4 = (seed - PRIME32_1) >>> 0;
 
     while (index <= limit) {
-      v1 = Math.imul(rotl32((v1 + Math.imul(readU32LE(bytes, index), PRIME32_2)) >>> 0, 13), PRIME32_1) >>> 0;
+      v1 =
+        Math.imul(
+          rotl32((v1 + Math.imul(readU32LE(bytes, index), PRIME32_2)) >>> 0, 13),
+          PRIME32_1,
+        ) >>> 0;
       index += 4;
-      v2 = Math.imul(rotl32((v2 + Math.imul(readU32LE(bytes, index), PRIME32_2)) >>> 0, 13), PRIME32_1) >>> 0;
+      v2 =
+        Math.imul(
+          rotl32((v2 + Math.imul(readU32LE(bytes, index), PRIME32_2)) >>> 0, 13),
+          PRIME32_1,
+        ) >>> 0;
       index += 4;
-      v3 = Math.imul(rotl32((v3 + Math.imul(readU32LE(bytes, index), PRIME32_2)) >>> 0, 13), PRIME32_1) >>> 0;
+      v3 =
+        Math.imul(
+          rotl32((v3 + Math.imul(readU32LE(bytes, index), PRIME32_2)) >>> 0, 13),
+          PRIME32_1,
+        ) >>> 0;
       index += 4;
-      v4 = Math.imul(rotl32((v4 + Math.imul(readU32LE(bytes, index), PRIME32_2)) >>> 0, 13), PRIME32_1) >>> 0;
+      v4 =
+        Math.imul(
+          rotl32((v4 + Math.imul(readU32LE(bytes, index), PRIME32_2)) >>> 0, 13),
+          PRIME32_1,
+        ) >>> 0;
       index += 4;
     }
 
@@ -155,8 +171,7 @@ export function splitFileText(raw: string): SplitFileText {
   }
   const crlfIndex = body.indexOf("\r\n");
   const lfIndex = body.indexOf("\n");
-  const eol: "\r\n" | "\n" =
-    crlfIndex >= 0 && (lfIndex < 0 || crlfIndex < lfIndex) ? "\r\n" : "\n";
+  const eol: "\r\n" | "\n" = crlfIndex >= 0 && (lfIndex < 0 || crlfIndex < lfIndex) ? "\r\n" : "\n";
   const trailingNewline = body.endsWith("\n");
   const trimmed = trailingNewline
     ? body.endsWith("\r\n")

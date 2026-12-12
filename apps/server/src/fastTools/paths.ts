@@ -29,7 +29,11 @@ export function normalizeFastWorkspacePath(raw: string): string {
     trimmed.includes("\0") ||
     path.posix.isAbsolute(trimmed) ||
     isWindowsAbsolutePath(trimmed) ||
-    trimmed.split("/").some((segment) => segment === "" || segment === "." || segment === ".." || segment === ".git")
+    trimmed
+      .split("/")
+      .some(
+        (segment) => segment === "" || segment === "." || segment === ".." || segment === ".git",
+      )
   ) {
     throw new FastToolsError(
       "escapes_workspace",

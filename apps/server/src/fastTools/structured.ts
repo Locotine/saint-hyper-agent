@@ -223,10 +223,16 @@ class JsoncParser {
           break;
         }
         if (!this.allowComments && this.text[this.pos] === "}") {
-          throw new FastToolsError("parse_error", `Trailing comma not allowed in strict JSON at offset ${this.pos}.`);
+          throw new FastToolsError(
+            "parse_error",
+            `Trailing comma not allowed in strict JSON at offset ${this.pos}.`,
+          );
         }
       } else if (this.text[this.pos] !== "}") {
-        throw new FastToolsError("parse_error", `Expected "," or "}" in object at offset ${this.pos}.`);
+        throw new FastToolsError(
+          "parse_error",
+          `Expected "," or "}" in object at offset ${this.pos}.`,
+        );
       }
     }
     if (this.text[this.pos] !== "}") {
@@ -254,10 +260,16 @@ class JsoncParser {
           break;
         }
         if (!this.allowComments && this.text[this.pos] === "]") {
-          throw new FastToolsError("parse_error", `Trailing comma not allowed in strict JSON at offset ${this.pos}.`);
+          throw new FastToolsError(
+            "parse_error",
+            `Trailing comma not allowed in strict JSON at offset ${this.pos}.`,
+          );
         }
       } else if (this.text[this.pos] !== "]") {
-        throw new FastToolsError("parse_error", `Expected "," or "]" in array at offset ${this.pos}.`);
+        throw new FastToolsError(
+          "parse_error",
+          `Expected "," or "]" in array at offset ${this.pos}.`,
+        );
       }
     }
     if (this.text[this.pos] !== "]") {
@@ -474,9 +486,7 @@ function applySingleJsoncOp(
         if (existingTrailingComma >= 0) {
           const insertPos = existingTrailingComma + 1;
           const nextText =
-            text.slice(0, insertPos) +
-            `${eol}${childIndent}${entryText},` +
-            text.slice(insertPos);
+            text.slice(0, insertPos) + `${eol}${childIndent}${entryText},` + text.slice(insertPos);
           return {
             text: nextText,
             change: { pointer: op.pointer, op: "set", newValue: op.value },
@@ -685,7 +695,10 @@ function parseTomlKeyPath(raw: string): string[] {
   return parts;
 }
 
-function readByPointer(root: unknown, tokens: readonly string[]): { found: boolean; value: unknown } {
+function readByPointer(
+  root: unknown,
+  tokens: readonly string[],
+): { found: boolean; value: unknown } {
   let cursor: unknown = root;
   for (const token of tokens) {
     if (Array.isArray(cursor)) {
@@ -840,7 +853,11 @@ function applySingleTomlOp(
       const existing = splitTomlAssignmentLine(lines[matchingLineIndex]!)!;
       lines[matchingLineIndex] = `${existing.keyPart} = ${formattedValue}${existing.commentPart}`;
     } else if (sectionLastLineIndex >= 0) {
-      lines.splice(sectionLastLineIndex + 1, 0, `${formatTomlKeySegment(targetLeaf)} = ${formattedValue}`);
+      lines.splice(
+        sectionLastLineIndex + 1,
+        0,
+        `${formatTomlKeySegment(targetLeaf)} = ${formattedValue}`,
+      );
     } else if (targetSection.length === 0) {
       let insertAt = lines.findIndex((line) => line.trim().startsWith("["));
       if (insertAt < 0) insertAt = lines.length;
