@@ -22,6 +22,30 @@ import type { WhatsNewEntry } from "./logic";
 
 export const WHATS_NEW_ENTRIES: readonly WhatsNewEntry[] = [
   {
+    version: "1.5.0",
+    date: "Dec 12",
+    features: [
+      {
+        id: "fast-harness-native-rust-tools",
+        title: "Saint Fast Harness with native Rust in-place code tools",
+        description:
+          "Coding agents now read, search, batch-edit, create files, patch JSONC/TOML while preserving comments, and condense test logs through a native Rust engine compiled straight into Saint Desktop — cutting redundant tool calls, context bloat, and wall-clock turnaround across every provider.",
+      },
+      {
+        id: "auto-reasoning-effort-routing",
+        title: "Automatic `Auto` reasoning effort routing",
+        description:
+          "Select `Auto` in the composer effort slider (or cycle with Shift+Tab) for Codex, Claude, and Antigravity models to breeze through quick edits at low effort and automatically escalate reasoning depth on complex multi-file tasks.",
+      },
+      {
+        id: "tauri-browser-host-rpc-and-webview2-capture",
+        title: "Reliable integrated browser tools & Windows WebView2 screenshots",
+        description:
+          "Fixed `BrowserTimeout` and `BrowserMalformedResponse` errors in Saint's integrated browser tools by dispatching WebView updates safely on the main thread, aligning all `browser_*` responses with strict tool contracts, hardening Windows named-pipe concurrency, and capturing real WebView2 PNG screenshots on Windows.",
+      },
+    ],
+  },
+  {
     version: "1.4.3",
     date: "Dec 11",
     features: [

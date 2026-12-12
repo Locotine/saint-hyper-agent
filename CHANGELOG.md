@@ -1,5 +1,29 @@
 # Changelog
 
+## 1.5.0 — 2026-12-12
+
+**Saint Fast Harness with native Rust `fast_tools_host` in-place code tools, automatic `Auto` reasoning effort routing across Codex, Claude, and Antigravity, integrated Tauri browser host RPC & Windows WebView2 screenshot fixes, and Windows cross-platform runtime reliability improvements.**
+
+### Added
+
+- **Saint Fast Harness & native Rust `fast_tools_host` loopback engine (`apps/desktop-rust/src/fast_tools/*`, `apps/desktop-rust/src/fast_tools_host.rs`, `apps/server/src/fastTools/*`, `apps/server/src/agentGateway/fastFileTools.ts`, `packages/contracts/src/fastTools.ts`)**: introduces sub-millisecond, zero-AI in-place workspace tools compiled directly into `saint-desktop` (with bit-for-bit TS fallback):
+  - `saint_repo_map` (PageRank-ranked repository symbol map),
+  - `saint_code_read` (hashline-anchored line/outline/symbol reader with automatic ETag `[Unchanged]` delta re-reads and fuzzy path suggestions),
+  - `saint_code_search` (ripgrep-style workspace search with 240-char long-line window clipping),
+  - `saint_patch_lines` & `saint_patch_symbol` (multi-hunk atomic hashline/symbol patchers with optimistic ETag locking, fresh `±5`-line stale anchor windows, EOL/BOM preservation, and instant syntax checks),
+  - `saint_write_file` (atomic file creator/updater with `createOnly` / `expectedEtag` guards),
+  - `saint_replace_in_files` (atomic multi-file search-and-replace with `dryRun`, `maxFiles`, `expectedMatches`, and rollback),
+  - `saint_patch_json` (comment-preserving JSONC & TOML RFC 6901 pointer patcher),
+  - `saint_batch` (parallel reads + serialized writes in one round-trip),
+  - `saint_run_check` (condensed Vitest/Cargo/TypeScript/Biome/Oxlint/node-test failure logs with Ledger handles).
+- **Automatic `Auto` effort routing & compact context discipline (`apps/server/src/orchestration/effortRouter.ts`, `apps/server/src/agentGateway/toolDisclosure.ts`, `apps/server/src/agentGateway/contextPressure.ts`, `apps/server/src/agentGateway/harnessPolicy.ts`, `apps/web/src/components/chat/composerTraits.ts`, `composerProviderRegistry.tsx`, `codexReasoningEffort.ts`)**: adds selectable `Auto` reasoning effort (including `Shift+Tab` cycling and speed-first routing on Antigravity) that routes trivial prompts to fast/low effort and escalates complex architectural tasks automatically; trims per-turn prompt bloat via grouped tool disclosure (`saint_tools` / `saint_tool_call`), universal `workspaceWrite` guidance across all providers, and high-context-pressure `saint_fork_continue` hints.
+- **Pre-push Fast Harness & CI parity verification gate (`scripts/verify-fast-harness.ts`, `.claude/skills/verify/SKILL.md`, `package.json`)**: adds `bun run verify:fast-harness` (`--full`, `--skip-browser`, `--sidecar`) covering Ubuntu-LF `oxfmt` parity on Windows, static/lint/typecheck gates, `Cargo.lock` sync, Rust unit tests, live TS↔Rust bit-for-bit parity, live Rust browser pipe contract tests, 12-task benchmark parity, and Chromium effort/composer CI suites.
+
+### Fixed
+
+- **Integrated Tauri browser MCP tools failing with `BrowserTimeout` and `BrowserMalformedResponse` (`apps/desktop-rust/src/browser.rs`, `apps/desktop-rust/src/lib.rs`, `apps/server/src/browserAutomation/browserHostRpcClient.ts`)**: dispatched all Tauri WebView/UI mutations from browser RPCs onto Tauri's main thread (`app.run_on_main_thread`), kept read-only tools (`browser_status`, `browser_tabs`, `browser_logs`) strictly read-only without webview side effects, pre-allocated the next Windows named-pipe instance immediately after `connect().await` (plus bounded client `EBUSY`/`EAGAIN` retry), aligned every `browser_*` RPC response and error envelope (`saint_browser_error`) with `@saint/contracts`, and wired real Windows WebView2 PNG capture via `ICoreWebView2::CapturePreview`.
+- **Windows cross-platform runtime & test suite reliability (`packages/shared/src/windowsProcess.ts`, `executable.ts`, `apps/desktop-rust/src/remote_ssh.rs`, `apps/server/src/*`)**: resolved Windows path/process/quoting edge cases across provider adapters, Remote SSH helpers, and server test fixtures.
+
 ## 1.4.3 — 2026-12-11
 
 **Fixed an immediate desktop startup crash when LAN / Tailscale relay auto-resume was previously enabled.**
