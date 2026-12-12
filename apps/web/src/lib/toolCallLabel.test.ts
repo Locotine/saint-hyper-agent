@@ -134,6 +134,44 @@ describe("deriveSaintMcpToolTitle", () => {
     );
   });
 
+  it("recognizes Antigravity instance-suffixed mcp_saint_<hex>_* and Code Mode tools", () => {
+    expect(
+      deriveSaintMcpToolTitle({
+        toolName: "mcp_saint_35d65b71_saint_batch",
+        status: "completed",
+      }),
+    ).toBe("Saint ran batched file operations");
+    expect(
+      deriveSaintMcpToolTitle({
+        title: "Run MCP Saint 35d65b71 Saint Batch",
+        status: "completed",
+      }),
+    ).toBe("Saint ran batched file operations");
+    expect(
+      deriveSaintMcpToolTitle({
+        title: "Run MCP Saint 46e2acbb Saint Code Read ds.css",
+        status: "completed",
+      }),
+    ).toBe("Saint read code");
+    expect(
+      deriveSaintMcpToolTitle({
+        toolName: "mcp_saint_35d65b71_saint_api_search",
+        status: "running",
+      }),
+    ).toBe("Saint is searching API signatures");
+    expect(
+      deriveSaintMcpToolTitle({
+        toolName: "mcp_saint_35d65b71_saint_api_execute",
+        status: "completed",
+      }),
+    ).toBe("Saint ran an API script");
+    expect(
+      isSaintBrowserToolCall({
+        toolName: "mcp_saint_35d65b71_browser_navigate",
+      }),
+    ).toBe(true);
+  });
+
   it("ignores tools from other MCP servers", () => {
     expect(
       deriveSaintMcpToolTitle({

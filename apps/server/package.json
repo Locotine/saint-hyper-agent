@@ -1,6 +1,6 @@
 {
   "name": "@saint/cli",
-  "version": "1.5.1",
+  "version": "1.5.2",
   "license": "Apache-2.0",
   "author": "Locotine",
   "repository": {
@@ -35,6 +35,7 @@
     "@earendil-works/pi-coding-agent": "^0.87.1",
     "@effect/platform-node": "catalog:",
     "@effect/sql-sqlite-bun": "catalog:",
+    "@jitl/quickjs-singlefile-cjs-release-sync": "^0.32.0",
     "@modelcontextprotocol/sdk": "1.29.0",
     "@opencode-ai/sdk": "1.18.31",
     "@opencode/client": "2.0.25",
@@ -43,6 +44,7 @@
     "effect": "catalog:",
     "node-pty": "^1.1.0",
     "open": "^10.1.0",
+    "quickjs-emscripten-core": "^0.32.0",
     "smol-toml": "^1.7.0",
     "typescript": "catalog:",
     "ws": "^8.21.0",

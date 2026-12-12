@@ -3,7 +3,13 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 
-import { CENTRAL_ICON_DIRECTORIES, pruneProductionIcons } from "./production-assets";
+import {
+  CENTRAL_ICON_DIRECTORIES,
+  collectRequiredCentralIconNames,
+  pruneProductionIcons,
+} from "./production-assets";
+import { CENTRAL_ICON_SVG_PAYLOADS } from "../src/lib/centralIconsManifest.generated";
+import { getCentralIconMaskUrl, getCentralIconUrl } from "../src/lib/central-icons";
 
 const roots: string[] = [];
 afterEach(async () => {
@@ -62,6 +68,46 @@ describe("production icon pruning", () => {
     await pruneProductionIcons(f.publicDir, f.dist, [f.source]);
     for (const dir of CENTRAL_ICON_DIRECTORIES) {
       expect(await fs.readdir(path.join(f.dist, dir))).toHaveLength(4);
+    }
+  });
+
+  it("embeds synchronous data:image/svg+xml masks for every referenced Central icon in the repository", async () => {
+    const webRoot = path.resolve(import.meta.dirname, "..");
+    const manifestPath = path.join(webRoot, "src/lib/centralIconsManifest.generated.ts");
+    const required = await collectRequiredCentralIconNames(
+      [
+        path.join(webRoot, "src"),
+        path.resolve(webRoot, "../../packages/contracts/src"),
+        path.resolve(webRoot, "../../packages/shared/src"),
+      ],
+      new Set([manifestPath]),
+    );
+
+    for (const [variant, directory] of [
+      ["reversed", "central-icons-reversed"],
+      ["fill", "central-icons-fill"],
+    ] as const) {
+      const publicFiles = await fs.readdir(path.join(webRoot, "public", directory));
+      const available = publicFiles
+        .filter((f) => f.endsWith(".svg"))
+        .map((f) => path.basename(f, ".svg"));
+      const missing = available.filter(
+        (name) => required.has(name) && !(name in CENTRAL_ICON_SVG_PAYLOADS[variant]),
+      );
+      expect(missing).toEqual([]);
+    }
+
+    for (const icon of [
+      "hammer",
+      "building-blocks",
+      "difference-modified",
+      "commits",
+      "globe",
+      "arrows-hide",
+    ]) {
+      expect(getCentralIconUrl(icon)).toBe(`/central-icons-reversed/${icon}.svg`);
+      const maskUri = getCentralIconMaskUrl(icon);
+      expect(maskUri?.startsWith("data:image/svg+xml;charset=utf-8,%3Csvg")).toBe(true);
     }
   });
 });

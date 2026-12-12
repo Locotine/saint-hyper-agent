@@ -41,11 +41,20 @@ function centralIconPrunePlugin(): Plugin {
       order: "pre",
       sequential: true,
       async handler() {
-        await pruneProductionIcons(path.join(resolvedRoot, "public"), resolvedOutDir, [
-          path.join(resolvedRoot, "src"),
-          path.resolve(resolvedRoot, "../../packages/contracts/src"),
-          path.resolve(resolvedRoot, "../../packages/shared/src"),
-        ]);
+        const generatedManifest = path.resolve(
+          resolvedRoot,
+          "src/lib/centralIconsManifest.generated.ts",
+        );
+        await pruneProductionIcons(
+          path.join(resolvedRoot, "public"),
+          resolvedOutDir,
+          [
+            path.join(resolvedRoot, "src"),
+            path.resolve(resolvedRoot, "../../packages/contracts/src"),
+            path.resolve(resolvedRoot, "../../packages/shared/src"),
+          ],
+          new Set([generatedManifest]),
+        );
         // MSW is used by the dev-served browser tests, never the production app.
         await Promise.all(
           ["", ".gz", ".br"].map((suffix) =>

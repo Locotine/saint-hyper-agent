@@ -1,16 +1,23 @@
 // FILE: central-icons.tsx
-// Purpose: Resolve and render Central icon SVGs shipped as static web assets.
+// Purpose: Resolve and render Central icon SVGs synchronously via in-memory
+//          `data:image/svg+xml` CSS masks so icons never flicker or disappear
+//          on Windows WebView2 (`WebResourceRequested` / Blink cache drops).
 // Layer: web UI utility
-// Exports: CentralIcon, getCentralIconUrl, createCentralIconElement, createCentralIconComponent
-// Depends on: Vite public asset serving and app className merging utilities.
+// Exports: CentralIcon, getCentralIconUrl, getCentralIconMaskUrl,
+//          createCentralIconElement, createCentralIconComponent
+// Depends on: centralIconsManifest.generated.ts and app className utilities.
 
 import { forwardRef, type CSSProperties, type HTMLAttributes, type ReactElement } from "react";
+import {
+  CENTRAL_ICON_STANDARD_SVG_CLOSE,
+  CENTRAL_ICON_STANDARD_SVG_OPEN,
+  CENTRAL_ICON_SVG_PAYLOADS,
+} from "./centralIconsManifest.generated";
 import { cn } from "./utils";
 
-// Central icons ship in two visual sets served as static assets: the default
-// "reversed" outline set and a solid "fill" set. The variant only selects the
-// source folder — rendering (CSS mask + bg-current) is identical for both, so a
-// fill asset paints as a solid glyph and an outline asset as a stroked one.
+// Central icons ship in two visual sets: the default "reversed" outline set
+// and a solid "fill" set. Rendering (CSS mask + bg-current) is identical for
+// both, so a fill asset paints as a solid glyph and an outline asset as stroked.
 const CENTRAL_ICON_BASE_PATHS = {
   reversed: "/central-icons-reversed",
   fill: "/central-icons-fill",
@@ -20,17 +27,15 @@ const DEFAULT_CENTRAL_ICON_VARIANT: CentralIconVariant = "reversed";
 const SVG_SUFFIX = ".svg";
 const CENTRAL_ICON_NAME_PATTERN = /^[a-z0-9][a-z0-9-]*$/;
 
+const DATA_URI_CACHE = new Map<string, string>();
+
 export type CentralIconProps = Omit<HTMLAttributes<HTMLSpanElement>, "children"> & {
   name: string;
   label?: string | undefined;
   variant?: CentralIconVariant | undefined;
 };
 
-// Builds a public asset URL from the icon basename without allowing path traversal.
-export function getCentralIconUrl(
-  name: string,
-  variant: CentralIconVariant = DEFAULT_CENTRAL_ICON_VARIANT,
-): string | null {
+function normalizeCentralIconName(name: string): string | null {
   // Defensive: a non-string name (stale HMR module state, or a dynamic call site handing
   // through bad data) must degrade to "no icon" with a loud diagnostic instead of taking
   // down the whole tree with `name.endsWith is not a function`.
@@ -39,12 +44,50 @@ export function getCentralIconUrl(
     return null;
   }
   const normalizedName = name.endsWith(SVG_SUFFIX) ? name.slice(0, -SVG_SUFFIX.length) : name;
+  return CENTRAL_ICON_NAME_PATTERN.test(normalizedName) ? normalizedName : null;
+}
 
-  if (!CENTRAL_ICON_NAME_PATTERN.test(normalizedName)) {
+// Builds the canonical public asset URL from the icon basename without allowing path traversal.
+export function getCentralIconUrl(
+  name: string,
+  variant: CentralIconVariant = DEFAULT_CENTRAL_ICON_VARIANT,
+): string | null {
+  const normalizedName = normalizeCentralIconName(name);
+  if (!normalizedName) {
     return null;
   }
-
   return `${CENTRAL_ICON_BASE_PATHS[variant]}/${encodeURIComponent(normalizedName)}${SVG_SUFFIX}`;
+}
+
+/**
+ * Resolves a synchronous `data:image/svg+xml` URI from the embedded manifest so
+ * CSS `mask-image` paints in 0ms with zero network / WebView2 custom-scheme
+ * round-trips. Falls back to the static asset URL only if an unlisted custom
+ * icon name is requested during development.
+ */
+export function getCentralIconMaskUrl(
+  name: string,
+  variant: CentralIconVariant = DEFAULT_CENTRAL_ICON_VARIANT,
+): string | null {
+  const normalizedName = normalizeCentralIconName(name);
+  if (!normalizedName) {
+    return null;
+  }
+  const cacheKey = `${variant}:${normalizedName}`;
+  const cached = DATA_URI_CACHE.get(cacheKey);
+  if (cached !== undefined) {
+    return cached;
+  }
+  const payload = CENTRAL_ICON_SVG_PAYLOADS[variant]?.[normalizedName];
+  if (!payload) {
+    return `${CENTRAL_ICON_BASE_PATHS[variant]}/${encodeURIComponent(normalizedName)}${SVG_SUFFIX}`;
+  }
+  const fullSvg = payload.startsWith("<svg")
+    ? payload
+    : `${CENTRAL_ICON_STANDARD_SVG_OPEN}${payload}${CENTRAL_ICON_STANDARD_SVG_CLOSE}`;
+  const dataUri = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(fullSvg)}`;
+  DATA_URI_CACHE.set(cacheKey, dataUri);
+  return dataUri;
 }
 
 // Shared base classes so the React component and the imperative DOM helper stay
@@ -77,7 +120,7 @@ export function extendButtonIconChildSelectors(className: string): string {
 
   result = result.replace(
     /\[&_svg\]:([a-z0-9\-/[\].]+)/g,
-    (match, util) => `[&_svg,&_[data-slot=${CENTRAL_ICON_SLOT}]]:${util}`,
+    (_match, util) => `[&_svg,&_[data-slot=${CENTRAL_ICON_SLOT}]]:${util}`,
   );
 
   return result;
@@ -87,13 +130,14 @@ export const CentralIcon = forwardRef<HTMLSpanElement, CentralIconProps>(functio
   { name, label, variant, className, style, ...props },
   ref,
 ) {
-  const iconUrl = getCentralIconUrl(name, variant);
+  const assetUrl = getCentralIconUrl(name, variant);
+  const maskUrl = getCentralIconMaskUrl(name, variant);
 
-  if (!iconUrl) {
+  if (!assetUrl || !maskUrl) {
     return null;
   }
 
-  const maskValue = centralIconMaskValue(iconUrl);
+  const maskValue = centralIconMaskValue(maskUrl);
   const maskStyle = {
     WebkitMask: maskValue,
     mask: maskValue,
@@ -108,6 +152,7 @@ export const CentralIcon = forwardRef<HTMLSpanElement, CentralIconProps>(functio
       aria-label={label}
       aria-hidden={label ? undefined : true}
       data-slot={CENTRAL_ICON_SLOT}
+      data-icon-src={assetUrl}
       className={cn(CENTRAL_ICON_BASE_CLASS, className)}
       style={maskStyle}
     />
@@ -136,16 +181,18 @@ export function createCentralIconElement(
   className?: string,
   variant?: CentralIconVariant,
 ): HTMLSpanElement | null {
-  const iconUrl = getCentralIconUrl(name, variant);
-  if (!iconUrl) {
+  const assetUrl = getCentralIconUrl(name, variant);
+  const maskUrl = getCentralIconMaskUrl(name, variant);
+  if (!assetUrl || !maskUrl) {
     return null;
   }
 
   const span = document.createElement("span");
   span.setAttribute("aria-hidden", "true");
   span.dataset.slot = CENTRAL_ICON_SLOT;
+  span.dataset.iconSrc = assetUrl;
   span.className = cn(CENTRAL_ICON_BASE_CLASS, className);
-  const maskValue = centralIconMaskValue(iconUrl);
+  const maskValue = centralIconMaskValue(maskUrl);
   span.style.setProperty("-webkit-mask", maskValue);
   span.style.setProperty("mask", maskValue);
   return span;

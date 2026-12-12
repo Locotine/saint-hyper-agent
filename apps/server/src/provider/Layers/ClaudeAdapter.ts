@@ -1656,8 +1656,8 @@ export const buildEmbeddedClaudeSystemPromptAppend = (
       enableComputerControl,
       workspaceWrite,
       automationAuthoring: "tool-descriptions",
-      // Claude's harness defers MCP schemas itself; the gateway lists every tool.
-      toolDisclosure: "all",
+      // Grouped disclosure + Code Mode avoids dumping 70+ raw tool schemas on turn 1.
+      toolDisclosure: "grouped",
     }),
   ].join("\n");
 

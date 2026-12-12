@@ -22,6 +22,30 @@ import type { WhatsNewEntry } from "./logic";
 
 export const WHATS_NEW_ENTRIES: readonly WhatsNewEntry[] = [
   {
+    version: "1.5.2",
+    date: "Dec 12",
+    features: [
+      {
+        id: "saint-code-mode-programmatic-mcp-gateway",
+        title: "Saint Code Mode: typed TypeScript API execution for tools & connectors",
+        description:
+          "Agents can now search compact TypeScript signatures with `saint_api_search` and run multi-step loops, parallel queries, filtering, and cross-system joins in one turn inside an isolated QuickJS WASM sandbox with `saint_api_execute` — cutting MCP schema and intermediate JSON token overhead by over 90% while unlocking MCP Connectors and MCP Hub across every provider, including Antigravity, Pi, and Devin.",
+      },
+      {
+        id: "live-nested-subagents-antigravity-claude",
+        title: "Live subagent & nested subagent cards for Antigravity and Claude",
+        description:
+          "Delegated subagents and multi-level nested subagent trees now stream live status, active tools, and expandable transcripts directly in the chat timeline across Antigravity ACP and Claude Agent sessions.",
+      },
+      {
+        id: "windows-instant-central-icons-and-mcp-labels",
+        title: "Instant zero-flicker UI icons on Windows & cleaner Saint tool rows",
+        description:
+          "Embedded Central UI icons as synchronous in-memory SVG data masks so dock actions (`Review`, `Source control`) and tool-group rows (`Used N tools`) never blank out on Windows WebView2, alongside branded Saint logos and readable titles for Fast Harness and Code Mode tool calls.",
+      },
+    ],
+  },
+  {
     version: "1.5.1",
     date: "Dec 12",
     features: [

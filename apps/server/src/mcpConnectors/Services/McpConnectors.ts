@@ -47,6 +47,8 @@ export interface McpConnectorsShape {
     connectorId: string,
     request: McpConnectorForwardRequest,
   ) => Effect.Effect<McpConnectorProxyResult>;
+  /** Subscribe to connector or MCP Hub registration updates. */
+  readonly onChange?: (listener: () => void) => () => void;
 }
 
 export class McpConnectors extends ServiceMap.Service<McpConnectors, McpConnectorsShape>()(

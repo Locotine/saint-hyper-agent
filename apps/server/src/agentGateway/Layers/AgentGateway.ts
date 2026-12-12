@@ -149,6 +149,8 @@ import { TodoService } from "../../todo/Services/TodoService.ts";
 import { isServerBetaFeatureEnabled } from "../../betaFeatureGate.ts";
 import { pruneProjectedArchivedManagedWorktrees } from "../../managedWorktrees.ts";
 import { resolveThreadWorkspaceCwd } from "../../checkpointing/Utils.ts";
+import { McpConnectors } from "../../mcpConnectors/Services/McpConnectors.ts";
+import { makeMcpConnectorCodeModeBridge } from "../../mcpConnectors/codeModeBridge.ts";
 
 const providerInstanceAvailability = (
   instance: ReturnType<typeof deriveProviderInstances>[number],
@@ -213,6 +215,11 @@ export const makeAgentGateway = Effect.gen(function* () {
   const sapBus = Option.getOrUndefined(yield* Effect.serviceOption(SapBus));
   const forkContinue = Option.getOrUndefined(yield* Effect.serviceOption(ForkContinue));
   const ledger = Option.getOrUndefined(yield* Effect.serviceOption(Ledger));
+  const mcpConnectors = Option.getOrUndefined(yield* Effect.serviceOption(McpConnectors));
+  const connectorBridge = mcpConnectors
+    ? makeMcpConnectorCodeModeBridge({ connectors: mcpConnectors })
+    : undefined;
+  mcpConnectors?.onChange?.(() => connectorBridge?.invalidate());
   const git = yield* GitCore;
   const gitManager = yield* GitManager;
   const providerDiscovery = yield* ProviderDiscoveryService;
@@ -1814,12 +1821,11 @@ export const makeAgentGateway = Effect.gen(function* () {
     ...(isServerGroupsEnabled() ? [...projectAgentTools, ...(hubGateway?.tools ?? [])] : []),
   ];
 
-  // Only what a session is likely to use is listed; the rest is reached through
-  // saint_tools + saint_tool_call. Claude's harness already defers MCP schemas
-  // behind its own tool search, so Claude sessions keep the full list.
+  // Only what a session is likely to use immediately is listed; the rest is
+  // reached programmatically via saint_api_search + saint_api_execute (or single
+  // dispatch via saint_tools + saint_tool_call) across every provider.
   const hiddenToolGroups = (context: Pick<ToolContext, "callerProvider" | "callerThreadId">) =>
     Effect.gen(function* () {
-      if (context.callerProvider === "claudeAgent") return new Set<SaintToolGroup>();
       const hidden = new Set<SaintToolGroup>(SAINT_TOOL_GROUPS);
       const threadId = ThreadId.makeUnsafe(context.callerThreadId);
       if (flowService) {
@@ -1872,6 +1878,10 @@ export const makeAgentGateway = Effect.gen(function* () {
       computerControlCapability: COMPUTER_CONTROL_CAPABILITY,
       instructions: AGENT_GATEWAY_INSTRUCTIONS,
       requireThreadShell,
+      codeMode: {
+        ledger,
+        connectorBridge,
+      },
     }),
   } satisfies AgentGatewayShape;
 });

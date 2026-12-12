@@ -86,11 +86,12 @@ export function makeAgentGatewayConnectorRegistry(input: {
 }) {
   let registrations: ReadonlyArray<AgentGatewayConnectorRegistration> = [];
   const grants = new Map<string, ReadonlySet<string>>();
+  const codeModeGrants = new Map<string, ReadonlyArray<AgentGatewayConnectorRegistration>>();
   return {
     set: (next: ReadonlyArray<AgentGatewayConnectorRegistration>) => {
       registrations = [...next];
     },
-    /** The connectors a new bearer receives; Pi, Devin, and Antigravity get none. */
+    /** The direct HTTP proxy connectors a new bearer receives; Pi, Devin, and Antigravity get none. */
     grant: (
       token: string,
       provider: ProviderKind,
@@ -101,10 +102,21 @@ export function makeAgentGatewayConnectorRegistry(input: {
       }
       return granted;
     },
+    /** Session-pinned Code Mode connectors granted to every Saint-gateway provider session. */
+    grantCodeMode: (token: string): ReadonlyArray<AgentGatewayConnectorRegistration> => {
+      const snapshot = [...registrations];
+      if (snapshot.length > 0) {
+        codeModeGrants.set(token, snapshot);
+      }
+      return snapshot;
+    },
+    listCodeMode: (token: string): ReadonlyArray<AgentGatewayConnectorRegistration> =>
+      input.sessionIsActive(token) ? (codeModeGrants.get(token) ?? []) : [],
     canUse: (token: string, connectorId: string): boolean =>
       input.sessionIsActive(token) && (grants.get(token)?.has(connectorId) ?? false),
     revokeSession: (token: string) => {
       grants.delete(token);
+      codeModeGrants.delete(token);
     },
   };
 }
@@ -220,14 +232,16 @@ export const makeAgentGatewayCredentials = Effect.gen(function* () {
       : {}),
     connectionForThread: (threadId, provider, options) => {
       const bearerToken = issueSessionToken(threadId, provider, options);
+      connectors.grantCodeMode(bearerToken);
       const granted = connectors.grant(bearerToken, provider).map((registration) => ({
         name: registration.name,
         url: agentGatewayConnectorUrl(endpoint.url, registration.connectorId),
       }));
+      const exposeDirect = options?.connectorDelivery === "direct";
       return {
         url: endpoint.url,
         bearerToken,
-        ...(granted.length > 0 ? { connectors: granted } : {}),
+        ...(exposeDirect && granted.length > 0 ? { connectors: granted } : {}),
       };
     },
     stdioProxy: {
@@ -236,6 +250,7 @@ export const makeAgentGatewayCredentials = Effect.gen(function* () {
     },
     setConnectorServers: connectors.set,
     canUseConnector: connectors.canUse,
+    listCodeModeConnectors: connectors.listCodeMode,
   } satisfies AgentGatewayCredentialsShape;
 });
 

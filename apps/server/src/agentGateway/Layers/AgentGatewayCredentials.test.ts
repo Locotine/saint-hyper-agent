@@ -98,6 +98,21 @@ describe("makeAgentGatewayConnectorRegistry", () => {
     expect(registry.canUse("pi", "mcp_conn_1")).toBe(false);
   });
 
+  it("grants session-pinned Code Mode connectors to every provider including Pi and Antigravity", () => {
+    const live = new Set(["pi-tok", "agy-tok"]);
+    const registry = makeAgentGatewayConnectorRegistry({ sessionIsActive: (t) => live.has(t) });
+    registry.set([supabase]);
+    expect(registry.grantCodeMode("pi-tok")).toEqual([supabase]);
+    registry.set([supabase, linear]);
+    expect(registry.grantCodeMode("agy-tok")).toEqual([supabase, linear]);
+
+    expect(registry.listCodeMode("pi-tok")).toEqual([supabase]);
+    expect(registry.listCodeMode("agy-tok")).toEqual([supabase, linear]);
+
+    registry.revokeSession("pi-tok");
+    expect(registry.listCodeMode("pi-tok")).toEqual([]);
+  });
+
   it("refuses revoked and inactive bearers", () => {
     const live = new Set(["a", "b"]);
     const registry = makeAgentGatewayConnectorRegistry({ sessionIsActive: (t) => live.has(t) });

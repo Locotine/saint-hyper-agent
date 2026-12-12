@@ -6,6 +6,10 @@ import type { AgentGatewayShape } from "./Services/AgentGateway.ts";
 import type { AgentGatewayCredentialsShape } from "./Services/AgentGatewayCredentials.ts";
 import type { AgentGatewayCapability } from "./Services/AgentGatewaySessionRegistry.ts";
 import { CurrentClientScope } from "../clientScope.ts";
+import type { LedgerShape } from "../ledger/Services/Ledger.ts";
+import type { McpConnectorCodeModeBridge } from "../mcpConnectors/codeModeBridge.ts";
+import { makeCodeModeTools } from "./codeMode/codeModeTools.ts";
+import { SAINT_API_EXECUTE_TOOL, SAINT_API_SEARCH_TOOL } from "./codeMode/sdkCatalog.ts";
 import { extractBearerToken } from "./bearerToken.ts";
 import {
   buildMcpInitializeResult,
@@ -200,6 +204,16 @@ export function makeAgentGatewayMcpTransport(input: {
     readonly toolName: string;
     readonly context: Omit<ToolContext, "jsonRpcRequestId">;
   }) => Effect.Effect<string | null>;
+  /**
+   * Enables Saint Code Mode (`saint_api_search` + `saint_api_execute`) over the
+   * caller's permitted gateway catalog and session-pinned MCP connectors.
+   */
+  readonly codeMode?:
+    | {
+        readonly ledger?: LedgerShape | undefined;
+        readonly connectorBridge?: McpConnectorCodeModeBridge | undefined;
+      }
+    | undefined;
 }): AgentGatewayShape["handleMcpPost"] {
   const toolsByName = new Map(input.tools.map((tool) => [tool.definition.name, tool]));
   // The catalog is immutable after construction, so the sanitized `tools/list`
@@ -260,6 +274,128 @@ export function makeAgentGatewayMcpTransport(input: {
         }),
     });
   };
+  const executeCatalogTool = (
+    tool: ToolEntry,
+    toolName: string,
+    args: Record<string, unknown>,
+    context: Omit<ToolContext, "jsonRpcRequestId">,
+    requestId: JsonRpcId,
+  ): Effect.Effect<ReturnType<typeof mcpToolResultError>> =>
+    Effect.gen(function* () {
+      const readCallerAuthorityError = () =>
+        context.assertCallerTurnActive().pipe(
+          Effect.match({
+            onFailure: (error) => error,
+            onSuccess: () => null,
+          }),
+        );
+      // Turn-active first: an inactive turn reports the authority error
+      // and never fires the denial hook, even for a tool whose capability
+      // the caller also lacks.
+      if (tool.requiresActiveTurn) {
+        const authorityError = yield* readCallerAuthorityError();
+        if (authorityError !== null) {
+          return gatewayToolErrorResult(authorityError);
+        }
+      }
+      const requiredCapability = tool.requiredCapability;
+      if (!context.callerCapabilities.has(requiredCapability)) {
+        if (input.onCapabilityDenied) {
+          yield* input.onCapabilityDenied({
+            toolName,
+            requiredCapability,
+            callerThreadId: context.callerThreadId,
+            callerTurnId: context.callerTurnId,
+          });
+        }
+        return gatewayToolErrorResult(
+          new GatewayToolError(
+            "capability_denied",
+            `This provider session is not authorized for ${requiredCapability}.`,
+            { requiredCapability },
+          ),
+        );
+      }
+      if (input.authorizeToolCall) {
+        const verdict = yield* input.authorizeToolCall({
+          toolName,
+          callerThreadId: context.callerThreadId,
+        });
+        if (!verdict.allowed) {
+          return gatewayToolErrorResult(
+            new GatewayToolError("capability_denied", verdict.reason, { policy: "aegis" }),
+          );
+        }
+      }
+      const invocationContext: ToolContext = {
+        ...context,
+        jsonRpcRequestId: requestId,
+      };
+      return yield* Effect.suspend(() => tool.handler(args, invocationContext)).pipe(
+        Effect.catchDefect((defect) => Effect.succeed(mcpToolResultError(errorText(defect)))),
+      );
+    });
+
+  const codeModeRuntime = input.codeMode
+    ? (() => {
+        const connectorBridge = input.codeMode.connectorBridge;
+        const tools = makeCodeModeTools<ToolContext>({
+          resolveSaintTools: (ctx) =>
+            Effect.succeed(
+              permittedTools(ctx).map((tool) => ({
+                definition: servedDefinition(tool),
+                invoke: (innerArgs, innerCtx) =>
+                  executeCatalogTool(
+                    tool,
+                    tool.definition.name,
+                    innerArgs,
+                    innerCtx,
+                    innerCtx.jsonRpcRequestId,
+                  ),
+              })),
+            ),
+          ...(connectorBridge
+            ? {
+                resolveConnectors: (ctx) => connectorBridge.loadCatalog(ctx.callerConnectors ?? []),
+                invokeConnectorTool: ({ entry, args: connectorArgs }) =>
+                  entry.connectorId && entry.serverName
+                    ? connectorBridge.callTool({
+                        connectorId: entry.connectorId,
+                        serverName: entry.serverName,
+                        toolName: entry.mcpToolName,
+                        args: connectorArgs,
+                      })
+                    : Effect.fail(new Error("Missing connector registration metadata.")),
+              }
+            : {}),
+          canMutateConnectors: (ctx) => ctx.callerCapabilities.has("workspace:write"),
+          assertActiveForConnectorMutation: (ctx) =>
+            ctx
+              .assertCallerTurnActive()
+              .pipe(Effect.mapError((err) => new Error(`${err.code}: ${err.message}`))),
+          ledger: input.codeMode.ledger,
+          createdByForContext: (ctx) => `thread:${ctx.callerThreadId}`,
+          requireToolSummary: true,
+        });
+        return {
+          tools,
+          servedSearchDefinition: {
+            ...tools.searchDefinition,
+            inputSchema: sanitizeToolInputSchema(tools.searchDefinition.inputSchema) as Record<
+              string,
+              unknown
+            >,
+          },
+          servedExecuteDefinition: {
+            ...tools.executeDefinition,
+            inputSchema: sanitizeToolInputSchema(tools.executeDefinition.inputSchema) as Record<
+              string,
+              unknown
+            >,
+          },
+        };
+      })()
+    : null;
   const handleRequest = (
     request: JsonRpcRequest,
     context: Omit<ToolContext, "jsonRpcRequestId">,
@@ -291,6 +427,9 @@ export function makeAgentGatewayMcpTransport(input: {
               ...(listed.length < permitted.length
                 ? [SAINT_TOOLS_INDEX_DEFINITION, SAINT_TOOL_DISPATCH_DEFINITION]
                 : []),
+              ...(codeModeRuntime && context.callerCapabilities.has("thread:read")
+                ? [codeModeRuntime.servedSearchDefinition, codeModeRuntime.servedExecuteDefinition]
+                : []),
             ],
           });
         }
@@ -298,6 +437,67 @@ export function makeAgentGatewayMcpTransport(input: {
           const toolName = request.params.name;
           if (typeof toolName !== "string") {
             return jsonRpcError(request.id, JSON_RPC_INVALID_PARAMS, "Missing tool name.");
+          }
+          if (
+            codeModeRuntime &&
+            (toolName === SAINT_API_SEARCH_TOOL || toolName === SAINT_API_EXECUTE_TOOL)
+          ) {
+            if (!context.callerCapabilities.has("thread:read")) {
+              if (input.onCapabilityDenied) {
+                yield* input.onCapabilityDenied({
+                  toolName,
+                  requiredCapability: "thread:read",
+                  callerThreadId: context.callerThreadId,
+                  callerTurnId: context.callerTurnId,
+                });
+              }
+              return jsonRpcResult(
+                request.id,
+                gatewayToolErrorResult(
+                  new GatewayToolError(
+                    "capability_denied",
+                    "This provider session is not authorized for thread:read.",
+                    { requiredCapability: "thread:read" },
+                  ),
+                ),
+              );
+            }
+            if (input.authorizeToolCall) {
+              const verdict = yield* input.authorizeToolCall({
+                toolName,
+                callerThreadId: context.callerThreadId,
+              });
+              if (!verdict.allowed) {
+                return jsonRpcResult(
+                  request.id,
+                  gatewayToolErrorResult(
+                    new GatewayToolError("capability_denied", verdict.reason, { policy: "aegis" }),
+                  ),
+                );
+              }
+            }
+            const rawArgs = asRecord(request.params.arguments) ?? {};
+            const codeModeHandler =
+              toolName === SAINT_API_SEARCH_TOOL
+                ? codeModeRuntime.tools.handleSearch
+                : codeModeRuntime.tools.handleExecute;
+            const cmResult = yield* Effect.suspend(() =>
+              codeModeHandler(rawArgs, { ...context, jsonRpcRequestId: request.id }),
+            ).pipe(
+              Effect.catchDefect((defect) => Effect.succeed(mcpToolResultError(errorText(defect)))),
+            );
+            if (!cmResult.isError && input.resolveContextPressureHint) {
+              const hint = yield* input
+                .resolveContextPressureHint({ toolName, context })
+                .pipe(Effect.catch(() => Effect.succeed(null)));
+              if (hint) {
+                return jsonRpcResult(request.id, {
+                  ...cmResult,
+                  content: [...cmResult.content, { type: "text", text: hint }],
+                });
+              }
+            }
+            return jsonRpcResult(request.id, cmResult);
           }
           if (toolName === SAINT_TOOLS_INDEX_TOOL) {
             return jsonRpcResult(
@@ -387,48 +587,7 @@ export function makeAgentGatewayMcpTransport(input: {
           }
           const rawArgs = request.params.arguments;
           const args = asRecord(rawArgs) ?? {};
-          // Turn-active first: an inactive turn reports the authority error
-          // and never fires the denial hook, even for a tool whose capability
-          // the caller also lacks.
-          if (tool.requiresActiveTurn) {
-            const authorityError = yield* readCallerAuthorityError();
-            if (authorityError !== null) {
-              return jsonRpcResult(request.id, gatewayToolErrorResult(authorityError));
-            }
-          }
-          const requiredCapability = tool.requiredCapability;
-          if (!context.callerCapabilities.has(requiredCapability)) {
-            if (input.onCapabilityDenied) {
-              yield* input.onCapabilityDenied({
-                toolName,
-                requiredCapability,
-                callerThreadId: context.callerThreadId,
-                callerTurnId: context.callerTurnId,
-              });
-            }
-            return capabilityDeniedResult(requiredCapability);
-          }
-          if (input.authorizeToolCall) {
-            const verdict = yield* input.authorizeToolCall({
-              toolName,
-              callerThreadId: context.callerThreadId,
-            });
-            if (!verdict.allowed) {
-              return jsonRpcResult(
-                request.id,
-                gatewayToolErrorResult(
-                  new GatewayToolError("capability_denied", verdict.reason, { policy: "aegis" }),
-                ),
-              );
-            }
-          }
-          const invocationContext: ToolContext = {
-            ...context,
-            jsonRpcRequestId: request.id,
-          };
-          const result = yield* Effect.suspend(() => tool.handler(args, invocationContext)).pipe(
-            Effect.catchDefect((defect) => Effect.succeed(mcpToolResultError(errorText(defect)))),
-          );
+          const result = yield* executeCatalogTool(tool, toolName, args, context, request.id);
           if (
             !result.isError &&
             toolName !== "saint_fork_continue" &&
@@ -569,6 +728,7 @@ export function makeAgentGatewayMcpTransport(input: {
         callerCapabilities: callerSession.capabilities,
         callerTurnId: callerWriteAuthority?.turnId ?? null,
         assertCallerTurnActive,
+        callerConnectors: input.credentials.listCodeModeConnectors?.(token) ?? [],
       };
 
       const rawMessages = Array.isArray(requestInput.body)

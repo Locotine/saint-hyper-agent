@@ -23,4 +23,16 @@ const patches = parsePatchFiles(
   "diff --git a/smoke.txt b/smoke.txt\n--- a/smoke.txt\n+++ b/smoke.txt\n@@ -1 +1 @@\n-before\n+after\n",
 );
 assert.equal(patches[0]?.files[0]?.name, "smoke.txt");
+
+const { loadQuickJsSinglefileModule } = await import("./agentGateway/codeMode/quickjsSandbox.ts");
+const quickJs = await loadQuickJsSinglefileModule();
+const quickJsRuntime = quickJs.newRuntime();
+const quickJsContext = quickJsRuntime.newContext();
+const quickJsEval = quickJsContext.evalCode("21 * 2");
+if ("value" in quickJsEval && quickJsEval.value) {
+  assert.equal(quickJsContext.dump(quickJsEval.value), 42);
+  quickJsEval.value.dispose();
+}
+quickJsContext.dispose();
+quickJsRuntime.dispose();
 console.log("Packaged runtime dependency smoke passed.");

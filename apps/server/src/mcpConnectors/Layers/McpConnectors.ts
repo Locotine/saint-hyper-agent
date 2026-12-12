@@ -51,11 +51,14 @@ export const makeMcpConnectors = (options: { readonly enabled?: boolean } = {}) 
 
     // MCP Hub servers ride on the connector route: agents see them as `<name>_hub` connectors.
     let connectorRegistrations: ReadonlyArray<AgentGatewayConnectorRegistration> = [];
-    const publishAll = () =>
+    const changeListeners = new Set<() => void>();
+    const publishAll = () => {
       credentials.setConnectorServers?.([
         ...connectorRegistrations,
         ...sharedMcpHub.registrations(),
       ]);
+      for (const listener of changeListeners) listener();
+    };
     sharedMcpHub.onChange(publishAll);
     const runtime = new McpConnectorRuntime({
       load: () =>
@@ -134,6 +137,12 @@ export const makeMcpConnectors = (options: { readonly enabled?: boolean } = {}) 
             ),
           ),
         ),
+      onChange: (listener) => {
+        changeListeners.add(listener);
+        return () => {
+          changeListeners.delete(listener);
+        };
+      },
     } satisfies McpConnectorsShape;
   });
 

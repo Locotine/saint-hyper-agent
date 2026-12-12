@@ -72,6 +72,9 @@ import {
   terminalExternalMcpSessionStateForRun,
   waitForExternalMcpTaskState,
 } from "../waitForTask.ts";
+import { Ledger } from "../../ledger/Services/Ledger.ts";
+import { makeCodeModeTools } from "../../agentGateway/codeMode/codeModeTools.ts";
+import { SAINT_API_EXECUTE_TOOL } from "../../agentGateway/codeMode/sdkCatalog.ts";
 import { ExternalMcpRepository } from "../Services/ExternalMcpRepository.ts";
 import {
   ExternalMcpError,
@@ -182,6 +185,8 @@ export const makeExternalMcpGateway = Effect.gen(function* () {
   const git = yield* GitCore;
   const serverConfig = yield* ServerConfig;
   const operationRepository = yield* AgentGatewayOperationRepository;
+  const ledger = Option.getOrUndefined(yield* Effect.serviceOption(Ledger));
+  const codeModeCreatedTasksByAudit = new WeakMap<ExternalToolContext, string[]>();
 
   yield* recoverInterruptedAgentGatewayOperations({
     operationRepository: {
@@ -716,13 +721,59 @@ export const makeExternalMcpGateway = Effect.gen(function* () {
       }).pipe(Effect.catch((error) => Effect.succeed(externalErrorResult(error)))),
   };
 
-  const tools: ReadonlyArray<ExternalTool> = [
+  const baseTools: ReadonlyArray<ExternalTool> = [
     overviewTool,
     capabilitiesTool,
     projectsTool,
     createTaskTool,
     waitTaskTool,
     readTaskTool,
+  ];
+  const externalCodeMode = makeCodeModeTools<ExternalToolContext>({
+    resolveSaintTools: (ctx) =>
+      Effect.succeed(
+        filterExternalMcpTools(baseTools, ctx.client.capabilities).map((entry) => ({
+          definition: entry.definition,
+          invoke: (innerArgs, innerCtx) =>
+            Effect.gen(function* () {
+              yield* innerCtx.assertActive();
+              return yield* Effect.suspend(() => entry.handler(innerArgs, innerCtx)).pipe(
+                Effect.catchDefect((defect) =>
+                  Effect.succeed(mcpToolResultError(errorText(defect))),
+                ),
+              );
+            }).pipe(Effect.catch((error) => Effect.succeed(externalErrorResult(error)))),
+        })),
+      ),
+    onInnerSaintCallFinished: ({ toolName: innerName, result: innerResult, context: innerCtx }) =>
+      Effect.sync(() => {
+        if (innerName === "saint_create_task" && !innerResult.isError) {
+          const ids = createdThreadIds(innerResult);
+          if (ids.length > 0) {
+            const bucket = codeModeCreatedTasksByAudit.get(innerCtx) ?? [];
+            bucket.push(...ids);
+            codeModeCreatedTasksByAudit.set(innerCtx, bucket);
+          }
+        }
+      }),
+    ledger,
+    createdByForContext: (ctx) => `external:${ctx.principal.integrationId}`,
+    requireToolSummary: false,
+  });
+  const externalApiSearchTool: ExternalTool = {
+    requiredCapability: "projects:read",
+    definition: externalCodeMode.searchDefinition,
+    handler: externalCodeMode.handleSearch,
+  };
+  const externalApiExecuteTool: ExternalTool = {
+    requiredCapability: "projects:read",
+    definition: externalCodeMode.executeDefinition,
+    handler: externalCodeMode.handleExecute,
+  };
+  const tools: ReadonlyArray<ExternalTool> = [
+    ...baseTools,
+    externalApiSearchTool,
+    externalApiExecuteTool,
   ];
   const toolsByName = new Map(tools.map((tool) => [tool.definition.name, tool]));
 
@@ -833,7 +884,12 @@ export const makeExternalMcpGateway = Effect.gen(function* () {
       yield* auditCompletion.complete({
         auditId,
         outcome: result.isError ? "error" : "success",
-        createdTaskIds: toolName === "saint_create_task" ? createdThreadIds(result) : [],
+        createdTaskIds:
+          toolName === "saint_create_task"
+            ? createdThreadIds(result)
+            : toolName === SAINT_API_EXECUTE_TOOL
+              ? [...new Set(codeModeCreatedTasksByAudit.get(context) ?? [])]
+              : [],
         ...(result.isError ? { detail: "Tool call returned an MCP error." } : {}),
       });
       return jsonRpcResult(request.id, result);

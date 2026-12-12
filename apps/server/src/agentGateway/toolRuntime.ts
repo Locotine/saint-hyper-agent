@@ -3,6 +3,7 @@ import type { Effect } from "effect";
 
 import type { AgentGatewayTargetError } from "./targetResolver.ts";
 import type { AgentGatewayCapability } from "./Services/AgentGatewaySessionRegistry.ts";
+import type { AgentGatewayConnectorRegistration } from "./Services/AgentGatewayCredentials.ts";
 import {
   mcpToolResultJson,
   type JsonRpcId,
@@ -56,6 +57,7 @@ export interface ToolContext {
   readonly callerTurnId: string | null;
   readonly assertCallerTurnActive: () => Effect.Effect<void, GatewayToolError>;
   readonly jsonRpcRequestId: JsonRpcId;
+  readonly callerConnectors?: ReadonlyArray<AgentGatewayConnectorRegistration>;
 }
 
 export type ToolHandler = (

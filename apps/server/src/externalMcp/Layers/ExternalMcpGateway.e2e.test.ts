@@ -490,6 +490,8 @@ describe("external MCP gateway stdio flow", () => {
           "saint_create_task",
           "saint_wait_for_task",
           "saint_read_task",
+          "saint_api_search",
+          "saint_api_execute",
         ]);
         const readTaskProperties = listedTools.find((tool) => tool.name === "saint_read_task")
           ?.inputSchema.properties;
@@ -810,6 +812,49 @@ describe("external MCP gateway stdio flow", () => {
         expect(JSON.stringify(successfulDespiteAuditFailure.body)).toContain(PROJECT_ID);
         expect(JSON.stringify(successfulDespiteAuditFailure.body)).not.toContain('"isError":true');
         yield* sql`DROP TRIGGER reject_external_mcp_gateway_audit_finish`;
+
+        const externalSearch = yield* gateway.handlePost({
+          authorizationHeader: "Bearer syn_mcp_v1_e2e-client-generated-secret",
+          body: {
+            jsonrpc: "2.0",
+            id: "external-code-mode-search",
+            method: "tools/call",
+            params: { name: "saint_api_search", arguments: { query: "allowed projects" } },
+          },
+        });
+        expect(externalSearch.status).toBe(200);
+        expect(JSON.stringify(externalSearch.body)).toContain(
+          "api.saint.threads.listAllowedProjects",
+        );
+
+        const externalExecute = yield* gateway.handlePost({
+          authorizationHeader: "Bearer syn_mcp_v1_e2e-client-generated-secret",
+          body: {
+            jsonrpc: "2.0",
+            id: "external-code-mode-execute",
+            method: "tools/call",
+            params: {
+              name: "saint_api_execute",
+              arguments: {
+                code: `
+                  const [overview, allowed] = await Promise.all([
+                    api.saint.threads.overview(),
+                    api.saint.threads.listAllowedProjects(),
+                  ]);
+                  return {
+                    integrationName: overview.integration?.name ?? null,
+                    projectIds: allowed.projects.map((p: any) => p.projectId),
+                  };
+                `,
+              },
+            },
+          },
+        });
+        expect(externalExecute.status).toBe(200);
+        const execJson = JSON.stringify(externalExecute.body);
+        expect(execJson).not.toContain('"isError":true');
+        expect(execJson).toContain(PROJECT_ID);
+        expect(execJson).toContain('\\"rpcCalls\\":2');
       }).pipe(Effect.provide(testLayer)),
     );
   });

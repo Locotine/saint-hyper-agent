@@ -454,6 +454,101 @@ const SAINT_MCP_TOOL_PRESENTATIONS = {
     completed: "Saint stopped an automation",
     failed: "Saint couldn't stop an automation",
   },
+  saint_api_search: {
+    running: "Saint is searching API signatures",
+    completed: "Saint searched API signatures",
+    failed: "Saint couldn't search API signatures",
+  },
+  saint_api_execute: {
+    running: "Saint is running an API script",
+    completed: "Saint ran an API script",
+    failed: "Saint couldn't run an API script",
+  },
+  saint_tools: {
+    running: "Saint is checking tool schemas",
+    completed: "Saint checked tool schemas",
+    failed: "Saint couldn't check tool schemas",
+  },
+  saint_tool_call: {
+    running: "Saint is running a tool",
+    completed: "Saint ran a tool",
+    failed: "Saint couldn't run a tool",
+  },
+  saint_repo_map: {
+    running: "Saint is mapping the repository",
+    completed: "Saint mapped the repository",
+    failed: "Saint couldn't map the repository",
+  },
+  saint_code_read: {
+    running: "Saint is reading code",
+    completed: "Saint read code",
+    failed: "Saint couldn't read code",
+  },
+  saint_code_search: {
+    running: "Saint is searching code",
+    completed: "Saint searched code",
+    failed: "Saint couldn't search code",
+  },
+  saint_batch: {
+    running: "Saint is running batched file operations",
+    completed: "Saint ran batched file operations",
+    failed: "Saint couldn't run batched file operations",
+  },
+  saint_write_file: {
+    running: "Saint is writing a file",
+    completed: "Saint wrote a file",
+    failed: "Saint couldn't write a file",
+  },
+  saint_patch_lines: {
+    running: "Saint is patching lines",
+    completed: "Saint patched lines",
+    failed: "Saint couldn't patch lines",
+  },
+  saint_patch_symbol: {
+    running: "Saint is patching a symbol",
+    completed: "Saint patched a symbol",
+    failed: "Saint couldn't patch a symbol",
+  },
+  saint_patch_json: {
+    running: "Saint is patching configuration",
+    completed: "Saint patched configuration",
+    failed: "Saint couldn't patch configuration",
+  },
+  saint_replace_in_files: {
+    running: "Saint is replacing text across files",
+    completed: "Saint replaced text across files",
+    failed: "Saint couldn't replace text across files",
+  },
+  saint_run_check: {
+    running: "Saint is running a workspace check",
+    completed: "Saint ran a workspace check",
+    failed: "Saint couldn't run a workspace check",
+  },
+  saint_lsp_diagnostics: {
+    running: "Saint is checking TypeScript diagnostics",
+    completed: "Saint checked TypeScript diagnostics",
+    failed: "Saint couldn't check TypeScript diagnostics",
+  },
+  saint_lsp_definition: {
+    running: "Saint is resolving symbol definition",
+    completed: "Saint resolved symbol definition",
+    failed: "Saint couldn't resolve symbol definition",
+  },
+  saint_lsp_references: {
+    running: "Saint is finding symbol references",
+    completed: "Saint found symbol references",
+    failed: "Saint couldn't find symbol references",
+  },
+  saint_lsp_symbols: {
+    running: "Saint is listing workspace symbols",
+    completed: "Saint listed workspace symbols",
+    failed: "Saint couldn't list workspace symbols",
+  },
+  saint_lsp_refactor: {
+    running: "Saint is refactoring TypeScript symbols",
+    completed: "Saint refactored TypeScript symbols",
+    failed: "Saint couldn't refactor TypeScript symbols",
+  },
   ...SAINT_BROWSER_TOOL_PRESENTATIONS,
   ...SAINT_COMPUTER_TOOL_PRESENTATIONS,
 } as const satisfies Record<string, SaintMcpToolPresentation>;
@@ -482,15 +577,34 @@ const SAINT_MCP_TOOL_PRESENTATION_ENTRIES = Object.entries(SAINT_MCP_TOOL_PRESEN
   }),
 );
 
+const SAINT_KNOWN_TOOL_NAMES_DESC = Object.keys(SAINT_MCP_TOOL_PRESENTATIONS).sort(
+  (left, right) => right.length - left.length,
+);
+
+const MCP_SAINT_INSTANCE_PREFIX_PATTERN = /^(?:run_)?mcp_saint_(?:[0-9a-f]{6,16}_)?(.+)$/;
+
 function extractSaintMcpToolName(normalizedCandidate: string): string | null {
   if (BROWSER_TOOL_NAME_SET.has(normalizedCandidate)) {
     return `saint_${normalizedCandidate}`;
   }
-  if (normalizedCandidate.startsWith("mcp_saint_saint_")) {
-    return normalizedCandidate.slice("mcp_saint_".length);
-  }
-  if (normalizedCandidate.startsWith("mcp_saint_")) {
-    return `saint_${normalizedCandidate.slice("mcp_saint_".length)}`;
+  const instanceMatch = MCP_SAINT_INSTANCE_PREFIX_PATTERN.exec(normalizedCandidate);
+  if (instanceMatch?.[1]) {
+    const rest = instanceMatch[1];
+    const canonical = rest.startsWith("saint_") ? rest : `saint_${rest}`;
+    if (canonical in SAINT_MCP_TOOL_PRESENTATIONS) {
+      return canonical;
+    }
+    if (normalizedCandidate.startsWith("run_mcp_saint_")) {
+      const matchedKnown = SAINT_KNOWN_TOOL_NAMES_DESC.find((known) =>
+        canonical.startsWith(`${known}_`),
+      );
+      if (matchedKnown) {
+        return matchedKnown;
+      }
+      // Humanized multi-word title with unknown suffix should not invent a fake identifier.
+      return null;
+    }
+    return canonical;
   }
   if (normalizedCandidate.startsWith("saint_saint_")) {
     return normalizedCandidate.slice("saint_".length);

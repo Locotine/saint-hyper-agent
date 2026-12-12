@@ -114,7 +114,16 @@ export interface AgentGatewayCredentialsShape {
   readonly connectionForThread: (
     threadId: ThreadId,
     provider: ProviderKind,
-    options?: { readonly additionalCapabilities?: readonly AgentGatewayCapability[] },
+    options?: {
+      readonly additionalCapabilities?: readonly AgentGatewayCapability[];
+      /**
+       * `"code-mode"` (default): connectors are served through `saint_api_search`
+       * and `saint_api_execute` on the primary Saint gateway without injecting N
+       * separate `<slug>_connector` MCP servers into the provider prompt.
+       * `"direct"`: also attaches per-connector HTTP proxy entries.
+       */
+      readonly connectorDelivery?: "code-mode" | "direct";
+    },
   ) => AgentGatewayMcpConnection;
   /** Spawn spec for the stdio->HTTP proxy used by stdio-only MCP clients. */
   readonly stdioProxy: AgentGatewayStdioProxySpawn;
@@ -130,6 +139,13 @@ export interface AgentGatewayCredentialsShape {
    * only call connectors it received at start (or at its latest renewal).
    */
   readonly canUseConnector?: (token: string, connectorId: string) => boolean;
+  /**
+   * Session-pinned connectors reachable through Saint Code Mode (`api.connectors.*`)
+   * across every Saint-gateway provider session.
+   */
+  readonly listCodeModeConnectors?: (
+    token: string,
+  ) => ReadonlyArray<AgentGatewayConnectorRegistration>;
 }
 
 export class AgentGatewayCredentials extends ServiceMap.Service<

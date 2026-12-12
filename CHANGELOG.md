@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.5.2 — 2026-12-12
+
+**Saint Code Mode (`saint_api_search` & `saint_api_execute`) across the internal gateway, 3rd-party MCP Connectors / `McpHub`, and External MCP (`/mcp/external`), live nested subagent cards for Antigravity ACP & Claude, and synchronous `data:image/svg+xml` CentralIcon masks eliminating intermittent missing icons on Windows WebView2.**
+
+### Added
+
+- **Saint Code Mode (`apps/server/src/agentGateway/codeMode/*`, `apps/server/src/mcpConnectors/codeModeBridge.ts`, `apps/server/src/externalMcp/Layers/ExternalMcpGateway.ts`)**: compiles permitted `AgentGateway` tools and connected 3rd-party MCP Connectors / `McpHub` stdio servers into compact TypeScript `.d.ts` namespaces (`api.saint.*`, `api.connectors.*`) searchable via `saint_api_search` and executable in a single turn via `saint_api_execute` inside an isolated QuickJS-NG singlefile WASM sandbox (0 network/fs, 32 MiB heap + `ArrayBuffer` memory cap, 2s CPU slice interrupt, 50-RPC ceiling, concurrent `Promise.all` waves, automatic `>4 KiB` `Ledger` spillover, `connector_mutation_approval_required` gate on `approval-required` sessions, and full connector coverage across all 10 providers including Antigravity, Pi, and Devin).
+- **Live nested subagent streaming for Antigravity ACP & Claude (`apps/server/src/provider/acp/AntigravitySubagentSupport.ts`, `apps/server/src/provider/Layers/AntigravityAcpAdapter.ts`, `apps/server/src/provider/Layers/ClaudeAdapter.ts`)**: surfaces live `SubagentRunCard` rows, subagent transcript tailing, recursive nested subagent trees, and Claude SDK `0.3.296` async background subagent parity.
+
+### Fixed
+
+- **Intermittent missing `CentralIcon` glyphs & unbranded Antigravity Saint MCP rows on Windows (`apps/web/src/lib/central-icons.tsx`, `apps/web/src/lib/centralIconsManifest.generated.ts`, `apps/web/scripts/production-assets.ts`, `apps/web/src/lib/toolCallLabel.ts`)**: embedded retained Central SVGs as synchronous in-memory `data:image/svg+xml` CSS masks so Windows WebView2 never drops icons (`Review`, `Source control`, `Used N tools`) due to `http://tauri.localhost` `WebResourceRequested` contention or cached Blink mask load failures, and taught `deriveSaintMcpToolTitle` to recognize instance-suffixed `mcp_saint_<id>_*` calls with `<SaintLogo />` and curated Fast Harness / Code Mode titles.
+
 ## 1.5.1 — 2026-12-12
 
 **Fixed a Windows desktop UI freeze (0% CPU deadlock) when opening, resizing, or navigating tabs in the integrated browser panel.**

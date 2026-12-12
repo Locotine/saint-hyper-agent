@@ -260,6 +260,10 @@ const SAINT_GATEWAY_OWNED_TOOL_NAMES = [
   // calls re-enter the same gated tools/call path as a direct call.
   "saint_tools",
   "saint_tool_call",
+  // Programmatic Code Mode (codeModeTools.ts): inner calls re-enter the same
+  // gated gateway path, and non-read-only connector calls require workspace:write.
+  "saint_api_search",
+  "saint_api_execute",
 ] as const;
 
 /** Every tool name the agent gateway serves, from the shared catalogs. */

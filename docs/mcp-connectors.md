@@ -17,14 +17,14 @@ call into Saint.
 
 ## How it works
 
-| Step     | What happens                                                                                                                                                                                                                                                                                             |
-| -------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Connect  | The server sends an unauthenticated MCP `initialize` to the connector URL. A valid JSON-RPC initialize result means no sign-in is needed. Existing OAuth connections retain their credentials if initialization is public. A 401 starts OAuth.                                                           |
-| Sign-in  | The MCP SDK's OAuth client discovers the protected-resource and authorization-server metadata, registers Saint with Dynamic Client Registration, and builds a PKCE (S256) authorization URL with a single-use `state` and the RFC 8707 `resource`. The web app opens it in the default browser.          |
-| Callback | The browser returns to `GET /oauth/mcp/callback` on Saint's loopback port. The `state` is the only authority (the browser carries no Saint session); it expires after ten minutes. The code is exchanged for tokens.                                                                                     |
-| Storage  | All connectors and their tokens are one entry (`mcp-connectors`) in the server secret store: a `0600` file under the Saint home. Tokens never reach the web app or provider processes.                                                                                                                   |
-| Sessions | Connected connectors are published to the agent gateway. Each new provider session gets one MCP server per connector, named `<slug>_connector`, pointing at `/mcp/connectors/<id>` on the gateway and authenticated with the session's gateway bearer.                                                   |
-| Calls    | The proxy checks the bearer, attaches the connector's access token, and forwards the exchange through the origin-pinned outbound client. SSE answers are collapsed to their JSON-RPC response. A 401 triggers one refresh and one retry; a rejected refresh grant marks the connector **needs sign-in**. |
+| Step     | What happens                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Connect  | The server sends an unauthenticated MCP `initialize` to the connector URL. A valid JSON-RPC initialize result means no sign-in is needed. Existing OAuth connections retain their credentials if initialization is public. A 401 starts OAuth.                                                                                                                                                                                                   |
+| Sign-in  | The MCP SDK's OAuth client discovers the protected-resource and authorization-server metadata, registers Saint with Dynamic Client Registration, and builds a PKCE (S256) authorization URL with a single-use `state` and the RFC 8707 `resource`. The web app opens it in the default browser.                                                                                                                                                  |
+| Callback | The browser returns to `GET /oauth/mcp/callback` on Saint's loopback port. The `state` is the only authority (the browser carries no Saint session); it expires after ten minutes. The code is exchanged for tokens.                                                                                                                                                                                                                             |
+| Storage  | All connectors and their tokens are one entry (`mcp-connectors`) in the server secret store: a `0600` file under the Saint home. Tokens never reach the web app or provider processes.                                                                                                                                                                                                                                                           |
+| Sessions | Connected connectors and shared `McpHub` stdio servers are published to the agent gateway. By default (`connectorDelivery: "code-mode"`), every Saint-gateway session reaches them programmatically as `api.connectors.<slug>.*` via `saint_api_search` and `saint_api_execute` on `/mcp` without loading full external tool schemas upfront. Explicit `"direct"` mode still attaches `<slug>_connector` HTTP proxies at `/mcp/connectors/<id>`. |
+| Calls    | The proxy checks the bearer, attaches the connector's access token, and forwards the exchange through the origin-pinned outbound client. SSE answers are collapsed to their JSON-RPC response. A 401 triggers one refresh and one retry; a rejected refresh grant marks the connector **needs sign-in**.                                                                                                                                         |
 
 The `_connector` suffix reduces accidental overlap with user-configured MCP servers. Codex
 deep-merges same-named tables, so Saint reads its effective configuration and omits a connector
@@ -34,14 +34,11 @@ which tool policy treats as trusted.
 
 ## Provider coverage
 
-| Provider                      | Connectors                                                                                   |
-| ----------------------------- | -------------------------------------------------------------------------------------------- |
-| Claude                        | Yes, as SDK `mcpServers` HTTP entries                                                        |
-| Codex                         | Yes, in the per-thread config only (re-sent on every credential renewal)                     |
-| OpenCode                      | Yes, through `mcp.add` on the managed server; a connector that fails to start is skipped     |
-| Cursor, Grok, Droid, Oh My Pi | Only when the agent advertises ACP HTTP MCP support; the stdio proxy carries no MCP sessions |
-| Pi, Devin                     | No                                                                                           |
-| Antigravity                   | No (`agy` loads its own `mcp_config.json`)                                                   |
+| Provider                      | Connectors                                                                                                        |
+| ----------------------------- | ----------------------------------------------------------------------------------------------------------------- |
+| Claude, Codex, OpenCode       | Yes, via Saint Code Mode (`api.connectors.*` on `/mcp`) by default; optional direct `/mcp/connectors/<id>` proxy  |
+| Cursor, Grok, Droid, Oh My Pi | Yes, via Saint Code Mode (`api.connectors.*` on `/mcp`); direct proxy also supported when ACP HTTP MCP is enabled |
+| Antigravity, Pi, Devin        | Yes, via Saint Code Mode (`api.connectors.*` on `/mcp`)                                                           |
 
 Running sessions keep the connector set they started with. A disconnected connector answers its
 remaining calls with a JSON-RPC error.

@@ -287,6 +287,7 @@ export function makeServerRuntimeServicesLayer(
         todoServiceLayer,
         EditorLanguageLive,
         EditorDebugLive,
+        mcpConnectorsLayer,
       ),
     ),
     Layer.provideMerge(QueuedTurnPromotionRepositoryLive),

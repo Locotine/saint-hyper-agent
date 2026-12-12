@@ -6,7 +6,7 @@ import { isServerBetaFeatureEnabled } from "../betaFeatureGate.ts";
 import { computerToolInstructions } from "./computerGuidance.ts";
 
 /** Canonical, versioned host policy delivered to every supported provider. */
-export const SAINT_HARNESS_POLICY_VERSION = "2026-12-11.2";
+export const SAINT_HARNESS_POLICY_VERSION = "2026-12-12.1";
 export const SAINT_HARNESS_POLICY_MARKER = `[Saint harness policy ${SAINT_HARNESS_POLICY_VERSION}]`;
 
 export interface SaintHarnessCapabilities {
@@ -67,8 +67,9 @@ export function renderSaintHarnessPolicy(capabilities: SaintHarnessCapabilities)
         ...(capabilities.toolDisclosure === "all"
           ? []
           : [
-              "Tools for the browser, device simulators, automation management, kanban, to-dos, hubs, flows, thread diagnostics, debugging, saint_show_visual, and saint_e2e_review may not be listed directly: read exact schemas with saint_tools {group}, then call them with saint_tool_call {name, arguments}.",
+              "Hidden tool groups: inspect exact schemas via saint_tools {group}, then invoke via saint_tool_call {name, arguments}.",
             ]),
+        "For multi-step queries, filtering, joins, or connected MCPs (api.connectors.*), search TS signatures with saint_api_search and run async code in one turn with saint_api_execute.",
         "Give a completion report: outcome, checks, limitations. Inspect browser_screenshot({kind:'proof'}); embed artifactPath as ![Result description](/absolute/path.png), also for generated images. No secrets or invented proof; skip open-only proof.",
         "Call saint_e2e_review only when explicitly asked for E2E/end-to-end tests. Do not load it for unrelated work.",
         "For any-language requests involving Saint's in-app browser, use browser_* autonomously as its canonical, complete control surface; never substitute Chrome, Computer Use, Playwright, or OS automation, or change the user's active chat.",
