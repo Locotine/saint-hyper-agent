@@ -276,7 +276,9 @@ describe("SidebarActivityView", () => {
             appearance.icon === DEFAULT_PROJECT_ICON
               ? row.querySelector<SVGElement>('[data-slot="hugeicon"]')
               : [...row.querySelectorAll<HTMLElement>('[data-slot="central-icon"]')].find(
-                  (element) => element.style.maskImage.includes(`/${appearance.icon}.svg`),
+                  (element) =>
+                    element.dataset.iconSrc?.endsWith(`/${appearance.icon}.svg`) === true &&
+                    element.style.maskImage.startsWith('url("data:image/svg+xml'),
                 );
           expect(glyph).toBeDefined();
           const reference = document.createElement("span");
