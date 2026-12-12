@@ -18,6 +18,8 @@ import type {
   FastToolsSearchResponse,
   FastToolsSyntaxCheckRequest,
   FastToolsSyntaxResult,
+  FastToolsWriteFileRequest,
+  FastToolsWriteFileResponse,
 } from "@saint/contracts";
 
 export interface FastToolsEngine {
@@ -31,5 +33,6 @@ export interface FastToolsEngine {
   ): Promise<FastToolsPatchStructuredResponse>;
   syntaxCheck(request: FastToolsSyntaxCheckRequest): Promise<FastToolsSyntaxResult>;
   repoMap(request: FastToolsRepoMapRequest): Promise<FastToolsRepoMapResponse>;
+  writeFile(request: FastToolsWriteFileRequest): Promise<FastToolsWriteFileResponse>;
   dispose?: () => void;
 }

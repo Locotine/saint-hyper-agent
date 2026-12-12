@@ -26,6 +26,8 @@ import {
   type FastToolsSearchResponse,
   type FastToolsSyntaxCheckRequest,
   type FastToolsSyntaxResult,
+  type FastToolsWriteFileRequest,
+  type FastToolsWriteFileResponse,
 } from "@saint/contracts";
 
 import type { FastToolsEngine } from "./engine.ts";
@@ -340,6 +342,8 @@ export function createRustBridgeFastToolsEngine(
       connection.call<FastToolsSyntaxResult>("syntaxCheck", request),
     repoMap: (request: FastToolsRepoMapRequest) =>
       connection.call<FastToolsRepoMapResponse>("repoMap", request),
+    writeFile: (request: FastToolsWriteFileRequest) =>
+      connection.call<FastToolsWriteFileResponse>("writeFile", request),
     dispose: () => connection.dispose(),
   };
 }
@@ -427,6 +431,12 @@ export function createResilientFastToolsEngine(input: {
         "repoMap",
         () => input.primary.repoMap(req),
         () => input.fallback.repoMap(req),
+      ),
+    writeFile: (req) =>
+      run(
+        "writeFile",
+        () => input.primary.writeFile(req),
+        () => input.fallback.writeFile(req),
       ),
     dispose: () => {
       input.primary.dispose?.();

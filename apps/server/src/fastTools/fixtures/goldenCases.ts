@@ -37,6 +37,10 @@ export interface GoldenParitySnapshot {
   readonly syntaxErrorResult: unknown;
   readonly repoMapResult: unknown;
   readonly searchLongLine: unknown;
+  readonly writeFileCreated: unknown;
+  readonly writeFileConflict: unknown;
+  readonly writeFileUpdated: unknown;
+  readonly writeFileAfter: string;
 }
 
 /**
@@ -482,7 +486,48 @@ export async function runGoldenSuite(engine: FastToolsEngine): Promise<GoldenPar
     const fullLongLine = `export const longMinified = "${"a".repeat(200)}CLIP_MARKER_CENTER${"b".repeat(200)}";`;
     expect(clippedMatch.hash).toBe(computeLineHash(fullLongLine));
 
-    // 10. Verify FastToolsError type is preserved
+    // 10. Atomic writeFile: create nested file -> conflict without overwrite -> optimistic ETag replace -> symlink escape blocked
+    const writeFileCreated = await engine.writeFile({
+      cwd: workspace,
+      path: "src/generated/batch.ts",
+      content: "export function batchSum(a: number, b: number): number {\n  return a + b;\n}\n",
+    });
+    expect(writeFileCreated.ok).toBe(true);
+    if (!writeFileCreated.ok) throw new Error("Expected writeFileCreated ok");
+    expect(writeFileCreated.created).toBe(true);
+    expect(writeFileCreated.totalLines).toBe(3);
+
+    const writeFileConflict = await engine.writeFile({
+      cwd: workspace,
+      path: "src/generated/batch.ts",
+      content: "export const replaced = true;\n",
+    });
+    expect(writeFileConflict.ok).toBe(false);
+    if (writeFileConflict.ok) throw new Error("Expected writeFileConflict");
+    expect(writeFileConflict.conflict).toBe(true);
+    expect(writeFileConflict.currentEtag).toBe(writeFileCreated.newEtag);
+
+    const writeFileUpdated = await engine.writeFile({
+      cwd: workspace,
+      path: "src/generated/batch.ts",
+      content: "export function batchSum(a: number, b: number): number {\n  return a + b + 1;\n}\n",
+      etag: writeFileCreated.newEtag,
+    });
+    expect(writeFileUpdated.ok).toBe(true);
+    if (!writeFileUpdated.ok) throw new Error("Expected writeFileUpdated ok");
+    expect(writeFileUpdated.created).toBe(false);
+    const writeFileAfter = await readFile(path.join(workspace, "src/generated/batch.ts"), "utf8");
+    expect(writeFileAfter).toContain("return a + b + 1;");
+
+    await expect(
+      engine.writeFile({
+        cwd: workspace,
+        path: "escape-dir/pwned.ts",
+        content: "export const bad = 1;\n",
+      }),
+    ).rejects.toMatchObject({ code: "escapes_workspace" });
+
+    // 11. Verify FastToolsError type is preserved
     try {
       await engine.read({ cwd: workspace, path: "does-not-exist.ts", mode: "lines" });
       throw new Error("Expected not_found");
@@ -515,6 +560,10 @@ export async function runGoldenSuite(engine: FastToolsEngine): Promise<GoldenPar
       syntaxErrorResult,
       repoMapResult,
       searchLongLine,
+      writeFileCreated,
+      writeFileConflict,
+      writeFileUpdated,
+      writeFileAfter,
     };
   } finally {
     await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });

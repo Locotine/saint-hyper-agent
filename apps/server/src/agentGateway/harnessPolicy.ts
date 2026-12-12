@@ -61,7 +61,7 @@ export function renderSaintHarnessPolicy(capabilities: SaintHarnessCapabilities)
         "Use the saint_* tools for Saint threads, projects, automations, and coordination. Detailed rules live in each tool description.",
         ...(capabilities.workspaceWrite === true
           ? [
-              "Start unfamiliar workspaces with saint_repo_map, then prefer saint_code_read (outline/symbol/lines), saint_code_search, saint_patch_lines/saint_patch_json/saint_patch_symbol/saint_replace_in_files, saint_batch, and saint_run_check over native full-file reads, oldText rewrites, or raw test logs.",
+              "Start unfamiliar workspaces with saint_repo_map, then prefer saint_code_read (outline/symbol/lines), saint_code_search, saint_write_file (for new files), saint_patch_lines/saint_patch_json/saint_patch_symbol/saint_replace_in_files, saint_batch, and saint_run_check over native reads, oldText rewrites, shell file writes, or raw test logs.",
             ]
           : []),
         ...(capabilities.toolDisclosure === "all"

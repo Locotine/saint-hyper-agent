@@ -155,9 +155,18 @@ export function resolveAutoModelSelectionEffort(
   );
   const { baseTier, retryDetected, reason } = classifyPromptTier(input.prompt);
   const escalate = input.previousTurnFailed === true || retryDetected;
-  const targetTier = escalate ? baseTier + 1 : baseTier;
+  // Antigravity Gemini's `high` thought level adds 2.5-3x thinking latency on
+  // first-pass turns; keep first passes fast (low/medium) and only escalate to
+  // high/xhigh on failure or explicit retry.
+  const firstPassTier =
+    modelSelection.provider === "antigravity" ? Math.min(baseTier, 1) : baseTier;
+  const targetTier = escalate ? baseTier + 1 : firstPassTier;
   const resolvedEffort = selectCacheSafeLevel(levels, targetTier);
-  const resolvedReason = escalate ? `${reason}+escalated` : reason;
+  const resolvedReason = escalate
+    ? `${reason}+escalated`
+    : modelSelection.provider === "antigravity" && baseTier > firstPassTier
+      ? `${reason}+fast-first`
+      : reason;
 
   if (modelSelection.provider === "codex" || modelSelection.provider === "antigravity") {
     return {

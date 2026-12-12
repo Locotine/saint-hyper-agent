@@ -1260,10 +1260,135 @@ export function makeAgentGatewayFastFileTools(input: FastFileToolsInput): Readon
       ),
   };
 
+  const writeFileTool: ToolEntry = {
+    requiredCapability: "workspace:write",
+    requiresActiveTurn: true,
+    definition: {
+      name: "saint_write_file",
+      description:
+        "Fast atomic workspace-confined file creator/writer (creates missing parent directories automatically, runs syntax + incremental TS/JS LSP diagnostics). Refuses to overwrite existing files unless overwrite:true or matching etag is passed — prefer saint_patch_lines/saint_patch_symbol for editing existing files, and use saint_write_file for creating brand-new files instead of shell commands. Full-access threads only.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          path: { type: "string", description: "Workspace-relative file path to create or write." },
+          content: { type: "string", description: "Full UTF-8 text content to write." },
+          overwrite: {
+            type: "boolean",
+            description: "Allow replacing an existing file (default: false).",
+          },
+          createDirs: {
+            type: "boolean",
+            description: "Automatically create missing parent directories (default: true).",
+          },
+          etag: {
+            type: "string",
+            description:
+              "Optional ETag from saint_code_read for optimistic locking when replacing an existing file.",
+          },
+          verify: {
+            type: "boolean",
+            description:
+              "Run post-write syntax + incremental TS/JS diagnostics check (default: true).",
+          },
+        },
+        required: ["path", "content"],
+        additionalProperties: false,
+      },
+      annotations: { title: "Create or write file", ...WRITE_TOOL_ANNOTATIONS },
+      _meta: FAST_FILE_TOOL_META,
+    },
+    handler: (args, context) =>
+      asToolResult(
+        Effect.gen(function* () {
+          const parsed = yield* readArgs(() => {
+            const relPath = normalizeFastWorkspacePath(
+              readStringArg(args, "path", { required: true })!,
+            );
+            if (typeof args.content !== "string") {
+              throw new ToolInputError('Argument "content" must be a string.');
+            }
+            const overwrite = readBooleanArg(args, "overwrite");
+            const createDirs = readBooleanArg(args, "createDirs");
+            const etag = readStringArg(args, "etag");
+            const verify = readBooleanArg(args, "verify") !== false;
+            return {
+              path: relPath,
+              content: args.content,
+              overwrite,
+              createDirs,
+              etag,
+              verify,
+            };
+          });
+          const cwd = yield* requireWorkspaceCwd(context);
+          const shouldVerifyLsp =
+            parsed.verify && editorLanguage !== undefined && isLspEligiblePath(parsed.path);
+          const beforeDiags = shouldVerifyLsp
+            ? yield* Effect.promise(() =>
+                snapshotFileDiagnostics({
+                  editorLanguage,
+                  clientId: lspClientId(context),
+                  cwd,
+                  relativePath: parsed.path,
+                }),
+              )
+            : [];
+
+          const result = yield* Effect.tryPromise({
+            try: () =>
+              engine.writeFile({
+                cwd,
+                path: parsed.path,
+                content: parsed.content,
+                ...(parsed.overwrite !== undefined ? { overwrite: parsed.overwrite } : {}),
+                ...(parsed.createDirs !== undefined ? { createDirs: parsed.createDirs } : {}),
+                ...(parsed.etag !== undefined ? { etag: parsed.etag } : {}),
+              }),
+            catch: toToolError,
+          });
+
+          if (!result.ok) {
+            return result;
+          }
+
+          let syntax = result.syntax;
+          if (parsed.verify && isLspEligiblePath(parsed.path) && syntax.ok) {
+            syntax = checkSyntaxTsFallback(parsed.path, parsed.content);
+          }
+
+          const newDiagnostics = shouldVerifyLsp
+            ? diffNewDiagnostics(
+                beforeDiags,
+                yield* Effect.promise(() =>
+                  snapshotFileDiagnostics({
+                    editorLanguage,
+                    clientId: lspClientId(context),
+                    cwd,
+                    relativePath: parsed.path,
+                  }),
+                ),
+              )
+            : [];
+
+          return {
+            ok: true,
+            path: result.path,
+            created: result.created,
+            bytesWritten: result.bytesWritten,
+            totalLines: result.totalLines,
+            newEtag: result.newEtag,
+            syntax,
+            ...(shouldVerifyLsp ? { newDiagnostics } : {}),
+          };
+        }),
+      ),
+  };
+
   const baseTools = [
     repoMapTool,
     codeRead,
     codeSearch,
+    writeFileTool,
     patchLines,
     patchSymbol,
     replaceInFiles,
@@ -1347,7 +1472,7 @@ export function makeAgentGatewayFastFileTools(input: FastFileToolsInput): Readon
     definition: {
       name: "saint_batch",
       description:
-        "Execute up to 20 fast code/file tool calls (saint_repo_map, saint_code_read, saint_code_search, saint_patch_lines, saint_patch_symbol, saint_patch_json, saint_replace_in_files) in one turn. Consecutive read/search calls run in parallel; write calls run sequentially in order with full per-call capability and active-turn checks.",
+        "Execute up to 20 fast code/file tool calls (saint_repo_map, saint_code_read, saint_code_search, saint_write_file, saint_patch_lines, saint_patch_symbol, saint_patch_json, saint_replace_in_files) in one turn. Consecutive read/search calls run in parallel; write calls run sequentially in order with full per-call capability and active-turn checks.",
       inputSchema: {
         type: "object",
         properties: {
@@ -1759,6 +1884,7 @@ export function makeAgentGatewayFastFileTools(input: FastFileToolsInput): Readon
     codeRead,
     codeSearch,
     batchTool,
+    writeFileTool,
     patchLines,
     patchSymbol,
     replaceInFiles,

@@ -9,6 +9,7 @@ import { NonNegativeInt, PositiveInt, TrimmedNonEmptyString } from "./baseSchema
 
 export const FAST_TOOLS_PROTOCOL_VERSION = 1 as const;
 export const FAST_TOOLS_MAX_FILE_BYTES = 2 * 1024 * 1024;
+export const FAST_TOOLS_MAX_WRITE_BYTES = 1 * 1024 * 1024;
 export const FAST_TOOLS_MAX_MESSAGE_BYTES = 4 * 1024 * 1024;
 export const FAST_TOOLS_MAX_READ_LINES = 500;
 export const FAST_TOOLS_DEFAULT_READ_LINES = 200;
@@ -399,7 +400,47 @@ export const FastToolsRepoMapResponse = Schema.Struct({
 export type FastToolsRepoMapResponse = typeof FastToolsRepoMapResponse.Type;
 
 // ---------------------------------------------------------------------------
-// 8. Bridge Wire Envelope (line-delimited JSON over 127.0.0.1 TCP)
+// 8. Write File (atomic workspace-confined create or overwrite)
+// ---------------------------------------------------------------------------
+
+export const FastToolsWriteFileRequest = Schema.Struct({
+  cwd: FastPath,
+  path: FastPath,
+  content: Schema.String.check(Schema.isMaxLength(FAST_TOOLS_MAX_WRITE_BYTES)),
+  overwrite: Schema.optional(Schema.Boolean),
+  createDirs: Schema.optional(Schema.Boolean),
+  etag: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(128))),
+});
+export type FastToolsWriteFileRequest = typeof FastToolsWriteFileRequest.Type;
+
+export const FastToolsWriteFileAppliedResponse = Schema.Struct({
+  ok: Schema.Literal(true),
+  path: Schema.String,
+  created: Schema.Boolean,
+  bytesWritten: NonNegativeInt,
+  totalLines: NonNegativeInt,
+  newEtag: Schema.String,
+  syntax: FastToolsSyntaxResult,
+});
+export type FastToolsWriteFileAppliedResponse = typeof FastToolsWriteFileAppliedResponse.Type;
+
+export const FastToolsWriteFileConflictResponse = Schema.Struct({
+  ok: Schema.Literal(false),
+  conflict: Schema.Literal(true),
+  path: Schema.String,
+  currentEtag: Schema.String,
+  reason: Schema.String,
+});
+export type FastToolsWriteFileConflictResponse = typeof FastToolsWriteFileConflictResponse.Type;
+
+export const FastToolsWriteFileResponse = Schema.Union([
+  FastToolsWriteFileAppliedResponse,
+  FastToolsWriteFileConflictResponse,
+]);
+export type FastToolsWriteFileResponse = typeof FastToolsWriteFileResponse.Type;
+
+// ---------------------------------------------------------------------------
+// 9. Bridge Wire Envelope (line-delimited JSON over 127.0.0.1 TCP)
 // ---------------------------------------------------------------------------
 
 export const FastToolsBridgeOp = Schema.Literals([
@@ -410,6 +451,7 @@ export const FastToolsBridgeOp = Schema.Literals([
   "patchStructured",
   "syntaxCheck",
   "repoMap",
+  "writeFile",
 ]);
 export type FastToolsBridgeOp = typeof FastToolsBridgeOp.Type;
 

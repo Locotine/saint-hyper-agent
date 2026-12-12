@@ -23,6 +23,7 @@ use crate::fast_tools::repomap::{execute_repo_map, FastToolsRepoMapRequest};
 use crate::fast_tools::search::{execute_search, FastToolsSearchRequest};
 use crate::fast_tools::structured::{execute_patch_structured, FastToolsPatchStructuredRequest};
 use crate::fast_tools::syntax::check_syntax_text;
+use crate::fast_tools::write::{execute_write_file, FastToolsWriteFileRequest};
 use crate::fast_tools::{
     FastToolsError, FastToolsErrorPayload, FAST_TOOLS_MAX_MESSAGE_BYTES,
     FAST_TOOLS_PROTOCOL_VERSION,
@@ -164,6 +165,14 @@ fn dispatch_sync_op(op: &str, params: JsonValue) -> Result<JsonValue, FastToolsE
                 FastToolsError::new("invalid_input", format!("Invalid repoMap params: {err}"))
             })?;
             let res = execute_repo_map(&req)?;
+            serde_json::to_value(res)
+                .map_err(|err| FastToolsError::new("internal", format!("Serialize error: {err}")))
+        }
+        "writeFile" => {
+            let req: FastToolsWriteFileRequest = serde_json::from_value(params).map_err(|err| {
+                FastToolsError::new("invalid_input", format!("Invalid writeFile params: {err}"))
+            })?;
+            let res = execute_write_file(&req)?;
             serde_json::to_value(res)
                 .map_err(|err| FastToolsError::new("internal", format!("Serialize error: {err}")))
         }

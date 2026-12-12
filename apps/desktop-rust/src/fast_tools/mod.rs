@@ -12,11 +12,13 @@ pub mod repomap;
 pub mod search;
 pub mod structured;
 pub mod syntax;
+pub mod write;
 
 use serde::{Deserialize, Serialize};
 
 pub const FAST_TOOLS_PROTOCOL_VERSION: u32 = 1;
 pub const FAST_TOOLS_MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
+pub const FAST_TOOLS_MAX_WRITE_BYTES: usize = 1 * 1024 * 1024;
 pub const FAST_TOOLS_MAX_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
 pub const FAST_TOOLS_MAX_READ_LINES: usize = 500;
 pub const FAST_TOOLS_DEFAULT_READ_LINES: usize = 200;

@@ -4,7 +4,7 @@
 //          guarantees as the native Rust `fast_tools_host`.
 // Layer: Fast Tools core
 
-import { readdir, readFile, realpath, stat } from "node:fs/promises";
+import { lstat, mkdir, readdir, readFile, realpath, stat } from "node:fs/promises";
 import path from "node:path";
 
 import {
@@ -17,6 +17,7 @@ import {
   FAST_TOOLS_MAX_SEARCH_CONTEXT,
   FAST_TOOLS_MAX_SEARCH_LIMIT,
   FAST_TOOLS_MAX_SEARCH_LINE_CHARS,
+  FAST_TOOLS_MAX_WRITE_BYTES,
   type FastToolsAnchorWindow,
   type FastToolsLineEdit,
   type FastToolsPatchLinesRequest,
@@ -35,6 +36,8 @@ import {
   type FastToolsSearchResponse,
   type FastToolsSyntaxCheckRequest,
   type FastToolsSyntaxResult,
+  type FastToolsWriteFileRequest,
+  type FastToolsWriteFileResponse,
 } from "@saint/contracts";
 
 import { isContainedPath } from "../workspace/realPathContainment.ts";
@@ -49,7 +52,12 @@ import {
   splitFileText,
 } from "./hashline.ts";
 import { checkSyntaxTsFallback, extractOutline } from "./outline.ts";
-import { FastToolsError, readWorkspaceTextFile, writeWorkspaceFileAtomic } from "./paths.ts";
+import {
+  FastToolsError,
+  normalizeFastWorkspacePath,
+  readWorkspaceTextFile,
+  writeWorkspaceFileAtomic,
+} from "./paths.ts";
 import { applyStructuredOps, detectStructuredFormat } from "./structured.ts";
 
 const DEFAULT_IGNORED_DIRS = new Set([
@@ -1144,6 +1152,198 @@ export function createTsFastToolsEngine(): FastToolsEngine {
         totalSymbols,
         truncated: symbolsIncluded < totalSymbols,
         map: rendered.map,
+      };
+    },
+
+    async writeFile(request: FastToolsWriteFileRequest): Promise<FastToolsWriteFileResponse> {
+      const relativePath = normalizeFastWorkspacePath(request.path);
+      const bytes = new TextEncoder().encode(request.content);
+      if (bytes.byteLength > FAST_TOOLS_MAX_WRITE_BYTES) {
+        throw new FastToolsError(
+          "file_too_large",
+          `Content for "${relativePath}" is ${bytes.byteLength} bytes (limit ${FAST_TOOLS_MAX_WRITE_BYTES} bytes).`,
+        );
+      }
+      if (isLikelyBinaryBytes(bytes)) {
+        throw new FastToolsError(
+          "binary_file",
+          `Content for "${relativePath}" appears to be binary.`,
+        );
+      }
+
+      let canonicalRoot: string;
+      try {
+        canonicalRoot = await realpath(request.cwd);
+      } catch {
+        throw new FastToolsError("not_found", `Workspace root "${request.cwd}" does not exist.`);
+      }
+
+      const candidate = path.resolve(canonicalRoot, relativePath);
+      if (!isContainedPath(canonicalRoot, candidate)) {
+        throw new FastToolsError(
+          "escapes_workspace",
+          `Path "${relativePath}" escapes the thread workspace.`,
+        );
+      }
+
+      // Walk up to nearest existing ancestor directory and ensure no symlink escapes workspace.
+      let ancestor = path.dirname(candidate);
+      while (true) {
+        try {
+          const realAncestor = await realpath(ancestor);
+          if (!isContainedPath(canonicalRoot, realAncestor)) {
+            throw new FastToolsError(
+              "escapes_workspace",
+              `Path "${relativePath}" resolves outside the thread workspace.`,
+            );
+          }
+          break;
+        } catch (cause) {
+          if (cause instanceof FastToolsError) throw cause;
+          const code = (cause as NodeJS.ErrnoException | null)?.code;
+          if (code !== "ENOENT") {
+            throw new FastToolsError(
+              "internal",
+              `Unable to resolve parent of "${relativePath}": ${cause instanceof Error ? cause.message : String(cause)}`,
+            );
+          }
+          const parent = path.dirname(ancestor);
+          if (parent === ancestor) {
+            throw new FastToolsError(
+              "escapes_workspace",
+              `Path "${relativePath}" escapes the thread workspace.`,
+            );
+          }
+          ancestor = parent;
+        }
+      }
+
+      let existed = false;
+      let existingMode: number | undefined;
+      let writeTarget = candidate;
+
+      try {
+        const meta = await lstat(candidate);
+        if (meta.isSymbolicLink()) {
+          let realTarget: string;
+          try {
+            realTarget = await realpath(candidate);
+          } catch {
+            throw new FastToolsError(
+              "escapes_workspace",
+              `Path "${relativePath}" is a broken or escaping symlink.`,
+            );
+          }
+          if (!isContainedPath(canonicalRoot, realTarget)) {
+            throw new FastToolsError(
+              "escapes_workspace",
+              `Path "${relativePath}" resolves outside the thread workspace.`,
+            );
+          }
+          const targetMeta = await stat(realTarget);
+          if (!targetMeta.isFile()) {
+            throw new FastToolsError(
+              "invalid_input",
+              `Path "${relativePath}" is not a regular file.`,
+            );
+          }
+          existed = true;
+          existingMode = targetMeta.mode;
+          writeTarget = realTarget;
+        } else if (!meta.isFile()) {
+          throw new FastToolsError(
+            "invalid_input",
+            `Path "${relativePath}" is not a regular file.`,
+          );
+        } else {
+          existed = true;
+          existingMode = meta.mode;
+        }
+      } catch (cause) {
+        if (cause instanceof FastToolsError) throw cause;
+        const code = (cause as NodeJS.ErrnoException | null)?.code;
+        if (code !== "ENOENT") {
+          throw new FastToolsError(
+            "internal",
+            `Unable to inspect "${relativePath}": ${cause instanceof Error ? cause.message : String(cause)}`,
+          );
+        }
+      }
+
+      if (existed) {
+        const currentBuffer = await readFile(writeTarget);
+        const currentBytes = new Uint8Array(
+          currentBuffer.buffer,
+          currentBuffer.byteOffset,
+          currentBuffer.byteLength,
+        );
+        const currentEtag = computeFileEtag(currentBytes);
+        if (request.etag !== undefined) {
+          if (request.etag !== currentEtag) {
+            return {
+              ok: false,
+              conflict: true,
+              path: relativePath,
+              currentEtag,
+              reason: `File "${relativePath}" changed on disk (expected ETag ${request.etag}, current ${currentEtag}).`,
+            };
+          }
+        } else if (request.overwrite !== true) {
+          return {
+            ok: false,
+            conflict: true,
+            path: relativePath,
+            currentEtag,
+            reason: `File "${relativePath}" already exists; pass overwrite:true to replace it or use saint_patch_lines/saint_patch_symbol for targeted edits.`,
+          };
+        }
+      } else {
+        const parentDir = path.dirname(writeTarget);
+        let parentExists = true;
+        try {
+          await stat(parentDir);
+        } catch (cause) {
+          const code = (cause as NodeJS.ErrnoException | null)?.code;
+          if (code === "ENOENT") {
+            parentExists = false;
+          } else {
+            throw new FastToolsError(
+              "internal",
+              `Unable to inspect parent directory for "${relativePath}": ${cause instanceof Error ? cause.message : String(cause)}`,
+            );
+          }
+        }
+        if (!parentExists) {
+          if (request.createDirs === false) {
+            throw new FastToolsError(
+              "not_found",
+              `Parent directory for "${relativePath}" does not exist.`,
+            );
+          }
+          await mkdir(parentDir, { recursive: true });
+          const realParent = await realpath(parentDir);
+          if (!isContainedPath(canonicalRoot, realParent)) {
+            throw new FastToolsError(
+              "escapes_workspace",
+              `Parent directory for "${relativePath}" escapes workspace.`,
+            );
+          }
+        }
+      }
+
+      await writeWorkspaceFileAtomic(writeTarget, bytes, existingMode);
+      const newEtag = computeFileEtag(bytes);
+      const totalLines = splitFileText(request.content).lines.length;
+      const syntax = checkSyntaxTsFallback(relativePath, request.content);
+
+      return {
+        ok: true,
+        path: relativePath,
+        created: !existed,
+        bytesWritten: bytes.byteLength,
+        totalLines,
+        newEtag,
+        syntax,
       };
     },
   };

@@ -74,6 +74,7 @@ describe("makeAgentGatewayFastFileTools", () => {
         "saint_code_read",
         "saint_code_search",
         "saint_batch",
+        "saint_write_file",
         "saint_patch_lines",
         "saint_patch_symbol",
         "saint_replace_in_files",
@@ -84,6 +85,7 @@ describe("makeAgentGatewayFastFileTools", () => {
         expect(tool.definition._meta).toEqual({ "anthropic/alwaysLoad": true });
       }
       for (const writeName of [
+        "saint_write_file",
         "saint_patch_lines",
         "saint_patch_symbol",
         "saint_replace_in_files",
@@ -514,6 +516,47 @@ describe("makeAgentGatewayFastFileTools", () => {
       expect(missing.isError).toBe(true);
       expect(missing.text).toContain("Did you mean:");
       expect(missing.text).toContain("src/engine.ts");
+
+      // 4. saint_write_file creates nested files atomically, guards overwrite, and works inside saint_batch
+      const createdBatch = await callTool(
+        tools,
+        "saint_batch",
+        {
+          calls: [
+            {
+              tool: "saint_write_file",
+              arguments: {
+                path: "src/newdir/helper.ts",
+                content: "export const doubled = (n: number): number => n * 2;\n",
+              },
+            },
+            {
+              tool: "saint_code_read",
+              arguments: { path: "src/newdir/helper.ts", mode: "lines" },
+            },
+          ],
+        },
+        ctx,
+      );
+      expect(createdBatch.isError).toBe(false);
+      expect(createdBatch.json.ok).toBe(true);
+      expect(createdBatch.json.results[0].result).toMatchObject({
+        ok: true,
+        created: true,
+        totalLines: 1,
+      });
+      expect(createdBatch.json.results[1].result.content).toContain("export const doubled");
+
+      // Overwrite blocked unless overwrite:true or matching etag
+      const blockedOverwrite = await callTool(
+        tools,
+        "saint_write_file",
+        { path: "src/newdir/helper.ts", content: "export const x = 1;\n" },
+        ctx,
+      );
+      expect(blockedOverwrite.isError).toBe(false);
+      expect(blockedOverwrite.json.ok).toBe(false);
+      expect(blockedOverwrite.json.conflict).toBe(true);
     } finally {
       await rm(workspace, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
     }

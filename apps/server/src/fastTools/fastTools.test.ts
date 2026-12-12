@@ -86,6 +86,8 @@ describe("RustBridgeFastToolsEngine protocol & fallback resilience", () => {
                 else if (req.op === "syntaxCheck")
                   result = await tsEngine.syntaxCheck(req.params as never);
                 else if (req.op === "repoMap") result = await tsEngine.repoMap(req.params as never);
+                else if (req.op === "writeFile")
+                  result = await tsEngine.writeFile(req.params as never);
                 socket.write(`${JSON.stringify({ id: req.id, ok: true, result })}\n`);
               } catch (error) {
                 const code = error instanceof FastToolsError ? error.code : "internal";
@@ -267,6 +269,10 @@ describe("RustBridgeFastToolsEngine protocol & fallback resilience", () => {
       expect((rustSnap.syntaxErrorResult as { ok: boolean }).ok).toBe(false);
       expect(rustSnap.repoMapResult).toEqual(tsSnap.repoMapResult);
       expect(rustSnap.searchLongLine).toEqual(tsSnap.searchLongLine);
+      expect(rustSnap.writeFileCreated).toEqual(tsSnap.writeFileCreated);
+      expect(rustSnap.writeFileConflict).toEqual(tsSnap.writeFileConflict);
+      expect(rustSnap.writeFileUpdated).toEqual(tsSnap.writeFileUpdated);
+      expect(rustSnap.writeFileAfter).toBe(tsSnap.writeFileAfter);
     } finally {
       rustEngine.dispose?.();
       child.stdin.end();

@@ -25,7 +25,7 @@ describe("orchestration/effortRouter", () => {
     });
   });
 
-  it("routes Antigravity Gemini models dynamically across low/medium/high and xhigh on Neon/Hydrogen", () => {
+  it("routes Antigravity Gemini speed-first on turn 1 (low/medium) and escalates to high/xhigh on error or retry", () => {
     const carbon = {
       provider: "antigravity" as const,
       model: "Gemini 4 Carbon",
@@ -39,8 +39,23 @@ describe("orchestration/effortRouter", () => {
     ).toMatchObject({
       routed: true,
       resolvedEffort: "low",
+      reason: "simple-task",
       modelSelection: { options: { reasoningEffort: "low" } },
     });
+    // First-pass complex task stays at fast `medium` on Antigravity Gemini
+    expect(
+      resolveAutoModelSelectionEffort({
+        modelSelection: carbon,
+        prompt:
+          "Audit the security architecture and refactor the multi-file concurrency deadlock across the workspace.",
+      }),
+    ).toMatchObject({
+      routed: true,
+      resolvedEffort: "medium",
+      reason: "complex-task+fast-first",
+      modelSelection: { options: { reasoningEffort: "medium" } },
+    });
+    // Failure or explicit retry escalates to `high` on Carbon (cap) and `xhigh` on Neon
     expect(
       resolveAutoModelSelectionEffort({
         modelSelection: carbon,
@@ -51,6 +66,18 @@ describe("orchestration/effortRouter", () => {
     ).toMatchObject({
       routed: true,
       resolvedEffort: "high",
+      reason: "complex-task+escalated",
+      modelSelection: { options: { reasoningEffort: "high" } },
+    });
+    expect(
+      resolveAutoModelSelectionEffort({
+        modelSelection: carbon,
+        prompt: "The unit test is still failing after that change, please fix the error.",
+      }),
+    ).toMatchObject({
+      routed: true,
+      resolvedEffort: "high",
+      reason: "standard-task+escalated",
       modelSelection: { options: { reasoningEffort: "high" } },
     });
 
@@ -64,11 +91,24 @@ describe("orchestration/effortRouter", () => {
         modelSelection: neon,
         prompt:
           "Audit the security architecture and refactor the multi-file concurrency deadlock across the workspace.",
+      }),
+    ).toMatchObject({
+      routed: true,
+      resolvedEffort: "medium",
+      reason: "complex-task+fast-first",
+      modelSelection: { options: { reasoningEffort: "medium" } },
+    });
+    expect(
+      resolveAutoModelSelectionEffort({
+        modelSelection: neon,
+        prompt:
+          "Audit the security architecture and refactor the multi-file concurrency deadlock across the workspace.",
         previousTurnFailed: true,
       }),
     ).toMatchObject({
       routed: true,
       resolvedEffort: "xhigh",
+      reason: "complex-task+escalated",
       modelSelection: { options: { reasoningEffort: "xhigh" } },
     });
   });
