@@ -22,6 +22,18 @@ import type { WhatsNewEntry } from "./logic";
 
 export const WHATS_NEW_ENTRIES: readonly WhatsNewEntry[] = [
   {
+    version: "1.5.1",
+    date: "Dec 12",
+    features: [
+      {
+        id: "windows-webview2-browser-panel-deadlock-fix",
+        title: "Fixed Windows desktop freeze when opening or resizing the browser panel",
+        description:
+          "Resolved an intermittent Windows UI hang caused by synchronous WebView2 child creation on Tauri's main thread during browser panel open, resize, tab switching, and URL navigation, with serialized background webview syncing so rapid layout resizes stay responsive.",
+      },
+    ],
+  },
+  {
     version: "1.5.0",
     date: "Dec 12",
     features: [

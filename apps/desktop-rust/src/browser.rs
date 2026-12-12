@@ -394,6 +394,12 @@ pub struct BrowserManager {
     tab_last_used: Mutex<HashMap<String, u64>>,
     tab_started_at: Mutex<HashMap<String, String>>,
     usage_clock: AtomicU64,
+    /// Serializes native child-webview creation, bounds updates, navigation, and eviction
+    /// across concurrent `spawn_blocking` workers.
+    /// INVARIANT: Never acquire on the Tauri main UI thread (`run_on_main_thread`, sync
+    /// `#[tauri::command]`, or window/webview event callbacks), because `Window::add_child`
+    /// and `Webview::url` block waiting for the main UI thread (`wry#583`).
+    native_webview_lock: Mutex<()>,
     pipe_path: String,
     capability: String,
 }
@@ -408,6 +414,7 @@ impl BrowserManager {
             tab_last_used: Mutex::new(HashMap::new()),
             tab_started_at: Mutex::new(HashMap::new()),
             usage_clock: AtomicU64::new(0),
+            native_webview_lock: Mutex::new(()),
             pipe_path,
             capability,
         }
@@ -990,10 +997,24 @@ impl BrowserManager {
     }
 
     #[cfg(test)]
-    pub fn sync_native_webviews(&self, _app: &tauri::AppHandle) {}
+    pub fn sync_native_webviews(&self, _app: &tauri::AppHandle) {
+        let _guard = self
+            .native_webview_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+    }
 
     #[cfg(not(test))]
     pub fn sync_native_webviews(&self, app: &tauri::AppHandle) {
+        let _guard = self
+            .native_webview_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.sync_native_webviews_locked(app);
+    }
+
+    #[cfg(not(test))]
+    fn sync_native_webviews_locked(&self, app: &tauri::AppHandle) {
         let visible_thread = self.visible_thread_id.lock().ok().and_then(|g| g.clone());
         let active_target = {
             let Ok(guard) = self.threads.lock() else {
@@ -1106,17 +1127,26 @@ impl BrowserManager {
                         self.update_tab_url_from_webview(&evict_tab_id, live_url.as_str());
                     }
                 }
-                self.close_native_webview(app, &evict_tab_id);
+                self.close_native_webview_locked(app, &evict_tab_id);
                 self.forget_tab_usage(&evict_tab_id);
             }
         }
     }
 
     #[cfg(test)]
-    pub fn navigate_native_webview(&self, _app: &tauri::AppHandle, _tab_id: &str, _url: &str) {}
+    pub fn navigate_native_webview(&self, _app: &tauri::AppHandle, _tab_id: &str, _url: &str) {
+        let _guard = self
+            .native_webview_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+    }
 
     #[cfg(not(test))]
     pub fn navigate_native_webview(&self, app: &tauri::AppHandle, tab_id: &str, url: &str) {
+        let _guard = self
+            .native_webview_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let label = Self::webview_label_for_tab(tab_id);
         if let Some(webview) = app.get_webview(&label) {
             if url == "about:blank" {
@@ -1125,20 +1155,29 @@ impl BrowserManager {
                 let _ = webview.navigate(parsed);
             }
         }
-        self.sync_native_webviews(app);
+        self.sync_native_webviews_locked(app);
     }
 
     #[cfg(test)]
-    pub fn reload_native_webview(&self, _app: &tauri::AppHandle, _tab_id: &str) {}
+    pub fn reload_native_webview(&self, _app: &tauri::AppHandle, _tab_id: &str) {
+        let _guard = self
+            .native_webview_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+    }
 
     #[cfg(not(test))]
     pub fn reload_native_webview(&self, app: &tauri::AppHandle, tab_id: &str) {
+        let _guard = self
+            .native_webview_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let label = Self::webview_label_for_tab(tab_id);
         if let Some(webview) = app.get_webview(&label) {
             self.touch_tab(tab_id);
             let _ = webview.eval("window.location.reload();");
         } else {
-            self.sync_native_webviews(app);
+            self.sync_native_webviews_locked(app);
         }
     }
 
@@ -1154,16 +1193,75 @@ impl BrowserManager {
     }
 
     #[cfg(test)]
-    pub fn close_native_webview(&self, _app: &tauri::AppHandle, _tab_id: &str) {}
+    pub fn close_native_webview(&self, _app: &tauri::AppHandle, _tab_id: &str) {
+        let _guard = self
+            .native_webview_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+    }
 
     #[cfg(not(test))]
     pub fn close_native_webview(&self, app: &tauri::AppHandle, tab_id: &str) {
+        let _guard = self
+            .native_webview_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.close_native_webview_locked(app, tab_id);
+    }
+
+    #[cfg(not(test))]
+    fn close_native_webview_locked(&self, app: &tauri::AppHandle, tab_id: &str) {
         let label = Self::webview_label_for_tab(tab_id);
         if let Some(webview) = app.get_webview(&label) {
             let _ = webview.hide();
             let _ = webview.close();
         }
         linux_overlay::remove(&label);
+    }
+
+    #[cfg(test)]
+    pub fn close_closed_thread_webviews(&self, _app: &tauri::AppHandle, _thread_id: &str) {
+        let _guard = self
+            .native_webview_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+    }
+
+    /// Closes native child webviews belonging to `thread_id` only if that session is still
+    /// closed, plus any resident `browser-tab-*` webviews whose session was pruned from
+    /// memory, then syncs the active visible webview. Safe against `close` -> `open` races.
+    #[cfg(not(test))]
+    pub fn close_closed_thread_webviews(&self, app: &tauri::AppHandle, thread_id: &str) {
+        let _guard = self
+            .native_webview_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (closed_thread_tabs, known_tabs) = {
+            let Ok(guard) = self.threads.lock() else {
+                return;
+            };
+            let closed_thread_tabs: Vec<String> = guard
+                .get(thread_id)
+                .filter(|s| !s.state.open)
+                .map(|s| s.state.tabs.iter().map(|t| t.id.clone()).collect())
+                .unwrap_or_default();
+            let known_tabs: std::collections::HashSet<String> = guard
+                .values()
+                .flat_map(|s| s.state.tabs.iter().map(|t| t.id.clone()))
+                .collect();
+            (closed_thread_tabs, known_tabs)
+        };
+        for tab_id in closed_thread_tabs {
+            self.close_native_webview_locked(app, &tab_id);
+        }
+        for label in app.webviews().keys() {
+            if let Some(tab_id) = label.strip_prefix("browser-tab-") {
+                if !known_tabs.contains(tab_id) {
+                    self.close_native_webview_locked(app, tab_id);
+                }
+            }
+        }
+        self.sync_native_webviews_locked(app);
     }
 
     #[cfg(all(target_os = "windows", not(test)))]
@@ -1313,7 +1411,7 @@ impl BrowserManager {
     }
 
     #[cfg(not(test))]
-    fn schedule_main_thread_ui_update(
+    fn schedule_native_ui_update(
         self: &Arc<Self>,
         app: &tauri::AppHandle,
         request_open_panel_thread_id: Option<String>,
@@ -1322,32 +1420,42 @@ impl BrowserManager {
         reload_tab_id: Option<String>,
         close_tab_id: Option<String>,
     ) {
+        if let Some(tid) = request_open_panel_thread_id {
+            crate::emit_app_event(
+                app,
+                "desktop:browser-use-request-open-panel",
+                &serde_json::json!({ "threadId": tid }),
+            );
+        }
+        crate::emit_app_event(app, "desktop:browser-state", &state);
+
+        // Must run off the Tauri main UI thread: `navigate_native_webview`,
+        // `reload_native_webview`, and `sync_native_webviews` may call `Window::add_child`
+        // and acquire `native_webview_lock`, which deadlocks on Windows if invoked on the
+        // main thread (`wry#583`).
         let mgr = Arc::clone(self);
-        let app_for_main = app.clone();
-        let _ = app.run_on_main_thread(move || {
-            if let Some(tid) = request_open_panel_thread_id {
-                crate::emit_app_event(
-                    &app_for_main,
-                    "desktop:browser-use-request-open-panel",
-                    &serde_json::json!({ "threadId": tid }),
-                );
-            }
-            crate::emit_app_event(&app_for_main, "desktop:browser-state", &state);
+        let app_for_worker = app.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            let mut synced = false;
             if let Some(tab_id) = close_tab_id {
-                mgr.close_native_webview(&app_for_main, &tab_id);
+                mgr.close_native_webview(&app_for_worker, &tab_id);
             }
             if let Some((tab_id, url)) = navigate_tab {
-                mgr.navigate_native_webview(&app_for_main, &tab_id, &url);
+                mgr.navigate_native_webview(&app_for_worker, &tab_id, &url);
+                synced = true;
             }
             if let Some(tab_id) = reload_tab_id {
-                mgr.reload_native_webview(&app_for_main, &tab_id);
+                mgr.reload_native_webview(&app_for_worker, &tab_id);
+                synced = true;
             }
-            mgr.sync_native_webviews(&app_for_main);
+            if !synced {
+                mgr.sync_native_webviews(&app_for_worker);
+            }
         });
     }
 
     #[cfg(test)]
-    fn schedule_main_thread_ui_update(
+    fn schedule_native_ui_update(
         self: &Arc<Self>,
         _app: &tauri::AppHandle,
         _request_open_panel_thread_id: Option<String>,
@@ -1469,7 +1577,7 @@ impl BrowserManager {
                 let final_url = bounded_non_empty_url(&active_tab.url);
 
                 if let Some(app) = app_handle {
-                    self.schedule_main_thread_ui_update(
+                    self.schedule_native_ui_update(
                         app,
                         if show {
                             Some(thread_id.to_string())
@@ -1515,7 +1623,7 @@ impl BrowserManager {
                     .unwrap_or_else(|| normalized.clone());
 
                 if let Some(app) = app_handle {
-                    self.schedule_main_thread_ui_update(
+                    self.schedule_native_ui_update(
                         app,
                         None,
                         state,
@@ -1548,7 +1656,7 @@ impl BrowserManager {
                     .unwrap_or_else(|| target_tab.url.clone());
 
                 if let Some(app) = app_handle {
-                    self.schedule_main_thread_ui_update(
+                    self.schedule_native_ui_update(
                         app,
                         None,
                         state,
@@ -1581,7 +1689,7 @@ impl BrowserManager {
                     .unwrap_or_else(|| target_tab.url.clone());
 
                 if let Some(app) = app_handle {
-                    self.schedule_main_thread_ui_update(
+                    self.schedule_native_ui_update(
                         app,
                         None,
                         state,
@@ -1607,7 +1715,7 @@ impl BrowserManager {
                 );
                 let state = self.get_state(thread_id);
                 if let Some(app) = app_handle {
-                    self.schedule_main_thread_ui_update(
+                    self.schedule_native_ui_update(
                         app,
                         None,
                         state,
@@ -1638,7 +1746,7 @@ impl BrowserManager {
                 self.resize_panel(thread_id, w as f64, h as f64);
                 let state = self.get_state(thread_id);
                 if let Some(app) = app_handle {
-                    self.schedule_main_thread_ui_update(app, None, state, None, None, None);
+                    self.schedule_native_ui_update(app, None, state, None, None, None);
                 }
 
                 Ok(serde_json::json!({
@@ -1717,7 +1825,7 @@ impl BrowserManager {
                 });
                 let next_active_tab_id = next_state.active_tab_id.clone();
                 if let Some(app) = app_handle {
-                    self.schedule_main_thread_ui_update(
+                    self.schedule_native_ui_update(
                         app,
                         None,
                         next_state,
@@ -2483,6 +2591,86 @@ mod tests {
             tab_id: tab2.clone(),
         });
         assert!(!manager.tab_last_used.lock().unwrap().contains_key(&tab2));
+    }
+
+    #[test]
+    fn concurrent_browser_mutations_and_native_lock_do_not_deadlock() {
+        let manager = Arc::new(BrowserManager::new());
+        let mut handles = Vec::new();
+        for worker in 0..8usize {
+            let mgr = Arc::clone(&manager);
+            handles.push(std::thread::spawn(move || {
+                let tid = format!("t-concurrent-{}", worker % 2);
+                for iter in 0..40usize {
+                    let opened = mgr.open(BrowserOpenInput {
+                        thread_id: tid.clone(),
+                        initial_url: Some(format!("https://example.com/{worker}/{iter}")),
+                    });
+                    mgr.set_panel_bounds(BrowserSetPanelBoundsInput {
+                        thread_id: tid.clone(),
+                        bounds: Some(BrowserPanelBounds {
+                            x: 10.0,
+                            y: 20.0,
+                            width: 640.0 + (iter as f64),
+                            height: 480.0,
+                        }),
+                        surface: None,
+                        occluded: Some(false),
+                        preview: None,
+                        page_zoom_factor: Some(1.0),
+                    });
+                    {
+                        // Mirror `sync_native_webviews` lock order: `native_webview_lock` -> `visible_thread_id` -> `threads`.
+                        let _native_guard = mgr.native_webview_lock.lock().unwrap();
+                        let _ = mgr.visible_thread_id.lock().unwrap().clone();
+                        let _ = mgr.get_state(&tid);
+                    }
+                    if let Some(tab_id) = opened.active_tab_id {
+                        mgr.navigate(BrowserNavigateInput {
+                            thread_id: tid.clone(),
+                            tab_id: Some(tab_id.clone()),
+                            url: format!("https://example.org/{worker}/{iter}"),
+                        });
+                        let _ = mgr.go_back(BrowserTabInput {
+                            thread_id: tid.clone(),
+                            tab_id: tab_id.clone(),
+                        });
+                        let _ = mgr.go_forward(BrowserTabInput {
+                            thread_id: tid.clone(),
+                            tab_id,
+                        });
+                    }
+                    if iter % 7 == 0 {
+                        let added = mgr.new_tab(BrowserNewTabInput {
+                            thread_id: tid.clone(),
+                            url: Some("about:blank".into()),
+                            activate: Some(true),
+                        });
+                        if added.tabs.len() > 3 {
+                            if let Some(first) = added.tabs.first() {
+                                mgr.close_tab(BrowserTabInput {
+                                    thread_id: tid.clone(),
+                                    tab_id: first.id.clone(),
+                                });
+                            }
+                        }
+                    }
+                    if iter % 11 == 0 {
+                        mgr.hide(&tid);
+                    }
+                    if iter % 13 == 0 {
+                        mgr.close(&tid);
+                    }
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("concurrent browser worker should not panic");
+        }
+        let s0 = manager.get_state("t-concurrent-0");
+        let s1 = manager.get_state("t-concurrent-1");
+        assert!(s0.version > 1);
+        assert!(s1.version > 1);
     }
 }
 

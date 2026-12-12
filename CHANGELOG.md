@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.5.1 — 2026-12-12
+
+**Fixed a Windows desktop UI freeze (0% CPU deadlock) when opening, resizing, or navigating tabs in the integrated browser panel.**
+
+### Fixed
+
+- **Windows desktop hang when creating or resizing integrated browser WebView2 tabs (`apps/desktop-rust/src/lib.rs`, `apps/desktop-rust/src/browser.rs`)**: converted all 11 native-webview-mutating `desktop_browser_*` Tauri commands (`open`, `close`, `hide`, `set_bounds`, `navigate`, `reload`, `go_back`, `go_forward`, `new_tab`, `close_tab`, `select_tab`) from synchronous main-thread commands to `async fn` backed by `tauri::async_runtime::spawn_blocking`, moved RPC UI sync (`schedule_native_ui_update`) off `app.run_on_main_thread` so `Window::add_child` never re-enters WebView2's STA message pump inside a synchronous IPC callback (`wry#583`), serialized concurrent native child-webview lifecycle operations with `native_webview_lock` (including `close` → `open` race protection via `close_closed_thread_webviews`), and added main-thread deadlock and multi-threaded concurrency regression tests.
+
 ## 1.5.0 — 2026-12-12
 
 **Saint Fast Harness with native Rust `fast_tools_host` in-place code tools, automatic `Auto` reasoning effort routing across Codex, Claude, and Antigravity, integrated Tauri browser host RPC & Windows WebView2 screenshot fixes, and Windows cross-platform runtime reliability improvements.**

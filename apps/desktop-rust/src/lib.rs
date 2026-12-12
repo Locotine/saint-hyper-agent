@@ -2387,12 +2387,12 @@ fn desktop_lan_relay_revoke_all_sessions(
 }
 
 #[tauri::command]
-fn desktop_browser_open(
+async fn desktop_browser_open(
     app: tauri::AppHandle,
     webview: tauri::Webview,
     state: State<'_, Arc<DesktopSharedState>>,
     input: BrowserOpenInput,
-) -> ThreadBrowserState {
+) -> Result<ThreadBrowserState, String> {
     let had_tabs = !state.browser.get_state(&input.thread_id).tabs.is_empty();
     let has_initial_url = input
         .initial_url
@@ -2400,41 +2400,61 @@ fn desktop_browser_open(
         .is_some_and(|raw| !raw.trim().is_empty());
     let next = state.browser.open(input);
     emit_window_event(&webview, "desktop:browser-state", &next);
-    if had_tabs && has_initial_url {
-        if let Some(active_id) = next.active_tab_id.as_deref() {
-            if let Some(url) = state.browser.tab_url(&next.thread_id, active_id) {
-                state.browser.navigate_native_webview(&app, active_id, &url);
-            }
+    let nav_target = if had_tabs && has_initial_url {
+        next.active_tab_id.as_deref().and_then(|active_id| {
+            state
+                .browser
+                .tab_url(&next.thread_id, active_id)
+                .map(|url| (active_id.to_string(), url))
+        })
+    } else {
+        None
+    };
+    let browser = Arc::clone(&state.browser);
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Some((active_id, url)) = nav_target {
+            browser.navigate_native_webview(&app, &active_id, &url);
+        } else {
+            browser.sync_native_webviews(&app);
         }
-    }
-    state.browser.sync_native_webviews(&app);
-    next
+    })
+    .await
+    .map_err(|err| err.to_string())?;
+    Ok(next)
 }
 
 #[tauri::command]
-fn desktop_browser_close(
+async fn desktop_browser_close(
     app: tauri::AppHandle,
     webview: tauri::Webview,
     state: State<'_, Arc<DesktopSharedState>>,
     input: BrowserThreadInput,
-) -> ThreadBrowserState {
-    for tab_id in state.browser.tab_ids_for_thread(&input.thread_id) {
-        state.browser.close_native_webview(&app, &tab_id);
-    }
-    let next = state.browser.close(&input.thread_id);
+) -> Result<ThreadBrowserState, String> {
+    let thread_id = input.thread_id;
+    let next = state.browser.close(&thread_id);
     emit_window_event(&webview, "desktop:browser-state", &next);
-    state.browser.sync_native_webviews(&app);
-    next
+    let browser = Arc::clone(&state.browser);
+    tauri::async_runtime::spawn_blocking(move || {
+        browser.close_closed_thread_webviews(&app, &thread_id);
+    })
+    .await
+    .map_err(|err| err.to_string())?;
+    Ok(next)
 }
 
 #[tauri::command]
-fn desktop_browser_hide(
+async fn desktop_browser_hide(
     app: tauri::AppHandle,
     state: State<'_, Arc<DesktopSharedState>>,
     input: BrowserThreadInput,
-) {
+) -> Result<(), String> {
     state.browser.hide(&input.thread_id);
-    state.browser.sync_native_webviews(&app);
+    let browser = Arc::clone(&state.browser);
+    tauri::async_runtime::spawn_blocking(move || {
+        browser.sync_native_webviews(&app);
+    })
+    .await
+    .map_err(|err| err.to_string())
 }
 
 #[tauri::command]
@@ -2446,13 +2466,18 @@ fn desktop_browser_get_state(
 }
 
 #[tauri::command]
-fn desktop_browser_set_bounds(
+async fn desktop_browser_set_bounds(
     app: tauri::AppHandle,
     state: State<'_, Arc<DesktopSharedState>>,
     input: BrowserSetPanelBoundsInput,
-) {
+) -> Result<(), String> {
     state.browser.set_panel_bounds(input);
-    state.browser.sync_native_webviews(&app);
+    let browser = Arc::clone(&state.browser);
+    tauri::async_runtime::spawn_blocking(move || {
+        browser.sync_native_webviews(&app);
+    })
+    .await
+    .map_err(|err| err.to_string())
 }
 
 #[tauri::command]
@@ -2531,106 +2556,153 @@ fn desktop_browser_capture_preview(_input: BrowserTabInput) -> Option<String> {
 }
 
 #[tauri::command]
-fn desktop_browser_navigate(
+async fn desktop_browser_navigate(
     app: tauri::AppHandle,
     webview: tauri::Webview,
     state: State<'_, Arc<DesktopSharedState>>,
     input: BrowserNavigateInput,
-) -> ThreadBrowserState {
+) -> Result<ThreadBrowserState, String> {
     let explicit_tab_id = input.tab_id.clone();
     let next = state.browser.navigate(input);
     emit_window_event(&webview, "desktop:browser-state", &next);
-    let target_tab_id = explicit_tab_id.or_else(|| next.active_tab_id.clone());
-    if let Some(tab_id) = target_tab_id.as_deref() {
-        if let Some(url) = state.browser.tab_url(&next.thread_id, tab_id) {
-            state.browser.navigate_native_webview(&app, tab_id, &url);
+    let nav_target = explicit_tab_id
+        .or_else(|| next.active_tab_id.clone())
+        .and_then(|tab_id| {
+            state
+                .browser
+                .tab_url(&next.thread_id, &tab_id)
+                .map(|url| (tab_id, url))
+        });
+    let browser = Arc::clone(&state.browser);
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Some((tab_id, url)) = nav_target {
+            browser.navigate_native_webview(&app, &tab_id, &url);
+        } else {
+            browser.sync_native_webviews(&app);
         }
-    }
-    next
+    })
+    .await
+    .map_err(|err| err.to_string())?;
+    Ok(next)
 }
 
 #[tauri::command]
-fn desktop_browser_reload(
+async fn desktop_browser_reload(
     app: tauri::AppHandle,
     state: State<'_, Arc<DesktopSharedState>>,
     input: BrowserTabInput,
-) -> ThreadBrowserState {
-    state.browser.reload_native_webview(&app, &input.tab_id);
-    state.browser.get_state(&input.thread_id)
+) -> Result<ThreadBrowserState, String> {
+    let tab_id = input.tab_id;
+    let thread_id = input.thread_id;
+    let browser = Arc::clone(&state.browser);
+    tauri::async_runtime::spawn_blocking(move || {
+        browser.reload_native_webview(&app, &tab_id);
+    })
+    .await
+    .map_err(|err| err.to_string())?;
+    Ok(state.browser.get_state(&thread_id))
 }
 
 #[tauri::command]
-fn desktop_browser_go_back(
+async fn desktop_browser_go_back(
     app: tauri::AppHandle,
     webview: tauri::Webview,
     state: State<'_, Arc<DesktopSharedState>>,
     input: BrowserTabInput,
-) -> ThreadBrowserState {
+) -> Result<ThreadBrowserState, String> {
     let tab_id = input.tab_id.clone();
     let thread_id = input.thread_id.clone();
     let next = state.browser.go_back(input);
     emit_window_event(&webview, "desktop:browser-state", &next);
-    if let Some(url) = state.browser.tab_url(&thread_id, &tab_id) {
-        state.browser.navigate_native_webview(&app, &tab_id, &url);
-    }
-    next
+    let nav_url = state.browser.tab_url(&thread_id, &tab_id);
+    let browser = Arc::clone(&state.browser);
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Some(url) = nav_url {
+            browser.navigate_native_webview(&app, &tab_id, &url);
+        }
+    })
+    .await
+    .map_err(|err| err.to_string())?;
+    Ok(next)
 }
 
 #[tauri::command]
-fn desktop_browser_go_forward(
+async fn desktop_browser_go_forward(
     app: tauri::AppHandle,
     webview: tauri::Webview,
     state: State<'_, Arc<DesktopSharedState>>,
     input: BrowserTabInput,
-) -> ThreadBrowserState {
+) -> Result<ThreadBrowserState, String> {
     let tab_id = input.tab_id.clone();
     let thread_id = input.thread_id.clone();
     let next = state.browser.go_forward(input);
     emit_window_event(&webview, "desktop:browser-state", &next);
-    if let Some(url) = state.browser.tab_url(&thread_id, &tab_id) {
-        state.browser.navigate_native_webview(&app, &tab_id, &url);
-    }
-    next
+    let nav_url = state.browser.tab_url(&thread_id, &tab_id);
+    let browser = Arc::clone(&state.browser);
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Some(url) = nav_url {
+            browser.navigate_native_webview(&app, &tab_id, &url);
+        }
+    })
+    .await
+    .map_err(|err| err.to_string())?;
+    Ok(next)
 }
 
 #[tauri::command]
-fn desktop_browser_new_tab(
+async fn desktop_browser_new_tab(
     app: tauri::AppHandle,
     webview: tauri::Webview,
     state: State<'_, Arc<DesktopSharedState>>,
     input: BrowserNewTabInput,
-) -> ThreadBrowserState {
+) -> Result<ThreadBrowserState, String> {
     let next = state.browser.new_tab(input);
     emit_window_event(&webview, "desktop:browser-state", &next);
-    state.browser.sync_native_webviews(&app);
-    next
+    let browser = Arc::clone(&state.browser);
+    tauri::async_runtime::spawn_blocking(move || {
+        browser.sync_native_webviews(&app);
+    })
+    .await
+    .map_err(|err| err.to_string())?;
+    Ok(next)
 }
 
 #[tauri::command]
-fn desktop_browser_close_tab(
+async fn desktop_browser_close_tab(
     app: tauri::AppHandle,
     webview: tauri::Webview,
     state: State<'_, Arc<DesktopSharedState>>,
     input: BrowserTabInput,
-) -> ThreadBrowserState {
-    state.browser.close_native_webview(&app, &input.tab_id);
+) -> Result<ThreadBrowserState, String> {
+    let closed_tab_id = input.tab_id.clone();
     let next = state.browser.close_tab(input);
     emit_window_event(&webview, "desktop:browser-state", &next);
-    state.browser.sync_native_webviews(&app);
-    next
+    let browser = Arc::clone(&state.browser);
+    tauri::async_runtime::spawn_blocking(move || {
+        browser.close_native_webview(&app, &closed_tab_id);
+        browser.sync_native_webviews(&app);
+    })
+    .await
+    .map_err(|err| err.to_string())?;
+    Ok(next)
 }
 
 #[tauri::command]
-fn desktop_browser_select_tab(
+async fn desktop_browser_select_tab(
     app: tauri::AppHandle,
     webview: tauri::Webview,
     state: State<'_, Arc<DesktopSharedState>>,
     input: BrowserTabInput,
-) -> ThreadBrowserState {
+) -> Result<ThreadBrowserState, String> {
     let next = state.browser.select_tab(input);
     emit_window_event(&webview, "desktop:browser-state", &next);
-    state.browser.sync_native_webviews(&app);
-    next
+    let browser = Arc::clone(&state.browser);
+    tauri::async_runtime::spawn_blocking(move || {
+        browser.sync_native_webviews(&app);
+    })
+    .await
+    .map_err(|err| err.to_string())?;
+    Ok(next)
 }
 
 #[tauri::command]
@@ -3535,5 +3607,53 @@ mod event_bridge_tests {
         assert!(!super::should_hide_main_window_on_close("macos", true));
         assert!(!super::should_hide_main_window_on_close("windows", false));
         assert!(!super::should_hide_main_window_on_close("linux", false));
+    }
+
+    #[test]
+    fn browser_webview_creating_commands_are_async_to_avoid_webview2_deadlock() {
+        let lib_src = include_str!("lib.rs");
+        // Every Tauri command that directly or indirectly triggers `sync_native_webviews`
+        // (`Window::add_child`) MUST be `async fn` so WebView2 does not deadlock in a
+        // synchronous IPC callback on Windows (`wry#583`).
+        for cmd in [
+            "desktop_browser_open",
+            "desktop_browser_close",
+            "desktop_browser_hide",
+            "desktop_browser_set_bounds",
+            "desktop_browser_navigate",
+            "desktop_browser_reload",
+            "desktop_browser_go_back",
+            "desktop_browser_go_forward",
+            "desktop_browser_new_tab",
+            "desktop_browser_close_tab",
+            "desktop_browser_select_tab",
+        ] {
+            let async_sig = format!("async fn {cmd}(");
+            let sync_sig = format!("\nfn {cmd}(");
+            assert!(
+                lib_src.contains(&async_sig),
+                "expected `{cmd}` to be declared `async fn` to avoid Windows WebView2 main-thread deadlock"
+            );
+            assert!(
+                !lib_src.contains(&sync_sig),
+                "found synchronous `fn {cmd}(` declaration which deadlocks WebView2 on Windows"
+            );
+        }
+
+        let browser_src = include_str!("browser.rs");
+        for (_, rest) in browser_src.match_indices("run_on_main_thread(") {
+            let block: String = rest.lines().take(25).collect::<Vec<_>>().join("\n");
+            for forbidden in [
+                "sync_native_webviews",
+                "navigate_native_webview",
+                "reload_native_webview",
+                "close_closed_thread_webviews",
+            ] {
+                assert!(
+                    !block.contains(forbidden),
+                    "`run_on_main_thread` closure in browser.rs must never call `{forbidden}`"
+                );
+            }
+        }
     }
 }
