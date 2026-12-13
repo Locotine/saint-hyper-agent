@@ -4,6 +4,7 @@ import { describe, expect, it } from "vitest";
 import {
   checkpointRefForThreadTurn,
   checkpointRefForThreadTurnInManagedFamily,
+  checkpointRefForThreadTurnLive,
   checkpointRefForThreadTurnStartInManagedFamily,
   isManagedCheckpointRefForThread,
   parseManagedCheckpointRef,
@@ -51,6 +52,23 @@ describe("managed checkpoint refs", () => {
         TurnId.makeUnsafe("turn-1"),
       ),
     ).toMatch(/^refs\/historical\/checkpoints\/.+\/turn-start\//);
+  });
+
+  it("keeps live turn checkpoint refs compact while preserving managed parsing and turn prefixes", () => {
+    const uuidThreadId = ThreadId.makeUnsafe("11111111-2222-3333-4444-555555555555");
+    const uuidTurnId = TurnId.makeUnsafe("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee");
+    const baseRef = checkpointRefForThreadTurnLive(uuidThreadId, uuidTurnId);
+    const rev1Ref = checkpointRefForThreadTurnLive(uuidThreadId, uuidTurnId, "evt-live-revision-1");
+    const rev2Ref = checkpointRefForThreadTurnLive(uuidThreadId, uuidTurnId, "evt-live-revision-2");
+
+    expect(parseManagedCheckpointRef(baseRef)?.kind).toBe("turn-live");
+    expect(parseManagedCheckpointRef(rev1Ref)?.kind).toBe("turn-live");
+    expect(isManagedCheckpointRefForThread(rev1Ref, uuidThreadId)).toBe(true);
+    expect(rev1Ref.startsWith(`${baseRef}_`)).toBe(true);
+    expect(rev2Ref.startsWith(`${baseRef}_`)).toBe(true);
+    expect(rev1Ref).not.toBe(rev2Ref);
+    expect(parseManagedCheckpointRef(rev1Ref)?.valueToken.length).toBeLessThanOrEqual(33);
+    expect(rev1Ref.length).toBeLessThan(120);
   });
 });
 

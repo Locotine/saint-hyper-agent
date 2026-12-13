@@ -22,6 +22,30 @@ import type { WhatsNewEntry } from "./logic";
 
 export const WHATS_NEW_ENTRIES: readonly WhatsNewEntry[] = [
   {
+    version: "1.5.3",
+    date: "Dec 13",
+    features: [
+      {
+        id: "antigravity-code-mode-schema-fix",
+        title: "Fixed Antigravity startup error on Saint Code Mode tools",
+        description:
+          "Resolved the JSON Schema Draft 2020-12 duplicate `required` parameter error (`mcp_saint_saint_api_search`) that blocked Antigravity sessions from building their MCP toolbox, and added a gateway invariant preventing schema regressions across all Saint MCP tools.",
+      },
+      {
+        id: "code-mode-v3-speed-and-context",
+        title: "Faster, leaner Saint Code Mode execution with full accuracy",
+        description:
+          "Embedded a compact inline API index directly in `saint_api_execute`, raised the lossless inline output budget to 8 KiB with head/tail string compaction backed by the full Ledger payload, isolated broken MCP Connectors from catalog loading, and hardened QuickJS expression transpilation — cutting turn latency, tool calls, and token spend without sacrificing accuracy.",
+      },
+      {
+        id: "windows-checkpoint-longpaths-fix",
+        title: "Reliable Git checkpoints on deeply nested Windows repositories",
+        description:
+          "Compacted live-turn checkpoint ref names by ~80 characters and enabled per-command `core.longpaths=true` in GitCore so checkpoint capture and cleanup no longer hit Windows `MAX_PATH` (`Filename too long`) errors on deep folder paths.",
+      },
+    ],
+  },
+  {
     version: "1.5.2",
     date: "Dec 12",
     features: [

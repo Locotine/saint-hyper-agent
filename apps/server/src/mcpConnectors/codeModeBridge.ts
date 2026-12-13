@@ -199,7 +199,10 @@ export function makeMcpConnectorCodeModeBridge(input: {
         },
       });
 
-      extractJsonRpcPayload(initResponse);
+      yield* Effect.try({
+        try: () => extractJsonRpcPayload(initResponse),
+        catch: (err) => (err instanceof Error ? err : new Error(String(err))),
+      });
       state.sessionId = initResponse.sessionId ?? state.sessionId;
       state.initialized = true;
 
@@ -252,7 +255,10 @@ export function makeMcpConnectorCodeModeBridge(input: {
       if (response.sessionId) {
         state.sessionId = response.sessionId;
       }
-      return extractJsonRpcPayload(response);
+      return yield* Effect.try({
+        try: () => extractJsonRpcPayload(response),
+        catch: (err) => (err instanceof Error ? err : new Error(String(err))),
+      });
     });
 
   const loadToolsForConnector = (registration: AgentGatewayConnectorRegistration) =>
@@ -340,7 +346,10 @@ export function makeMcpConnectorCodeModeBridge(input: {
                 ),
           ),
         );
-        return unwrapMcpCallPayload(payload);
+        return yield* Effect.try({
+          try: () => unwrapMcpCallPayload(payload),
+          catch: (err) => (err instanceof Error ? err : new Error(String(err))),
+        });
       }).pipe(Effect.mapError((err) => (err instanceof Error ? err : new Error(String(err))))),
 
     invalidate: (connectorId) => {

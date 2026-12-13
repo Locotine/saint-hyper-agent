@@ -375,8 +375,10 @@ export function makeAgentGatewayMcpTransport(input: {
               .pipe(Effect.mapError((err) => new Error(`${err.code}: ${err.message}`))),
           ledger: input.codeMode.ledger,
           createdByForContext: (ctx) => `thread:${ctx.callerThreadId}`,
-          requireToolSummary: true,
         });
+        const sanitizedExecuteInputSchema = sanitizeToolInputSchema(
+          tools.executeDefinition.inputSchema,
+        ) as Record<string, unknown>;
         return {
           tools,
           servedSearchDefinition: {
@@ -386,13 +388,16 @@ export function makeAgentGatewayMcpTransport(input: {
               unknown
             >,
           },
-          servedExecuteDefinition: {
-            ...tools.executeDefinition,
-            inputSchema: sanitizeToolInputSchema(tools.executeDefinition.inputSchema) as Record<
-              string,
-              unknown
-            >,
-          },
+          servedExecuteDefinitionFor: (
+            ctx: Omit<ToolContext, "jsonRpcRequestId">,
+            requestId: JsonRpcId,
+          ) =>
+            tools.describeExecuteDefinition({ ...ctx, jsonRpcRequestId: requestId }).pipe(
+              Effect.map((def) => ({
+                ...def,
+                inputSchema: sanitizedExecuteInputSchema,
+              })),
+            ),
         };
       })()
     : null;
@@ -420,6 +425,13 @@ export function makeAgentGatewayMcpTransport(input: {
             const group = saintToolGroupFor(tool.definition.name);
             return group === null || !hidden.has(group);
           });
+          const codeModeTools =
+            codeModeRuntime && context.callerCapabilities.has("thread:read")
+              ? [
+                  codeModeRuntime.servedSearchDefinition,
+                  yield* codeModeRuntime.servedExecuteDefinitionFor(context, request.id),
+                ]
+              : [];
           return jsonRpcResult(request.id, {
             tools: [
               ...listed.map(servedDefinition),
@@ -427,9 +439,7 @@ export function makeAgentGatewayMcpTransport(input: {
               ...(listed.length < permitted.length
                 ? [SAINT_TOOLS_INDEX_DEFINITION, SAINT_TOOL_DISPATCH_DEFINITION]
                 : []),
-              ...(codeModeRuntime && context.callerCapabilities.has("thread:read")
-                ? [codeModeRuntime.servedSearchDefinition, codeModeRuntime.servedExecuteDefinition]
-                : []),
+              ...codeModeTools,
             ],
           });
         }

@@ -88,15 +88,27 @@ export function checkpointRefForThreadTurnStartInManagedFamily(
 
 // A tool-completion revision keeps each published live preview immutable. The
 // latest ref remains until the next revision or terminal checkpoint is published.
+// Hash turnId and revision to fixed-width tokens so loose ref lock files under
+// `.git/refs/saint/checkpoints/<thread>/turn-live/` stay well below Windows
+// MAX_PATH (260 chars) even for UUID ids and deeply nested repositories.
+const CHECKPOINT_LIVE_TOKEN_HEX_LENGTH = 16;
+
+function compactCheckpointToken(value: string): string {
+  return createHash("sha256")
+    .update(value)
+    .digest("hex")
+    .slice(0, CHECKPOINT_LIVE_TOKEN_HEX_LENGTH);
+}
+
 export function checkpointRefForThreadTurnLive(
   threadId: ThreadId,
   turnId: TurnId,
   revision?: string,
 ): CheckpointRef {
-  const suffix =
-    revision === undefined ? "" : `_${createHash("sha256").update(revision).digest("hex")}`;
+  const turnToken = compactCheckpointToken(turnId);
+  const suffix = revision === undefined ? "" : `_${compactCheckpointToken(revision)}`;
   return CheckpointRef.makeUnsafe(
-    `${CHECKPOINT_REFS_PREFIX}/${Encoding.encodeBase64Url(threadId)}/turn-live/${Encoding.encodeBase64Url(turnId)}${suffix}`,
+    `${CHECKPOINT_REFS_PREFIX}/${Encoding.encodeBase64Url(threadId)}/turn-live/${turnToken}${suffix}`,
   );
 }
 

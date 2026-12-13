@@ -69,7 +69,7 @@ export function renderSaintHarnessPolicy(capabilities: SaintHarnessCapabilities)
           : [
               "Hidden tool groups: inspect exact schemas via saint_tools {group}, then invoke via saint_tool_call {name, arguments}.",
             ]),
-        "For multi-step queries, filtering, joins, or connected MCPs (api.connectors.*), search TS signatures with saint_api_search and run async code in one turn with saint_api_execute.",
+        "For multi-step queries, joins, or api.connectors.*, call saint_api_execute directly via its inline API index (use saint_api_search only if unlisted).",
         "Give a completion report: outcome, checks, limitations. Inspect browser_screenshot({kind:'proof'}); embed artifactPath as ![Result description](/absolute/path.png), also for generated images. No secrets or invented proof; skip open-only proof.",
         "Call saint_e2e_review only when explicitly asked for E2E/end-to-end tests. Do not load it for unrelated work.",
         "For any-language requests involving Saint's in-app browser, use browser_* autonomously as its canonical, complete control surface; never substitute Chrome, Computer Use, Playwright, or OS automation, or change the user's active chat.",

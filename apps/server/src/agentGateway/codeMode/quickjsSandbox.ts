@@ -113,9 +113,9 @@ export function transpileCodeModeSource(rawCode: string): string {
     const inner = peelParentheses(stmt.expression);
     const exprSource = trimmed.replace(/;\s*$/, "");
     if (ts.isArrowFunction(inner) || ts.isFunctionExpression(inner)) {
-      wrappedTs = `const __saintFn = (${exprSource});\nglobalThis.__saintUserMain = async (api: any, console: any) => await __saintFn(api);\n`;
+      wrappedTs = `const __saintFn = (\n${exprSource}\n);\nglobalThis.__saintUserMain = async (api: any, console: any) => await __saintFn(api, console);\n`;
     } else {
-      wrappedTs = `globalThis.__saintUserMain = async (api: any, console: any) => {\n  return (${exprSource});\n};\n`;
+      wrappedTs = `globalThis.__saintUserMain = async (api: any, console: any) => {\n  return (\n${exprSource}\n  );\n};\n`;
     }
   } else {
     wrappedTs = `globalThis.__saintUserMain = async (api: any, console: any) => {\n${trimmed}\n};\n`;

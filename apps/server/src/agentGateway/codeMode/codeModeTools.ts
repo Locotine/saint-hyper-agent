@@ -26,6 +26,7 @@ import {
   buildSaintSdkEntries,
   type CodeModeSdkEntry,
   type ConnectorCatalogServerInput,
+  renderCompactApiIndex,
   resolveCodeModeEntry,
   SAINT_API_EXECUTE_TOOL,
   SAINT_API_SEARCH_TOOL,
@@ -74,6 +75,10 @@ export interface MakeCodeModeToolsOptions<Ctx> {
 export interface BuiltCodeModeTools<Ctx> {
   readonly searchDefinition: McpToolDefinition;
   readonly executeDefinition: McpToolDefinition;
+  readonly describeExecuteDefinition: (
+    context: Ctx,
+    options?: { readonly connectorProbeTimeoutMs?: number | undefined },
+  ) => Effect.Effect<McpToolDefinition>;
   readonly handleSearch: (
     args: Record<string, unknown>,
     context: Ctx,
@@ -99,7 +104,11 @@ function unwrapGatewayToolResult(result: McpToolCallResult): unknown {
 export function makeCodeModeTools<Ctx>(
   options: MakeCodeModeToolsOptions<Ctx>,
 ): BuiltCodeModeTools<Ctx> {
-  const requireSummary = options.requireToolSummary !== false;
+  // Default to false: no other Saint MCP tool declares `toolSummary`, and MCP
+  // clients such as Antigravity inject `toolSummary` into `properties` and
+  // append it to `required` automatically — advertising it here produces
+  // duplicate `required` entries that fail JSON Schema Draft 2020-12 validation.
+  const requireSummary = options.requireToolSummary === true;
 
   const toolSummaryProperty = requireSummary
     ? {
@@ -139,7 +148,7 @@ export function makeCodeModeTools<Ctx>(
           type: "integer",
           minimum: 1,
           maximum: 40,
-          description: "Max matching declarations returned (default: 15, max: 40).",
+          description: "Max matching declarations returned (default: 25, max: 40).",
         },
         ...toolSummaryProperty,
       },
@@ -151,7 +160,7 @@ export function makeCodeModeTools<Ctx>(
   const executeDefinition: McpToolDefinition = {
     name: SAINT_API_EXECUTE_TOOL,
     description:
-      "Execute an isolated async TypeScript/JavaScript snippet against `api.saint.*` and `api.connectors.*` inside a sandboxed QuickJS WASM isolate (0 network/fs, 32 MiB memory cap, max 50 API calls). Use loops, `Promise.all`, pagination, filtering, and cross-tool joins in code so only the distilled `return` value (<4 KiB; larger outputs spill to Ledger) enters context instead of multi-turn tool ping-pong.",
+      "Execute an isolated async TypeScript/JavaScript snippet against `api.saint.*` and `api.connectors.*` inside a sandboxed QuickJS WASM isolate (0 network/fs, 32 MiB memory cap, max 50 API calls). Pass the snippet in `code` (concise JS/TS using `Promise.all`, returning only the final projected fields). Use the compact API index below directly on Turn 1 without calling `saint_api_search` unless you need full parameter docs or unlisted tools.",
     inputSchema: {
       type: "object",
       properties: {
@@ -217,12 +226,48 @@ export function makeCodeModeTools<Ctx>(
       );
     });
 
+  const describeExecuteDefinition = (
+    context: Ctx,
+    describeOptions?: { readonly connectorProbeTimeoutMs?: number | undefined },
+  ): Effect.Effect<McpToolDefinition> =>
+    Effect.gen(function* () {
+      const saintCallable = yield* options.resolveSaintTools(context);
+      const saintEntries = buildSaintSdkEntries(saintCallable.map((item) => item.definition));
+      const probeTimeoutMs = describeOptions?.connectorProbeTimeoutMs ?? 800;
+      const connectorServers = options.resolveConnectors
+        ? yield* options.resolveConnectors(context).pipe(
+            Effect.timeoutOption(probeTimeoutMs),
+            Effect.map((opt) => (opt._tag === "Some" ? opt.value : [])),
+            Effect.catch(() => Effect.succeed([] as ReadonlyArray<ConnectorCatalogServerInput>)),
+          )
+        : [];
+      const connectorEntries = buildConnectorSdkEntries(connectorServers);
+      const index = renderCompactApiIndex([...saintEntries, ...connectorEntries]);
+      if (!index) {
+        return executeDefinition;
+      }
+      return {
+        ...executeDefinition,
+        description: `${executeDefinition.description}\n\nCompact API index (call directly via \`await api.<ns>.<method>(args)\`):\n${index}`,
+      };
+    });
+
   const handleExecute = (args: Record<string, unknown>, context: Ctx) =>
     Effect.gen(function* () {
-      if (typeof args.code !== "string" || args.code.trim().length === 0) {
+      // Accept common LLM parameter aliases (`script` / `source`) so a minor key
+      // slip never wastes a full LLM retry round-trip.
+      const rawCode =
+        typeof args.code === "string"
+          ? args.code
+          : typeof args.script === "string"
+            ? args.script
+            : typeof args.source === "string"
+              ? args.source
+              : "";
+      if (rawCode.trim().length === 0) {
         return mcpToolResultError("saint_api_execute requires a non-empty string 'code' argument.");
       }
-      const code = args.code;
+      const code = rawCode;
       const timeoutMs = typeof args.timeoutMs === "number" ? args.timeoutMs : undefined;
       const summary =
         typeof args.toolSummary === "string" && args.toolSummary.trim().length > 0
@@ -356,6 +401,7 @@ export function makeCodeModeTools<Ctx>(
   return {
     searchDefinition,
     executeDefinition,
+    describeExecuteDefinition,
     handleSearch,
     handleExecute,
   };

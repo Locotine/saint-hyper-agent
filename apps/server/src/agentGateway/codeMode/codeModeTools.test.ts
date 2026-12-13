@@ -19,7 +19,9 @@ import {
   type ToolEntry,
 } from "../toolRuntime.ts";
 import { renderSdkMethodDeclaration } from "./jsonSchemaToTs.ts";
+import { guardCodeModeOutput } from "./outputGuard.ts";
 import { executeCodeModeSandbox } from "./quickjsSandbox.ts";
+import { buildSaintSdkEntries, renderCompactApiIndex } from "./sdkCatalog.ts";
 
 describe("jsonSchemaToTs", () => {
   it("renders compact TypeScript signatures omitted of presentation-only toolSummary", () => {
@@ -574,11 +576,36 @@ describe("AgentGateway Code Mode + Phase 2 Connectors + Auto-Ledger integration"
     });
 
     const listRes = await harness.callMcp("tools/list");
-    const listedNames = (
-      (listRes.body as { result: { tools: Array<{ name: string }> } }).result.tools ?? []
-    ).map((t) => t.name);
+    const listedTools =
+      (
+        listRes.body as {
+          result: {
+            tools: Array<{
+              name: string;
+              inputSchema: { properties?: Record<string, unknown>; required?: string[] };
+            }>;
+          };
+        }
+      ).result.tools ?? [];
+    const listedNames = listedTools.map((t) => t.name);
     expect(listedNames).toContain("saint_api_search");
     expect(listedNames).toContain("saint_api_execute");
+    // Code Mode schemas must not pre-declare `toolSummary` in properties or required:
+    // MCP clients such as Antigravity inject `toolSummary` and append it to `required`,
+    // which would otherwise duplicate `required` entries and fail Draft 2020-12 validation.
+    const searchTool = listedTools.find((t) => t.name === "saint_api_search");
+    const executeTool = listedTools.find((t) => t.name === "saint_api_execute");
+    expect(searchTool?.inputSchema.properties).not.toHaveProperty("toolSummary");
+    expect(searchTool?.inputSchema.required).toBeUndefined();
+    expect(executeTool?.inputSchema.properties).not.toHaveProperty("toolSummary");
+    expect(executeTool?.inputSchema.required).toEqual(["code"]);
+    // Zero-search fast path: saint_api_execute description embeds compact API index
+    // including both hidden Saint tools and connected 3rd-party connectors.
+    const executeDesc = (executeTool as { description?: string } | undefined)?.description ?? "";
+    expect(executeDesc).toContain("api.saint.diagnostics");
+    expect(executeDesc).toContain("readThreadRuntimeEvents");
+    expect(executeDesc).toContain("api.connectors.linear");
+    expect(executeDesc).toContain("listIssues");
     // Diagnostics group stays hidden from upfront tools/list.
     expect(listedNames).not.toContain("saint_read_thread_runtime_events");
 
@@ -701,5 +728,194 @@ describe("AgentGateway Code Mode + Phase 2 Connectors + Auto-Ledger integration"
     expect(payload.ledgerHandle).toBe("code:test12345678");
     expect(payload.totalBytes).toBeGreaterThan(4_096);
     expect(harness.storedHandles.get("code:test12345678")?.taint).toBe("trusted");
+  });
+
+  it("handles trailing comments in single-expression snippets and isolates broken/erroring connectors without defects", async () => {
+    const brokenThenOkBridge = makeMcpConnectorCodeModeBridge({
+      connectors: {
+        forward: (connectorId, req) => {
+          const body = req.body as {
+            id?: unknown;
+            method?: string;
+            params?: Record<string, unknown>;
+          };
+          if (connectorId === "conn-broken") {
+            return Effect.succeed({
+              status: 500,
+              sessionId: null,
+              body: {
+                kind: "text" as const,
+                value: "Internal Server Error",
+                contentType: "text/plain",
+              },
+            });
+          }
+          if (body.method === "initialize") {
+            return Effect.succeed({
+              status: 200,
+              sessionId: null,
+              body: {
+                kind: "json" as const,
+                value: {
+                  jsonrpc: "2.0",
+                  id: body.id,
+                  result: {
+                    protocolVersion: "2025-03-26",
+                    capabilities: {},
+                    serverInfo: { name: "ok" },
+                  },
+                },
+              },
+            });
+          }
+          if (body.method === "tools/list") {
+            return Effect.succeed({
+              status: 200,
+              sessionId: null,
+              body: {
+                kind: "json" as const,
+                value: {
+                  jsonrpc: "2.0",
+                  id: body.id,
+                  result: {
+                    tools: [
+                      {
+                        name: "failing_read",
+                        description: "Always returns MCP isError.",
+                        annotations: { readOnlyHint: true },
+                        inputSchema: { type: "object", properties: {} },
+                      },
+                    ],
+                  },
+                },
+              },
+            });
+          }
+          if (body.method === "tools/call") {
+            return Effect.succeed({
+              status: 200,
+              sessionId: null,
+              body: {
+                kind: "json" as const,
+                value: {
+                  jsonrpc: "2.0",
+                  id: body.id,
+                  result: {
+                    isError: true,
+                    content: [{ type: "text", text: "Record not found" }],
+                  },
+                },
+              },
+            });
+          }
+          return Effect.succeed({
+            status: 202,
+            sessionId: null,
+            body: { kind: "empty" as const },
+          });
+        },
+      },
+    });
+
+    // Broken connector must not crash loadCatalog for healthy connectors.
+    const catalog = await Effect.runPromise(
+      brokenThenOkBridge.loadCatalog([
+        { connectorId: "conn-broken", name: "broken_connector" },
+        { connectorId: "conn-ok", name: "ok_connector" },
+      ]),
+    );
+    expect(catalog.map((c) => c.serverName)).toEqual(["ok_connector"]);
+
+    // Connector isError must reject cleanly as a catchable JS Error inside QuickJS,
+    // and single-expression snippets with trailing line comments must transpile cleanly.
+    const outcome = await Effect.runPromise(
+      executeCodeModeSandbox({
+        code: `async (api, console) => {
+          console.log("testing catchable connector error");
+          try {
+            await api.connectors.ok.failingRead({});
+            return { caught: false };
+          } catch (err: any) {
+            return { caught: true, message: String(err?.message ?? err) };
+          }
+        } // trailing comment must not break wrapper`,
+        invokeRpc: (req) =>
+          brokenThenOkBridge.callTool({
+            connectorId: "conn-ok",
+            serverName: "ok_connector",
+            toolName: "failing_read",
+            args: req.args,
+          }),
+      }),
+    );
+    expect(outcome.ok).toBe(true);
+    if (!outcome.ok) return;
+    expect(outcome.logs).toEqual(["testing catchable connector error"]);
+    expect(outcome.value).toEqual({ caught: true, message: "Record not found" });
+  });
+
+  it("preserves accuracy invariants: required params never hidden in compact index, head+tail preserved on compaction, and <=8 KiB stays 100% lossless", async () => {
+    // 1. Required params at positions 7 & 8 must appear first and never be dropped by slice(0, 6).
+    const entries = buildSaintSdkEntries([
+      {
+        name: "saint_complex_op",
+        description: "Tool with 6 optional params before 2 required params.",
+        annotations: READ_ONLY_TOOL_ANNOTATIONS,
+        inputSchema: {
+          type: "object",
+          properties: {
+            opt1: { type: "string" },
+            opt2: { type: "string" },
+            opt3: { type: "string" },
+            opt4: { type: "string" },
+            opt5: { type: "string" },
+            opt6: { type: "string" },
+            reqA: { type: "string" },
+            reqB: { type: "string" },
+          },
+          required: ["reqA", "reqB"],
+        },
+      },
+    ]);
+    const index = renderCompactApiIndex(entries);
+    expect(index).toContain("complexOp({reqA,reqB,opt1?,opt2?,opt3?,opt4?,...})");
+
+    // 2. Oversized payload (>8 KiB) middle-clips long strings while preserving head + tail + warning.
+    const needleTail = "ROOT_CAUSE_CODE=ERR_EXACT_9942";
+    const bigRows = Array.from({ length: 24 }, (_, i) => ({
+      id: `row-${i}`,
+      trace: `HEAD_MARKER_${i} ${"x".repeat(420)} ${i === 17 ? needleTail : "END_OK"}`,
+    }));
+    const compacted = await Effect.runPromise(
+      guardCodeModeOutput({
+        value: { rows: bigRows },
+        logs: [],
+        rpcCalls: 1,
+        durationMs: 5,
+        createdBy: "thread:test",
+        hasUntrustedConnectorCalls: false,
+      }),
+    );
+    expect(compacted.compactedStrings).toBe(true);
+    expect(compacted.hint).toContain("Never guess omitted text");
+    const row17 = (compacted.result as { rows: Array<{ trace: string }> }).rows[17]!;
+    expect(row17.trace).toContain("HEAD_MARKER_17");
+    expect(row17.trace).toContain(needleTail);
+
+    // 3. Narrowly projected payload <=8 KiB containing a 2,000-char string returns 100% lossless.
+    const exactLongText = `START_${"a".repeat(1900)}_MIDDLE_NEEDLE_777_END`;
+    const lossless = await Effect.runPromise(
+      guardCodeModeOutput({
+        value: { fullTrace: exactLongText },
+        logs: [],
+        rpcCalls: 1,
+        durationMs: 2,
+        createdBy: "thread:test",
+        hasUntrustedConnectorCalls: false,
+      }),
+    );
+    expect(lossless.compactedStrings).toBeUndefined();
+    expect(lossless.truncated).toBeUndefined();
+    expect((lossless.result as { fullTrace: string }).fullTrace).toBe(exactLongText);
   });
 });

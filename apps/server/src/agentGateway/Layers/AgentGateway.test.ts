@@ -2549,6 +2549,30 @@ describe("AgentGateway", () => {
       );
       assert.property(updateAutomationProperties, "stopAfterConsecutiveFailures");
       assert.property(updateAutomationProperties, "target");
+
+      // Every advertised tool schema must satisfy Draft 2020-12 `required` uniqueness
+      // and omit client-injected `toolSummary` (Antigravity appends `toolSummary` to
+      // `required`, so pre-declaring it produces duplicate `required` entries).
+      for (const tool of tools) {
+        const required = tool.inputSchema.required ?? [];
+        assert.equal(
+          new Set(required).size,
+          required.length,
+          `Tool "${tool.name}" has duplicate entries in inputSchema.required`,
+        );
+        assert.notInclude(
+          required,
+          "toolSummary",
+          `Tool "${tool.name}" must not pre-declare toolSummary in inputSchema.required`,
+        );
+        if (tool.inputSchema.properties) {
+          assert.notProperty(
+            tool.inputSchema.properties,
+            "toolSummary",
+            `Tool "${tool.name}" must not pre-declare toolSummary in inputSchema.properties`,
+          );
+        }
+      }
     }).pipe(Effect.provide(gatewayLayer));
   });
 

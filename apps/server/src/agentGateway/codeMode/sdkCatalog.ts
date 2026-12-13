@@ -347,7 +347,7 @@ export function searchCodeModeCatalog(
   const rawQuery = options.query?.trim().toLowerCase() ?? "";
   const nsFilter = options.namespace?.trim() ? normalizeNamespaceFilter(options.namespace) : "";
   const detail = options.detail === "full" ? "full" : "signatures";
-  const limit = Math.min(40, Math.max(1, Math.trunc(options.limit ?? 15)));
+  const limit = Math.min(40, Math.max(1, Math.trunc(options.limit ?? 25)));
 
   if (!rawQuery && !nsFilter) {
     const grouped = new Map<
@@ -494,4 +494,77 @@ export function suggestMethodsInNamespace(
     )
     .slice(0, 10)
     .map((entry) => entry.methodName);
+}
+
+function renderCompactMethodCall(entry: CodeModeSdkEntry): string {
+  const props =
+    entry.inputSchema.properties && typeof entry.inputSchema.properties === "object"
+      ? (entry.inputSchema.properties as Record<string, unknown>)
+      : {};
+  const required = new Set(
+    Array.isArray(entry.inputSchema.required)
+      ? entry.inputSchema.required.filter((item): item is string => typeof item === "string")
+      : [],
+  );
+  const keys = Object.keys(props).filter((key) => !entry.omitTopLevelProperties?.has(key));
+  if (keys.length === 0) {
+    return `${entry.methodName}()`;
+  }
+  // Always list required parameters first so compact truncation never hides a
+  // required argument from Turn-1 callers.
+  const orderedKeys = [
+    ...keys.filter((key) => required.has(key)),
+    ...keys.filter((key) => !required.has(key)),
+  ];
+  const visibleLimit = Math.max(6, orderedKeys.filter((key) => required.has(key)).length);
+  const params = orderedKeys
+    .slice(0, visibleLimit)
+    .map((key) => (required.has(key) ? key : `${key}?`));
+  const suffix = orderedKeys.length > visibleLimit ? ",..." : "";
+  return `${entry.methodName}({${params.join(",")}${suffix}})`;
+}
+
+/**
+ * Renders an ultra-compact 1-line-per-namespace API cheat sheet (`~150–500` tokens)
+ * embedded into `saint_api_execute`'s description so models can execute common
+ * queries on Turn 1 without burning a separate `saint_api_search` round-trip.
+ */
+export function renderCompactApiIndex(
+  entries: ReadonlyArray<CodeModeSdkEntry>,
+  options: { readonly maxChars?: number | undefined } = {},
+): string {
+  const maxChars = options.maxChars ?? 2_400;
+  if (entries.length === 0) return "";
+
+  const grouped = new Map<string, CodeModeSdkEntry[]>();
+  for (const entry of entries) {
+    const key = `api.${entry.root}.${entry.namespace}`;
+    const bucket = grouped.get(key);
+    if (bucket) {
+      bucket.push(entry);
+    } else {
+      grouped.set(key, [entry]);
+    }
+  }
+
+  const lines: string[] = [];
+  let usedChars = 0;
+  let omittedNamespaces = 0;
+
+  for (const [nsKey, bucket] of grouped) {
+    const methods = bucket.map(renderCompactMethodCall).join(", ");
+    const line = `- ${nsKey}: ${methods}`;
+    if (usedChars + line.length + 1 > maxChars) {
+      omittedNamespaces += 1;
+      continue;
+    }
+    lines.push(line);
+    usedChars += line.length + 1;
+  }
+
+  if (omittedNamespaces > 0) {
+    lines.push(`- (+${omittedNamespaces} more namespaces: call saint_api_search)`);
+  }
+
+  return lines.join("\n");
 }

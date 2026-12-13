@@ -912,11 +912,16 @@ export const makeGitCore = (options?: { executeOverride?: GitCoreShape["execute"
             Number.isFinite(existingConfigCount) && existingConfigCount > 0
               ? existingConfigCount
               : 0;
+          // `core.longpaths` is Windows-only and ignored by Git on POSIX; enabling
+          // it per command prevents MAX_PATH (260-char) failures on deep repos and
+          // loose checkpoint ref `.lock` files without mutating `.git/config`.
           const gitEnv: NodeJS.ProcessEnv = {
             ...baseEnv,
-            GIT_CONFIG_COUNT: String(configCount + 1),
+            GIT_CONFIG_COUNT: String(configCount + 2),
             [`GIT_CONFIG_KEY_${configCount}`]: "protocol.ext.allow",
             [`GIT_CONFIG_VALUE_${configCount}`]: "never",
+            [`GIT_CONFIG_KEY_${configCount + 1}`]: "core.longpaths",
+            [`GIT_CONFIG_VALUE_${configCount + 1}`]: "true",
           };
           const child = yield* commandSpawner
             .spawn(

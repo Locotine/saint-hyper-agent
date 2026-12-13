@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.5.3 — 2026-12-13
+
+**Fixed Antigravity JSON Schema Draft 2020-12 toolbox crash on `saint_api_search` / `saint_api_execute`, accelerated Saint Code Mode with lower token/cost overhead and lossless compaction (Code Mode v3), hardened MCP Connector bridge error isolation and QuickJS transpilation, and resolved Windows `MAX_PATH` (`Filename too long`) checkpoint ref failures.**
+
+### Improved
+
+- **Faster, lower-cost Saint Code Mode execution (`apps/server/src/agentGateway/codeMode/codeModeTools.ts`, `sdkCatalog.ts`, `outputGuard.ts`, `harnessPolicy.ts`, `mcpTransport.ts`)**: embeds a compact inline API index (required arguments ordered first, bounded 800ms connector probe) directly in `saint_api_execute` so common workflows execute on turn 1 without a separate `saint_api_search` round-trip, accepts `script`/`source` parameter aliases alongside `code`, raises the lossless inline return budget to 8 KiB with lossless `Ledger` persistence + head/tail long-string compaction, and includes nested array element shapes in schema previews.
+
+### Fixed
+
+- **Antigravity MCP toolbox metaschema crash (`apps/server/src/agentGateway/codeMode/codeModeTools.ts`, `mcpTransport.ts`, `AgentGateway.test.ts`)**: stopped pre-declaring `toolSummary` in `saint_api_search` / `saint_api_execute` `inputSchema.required` so Antigravity's client-side `toolSummary` injection never produces duplicate `required` entries (`at '/required': items at 0 and 1 are equal`), backed by a test invariant covering every served Saint MCP tool.
+- **MCP Connector error isolation & QuickJS single-expression transpilation (`apps/server/src/mcpConnectors/codeModeBridge.ts`, `apps/server/src/agentGateway/codeMode/quickjsSandbox.ts`)**: converted synchronous JSON-RPC / `isError` / HTTP error throws in `codeModeBridge.ts` into typed Effect failures so a broken connector never aborts catalog loading and connector errors remain catchable inside sandbox `try/catch`; wrapped transpiled single expressions across newlines and forwarded `(api, console)` so trailing `//` comments never break arrow or function expressions.
+- **Windows `MAX_PATH` (`Filename too long`) failures on checkpoint refs (`apps/server/src/checkpointing/Utils.ts`, `apps/server/src/git/Layers/GitCore.ts`, `CheckpointStore.test.ts`)**: compacted `turn-live` checkpoint ref tokens to fixed-width SHA-256 digests (`<16-hex>_<16-hex>`, cutting ~80+ characters per ref) and enabled per-command `core.longpaths=true` via `GIT_CONFIG_*` in `GitCore` so checkpoint capture and live-ref cleanup succeed on deeply nested Windows repositories without mutating `.git/config`.
+
 ## 1.5.2 — 2026-12-12
 
 **Saint Code Mode (`saint_api_search` & `saint_api_execute`) across the internal gateway, 3rd-party MCP Connectors / `McpHub`, and External MCP (`/mcp/external`), live nested subagent cards for Antigravity ACP & Claude, and synchronous `data:image/svg+xml` CentralIcon masks eliminating intermittent missing icons on Windows WebView2.**

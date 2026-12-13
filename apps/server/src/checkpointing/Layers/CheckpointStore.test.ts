@@ -653,4 +653,63 @@ describe("CheckpointStoreLive", () => {
 
     expect(result).toBe("success");
   });
+
+  it("captures and deletes checkpoint refs exceeding Windows MAX_PATH without repo core.longpaths", async () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), "saint-longpath-checkpoint-"));
+    const cwd = join(
+      tempRoot,
+      "deeply-nested-workspace-directory-segment-exceeding-standard-windows-path-budget",
+    );
+    mkdirSync(cwd, { recursive: true });
+    const git = (args: string[]) =>
+      execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+    try {
+      git(["init", "--initial-branch=main"]);
+      git(["config", "core.autocrlf", "false"]);
+      git(["config", "user.email", "test@example.com"]);
+      git(["config", "user.name", "Test User"]);
+      writeFileSync(join(cwd, "file.txt"), "initial\n");
+      git(["add", "."]);
+      git(["commit", "-m", "Initial"]);
+
+      const threadId = ThreadId.makeUnsafe("11111111-2222-3333-4444-555555555555");
+      const turnId = TurnId.makeUnsafe("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee");
+      const compactLiveRef = checkpointRefForThreadTurnLive(
+        threadId,
+        turnId,
+        "evt-live-longpath-1",
+      );
+      // Simulate a legacy pre-compaction live ref whose `.lock` path exceeds 260 chars.
+      const legacyLongRef = CheckpointRef.makeUnsafe(
+        `refs/saint/checkpoints/${Buffer.from(threadId).toString("base64url")}/turn-live/${Buffer.from(turnId).toString("base64url")}_${"f".repeat(64)}`,
+      );
+      expect(join(cwd, ".git", `${legacyLongRef}.lock`).length).toBeGreaterThan(260);
+
+      const gitCoreLayer = GitCoreLive.pipe(
+        Layer.provide(ServerConfig.layerTest(cwd, { prefix: "saint-longpath-" })),
+      );
+      runtime = ManagedRuntime.make(
+        CheckpointStoreLive.pipe(Layer.provide(gitCoreLayer), Layer.provide(NodeServices.layer)),
+      );
+
+      await runtime.runPromise(
+        Effect.gen(function* () {
+          const store = yield* CheckpointStore;
+          yield* store.captureCheckpoint({ cwd, checkpointRef: compactLiveRef });
+          yield* store.captureCheckpoint({ cwd, checkpointRef: legacyLongRef });
+          expect(yield* store.hasCheckpointRef({ cwd, checkpointRef: compactLiveRef })).toBe(true);
+          expect(yield* store.hasCheckpointRef({ cwd, checkpointRef: legacyLongRef })).toBe(true);
+          yield* store.deleteCheckpointRefs({
+            cwd,
+            checkpointRefs: [legacyLongRef],
+            liveThreadId: threadId,
+          });
+          expect(yield* store.hasCheckpointRef({ cwd, checkpointRef: compactLiveRef })).toBe(false);
+          expect(yield* store.hasCheckpointRef({ cwd, checkpointRef: legacyLongRef })).toBe(false);
+        }),
+      );
+    } finally {
+      rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
 });
