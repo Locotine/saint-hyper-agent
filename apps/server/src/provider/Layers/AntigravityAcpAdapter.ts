@@ -23,6 +23,7 @@ import {
   RuntimeTaskId,
   ThreadId,
   TurnId,
+  type UserInputQuestion,
 } from "@saint/contracts";
 import {
   Cause,
@@ -566,6 +567,98 @@ export function extractAntigravitySettledBackgroundTasks(toolCall: AcpToolCallSt
   return { settleAllSubagents: false, externalIds: [] };
 }
 
+export function extractAntigravityAskQuestionToolQuestions(
+  toolCall: AcpToolCallState,
+): ReadonlyArray<UserInputQuestion> | undefined {
+  const title = toolCall.title?.trim() ?? "";
+  const rawInput = isRecord(toolCall.data.rawInput) ? toolCall.data.rawInput : undefined;
+  const rawQuestions = Array.isArray(rawInput?.questions) ? rawInput.questions : undefined;
+  if (!rawQuestions || rawQuestions.length === 0) {
+    return undefined;
+  }
+  if (title && !/\bask_question\b/iu.test(title)) {
+    return undefined;
+  }
+  const questions: Array<UserInputQuestion> = [];
+  for (let index = 0; index < rawQuestions.length; index += 1) {
+    const entry = rawQuestions[index];
+    if (!isRecord(entry) || typeof entry.question !== "string") {
+      continue;
+    }
+    const questionText = entry.question.trim();
+    if (!questionText) {
+      continue;
+    }
+    const rawOptions = Array.isArray(entry.options) ? entry.options : [];
+    const options = rawOptions
+      .filter((option): option is string => typeof option === "string" && option.trim().length > 0)
+      .map((option) => {
+        const label = option.trim();
+        return { label, description: label };
+      });
+    questions.push({
+      id: `q${index + 1}`,
+      header: `Question ${index + 1}`,
+      question: questionText,
+      options,
+      multiSelect: entry.is_multi_select === true,
+    });
+  }
+  return questions.length > 0 ? questions : undefined;
+}
+
+export function extractAntigravityUpdateStepsPlan(
+  toolCall: AcpToolCallState,
+): AcpPlanUpdate | undefined {
+  const title = toolCall.title?.trim() ?? "";
+  if (!/\bupdate_steps\b/iu.test(title)) {
+    return undefined;
+  }
+  const rawInput = isRecord(toolCall.data.rawInput) ? toolCall.data.rawInput : undefined;
+  const rawSteps = Array.isArray(rawInput?.steps) ? rawInput.steps : undefined;
+  if (!rawSteps || rawSteps.length === 0) {
+    return undefined;
+  }
+  const plan: Array<{ step: string; status: "pending" | "inProgress" | "completed" }> = [];
+  for (const entry of rawSteps) {
+    if (!isRecord(entry) || typeof entry.title !== "string") {
+      continue;
+    }
+    const step = entry.title.trim();
+    if (!step) {
+      continue;
+    }
+    const rawStatus = typeof entry.status === "string" ? entry.status.trim().toLowerCase() : "";
+    const status =
+      rawStatus === "done" || rawStatus === "completed"
+        ? ("completed" as const)
+        : rawStatus === "in_progress" || rawStatus === "inprogress"
+          ? ("inProgress" as const)
+          : ("pending" as const);
+    plan.push({ step, status });
+  }
+  return plan.length > 0 ? { plan } : undefined;
+}
+
+function formatFallbackAskQuestionAnswers(
+  questions: ReadonlyArray<UserInputQuestion>,
+  answers: ProviderUserInputAnswers,
+): string {
+  const lines = ["User answered the pending questions:"];
+  for (const question of questions) {
+    const rawAnswer = answers[question.id];
+    const formatted = Array.isArray(rawAnswer)
+      ? rawAnswer.filter((v) => v.trim().length > 0).join(", ")
+      : typeof rawAnswer === "string"
+        ? rawAnswer.trim()
+        : "";
+    lines.push(`- ${question.question}: ${formatted || "(skipped)"}`);
+  }
+  return lines.join("\n");
+}
+
+const ANTIGRAVITY_ASK_QUESTION_ELICITATION_GRACE_MS = 1_500;
+
 export function extractAntigravityPlanArtifactMarkdown(
   toolCall: AcpToolCallState,
 ): string | undefined {
@@ -660,6 +753,9 @@ interface AntigravityAcpSessionContext {
   notificationFiber: Fiber.Fiber<void, never> | undefined;
   readonly pendingApprovals: Map<ApprovalRequestId, PendingApproval>;
   readonly pendingUserInputs: Map<ApprovalRequestId, PendingUserInput>;
+  readonly fallbackAskQuestionTimers: Map<string, ReturnType<typeof setTimeout>>;
+  readonly surfacedFallbackAskQuestionToolCallIds: Set<string>;
+  readonly nativeElicitationActiveToolCallIds: Set<string>;
   readonly turns: Array<{ id: TurnId; items: Array<unknown> }>;
   lastPlanFingerprint: string | undefined;
   activeInteractionMode: ProviderInteractionMode | undefined;
@@ -1500,10 +1596,25 @@ const makeAntigravityAcpAdapter = (options?: AntigravityAcpAdapterLiveOptions) =
             yield* acp.handleElicitation((params) =>
               Effect.gen(function* () {
                 yield* logNative(input.threadId, "session/elicitation", params);
+                if (
+                  "toolCallId" in params &&
+                  typeof params.toolCallId === "string" &&
+                  params.toolCallId.trim().length > 0
+                ) {
+                  const tcId = params.toolCallId.trim();
+                  ctx?.nativeElicitationActiveToolCallIds.add(tcId);
+                  const existingTimer = ctx?.fallbackAskQuestionTimers.get(tcId);
+                  if (existingTimer !== undefined) {
+                    clearTimeout(existingTimer);
+                    ctx?.fallbackAskQuestionTimers.delete(tcId);
+                  }
+                }
                 if (!isFormElicitationRequest(params)) {
                   return { action: "decline" as const };
                 }
-                const questions = elicitationQuestionsFromRequest(params);
+                const questions = elicitationQuestionsFromRequest(params, {
+                  otherAnswerConvention: "antigravity",
+                });
                 if (questions.length === 0) {
                   return { action: "decline" as const };
                 }
@@ -1536,7 +1647,9 @@ const makeAntigravityAcpAdapter = (options?: AntigravityAcpAdapterLiveOptions) =
                   requestId: runtimeRequestId,
                   payload: { answers: resolved },
                 });
-                return elicitationResponseFromAnswers(params, resolved);
+                return elicitationResponseFromAnswers(params, resolved, {
+                  otherAnswerConvention: "antigravity",
+                });
               }),
             );
             const startedOption = yield* acp
@@ -1601,6 +1714,9 @@ const makeAntigravityAcpAdapter = (options?: AntigravityAcpAdapterLiveOptions) =
             notificationFiber: undefined,
             pendingApprovals,
             pendingUserInputs,
+            fallbackAskQuestionTimers: new Map(),
+            surfacedFallbackAskQuestionToolCallIds: new Set(),
+            nativeElicitationActiveToolCallIds: new Set(),
             turns: [],
             lastPlanFingerprint: undefined,
             activeInteractionMode: undefined,
@@ -1747,6 +1863,96 @@ const makeAntigravityAcpAdapter = (options?: AntigravityAcpAdapterLiveOptions) =
                       if (planArtifact !== undefined) {
                         ctx.activePlanArtifactMarkdown = planArtifact;
                       }
+                    }
+                    const stepsPlan = extractAntigravityUpdateStepsPlan(event.toolCall);
+                    if (stepsPlan !== undefined) {
+                      yield* emitPlanUpdate(ctx, stepsPlan, event.rawPayload);
+                    }
+                    const fallbackQuestions =
+                      event.toolCall.status === "pending" || event.toolCall.status === "inProgress"
+                        ? extractAntigravityAskQuestionToolQuestions(event.toolCall)
+                        : undefined;
+                    const tcId = event.toolCall.toolCallId;
+                    if (
+                      event.toolCall.status === "completed" ||
+                      event.toolCall.status === "failed"
+                    ) {
+                      const pendingTimer = ctx.fallbackAskQuestionTimers.get(tcId);
+                      if (pendingTimer !== undefined) {
+                        clearTimeout(pendingTimer);
+                        ctx.fallbackAskQuestionTimers.delete(tcId);
+                      }
+                    } else if (
+                      fallbackQuestions !== undefined &&
+                      !ctx.nativeElicitationActiveToolCallIds.has(tcId) &&
+                      !ctx.surfacedFallbackAskQuestionToolCallIds.has(tcId) &&
+                      !ctx.fallbackAskQuestionTimers.has(tcId)
+                    ) {
+                      const capturedTurnId = activeTurnId;
+                      const capturedQuestions = fallbackQuestions;
+                      const capturedRaw = event.rawPayload;
+                      const fallbackFiber = yield* Effect.forkIn(
+                        Effect.gen(function* () {
+                          yield* Effect.sleep(
+                            `${ANTIGRAVITY_ASK_QUESTION_ELICITATION_GRACE_MS} millis`,
+                          );
+                          ctx.fallbackAskQuestionTimers.delete(tcId);
+                          if (
+                            ctx.stopped ||
+                            ctx.activeTurnId !== capturedTurnId ||
+                            ctx.nativeElicitationActiveToolCallIds.has(tcId) ||
+                            ctx.surfacedFallbackAskQuestionToolCallIds.has(tcId)
+                          ) {
+                            return;
+                          }
+                          ctx.surfacedFallbackAskQuestionToolCallIds.add(tcId);
+                          const requestId = ApprovalRequestId.makeUnsafe(crypto.randomUUID());
+                          const runtimeRequestId = RuntimeRequestId.makeUnsafe(requestId);
+                          const answers = yield* Deferred.make<ProviderUserInputAnswers>();
+                          ctx.pendingUserInputs.set(requestId, { answers });
+                          yield* offerRuntimeEvent(ctx.lifecycleGeneration, {
+                            type: "user-input.requested",
+                            ...(yield* makeEventStamp()),
+                            provider: PROVIDER,
+                            threadId: ctx.threadId,
+                            turnId: capturedTurnId,
+                            requestId: runtimeRequestId,
+                            payload: { questions: capturedQuestions },
+                            raw: {
+                              source: "acp.jsonrpc",
+                              method: "session/update",
+                              payload: capturedRaw,
+                            },
+                          });
+                          const resolved = yield* Deferred.await(answers);
+                          ctx.pendingUserInputs.delete(requestId);
+                          yield* offerRuntimeEvent(ctx.lifecycleGeneration, {
+                            type: "user-input.resolved",
+                            ...(yield* makeEventStamp()),
+                            provider: PROVIDER,
+                            threadId: ctx.threadId,
+                            turnId: capturedTurnId,
+                            requestId: runtimeRequestId,
+                            payload: { answers: resolved },
+                          });
+                          if (ctx.stopped || ctx.activeTurnId !== capturedTurnId) {
+                            return;
+                          }
+                          const answerPrompt = formatFallbackAskQuestionAnswers(
+                            capturedQuestions,
+                            resolved,
+                          );
+                          yield* ctx.acp.cancel.pipe(Effect.ignore);
+                          yield* Effect.sleep("150 millis");
+                          if (!ctx.stopped) {
+                            yield* ctx.acp
+                              .prompt({ prompt: [{ type: "text", text: answerPrompt }] })
+                              .pipe(Effect.ignore);
+                          }
+                        }).pipe(Effect.ignore),
+                        ctx.scope,
+                      );
+                      void fallbackFiber;
                     }
                     const failedToolDetail = readAcpFailedToolDetail(event.toolCall);
                     if (failedToolDetail !== undefined) {

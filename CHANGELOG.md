@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.5.4 — 2026-12-14
+
+**Fixed Antigravity `ask_question` UI hang and `qN_other` companion field handling, restored full Antigravity effort and model variant parity (`Claude Opus 5.5` / `Claude Sonnet 5.5` / `Orchestrator`), mapped `update_steps` into live checklists, and added user-language reasoning guidance.**
+
+### Improved
+
+- **Full Antigravity effort & model variant parity (`apps/server/src/provider/acp/AntigravityAcpSupport.ts`, `apps/server/src/orchestration/effortRouter.ts`)**: preserved advertised reasoning efforts across all Antigravity models (including `Low`/`Medium`/`High` for `Claude Opus 5.5` and `Claude Sonnet 5.5`, and `Neon`/`Carbon`/`Argon` for `Orchestrator`), matched `(model, effort)` variants directly during selection, and removed the first-pass `medium` cap on Antigravity `Auto` effort so complex tasks route to `high` on turn 1.
+- **Antigravity `update_steps` live checklist & thinking language (`apps/server/src/provider/Layers/AntigravityAcpAdapter.ts`, `apps/server/src/agentGateway/harnessPolicy.ts`)**: mapped `agy` `update_steps` tool calls into Saint's live plan checklist (`turn.plan.updated`) and added concise user-language reasoning guidance in the harness policy.
+
+### Fixed
+
+- **Antigravity `Run ask_question` hang & `qN_other` companion fields (`apps/server/src/provider/Layers/AntigravityAcpAdapter.ts`, `apps/server/src/provider/acp/AcpElicitationSupport.ts`, `apps/web/src/components/chat/TimelineWorkEntryRow.tsx`)**: added a 1.5s fallback in `AntigravityAcpAdapter` that surfaces `user-input.requested` directly from pending `Run ask_question` `rawInput.questions` when `agy acp` does not send `elicitation/create`, folded `qN_other` free-form companion fields cleanly via `otherAnswerConvention: "antigravity"`, and normalized `_`/`-` when deduplicating tool row headings (`Run Ask Question`).
+
 ## 1.5.3 — 2026-12-13
 
 **Fixed Antigravity JSON Schema Draft 2020-12 toolbox crash on `saint_api_search` / `saint_api_execute`, accelerated Saint Code Mode with lower token/cost overhead and lossless compaction (Code Mode v3), hardened MCP Connector bridge error isolation and QuickJS transpilation, and resolved Windows `MAX_PATH` (`Filename too long`) checkpoint ref failures.**

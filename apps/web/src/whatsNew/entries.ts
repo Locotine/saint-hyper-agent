@@ -22,6 +22,30 @@ import type { WhatsNewEntry } from "./logic";
 
 export const WHATS_NEW_ENTRIES: readonly WhatsNewEntry[] = [
   {
+    version: "1.5.4",
+    date: "Dec 14",
+    features: [
+      {
+        id: "antigravity-ask-question-fix",
+        title: "Fixed Antigravity ask_question UI hang & companion Other inputs",
+        description:
+          "Surfaces Saint's interactive question card automatically when Antigravity's `ask_question` tool stays pending without an ACP `elicitation/create` call, folds `qN_other` free-form companion fields cleanly, and eliminates duplicated `Run Ask Question` tool labels.",
+      },
+      {
+        id: "antigravity-full-effort-and-variants",
+        title: "Full Antigravity effort & model variant parity with agy",
+        description:
+          "Restored `Low`/`Medium`/`High` effort controls for `Claude Opus 5.5` and `Claude Sonnet 5.5` on Antigravity, exposed all `Orchestrator` (`Neon`/`Carbon`/`Argon`) variants, and let `Auto` effort route complex first-pass Antigravity turns directly to `High`.",
+      },
+      {
+        id: "antigravity-live-checklist-and-thinking-language",
+        title: "Antigravity live step checklists & user-language thinking",
+        description:
+          "Maps Antigravity `update_steps` calls into Saint's live plan checklist in the chat timeline and guides reasoning traces to match the user's language when supported.",
+      },
+    ],
+  },
+  {
     version: "1.5.3",
     date: "Dec 13",
     features: [

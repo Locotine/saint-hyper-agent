@@ -13,7 +13,7 @@ type FormElicitationRequest = Acp.ElicitationFormMode & {
 };
 type ElicitationProperty = Acp.ElicitationPropertySchema;
 type ElicitationMappingOptions = {
-  readonly otherAnswerConvention?: "droid";
+  readonly otherAnswerConvention?: "droid" | "antigravity";
 };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -84,15 +84,19 @@ function propertyOptions(property: ElicitationProperty): ReadonlyArray<{
 
 function otherAnswerCompanions(
   properties: Readonly<Record<string, ElicitationProperty>>,
+  convention: "droid" | "antigravity",
 ): ReadonlyMap<string, string> {
   const companions = new Map<string, string>();
   for (const [id, property] of Object.entries(properties)) {
     const companionId = `${id}_other`;
     const companion = properties[companionId];
+    const hasDroidSentinel =
+      convention !== "droid" ||
+      propertyOptions(property).some((option) => option.label === "other");
     if (
       companion?.type === "string" &&
       propertyOptions(companion).length === 0 &&
-      propertyOptions(property).some((option) => option.label === "other")
+      hasDroidSentinel
     ) {
       companions.set(id, companionId);
     }
@@ -107,10 +111,9 @@ export function elicitationQuestionsFromRequest(
 ): ReadonlyArray<UserInputQuestion> {
   const properties = request.requestedSchema.properties ?? {};
   // The companion naming convention is Droid-specific, not part of ACP schemas.
-  const companions =
-    options.otherAnswerConvention === "droid"
-      ? otherAnswerCompanions(properties)
-      : new Map<string, string>();
+  const companions = options.otherAnswerConvention
+    ? otherAnswerCompanions(properties, options.otherAnswerConvention)
+    : new Map<string, string>();
   const companionIds = new Set(companions.values());
   return Object.entries(properties)
     .filter(([id]) => !companionIds.has(id))
@@ -168,10 +171,9 @@ export function elicitationResponseFromAnswers(
   const content: Record<string, Acp.ElicitationContentValue> = {};
   const properties = request.requestedSchema.properties ?? {};
   // The companion naming convention is Droid-specific, not part of ACP schemas.
-  const companions =
-    options.otherAnswerConvention === "droid"
-      ? otherAnswerCompanions(properties)
-      : new Map<string, string>();
+  const companions = options.otherAnswerConvention
+    ? otherAnswerCompanions(properties, options.otherAnswerConvention)
+    : new Map<string, string>();
   const companionIds = new Set(companions.values());
   for (const [id, property] of Object.entries(properties)) {
     if (companionIds.has(id)) continue;
@@ -192,7 +194,9 @@ export function elicitationResponseFromAnswers(
           ? firstAnswerValue(answers[companionId])
           : undefined);
       if (customText?.trim()) {
-        selected.push("other");
+        if (options.otherAnswerConvention === "droid") {
+          selected.push("other");
+        }
         content[companionId] = customText;
       }
       if (property.type === "array") {

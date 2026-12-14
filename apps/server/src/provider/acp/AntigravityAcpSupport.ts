@@ -254,6 +254,7 @@ export interface AntigravityAcpResolvedModelChoice {
 function matchAdvertisedModelOption(
   requestedModel: string,
   options: ReadonlyArray<Acp.SessionConfigSelectOption>,
+  desiredEffort?: string,
 ): Acp.SessionConfigSelectOption | undefined {
   const trimmed = requestedModel.trim();
   if (!trimmed || options.length === 0) {
@@ -263,7 +264,19 @@ function matchAdvertisedModelOption(
   const parsedRequested = parseAntigravityCliModelLabel(trimmed);
   const baseRequested = (parsedRequested?.model ?? trimmed).trim();
   const lowerBase = baseRequested.toLowerCase();
+  const targetEffort =
+    parsedRequested?.effort?.trim().toLowerCase() ?? desiredEffort?.trim().toLowerCase();
 
+  if (targetEffort) {
+    for (const option of options) {
+      const optionParsed = parseAntigravityCliModelLabel(option.name);
+      const optionBase = (optionParsed?.model ?? option.name).trim().toLowerCase();
+      const optionEffort = optionParsed?.effort?.trim().toLowerCase();
+      if (optionBase === lowerBase && optionEffort === targetEffort) {
+        return option;
+      }
+    }
+  }
   for (const option of options) {
     const valueLower = option.value.trim().toLowerCase();
     const nameLower = option.name.trim().toLowerCase();
@@ -320,14 +333,17 @@ export function resolveAntigravityAcpModelChoice(input: {
     category: "model",
   });
   const selectOptions = modelConfig ? flattenConfigOptions(modelConfig.options) : [];
-  const matchedOption = matchAdvertisedModelOption(rawRequested, selectOptions);
+  const requestedOptionEffort = input.modelOptions?.reasoningEffort?.trim().toLowerCase();
+  const preliminaryEffort =
+    parsedRequested?.effort?.trim().toLowerCase() ??
+    (requestedOptionEffort && requestedOptionEffort !== "auto" ? requestedOptionEffort : undefined);
+  const matchedOption = matchAdvertisedModelOption(rawRequested, selectOptions, preliminaryEffort);
   const displayModel = matchedOption
     ? (parseAntigravityCliModelLabel(matchedOption.name)?.model ?? matchedOption.name.trim())
     : fallbackDisplayModel;
 
   const isGeminiModel = /^gemini\b/iu.test(displayModel);
   const fastModeEffort = input.modelOptions?.fastMode === true && isGeminiModel ? "low" : undefined;
-  const requestedOptionEffort = input.modelOptions?.reasoningEffort?.trim().toLowerCase();
   const resolvedOptionEffort =
     requestedOptionEffort === "auto"
       ? isGeminiModel
@@ -627,11 +643,15 @@ export function parseAntigravityAcpConfigModels(
         { value: "medium", label: "Medium" },
         { value: "high", label: "High" },
       ];
-  const effortsBySlug = collectAvailableModelEffortsBySlug(availableModels);
+  const flatModelOptions = flattenConfigOptions(modelConfig.options);
+  const effortsBySlug = collectAvailableModelEffortsBySlug([
+    ...(availableModels ?? []),
+    ...flatModelOptions.map((option) => ({ modelId: option.value, name: option.name })),
+  ]);
 
   const seen = new Set<string>();
   const descriptors: ProviderModelDescriptor[] = [];
-  for (const option of flattenConfigOptions(modelConfig.options)) {
+  for (const option of flatModelOptions) {
     const parsed = parseAntigravityCliModelLabel(option.name);
     const slug = (parsed?.model ?? option.name).trim();
     if (!slug || seen.has(slug)) {
@@ -640,17 +660,23 @@ export function parseAntigravityAcpConfigModels(
     seen.add(slug);
     const isGemini = /^gemini\b/iu.test(slug);
     const fixedEffort = parsed?.effort?.trim().toLowerCase();
-    const geminiEfforts = effortsBySlug.get(slug.toLowerCase()) ?? advertisedThoughtEfforts;
-    const supportedReasoningEfforts = isGemini
-      ? geminiEfforts
-      : fixedEffort
-        ? [{ value: fixedEffort, label: formatThoughtLevelLabel(fixedEffort) }]
-        : [];
-    const defaultReasoningEffort = isGemini
-      ? geminiEfforts.some((entry) => entry.value === ANTIGRAVITY_DEFAULT_THOUGHT_LEVEL)
-        ? ANTIGRAVITY_DEFAULT_THOUGHT_LEVEL
-        : geminiEfforts[0]?.value
-      : fixedEffort;
+    const discoveredEfforts = effortsBySlug.get(slug.toLowerCase());
+    const supportedReasoningEfforts =
+      discoveredEfforts && discoveredEfforts.length > 0
+        ? discoveredEfforts
+        : isGemini
+          ? advertisedThoughtEfforts
+          : fixedEffort
+            ? [{ value: fixedEffort, label: formatThoughtLevelLabel(fixedEffort) }]
+            : [];
+    const defaultReasoningEffort =
+      supportedReasoningEfforts.length > 0
+        ? supportedReasoningEfforts.some(
+            (entry) => entry.value === ANTIGRAVITY_DEFAULT_THOUGHT_LEVEL,
+          )
+          ? ANTIGRAVITY_DEFAULT_THOUGHT_LEVEL
+          : (fixedEffort ?? supportedReasoningEfforts[0]?.value)
+        : fixedEffort;
 
     descriptors.push({
       slug,

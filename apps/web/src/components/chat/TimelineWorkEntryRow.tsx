@@ -457,9 +457,9 @@ function combineWorkEntryDisplayText(heading: string, preview: string | null): s
   if (!preview) {
     return heading;
   }
-  return normalizeToolTextForComparison(heading) === normalizeToolTextForComparison(preview)
-    ? heading
-    : `${heading} ${preview}`;
+  const canonicalHeading = normalizeToolTextForComparison(heading.replace(/[_-]+/g, " "));
+  const canonicalPreview = normalizeToolTextForComparison(preview.replace(/[_-]+/g, " "));
+  return canonicalHeading === canonicalPreview ? heading : `${heading} ${preview}`;
 }
 
 // Shell command rows read "Ran <command>" with the command verbatim; a plain

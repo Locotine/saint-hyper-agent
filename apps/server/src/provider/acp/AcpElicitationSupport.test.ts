@@ -238,4 +238,51 @@ describe("ACP elicitation mapping", () => {
       },
     });
   });
+
+  it("folds Antigravity qN_other companion fields without requiring an other sentinel", () => {
+    const antigravityMapping = { otherAnswerConvention: "antigravity" as const };
+    const antigravityRequest = {
+      ...droidRequest,
+      requestedSchema: {
+        type: "object" as const,
+        properties: {
+          q1: {
+            type: "string" as const,
+            description: "Which Smart TV platform?",
+            oneOf: [
+              { const: "android_tv", title: "Android TV (.apk)" },
+              { const: "tizen", title: "Samsung Tizen (.wgt)" },
+            ],
+          },
+          q1_other: {
+            type: "string" as const,
+            title: "Other",
+            description: "Optional free-form answer to: Which Smart TV platform?",
+          },
+        },
+      },
+    };
+    const questions = elicitationQuestionsFromRequest(antigravityRequest, antigravityMapping);
+    expect(questions.map(({ id }) => id)).toEqual(["q1"]);
+    expect(questions[0]?.options).toEqual([
+      { label: "android_tv", description: "Android TV (.apk)" },
+      { label: "tizen", description: "Samsung Tizen (.wgt)" },
+    ]);
+    expect(
+      elicitationResponseFromAnswers(
+        antigravityRequest,
+        { q1: "Custom webOS build" },
+        antigravityMapping,
+      ),
+    ).toEqual({
+      action: "accept",
+      content: { q1_other: "Custom webOS build" },
+    });
+    expect(
+      elicitationResponseFromAnswers(antigravityRequest, { q1: "android_tv" }, antigravityMapping),
+    ).toEqual({
+      action: "accept",
+      content: { q1: "android_tv" },
+    });
+  });
 });

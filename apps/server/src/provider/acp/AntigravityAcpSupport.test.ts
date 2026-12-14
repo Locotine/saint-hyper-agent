@@ -358,6 +358,71 @@ describe("AntigravityAcpSupport", () => {
       modelValue: "claude-sonnet-4-6",
       displayModel: "Claude Sonnet 4.6",
     });
+
+    const multiEffortConfigOptions: Acp.SessionConfigOption[] = [
+      {
+        id: "model",
+        name: "Model",
+        category: "model",
+        type: "select",
+        currentValue: "claude-opus-5-5-medium",
+        options: [
+          { value: "claude-opus-5-5-low", name: "Claude Opus 5.5 (Low)" },
+          { value: "claude-opus-5-5-medium", name: "Claude Opus 5.5 (Medium)" },
+          { value: "claude-opus-5-5-high", name: "Claude Opus 5.5 (High)" },
+          { value: "gemini-pro-orchestrator-neon", name: "Orchestrator (Neon)" },
+          { value: "gemini-pro-orchestrator", name: "Orchestrator (Carbon)" },
+          { value: "gemini-pro-orchestrator-argon", name: "Orchestrator (Argon)" },
+        ],
+      },
+    ];
+    const discovered = parseAntigravityAcpConfigModels(multiEffortConfigOptions);
+    expect(discovered).toEqual([
+      {
+        slug: "Claude Opus 5.5",
+        name: "Claude Opus 5.5",
+        supportedReasoningEfforts: [
+          { value: "low", label: "Low" },
+          { value: "medium", label: "Medium" },
+          { value: "high", label: "High" },
+        ],
+        defaultReasoningEffort: "medium",
+      },
+      {
+        slug: "Orchestrator",
+        name: "Orchestrator",
+        supportedReasoningEfforts: [
+          { value: "neon", label: "Neon" },
+          { value: "carbon", label: "Carbon" },
+          { value: "argon", label: "Argon" },
+        ],
+        defaultReasoningEffort: "neon",
+      },
+    ]);
+    expect(
+      resolveAntigravityAcpModelChoice({
+        configOptions: multiEffortConfigOptions,
+        requestedModel: "Claude Opus 5.5",
+        modelOptions: { reasoningEffort: "high" },
+      }),
+    ).toEqual({
+      modelConfigId: "model",
+      modelValue: "claude-opus-5-5-high",
+      displayModel: "Claude Opus 5.5",
+      desiredThoughtLevel: "high",
+    });
+    expect(
+      resolveAntigravityAcpModelChoice({
+        configOptions: multiEffortConfigOptions,
+        requestedModel: "Orchestrator",
+        modelOptions: { reasoningEffort: "argon" },
+      }),
+    ).toEqual({
+      modelConfigId: "model",
+      modelValue: "gemini-pro-orchestrator-argon",
+      displayModel: "Orchestrator",
+      desiredThoughtLevel: "argon",
+    });
   });
 
   it("applies model first and only sets thought_level when advertised on updated configOptions", async () => {

@@ -17,8 +17,10 @@ import { makeFakeAcpSessionRuntime } from "../acp/testing/fakeAcpSessionRuntime.
 import { ProviderAdapterValidationError } from "../Errors.ts";
 import { AntigravityAdapter } from "../Services/AntigravityAdapter.ts";
 import {
+  extractAntigravityAskQuestionToolQuestions,
   extractAntigravityPlanArtifactMarkdown,
   extractAntigravityResumeSessionId,
+  extractAntigravityUpdateStepsPlan,
   isAntigravityBackgroundCommandToolCall,
   isAntigravityNestedTaskToolCall,
   isRenderableAntigravityAssistantDelta,
@@ -2374,5 +2376,75 @@ describe("AntigravityAcpAdapter MCP status and Saint-handled slash commands", ()
     } finally {
       await nodeFs.rm(tempRoot, { recursive: true, force: true });
     }
+  });
+
+  it("extracts ask_question questions and update_steps checklists from Antigravity tool calls", () => {
+    const questions = extractAntigravityAskQuestionToolQuestions({
+      toolCallId: "call_ask_1",
+      kind: "other",
+      status: "pending",
+      title: "Run ask_question",
+      data: {
+        rawInput: {
+          questions: [
+            {
+              question: "Which Smart TV target?",
+              options: ["Android TV (.apk)", "Tizen (.wgt)"],
+              is_multi_select: false,
+            },
+            {
+              question: "Extra features?",
+              options: ["QR pairing", "Offline bundle"],
+              is_multi_select: true,
+            },
+          ],
+        },
+      },
+    });
+    expect(questions).toEqual([
+      {
+        id: "q1",
+        header: "Question 1",
+        question: "Which Smart TV target?",
+        options: [
+          { label: "Android TV (.apk)", description: "Android TV (.apk)" },
+          { label: "Tizen (.wgt)", description: "Tizen (.wgt)" },
+        ],
+        multiSelect: false,
+      },
+      {
+        id: "q2",
+        header: "Question 2",
+        question: "Extra features?",
+        options: [
+          { label: "QR pairing", description: "QR pairing" },
+          { label: "Offline bundle", description: "Offline bundle" },
+        ],
+        multiSelect: true,
+      },
+    ]);
+
+    const plan = extractAntigravityUpdateStepsPlan({
+      toolCallId: "call_steps_1",
+      kind: "other",
+      status: "completed",
+      title: "Run update_steps",
+      data: {
+        rawInput: {
+          steps: [
+            { title: "Inspect repo", status: "done" },
+            { title: "Patch adapter", status: "in_progress" },
+            { title: "Run tests", status: "pending" },
+          ],
+        },
+      },
+    });
+    expect(plan).toEqual({
+      plan: [
+        { step: "Inspect repo", status: "completed" },
+        { step: "Patch adapter", status: "inProgress" },
+        { step: "Run tests", status: "pending" },
+      ],
+    });
   });
 });

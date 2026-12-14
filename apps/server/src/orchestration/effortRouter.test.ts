@@ -42,7 +42,7 @@ describe("orchestration/effortRouter", () => {
       reason: "simple-task",
       modelSelection: { options: { reasoningEffort: "low" } },
     });
-    // First-pass complex task stays at fast `medium` on Antigravity Gemini
+    // First-pass complex task routes directly to `high` on Antigravity Gemini
     expect(
       resolveAutoModelSelectionEffort({
         modelSelection: carbon,
@@ -51,9 +51,9 @@ describe("orchestration/effortRouter", () => {
       }),
     ).toMatchObject({
       routed: true,
-      resolvedEffort: "medium",
-      reason: "complex-task+fast-first",
-      modelSelection: { options: { reasoningEffort: "medium" } },
+      resolvedEffort: "high",
+      reason: "complex-task",
+      modelSelection: { options: { reasoningEffort: "high" } },
     });
     // Failure or explicit retry escalates to `high` on Carbon (cap) and `xhigh` on Neon
     expect(
@@ -94,9 +94,9 @@ describe("orchestration/effortRouter", () => {
       }),
     ).toMatchObject({
       routed: true,
-      resolvedEffort: "medium",
-      reason: "complex-task+fast-first",
-      modelSelection: { options: { reasoningEffort: "medium" } },
+      resolvedEffort: "high",
+      reason: "complex-task",
+      modelSelection: { options: { reasoningEffort: "high" } },
     });
     expect(
       resolveAutoModelSelectionEffort({
