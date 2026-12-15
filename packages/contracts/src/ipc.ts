@@ -6,7 +6,7 @@ import type {
   EditorDebugSnapshot,
 } from "./editorDebug";
 import type { EditorIntelligenceInput, EditorIntelligenceResult } from "./editorIntelligence";
-import type { GitLabAuthStatus } from "./gitLabAuth";
+import type { GitLabAuthStartLoginInput, GitLabAuthStatus } from "./gitLabAuth";
 import { Schema } from "effect";
 import type {
   LoadProjectImportHistoryInput,
@@ -1574,7 +1574,7 @@ export interface NativeApi {
     ) => Promise<GitPreparePullRequestThreadResult>;
     gitLabAuth?: {
       status: () => Promise<GitLabAuthStatus>;
-      startLogin: () => Promise<GitLabAuthStatus>;
+      startLogin: (input?: GitLabAuthStartLoginInput) => Promise<GitLabAuthStatus>;
       cancelLogin: () => Promise<GitLabAuthStatus>;
       logout: () => Promise<GitLabAuthStatus>;
     };

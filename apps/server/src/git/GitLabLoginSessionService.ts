@@ -51,6 +51,25 @@ function scopeKey(scope: ClientScope): string {
   return scope ?? "__local__";
 }
 
+export function normalizeGitLabUrl(
+  raw: string | null | undefined,
+): { readonly url: string; readonly host: string } | null {
+  const trimmed = raw?.trim();
+  if (!trimmed) return null;
+  const candidate = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+    if (!parsed.hostname) return null;
+    return {
+      url: parsed.origin,
+      host: parsed.host,
+    };
+  } catch {
+    return null;
+  }
+}
+
 function appendCapped(existing: string, chunk: string): string {
   const combined = existing + chunk;
   if (combined.length <= MAX_RAW_OUTPUT_CHARS) return combined;
@@ -153,6 +172,7 @@ interface ScopeSessionState {
   knownKeys: Set<string>;
   expired: boolean;
   expiresAt: string | null;
+  gitlabUrl: string | null;
   statusText: string | null;
   lastError: string | null;
   pending: ActiveLoginProcess | null;
@@ -357,7 +377,7 @@ export class GitLabLoginSessionStore {
     if (state.expiresAt) {
       const expiresMs = Date.parse(state.expiresAt);
       if (Number.isFinite(expiresMs) && expiresMs <= this.now()) {
-        this.markExpired(scope, "Phiên GitLab đã hết hạn.");
+        this.markExpired(scope, "GitLab session has expired.");
         return {};
       }
     }
@@ -403,7 +423,7 @@ export class GitLabLoginSessionStore {
    * "phiên GitLab hết hạn"), clearing stale tokens from RAM without interrupting
    * running remote sessions, terminals, or WebSocket connections.
    */
-  markExpired(scope: ClientScope, reason = "Phiên GitLab đã hết hạn."): void {
+  markExpired(scope: ClientScope, reason = "GitLab session has expired."): void {
     const state = this.scopes.get(scopeKey(scope));
     if (!state) return;
     const hadSession = Object.keys(state.envDelta).length > 0;
@@ -589,17 +609,31 @@ export class GitLabLoginSessionStore {
     return this.buildStatusSnapshot(available, state);
   }
 
-  async startLogin(scope: ClientScope): Promise<GitLabAuthStatus> {
+  async startLogin(
+    scope: ClientScope,
+    options?: { readonly gitlabUrl?: string | null },
+  ): Promise<GitLabAuthStatus> {
     const available = await this.isAvailable();
     const state = this.getOrCreateScope(scope);
     if (!available) {
-      state.lastError = `Lệnh "${this.command}" chưa được cài đặt trên host này.`;
+      state.lastError = `Command "${this.command}" is not installed on this host.`;
       return this.emitStatus(scope, available, state);
     }
     await this.ensureShimReady().catch(() => undefined);
 
     if (state.pending) {
       return this.buildStatusSnapshot(available, state);
+    }
+
+    const rawGitLabUrl = options?.gitlabUrl?.trim() ?? "";
+    const normalizedGitLab = rawGitLabUrl ? normalizeGitLabUrl(rawGitLabUrl) : null;
+    if (rawGitLabUrl && !normalizedGitLab) {
+      state.lastError =
+        "Invalid GitLab URL. Enter an http:// or https:// URL (e.g. https://gitlab.example.com).";
+      return this.emitStatus(scope, available, state);
+    }
+    if (normalizedGitLab) {
+      state.gitlabUrl = normalizedGitLab.url;
     }
 
     // Preserve any existing active envDelta during re-login until the new flow succeeds
@@ -611,6 +645,12 @@ export class GitLabLoginSessionStore {
       ...process.env,
       ...state.envDelta,
       SAINT_GITLAB_LOGIN_BIN: this.command,
+      ...(normalizedGitLab
+        ? {
+            GITLAB_URL: normalizedGitLab.url,
+            GITLAB_HOST: normalizedGitLab.host,
+          }
+        : {}),
     };
     delete loginEnv.CLAUDECODE;
     const child = this.spawnImpl("sh", ["-c", LOGIN_WRAPPER_SCRIPT], {
@@ -645,6 +685,12 @@ export class GitLabLoginSessionStore {
         parsed.verificationUrl !== pending.verificationUrl || parsed.userCode !== pending.userCode;
       pending.verificationUrl = parsed.verificationUrl ?? pending.verificationUrl;
       pending.userCode = parsed.userCode ?? pending.userCode;
+      if (pending.verificationUrl && !state.gitlabUrl) {
+        const inferred = normalizeGitLabUrl(pending.verificationUrl);
+        if (inferred) {
+          state.gitlabUrl = inferred.url;
+        }
+      }
       if (changed || pending.rawOutput.length <= text.length) {
         this.emitStatus(scope, true, state);
       }
@@ -656,7 +702,7 @@ export class GitLabLoginSessionStore {
     pending.timeoutHandle = setTimeout(() => {
       if (state.pending !== pending) return;
       pending.cancelled = true;
-      state.lastError = "Hết thời gian chờ xác thực GitLab.";
+      state.lastError = "Timed out waiting for GitLab authorization.";
       try {
         child.kill("SIGTERM");
       } catch {
@@ -689,8 +735,7 @@ export class GitLabLoginSessionStore {
         void this.finalizeLogin(scope, state, capturedDelta, pending.rawOutput);
       } else {
         state.lastError =
-          pending.rawOutput.trim() ||
-          `gitlab-login login kết thúc với mã lỗi ${code ?? "unknown"}.`;
+          pending.rawOutput.trim() || `gitlab-login exited with code ${code ?? "unknown"}.`;
         this.emitStatus(scope, true, state);
       }
     });
@@ -794,14 +839,19 @@ export class GitLabLoginSessionStore {
         ? new Date(rawEpochSec * 1000).toISOString()
         : parseGitLabExpiryIso(combinedText, this.now());
     state.expiresAt = expiresAt;
-    state.statusText =
-      statusOutput || extractLastNonEmptyLine(loginPromptOutput) || "Đã đăng nhập GitLab";
+    const inferredHost =
+      normalizeGitLabUrl(state.gitlabUrl)?.host ??
+      normalizeGitLabUrl(delta.GITLAB_URL ?? delta.GITLAB_HOST)?.host ??
+      null;
+    state.statusText = inferredHost
+      ? `${inferredHost} · in-memory token only`
+      : "In-memory token only";
 
     if (state.expiryTimer) clearTimeout(state.expiryTimer);
     const delayMs = Math.max(1_000, Date.parse(expiresAt) - this.now());
     state.expiryTimer = setTimeout(() => {
       state.expiryTimer = null;
-      this.markExpired(scope, "Phiên GitLab đã hết hạn.");
+      this.markExpired(scope, "GitLab session has expired.");
     }, delayMs);
 
     this.notifySessionChanged(scope);
@@ -922,6 +972,7 @@ export class GitLabLoginSessionStore {
         knownKeys: new Set<string>(),
         expired: false,
         expiresAt: null,
+        gitlabUrl: null,
         statusText: null,
         lastError: null,
         pending: null,
@@ -949,6 +1000,7 @@ export class GitLabLoginSessionStore {
       authenticated: Object.keys(state.envDelta).length > 0,
       expired: state.expired,
       expiresAt: state.expiresAt,
+      gitlabUrl: state.gitlabUrl,
       statusText: state.statusText,
       pendingFlow,
       lastError: state.lastError,

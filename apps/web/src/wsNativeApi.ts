@@ -845,7 +845,7 @@ function buildNativeApi(
         transport.request(WS_METHODS.gitPreparePullRequestThread, input),
       gitLabAuth: {
         status: () => transport.request(WS_METHODS.gitLabAuthStatus, {}),
-        startLogin: () => transport.request(WS_METHODS.gitLabAuthStartLogin, {}),
+        startLogin: (input) => transport.request(WS_METHODS.gitLabAuthStartLogin, input ?? {}),
         cancelLogin: () => transport.request(WS_METHODS.gitLabAuthCancelLogin, {}),
         logout: () => transport.request(WS_METHODS.gitLabAuthLogout, {}),
       },

@@ -664,7 +664,12 @@ const WebSocketRequestBody = Schema.Union([
   tagRequestBody(WS_METHODS.gitPullRequestSnapshot, GitPullRequestSnapshotInput),
   tagRequestBody(WS_METHODS.gitPreparePullRequestThread, GitPreparePullRequestThreadInput),
   tagRequestBody(WS_METHODS.gitLabAuthStatus, Schema.Struct({})),
-  tagRequestBody(WS_METHODS.gitLabAuthStartLogin, Schema.Struct({})),
+  tagRequestBody(
+    WS_METHODS.gitLabAuthStartLogin,
+    Schema.Struct({
+      gitlabUrl: Schema.optionalKey(Schema.NullOr(Schema.String)),
+    }),
+  ),
   tagRequestBody(WS_METHODS.gitLabAuthCancelLogin, Schema.Struct({})),
   tagRequestBody(WS_METHODS.gitLabAuthLogout, Schema.Struct({})),
 

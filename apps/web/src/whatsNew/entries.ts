@@ -37,6 +37,12 @@ export const WHATS_NEW_ENTRIES: readonly WhatsNewEntry[] = [
         description:
           "Pinch in or out on installed mobile PWAs to resize UI, chat, and terminal typography responsively within 100% of the screen width—no clipped overflow on zoom-in or shrunken box on zoom-out.",
       },
+      {
+        id: "remote-gitlab-auth-english-and-custom-url",
+        title: "Self-hosted GitLab URL support in remote GitLab auth",
+        description:
+          "Remote GitLab sign-in now supports entering a custom self-hosted GitLab URL per host and uses consistent English copy across all status banners, tooltips, and dialogs.",
+      },
     ],
   },
   {

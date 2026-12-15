@@ -9,6 +9,7 @@ import { apiFor } from "~/hosts/hostApi";
 import { readLocalNativeApi } from "~/nativeApi";
 import { SidebarIconButton } from "./SidebarIconButton";
 import { Button } from "./ui/button";
+import { Input } from "./ui/input";
 import {
   Dialog,
   DialogDescription,
@@ -46,6 +47,30 @@ function formatExpiryTime(expiresAt: string | null): string | null {
   return new Date(ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 }
 
+const GITLAB_URL_STORAGE_PREFIX = "saint:gitlab-url:v1:";
+
+function readStoredGitLabUrl(hostId: HostId): string {
+  try {
+    return window.localStorage.getItem(`${GITLAB_URL_STORAGE_PREFIX}${hostId}`) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+function writeStoredGitLabUrl(hostId: HostId, value: string): void {
+  try {
+    const trimmed = value.trim();
+    const key = `${GITLAB_URL_STORAGE_PREFIX}${hostId}`;
+    if (trimmed) {
+      window.localStorage.setItem(key, trimmed);
+    } else {
+      window.localStorage.removeItem(key);
+    }
+  } catch {
+    // Ignore storage access errors.
+  }
+}
+
 export function GitLabAuthControl(props: {
   readonly hostId: HostId;
   readonly host: string;
@@ -55,7 +80,19 @@ export function GitLabAuthControl(props: {
   const [status, setStatus] = useState<GitLabAuthStatus | null>(null);
   const [dialogOpen, setDialogOpen] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [gitlabUrlInput, setGitlabUrlInput] = useState(() => readStoredGitLabUrl(hostId));
   const notifiedExpiredRef = useRef(false);
+
+  useEffect(() => {
+    setGitlabUrlInput(readStoredGitLabUrl(hostId));
+  }, [hostId]);
+
+  useEffect(() => {
+    if (status?.gitlabUrl && !gitlabUrlInput.trim()) {
+      setGitlabUrlInput(status.gitlabUrl);
+      writeStoredGitLabUrl(hostId, status.gitlabUrl);
+    }
+  }, [gitlabUrlInput, hostId, status?.gitlabUrl]);
 
   const resolveAuthApi = useCallback(() => {
     const api = apiFor(hostId);
@@ -113,9 +150,9 @@ export function GitLabAuthControl(props: {
     notifiedExpiredRef.current = true;
     toastManager.add({
       type: "warning",
-      title: `Phiên GitLab trên ${host} đã hết hạn`,
+      title: `GitLab session on ${host} expired`,
       description:
-        "Bấm biểu tượng khóa trên host để đăng nhập lại (không ảnh hưởng phiên đang chạy).",
+        "Click the key icon on this host to sign in again without interrupting running sessions.",
     });
   }, [host, status?.expired]);
 
@@ -124,18 +161,20 @@ export function GitLabAuthControl(props: {
     if (!authApi) return;
     setBusy(true);
     try {
-      const next = await authApi.startLogin();
+      const trimmedUrl = gitlabUrlInput.trim();
+      writeStoredGitLabUrl(hostId, trimmedUrl);
+      const next = await authApi.startLogin(trimmedUrl ? { gitlabUrl: trimmedUrl } : {});
       setStatus(next);
     } catch (error) {
       toastManager.add({
         type: "error",
-        title: "Không thể bắt đầu đăng nhập GitLab",
+        title: "Unable to start GitLab sign-in",
         description: error instanceof Error ? error.message : String(error),
       });
     } finally {
       setBusy(false);
     }
-  }, [resolveAuthApi]);
+  }, [gitlabUrlInput, hostId, resolveAuthApi]);
 
   const handleCancelLogin = useCallback(async () => {
     const authApi = resolveAuthApi();
@@ -158,12 +197,12 @@ export function GitLabAuthControl(props: {
       setStatus(next);
       toastManager.add({
         type: "success",
-        title: `Đã đăng xuất GitLab trên ${host}`,
+        title: `Signed out of GitLab on ${host}`,
       });
     } catch (error) {
       toastManager.add({
         type: "error",
-        title: "Không thể đăng xuất GitLab",
+        title: "Unable to sign out of GitLab",
         description: error instanceof Error ? error.message : String(error),
       });
     } finally {
@@ -187,13 +226,13 @@ export function GitLabAuthControl(props: {
   const expiryLabel = formatExpiryTime(status.expiresAt);
   const tooltipText = status.authenticated
     ? expiryLabel
-      ? `GitLab đã đăng nhập tới ${expiryLabel} (bấm để quản lý / đăng xuất)`
-      : "GitLab đã đăng nhập (bấm để quản lý / đăng xuất)"
+      ? `Signed in to GitLab until ${expiryLabel} (click to manage or sign out)`
+      : "Signed in to GitLab (click to manage or sign out)"
     : status.pendingFlow
-      ? "Đang chờ xác thực GitLab…"
+      ? "Waiting for GitLab authorization…"
       : status.expired
-        ? `Phiên GitLab trên ${host} đã hết hạn — bấm để đăng nhập lại`
-        : `Đăng nhập GitLab trên ${host}`;
+        ? `GitLab session on ${host} expired — click to sign in again`
+        : `Sign in to GitLab on ${host}`;
 
   return (
     <>
@@ -221,18 +260,44 @@ export function GitLabAuthControl(props: {
       <Dialog open={dialogOpen} onOpenChange={setDialogOpen}>
         <DialogPopup className="max-w-md">
           <DialogHeader>
-            <DialogTitle>GitLab trên {host}</DialogTitle>
+            <DialogTitle>GitLab on {host}</DialogTitle>
             <DialogDescription>
-              Phiên tạm thời trong bộ nhớ (tối đa 2 giờ). Đăng nhập lại sẽ cập nhật token ngay cho
-              Git UI, Claude/Codex và Terminal đang mở mà không làm gián đoạn phiên remote.
+              Ephemeral in-memory session (up to 2 hours). Signing in again immediately refreshes
+              tokens for Git UI, Claude/Codex, and open terminals without interrupting your remote
+              session.
             </DialogDescription>
           </DialogHeader>
 
           <DialogPanel className="space-y-3 text-ui">
+            <div className="space-y-1.5">
+              <label
+                htmlFor={`gitlab-url-${hostId}`}
+                className="block font-medium text-ui-xs text-muted-foreground"
+              >
+                GitLab URL
+              </label>
+              <Input
+                id={`gitlab-url-${hostId}`}
+                type="url"
+                inputMode="url"
+                autoCapitalize="none"
+                autoCorrect="off"
+                spellCheck={false}
+                placeholder="https://gitlab.example.com (leave blank for host default)"
+                value={gitlabUrlInput}
+                disabled={busy || Boolean(status.pendingFlow)}
+                onChange={(event) => {
+                  const nextValue = event.target.value;
+                  setGitlabUrlInput(nextValue);
+                  writeStoredGitLabUrl(hostId, nextValue);
+                }}
+              />
+            </div>
+
             {status.authenticated ? (
               <div className="space-y-1 rounded-md border border-emerald-500/30 bg-emerald-500/10 p-3">
                 <div className="font-medium text-emerald-600 dark:text-emerald-400">
-                  Đã đăng nhập GitLab{expiryLabel ? ` tới ${expiryLabel}` : ""}
+                  Signed in to GitLab{expiryLabel ? ` until ${expiryLabel}` : ""}
                 </div>
                 {status.statusText ? (
                   <p className="break-words text-ui-xs text-muted-foreground">
@@ -243,18 +308,18 @@ export function GitLabAuthControl(props: {
             ) : status.expired && !status.pendingFlow ? (
               <div className="space-y-1 rounded-md border border-amber-500/40 bg-amber-500/10 p-3">
                 <div className="font-medium text-amber-700 dark:text-amber-300">
-                  Phiên GitLab đã hết hạn
+                  GitLab session expired
                 </div>
                 <p className="text-ui-xs text-muted-foreground">
-                  Bấm Đăng nhập lại để cấp token mới. Các phiên chat và terminal đang chạy trên{" "}
-                  {host} vẫn tiếp tục bình thường.
+                  Click Sign in again to issue a fresh token. Running chats and terminals on {host}{" "}
+                  will continue uninterrupted.
                 </p>
               </div>
             ) : null}
 
             {status.pendingFlow ? (
               <div className="space-y-3 rounded-md border border-border bg-muted/40 p-3">
-                <div className="font-medium text-ui-sm">Đang chờ bạn bấm Authorize trên GitLab</div>
+                <div className="font-medium text-ui-sm">Waiting for GitLab authorization</div>
 
                 {status.pendingFlow.userCode ? (
                   <div className="select-all rounded-md border border-border bg-background px-3 py-2 text-center font-mono font-semibold text-ui-lg tracking-widest">
@@ -270,18 +335,18 @@ export function GitLabAuthControl(props: {
                     className="w-full"
                     onClick={() => handleOpenVerificationUrl(status.pendingFlow!.verificationUrl!)}
                   >
-                    Mở trang xác thực GitLab
+                    Open GitLab authorization page
                   </Button>
                 ) : null}
 
                 {!status.pendingFlow.verificationUrl && !status.pendingFlow.userCode ? (
                   <pre className="max-h-36 overflow-auto whitespace-pre-wrap rounded bg-background p-2 font-mono text-ui-xs text-muted-foreground">
-                    {status.pendingFlow.rawOutput || "Đang khởi tạo phiên đăng nhập…"}
+                    {status.pendingFlow.rawOutput || "Starting GitLab sign-in…"}
                   </pre>
                 ) : null}
 
                 <div className="rounded-md border border-amber-500/30 bg-amber-500/10 p-2 text-ui-xs text-amber-700 dark:text-amber-300">
-                  Chỉ bấm Authorize khi mã trên trình duyệt khớp đúng mã vừa hiển thị ở đây.
+                  Only click Authorize if the code in your browser matches the code shown above.
                 </div>
               </div>
             ) : null}
@@ -302,7 +367,7 @@ export function GitLabAuthControl(props: {
                 disabled={busy}
                 onClick={() => void handleCancelLogin()}
               >
-                Hủy chờ
+                Cancel
               </Button>
             ) : status.authenticated ? (
               <>
@@ -313,7 +378,7 @@ export function GitLabAuthControl(props: {
                   disabled={busy}
                   onClick={() => void handleStartLogin()}
                 >
-                  Đăng nhập lại
+                  Sign in again
                 </Button>
                 <Button
                   type="button"
@@ -322,7 +387,7 @@ export function GitLabAuthControl(props: {
                   disabled={busy}
                   onClick={() => void handleLogout()}
                 >
-                  Đăng xuất ngay
+                  Sign out
                 </Button>
               </>
             ) : (
@@ -333,7 +398,7 @@ export function GitLabAuthControl(props: {
                 disabled={busy}
                 onClick={() => void handleStartLogin()}
               >
-                {status.expired ? "Đăng nhập lại GitLab" : "Đăng nhập GitLab"}
+                {status.expired ? "Sign in again" : "Sign in to GitLab"}
               </Button>
             )}
           </DialogFooter>

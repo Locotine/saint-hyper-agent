@@ -2676,11 +2676,15 @@ const makeWsRpcHandlersLayer = () =>
             }),
             "Failed to read GitLab login status",
           ),
-        [WS_METHODS.gitLabAuthStartLogin]: () =>
+        [WS_METHODS.gitLabAuthStartLogin]: (input) =>
           rpcEffect(
             Effect.gen(function* () {
               const scope = yield* CurrentClientScope;
-              return yield* Effect.promise(() => defaultGitLabLoginSessionStore.startLogin(scope));
+              return yield* Effect.promise(() =>
+                defaultGitLabLoginSessionStore.startLogin(scope, {
+                  gitlabUrl: input.gitlabUrl ?? null,
+                }),
+              );
             }),
             "Failed to start GitLab login",
           ),

@@ -1,4 +1,9 @@
-import { GitLabAuthEmptyInput, GitLabAuthEvent, GitLabAuthStatus } from "./gitLabAuth";
+import {
+  GitLabAuthEmptyInput,
+  GitLabAuthEvent,
+  GitLabAuthStartLoginInput,
+  GitLabAuthStatus,
+} from "./gitLabAuth";
 import {
   FlowActionInput,
   FlowActionResult,
@@ -1289,7 +1294,7 @@ export const WsGitLabAuthStatusRpc = Rpc.make(WS_METHODS.gitLabAuthStatus, {
 });
 
 export const WsGitLabAuthStartLoginRpc = Rpc.make(WS_METHODS.gitLabAuthStartLogin, {
-  payload: GitLabAuthEmptyInput,
+  payload: GitLabAuthStartLoginInput,
   success: GitLabAuthStatus,
   error: WsRpcError,
 });

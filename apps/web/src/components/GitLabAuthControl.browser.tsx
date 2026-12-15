@@ -36,13 +36,14 @@ it("walks through login, device-code approval, expiry, seamless re-login, and lo
     git: {
       gitLabAuth: {
         status: vi.fn(async () => currentStatus),
-        startLogin: vi.fn(async () => {
+        startLogin: vi.fn(async (input?: { gitlabUrl?: string | null }) => {
           currentStatus = {
             ...currentStatus,
+            gitlabUrl: input?.gitlabUrl ?? "https://gitlab.devops.systematicfunctions.com",
             pendingFlow: {
-              verificationUrl: "https://gitlab.devops.systematicfunctions.com/oauth/device",
+              verificationUrl: `${input?.gitlabUrl ?? "https://gitlab.devops.systematicfunctions.com"}/oauth/device`,
               userCode: "ABCD-1234",
-              rawOutput: "Mở link và nhập mã: ABCD-1234",
+              rawOutput: "Open link and enter code: ABCD-1234",
               startedAt: new Date().toISOString(),
             },
             lastError: null,
@@ -76,17 +77,29 @@ it("walks through login, device-code approval, expiry, seamless re-login, and lo
   // 1) Key icon appears once availability is confirmed.
   const trigger = await vi.waitFor(() => {
     const btn = document.querySelector<HTMLButtonElement>(
-      'button[aria-label="Đăng nhập GitLab trên devbox"]',
+      'button[aria-label="Sign in to GitLab on devbox"]',
     );
     expect(btn).not.toBeNull();
     return btn!;
   });
 
-  // 2) Open dialog and start login -> device code + link + phishing warning shown.
+  // 2) Open dialog, enter a self-hosted GitLab URL, and start login -> device code + link + phishing warning shown.
   trigger.click();
+  const urlInput = await vi.waitFor(() => {
+    const input = document.querySelector<HTMLInputElement>('input[type="url"]');
+    expect(input).not.toBeNull();
+    return input!;
+  });
+  const nativeSetter = Object.getOwnPropertyDescriptor(
+    window.HTMLInputElement.prototype,
+    "value",
+  )?.set;
+  nativeSetter?.call(urlInput, "https://gitlab.selfhosted.internal");
+  urlInput.dispatchEvent(new Event("input", { bubbles: true }));
+
   const startButton = await vi.waitFor(() => {
     const btn = [...document.querySelectorAll("button")].find((el) =>
-      el.textContent?.includes("Đăng nhập GitLab"),
+      el.textContent?.includes("Sign in to GitLab"),
     );
     expect(btn).toBeDefined();
     return btn!;
@@ -94,9 +107,14 @@ it("walks through login, device-code approval, expiry, seamless re-login, and lo
   startButton.click();
 
   await vi.waitFor(() => {
+    expect(mockApi.git.gitLabAuth?.startLogin).toHaveBeenCalledWith({
+      gitlabUrl: "https://gitlab.selfhosted.internal",
+    });
     expect(document.body.textContent).toContain("ABCD-1234");
-    expect(document.body.textContent).toContain("Mở trang xác thực GitLab");
-    expect(document.body.textContent).toContain("Chỉ bấm Authorize khi mã trên trình duyệt khớp");
+    expect(document.body.textContent).toContain("Open GitLab authorization page");
+    expect(document.body.textContent).toContain(
+      "Only click Authorize if the code in your browser matches the code shown above.",
+    );
   });
 
   // 3) Simulate user approving in browser -> next poll resolves authenticated state.
@@ -105,15 +123,16 @@ it("walks through login, device-code approval, expiry, seamless re-login, and lo
     authenticated: true,
     expired: false,
     expiresAt: new Date(Date.now() + 2 * 60 * 60 * 1000).toISOString(),
-    statusText: "✓ Đã đăng nhập GitLab (Nam Bui)",
+    gitlabUrl: "https://gitlab.selfhosted.internal",
+    statusText: "gitlab.selfhosted.internal · in-memory token only",
     pendingFlow: null,
     lastError: null,
   };
 
   await vi.waitFor(
     () => {
-      expect(document.body.textContent).toContain("Đã đăng nhập GitLab");
-      expect(document.body.textContent).toContain("Đăng xuất ngay");
+      expect(document.body.textContent).toContain("Signed in to GitLab");
+      expect(document.body.textContent).toContain("Sign out");
     },
     { timeout: 4000 },
   );
@@ -124,16 +143,17 @@ it("walks through login, device-code approval, expiry, seamless re-login, and lo
     authenticated: false,
     expired: true,
     expiresAt: null,
-    statusText: "Phiên GitLab đã hết hạn.",
+    gitlabUrl: "https://gitlab.selfhosted.internal",
+    statusText: "GitLab session has expired.",
     pendingFlow: null,
     lastError: null,
   };
   trigger.click();
 
   const reloginButton = await vi.waitFor(() => {
-    expect(document.body.textContent).toContain("Phiên GitLab đã hết hạn");
+    expect(document.body.textContent).toContain("GitLab session expired");
     const btn = [...document.querySelectorAll("button")].find((el) =>
-      el.textContent?.includes("Đăng nhập lại GitLab"),
+      el.textContent?.includes("Sign in again"),
     );
     expect(btn).toBeDefined();
     return btn!;
@@ -150,7 +170,8 @@ it("walks through login, device-code approval, expiry, seamless re-login, and lo
     authenticated: true,
     expired: false,
     expiresAt: new Date(Date.now() + 2 * 60 * 60 * 1000).toISOString(),
-    statusText: "✓ Đã đăng nhập GitLab (Nam Bui)",
+    gitlabUrl: "https://gitlab.selfhosted.internal",
+    statusText: "gitlab.selfhosted.internal · in-memory token only",
     pendingFlow: null,
     lastError: null,
   };
@@ -158,7 +179,7 @@ it("walks through login, device-code approval, expiry, seamless re-login, and lo
   const logoutButton = await vi.waitFor(
     () => {
       const btn = [...document.querySelectorAll("button")].find((el) =>
-        el.textContent?.includes("Đăng xuất ngay"),
+        el.textContent?.includes("Sign out"),
       );
       expect(btn).toBeDefined();
       return btn!;
@@ -170,6 +191,6 @@ it("walks through login, device-code approval, expiry, seamless re-login, and lo
   logoutButton.click();
   await vi.waitFor(() => {
     expect(mockApi.git.gitLabAuth?.logout).toHaveBeenCalledTimes(1);
-    expect(document.body.textContent).toContain("Đăng nhập GitLab");
+    expect(document.body.textContent).toContain("Sign in to GitLab");
   });
 });

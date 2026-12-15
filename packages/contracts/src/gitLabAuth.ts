@@ -17,6 +17,8 @@ export const GitLabAuthStatus = Schema.Struct({
   expired: Schema.Boolean,
   /** ISO timestamp when the current session expires, if known. */
   expiresAt: Schema.NullOr(Schema.String),
+  /** Normalized GitLab instance URL for the active or pending session, if known. */
+  gitlabUrl: Schema.optionalKey(Schema.NullOr(Schema.String)),
   /** Human-readable status text (e.g. from `gitlab-login status` or login confirmation). */
   statusText: Schema.NullOr(Schema.String),
   /** Active interactive device-authorization flow waiting for user approval. */
@@ -25,6 +27,12 @@ export const GitLabAuthStatus = Schema.Struct({
   lastError: Schema.NullOr(Schema.String),
 });
 export type GitLabAuthStatus = typeof GitLabAuthStatus.Type;
+
+export const GitLabAuthStartLoginInput = Schema.Struct({
+  /** Optional self-hosted GitLab URL (e.g. https://gitlab.company.com). */
+  gitlabUrl: Schema.optionalKey(Schema.NullOr(Schema.String)),
+});
+export type GitLabAuthStartLoginInput = typeof GitLabAuthStartLoginInput.Type;
 
 export const GitLabAuthEmptyInput = Schema.Struct({});
 export type GitLabAuthEmptyInput = typeof GitLabAuthEmptyInput.Type;
