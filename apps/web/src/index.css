@@ -3910,8 +3910,21 @@ diffs-container {
   }
 }
 
-/* Prevent iOS Safari / Brave auto-zooming the viewport when focusing form fields. */
-@media (max-width: 767px) and (pointer: coarse) {
+/* Prevent iOS Safari / Brave auto-zooming and web-style pinch/double-tap zoom drift in mobile/PWA. */
+@media (max-width: 767px) and (pointer: coarse),
+  (display-mode: standalone) and (pointer: coarse),
+  (display-mode: fullscreen) and (pointer: coarse) {
+  html,
+  body,
+  #root {
+    width: 100%;
+    max-width: 100%;
+    overflow-x: clip;
+    touch-action: manipulation;
+    overscroll-behavior: none;
+    -webkit-text-size-adjust: 100%;
+  }
+
   input:not([type="checkbox"]):not([type="radio"]):not([type="range"]),
   textarea,
   select,

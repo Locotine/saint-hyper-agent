@@ -22,6 +22,24 @@ import type { WhatsNewEntry } from "./logic";
 
 export const WHATS_NEW_ENTRIES: readonly WhatsNewEntry[] = [
   {
+    version: "1.5.8",
+    date: "Dec 15",
+    features: [
+      {
+        id: "pwa-browser-inline-preview-and-lan-fix",
+        title: "PWA Browser Panel fix & inline remote HTML preview",
+        description:
+          "Fixes Browser Panel navigation crashes on HTTP LAN mobile PWAs, adds Back/Forward history and link copy, and renders remote/local HTML pages directly inline inside the PWA Browser Panel with an Open in new tab bar.",
+      },
+      {
+        id: "pwa-native-app-viewport-zoom-lock",
+        title: "Native-app viewport lock on iOS & mobile PWA",
+        description:
+          "Prevents web-style pinch-zoom and double-tap zoom drift on installed mobile PWAs so the app stays cleanly framed like a native app.",
+      },
+    ],
+  },
+  {
     version: "1.5.7",
     date: "Dec 15",
     features: [

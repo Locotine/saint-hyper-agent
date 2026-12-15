@@ -1,6 +1,6 @@
 // Saint PWA Service Worker
 // Safe shell caching only: never caches /api/*, /ws, /pair, /attachments/*, or mutations.
-const SHELL_CACHE = "saint-shell-v2";
+const SHELL_CACHE = "saint-shell-v3";
 const ASSET_CACHE = "saint-assets-v1";
 const PRECACHE_URLS = [
   "/",

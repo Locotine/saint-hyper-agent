@@ -199,10 +199,32 @@ function applyFallbackCssVars(insets: SafeAreaInsets): void {
   root.style.setProperty("--app-safe-area-left-fallback", `${insets.left}px`);
 }
 
+function shouldPreventViewportPinchZoom(target: EventTarget | null): boolean {
+  if (target instanceof Element && target.closest('[data-allow-pinch-zoom="true"]')) {
+    return false;
+  }
+  return true;
+}
+
+function isTouchViewportContext(): boolean {
+  if (typeof window === "undefined") return false;
+  if (isRunningStandalonePwa()) return true;
+  if (
+    isAppleTouchDevice({
+      userAgent: navigator.userAgent,
+      platform: navigator.platform ?? "",
+      maxTouchPoints: navigator.maxTouchPoints ?? 0,
+    })
+  ) {
+    return true;
+  }
+  return typeof window.matchMedia === "function" && window.matchMedia("(pointer: coarse)").matches;
+}
+
 /**
  * Installs a lightweight listener that evaluates the Apple standalone safe-area fallback
- * on startup and viewport/orientation changes. No-op on desktop and whenever native
- * `env(safe-area-inset-*)` is populated.
+ * on startup and viewport/orientation changes, and locks native-app viewport zoom on touch/PWA
+ * devices so iOS Safari cannot pinch-zoom or double-tap-zoom the app shell.
  */
 export function installPwaSafeAreaSync(): () => void {
   if (typeof window === "undefined" || typeof document === "undefined") {
@@ -235,10 +257,28 @@ export function installPwaSafeAreaSync(): () => void {
     applyFallbackCssVars(insets);
   };
 
+  // iOS Safari ignores `user-scalable=no` for gesture pinch events; intercept them on touch/PWA
+  // shells so the app behaves like a native mobile app rather than a zoomable web page.
+  const preventGestureZoom = (event: Event) => {
+    if (!isTouchViewportContext()) return;
+    if (!shouldPreventViewportPinchZoom(event.target)) return;
+    event.preventDefault();
+  };
+  const preventMultiTouchPinch = (event: TouchEvent) => {
+    if (!isTouchViewportContext()) return;
+    if (event.touches.length <= 1) return;
+    if (!shouldPreventViewportPinchZoom(event.target)) return;
+    event.preventDefault();
+  };
+
   sync();
   const rafId = window.requestAnimationFrame(sync);
   window.addEventListener("resize", sync);
   window.addEventListener("orientationchange", sync);
+  document.addEventListener("gesturestart", preventGestureZoom, { passive: false });
+  document.addEventListener("gesturechange", preventGestureZoom, { passive: false });
+  document.addEventListener("gestureend", preventGestureZoom, { passive: false });
+  document.addEventListener("touchmove", preventMultiTouchPinch, { passive: false });
   const standaloneMql =
     typeof window.matchMedia === "function"
       ? window.matchMedia("(display-mode: standalone)")
@@ -249,6 +289,10 @@ export function installPwaSafeAreaSync(): () => void {
     window.cancelAnimationFrame(rafId);
     window.removeEventListener("resize", sync);
     window.removeEventListener("orientationchange", sync);
+    document.removeEventListener("gesturestart", preventGestureZoom);
+    document.removeEventListener("gesturechange", preventGestureZoom);
+    document.removeEventListener("gestureend", preventGestureZoom);
+    document.removeEventListener("touchmove", preventMultiTouchPinch);
     standaloneMql?.removeEventListener?.("change", sync);
   };
 }

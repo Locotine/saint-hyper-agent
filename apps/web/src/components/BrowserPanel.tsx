@@ -1908,6 +1908,11 @@ export function BrowserPanel({
           <Input
             ref={addressInputRef}
             shape="capsule"
+            inputMode="url"
+            enterKeyHint="go"
+            autoCapitalize="none"
+            autoCorrect="off"
+            spellCheck={false}
             value={addressValue}
             onChange={(event) => {
               if (!isLiveRuntime) {
@@ -1957,7 +1962,7 @@ export function BrowserPanel({
                   key={suggestion.id}
                   type="button"
                   className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-ui leading-snug text-foreground transition-colors hover:bg-[var(--sidebar-accent)] hover:text-foreground"
-                  onMouseDown={(event) => {
+                  onPointerDown={(event) => {
                     event.preventDefault();
                     onChooseSuggestion(suggestion);
                   }}
@@ -2003,8 +2008,8 @@ export function BrowserPanel({
             variant="ghost"
             size="icon-sm"
             label="Copy screenshot"
-            disabled={!activeTab}
-            title="Copy screenshot"
+            disabled={!activeTab || !isElectron}
+            title={isElectron ? "Copy screenshot" : "Copy screenshot requires Saint Desktop"}
             onClick={onCopyScreenshotToClipboard}
           >
             <Camera01Icon className="size-3.5" />
@@ -2143,38 +2148,34 @@ export function BrowserPanel({
             !showLocalServersHome &&
             !browserPageError &&
             activeTab ? (
-              <div className="absolute inset-0 z-10 flex flex-col items-center justify-center gap-3 bg-background/95 p-6 text-center">
-                <GlobeIcon className="size-7 text-muted-foreground/70" aria-hidden />
-                <div className="max-w-md space-y-1">
-                  <p className="text-ui font-medium text-foreground">
-                    {activeTab.title?.trim() || "Open page in browser"}
-                  </p>
-                  <p className="truncate font-mono text-ui-xs text-muted-foreground">
+              <div className="absolute inset-0 z-10 flex flex-col bg-background">
+                <div className="flex items-center justify-between gap-2 border-b border-border/70 bg-muted/30 px-2.5 py-1.5">
+                  <span className="min-w-0 flex-1 truncate font-mono text-ui-xs text-muted-foreground">
                     {activeTab.lastCommittedUrl ?? activeTab.url}
-                  </p>
-                  <p className="pt-1 text-ui-xs text-muted-foreground/80">
-                    The embedded Chromium frame runs inside Saint Desktop. On web or mobile, open
-                    this URL in a browser tab or inspect running host dev servers below.
-                  </p>
+                  </span>
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    <Button
+                      size="xs"
+                      variant="outline"
+                      onClick={() => {
+                        const targetUrl = activeTab.lastCommittedUrl ?? activeTab.url;
+                        if (targetUrl) {
+                          window.open(targetUrl, "_blank", "noopener,noreferrer");
+                        }
+                      }}
+                    >
+                      <ExternalLinkIcon className="size-3" />
+                      Open in new tab
+                    </Button>
+                  </div>
                 </div>
-                <div className="flex flex-wrap items-center justify-center gap-2">
-                  <Button
-                    size="sm"
-                    onClick={() => {
-                      const targetUrl = activeTab.lastCommittedUrl ?? activeTab.url;
-                      if (targetUrl) {
-                        window.open(targetUrl, "_blank", "noopener,noreferrer");
-                      }
-                    }}
-                  >
-                    <ExternalLinkIcon className="size-3.5" />
-                    Open in new tab
-                  </Button>
-                  <Button size="sm" variant="outline" onClick={copyActiveTabLink}>
-                    <LinkIcon className="size-3.5" />
-                    Copy URL
-                  </Button>
-                </div>
+                <iframe
+                  key={`${activeTab.id}:${activeTab.lastCommittedUrl ?? activeTab.url}`}
+                  src={activeTab.lastCommittedUrl ?? activeTab.url}
+                  title={activeTab.title?.trim() || activeTab.url || "Browser preview"}
+                  className="min-h-0 w-full flex-1 border-0 bg-background"
+                  allow="clipboard-read; clipboard-write"
+                />
               </div>
             ) : null}
             {showLocalServersHome ? (

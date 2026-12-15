@@ -3,6 +3,7 @@
 // Layer: Web transport adapter
 // Exports: createWsNativeApi and event subscription helpers for server push channels.
 
+import { randomUUID } from "./lib/utils";
 import {
   type AuthBearerBootstrapResult,
   type AuthBootstrapInput,
@@ -329,9 +330,69 @@ async function requestVoiceTranscriptionUpload(
 
 class VoiceUploadRouteUnavailableError extends Error {}
 
+const fallbackBrowserHistory = new Map<string, { entries: string[]; index: number }>();
+
+function syncFallbackTabNavigationFlags(
+  tab: ThreadBrowserState["tabs"][number],
+): ThreadBrowserState["tabs"][number] {
+  const hist = fallbackBrowserHistory.get(tab.id);
+  if (!hist) {
+    tab.canGoBack = false;
+    tab.canGoForward = false;
+    return tab;
+  }
+  tab.canGoBack = hist.index > 0;
+  tab.canGoForward = hist.index < hist.entries.length - 1;
+  return tab;
+}
+
+function pushFallbackTabHistory(tabId: string, url: string): void {
+  const existing = fallbackBrowserHistory.get(tabId);
+  if (!existing) {
+    fallbackBrowserHistory.set(tabId, { entries: [url], index: 0 });
+    return;
+  }
+  if (existing.entries[existing.index] === url) {
+    return;
+  }
+  const nextEntries = existing.entries.slice(0, existing.index + 1);
+  nextEntries.push(url);
+  fallbackBrowserHistory.set(tabId, { entries: nextEntries, index: nextEntries.length - 1 });
+}
+
+async function copyTextInBrowser(text: string): Promise<void> {
+  if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return;
+    } catch {
+      // Fall through to legacy copy for non-secure HTTP LAN contexts.
+    }
+  }
+  if (typeof document === "undefined") {
+    throw new Error("Clipboard is unavailable.");
+  }
+  const textarea = document.createElement("textarea");
+  textarea.value = text;
+  textarea.setAttribute("readonly", "true");
+  textarea.style.position = "fixed";
+  textarea.style.opacity = "0";
+  document.body.appendChild(textarea);
+  textarea.select();
+  try {
+    document.execCommand("copy");
+  } finally {
+    document.body.removeChild(textarea);
+  }
+}
+
 function createFallbackTab(url = "about:blank") {
+  const id = randomUUID();
+  if (url && url !== "about:blank") {
+    pushFallbackTabHistory(id, url);
+  }
   return {
-    id: crypto.randomUUID(),
+    id,
     url,
     title: defaultBrowserTitle(url),
     status: "live" as const,
@@ -1212,7 +1273,7 @@ function buildNativeApi(
         ? { vault: window.desktopBridge.browser.vault }
         : {}),
       open: async (input) => {
-        if (window.desktopBridge) {
+        if (window.desktopBridge?.browser) {
           return window.desktopBridge.browser.open(input);
         }
         const state = ensureFallbackBrowserWorkspace(input.threadId);
@@ -1221,15 +1282,20 @@ function buildNativeApi(
           activeTab.url = input.initialUrl;
           activeTab.title = defaultBrowserTitle(input.initialUrl);
           activeTab.lastCommittedUrl = input.initialUrl;
+          pushFallbackTabHistory(activeTab.id, input.initialUrl);
+          syncFallbackTabNavigationFlags(activeTab);
         }
         markFallbackBrowserStateChanged(state);
         return emitFallbackBrowserState(input.threadId);
       },
       close: async (input) => {
-        if (window.desktopBridge) {
+        if (window.desktopBridge?.browser) {
           return window.desktopBridge.browser.close(input);
         }
         const state = getFallbackBrowserState(input.threadId);
+        for (const tab of state.tabs) {
+          fallbackBrowserHistory.delete(tab.id);
+        }
         state.open = false;
         state.activeTabId = null;
         state.tabs = [];
@@ -1238,56 +1304,68 @@ function buildNativeApi(
         return emitFallbackBrowserState(input.threadId);
       },
       hide: async (input) => {
-        if (window.desktopBridge) {
+        if (window.desktopBridge?.browser) {
           await window.desktopBridge.browser.hide(input);
         }
       },
       getState: async (input) => {
-        if (window.desktopBridge) {
+        if (window.desktopBridge?.browser) {
           return window.desktopBridge.browser.getState(input);
         }
         return cloneBrowserState(getFallbackBrowserState(input.threadId));
       },
       setPanelBounds: async (input) => {
-        if (window.desktopBridge) {
+        if (window.desktopBridge?.browser) {
           await window.desktopBridge.browser.setPanelBounds(input);
           return;
         }
       },
       attachWebview: async (input) => {
-        if (window.desktopBridge) {
+        if (window.desktopBridge?.browser) {
           return window.desktopBridge.browser.attachWebview(input);
         }
         return cloneBrowserState(getFallbackBrowserState(input.threadId));
       },
       detachWebview: async (input) => {
-        if (window.desktopBridge) {
+        if (window.desktopBridge?.browser) {
           await window.desktopBridge.browser.detachWebview(input);
         }
       },
       copyLink: async (input) => {
-        if (window.desktopBridge) {
+        if (window.desktopBridge?.browser) {
           await window.desktopBridge.browser.copyLink(input);
           return;
         }
-        throw new Error("Copying the browser link requires the desktop app.");
+        const state = getFallbackBrowserState(input.threadId);
+        const tab =
+          (input.tabId
+            ? state.tabs.find((candidate) => candidate.id === input.tabId)
+            : undefined) ??
+          (state.activeTabId
+            ? state.tabs.find((candidate) => candidate.id === state.activeTabId)
+            : undefined);
+        const targetUrl = tab?.lastCommittedUrl ?? tab?.url;
+        if (!targetUrl || targetUrl === "about:blank") {
+          return;
+        }
+        await copyTextInBrowser(targetUrl);
       },
       copyScreenshotToClipboard: async (input) => {
-        if (window.desktopBridge) {
+        if (window.desktopBridge?.browser) {
           await window.desktopBridge.browser.copyScreenshotToClipboard(input);
           return;
         }
         throw new Error("Browser screenshots require the desktop app.");
       },
       captureScreenshot: async (input) => {
-        if (window.desktopBridge) {
+        if (window.desktopBridge?.browser) {
           return window.desktopBridge.browser.captureScreenshot(input);
         }
         throw new Error("Browser screenshots require the desktop app.");
       },
-      capturePreview: async (input) => window.desktopBridge?.browser.capturePreview(input) ?? null,
+      capturePreview: async (input) => window.desktopBridge?.browser?.capturePreview(input) ?? null,
       navigate: async (input) => {
-        if (window.desktopBridge) {
+        if (window.desktopBridge?.browser) {
           return window.desktopBridge.browser.navigate(input);
         }
         const state = ensureFallbackBrowserWorkspace(input.threadId);
@@ -1297,30 +1375,58 @@ function buildNativeApi(
         tab.lastCommittedUrl = input.url;
         tab.lastError = null;
         tab.status = "live";
+        pushFallbackTabHistory(tab.id, input.url);
+        syncFallbackTabNavigationFlags(tab);
         state.activeTabId = tab.id;
         markFallbackBrowserStateChanged(state);
         return emitFallbackBrowserState(input.threadId);
       },
       reload: async (input) => {
-        if (window.desktopBridge) {
+        if (window.desktopBridge?.browser) {
           return window.desktopBridge.browser.reload(input);
         }
         return cloneBrowserState(getFallbackBrowserState(input.threadId));
       },
       goBack: async (input) => {
-        if (window.desktopBridge) {
+        if (window.desktopBridge?.browser) {
           return window.desktopBridge.browser.goBack(input);
         }
-        return cloneBrowserState(getFallbackBrowserState(input.threadId));
+        const state = ensureFallbackBrowserWorkspace(input.threadId);
+        const tab = resolveFallbackBrowserTab(state, input.tabId);
+        const hist = fallbackBrowserHistory.get(tab.id);
+        if (hist && hist.index > 0) {
+          hist.index -= 1;
+          const nextUrl = hist.entries[hist.index] ?? "about:blank";
+          tab.url = nextUrl;
+          tab.title = defaultBrowserTitle(nextUrl);
+          tab.lastCommittedUrl = nextUrl;
+          syncFallbackTabNavigationFlags(tab);
+          markFallbackBrowserStateChanged(state);
+          return emitFallbackBrowserState(input.threadId);
+        }
+        return cloneBrowserState(state);
       },
       goForward: async (input) => {
-        if (window.desktopBridge) {
+        if (window.desktopBridge?.browser) {
           return window.desktopBridge.browser.goForward(input);
         }
-        return cloneBrowserState(getFallbackBrowserState(input.threadId));
+        const state = ensureFallbackBrowserWorkspace(input.threadId);
+        const tab = resolveFallbackBrowserTab(state, input.tabId);
+        const hist = fallbackBrowserHistory.get(tab.id);
+        if (hist && hist.index < hist.entries.length - 1) {
+          hist.index += 1;
+          const nextUrl = hist.entries[hist.index] ?? "about:blank";
+          tab.url = nextUrl;
+          tab.title = defaultBrowserTitle(nextUrl);
+          tab.lastCommittedUrl = nextUrl;
+          syncFallbackTabNavigationFlags(tab);
+          markFallbackBrowserStateChanged(state);
+          return emitFallbackBrowserState(input.threadId);
+        }
+        return cloneBrowserState(state);
       },
       newTab: async (input) => {
-        if (window.desktopBridge) {
+        if (window.desktopBridge?.browser) {
           return window.desktopBridge.browser.newTab(input);
         }
         const state = ensureFallbackBrowserWorkspace(input.threadId);
@@ -1333,7 +1439,7 @@ function buildNativeApi(
         return emitFallbackBrowserState(input.threadId);
       },
       closeTab: async (input) => {
-        if (window.desktopBridge) {
+        if (window.desktopBridge?.browser) {
           return window.desktopBridge.browser.closeTab(input);
         }
         const state = ensureFallbackBrowserWorkspace(input.threadId);
@@ -1341,6 +1447,7 @@ function buildNativeApi(
         if (nextTabs.length === state.tabs.length) {
           return cloneBrowserState(state);
         }
+        fallbackBrowserHistory.delete(input.tabId);
         state.tabs = nextTabs;
         if (nextTabs.length === 0) {
           const replacementTab = createFallbackTab();
@@ -1354,7 +1461,7 @@ function buildNativeApi(
         return emitFallbackBrowserState(input.threadId);
       },
       selectTab: async (input) => {
-        if (window.desktopBridge) {
+        if (window.desktopBridge?.browser) {
           return window.desktopBridge.browser.selectTab(input);
         }
         const state = ensureFallbackBrowserWorkspace(input.threadId);
@@ -1364,7 +1471,7 @@ function buildNativeApi(
         return emitFallbackBrowserState(input.threadId);
       },
       openDevTools: async (input) => {
-        if (window.desktopBridge) {
+        if (window.desktopBridge?.browser) {
           await window.desktopBridge.browser.openDevTools(input);
         }
       },
