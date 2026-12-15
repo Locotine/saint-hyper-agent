@@ -33,9 +33,9 @@ export const WHATS_NEW_ENTRIES: readonly WhatsNewEntry[] = [
       },
       {
         id: "pwa-native-app-viewport-zoom-lock",
-        title: "Native-app viewport lock on iOS & mobile PWA",
+        title: "Termius-style responsive pinch zoom on mobile PWA",
         description:
-          "Prevents web-style pinch-zoom and double-tap zoom drift on installed mobile PWAs so the app stays cleanly framed like a native app.",
+          "Pinch in or out on installed mobile PWAs to resize UI, chat, and terminal typography responsively within 100% of the screen width—no clipped overflow on zoom-in or shrunken box on zoom-out.",
       },
     ],
   },

@@ -2,12 +2,12 @@
 
 ## 1.5.8 — 2026-12-15
 
-**Fixed mobile/PWA Browser Panel crashes on non-secure HTTP LAN connections, added inline `<iframe>` preview for remote/local HTML inside the PWA Browser Panel, and locked native-app viewport scaling to prevent iOS pinch/double-tap zoom drift.**
+**Fixed mobile/PWA Browser Panel crashes on non-secure HTTP LAN connections, added inline `<iframe>` preview for remote/local HTML inside the PWA Browser Panel, and added Termius-style responsive pinch-to-zoom for mobile PWAs.**
 
 ### Fixed
 
 - **PWA Browser Panel on HTTP LAN & inline remote HTML preview (`apps/web/src/wsNativeApi.ts`, `apps/web/src/components/BrowserPanel.tsx`)**: replaced raw `crypto.randomUUID()` with safe `randomUUID()` so opening tabs and navigating on HTTP LAN PWAs no longer throws `"Couldn't complete that browser action."`, added fallback Back/Forward history and clipboard link copy on PWA, disabled desktop-only screenshot actions when outside Saint Desktop, improved iOS URL input attributes (`inputMode="url"`, `enterKeyHint="go"`, `autoCapitalize="none"`, `onPointerDown` suggestions), and rendered an inline `<iframe>` inside the PWA Browser Panel (with an "Open in new tab" bar for frame-blocking sites).
-- **Native-app PWA viewport zoom lock (`apps/web/index.html`, `apps/web/src/index.css`, `apps/web/src/lib/pwaSafeArea.ts`, `apps/web/public/sw.js`)**: locked viewport scale (`minimum-scale=1.0, maximum-scale=1.0, user-scalable=no`), prevented iOS Safari `gesture*` and multi-touch pinch-zoom on the app shell (preserving `[data-allow-pinch-zoom="true"]` containers), enforced `overflow-x: clip` and `touch-action: manipulation` on mobile/standalone shells, and bumped `SHELL_CACHE` to `saint-shell-v3`.
+- **Termius-style responsive pinch zoom on mobile PWA (`apps/web/index.html`, `apps/web/src/index.css`, `apps/web/src/lib/pwaSafeArea.ts`, `apps/web/src/lib/pwaZoom.ts`, `apps/web/src/hooks/useAppTypography.ts`, `apps/web/public/sw.js`)**: blocks browser bitmap pinch-zoom (preventing horizontal text clipping on zoom-in and floating-box shrink on zoom-out) while translating iOS Safari `gesture*` and 2-finger touch pinch gestures into responsive UI/chat/terminal typography scaling (`0.75x`–`1.5x`, auto-snapping to `1.0x` near baseline, persisted per-device in `localStorage`) so all content reflows cleanly within 100% of the viewport, and bumped `SHELL_CACHE` to `saint-shell-v3`.
 
 ## 1.5.7 — 2026-12-15
 

@@ -1,8 +1,14 @@
 import { useEffect } from "react";
 import { resolveTerminalFontFamilyStack, useAppSettings } from "../appSettings";
 import { getAppTypographyScale } from "../lib/appTypography";
+import { usePwaZoomScale } from "../lib/pwaZoom";
 
 const TERMINAL_FONT_FAMILY_CSS_VARIABLE = "--terminal-font-family";
+
+function scalePx(px: number, zoomScale: number): string {
+  if (zoomScale === 1) return `${px}px`;
+  return `${Math.round(px * zoomScale * 100) / 100}px`;
+}
 
 const TYPOGRAPHY_CSS_VARIABLES = [
   "--app-font-size-base",
@@ -22,24 +28,25 @@ const TYPOGRAPHY_CSS_VARIABLES = [
 
 export function useAppTypography() {
   const { settings } = useAppSettings();
+  const pwaZoomScale = usePwaZoomScale();
 
   useEffect(() => {
     const scale = getAppTypographyScale(settings.chatFontSizePx);
     const rootStyle = document.documentElement.style;
     const variableValues: Record<(typeof TYPOGRAPHY_CSS_VARIABLES)[number], string> = {
-      "--app-font-size-base": `${scale.basePx}px`,
-      "--app-font-size-ui": `${scale.uiPx}px`,
-      "--app-font-size-ui-lg": `${scale.uiLgPx}px`,
-      "--app-font-size-ui-sm": `${scale.uiSmPx}px`,
-      "--app-font-size-ui-xs": `${scale.uiXsPx}px`,
-      "--app-font-size-ui-2xs": `${scale.ui2XsPx}px`,
-      "--app-font-size-ui-meta": `${scale.uiMetaPx}px`,
-      "--app-font-size-ui-timestamp": `${scale.uiTimestampPx}px`,
-      "--app-font-size-chat": `${scale.chatPx}px`,
-      "--app-font-size-chat-code": `${scale.chatCodePx}px`,
-      "--app-font-size-chat-meta": `${scale.chatMetaPx}px`,
-      "--app-font-size-chat-tiny": `${scale.chatTinyPx}px`,
-      "--app-font-size-terminal": `${settings.terminalFontSizePx}px`,
+      "--app-font-size-base": scalePx(scale.basePx, pwaZoomScale),
+      "--app-font-size-ui": scalePx(scale.uiPx, pwaZoomScale),
+      "--app-font-size-ui-lg": scalePx(scale.uiLgPx, pwaZoomScale),
+      "--app-font-size-ui-sm": scalePx(scale.uiSmPx, pwaZoomScale),
+      "--app-font-size-ui-xs": scalePx(scale.uiXsPx, pwaZoomScale),
+      "--app-font-size-ui-2xs": scalePx(scale.ui2XsPx, pwaZoomScale),
+      "--app-font-size-ui-meta": scalePx(scale.uiMetaPx, pwaZoomScale),
+      "--app-font-size-ui-timestamp": scalePx(scale.uiTimestampPx, pwaZoomScale),
+      "--app-font-size-chat": scalePx(scale.chatPx, pwaZoomScale),
+      "--app-font-size-chat-code": scalePx(scale.chatCodePx, pwaZoomScale),
+      "--app-font-size-chat-meta": scalePx(scale.chatMetaPx, pwaZoomScale),
+      "--app-font-size-chat-tiny": scalePx(scale.chatTinyPx, pwaZoomScale),
+      "--app-font-size-terminal": scalePx(settings.terminalFontSizePx, pwaZoomScale),
     };
 
     for (const cssVariable of TYPOGRAPHY_CSS_VARIABLES) {
@@ -62,5 +69,10 @@ export function useAppTypography() {
       }
       rootStyle.removeProperty(TERMINAL_FONT_FAMILY_CSS_VARIABLE);
     };
-  }, [settings.chatFontSizePx, settings.terminalFontSizePx, settings.terminalFontFamily]);
+  }, [
+    settings.chatFontSizePx,
+    settings.terminalFontSizePx,
+    settings.terminalFontFamily,
+    pwaZoomScale,
+  ]);
 }

@@ -9,6 +9,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { render } from "vitest-browser-react";
 
 import { installPwaSafeAreaSync } from "~/lib/pwaSafeArea";
+import { readPwaZoomScale, resetPwaZoomScale } from "~/lib/pwaZoom";
 import { createHostNativeApi } from "~/wsNativeApi";
 import type { WsTransport } from "~/wsTransport";
 
@@ -53,11 +54,12 @@ afterEach(() => {
     writable: true,
   });
   window.matchMedia = originalMatchMedia;
+  resetPwaZoomScale();
   document.body.innerHTML = "";
   vi.clearAllMocks();
 });
 
-it("locks viewport pinch-zoom gestures on touch/PWA shells while preserving opt-in pinch containers", () => {
+it("translates PWA pinch gestures into Termius-style responsive UI zoom while preserving full-width layout and opt-in containers", async () => {
   window.matchMedia = ((query: string) =>
     ({
       matches: query.includes("standalone") || query.includes("coarse"),
@@ -73,14 +75,42 @@ it("locks viewport pinch-zoom gestures on touch/PWA shells while preserving opt-
   const dispose = installPwaSafeAreaSync();
   try {
     const shellNode = document.createElement("div");
+    shellNode.style.width = "100%";
+    shellNode.textContent =
+      "Long responsive transcript content that must reflow cleanly inside the viewport on zoom in and zoom out without horizontal overflow.";
     const zoomableNode = document.createElement("div");
     zoomableNode.setAttribute("data-allow-pinch-zoom", "true");
     document.body.append(shellNode, zoomableNode);
 
-    const shellGesture = new Event("gesturestart", { bubbles: true, cancelable: true });
-    shellNode.dispatchEvent(shellGesture);
-    expect(shellGesture.defaultPrevented).toBe(true);
+    // 1) Pinch zoom in via Safari gesture events -> scales UI up responsively
+    const startIn = new Event("gesturestart", { bubbles: true, cancelable: true });
+    shellNode.dispatchEvent(startIn);
+    expect(startIn.defaultPrevented).toBe(true);
 
+    const changeIn = new Event("gesturechange", { bubbles: true, cancelable: true });
+    Object.defineProperty(changeIn, "scale", { value: 1.4 });
+    shellNode.dispatchEvent(changeIn);
+    expect(changeIn.defaultPrevented).toBe(true);
+
+    const endIn = new Event("gestureend", { bubbles: true, cancelable: true });
+    shellNode.dispatchEvent(endIn);
+    expect(readPwaZoomScale()).toBe(1.4);
+    expect(document.documentElement.style.getPropertyValue("--pwa-zoom-scale")).toBe("1.4");
+    expect(document.documentElement.scrollWidth).toBe(window.innerWidth);
+
+    // 2) Pinch zoom out -> scales UI down while keeping full viewport width
+    const startOut = new Event("gesturestart", { bubbles: true, cancelable: true });
+    shellNode.dispatchEvent(startOut);
+    const changeOut = new Event("gesturechange", { bubbles: true, cancelable: true });
+    Object.defineProperty(changeOut, "scale", { value: 0.55 });
+    shellNode.dispatchEvent(changeOut);
+    const endOut = new Event("gestureend", { bubbles: true, cancelable: true });
+    shellNode.dispatchEvent(endOut);
+    expect(readPwaZoomScale()).toBe(0.77);
+    expect(document.documentElement.style.getPropertyValue("--pwa-zoom-scale")).toBe("0.77");
+    expect(document.documentElement.scrollWidth).toBe(window.innerWidth);
+
+    // 3) Opt-in pinch container still receives native pinch untouched
     const optInGesture = new Event("gesturestart", { bubbles: true, cancelable: true });
     zoomableNode.dispatchEvent(optInGesture);
     expect(optInGesture.defaultPrevented).toBe(false);

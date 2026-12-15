@@ -5,6 +5,14 @@
 // Layer: Web runtime layout utility
 // Exports: resolveStandaloneAppleSafeAreaFallback, installPwaSafeAreaSync
 
+import {
+  computePinchDistance,
+  hydratePwaZoomScaleFromStorage,
+  readPwaZoomScale,
+  setPwaZoomScale,
+  snapPwaZoomScale,
+} from "./pwaZoom";
+
 export interface SafeAreaInsets {
   readonly top: number;
   readonly right: number;
@@ -257,28 +265,138 @@ export function installPwaSafeAreaSync(): () => void {
     applyFallbackCssVars(insets);
   };
 
-  // iOS Safari ignores `user-scalable=no` for gesture pinch events; intercept them on touch/PWA
-  // shells so the app behaves like a native mobile app rather than a zoomable web page.
-  const preventGestureZoom = (event: Event) => {
+  // Intercept native browser pinch-zoom on touch/PWA shells so the viewport never
+  // bitmap-zooms (overflowing text or shrinking into a floating box), and translate
+  // pinch gestures into responsive UI/typography scaling (Termius-style reflow).
+  if (isTouchViewportContext()) {
+    hydratePwaZoomScaleFromStorage();
+  }
+
+  let gestureActive = false;
+  let gestureStartScale = readPwaZoomScale();
+  let pinchStartDistance = 0;
+  let pinchStartScale = readPwaZoomScale();
+  let pendingZoomScale: number | null = null;
+  let zoomRafId: number | null = null;
+
+  const scheduleZoomApply = (nextScale: number) => {
+    pendingZoomScale = nextScale;
+    if (zoomRafId !== null) return;
+    zoomRafId = window.requestAnimationFrame(() => {
+      zoomRafId = null;
+      if (pendingZoomScale !== null) {
+        const scaleToApply = pendingZoomScale;
+        pendingZoomScale = null;
+        setPwaZoomScale(scaleToApply, { persist: false });
+      }
+    });
+  };
+
+  const commitZoomScale = () => {
+    if (zoomRafId !== null) {
+      window.cancelAnimationFrame(zoomRafId);
+      zoomRafId = null;
+    }
+    const base = pendingZoomScale ?? readPwaZoomScale();
+    pendingZoomScale = null;
+    setPwaZoomScale(snapPwaZoomScale(base), { persist: true });
+  };
+
+  const handleGestureStart = (event: Event) => {
     if (!isTouchViewportContext()) return;
     if (!shouldPreventViewportPinchZoom(event.target)) return;
     event.preventDefault();
+    gestureActive = true;
+    pinchStartDistance = 0;
+    gestureStartScale = readPwaZoomScale();
   };
-  const preventMultiTouchPinch = (event: TouchEvent) => {
+
+  const handleGestureChange = (event: Event) => {
+    if (!isTouchViewportContext()) return;
+    if (!shouldPreventViewportPinchZoom(event.target)) return;
+    event.preventDefault();
+    const rawScale = (event as Event & { scale?: number }).scale;
+    if (typeof rawScale === "number" && Number.isFinite(rawScale) && rawScale > 0) {
+      if (!gestureActive) {
+        gestureActive = true;
+        gestureStartScale = readPwaZoomScale();
+      }
+      scheduleZoomApply(gestureStartScale * rawScale);
+    }
+  };
+
+  const handleGestureEnd = (event: Event) => {
+    if (!isTouchViewportContext()) return;
+    if (!shouldPreventViewportPinchZoom(event.target)) return;
+    event.preventDefault();
+    gestureActive = false;
+    commitZoomScale();
+  };
+
+  const handleTouchStart = (event: TouchEvent) => {
+    if (!isTouchViewportContext()) return;
+    if (event.touches.length !== 2) return;
+    if (!shouldPreventViewportPinchZoom(event.target)) return;
+    if (gestureActive) return;
+    const first = event.touches[0];
+    const second = event.touches[1];
+    if (!first || !second) return;
+    const distance = computePinchDistance(first, second);
+    if (distance > 0) {
+      pinchStartDistance = distance;
+      pinchStartScale = readPwaZoomScale();
+    }
+  };
+
+  const handleTouchMove = (event: TouchEvent) => {
     if (!isTouchViewportContext()) return;
     if (event.touches.length <= 1) return;
     if (!shouldPreventViewportPinchZoom(event.target)) return;
     event.preventDefault();
+    if (gestureActive || event.touches.length !== 2) return;
+    const first = event.touches[0];
+    const second = event.touches[1];
+    if (!first || !second) return;
+    const currentDistance = computePinchDistance(first, second);
+    if (currentDistance <= 0) return;
+    if (pinchStartDistance <= 0) {
+      pinchStartDistance = currentDistance;
+      pinchStartScale = readPwaZoomScale();
+      return;
+    }
+    scheduleZoomApply(pinchStartScale * (currentDistance / pinchStartDistance));
+  };
+
+  const handleTouchEnd = (event: TouchEvent) => {
+    if (event.touches.length >= 2) return;
+    if (pinchStartDistance > 0) {
+      pinchStartDistance = 0;
+      commitZoomScale();
+    }
+  };
+
+  const handleWheelPinch = (event: WheelEvent) => {
+    if (!event.ctrlKey) return;
+    if (!isTouchViewportContext()) return;
+    if (!shouldPreventViewportPinchZoom(event.target)) return;
+    event.preventDefault();
+    const factor = Math.exp(-event.deltaY * 0.004);
+    if (!Number.isFinite(factor) || factor <= 0) return;
+    setPwaZoomScale(snapPwaZoomScale(readPwaZoomScale() * factor), { persist: true });
   };
 
   sync();
   const rafId = window.requestAnimationFrame(sync);
   window.addEventListener("resize", sync);
   window.addEventListener("orientationchange", sync);
-  document.addEventListener("gesturestart", preventGestureZoom, { passive: false });
-  document.addEventListener("gesturechange", preventGestureZoom, { passive: false });
-  document.addEventListener("gestureend", preventGestureZoom, { passive: false });
-  document.addEventListener("touchmove", preventMultiTouchPinch, { passive: false });
+  document.addEventListener("gesturestart", handleGestureStart, { passive: false });
+  document.addEventListener("gesturechange", handleGestureChange, { passive: false });
+  document.addEventListener("gestureend", handleGestureEnd, { passive: false });
+  document.addEventListener("touchstart", handleTouchStart, { passive: true });
+  document.addEventListener("touchmove", handleTouchMove, { passive: false });
+  document.addEventListener("touchend", handleTouchEnd, { passive: true });
+  document.addEventListener("touchcancel", handleTouchEnd, { passive: true });
+  document.addEventListener("wheel", handleWheelPinch, { passive: false });
   const standaloneMql =
     typeof window.matchMedia === "function"
       ? window.matchMedia("(display-mode: standalone)")
@@ -287,12 +405,19 @@ export function installPwaSafeAreaSync(): () => void {
 
   return () => {
     window.cancelAnimationFrame(rafId);
+    if (zoomRafId !== null) {
+      window.cancelAnimationFrame(zoomRafId);
+    }
     window.removeEventListener("resize", sync);
     window.removeEventListener("orientationchange", sync);
-    document.removeEventListener("gesturestart", preventGestureZoom);
-    document.removeEventListener("gesturechange", preventGestureZoom);
-    document.removeEventListener("gestureend", preventGestureZoom);
-    document.removeEventListener("touchmove", preventMultiTouchPinch);
+    document.removeEventListener("gesturestart", handleGestureStart);
+    document.removeEventListener("gesturechange", handleGestureChange);
+    document.removeEventListener("gestureend", handleGestureEnd);
+    document.removeEventListener("touchstart", handleTouchStart);
+    document.removeEventListener("touchmove", handleTouchMove);
+    document.removeEventListener("touchend", handleTouchEnd);
+    document.removeEventListener("touchcancel", handleTouchEnd);
+    document.removeEventListener("wheel", handleWheelPinch);
     standaloneMql?.removeEventListener?.("change", sync);
   };
 }
