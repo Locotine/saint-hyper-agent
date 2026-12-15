@@ -782,4 +782,54 @@ describe("AntigravityAcpSupport", () => {
       await nodeFs.rm(tempHome, { recursive: true, force: true });
     }
   });
+
+  it("maps nearest effort variant for Opus/Sonnet 5.5 and named tiers for Orchestrator", () => {
+    const configOptions = [
+      {
+        id: "model",
+        name: "Model",
+        category: "model",
+        type: "select" as const,
+        currentValue: "claude-opus-5-5-low",
+        options: [
+          { value: "claude-opus-5-5-low", name: "Claude Opus 5.5 (Low)" },
+          { value: "claude-opus-5-5-high", name: "Claude Opus 5.5 (High)" },
+          { value: "orchestrator-neon", name: "Orchestrator (Neon)" },
+          { value: "orchestrator-argon", name: "Orchestrator (Argon)" },
+        ],
+      },
+    ];
+
+    // Opus 5.5 with medium or xhigh must not silently fall back to Low.
+    expect(
+      resolveAntigravityAcpModelChoice({
+        configOptions,
+        requestedModel: "Claude Opus 5.5",
+        modelOptions: { reasoningEffort: "medium" },
+      }).modelValue,
+    ).toBe("claude-opus-5-5-high");
+    expect(
+      resolveAntigravityAcpModelChoice({
+        configOptions,
+        requestedModel: "Claude Opus 5.5",
+        modelOptions: { reasoningEffort: "xhigh" },
+      }).modelValue,
+    ).toBe("claude-opus-5-5-high");
+
+    // Orchestrator with high effort must pick Argon; low picks Neon.
+    expect(
+      resolveAntigravityAcpModelChoice({
+        configOptions,
+        requestedModel: "Orchestrator",
+        modelOptions: { reasoningEffort: "high" },
+      }).modelValue,
+    ).toBe("orchestrator-argon");
+    expect(
+      resolveAntigravityAcpModelChoice({
+        configOptions,
+        requestedModel: "Orchestrator",
+        modelOptions: { reasoningEffort: "low" },
+      }).modelValue,
+    ).toBe("orchestrator-neon");
+  });
 });

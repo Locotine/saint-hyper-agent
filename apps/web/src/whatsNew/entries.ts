@@ -22,6 +22,30 @@ import type { WhatsNewEntry } from "./logic";
 
 export const WHATS_NEW_ENTRIES: readonly WhatsNewEntry[] = [
   {
+    version: "1.5.5",
+    date: "Dec 15",
+    features: [
+      {
+        id: "antigravity-ask-question-lifecycle-hardening",
+        title: "Hardened Antigravity ask_question fallback & cancellation",
+        description:
+          "Tracks and cancels pending ask_question fallback fibers cleanly on tool completion, native elicitation, or Stop; prevents duplicate question cards; and sends fallback answers as full tracked turns instead of raw prompts.",
+      },
+      {
+        id: "antigravity-variant-and-effort-fallback",
+        title: "Accurate effort & variant routing for Opus 5.5 and Orchestrator",
+        description:
+          "Maps requested efforts to the nearest supported variant instead of defaulting to the first option — keeping Claude Opus/Sonnet 5.5 on High for medium/xhigh and routing complex Orchestrator turns to Argon.",
+      },
+      {
+        id: "code-mode-schema-and-longpaths-hardening",
+        title: "Code Mode comment transpilation, schema dedup & full git longpaths",
+        description:
+          "Fixes Code Mode transpilation for expressions ending with `; // comment`, deduplicates MCP tool `required` arrays, and enables `core.longpaths=true` on all remaining direct `git` calls.",
+      },
+    ],
+  },
+  {
     version: "1.5.4",
     date: "Dec 14",
     features: [

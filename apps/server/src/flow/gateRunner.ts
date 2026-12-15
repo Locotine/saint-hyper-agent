@@ -72,6 +72,8 @@ const git = (cwd: string, args: ReadonlyArray<string>) =>
       "-c",
       "core.hooksPath=/dev/null",
       "-c",
+      "core.longpaths=true",
+      "-c",
       "protocol.ext.allow=never",
       ...args,
     ],

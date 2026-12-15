@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.5.5 — 2026-12-15
+
+**Hardened Antigravity `ask_question` fallback lifecycle and cancellation, fixed Opus/Sonnet 5.5 and Orchestrator effort/variant mapping, fixed Code Mode semicolon-plus-comment transpilation, deduplicated MCP tool schema `required` arrays, and enabled `core.longpaths=true` across remaining direct `git` callers.**
+
+### Fixed
+
+- **Antigravity `ask_question` fallback lifecycle (`apps/server/src/provider/Layers/AntigravityAcpAdapter.ts`)**: tracked fallback fibers in `fallbackAskQuestionFibers` so tool completion, native form elicitation (with or without `toolCallId`), and `interruptTurn` cleanly cancel pending fallbacks; ignored non-form (URL) elicitations before blocking fallback; prevented duplicate question cards; routed fallback answers through `cancelAntigravityPromptWithGrace` + `sendTurn` so follow-ups run as full tracked turns; and prevented `interruptTurn` from dispatching `"(skipped)"` follow-up prompts.
+- **Antigravity effort & model variant fallback (`apps/server/src/provider/acp/AntigravityAcpSupport.ts`)**: mapped requested efforts to the nearest supported variant instead of falling back to the first option (`Claude Opus 5.5` / `Claude Sonnet 5.5` `medium`/`xhigh` now map to `High` instead of `Low`, and `Orchestrator` `high` routes to `Argon` while `low` routes to `Neon`).
+- **Code Mode single-expression transpilation (`apps/server/src/agentGateway/codeMode/quickjsSandbox.ts`)**: sliced single expression statements via TypeScript AST bounds (`getStart`/`getEnd`) so expressions ending with `; // comment` transpile cleanly without `')' expected` errors.
+- **MCP tool schema `required` deduplication (`apps/server/src/agentGateway/sanitizeToolInputSchema.ts`)**: deduplicated `required` arrays during schema sanitization so third-party connectors cannot trigger duplicate-required rejections.
+- **Windows `MAX_PATH` git longpaths coverage (`apps/server/src/workspaceEntries.ts`, `apps/server/src/git/Layers/GitHubCli.ts`, `apps/server/src/orchestration/Layers/ForkContinue.ts`, `apps/server/src/flow/gateRunner.ts`)**: added `-c core.longpaths=true` to all remaining direct `git` invocations.
+
 ## 1.5.4 — 2026-12-14
 
 **Fixed Antigravity `ask_question` UI hang and `qN_other` companion field handling, restored full Antigravity effort and model variant parity (`Claude Opus 5.5` / `Claude Sonnet 5.5` / `Orchestrator`), mapped `update_steps` into live checklists, and added user-language reasoning guidance.**

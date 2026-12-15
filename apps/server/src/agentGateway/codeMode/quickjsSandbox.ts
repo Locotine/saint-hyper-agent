@@ -111,7 +111,7 @@ export function transpileCodeModeSource(rawCode: string): string {
   if (ast.statements.length === 1 && ts.isExpressionStatement(ast.statements[0]!)) {
     const stmt = ast.statements[0]!;
     const inner = peelParentheses(stmt.expression);
-    const exprSource = trimmed.replace(/;\s*$/, "");
+    const exprSource = trimmed.slice(stmt.expression.getStart(ast), stmt.expression.getEnd());
     if (ts.isArrowFunction(inner) || ts.isFunctionExpression(inner)) {
       wrappedTs = `const __saintFn = (\n${exprSource}\n);\nglobalThis.__saintUserMain = async (api: any, console: any) => await __saintFn(api, console);\n`;
     } else {

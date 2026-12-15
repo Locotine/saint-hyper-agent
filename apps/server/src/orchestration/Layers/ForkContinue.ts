@@ -44,7 +44,7 @@ const make = Effect.gen(function* () {
       const { thread, cwd } = yield* read(threadId);
       const changedFiles = cwd
         ? yield* Effect.promise(() =>
-            runProcess("git", ["status", "--porcelain"], {
+            runProcess("git", ["-c", "core.longpaths=true", "status", "--porcelain"], {
               cwd,
               allowNonZeroExit: true,
               timeoutMs: 30_000,

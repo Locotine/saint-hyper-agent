@@ -159,4 +159,24 @@ describe("sanitizeToolInputSchema", () => {
       },
     });
   });
+
+  it("deduplicates required arrays across nested schemas", () => {
+    const input = {
+      type: "object",
+      properties: {
+        code: { type: "string" },
+        toolSummary: { type: "string" },
+      },
+      required: ["code", "toolSummary", "toolSummary", "code"],
+    };
+
+    assert.deepEqual(sanitizeToolInputSchema(cloneJson(input)), {
+      type: "object",
+      properties: {
+        code: { type: "string" },
+        toolSummary: { type: "string" },
+      },
+      required: ["code", "toolSummary"],
+    });
+  });
 });

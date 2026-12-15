@@ -496,7 +496,7 @@ async function runAdmittedWorkspaceGit(
         args,
         timeoutMs: options.timeoutMs ?? 20_000,
       },
-      Effect.tryPromise(() => runProcess("git", [...args], options)),
+      Effect.tryPromise(() => runProcess("git", ["-c", "core.longpaths=true", ...args], options)),
     ),
   ).catch(() => null);
 }

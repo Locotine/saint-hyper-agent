@@ -918,4 +918,16 @@ describe("AgentGateway Code Mode + Phase 2 Connectors + Auto-Ledger integration"
     expect(lossless.truncated).toBeUndefined();
     expect((lossless.result as { fullTrace: string }).fullTrace).toBe(exactLongText);
   });
+
+  it("transpiles single expressions with trailing semicolon and comment", async () => {
+    const outcome = await Effect.runPromise(
+      executeCodeModeSandbox({
+        code: `({ answer: 42 }); // trailing comment after semicolon`,
+        invokeRpc: () => Effect.succeed({}),
+      }),
+    );
+    expect(outcome.ok).toBe(true);
+    if (!outcome.ok) return;
+    expect(outcome.value).toEqual({ answer: 42 });
+  });
 });

@@ -1801,7 +1801,7 @@ const makeGitHubCli = Effect.gen(function* () {
   }) =>
     Effect.tryPromise({
       try: (signal) =>
-        runProcess("git", gitInput.args, {
+        runProcess("git", ["-c", "core.longpaths=true", ...gitInput.args], {
           cwd: gitInput.cwd,
           timeoutMs: gitInput.timeoutMs ?? DEFAULT_TIMEOUT_MS,
           signal,

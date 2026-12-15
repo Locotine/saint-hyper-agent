@@ -753,7 +753,7 @@ interface AntigravityAcpSessionContext {
   notificationFiber: Fiber.Fiber<void, never> | undefined;
   readonly pendingApprovals: Map<ApprovalRequestId, PendingApproval>;
   readonly pendingUserInputs: Map<ApprovalRequestId, PendingUserInput>;
-  readonly fallbackAskQuestionTimers: Map<string, ReturnType<typeof setTimeout>>;
+  readonly fallbackAskQuestionFibers: Map<string, Fiber.Fiber<void, never>>;
   readonly surfacedFallbackAskQuestionToolCallIds: Set<string>;
   readonly nativeElicitationActiveToolCallIds: Set<string>;
   readonly turns: Array<{ id: TurnId; items: Array<unknown> }>;
@@ -1596,21 +1596,32 @@ const makeAntigravityAcpAdapter = (options?: AntigravityAcpAdapterLiveOptions) =
             yield* acp.handleElicitation((params) =>
               Effect.gen(function* () {
                 yield* logNative(input.threadId, "session/elicitation", params);
-                if (
+                if (!isFormElicitationRequest(params)) {
+                  return { action: "decline" as const };
+                }
+                const tcId =
                   "toolCallId" in params &&
                   typeof params.toolCallId === "string" &&
                   params.toolCallId.trim().length > 0
-                ) {
-                  const tcId = params.toolCallId.trim();
-                  ctx?.nativeElicitationActiveToolCallIds.add(tcId);
-                  const existingTimer = ctx?.fallbackAskQuestionTimers.get(tcId);
-                  if (existingTimer !== undefined) {
-                    clearTimeout(existingTimer);
-                    ctx?.fallbackAskQuestionTimers.delete(tcId);
+                    ? params.toolCallId.trim()
+                    : undefined;
+                if (tcId !== undefined) {
+                  if (ctx?.surfacedFallbackAskQuestionToolCallIds.has(tcId)) {
+                    return { action: "decline" as const };
                   }
-                }
-                if (!isFormElicitationRequest(params)) {
-                  return { action: "decline" as const };
+                  ctx?.nativeElicitationActiveToolCallIds.add(tcId);
+                  const existingFiber = ctx?.fallbackAskQuestionFibers.get(tcId);
+                  if (existingFiber !== undefined) {
+                    ctx?.fallbackAskQuestionFibers.delete(tcId);
+                    yield* Fiber.interrupt(existingFiber);
+                  }
+                } else if (ctx !== undefined) {
+                  // Native form elicitation without toolCallId: cancel any pending
+                  // (not yet surfaced) fallback fibers so we don't show duplicate cards.
+                  for (const [pendingTcId, pendingFiber] of ctx.fallbackAskQuestionFibers) {
+                    ctx.fallbackAskQuestionFibers.delete(pendingTcId);
+                    yield* Fiber.interrupt(pendingFiber);
+                  }
                 }
                 const questions = elicitationQuestionsFromRequest(params, {
                   otherAnswerConvention: "antigravity",
@@ -1714,7 +1725,7 @@ const makeAntigravityAcpAdapter = (options?: AntigravityAcpAdapterLiveOptions) =
             notificationFiber: undefined,
             pendingApprovals,
             pendingUserInputs,
-            fallbackAskQuestionTimers: new Map(),
+            fallbackAskQuestionFibers: new Map(),
             surfacedFallbackAskQuestionToolCallIds: new Set(),
             nativeElicitationActiveToolCallIds: new Set(),
             turns: [],
@@ -1877,16 +1888,16 @@ const makeAntigravityAcpAdapter = (options?: AntigravityAcpAdapterLiveOptions) =
                       event.toolCall.status === "completed" ||
                       event.toolCall.status === "failed"
                     ) {
-                      const pendingTimer = ctx.fallbackAskQuestionTimers.get(tcId);
-                      if (pendingTimer !== undefined) {
-                        clearTimeout(pendingTimer);
-                        ctx.fallbackAskQuestionTimers.delete(tcId);
+                      const pendingFiber = ctx.fallbackAskQuestionFibers.get(tcId);
+                      if (pendingFiber !== undefined) {
+                        ctx.fallbackAskQuestionFibers.delete(tcId);
+                        yield* Fiber.interrupt(pendingFiber);
                       }
                     } else if (
                       fallbackQuestions !== undefined &&
                       !ctx.nativeElicitationActiveToolCallIds.has(tcId) &&
                       !ctx.surfacedFallbackAskQuestionToolCallIds.has(tcId) &&
-                      !ctx.fallbackAskQuestionTimers.has(tcId)
+                      !ctx.fallbackAskQuestionFibers.has(tcId)
                     ) {
                       const capturedTurnId = activeTurnId;
                       const capturedQuestions = fallbackQuestions;
@@ -1896,12 +1907,14 @@ const makeAntigravityAcpAdapter = (options?: AntigravityAcpAdapterLiveOptions) =
                           yield* Effect.sleep(
                             `${ANTIGRAVITY_ASK_QUESTION_ELICITATION_GRACE_MS} millis`,
                           );
-                          ctx.fallbackAskQuestionTimers.delete(tcId);
+                          ctx.fallbackAskQuestionFibers.delete(tcId);
                           if (
                             ctx.stopped ||
+                            ctx.pendingTurnInterrupted ||
                             ctx.activeTurnId !== capturedTurnId ||
                             ctx.nativeElicitationActiveToolCallIds.has(tcId) ||
-                            ctx.surfacedFallbackAskQuestionToolCallIds.has(tcId)
+                            ctx.surfacedFallbackAskQuestionToolCallIds.has(tcId) ||
+                            ctx.pendingUserInputs.size > 0
                           ) {
                             return;
                           }
@@ -1935,24 +1948,41 @@ const makeAntigravityAcpAdapter = (options?: AntigravityAcpAdapterLiveOptions) =
                             requestId: runtimeRequestId,
                             payload: { answers: resolved },
                           });
-                          if (ctx.stopped || ctx.activeTurnId !== capturedTurnId) {
+                          if (
+                            ctx.stopped ||
+                            ctx.pendingTurnInterrupted ||
+                            ctx.activeTurnId !== capturedTurnId
+                          ) {
                             return;
                           }
                           const answerPrompt = formatFallbackAskQuestionAnswers(
                             capturedQuestions,
                             resolved,
                           );
-                          yield* ctx.acp.cancel.pipe(Effect.ignore);
-                          yield* Effect.sleep("150 millis");
-                          if (!ctx.stopped) {
-                            yield* ctx.acp
-                              .prompt({ prompt: [{ type: "text", text: answerPrompt }] })
-                              .pipe(Effect.ignore);
+                          yield* cancelAntigravityPromptWithGrace(ctx, ctx.activePromptFiber);
+                          if (!ctx.stopped && !ctx.pendingTurnInterrupted) {
+                            yield* sendTurn({
+                              threadId: ctx.threadId,
+                              input: answerPrompt,
+                              ...(ctx.activeInteractionMode !== undefined
+                                ? { interactionMode: ctx.activeInteractionMode }
+                                : {}),
+                            }).pipe(
+                              Effect.catch((error) =>
+                                Effect.logWarning(
+                                  "Failed to send fallback ask_question follow-up turn",
+                                  {
+                                    threadId: ctx.threadId,
+                                    error: String(error),
+                                  },
+                                ),
+                              ),
+                            );
                           }
                         }).pipe(Effect.ignore),
                         ctx.scope,
                       );
-                      void fallbackFiber;
+                      ctx.fallbackAskQuestionFibers.set(tcId, fallbackFiber);
                     }
                     const failedToolDetail = readAcpFailedToolDetail(event.toolCall);
                     if (failedToolDetail !== undefined) {
@@ -2721,8 +2751,10 @@ const makeAntigravityAcpAdapter = (options?: AntigravityAcpAdapterLiveOptions) =
           return;
         }
         const activeTurnId = turnId ?? ctx.activeTurnId;
-        if (ctx.turnStarting && ctx.activePromptFiber === undefined) {
-          ctx.pendingTurnInterrupted = true;
+        ctx.pendingTurnInterrupted = true;
+        for (const [pendingTcId, pendingFiber] of ctx.fallbackAskQuestionFibers) {
+          ctx.fallbackAskQuestionFibers.delete(pendingTcId);
+          yield* Fiber.interrupt(pendingFiber);
         }
         const hadGatewayLease = ctx.gatewaySessionLease !== undefined;
         yield* withAgentGatewayTurnCancellation(

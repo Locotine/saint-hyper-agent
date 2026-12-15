@@ -98,6 +98,10 @@ const sanitizeNode = (node: unknown, state: SanitizeState): unknown => {
   const out: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(node)) {
     if (key === "$defs") continue;
+    if (key === "required" && Array.isArray(value)) {
+      out[key] = [...new Set(value.filter((entry): entry is string => typeof entry === "string"))];
+      continue;
+    }
     out[key] = sanitizeNode(value, state);
   }
   return out;

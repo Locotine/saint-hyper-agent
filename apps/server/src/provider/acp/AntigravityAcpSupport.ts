@@ -268,12 +268,48 @@ function matchAdvertisedModelOption(
     parsedRequested?.effort?.trim().toLowerCase() ?? desiredEffort?.trim().toLowerCase();
 
   if (targetEffort) {
+    const baseVariants: Array<{
+      readonly option: Acp.SessionConfigSelectOption;
+      readonly effort: string;
+    }> = [];
     for (const option of options) {
       const optionParsed = parseAntigravityCliModelLabel(option.name);
       const optionBase = (optionParsed?.model ?? option.name).trim().toLowerCase();
       const optionEffort = optionParsed?.effort?.trim().toLowerCase();
-      if (optionBase === lowerBase && optionEffort === targetEffort) {
-        return option;
+      if (optionBase === lowerBase && optionEffort) {
+        if (optionEffort === targetEffort) {
+          return option;
+        }
+        baseVariants.push({ option, effort: optionEffort });
+      }
+    }
+    if (baseVariants.length > 0) {
+      const targetIdx = (EFFORT_SORT_ORDER as readonly string[]).indexOf(targetEffort);
+      if (targetIdx >= 0) {
+        const standardVariants = baseVariants
+          .map((variant) => ({
+            ...variant,
+            rank: (EFFORT_SORT_ORDER as readonly string[]).indexOf(variant.effort),
+          }))
+          .filter((variant) => variant.rank >= 0);
+        if (standardVariants.length > 0) {
+          // Pick nearest standard effort level, preferring higher on ties
+          // (e.g. medium -> high on {low, high}; xhigh -> high).
+          standardVariants.sort((a, b) => {
+            const distDiff = Math.abs(a.rank - targetIdx) - Math.abs(b.rank - targetIdx);
+            return distDiff !== 0 ? distDiff : b.rank - a.rank;
+          });
+          return standardVariants[0]!.option;
+        }
+        // Non-standard named tiers (e.g. Orchestrator Neon/Argon): map low -> first,
+        // high/xhigh/max -> last, medium -> middle/upper tier.
+        if (targetEffort === "low") {
+          return baseVariants[0]!.option;
+        }
+        if (targetEffort === "medium") {
+          return baseVariants[Math.floor(baseVariants.length / 2)]!.option;
+        }
+        return baseVariants[baseVariants.length - 1]!.option;
       }
     }
   }
