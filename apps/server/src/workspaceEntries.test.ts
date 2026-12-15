@@ -264,6 +264,8 @@ describe("searchWorkspaceEntries", () => {
     assert.notInclude(paths, "ignored.txt");
     assert.deepInclude(gitCalls, [
       "-c",
+      "core.longpaths=true",
+      "-c",
       "core.fsmonitor=false",
       "-c",
       "core.untrackedCache=false",
@@ -275,6 +277,8 @@ describe("searchWorkspaceEntries", () => {
     ]);
     assert.deepInclude(gitCalls, [
       "-c",
+      "core.longpaths=true",
+      "-c",
       "core.fsmonitor=false",
       "-c",
       "core.untrackedCache=false",
@@ -283,6 +287,8 @@ describe("searchWorkspaceEntries", () => {
       "-z",
     ]);
     assert.deepInclude(gitCalls, [
+      "-c",
+      "core.longpaths=true",
       "-c",
       "core.fsmonitor=false",
       "-c",

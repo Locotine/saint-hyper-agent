@@ -2000,6 +2000,8 @@ layer("GitHubCliLive", (it) => {
       ]);
       expect(mockedRunProcess.mock.calls[2]?.[0]).toBe("git");
       expect(mockedRunProcess.mock.calls[2]?.[1]).toEqual([
+        "-c",
+        "core.longpaths=true",
         "diff",
         "--no-color",
         "--src-prefix=a/",
@@ -2055,6 +2057,8 @@ layer("GitHubCliLive", (it) => {
       // Git resolves the validated remote name itself, preserving its transport and credentials
       // without putting a token-bearing remote URL in argv or process-runner errors.
       expect(mockedRunProcess.mock.calls[5]?.[1]).toEqual([
+        "-c",
+        "core.longpaths=true",
         "fetch",
         "--quiet",
         "--",
@@ -2108,6 +2112,8 @@ layer("GitHubCliLive", (it) => {
 
       const fetchArgs = mockedRunProcess.mock.calls[5]?.[1];
       expect(fetchArgs).toEqual([
+        "-c",
+        "core.longpaths=true",
         "fetch",
         "--quiet",
         "--",
@@ -2164,8 +2170,15 @@ layer("GitHubCliLive", (it) => {
       });
 
       assert.equal(diff.patch, "diff --git a/a.ts b/a.ts\n");
-      expect(mockedRunProcess.mock.calls[4]?.[1]).toEqual(["rev-parse", "--is-shallow-repository"]);
+      expect(mockedRunProcess.mock.calls[4]?.[1]).toEqual([
+        "-c",
+        "core.longpaths=true",
+        "rev-parse",
+        "--is-shallow-repository",
+      ]);
       expect(mockedRunProcess.mock.calls[5]?.[1]).toEqual([
+        "-c",
+        "core.longpaths=true",
         "fetch",
         "--quiet",
         "--deepen=64",
@@ -2175,6 +2188,8 @@ layer("GitHubCliLive", (it) => {
         "main",
       ]);
       expect(mockedRunProcess.mock.calls[7]?.[1]).toEqual([
+        "-c",
+        "core.longpaths=true",
         "fetch",
         "--quiet",
         "--deepen=256",
