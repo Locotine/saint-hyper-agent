@@ -14,6 +14,7 @@ pub mod fast_tools_host;
 mod lan_relay;
 mod pty_host;
 mod remote_ssh;
+mod remote_ssh_askpass;
 mod remote_ssh_scripts;
 mod state;
 mod updater;
@@ -42,9 +43,9 @@ use crate::lan_relay::{
     DesktopLanRelaySetEnabledInput, DesktopLanRelayState,
 };
 use crate::remote_ssh::{
-    DesktopRemoteSshHostState, DesktopRemoteSshSavedHost, DesktopRemoteSshState,
-    DesktopRemoteSshTestResult, DesktopRemoteSshUpdateHostInput, DesktopWorkspaceDownloadInput,
-    DesktopWorkspaceDownloadResult,
+    DesktopRemoteSshHostState, DesktopRemoteSshPassphraseSubmission, DesktopRemoteSshSavedHost,
+    DesktopRemoteSshState, DesktopRemoteSshTestResult, DesktopRemoteSshUpdateHostInput,
+    DesktopWorkspaceDownloadInput, DesktopWorkspaceDownloadResult,
 };
 use crate::state::{
     is_trusted_external_url, reveal_path_in_file_manager, DesktopSharedState, SaintPaths,
@@ -2231,6 +2232,14 @@ fn desktop_remote_ssh_update_host(
 }
 
 #[tauri::command]
+fn desktop_remote_ssh_submit_passphrase(
+    state: State<'_, Arc<DesktopSharedState>>,
+    input: DesktopRemoteSshPassphraseSubmission,
+) -> Result<(), String> {
+    state.remote_ssh.submit_passphrase(input)
+}
+
+#[tauri::command]
 fn desktop_remote_ssh_ws_url(
     state: State<'_, Arc<DesktopSharedState>>,
     host: String,
@@ -2773,6 +2782,10 @@ fn build_initialization_script(state: &DesktopSharedState) -> String {
     format!("window.__SAINT_TAURI_BOOT__ = {boot_json};\n{compiled_bridge}")
 }
 
+pub fn maybe_run_ssh_askpass_helper() -> Option<i32> {
+    crate::remote_ssh_askpass::maybe_run_askpass_helper()
+}
+
 pub fn run() {
     // Must run before GTK/WebKitGTK initialization and before spawning background threads.
     #[cfg(target_os = "linux")]
@@ -3255,6 +3268,7 @@ pub fn run() {
             desktop_remote_ssh_forget,
             desktop_remote_ssh_test_host,
             desktop_remote_ssh_update_host,
+            desktop_remote_ssh_submit_passphrase,
             desktop_remote_ssh_ws_url,
             desktop_remote_ssh_forward_port,
             desktop_remote_ssh_download_files,

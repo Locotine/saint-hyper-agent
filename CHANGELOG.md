@@ -2,7 +2,11 @@
 
 ## 1.5.5 — 2026-12-15
 
-**Hardened Antigravity `ask_question` fallback lifecycle and cancellation, fixed Opus/Sonnet 5.5 and Orchestrator effort/variant mapping, fixed Code Mode semicolon-plus-comment transpilation, deduplicated MCP tool schema `required` arrays, and enabled `core.longpaths=true` across remaining direct `git` callers.**
+**Added interactive SSH private key passphrase prompt with optional Remember support for Remote SSH, hardened Antigravity `ask_question` fallback lifecycle and cancellation, fixed Opus/Sonnet 5.5 and Orchestrator effort/variant mapping, fixed Code Mode semicolon-plus-comment transpilation, deduplicated MCP tool schema `required` arrays, and enabled `core.longpaths=true` across remaining direct `git` callers.**
+
+### Added
+
+- **Remote SSH key passphrase dialog & Remember option (`apps/desktop-rust/src/remote_ssh_askpass.rs`, `apps/desktop-rust/src/remote_ssh.rs`, `apps/web/src/components/RemoteSshPassphraseDialog.tsx`)**: added a cross-platform loopback `SSH_ASKPASS` coordinator using `saint-desktop` itself (Linux/macOS/Windows), surfacing a popup dialog whenever an encrypted SSH key requires a passphrase, with a "Remember passphrase for this host" checkbox (`0600` on Unix) that reuses saved passphrases across restarts, automatically invalidates and re-prompts on incorrect passphrases, and cleans up on host forget/rename.
 
 ### Fixed
 

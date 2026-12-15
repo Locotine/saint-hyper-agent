@@ -18,7 +18,8 @@ use tokio::sync::{broadcast, watch, Semaphore};
 
 use crate::backend::BackendSupervisor;
 use crate::remote_ssh::{
-    DesktopRemoteSshSavedHost, DesktopRemoteSshUpdateHostInput, RemoteSshManager,
+    DesktopRemoteSshPassphraseSubmission, DesktopRemoteSshSavedHost,
+    DesktopRemoteSshUpdateHostInput, RemoteSshManager,
 };
 use crate::updater::now_iso8601;
 
@@ -2666,6 +2667,26 @@ async fn handle_remote_ssh_route(
                     let json = serde_json::to_string(&state).map_err(|e| e.to_string())?;
                     build_json_response("200 OK", &json)
                 }
+                Err(err) => build_json_error_response("400 Bad Request", &err),
+            };
+            let _ = client_stream.write_all(resp.as_bytes()).await;
+            Ok(())
+        }
+        ("POST", "/api/remote-ssh/submit-passphrase") => {
+            let body = read_request_body(client_stream, parsed, initial_buf, revoke_rx, stop_rx).await?;
+            let input: DesktopRemoteSshPassphraseSubmission = match serde_json::from_slice(&body) {
+                Ok(v) => v,
+                Err(err) => {
+                    let resp = build_json_error_response("400 Bad Request", &err.to_string());
+                    let _ = client_stream.write_all(resp.as_bytes()).await;
+                    return Ok(());
+                }
+            };
+            let result = tokio::task::spawn_blocking(move || remote_ssh.submit_passphrase(input))
+                .await
+                .map_err(|e| e.to_string())?;
+            let resp = match result {
+                Ok(()) => build_json_response("200 OK", "{}"),
                 Err(err) => build_json_error_response("400 Bad Request", &err),
             };
             let _ = client_stream.write_all(resp.as_bytes()).await;

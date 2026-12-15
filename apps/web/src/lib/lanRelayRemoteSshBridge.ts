@@ -9,6 +9,7 @@
 import type {
   DesktopBridge,
   DesktopRemoteSshHostState,
+  DesktopRemoteSshPassphraseSubmission,
   DesktopRemoteSshSavedHost,
   DesktopRemoteSshState,
   DesktopRemoteSshTestResult,
@@ -280,6 +281,9 @@ function createLanRelayRemoteSshBridge(): RemoteSshBridge {
       postJson<DesktopRemoteSshTestResult>("/api/remote-ssh/test-host", host),
     updateHost: (input: DesktopRemoteSshUpdateHostInput) =>
       postJson<DesktopRemoteSshState>("/api/remote-ssh/update-host", input),
+    submitPassphrase: async (input: DesktopRemoteSshPassphraseSubmission) => {
+      await postJson<Record<string, never>>("/api/remote-ssh/submit-passphrase", input);
+    },
     wsUrl: async (host: string) => {
       const result = await postJson<{ proxyPath: string | null }>("/api/remote-ssh/ws-url", {
         host,

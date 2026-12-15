@@ -401,6 +401,8 @@ export function createTauriDesktopBridge(
           forget: (host) => adapter.invoke("desktop_remote_ssh_forget", { host }),
           testHost: (host) => adapter.invoke("desktop_remote_ssh_test_host", { host }),
           updateHost: (input) => adapter.invoke("desktop_remote_ssh_update_host", { input }),
+          submitPassphrase: (input) =>
+            adapter.invoke("desktop_remote_ssh_submit_passphrase", { input }),
           wsUrl: (host) => adapter.invoke("desktop_remote_ssh_ws_url", { host }),
           forwardPort: ({ host, remotePort }) =>
             adapter.invoke("desktop_remote_ssh_forward_port", { host, remotePort }),

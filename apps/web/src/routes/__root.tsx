@@ -116,6 +116,7 @@ import {
   TaskCompletionNotifications,
 } from "../notifications/taskCompletion";
 import { RemoteFolderPickerDialog } from "../components/RemoteFolderPickerDialog";
+import { RemoteSshPassphraseDialog } from "../components/RemoteSshPassphraseDialog";
 import { RemoteHostStoreSync } from "../components/RemoteHostsSidebarSection";
 import { useWorkspacePathsStore } from "../workspacePathsStore";
 import {
@@ -395,6 +396,7 @@ function RootRouteView() {
           <ProjectImportAnnouncementDialog />
           <GlobalProjectImportDialog />
           <RemoteFolderPickerDialog />
+          <RemoteSshPassphraseDialog />
           <AppSnapCoordinator />
           <DesktopProjectBootstrap />
           <Outlet />

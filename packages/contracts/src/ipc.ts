@@ -1084,6 +1084,20 @@ export interface DesktopRemoteSshHostState {
   readonly autoReconnectSuppressed?: boolean;
 }
 
+export interface DesktopRemoteSshPassphrasePrompt {
+  readonly requestId: string;
+  readonly host: string;
+  readonly prompt: string;
+  readonly error?: string | null;
+}
+
+export interface DesktopRemoteSshPassphraseSubmission {
+  readonly requestId: string;
+  readonly passphrase?: string | null;
+  readonly remember: boolean;
+  readonly canceled: boolean;
+}
+
 export interface DesktopRemoteSshState {
   /** Concrete `Host` aliases from `~/.ssh/config`. */
   readonly configHosts: readonly string[];
@@ -1091,6 +1105,8 @@ export interface DesktopRemoteSshState {
   readonly hosts: readonly DesktopRemoteSshHostState[];
   /** Install folder used when a host has none of its own. */
   readonly defaultRemoteRoot: string;
+  /** Active SSH key passphrase request awaiting user input, if any. */
+  readonly pendingPassphrasePrompt?: DesktopRemoteSshPassphrasePrompt | null;
 }
 
 /** One host workspace file to save on this computer (Explorer "Download"). */
@@ -1298,6 +1314,8 @@ export interface DesktopBridge {
     testHost?: (host: DesktopRemoteSshSavedHost) => Promise<DesktopRemoteSshTestResult>;
     /** Adds or updates a saved SSH target without opening a tunnel. */
     updateHost?: (input: DesktopRemoteSshUpdateHostInput) => Promise<DesktopRemoteSshState>;
+    /** Answers or cancels an active SSH key passphrase prompt. */
+    submitPassphrase?: (input: DesktopRemoteSshPassphraseSubmission) => Promise<void>;
     /** The loopback WebSocket URL of a connected host's server, or null while it is down. */
     wsUrl: (host: string) => Promise<string | null>;
     /**

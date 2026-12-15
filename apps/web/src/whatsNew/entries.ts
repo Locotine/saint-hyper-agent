@@ -26,6 +26,12 @@ export const WHATS_NEW_ENTRIES: readonly WhatsNewEntry[] = [
     date: "Dec 15",
     features: [
       {
+        id: "remote-ssh-passphrase-prompt-and-remember",
+        title: "Remote SSH key passphrase popup & Remember option",
+        description:
+          "Prompts in a popup dialog whenever a Remote SSH private key requires a passphrase, with a checkbox to remember the passphrase per host so future connections unlock automatically.",
+      },
+      {
         id: "antigravity-ask-question-lifecycle-hardening",
         title: "Hardened Antigravity ask_question fallback & cancellation",
         description:

@@ -13,6 +13,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
+use crate::remote_ssh_askpass::{AskpassSession, SshPassphraseCoordinator};
+pub use crate::remote_ssh_askpass::{
+    DesktopRemoteSshPassphrasePrompt, DesktopRemoteSshPassphraseSubmission,
+};
 use crate::remote_ssh_scripts as scripts;
 use crate::state::SaintPaths;
 
@@ -77,6 +81,8 @@ pub struct DesktopRemoteSshState {
     pub saved_hosts: Vec<DesktopRemoteSshSavedHost>,
     pub hosts: Vec<DesktopRemoteSshHostState>,
     pub default_remote_root: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_passphrase_prompt: Option<DesktopRemoteSshPassphrasePrompt>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -533,6 +539,8 @@ pub struct RemoteSshManager {
     /// Fires on every saved/live state mutation so desktop windows and LAN relay SSE clients
     /// stay in sync with intermediate connect phases, auto-connect, and background reconnects.
     state_tx: tokio::sync::broadcast::Sender<()>,
+    /// Coordinates SSH_ASKPASS passphrase prompts and optional remembered passphrases.
+    passphrases: Arc<SshPassphraseCoordinator>,
 }
 
 const CONNECT_CANCELLED: &str = "Connection cancelled.";
@@ -679,6 +687,7 @@ impl RemoteSshManager {
             Self::ensure_client_id(&paths.state_dir.join("remote-ssh-client-id"));
         let legacy_root = existed.then(|| format!("{DEFAULT_REMOTE_ROOT}/clients/{client_id}"));
         let (state_tx, _) = tokio::sync::broadcast::channel(64);
+        let passphrases = Arc::new(SshPassphraseCoordinator::new(&paths.state_dir));
         Self {
             paths,
             saved_hosts: Mutex::new(initial_saved),
@@ -695,6 +704,7 @@ impl RemoteSshManager {
             reconnecting: Mutex::new(BTreeSet::new()),
             generations: Mutex::new(HashMap::new()),
             state_tx,
+            passphrases,
         }
     }
 
@@ -727,6 +737,26 @@ impl RemoteSshManager {
 
     fn notify_state_change(&self) {
         let _ = self.state_tx.send(());
+    }
+
+    fn start_askpass_session(&self, host: &str) -> Option<AskpassSession> {
+        let tx = self.state_tx.clone();
+        self.passphrases.start_session(
+            host,
+            Arc::new(move || {
+                let _ = tx.send(());
+            }),
+        )
+    }
+
+    pub fn submit_passphrase(
+        &self,
+        submission: DesktopRemoteSshPassphraseSubmission,
+    ) -> Result<(), String> {
+        if self.passphrases.submit(submission)? {
+            self.notify_state_change();
+        }
+        Ok(())
     }
 
     fn is_client_id(value: &str) -> bool {
@@ -1055,6 +1085,7 @@ impl RemoteSshManager {
             saved_hosts: saved,
             hosts,
             default_remote_root: DEFAULT_REMOTE_ROOT.to_string(),
+            pending_passphrase_prompt: self.passphrases.pending_prompt(),
         }
     }
 
@@ -1332,6 +1363,7 @@ impl RemoteSshManager {
             }
             self.cleanup_unused_connect_lock(prev);
             cleanup_unused_control_master_lock(prev);
+            self.passphrases.rename_host(prev, &host);
         }
 
         self.notify_state_change();
@@ -2499,7 +2531,11 @@ impl RemoteSshManager {
             let _ = Self::control_request_at(&socket, host, &["-O", "exit"]);
         }
         self.remove_stale_control_socket(entry, &socket);
+        let askpass = self.start_askpass_session(host);
         let mut cmd = Self::ssh_program();
+        if let Some(ref session) = askpass {
+            session.apply_to_command(&mut cmd);
+        }
         cmd.args(Self::master_args(entry, &socket))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -2511,8 +2547,11 @@ impl RemoteSshManager {
                 return;
             }
         };
-        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut deadline = Instant::now() + Duration::from_secs(20);
         loop {
+            if self.passphrases.has_pending_prompt_for(host) {
+                deadline = Instant::now() + Duration::from_secs(20);
+            }
             if let Ok(Some(status)) = child.try_wait() {
                 let mut stderr = String::new();
                 if let Some(mut pipe) = child.stderr.take() {
@@ -2691,7 +2730,13 @@ impl RemoteSshManager {
         input: &SshInput,
         timeout: Duration,
     ) -> Result<SshRun, String> {
-        let mut cmd = Self::ssh_command(entry);
+        let _askpass = self.start_askpass_session(&entry.host);
+        let mut cmd = Self::ssh_program();
+        if let Some(ref session) = _askpass {
+            session.apply_to_command(&mut cmd);
+        }
+        cmd.args(SSH_BASE_OPTIONS);
+        cmd.args(Self::ssh_connection_option_args(entry));
         // ControlMaster=no uses a live shared connection and connects alone otherwise.
         if let Some(path) = self.control_path() {
             cmd.args([
@@ -2750,11 +2795,14 @@ impl RemoteSshManager {
                 .take()
                 .map(|p| Box::new(p) as Box<dyn std::io::Read + Send>),
         );
-        let deadline = Instant::now() + timeout;
+        let mut deadline = Instant::now() + timeout;
         // A disconnect or stop while this runs ends it at once (a stop's own scripts start later).
         let generation = self.generation(&entry.host);
         let mut cancelled = false;
         let status = loop {
+            if self.passphrases.has_pending_prompt_for(&entry.host) {
+                deadline = Instant::now() + timeout;
+            }
             match child.try_wait() {
                 Ok(Some(status)) => break Some(status),
                 Ok(None) if self.generation(&entry.host) != generation => {
@@ -2814,8 +2862,9 @@ impl RemoteSshManager {
         remote_port: u16,
         ready: impl Fn(u16) -> bool,
     ) -> Result<SshProcess, String> {
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut deadline = Instant::now() + Duration::from_secs(30);
         let generation = self.generation(&entry.host);
+        let _askpass = self.start_askpass_session(&entry.host);
         let mut tunnel = match self.control_dir() {
             Some(dir) => self.start_private_master_to(
                 entry,
@@ -2825,9 +2874,14 @@ impl RemoteSshManager {
                 remote_port,
                 deadline,
                 generation,
+                _askpass.as_ref(),
             )?,
-            None => Self::ssh_program()
-                .args(Self::plain_tunnel_args_to(
+            None => {
+                let mut cmd = Self::ssh_program();
+                if let Some(ref session) = _askpass {
+                    session.apply_to_command(&mut cmd);
+                }
+                cmd.args(Self::plain_tunnel_args_to(
                     entry,
                     local_port,
                     remote_host,
@@ -2838,9 +2892,13 @@ impl RemoteSshManager {
                 .stderr(Stdio::piped())
                 .spawn()
                 .map(SshProcess::from)
-                .map_err(|err| format!("Failed to start SSH tunnel: {err}"))?,
+                .map_err(|err| format!("Failed to start SSH tunnel: {err}"))?
+            }
         };
         loop {
+            if self.passphrases.has_pending_prompt_for(&entry.host) {
+                deadline = Instant::now() + Duration::from_secs(30);
+            }
             if self.generation(&entry.host) != generation {
                 return Err(CONNECT_CANCELLED.to_string());
             }
@@ -2892,12 +2950,17 @@ impl RemoteSshManager {
         local_port: u16,
         remote_host: &str,
         remote_port: u16,
-        deadline: Instant,
+        mut deadline: Instant,
         generation: u64,
+        askpass: Option<&AskpassSession>,
     ) -> Result<SshProcess, String> {
         Self::remove_stale_private_sockets(dir);
         let socket = dir.join(Uuid::new_v4().simple().to_string());
-        let child = Self::ssh_program()
+        let mut cmd = Self::ssh_program();
+        if let Some(session) = askpass {
+            session.apply_to_command(&mut cmd);
+        }
+        let child = cmd
             .args(Self::master_args(entry, &socket))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -2911,6 +2974,9 @@ impl RemoteSshManager {
         };
         let host = entry.host.as_str();
         loop {
+            if self.passphrases.has_pending_prompt_for(host) {
+                deadline = Instant::now() + Duration::from_secs(30);
+            }
             if self.generation(host) != generation {
                 return Err(CONNECT_CANCELLED.to_string());
             }
@@ -2991,6 +3057,7 @@ impl RemoteSshManager {
             return Err("Unknown SSH host.".to_string());
         }
         self.cancel_connects(trimmed);
+        self.passphrases.cancel_for_host(trimmed);
         self.close_port_forwards(Some(trimmed));
         let removed_child = self
             .tunnels
@@ -3441,6 +3508,8 @@ impl RemoteSshManager {
     pub fn forget_host(&self, host: &str) {
         let trimmed = host.trim();
         self.cancel_connects(trimmed);
+        self.passphrases.cancel_for_host(trimmed);
+        self.passphrases.clear_passphrase(trimmed);
         self.close_port_forwards(Some(trimmed));
         let removed_child = self
             .tunnels
