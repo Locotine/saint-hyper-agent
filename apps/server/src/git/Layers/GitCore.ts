@@ -22,6 +22,12 @@ import {
 } from "effect";
 import { ChildProcessSpawner } from "effect/unstable/process";
 import { makeEffectProcessCommand } from "../../platform/effectProcessRuntime.ts";
+import { CurrentClientScope } from "../../clientScope.ts";
+import {
+  defaultGitLabLoginSessionStore,
+  getActiveGitLabLoginEnv,
+  isGitLabSessionExpiredError,
+} from "../GitLabLoginSessionService.ts";
 import { stripSaintControlPlaneEnvironment } from "../../providerChildEnvironment.ts";
 import { createHash, randomUUID } from "node:crypto";
 import { createReadStream } from "node:fs";
@@ -86,12 +92,13 @@ interface StatusUpstreamRefreshCacheKeyFields {
   readonly upstreamRef: string;
   readonly remoteName: string;
   readonly upstreamBranch: string;
+  readonly clientScope?: string | null;
 }
 
 // NUL cannot appear in filesystem paths or git refs, so it is an unambiguous
 // separator for the composite backoff key.
 function statusUpstreamRefreshBackoffMapKey(key: StatusUpstreamRefreshCacheKeyFields): string {
-  return `${key.cwd}\u0000${key.upstreamRef}\u0000${key.remoteName}\u0000${key.upstreamBranch}`;
+  return `${key.cwd}\u0000${key.upstreamRef}\u0000${key.remoteName}\u0000${key.upstreamBranch}\u0000${key.clientScope ?? ""}`;
 }
 
 /** Failure state is scoped and bounded like the upstream refresh cache itself. */
@@ -902,8 +909,11 @@ export const makeGitCore = (options?: { executeOverride?: GitCoreShape["execute"
             Effect.provideService(FileSystem.FileSystem, fileSystem),
             Effect.mapError(toGitCommandError(commandInput, "failed to create trace2 monitor.")),
           );
+          const clientScope = yield* CurrentClientScope;
+          const gitLabEnv = getActiveGitLabLoginEnv(clientScope);
           const baseEnv: NodeJS.ProcessEnv = {
             ...stripSaintControlPlaneEnvironment(process.env),
+            ...gitLabEnv,
             ...input.env,
             ...trace2Monitor.env,
           };
@@ -965,6 +975,9 @@ export const makeGitCore = (options?: { executeOverride?: GitCoreShape["execute"
 
           if (!input.allowNonZeroExit && exitCode !== 0) {
             const trimmedStderr = stderrResult.text.trim();
+            if (trimmedStderr.length > 0 && isGitLabSessionExpiredError(trimmedStderr)) {
+              defaultGitLabLoginSessionStore.markExpired(clientScope, trimmedStderr);
+            }
             return yield* new GitCommandError({
               operation: commandInput.operation,
               command: commandLabel(commandInput.args),
@@ -1419,6 +1432,7 @@ export const makeGitCore = (options?: { executeOverride?: GitCoreShape["execute"
       Effect.gen(function* () {
         const upstream = yield* resolveCurrentUpstream(cwd, true);
         if (!upstream) return;
+        const clientScope = yield* CurrentClientScope;
         yield* Cache.get(
           statusUpstreamRefreshCache,
           new StatusUpstreamRefreshCacheKey({
@@ -1426,6 +1440,7 @@ export const makeGitCore = (options?: { executeOverride?: GitCoreShape["execute"
             upstreamRef: upstream.upstreamRef,
             remoteName: upstream.remoteName,
             upstreamBranch: upstream.upstreamBranch,
+            clientScope,
           }),
         );
       });

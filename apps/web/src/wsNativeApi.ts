@@ -782,6 +782,12 @@ function buildNativeApi(
       pullRequestSnapshot: (input) => transport.request(WS_METHODS.gitPullRequestSnapshot, input),
       preparePullRequestThread: (input) =>
         transport.request(WS_METHODS.gitPreparePullRequestThread, input),
+      gitLabAuth: {
+        status: () => transport.request(WS_METHODS.gitLabAuthStatus, {}),
+        startLogin: () => transport.request(WS_METHODS.gitLabAuthStartLogin, {}),
+        cancelLogin: () => transport.request(WS_METHODS.gitLabAuthCancelLogin, {}),
+        logout: () => transport.request(WS_METHODS.gitLabAuthLogout, {}),
+      },
       onActionProgress: gitActionProgressListeners.subscribe,
       onWorktreeSetupProgress: gitWorktreeSetupProgressListeners.subscribe,
     },

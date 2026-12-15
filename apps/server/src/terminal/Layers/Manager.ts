@@ -657,6 +657,9 @@ function toSessionKey(threadId: string, terminalId: string): string {
 
 function shouldExcludeTerminalEnvKey(key: string): boolean {
   const normalizedKey = key.toUpperCase();
+  if (normalizedKey.startsWith("SAINT_GITLAB_SHIM_")) {
+    return false;
+  }
   if (normalizedKey.startsWith("SAINT_")) {
     return true;
   }

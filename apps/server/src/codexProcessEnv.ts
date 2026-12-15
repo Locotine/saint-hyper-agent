@@ -37,6 +37,10 @@ import {
   resolveCodexPathIdentityIo,
 } from "./codexPathIdentity.ts";
 import {
+  getActiveGitLabShimEnv,
+  getSoleActiveGitLabLoginEnv,
+} from "./git/GitLabLoginSessionService.ts";
+import {
   buildProviderChildEnvironment,
   registerProviderCredentialKey,
 } from "./providerChildEnvironment.ts";
@@ -3061,7 +3065,9 @@ export async function buildCodexProcessEnv(
       ? resolveBaseCodexHomePath(baseEnv, input.homePath)
       : undefined;
   const configuredEnv: NodeJS.ProcessEnv = {
+    ...getSoleActiveGitLabLoginEnv(),
     ...baseEnv,
+    ...getActiveGitLabShimEnv(null, baseEnv.PATH),
     ...(overlayHomePath || directAccountHomePath
       ? { CODEX_HOME: overlayHomePath ?? directAccountHomePath }
       : {}),

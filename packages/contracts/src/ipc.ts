@@ -6,6 +6,7 @@ import type {
   EditorDebugSnapshot,
 } from "./editorDebug";
 import type { EditorIntelligenceInput, EditorIntelligenceResult } from "./editorIntelligence";
+import type { GitLabAuthStatus } from "./gitLabAuth";
 import { Schema } from "effect";
 import type {
   LoadProjectImportHistoryInput,
@@ -1571,6 +1572,12 @@ export interface NativeApi {
     preparePullRequestThread: (
       input: GitPreparePullRequestThreadInput,
     ) => Promise<GitPreparePullRequestThreadResult>;
+    gitLabAuth?: {
+      status: () => Promise<GitLabAuthStatus>;
+      startLogin: () => Promise<GitLabAuthStatus>;
+      cancelLogin: () => Promise<GitLabAuthStatus>;
+      logout: () => Promise<GitLabAuthStatus>;
+    };
     // Stacked action API
     pull: (input: GitPullInput) => Promise<GitPullResult>;
     status: (input: GitStatusInput) => Promise<GitStatusResult>;

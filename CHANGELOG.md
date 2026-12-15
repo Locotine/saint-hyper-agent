@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.5.6 — 2026-12-15
+
+**Isolated Remote SSH tmux sessions and server instances per desktop client while keeping shared binary/dependency stores, and added in-memory `gitlab-login` ephemeral session support with live re-login across running remote Git UI, Claude/Codex, and Terminal sessions.**
+
+### Added
+
+- **Per-client Remote SSH tmux & server isolation (`apps/desktop-rust/src/remote_ssh.rs`)**: defaults each desktop client to `.saint-remote/clients/<client_id>` so multiple users sharing a Linux SSH account run separate tmux sessions, Node server processes, auth tokens, and SQLite homes while still sharing the version/dependency store under `.saint-remote`.
+- **In-memory `gitlab-login` session management & live dynamic `git` shim (`packages/contracts/src/gitLabAuth.ts`, `apps/server/src/git/GitLabLoginSessionService.ts`, `apps/server/src/git/Layers/GitCore.ts`, `apps/server/src/provider/claudeProcessEnv.ts`, `apps/server/src/codexProcessEnv.ts`, `apps/server/src/wsRpc.ts`, `apps/web/src/components/GitLabAuthControl.tsx`)**: detects `gitlab-login` on remote hosts, captures ephemeral login env deltas via FD 3 purely in RAM per `ClientScope` (never written to disk or `process.env`), streams device-authorization URLs/codes to a sidebar dialog, revokes tokens on logout/expiry/disconnect, and routes running remote Claude/Codex/Terminal `git` calls through a loopback dynamic shim so re-authenticating after the 2-hour expiry immediately updates running sessions without restarting them.
+
 ## 1.5.5 — 2026-12-15
 
 **Added interactive SSH private key passphrase prompt with optional Remember support for Remote SSH, hardened Antigravity `ask_question` fallback lifecycle and cancellation, fixed Opus/Sonnet 5.5 and Orchestrator effort/variant mapping, fixed Code Mode semicolon-plus-comment transpilation, deduplicated MCP tool schema `required` arrays, and enabled `core.longpaths=true` across remaining direct `git` callers.**

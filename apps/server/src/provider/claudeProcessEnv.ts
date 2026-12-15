@@ -6,6 +6,10 @@ import { readFileSync } from "node:fs";
 import OS from "node:os";
 import nodePath from "node:path";
 
+import {
+  getActiveGitLabShimEnv,
+  getSoleActiveGitLabLoginEnv,
+} from "../git/GitLabLoginSessionService.ts";
 import { buildProviderChildEnvironment } from "../providerChildEnvironment.ts";
 
 export const CLAUDE_DIRECT_CREDENTIAL_ENV_KEYS = [
@@ -245,7 +249,12 @@ export function buildClaudeProcessEnv(input?: {
   readonly hasClaudeCliCredentials?: boolean;
   readonly preserveDirectCredentialKeys?: ReadonlySet<string>;
 }): NodeJS.ProcessEnv {
-  const env = { ...(input?.env ?? process.env) };
+  const base = input?.env ?? process.env;
+  const env = {
+    ...getSoleActiveGitLabLoginEnv(),
+    ...base,
+    ...getActiveGitLabShimEnv(null, base.PATH),
+  };
   if (input?.homeDir) {
     env.HOME = input.homeDir;
   }

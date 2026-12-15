@@ -256,7 +256,13 @@ import {
   type WsConnectionSession,
 } from "./wsConnectionSessions";
 import { guardClientPaths } from "./clientPathAccess";
+import type { GitLabAuthEvent } from "@saint/contracts";
 import { clientScopeFromUpgrade, CurrentClientScope } from "./clientScope";
+import {
+  defaultGitLabLoginSessionStore,
+  getActiveGitLabLoginEnv,
+  getActiveGitLabShimEnv,
+} from "./git/GitLabLoginSessionService";
 import { resolveScratchWorkspacesRoot } from "./scratchWorkspaces";
 import {
   clientMayRunCommand,
@@ -2662,6 +2668,55 @@ const makeWsRpcHandlersLayer = () =>
             refreshGitStatusAfter(input.cwd, gitManager.preparePullRequestThread(input)),
             "Failed to prepare pull request thread",
           ),
+        [WS_METHODS.gitLabAuthStatus]: () =>
+          rpcEffect(
+            Effect.gen(function* () {
+              const scope = yield* CurrentClientScope;
+              return yield* Effect.promise(() => defaultGitLabLoginSessionStore.getStatus(scope));
+            }),
+            "Failed to read GitLab login status",
+          ),
+        [WS_METHODS.gitLabAuthStartLogin]: () =>
+          rpcEffect(
+            Effect.gen(function* () {
+              const scope = yield* CurrentClientScope;
+              return yield* Effect.promise(() => defaultGitLabLoginSessionStore.startLogin(scope));
+            }),
+            "Failed to start GitLab login",
+          ),
+        [WS_METHODS.gitLabAuthCancelLogin]: () =>
+          rpcEffect(
+            Effect.gen(function* () {
+              const scope = yield* CurrentClientScope;
+              return yield* Effect.promise(() => defaultGitLabLoginSessionStore.cancelLogin(scope));
+            }),
+            "Failed to cancel GitLab login",
+          ),
+        [WS_METHODS.gitLabAuthLogout]: () =>
+          rpcEffect(
+            Effect.gen(function* () {
+              const scope = yield* CurrentClientScope;
+              return yield* Effect.promise(() => defaultGitLabLoginSessionStore.logout(scope));
+            }),
+            "Failed to log out of GitLab",
+          ),
+        [WS_METHODS.subscribeGitLabAuthEvents]: (_, { clientId }) =>
+          streamAdmission.guard(
+            clientId,
+            { key: "gitLabAuth.events" },
+            Effect.flatMap(CurrentClientScope.asEffect(), (scope) =>
+              Effect.succeed(
+                Stream.callback<GitLabAuthEvent>((queue) =>
+                  Effect.gen(function* () {
+                    const unsubscribe = defaultGitLabLoginSessionStore.subscribe(scope, (event) => {
+                      Effect.runFork(Queue.offer(queue, event).pipe(Effect.asVoid));
+                    });
+                    yield* Effect.addFinalizer(() => Effect.sync(unsubscribe));
+                  }),
+                ),
+              ),
+            ).pipe(Stream.unwrap),
+          ),
         [WS_METHODS.githubInboxList]: (input) =>
           pullRequestsEffect(
             githubInbox.list(input).pipe(
@@ -3046,7 +3101,19 @@ const makeWsRpcHandlersLayer = () =>
                 resetTerminalTitleBuffer(input.threadId, input.terminalId ?? DEFAULT_TERMINAL_ID),
               ),
               Effect.andThen(rememberTerminalOpener(input.threadId)),
-              Effect.andThen(terminalManager.open(input)),
+              Effect.andThen(
+                Effect.gen(function* () {
+                  const scope = yield* CurrentClientScope;
+                  const gitLabEnv = getActiveGitLabLoginEnv(scope);
+                  const shimEnv = getActiveGitLabShimEnv(
+                    scope,
+                    input.env?.PATH ?? process.env.PATH,
+                  );
+                  const merged = { ...gitLabEnv, ...input.env, ...shimEnv };
+                  const env = Object.keys(merged).length > 0 ? merged : input.env;
+                  return yield* terminalManager.open(env ? { ...input, env } : input);
+                }),
+              ),
             ),
             "Failed to open terminal",
           ),
@@ -3092,7 +3159,19 @@ const makeWsRpcHandlersLayer = () =>
                 resetTerminalTitleBuffer(input.threadId, input.terminalId ?? DEFAULT_TERMINAL_ID),
               ),
               Effect.andThen(rememberTerminalOpener(input.threadId)),
-              Effect.andThen(terminalManager.restart(input)),
+              Effect.andThen(
+                Effect.gen(function* () {
+                  const scope = yield* CurrentClientScope;
+                  const gitLabEnv = getActiveGitLabLoginEnv(scope);
+                  const shimEnv = getActiveGitLabShimEnv(
+                    scope,
+                    input.env?.PATH ?? process.env.PATH,
+                  );
+                  const merged = { ...gitLabEnv, ...input.env, ...shimEnv };
+                  const env = Object.keys(merged).length > 0 ? merged : input.env;
+                  return yield* terminalManager.restart(env ? { ...input, env } : input);
+                }),
+              ),
             ),
             "Failed to restart terminal",
           ),

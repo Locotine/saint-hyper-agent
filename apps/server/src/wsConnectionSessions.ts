@@ -12,6 +12,7 @@ import { randomUUID } from "node:crypto";
 import { Effect, Layer, Scope, ServiceMap } from "effect";
 
 import { type ClientScope, CurrentClientScope } from "./clientScope";
+import { defaultGitLabLoginSessionStore } from "./git/GitLabLoginSessionService";
 import {
   CurrentManagedAttachmentPrincipal,
   type ManagedAttachmentPrincipal,
@@ -64,9 +65,11 @@ export const makeWsConnectionSessions = Effect.sync(() => {
         const key = randomUUID();
         const cleanups = new Set<() => void>();
         sessions.set(key, { session, cleanups });
+        defaultGitLabLoginSessionStore.noteClientConnected(session.clientScope);
         yield* Effect.addFinalizer(() =>
           Effect.sync(() => {
             sessions.delete(key);
+            defaultGitLabLoginSessionStore.noteClientDisconnected(session.clientScope);
             for (const cleanup of cleanups) cleanup();
             cleanups.clear();
           }),

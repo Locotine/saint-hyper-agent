@@ -1,3 +1,4 @@
+import { GitLabAuthEmptyInput, GitLabAuthEvent, GitLabAuthStatus } from "./gitLabAuth";
 import {
   FlowActionInput,
   FlowActionResult,
@@ -1281,6 +1282,37 @@ export const WsGitPreparePullRequestThreadRpc = Rpc.make(WS_METHODS.gitPreparePu
   error: WsRpcError,
 });
 
+export const WsGitLabAuthStatusRpc = Rpc.make(WS_METHODS.gitLabAuthStatus, {
+  payload: GitLabAuthEmptyInput,
+  success: GitLabAuthStatus,
+  error: WsRpcError,
+});
+
+export const WsGitLabAuthStartLoginRpc = Rpc.make(WS_METHODS.gitLabAuthStartLogin, {
+  payload: GitLabAuthEmptyInput,
+  success: GitLabAuthStatus,
+  error: WsRpcError,
+});
+
+export const WsGitLabAuthCancelLoginRpc = Rpc.make(WS_METHODS.gitLabAuthCancelLogin, {
+  payload: GitLabAuthEmptyInput,
+  success: GitLabAuthStatus,
+  error: WsRpcError,
+});
+
+export const WsGitLabAuthLogoutRpc = Rpc.make(WS_METHODS.gitLabAuthLogout, {
+  payload: GitLabAuthEmptyInput,
+  success: GitLabAuthStatus,
+  error: WsRpcError,
+});
+
+export const WsSubscribeGitLabAuthEventsRpc = Rpc.make(WS_METHODS.subscribeGitLabAuthEvents, {
+  payload: GitLabAuthEmptyInput,
+  success: GitLabAuthEvent,
+  error: WsRpcError,
+  stream: true,
+});
+
 const PullRequestsRpcError = Schema.Union([PullRequestsUnavailableError, WsRpcError]);
 
 export const WsGitHubInboxListRpc = Rpc.make(WS_METHODS.githubInboxList, {
@@ -2322,6 +2354,11 @@ export const WsFeatureRpcGroup = RpcGroup.make(
   WsGitWorkingTreeDiffStatsRpc,
   WsGitSummarizeDiffRpc,
   WsGitPullRpc,
+  WsGitLabAuthStatusRpc,
+  WsGitLabAuthStartLoginRpc,
+  WsGitLabAuthCancelLoginRpc,
+  WsGitLabAuthLogoutRpc,
+  WsSubscribeGitLabAuthEventsRpc,
   WsGitRunStackedActionRpc,
   WsGitResolvePullRequestRpc,
   WsGitPullRequestSnapshotRpc,

@@ -22,6 +22,24 @@ import type { WhatsNewEntry } from "./logic";
 
 export const WHATS_NEW_ENTRIES: readonly WhatsNewEntry[] = [
   {
+    version: "1.5.6",
+    date: "Dec 15",
+    features: [
+      {
+        id: "remote-ssh-per-client-tmux-isolation",
+        title: "Isolated Remote SSH tmux & server per desktop",
+        description:
+          "Gives each desktop its own tmux session, remote server process, auth token, and home folder on shared SSH accounts while continuing to share installed versions and dependencies.",
+      },
+      {
+        id: "remote-gitlab-ephemeral-login",
+        title: "In-memory gitlab-login with seamless re-login",
+        description:
+          "Adds device-flow GitLab login and instant logout right from the Remote Host sidebar, injecting short-lived credentials into Git UI, Claude/Codex, and running terminals so re-authenticating after expiry works live without restarting sessions.",
+      },
+    ],
+  },
+  {
     version: "1.5.5",
     date: "Dec 15",
     features: [

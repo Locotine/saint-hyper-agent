@@ -102,6 +102,10 @@ export function stripSaintControlPlaneEnvironment(env: NodeJS.ProcessEnv): NodeJ
   );
 }
 
+import { SAINT_GITLAB_SHIM_ENV_KEYS } from "./git/GitLabLoginSessionService.ts";
+
+const GITLAB_SHIM_ALLOWED_SAINT_KEYS = new Set<string>(SAINT_GITLAB_SHIM_ENV_KEYS);
+
 const isTestHarnessKey = (key: string, env: NodeJS.ProcessEnv): boolean =>
   Boolean(env.VITEST) && (key.startsWith("SAINT_FAKE_") || key.startsWith("SAINT_ACP_"));
 
@@ -122,7 +126,12 @@ export function buildProviderChildEnvironment(input: {
   const childEnv: NodeJS.ProcessEnv = {};
 
   for (const [key, value] of Object.entries(baseEnv)) {
-    if (key.startsWith("SAINT_") && !allowedSaintKeys.has(key) && !isTestHarnessKey(key, baseEnv)) {
+    if (
+      key.startsWith("SAINT_") &&
+      !allowedSaintKeys.has(key) &&
+      !GITLAB_SHIM_ALLOWED_SAINT_KEYS.has(key) &&
+      !isTestHarnessKey(key, baseEnv)
+    ) {
       continue;
     }
     if (INHERITED_NATIVE_CAPABILITY_KEYS.has(key) && !allowedNativeCapabilities.has(key)) {

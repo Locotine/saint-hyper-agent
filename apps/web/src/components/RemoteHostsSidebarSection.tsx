@@ -66,6 +66,7 @@ import {
 } from "~/sidebarRowStyles";
 import { remoteHostRows, remoteHostStatus } from "./settings/remoteHostsSettingsModel";
 import { ComposerPickerMenuPopup } from "./chat/ComposerPickerMenuPopup";
+import { GitLabAuthControl } from "./GitLabAuthControl";
 import { ProjectContextMenu, type ProjectContextMenuId } from "./ProjectContextMenu";
 import { RelocateProjectDialog } from "./RelocateProjectDialog";
 import { RenameDialog } from "./RenameDialog";
@@ -445,6 +446,7 @@ function RemoteHostGroup(props: {
           </TooltipTrigger>
           <TooltipPopup side="right">{catalog.message ?? label}</TooltipPopup>
         </Tooltip>
+        <GitLabAuthControl hostId={hostId} host={host} offline={offline} />
         {offline ? null : (
           <SidebarIconButton
             icon={AddPlusIcon}

@@ -335,6 +335,11 @@ export const WS_METHODS = {
   gitResolvePullRequest: "git.resolvePullRequest",
   gitPullRequestSnapshot: "git.pullRequestSnapshot",
   gitPreparePullRequestThread: "git.preparePullRequestThread",
+  gitLabAuthStatus: "gitLabAuth.status",
+  gitLabAuthStartLogin: "gitLabAuth.startLogin",
+  gitLabAuthCancelLogin: "gitLabAuth.cancelLogin",
+  gitLabAuthLogout: "gitLabAuth.logout",
+  subscribeGitLabAuthEvents: "gitLabAuth.subscribeEvents",
 
   // GitHub inbox and global pull request methods
   githubInboxList: "githubInbox.list",
@@ -658,6 +663,10 @@ const WebSocketRequestBody = Schema.Union([
   tagRequestBody(WS_METHODS.gitResolvePullRequest, GitPullRequestRefInput),
   tagRequestBody(WS_METHODS.gitPullRequestSnapshot, GitPullRequestSnapshotInput),
   tagRequestBody(WS_METHODS.gitPreparePullRequestThread, GitPreparePullRequestThreadInput),
+  tagRequestBody(WS_METHODS.gitLabAuthStatus, Schema.Struct({})),
+  tagRequestBody(WS_METHODS.gitLabAuthStartLogin, Schema.Struct({})),
+  tagRequestBody(WS_METHODS.gitLabAuthCancelLogin, Schema.Struct({})),
+  tagRequestBody(WS_METHODS.gitLabAuthLogout, Schema.Struct({})),
 
   // Global pull requests
   tagRequestBody(WS_METHODS.pullRequestsDetail, PullRequestDetailInput),

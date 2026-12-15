@@ -185,7 +185,6 @@ const MAX_CONTROL_PATH_LENGTH: usize = 86;
 const MAX_CONTROL_PATH_LENGTH: usize = 90;
 /// A private tunnel master's socket is named by a UUID's 32 hex digits; `%C` gives 40.
 const PRIVATE_CONTROL_SOCKET_NAME_LENGTH: usize = 32;
-const MIGRATE_TIMEOUT: Duration = Duration::from_secs(90);
 
 const WINDOWS_RESERVED_DEVICE_NAMES: &[&str] = &[
     "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
@@ -527,11 +526,6 @@ pub struct RemoteSshManager {
     /// concurrently while operations on the same host remain strictly serialized.
     connect_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     client_id: String,
-    /// This desktop's own folder from before the default was shared (`<store>/clients/<id>`),
-    /// when it had connected before. A host where it still holds data keeps using it.
-    legacy_root: Option<String>,
-    /// The folder a host without its own uses, settled once per host.
-    default_roots: Mutex<HashMap<String, String>>,
     reconnecting: Mutex<BTreeSet<String>>,
     /// Bumped by disconnect, stop and forget: a connect or reconnect that started under an older
     /// value gives up instead of bringing the server back the user just stopped.
@@ -683,9 +677,8 @@ fn decide_running_server(
 impl RemoteSshManager {
     pub fn new(paths: SaintPaths) -> Self {
         let initial_saved = Self::read_saved_hosts(&paths.remote_ssh_hosts_path);
-        let (client_id, existed) =
+        let (client_id, _existed) =
             Self::ensure_client_id(&paths.state_dir.join("remote-ssh-client-id"));
-        let legacy_root = existed.then(|| format!("{DEFAULT_REMOTE_ROOT}/clients/{client_id}"));
         let (state_tx, _) = tokio::sync::broadcast::channel(64);
         let passphrases = Arc::new(SshPassphraseCoordinator::new(&paths.state_dir));
         Self {
@@ -699,8 +692,6 @@ impl RemoteSshManager {
             sessions: Mutex::new(HashMap::new()),
             connect_locks: Mutex::new(HashMap::new()),
             client_id,
-            legacy_root,
-            default_roots: Mutex::new(HashMap::new()),
             reconnecting: Mutex::new(BTreeSet::new()),
             generations: Mutex::new(HashMap::new()),
             state_tx,
@@ -1084,7 +1075,7 @@ impl RemoteSshManager {
             config_hosts: Self::discover_ssh_config_hosts(),
             saved_hosts: saved,
             hosts,
-            default_remote_root: DEFAULT_REMOTE_ROOT.to_string(),
+            default_remote_root: self.default_client_remote_root(),
             pending_passphrase_prompt: self.passphrases.pending_prompt(),
         }
     }
@@ -1348,11 +1339,6 @@ impl RemoteSshManager {
                     sessions.insert(host.clone(), session);
                 }
             }
-            if let Ok(mut roots) = self.default_roots.lock() {
-                if let Some(root) = roots.remove(prev) {
-                    roots.insert(host.clone(), root);
-                }
-            }
             if let Ok(mut live_guard) = self.live_hosts.lock() {
                 if let Some(live) = live_guard.iter_mut().find(|h| h.host == prev) {
                     live.host = host.clone();
@@ -1392,7 +1378,7 @@ impl RemoteSshManager {
             .remote_root
             .as_deref()
             .and_then(Self::normalize_remote_root)
-            .unwrap_or_else(|| DEFAULT_REMOTE_ROOT.to_string());
+            .unwrap_or_else(|| self.default_client_remote_root());
         let saved_entry = self
             .saved_hosts
             .lock()
@@ -1514,8 +1500,8 @@ impl RemoteSshManager {
             None => match self.resolve_default_root(&entry) {
                 Ok(root) => root,
                 Err(message) => {
-                    let root = DEFAULT_REMOTE_ROOT;
-                    return Ok(self.set_phase(&host, &host_key, root, "error", Some(message)));
+                    let root = self.default_client_remote_root();
+                    return Ok(self.set_phase(&host, &host_key, &root, "error", Some(message)));
                 }
             },
         };
@@ -3136,7 +3122,7 @@ impl RemoteSshManager {
                     .as_ref()
                     .and_then(|s| s.remote_root.clone())
             })
-            .unwrap_or_else(|| DEFAULT_REMOTE_ROOT.to_string());
+            .unwrap_or_else(|| self.default_client_remote_root());
         self.set_phase(&host, &host_key, &initial_root, "stopping", None);
         let remote_root = match input.remote_root.as_deref().filter(|r| !r.is_empty()) {
             Some(raw) => match Self::normalize_remote_root(raw) {
@@ -3215,48 +3201,15 @@ impl RemoteSshManager {
         Ok(())
     }
 
-    /// The folder a host without its own uses: the account-wide default, shared by every
-    /// desktop of the remote account. This desktop's older `clients/<id>` folder is moved into
-    /// it by the first connect; where that cannot be done it keeps being used. Settled once.
-    fn resolve_default_root(&self, entry: &DesktopRemoteSshSavedHost) -> Result<String, String> {
-        if let Some(root) = self
-            .default_roots
-            .lock()
-            .ok()
-            .and_then(|r| r.get(&entry.host).cloned())
-        {
-            return Ok(root);
-        }
-        let mut root = DEFAULT_REMOTE_ROOT.to_string();
-        if let Some(legacy) = self.legacy_root.as_deref() {
-            let identity = self.install_identity()?;
-            let target = scripts::Target {
-                remote_root: legacy,
-                store_root: DEFAULT_REMOTE_ROOT,
-                identity: &identity,
-            };
-            self.ensure_control_master(entry);
-            let run = self.run_script(
-                entry,
-                &scripts::migrate_root_script(&target)?,
-                MIGRATE_TIMEOUT,
-            )?;
-            if run.code != Some(0) {
-                return Err(Self::failure_message("reach the host", &run));
-            }
-            if scripts::has_report(&run.stdout, "migrated") {
-                eprintln!(
-                    "[remote-ssh] {} moved {legacy}/home into {root}/home",
-                    entry.host
-                );
-            } else if scripts::has_report(&run.stdout, "legacy") {
-                root = legacy.to_string();
-            }
-        }
-        if let Ok(mut roots) = self.default_roots.lock() {
-            roots.insert(entry.host.clone(), root.clone());
-        }
-        Ok(root)
+    /// Per-desktop default remote folder (`<store>/clients/<client_id>`).
+    /// Each desktop runs its own tmux session, server process, auth token, and SQLite home
+    /// while still sharing the version/dependency store under `DEFAULT_REMOTE_ROOT`.
+    fn default_client_remote_root(&self) -> String {
+        format!("{DEFAULT_REMOTE_ROOT}/clients/{}", self.client_id)
+    }
+
+    fn resolve_default_root(&self, _entry: &DesktopRemoteSshSavedHost) -> Result<String, String> {
+        Ok(self.default_client_remote_root())
     }
 
     /// Uploads this host's scanner pack when it lacks this pack version. The scanners are
@@ -4492,11 +4445,6 @@ mod tests {
             .unwrap()
             .insert("devbox".to_string(), child.into());
         manager.insert_test_connected_host("devbox", "a1b2c3d4", 41234, "secret-token");
-        manager
-            .default_roots
-            .lock()
-            .unwrap()
-            .insert("devbox".to_string(), ".saint-remote".to_string());
 
         manager
             .update_host(DesktopRemoteSshUpdateHostInput {
@@ -4524,15 +4472,6 @@ mod tests {
             .ws_url_for_host("devbox-renamed")
             .expect("ws url should remain available under renamed host");
         assert!(ws_url.starts_with("ws://127.0.0.1:41234/?token=secret-token&client="));
-        assert_eq!(
-            manager
-                .default_roots
-                .lock()
-                .unwrap()
-                .get("devbox-renamed")
-                .map(String::as_str),
-            Some(".saint-remote")
-        );
 
         manager.disconnect("devbox-renamed").unwrap();
         assert!(!manager
@@ -4653,15 +4592,37 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn stale_control_socket_is_one_that_refuses_connections() {
-        let dir = std::env::temp_dir().join(format!("saint-cm-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("saint-cm-{}", Uuid::new_v4().simple()));
         std::fs::create_dir_all(&dir).unwrap();
         let socket = dir.join("abc123");
         let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
-        assert!(std::os::unix::net::UnixStream::connect(&socket).is_ok());
+        let client = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+        drop(client);
         drop(listener);
         let err = std::os::unix::net::UnixStream::connect(&socket).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::ConnectionRefused);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn isolates_default_remote_root_and_tmux_session_per_client_while_sharing_store() {
+        let dir_a = std::env::temp_dir().join(format!("saint-client-a-{}", Uuid::new_v4().simple()));
+        let dir_b = std::env::temp_dir().join(format!("saint-client-b-{}", Uuid::new_v4().simple()));
+        let manager_a = RemoteSshManager::new(SaintPaths::from_base_dir(dir_a.clone()));
+        let manager_b = RemoteSshManager::new(SaintPaths::from_base_dir(dir_b.clone()));
+
+        let root_a = manager_a.get_state().default_remote_root;
+        let root_b = manager_b.get_state().default_remote_root;
+        assert!(root_a.starts_with(&format!("{DEFAULT_REMOTE_ROOT}/clients/")));
+        assert!(root_b.starts_with(&format!("{DEFAULT_REMOTE_ROOT}/clients/")));
+        assert_ne!(root_a, root_b);
+        assert_ne!(
+            scripts::tmux_session_name(&root_a),
+            scripts::tmux_session_name(&root_b)
+        );
+
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
     }
 
     #[test]

@@ -311,6 +311,7 @@ report '{{"kind":"scanners"}}'
 /// folder already has data, or another desktop is moving right now, the older folder keeps
 /// being used: two databases are never merged. Reports `migrated` or `legacy`, or nothing
 /// when there was nothing to move.
+#[cfg(test)]
 pub fn migrate_root_script(t: &Target) -> Result<String, String> {
     Ok(format!(
         r#"{preamble}
