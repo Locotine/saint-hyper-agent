@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.5.7 — 2026-12-15
+
+**Refined `gitlab-login` integration for exact `GITLAB_LOGIN_EXPIRES` epoch tracking, automatic prior-token revocation during in-session re-login, and live `gitlab-login` CLI shimming (`mr` / `api` / `status`) alongside `git`.**
+
+### Improved
+
+- **Exact `gitlab-login` expiry, re-login revocation & full CLI shim (`apps/server/src/git/GitLabLoginSessionService.ts`)**: reads `GITLAB_LOGIN_EXPIRES` Unix epoch seconds directly for second-accurate expiry timers, forwards existing session env (without `CLAUDECODE`) into `gitlab-login login` so re-logging in before expiry revokes the previous token on GitLab, and extends the loopback dynamic shim to wrap `gitlab-login` (`mr`, `api`, `status`) in addition to `git` so running terminals and Claude/Codex sessions pick up refreshed tokens live.
+
 ## 1.5.6 — 2026-12-15
 
 **Isolated Remote SSH tmux sessions and server instances per desktop client while keeping shared binary/dependency stores, and added in-memory `gitlab-login` ephemeral session support with live re-login across running remote Git UI, Claude/Codex, and Terminal sessions.**

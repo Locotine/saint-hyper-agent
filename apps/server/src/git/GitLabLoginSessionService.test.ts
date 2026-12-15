@@ -46,14 +46,24 @@ case "$1" in
     if [ -n "${delayFile}" ] && [ -f "${delayFile}" ]; then
       sleep 5
     fi
+    if [ -n "\${GITLAB_LOGIN_TOKEN:-}" ]; then
+      printf 'relogin-revoked:%s\\n' "$GITLAB_LOGIN_TOKEN" >> "${logoutLogFile}"
+    fi
+    exp=$(( $(date +%s) + 7200 ))
+    echo "export GITLAB_LOGIN_TOKEN='secret-tok-v$n'"
+    echo "export GITLAB_LOGIN_EXPIRES='$exp'"
     echo "export GITLAB_EPHEMERAL_TOKEN='secret-tok-v$n'"
     echo "export GIT_AUTHOR_NAME='Nam Bui'"
     ;;
   status)
     echo "✓ Đã đăng nhập GitLab (Nam Bui) tới 23:59"
     ;;
+  api)
+    printf 'API_TOKEN=%s|PATH=%s\\n' "\${GITLAB_LOGIN_TOKEN:-<empty>}" "$2"
+    ;;
   logout)
     printf '%s\\n' "\${GITLAB_EPHEMERAL_TOKEN:-none}" >> "${logoutLogFile}"
+    echo "unset GITLAB_LOGIN_TOKEN GITLAB_LOGIN_EXPIRES"
     echo "unset GITLAB_EPHEMERAL_TOKEN"
     echo "unset GIT_AUTHOR_NAME"
     ;;
@@ -130,12 +140,14 @@ describe("GitLabLoginSessionService", () => {
     await store.startLogin("alice-00000001");
     await authenticated;
 
-    expect(store.getEnv("alice-00000001")).toEqual({
+    expect(store.getEnv("alice-00000001")).toMatchObject({
+      GITLAB_LOGIN_TOKEN: "secret-tok-v1",
       GITLAB_EPHEMERAL_TOKEN: "secret-tok-v1",
       GIT_AUTHOR_NAME: "Nam Bui",
     });
     expect(store.getEnv("bob-00000002")).toEqual({});
-    expect(store.getSoleActiveEnv()).toEqual({
+    expect(store.getSoleActiveEnv()).toMatchObject({
+      GITLAB_LOGIN_TOKEN: "secret-tok-v1",
       GITLAB_EPHEMERAL_TOKEN: "secret-tok-v1",
       GIT_AUTHOR_NAME: "Nam Bui",
     });
@@ -164,11 +176,14 @@ describe("GitLabLoginSessionService", () => {
     await store.getStatus("alice-00000001");
     const runningSessionEnv = {
       ...process.env,
-      ...store.getShimEnv("alice-00000001", realGitDir),
+      ...store.getShimEnv(
+        "alice-00000001",
+        `${realGitDir}${path.delimiter}${path.dirname(binPath)}`,
+      ),
     };
-    const runGitInRunningSession = (args: string[]) =>
+    const runInRunningSession = (cmd: string, args: string[]) =>
       new Promise<{ stdout: string; stderr: string; status: number | null }>((resolve, reject) => {
-        const child = spawn("git", args, { env: runningSessionEnv });
+        const child = spawn(cmd, args, { env: runningSessionEnv });
         let stdout = "";
         let stderr = "";
         child.stdout.setEncoding("utf8");
@@ -182,6 +197,7 @@ describe("GitLabLoginSessionService", () => {
         child.once("error", reject);
         child.once("close", (status) => resolve({ stdout, stderr, status }));
       });
+    const runGitInRunningSession = (args: string[]) => runInRunningSession("git", args);
 
     // Before login: empty token
     expect((await runGitInRunningSession(["pull"])).stdout.trim()).toBe(
@@ -240,6 +256,9 @@ describe("GitLabLoginSessionService", () => {
     expect(reloginToken).not.toBe("secret-tok-v1");
     expect((await runGitInRunningSession(["pull"])).stdout.trim()).toBe(
       `TOKEN=${reloginToken}|AUTHOR=Nam Bui|ARGS=pull`,
+    );
+    expect((await runInRunningSession("gitlab-login", ["api", "user"])).stdout.trim()).toBe(
+      `API_TOKEN=${reloginToken}|PATH=user`,
     );
 
     // 6) Logout revokes the latest token and immediately strips token from the running session.

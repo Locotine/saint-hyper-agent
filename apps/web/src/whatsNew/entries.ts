@@ -22,6 +22,18 @@ import type { WhatsNewEntry } from "./logic";
 
 export const WHATS_NEW_ENTRIES: readonly WhatsNewEntry[] = [
   {
+    version: "1.5.7",
+    date: "Dec 15",
+    features: [
+      {
+        id: "remote-gitlab-cli-shim-and-exact-expiry",
+        title: "Full gitlab-login CLI shim, exact expiry & auto-revoke on re-login",
+        description:
+          "Tracks exact GITLAB_LOGIN_EXPIRES timestamps, revokes previous tokens automatically when re-logging in early, and updates running terminals and Claude/Codex sessions live for both `git` and `gitlab-login` (`mr`, `api`, `status`).",
+      },
+    ],
+  },
+  {
     version: "1.5.6",
     date: "Dec 15",
     features: [

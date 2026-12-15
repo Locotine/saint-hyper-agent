@@ -207,20 +207,23 @@ fi
 exit "$_rc"
 `;
 
-function buildGitShimRunnerSource(shimDir: string): string {
+function buildDynamicShimRunnerSource(shimDir: string): string {
   return `import cp from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
 
 const SHIM_DIR = ${JSON.stringify(shimDir)};
+const COMMAND_NAME = process.argv[2] || "git";
+const COMMAND_ARGS = process.argv.slice(3);
 
-function findRealGit(pathValue) {
+function findRealBinary(commandName, pathValue) {
   const entries = (pathValue || "").split(path.delimiter).filter(Boolean);
+  const exeName = path.delimiter === ";" ? commandName + ".exe" : commandName;
   for (const entry of entries) {
     const resolved = path.resolve(entry);
     if (resolved === SHIM_DIR) continue;
-    const candidate = path.join(resolved, path.delimiter === ";" ? "git.exe" : "git");
+    const candidate = path.join(resolved, exeName);
     try {
       fs.accessSync(candidate, fs.constants.X_OK);
       return candidate;
@@ -228,7 +231,7 @@ function findRealGit(pathValue) {
       // keep searching
     }
   }
-  return "git";
+  return commandName;
 }
 
 function fetchDynamicEnv(url, token, scope) {
@@ -295,8 +298,8 @@ for (const [key, value] of Object.entries(dynamic.env)) {
   if (typeof value === "string") nextEnv[key] = value;
 }
 
-const realGit = findRealGit(nextEnv.PATH);
-const result = cp.spawnSync(realGit, process.argv.slice(2), {
+const realBin = findRealBinary(COMMAND_NAME, nextEnv.PATH);
+const result = cp.spawnSync(realBin, COMMAND_ARGS, {
   stdio: "inherit",
   env: nextEnv,
 });
@@ -445,14 +448,21 @@ export class GitLabLoginSessionStore {
       await mkdir(binDir, { recursive: true, mode: 0o700 });
 
       const runnerPath = path.join(binDir, "git-shim.mjs");
-      const wrapperPath = path.join(binDir, "git");
-      await writeFile(runnerPath, buildGitShimRunnerSource(binDir), { mode: 0o600 });
+      const gitWrapperPath = path.join(binDir, "git");
+      const cliWrapperPath = path.join(binDir, "gitlab-login");
+      await writeFile(runnerPath, buildDynamicShimRunnerSource(binDir), { mode: 0o600 });
       await writeFile(
-        wrapperPath,
-        `#!/bin/sh\nexec ${shellQuote(process.execPath)} ${shellQuote(runnerPath)} "$@"\n`,
+        gitWrapperPath,
+        `#!/bin/sh\nexec ${shellQuote(process.execPath)} ${shellQuote(runnerPath)} git "$@"\n`,
         { mode: 0o700 },
       );
-      await chmod(wrapperPath, 0o700);
+      await chmod(gitWrapperPath, 0o700);
+      await writeFile(
+        cliWrapperPath,
+        `#!/bin/sh\nexec ${shellQuote(process.execPath)} ${shellQuote(runnerPath)} gitlab-login "$@"\n`,
+        { mode: 0o700 },
+      );
+      await chmod(cliWrapperPath, 0o700);
 
       const server = http.createServer((req, res) => {
         const auth = req.headers.authorization ?? "";
@@ -593,14 +603,18 @@ export class GitLabLoginSessionStore {
     }
 
     // Preserve any existing active envDelta during re-login until the new flow succeeds
-    // so running remote operations are never disrupted if the user cancels or times out.
+    // so running remote operations are never disrupted if the user cancels or times out,
+    // and pass existing envDelta into `gitlab-login login` so it can revoke the prior token.
     state.lastError = null;
     const startedAt = new Date(this.now()).toISOString();
+    const loginEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      ...state.envDelta,
+      SAINT_GITLAB_LOGIN_BIN: this.command,
+    };
+    delete loginEnv.CLAUDECODE;
     const child = this.spawnImpl("sh", ["-c", LOGIN_WRAPPER_SCRIPT], {
-      env: {
-        ...process.env,
-        SAINT_GITLAB_LOGIN_BIN: this.command,
-      },
+      env: loginEnv,
       stdio: ["ignore", "pipe", "pipe", "pipe"],
     });
 
@@ -772,7 +786,13 @@ export class GitLabLoginSessionStore {
 
     const statusOutput = await this.queryStatusText(delta);
     const combinedText = statusOutput || loginPromptOutput;
-    const expiresAt = parseGitLabExpiryIso(combinedText, this.now());
+    const rawEpochSec = delta.GITLAB_LOGIN_EXPIRES
+      ? Number.parseInt(delta.GITLAB_LOGIN_EXPIRES, 10)
+      : Number.NaN;
+    const expiresAt =
+      Number.isFinite(rawEpochSec) && rawEpochSec > 1_000_000_000
+        ? new Date(rawEpochSec * 1000).toISOString()
+        : parseGitLabExpiryIso(combinedText, this.now());
     state.expiresAt = expiresAt;
     state.statusText =
       statusOutput || extractLastNonEmptyLine(loginPromptOutput) || "Đã đăng nhập GitLab";
