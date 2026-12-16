@@ -97,11 +97,11 @@ Run self-contained security assessments on local projects before shipping to pro
 
 ![Saint Hyper Agent — Cyber Security](./docs/assets/06-cyber-security.png)
 
-### 7. 🔍 Code Review, Pull Requests & Integrated Workspace Tools
+### 7. 🔍 Integrated Workspace Tools, Diff & Context Monitor
 
-Review GitHub pull requests and issues alongside stacked/side-by-side diffs, native Rust PTY terminals, integrated browser with WebMCP support, and file editor:
+Inspect stacked or side-by-side diffs, live Context Monitor, Git actions, local dev servers, native Rust PTY terminals, integrated browser with WebMCP support, and file editor right alongside the active thread:
 
-![Saint Hyper Agent — Code Review & Pull Requests](./docs/assets/07-pull-requests.png)
+![Saint Hyper Agent — Integrated Workspace Tools, Context Monitor & Diff](./docs/assets/07-workspace-tools.png)
 
 | Surface | Purpose |
 | :--- | :--- |
