@@ -1,0 +1,49 @@
+name: Upstream Sync (pingdotgg/t3code)
+
+on:
+  schedule:
+    # 08:00 AM Vietnam time (UTC+7) every day = 01:00 UTC.
+    - cron: "0 1 * * *"
+  workflow_dispatch:
+    inputs:
+      lookback_hours:
+        description: "Hours to look back for merged PRs and commits"
+        required: false
+        default: "26"
+        type: string
+      dry_run:
+        description: "Preview results in workflow summary without creating an issue"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: upstream-t3code-sync
+  cancel-in-progress: false
+
+jobs:
+  scan:
+    name: Scan pingdotgg/t3code for core fixes & ideas
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Setup Node
+        uses: actions/setup-node@v6
+        with:
+          node-version-file: package.json
+
+      - name: Scan upstream and log GitHub issue
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          UPSTREAM_REPO: pingdotgg/t3code
+          TARGET_REPO: ${{ github.repository }}
+          LOOKBACK_HOURS: ${{ github.event.inputs.lookback_hours || '26' }}
+          DRY_RUN: ${{ github.event.inputs.dry_run || 'false' }}
+        run: node scripts/scan-upstream-t3code.ts
