@@ -2,7 +2,7 @@
   <img src="./apps/desktop-rust/icons/256x256.png" alt="Saint Hyper Agent" width="112" height="112" />
   <h1>Saint Hyper Agent</h1>
   <p><strong>A focused, local-first workspace for coding agents.</strong><br>
-  Projects, multi-provider sessions, native Rust fast tools, Code Mode WASM sandbox, Remote SSH hosts, Mobile PWA sync, and integrated review surfaces — in one desktop app.</p>
+  Projects, multi-provider sessions, native Rust fast tools, Code Mode WASM sandbox, Flows, Kanban, Tasks, Automations, Cyber Security, Remote SSH hosts, and Mobile PWA sync — in one desktop app.</p>
 
   <p>
     <a href="https://github.com/Locotine/saint-hyper-agent/releases/latest">
@@ -33,17 +33,9 @@
 <br />
 
 <div align="center">
-  <img src="./docs/assets/saint-workspace-dark.png" alt="Saint Hyper Agent — Dark Workspace" width="100%" />
+  <img src="./docs/assets/01-workspace-chat.png" alt="Saint Hyper Agent — Main Workspace & Multi-Provider Composer" width="100%" />
   <br />
-  <sub><em>Dark workspace — Local-first coding agent shell with Claude Code &amp; Codex project import</em></sub>
-</div>
-
-<br />
-
-<div align="center">
-  <img src="./docs/assets/saint-workspace-light.png" alt="Saint Hyper Agent — Light Workspace" width="100%" />
-  <br />
-  <sub><em>Light workspace — Projects, Remote Hosts, live usage rings, and multi-provider composer</em></sub>
+  <sub><em>Main Workspace — Projects, Remote Hosts, live usage rings, and multi-provider composer</em></sub>
 </div>
 
 <br />
@@ -79,29 +71,49 @@ Compile permitted `AgentGateway` tools and connected 3rd-party MCP Connectors / 
 - Search APIs via `saint_api_search` and execute multi-step workflows in a single turn via `saint_api_execute` (with an inline API index for zero-round-trip turn-1 execution).
 - Runs inside an isolated **QuickJS-NG WASM sandbox** (0 network/fs access, 32 MiB memory cap, 2s CPU slice interrupt, 50-RPC ceiling, concurrent `Promise.all` waves, lossless `Ledger` spillover, and mutation approval gates).
 
-### 3. 📁 Projects, Threads & Live Context Monitor
+### 3. 🔀 Flows — Multi-Agent Pipelines with Gates
 
-Organize work around projects and threads while keeping full visibility into agent execution:
+Chain multiple agents (`Architect → Coder → QA → Security → Reviewer`, Bugfix, Refactor safely, Triage, Security sweep) where each step is verified by a gate command before the next begins:
 
-- Project-aware navigation, recaps, notes, side chats, and fast search across active work.
-- **Live Context Monitor**: inspect token usage and context window fill for every thread and nested subagent session.
-- **Live Nested Subagent Cards**: real-time streaming cards and recursive subagent trees for Antigravity ACP and Claude.
+![Saint Hyper Agent — Flows](./docs/assets/02-flows.png)
 
-### 4. 🧰 Integrated Workspace Tools & Split Views
+### 4. 📋 Kanban Board & ✅ Tasks
 
-Keep the active conversation alongside the surfaces it is changing — split views, browser previews, and device previews stay in one working context:
+Track drafted prompts, running agent turns, approvals, and completed chats on the **Kanban** board, or capture to-dos in **Tasks** and hand them directly to an agent when ready:
+
+![Saint Hyper Agent — Kanban Board](./docs/assets/03-kanban.png)
+
+![Saint Hyper Agent — Tasks](./docs/assets/04-tasks.png)
+
+### 5. ⏰ Automations
+
+Schedule recurring agent runs with policies, memory, and outcomes attached directly to projects and threads:
+
+![Saint Hyper Agent — Automations](./docs/assets/05-automations.png)
+
+### 6. 🛡️ Cyber Security Assessment
+
+Run self-contained security assessments on local projects before shipping to production, with selective audit areas and scanner coverage:
+
+![Saint Hyper Agent — Cyber Security](./docs/assets/06-cyber-security.png)
+
+### 7. 🔍 Code Review, Pull Requests & Integrated Workspace Tools
+
+Review GitHub pull requests and issues alongside stacked/side-by-side diffs, native Rust PTY terminals, integrated browser with WebMCP support, and file editor:
+
+![Saint Hyper Agent — Code Review & Pull Requests](./docs/assets/07-pull-requests.png)
 
 | Surface | Purpose |
 | :--- | :--- |
-| 🔍 **Changes** | Inspect stacked or side-by-side diffs, changed files, and review state. |
+| 🔍 **Changes & PRs** | Inspect stacked or side-by-side diffs, changed files, GitHub PRs, and review state. |
 | 💻 **Terminal** | Native Rust PTY terminals in the local or remote project environment. |
 | 🌍 **Browser** | Integrated browser next to the thread with WebMCP tool support and inline PWA `<iframe>` HTML previews. |
 | 📝 **Files / Editor** | Browse, inspect, and edit project files in context with sandboxed HTML, image, Mermaid, and video previews. |
-| 🌿 **Git** | Branches, commits, pushes, pull requests, and in-memory `gitlab-login` support for self-hosted GitLab instances. |
+| 🌿 **Git** | Branches, commits, pushes, managed worktrees, and in-memory `gitlab-login` for self-hosted GitLab instances. |
 
-### 5. 🤖 Provider-Native Integrations
+### 8. 🤖 Provider-Native Integrations & Handoffs
 
-Saint connects to coding-agent runtimes installed and authenticated locally (or on Remote SSH hosts):
+Saint connects to coding-agent runtimes installed and authenticated locally (or on Remote SSH hosts), with live Context Monitor and nested subagent trees:
 
 | Runtime | Local Integration |
 | :--- | :--- |
@@ -116,16 +128,7 @@ Saint connects to coding-agent runtimes installed and authenticated locally (or 
 | **Oh My Pi** | Oh My Pi (`omp`) CLI |
 | **Devin** | Devin CLI |
 
-### 6. 🔀 Isolated Parallel Work & Handoffs
-
-Managed Git worktrees isolate parallel changes; handoffs preserve context when switching providers or starting fresh:
-
-| Handoff | What the next agent receives |
-| :--- | :--- |
-| **Same thread / new thread** | Conversation messages plus a bounded summary of the earlier session. |
-| **Fresh session from transcript** | A clean thread with one prompt pointing to the original Claude or Codex transcript path, working directory, branch, and latest update. |
-
-### 7. 🌐 Remote SSH Hosts, Mobile LAN / Tailscale Relay & PWA
+### 9. 🌐 Remote SSH Hosts, Mobile LAN / Tailscale Relay & PWA
 
 Open projects on another Linux/macOS/Windows machine directly inside Saint Hyper Agent — with split views, SSH-forwarded dev servers, and zero `npm` / compiler requirements on the remote host (only Node.js 22.16+ / 23.11+ / 24+, `tar`, and optional `tmux`):
 
@@ -136,11 +139,13 @@ Open projects on another Linux/macOS/Windows machine directly inside Saint Hyper
 
 See [REMOTE.md](./REMOTE.md) for requirements, remote layout, and security boundaries.
 
-### 8. ⚙️ Automations, External MCP & Appearance
+### 10. ⚙️ Settings, External MCP & Preferences
 
-- **Automations**: schedule recurring agent runs with outcomes attached directly to projects and threads.
-- **External MCP**: scoped, user-approved MCP access for external local clients — see [docs/external-mcp.md](./docs/external-mcp.md).
-- **Appearance**: customizable light/dark themes, translucent glass surfaces, typography scaling, and density controls.
+Configure default providers, models, reasoning effort, managed worktrees, MCP connections, connectors, appearance, and workspace preferences in one place:
+
+![Saint Hyper Agent — Settings](./docs/assets/08-settings.png)
+
+See [docs/external-mcp.md](./docs/external-mcp.md) for scoped External MCP setup and permission boundaries.
 
 ---
 
