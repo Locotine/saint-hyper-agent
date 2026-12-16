@@ -33,17 +33,17 @@
 <br />
 
 <div align="center">
-  <img src="./docs/editor/screenshots/after-editor-view.jpg" alt="Saint Hyper Agent — Integrated Code Editor, Side-by-Side Diff, and Agent Chat" width="100%" />
+  <img src="./docs/assets/saint-workspace-dark.png" alt="Saint Hyper Agent — Dark Workspace" width="100%" />
   <br />
-  <sub><em>Dark workspace — Integrated Code Editor, Side-by-Side Diff, File Explorer, and Agent Composer</em></sub>
+  <sub><em>Dark workspace — Local-first coding agent shell with Claude Code &amp; Codex project import</em></sub>
 </div>
 
 <br />
 
 <div align="center">
-  <img src="./docs/screenshots/groups-overview.png" alt="Saint Hyper Agent — Multi-Agent Workspace, Groups, and Right Dock" width="100%" />
+  <img src="./docs/assets/saint-workspace-light.png" alt="Saint Hyper Agent — Light Workspace" width="100%" />
   <br />
-  <sub><em>Light workspace — Multi-Agent Groups, Thread History, and Right Dock</em></sub>
+  <sub><em>Light workspace — Projects, Remote Hosts, live usage rings, and multi-provider composer</em></sub>
 </div>
 
 <br />
