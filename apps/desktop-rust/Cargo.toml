@@ -3,7 +3,7 @@ name = "saint-desktop"
 version = "1.5.8"
 description = "Saint Desktop Shell (Rust / Tauri v2)"
 authors = ["Locotine"]
-license = "Apache-2.0"
+license = "GPL-3.0-only"
 edition = "2021"
 rust-version = "1.80"
 
