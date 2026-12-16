@@ -1044,7 +1044,11 @@ function deriveTurnFailureEntries(
   activities: ReadonlyArray<OrchestrationThreadActivity>,
 ): WorkLogEntry[] {
   const terminalStates = new Map<string, unknown>();
+  const stopRequestedTurnIds = new Set<string>();
   for (const activity of activities) {
+    if (activity.turnId && activity.kind === "turn.stop-requested") {
+      stopRequestedTurnIds.add(activity.turnId);
+    }
     if (
       activity.turnId &&
       (activity.kind === "turn.completed" || activity.kind === "turn.aborted")
@@ -1063,7 +1067,8 @@ function deriveTurnFailureEntries(
     if (
       terminalState === "completed" ||
       terminalState === "cancelled" ||
-      terminalState === "interrupted"
+      terminalState === "interrupted" ||
+      (activity.turnId !== null && stopRequestedTurnIds.has(activity.turnId))
     )
       continue;
     const id = activity.turnId ? `turn-failure:${activity.turnId}` : activity.id;

@@ -6858,7 +6858,9 @@ const make = Effect.gen(function* () {
         providerThread.id === thread.id &&
         observedRuntime.session?.provider === "claudeAgent" &&
         observedRuntime.lifecycleGeneration !== null;
-      if (!verifiesUserClaudeStop) yield* reportInterruptFailure(detail, "uncertain");
+      if (!verifiesUserClaudeStop && !input.preserveQueuedWork) {
+        yield* reportInterruptFailure(detail, "uncertain");
+      }
       yield* processThreadSessionStop({
         threadId: input.threadId,
         createdAt: input.createdAt,
@@ -6887,7 +6889,9 @@ const make = Effect.gen(function* () {
     // silently and leave the stop button looking dead; surface them on the
     // thread and settle locally, since the provider never accepted the request.
     if (result.outcome._tag === "rejected") {
-      yield* reportInterruptFailure(result.outcome.detail);
+      if (!input.preserveQueuedWork) {
+        yield* reportInterruptFailure(result.outcome.detail);
+      }
       if (
         isStaleProviderControl(result.cause, "ProviderService.interruptTurn") ||
         isStaleProviderControl(result.cause, "ProviderService.stopRuntimeSession")
@@ -6958,7 +6962,9 @@ const make = Effect.gen(function* () {
       createdAt: event.payload.createdAt,
       ...(event.payload.requestedBy !== undefined
         ? { requestedBy: event.payload.requestedBy }
-        : {}),
+        : preservesQueuedSteer
+          ? { requestedBy: "user" as const }
+          : {}),
       intentionalQuit: event.commandId?.startsWith("quit-resume-interrupt:") === true,
     });
   });

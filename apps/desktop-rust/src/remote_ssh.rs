@@ -577,9 +577,11 @@ enum RunningServerDecision {
         reason: &'static str,
     },
     StartMine,
+    #[allow(dead_code)]
     Refuse(String),
 }
 
+#[allow(dead_code)]
 fn format_incompatible_server_message(
     host: &str,
     running_version: &str,
@@ -603,17 +605,18 @@ fn format_incompatible_server_message(
     }
 }
 
-/// Decides whether to reuse, replace, or refuse an already-running remote server.
+/// Decides whether to reuse or replace an already-running remote server.
 ///
 /// Any live server that accepts this desktop's WebSocket protocol (`/ws/negotiate` 200 OK) is
 /// reused untouched — whether its app version is older, equal, or newer — so desktops on
-/// different versions sharing one remote account never restart each other's server or cut
-/// active sessions. Newer servers are never downgraded automatically or silently.
+/// different versions sharing one remote account never cut active sessions. When a running
+/// server is incompatible (or unreachable), this desktop starts its own compatible server
+/// inside its per-client isolated home rather than blocking remote host connections.
 fn decide_running_server(
-    host: &str,
+    _host: &str,
     running: Option<&scripts::ProbeServer>,
     my_version: &str,
-    allow_incompatible_upgrade: bool,
+    _allow_incompatible_upgrade: bool,
 ) -> RunningServerDecision {
     let Some(server) = running else {
         return RunningServerDecision::StartMine;
@@ -635,38 +638,19 @@ fn decide_running_server(
                 "compatible older version"
             },
         },
-        Some(false) => {
-            if order > 0
-                || server.compatibility_action.as_deref() == Some("update-client")
-                || !allow_incompatible_upgrade
-            {
-                RunningServerDecision::Refuse(format_incompatible_server_message(
-                    host,
-                    &server.version,
-                    my_version,
-                    server.compatibility_action.as_deref(),
-                    server.compatibility_message.as_deref(),
-                ))
-            } else {
-                RunningServerDecision::StartMine
-            }
-        }
+        Some(false) => RunningServerDecision::StartMine,
         None => {
-            if order == 0 {
+            if order >= 0 {
                 RunningServerDecision::Reuse {
                     port: server.port,
                     token: server.token.clone(),
                     version: server.version.clone(),
-                    reason: "same version",
+                    reason: if order == 0 {
+                        "same version"
+                    } else {
+                        "newer version"
+                    },
                 }
-            } else if order > 0 || !allow_incompatible_upgrade {
-                RunningServerDecision::Refuse(format_incompatible_server_message(
-                    host,
-                    &server.version,
-                    my_version,
-                    None,
-                    None,
-                ))
             } else {
                 RunningServerDecision::StartMine
             }
@@ -5068,8 +5052,8 @@ mod tests {
     }
 
     #[test]
-    fn decide_running_server_never_downgrades_newer_server_and_gates_incompatible_upgrades() {
-        // Newer incompatible server is ALWAYS refused, even on explicit Connect (allow_upgrade=true).
+    fn decide_running_server_never_blocks_remote_host_across_versions() {
+        // Incompatible server (newer or older) starts a compatible server in this client's isolated home instead of refusing.
         let newer_incompat = probe_server(
             "1.4.0-abcdef012345",
             Some(true),
@@ -5078,21 +5062,17 @@ mod tests {
             Some("Protocol epoch mismatch"),
         );
         for allow_upgrade in [false, true] {
-            match decide_running_server(
-                "ac-ubuntu-7",
-                Some(&newer_incompat),
-                "1.3.9-a71451ad3b8d",
-                allow_upgrade,
-            ) {
-                RunningServerDecision::Refuse(msg) => {
-                    assert!(msg.contains("1.4.0-abcdef012345"));
-                    assert!(msg.contains("Update Saint"));
-                }
-                other => panic!("expected Refuse, got {other:?}"),
-            }
+            assert_eq!(
+                decide_running_server(
+                    "ac-ubuntu-7",
+                    Some(&newer_incompat),
+                    "1.3.9-a71451ad3b8d",
+                    allow_upgrade,
+                ),
+                RunningServerDecision::StartMine
+            );
         }
 
-        // Older incompatible server: background reconnect refuses (no tug-of-war); explicit Connect upgrades.
         let older_incompat = probe_server(
             "1.2.0-0123456789ab",
             Some(true),
@@ -5100,14 +5080,17 @@ mod tests {
             Some("update-server"),
             Some("Missing capability"),
         );
-        assert!(matches!(
-            decide_running_server("ac-ubuntu-7", Some(&older_incompat), "1.3.9-a71451ad3b8d", false),
-            RunningServerDecision::Refuse(_)
-        ));
-        assert_eq!(
-            decide_running_server("ac-ubuntu-7", Some(&older_incompat), "1.3.9-a71451ad3b8d", true),
-            RunningServerDecision::StartMine
-        );
+        for allow_upgrade in [false, true] {
+            assert_eq!(
+                decide_running_server(
+                    "ac-ubuntu-7",
+                    Some(&older_incompat),
+                    "1.3.9-a71451ad3b8d",
+                    allow_upgrade,
+                ),
+                RunningServerDecision::StartMine
+            );
+        }
 
         // Unreachable/hung server is restarted regardless of version.
         let hung = probe_server("1.4.0-abcdef012345", Some(false), None, None, None);
@@ -5117,11 +5100,11 @@ mod tests {
         );
 
         // Fallback when `/ws/negotiate` is unavailable (compatible == None):
-        // equal version reuses, newer version always refuses, older version upgrades only on explicit Connect.
+        // equal or newer version reuses without blocking; older version upgrades cleanly.
         let legacy_newer = probe_server("1.4.0-abcdef012345", Some(true), None, None, None);
         assert!(matches!(
             decide_running_server("ac-ubuntu-7", Some(&legacy_newer), "1.3.9-a71451ad3b8d", true),
-            RunningServerDecision::Refuse(_)
+            RunningServerDecision::Reuse { .. }
         ));
         let legacy_same = probe_server("1.3.9-111111111111", Some(true), None, None, None);
         assert!(matches!(
@@ -5129,10 +5112,10 @@ mod tests {
             RunningServerDecision::Reuse { .. }
         ));
         let legacy_older = probe_server("1.2.10-111111111111", Some(true), None, None, None);
-        assert!(matches!(
+        assert_eq!(
             decide_running_server("ac-ubuntu-7", Some(&legacy_older), "1.3.9-222222222222", false),
-            RunningServerDecision::Refuse(_)
-        ));
+            RunningServerDecision::StartMine
+        );
         assert_eq!(
             decide_running_server("ac-ubuntu-7", Some(&legacy_older), "1.3.9-222222222222", true),
             RunningServerDecision::StartMine

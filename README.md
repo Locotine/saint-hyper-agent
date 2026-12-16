@@ -16,7 +16,7 @@
   </p>
 
   <p>
-    <a href="https://github.com/Locotine/saint-hyper-agent/releases/latest">⬇️ Download v1.5.8</a>
+    <a href="https://github.com/Locotine/saint-hyper-agent/releases/latest">⬇️ Download v1.5.9</a>
     &nbsp;·&nbsp;
     <a href="./docs/README.md">📚 Documentation</a>
     &nbsp;·&nbsp;
@@ -41,16 +41,16 @@
 <br />
 
 > [!NOTE]
-> Saint Hyper Agent is under active development. The current release is **v1.5.8** — see [CHANGELOG.md](./CHANGELOG.md) for the complete version history.
+> Saint Hyper Agent is under active development. The current release is **v1.5.9** — see [CHANGELOG.md](./CHANGELOG.md) for the complete version history.
 
 ## 🧭 Workspace Architecture
 
-| Layer | Responsibility |
-| :--- | :--- |
-| 📁 **Project** | Repository context, settings, worktrees, and related work. |
-| 💬 **Thread** | Task-specific conversation, live context monitor, nested subagents, state, and history. |
-| 🤖 **Provider Session** | Authenticated local or remote coding-agent runtime executing the task. |
-| 🧰 **Workspace Tools** | Native Rust Fast Harness, Code Mode sandbox, Diff, Terminal, Browser, Editor, Previews, and Git. |
+| Layer                   | Responsibility                                                                                   |
+| :---------------------- | :----------------------------------------------------------------------------------------------- |
+| 📁 **Project**          | Repository context, settings, worktrees, and related work.                                       |
+| 💬 **Thread**           | Task-specific conversation, live context monitor, nested subagents, state, and history.          |
+| 🤖 **Provider Session** | Authenticated local or remote coding-agent runtime executing the task.                           |
+| 🧰 **Workspace Tools**  | Native Rust Fast Harness, Code Mode sandbox, Diff, Terminal, Browser, Editor, Previews, and Git. |
 
 ---
 
@@ -103,30 +103,30 @@ Inspect stacked or side-by-side diffs, live Context Monitor, Git actions, local 
 
 ![Saint Hyper Agent — Integrated Workspace Tools, Context Monitor & Diff](./docs/assets/07-workspace-tools.png)
 
-| Surface | Purpose |
-| :--- | :--- |
-| 🔍 **Changes & PRs** | Inspect stacked or side-by-side diffs, changed files, GitHub PRs, and review state. |
-| 💻 **Terminal** | Native Rust PTY terminals in the local or remote project environment. |
-| 🌍 **Browser** | Integrated browser next to the thread with WebMCP tool support and inline PWA `<iframe>` HTML previews. |
-| 📝 **Files / Editor** | Browse, inspect, and edit project files in context with sandboxed HTML, image, Mermaid, and video previews. |
-| 🌿 **Git** | Branches, commits, pushes, managed worktrees, and in-memory `gitlab-login` for self-hosted GitLab instances. |
+| Surface               | Purpose                                                                                                      |
+| :-------------------- | :----------------------------------------------------------------------------------------------------------- |
+| 🔍 **Changes & PRs**  | Inspect stacked or side-by-side diffs, changed files, GitHub PRs, and review state.                          |
+| 💻 **Terminal**       | Native Rust PTY terminals in the local or remote project environment.                                        |
+| 🌍 **Browser**        | Integrated browser next to the thread with WebMCP tool support and inline PWA `<iframe>` HTML previews.      |
+| 📝 **Files / Editor** | Browse, inspect, and edit project files in context with sandboxed HTML, image, Mermaid, and video previews.  |
+| 🌿 **Git**            | Branches, commits, pushes, managed worktrees, and in-memory `gitlab-login` for self-hosted GitLab instances. |
 
 ### 8. 🤖 Provider-Native Integrations & Handoffs
 
 Saint connects to coding-agent runtimes installed and authenticated locally (or on Remote SSH hosts), with live Context Monitor and nested subagent trees:
 
-| Runtime | Local Integration |
-| :--- | :--- |
-| **Codex** | Codex CLI / app-server |
-| **Claude** | Claude Code |
-| **Cursor** | Cursor agent runtime |
-| **Antigravity** | Antigravity CLI (`agy`) over ACP |
-| **Grok** | Grok Build |
-| **Droid** | Factory Droid |
-| **OpenCode** | OpenCode and its configured model providers |
-| **Pi** | Pi and its configured model providers |
-| **Oh My Pi** | Oh My Pi (`omp`) CLI |
-| **Devin** | Devin CLI |
+| Runtime         | Local Integration                           |
+| :-------------- | :------------------------------------------ |
+| **Codex**       | Codex CLI / app-server                      |
+| **Claude**      | Claude Code                                 |
+| **Cursor**      | Cursor agent runtime                        |
+| **Antigravity** | Antigravity CLI (`agy`) over ACP            |
+| **Grok**        | Grok Build                                  |
+| **Droid**       | Factory Droid                               |
+| **OpenCode**    | OpenCode and its configured model providers |
+| **Pi**          | Pi and its configured model providers       |
+| **Oh My Pi**    | Oh My Pi (`omp`) CLI                        |
+| **Devin**       | Devin CLI                                   |
 
 ### 9. 🌐 Remote SSH Hosts, Mobile LAN / Tailscale Relay & PWA
 
@@ -153,15 +153,15 @@ See [docs/external-mcp.md](./docs/external-mcp.md) for scoped External MCP setup
 
 ### Desktop Application
 
-The latest release is **v1.5.8** (see [CHANGELOG.md](./CHANGELOG.md)). Download from [GitHub Releases](https://github.com/Locotine/saint-hyper-agent/releases) or build from source. Installed apps auto-update from the same feed.
+The latest release is **v1.5.9** (see [CHANGELOG.md](./CHANGELOG.md)). Download from [GitHub Releases](https://github.com/Locotine/saint-hyper-agent/releases) or build from source. Installed apps auto-update from the same feed.
 
-| Platform | Artifact | Install |
-| :--- | :--- | :--- |
-| 🐧 **Linux x86_64** | `Saint-Hyper-Agent_<version>_amd64.AppImage` | Make executable (`chmod +x`) and run. |
-| 🐧 **Ubuntu / Debian x86_64** | `Saint-Hyper-Agent_<version>_amd64.deb` | `sudo apt install ./Saint-Hyper-Agent_<version>_amd64.deb` (Ubuntu 22.04+/24.04+, Debian 12/13+). |
-| 🪟 **Windows x64** | `Saint-Hyper-Agent_<version>_x64-setup.exe` | Run the NSIS installer (unsigned builds may show SmartScreen). |
-| 🍎 **macOS (Apple Silicon)** | `Saint-Hyper-Agent_<version>_aarch64.dmg` | Open the DMG and drag **Saint Hyper Agent** to Applications (macOS 13+). |
-| 🍎 **macOS (Intel)** | `Saint-Hyper-Agent_<version>_x64.dmg` | Same as Apple Silicon. |
+| Platform                      | Artifact                                     | Install                                                                                           |
+| :---------------------------- | :------------------------------------------- | :------------------------------------------------------------------------------------------------ |
+| 🐧 **Linux x86_64**           | `Saint-Hyper-Agent_<version>_amd64.AppImage` | Make executable (`chmod +x`) and run.                                                             |
+| 🐧 **Ubuntu / Debian x86_64** | `Saint-Hyper-Agent_<version>_amd64.deb`      | `sudo apt install ./Saint-Hyper-Agent_<version>_amd64.deb` (Ubuntu 22.04+/24.04+, Debian 12/13+). |
+| 🪟 **Windows x64**            | `Saint-Hyper-Agent_<version>_x64-setup.exe`  | Run the NSIS installer (unsigned builds may show SmartScreen).                                    |
+| 🍎 **macOS (Apple Silicon)**  | `Saint-Hyper-Agent_<version>_aarch64.dmg`    | Open the DMG and drag **Saint Hyper Agent** to Applications (macOS 13+).                          |
+| 🍎 **macOS (Intel)**          | `Saint-Hyper-Agent_<version>_x64.dmg`        | Same as Apple Silicon.                                                                            |
 
 <details>
 <summary><strong>📌 Platform & Upgrade Notes</strong></summary>

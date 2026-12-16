@@ -11,6 +11,7 @@ import type { WorkLogEntry } from "../../session-logic";
 import { formatShortTimestamp } from "../../timestampFormat";
 import type { TimestampFormat } from "../../appSettings";
 import ChatMarkdown from "../ChatMarkdown";
+import { usePwaZoomScale } from "../../lib/pwaZoom";
 import { getChatMessageFooterTextStyle, getChatTranscriptTextStyle } from "./chatTypography";
 import {
   CHAT_COLUMN_FRAME_CLASS_NAME,
@@ -46,8 +47,9 @@ export function AgentActivityDetailView({
   onImageExpand,
   timestampFormat,
 }: AgentActivityDetailViewProps) {
-  const chatTypographyStyle = getChatTranscriptTextStyle(chatFontSizePx);
-  const footerTextStyle = getChatMessageFooterTextStyle(chatFontSizePx);
+  const pwaZoomScale = usePwaZoomScale();
+  const chatTypographyStyle = getChatTranscriptTextStyle(chatFontSizePx, pwaZoomScale);
+  const footerTextStyle = getChatMessageFooterTextStyle(chatFontSizePx, pwaZoomScale);
   const scrollStyle: CSSProperties = {
     ...(contentInsetRightPx ? { paddingRight: contentInsetRightPx } : {}),
     paddingBottom: DETAIL_BOTTOM_INSET_PX,

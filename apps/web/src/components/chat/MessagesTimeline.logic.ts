@@ -478,13 +478,20 @@ export function deriveTurnTimingByTurnId(input: {
   for (const [turnId, timing] of timings) {
     const requestedAt = stopRequestedAtByTurnId.get(turnId);
     if (
-      timing.interrupted &&
-      !timing.failed &&
       requestedAt &&
       timing.completedAt &&
       Date.parse(requestedAt) <= Date.parse(timing.completedAt)
     ) {
-      timings.set(turnId, { ...timing, stoppedByUser: true });
+      if (timing.interrupted && !timing.failed) {
+        timings.set(turnId, { ...timing, stoppedByUser: true });
+      } else if (
+        timing.failed &&
+        timing.failureReason != null &&
+        /\b(?:interrupt(?:ed)?|cancel(?:led|ed)?|abort(?:ed)?)\b/iu.test(timing.failureReason)
+      ) {
+        const { failed: _failed, failureReason: _failureReason, ...rest } = timing;
+        timings.set(turnId, { ...rest, interrupted: true, stoppedByUser: true });
+      }
     }
   }
   return timings;

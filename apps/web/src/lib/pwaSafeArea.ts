@@ -268,9 +268,7 @@ export function installPwaSafeAreaSync(): () => void {
   // Intercept native browser pinch-zoom on touch/PWA shells so the viewport never
   // bitmap-zooms (overflowing text or shrinking into a floating box), and translate
   // pinch gestures into responsive UI/typography scaling (Termius-style reflow).
-  if (isTouchViewportContext()) {
-    hydratePwaZoomScaleFromStorage();
-  }
+  hydratePwaZoomScaleFromStorage();
 
   let gestureActive = false;
   let gestureStartScale = readPwaZoomScale();
@@ -303,18 +301,16 @@ export function installPwaSafeAreaSync(): () => void {
   };
 
   const handleGestureStart = (event: Event) => {
-    if (!isTouchViewportContext()) return;
     if (!shouldPreventViewportPinchZoom(event.target)) return;
-    event.preventDefault();
+    if (event.cancelable) event.preventDefault();
     gestureActive = true;
     pinchStartDistance = 0;
     gestureStartScale = readPwaZoomScale();
   };
 
   const handleGestureChange = (event: Event) => {
-    if (!isTouchViewportContext()) return;
     if (!shouldPreventViewportPinchZoom(event.target)) return;
-    event.preventDefault();
+    if (event.cancelable) event.preventDefault();
     const rawScale = (event as Event & { scale?: number }).scale;
     if (typeof rawScale === "number" && Number.isFinite(rawScale) && rawScale > 0) {
       if (!gestureActive) {
@@ -326,17 +322,16 @@ export function installPwaSafeAreaSync(): () => void {
   };
 
   const handleGestureEnd = (event: Event) => {
-    if (!isTouchViewportContext()) return;
     if (!shouldPreventViewportPinchZoom(event.target)) return;
-    event.preventDefault();
+    if (event.cancelable) event.preventDefault();
     gestureActive = false;
     commitZoomScale();
   };
 
   const handleTouchStart = (event: TouchEvent) => {
-    if (!isTouchViewportContext()) return;
     if (event.touches.length !== 2) return;
     if (!shouldPreventViewportPinchZoom(event.target)) return;
+    if (event.cancelable) event.preventDefault();
     if (gestureActive) return;
     const first = event.touches[0];
     const second = event.touches[1];
@@ -349,10 +344,9 @@ export function installPwaSafeAreaSync(): () => void {
   };
 
   const handleTouchMove = (event: TouchEvent) => {
-    if (!isTouchViewportContext()) return;
     if (event.touches.length <= 1) return;
     if (!shouldPreventViewportPinchZoom(event.target)) return;
-    event.preventDefault();
+    if (event.cancelable) event.preventDefault();
     if (gestureActive || event.touches.length !== 2) return;
     const first = event.touches[0];
     const second = event.touches[1];
@@ -379,7 +373,7 @@ export function installPwaSafeAreaSync(): () => void {
     if (!event.ctrlKey) return;
     if (!isTouchViewportContext()) return;
     if (!shouldPreventViewportPinchZoom(event.target)) return;
-    event.preventDefault();
+    if (event.cancelable) event.preventDefault();
     const factor = Math.exp(-event.deltaY * 0.004);
     if (!Number.isFinite(factor) || factor <= 0) return;
     setPwaZoomScale(snapPwaZoomScale(readPwaZoomScale() * factor), { persist: true });
@@ -389,14 +383,14 @@ export function installPwaSafeAreaSync(): () => void {
   const rafId = window.requestAnimationFrame(sync);
   window.addEventListener("resize", sync);
   window.addEventListener("orientationchange", sync);
-  document.addEventListener("gesturestart", handleGestureStart, { passive: false });
-  document.addEventListener("gesturechange", handleGestureChange, { passive: false });
-  document.addEventListener("gestureend", handleGestureEnd, { passive: false });
-  document.addEventListener("touchstart", handleTouchStart, { passive: true });
-  document.addEventListener("touchmove", handleTouchMove, { passive: false });
-  document.addEventListener("touchend", handleTouchEnd, { passive: true });
-  document.addEventListener("touchcancel", handleTouchEnd, { passive: true });
-  document.addEventListener("wheel", handleWheelPinch, { passive: false });
+  window.addEventListener("gesturestart", handleGestureStart, { passive: false, capture: true });
+  window.addEventListener("gesturechange", handleGestureChange, { passive: false, capture: true });
+  window.addEventListener("gestureend", handleGestureEnd, { passive: false, capture: true });
+  window.addEventListener("touchstart", handleTouchStart, { passive: false, capture: true });
+  window.addEventListener("touchmove", handleTouchMove, { passive: false, capture: true });
+  window.addEventListener("touchend", handleTouchEnd, { passive: true, capture: true });
+  window.addEventListener("touchcancel", handleTouchEnd, { passive: true, capture: true });
+  window.addEventListener("wheel", handleWheelPinch, { passive: false, capture: true });
   const standaloneMql =
     typeof window.matchMedia === "function"
       ? window.matchMedia("(display-mode: standalone)")
@@ -410,14 +404,14 @@ export function installPwaSafeAreaSync(): () => void {
     }
     window.removeEventListener("resize", sync);
     window.removeEventListener("orientationchange", sync);
-    document.removeEventListener("gesturestart", handleGestureStart);
-    document.removeEventListener("gesturechange", handleGestureChange);
-    document.removeEventListener("gestureend", handleGestureEnd);
-    document.removeEventListener("touchstart", handleTouchStart);
-    document.removeEventListener("touchmove", handleTouchMove);
-    document.removeEventListener("touchend", handleTouchEnd);
-    document.removeEventListener("touchcancel", handleTouchEnd);
-    document.removeEventListener("wheel", handleWheelPinch);
+    window.removeEventListener("gesturestart", handleGestureStart, true);
+    window.removeEventListener("gesturechange", handleGestureChange, true);
+    window.removeEventListener("gestureend", handleGestureEnd, true);
+    window.removeEventListener("touchstart", handleTouchStart, true);
+    window.removeEventListener("touchmove", handleTouchMove, true);
+    window.removeEventListener("touchend", handleTouchEnd, true);
+    window.removeEventListener("touchcancel", handleTouchEnd, true);
+    window.removeEventListener("wheel", handleWheelPinch, true);
     standaloneMql?.removeEventListener?.("change", sync);
   };
 }

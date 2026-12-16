@@ -22,6 +22,7 @@ import {
   TriangleAlertIcon,
 } from "~/lib/icons";
 import { renderMermaidSvg } from "~/lib/mermaid";
+import { usePwaZoomScale } from "~/lib/pwaZoom";
 import { cn } from "~/lib/utils";
 import { IconButton } from "./ui/icon-button";
 
@@ -109,6 +110,7 @@ export function MermaidDiagram(props: MermaidDiagramProps) {
   const { code, variant, fileName, codeFallback, direction } = props;
   const isStreaming = props.isStreaming ?? false;
   const { resolvedTheme } = useTheme();
+  const pwaZoomScale = usePwaZoomScale();
   const [viewMode, setViewMode] = useState<"diagram" | "code">("diagram");
   const [zoom, setZoom] = useState(1);
   const [copied, setCopied] = useState(false);
@@ -237,7 +239,8 @@ export function MermaidDiagram(props: MermaidDiagramProps) {
     setDragging(false);
   };
 
-  const zoomPercent = `${Math.round(zoom * 100)}%`;
+  const effectiveZoom = clampZoom(zoom * pwaZoomScale);
+  const zoomPercent = `${Math.round(effectiveZoom * 100)}%`;
 
   if (variant === "block" && isStreaming) {
     return (
@@ -290,10 +293,13 @@ export function MermaidDiagram(props: MermaidDiagramProps) {
           className="mermaid-diagram__canvas mx-auto flex min-h-full items-center justify-center"
           style={
             renderState.intrinsicWidth !== null
-              ? zoom === 1
-                ? { width: "100%", maxWidth: `${renderState.intrinsicWidth}px` }
-                : { width: `${Math.round(renderState.intrinsicWidth * zoom)}px` }
-              : { width: `${Math.round(zoom * 100)}%` }
+              ? effectiveZoom <= 1
+                ? {
+                    width: `${Math.round(effectiveZoom * 100)}%`,
+                    maxWidth: `${Math.round(renderState.intrinsicWidth * effectiveZoom)}px`,
+                  }
+                : { width: `${Math.round(renderState.intrinsicWidth * effectiveZoom)}px` }
+              : { width: `${Math.round(effectiveZoom * 100)}%` }
           }
           // Sanitized through DOMParser + XMLSerializer in `sanitizeMermaidSvg`.
           dangerouslySetInnerHTML={{ __html: renderState.svg }}

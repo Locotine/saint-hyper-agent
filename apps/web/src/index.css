@@ -886,6 +886,7 @@ label:has(> select#reasoning-effort) select {
 /* Chat markdown rendering */
 .chat-markdown {
   min-width: 0;
+  font-size: var(--app-font-size-chat);
   overflow-wrap: anywhere;
   word-break: break-word;
 }
@@ -3920,15 +3921,24 @@ diffs-container {
     width: 100%;
     max-width: 100%;
     overflow-x: clip;
-    touch-action: manipulation;
+    touch-action: pan-x pan-y;
     overscroll-behavior: none;
     -webkit-text-size-adjust: 100%;
+  }
+
+  .chat-markdown,
+  .chat-markdown-table-scroll,
+  .chat-markdown-codeblock,
+  .chat-markdown-codeblock pre,
+  .mermaid-diagram,
+  .mermaid-diagram__viewport {
+    touch-action: pan-x pan-y;
   }
 
   input:not([type="checkbox"]):not([type="radio"]):not([type="range"]),
   textarea,
   select,
   [contenteditable="true"] {
-    font-size: max(16px, 1em);
+    font-size: max(16px, var(--app-font-size-chat, 1em));
   }
 }

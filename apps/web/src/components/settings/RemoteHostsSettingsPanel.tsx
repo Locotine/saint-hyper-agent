@@ -4,8 +4,11 @@
 // Layer: Settings UI (desktop and LAN relay; the main process owns ssh, install and tunnels)
 // Exports: RemoteHostsSettingsPanel
 
+import { sshHostId } from "@saint/shared/hostId";
 import type { DesktopRemoteSshSavedHost, DesktopRemoteSshTestResult } from "@saint/contracts";
-import { useRef, useState } from "react";
+import { useRef, useState, useSyncExternalStore } from "react";
+
+import { hostStores } from "~/hosts/hostStores";
 
 import { showConfirmDialogFallback } from "~/confirmDialogFallback";
 import { Button } from "~/components/ui/button";
@@ -23,7 +26,7 @@ import {
   isRemoteHostBusy,
   remoteHostConnectingProgress,
   remoteHostRows,
-  remoteHostStatus,
+  resolveEffectiveRemoteHostStatus,
   type RemoteHostRow,
   type RemoteHostStatusTone,
 } from "./remoteHostsSettingsModel";
@@ -673,17 +676,26 @@ export function RemoteHostListRow(props: {
   onDelete: () => void;
 }) {
   const { row, testing, testResult, pendingAction } = props;
+  const hostId = row.state?.hostKey ? sshHostId(row.state.hostKey) : null;
+  const streamStatus = useSyncExternalStore(hostStores.subscribe, () =>
+    hostId ? hostStores.status(hostId) : null,
+  );
+  const hydrated = useSyncExternalStore(hostStores.subscribe, () =>
+    hostId ? (hostStores.peek(hostId)?.getState().threadsHydrated ?? false) : false,
+  );
+  const effective = resolveEffectiveRemoteHostStatus(row.state, streamStatus, hydrated);
   const phase = row.state?.phase ?? null;
   const stopping = phase === "stopping" || pendingAction === "stop";
   const disconnecting = pendingAction === "disconnect";
-  const connectingPhase = isRemoteHostBusy(row.state) && phase !== "stopping";
+  const connectingPhase =
+    (isRemoteHostBusy(row.state) && phase !== "stopping") || effective.tone === "connecting";
   const retrying = pendingAction === "retry";
   const connecting = pendingAction === "connect" || (connectingPhase && !retrying);
   const deleting = pendingAction === "delete";
   const busy = connecting || retrying || disconnecting || stopping || deleting;
   const connected = phase === "connected";
-  const failed = phase === "error" ? row.state?.message : null;
-  const dotClassName = STATUS_DOT_CLASS_BY_TONE[row.statusTone];
+  const failed = effective.errorMessage;
+  const dotClassName = STATUS_DOT_CLASS_BY_TONE[effective.tone];
   const badgeSpinnerClassName = stopping
     ? "size-3 text-destructive"
     : disconnecting
@@ -697,14 +709,14 @@ export function RemoteHostListRow(props: {
       ? "Disconnecting…"
       : connecting || retrying
         ? "Connecting"
-        : row.statusBadge;
+        : effective.badge;
   const statusLine = stopping
     ? "Stopping the server…"
     : disconnecting
       ? "Disconnecting…"
       : (connecting || retrying) && !connectingPhase
         ? "Checking the host…"
-        : remoteHostStatus(row.state);
+        : effective.statusLine;
 
   return (
     <SettingsListRow

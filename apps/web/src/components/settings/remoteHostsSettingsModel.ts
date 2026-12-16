@@ -11,6 +11,7 @@ import type {
   DesktopRemoteSshPhase,
   DesktopRemoteSshState,
 } from "@saint/contracts";
+import type { HostStreamStatus } from "~/hosts/hostStores";
 
 export type RemoteHostStatusTone = "disconnected" | "connecting" | "connected" | "error";
 export type RemoteHostBadgeLabel =
@@ -128,6 +129,75 @@ export function remoteHostConnectingProgress(
   }
   const phaseDetail = remoteHostStatus(row.state);
   return `Setting up a managed Saint server on ${row.displayName} — ${phaseDetail}`;
+}
+
+export interface EffectiveRemoteHostStatus {
+  readonly tone: RemoteHostStatusTone;
+  readonly badge: RemoteHostBadgeLabel;
+  readonly statusLine: string;
+  readonly errorMessage: string | null;
+  readonly offline: boolean;
+  readonly needsReconnect: boolean;
+}
+
+/**
+ * Single source of truth for a remote host's displayed status across Sidebar and
+ * Settings -> Remote hosts. Combines the desktop SSH tunnel phase with the live
+ * WebSocket host store stream state so both surfaces always agree.
+ */
+export function resolveEffectiveRemoteHostStatus(
+  state: DesktopRemoteSshHostState | null,
+  stream: HostStreamStatus | null,
+  hydrated: boolean,
+): EffectiveRemoteHostStatus {
+  const baseTone = remoteHostStatusTone(state);
+  const baseBadge = remoteHostBadgeLabel(state);
+  const baseLine = remoteHostStatus(state);
+
+  if (state?.phase !== "connected") {
+    const errorMessage = state?.phase === "error" ? (state.message ?? null) : null;
+    return {
+      tone: baseTone,
+      badge: baseBadge,
+      statusLine: baseLine,
+      errorMessage,
+      offline: true,
+      needsReconnect: baseTone === "error" || baseTone === "disconnected",
+    };
+  }
+
+  if (stream) {
+    if (stream.status === "stale" && (hydrated || Boolean(stream.message))) {
+      const msg = stream.message ?? "The host's server is not reachable.";
+      return {
+        tone: "error",
+        badge: "Error",
+        statusLine: msg,
+        errorMessage: msg,
+        offline: true,
+        needsReconnect: true,
+      };
+    }
+    if (stream.status === "connecting" && !hydrated) {
+      return {
+        tone: "connecting",
+        badge: "Connecting…",
+        statusLine: "Connecting to remote Saint server…",
+        errorMessage: null,
+        offline: false,
+        needsReconnect: false,
+      };
+    }
+  }
+
+  return {
+    tone: "connected",
+    badge: "Connected",
+    statusLine: baseLine,
+    errorMessage: null,
+    offline: false,
+    needsReconnect: stream?.status === "stale",
+  };
 }
 
 export function remoteHostStatus(state: DesktopRemoteSshHostState | null): string {

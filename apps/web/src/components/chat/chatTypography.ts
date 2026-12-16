@@ -73,30 +73,43 @@ function buildChatTextStyle(fontSizePx: number, lineHeightPx: number): CSSProper
   };
 }
 
+function scaleMetricPx(px: number, zoomScale: number): number {
+  if (!Number.isFinite(zoomScale) || zoomScale <= 0 || zoomScale === 1) {
+    return px;
+  }
+  return Math.round(px * zoomScale * 100) / 100;
+}
+
 export function getChatTranscriptTextStyle(
   chatFontSizePx = DEFAULT_CHAT_FONT_SIZE_PX,
+  zoomScale = 1,
 ): CSSProperties {
   const normalizedChatFontSizePx = normalizeChatFontSizePx(chatFontSizePx);
   return buildChatTextStyle(
-    normalizedChatFontSizePx,
-    getChatTranscriptLineHeightPx(normalizedChatFontSizePx),
+    scaleMetricPx(normalizedChatFontSizePx, zoomScale),
+    scaleMetricPx(getChatTranscriptLineHeightPx(normalizedChatFontSizePx), zoomScale),
   );
 }
 
 export function getChatTranscriptUserMessageTextStyle(
   chatFontSizePx = DEFAULT_CHAT_FONT_SIZE_PX,
+  zoomScale = 1,
 ): CSSProperties {
   const normalizedChatFontSizePx = normalizeChatFontSizePx(chatFontSizePx);
   return buildChatTextStyle(
-    normalizedChatFontSizePx,
-    getChatTranscriptUserMessageLineHeightPx(normalizedChatFontSizePx),
+    scaleMetricPx(normalizedChatFontSizePx, zoomScale),
+    scaleMetricPx(getChatTranscriptUserMessageLineHeightPx(normalizedChatFontSizePx), zoomScale),
   );
 }
 
 export function getChatMessageFooterTextStyle(
   chatFontSizePx = DEFAULT_CHAT_FONT_SIZE_PX,
+  zoomScale = 1,
 ): CSSProperties {
   const normalizedChatFontSizePx = normalizeChatFontSizePx(chatFontSizePx);
   const footerFontSizePx = Math.max(8, normalizedChatFontSizePx - 2);
-  return buildChatTextStyle(footerFontSizePx, getChatTranscriptLineHeightPx(footerFontSizePx));
+  return buildChatTextStyle(
+    scaleMetricPx(footerFontSizePx, zoomScale),
+    scaleMetricPx(getChatTranscriptLineHeightPx(footerFontSizePx), zoomScale),
+  );
 }

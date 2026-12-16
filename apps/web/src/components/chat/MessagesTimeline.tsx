@@ -205,6 +205,7 @@ import {
   disclosureContentClassName,
 } from "~/lib/disclosureMotion";
 import { getAppTypographyScale } from "../../lib/appTypography";
+import { usePwaZoomScale } from "../../lib/pwaZoom";
 import {
   USER_MESSAGE_COLLAPSED_FADE_LINES,
   USER_MESSAGE_COLLAPSED_MAX_LINES,
@@ -759,21 +760,22 @@ export const MessagesTimeline = memo(function MessagesTimeline({
     }
     return style;
   }, [contentInsetBottomClearancePx, contentInsetBottomPx, contentInsetRightPx]);
+  const pwaZoomScale = usePwaZoomScale();
   const appTypographyScale = useMemo(
     () => getAppTypographyScale(normalizedChatFontSizePx),
     [normalizedChatFontSizePx],
   );
   const chatTypographyStyle = useMemo(
-    () => getChatTranscriptTextStyle(normalizedChatFontSizePx),
-    [normalizedChatFontSizePx],
+    () => getChatTranscriptTextStyle(normalizedChatFontSizePx, pwaZoomScale),
+    [normalizedChatFontSizePx, pwaZoomScale],
   );
   const userMessageTypographyStyle = useMemo(
-    () => getChatTranscriptUserMessageTextStyle(normalizedChatFontSizePx),
-    [normalizedChatFontSizePx],
+    () => getChatTranscriptUserMessageTextStyle(normalizedChatFontSizePx, pwaZoomScale),
+    [normalizedChatFontSizePx, pwaZoomScale],
   );
   const chatMessageFooterStyle = useMemo(
-    () => getChatMessageFooterTextStyle(normalizedChatFontSizePx),
-    [normalizedChatFontSizePx],
+    () => getChatMessageFooterTextStyle(normalizedChatFontSizePx, pwaZoomScale),
+    [normalizedChatFontSizePx, pwaZoomScale],
   );
   const [localExpandedWorkGroups, setLocalExpandedWorkGroups] = useState<Record<string, boolean>>(
     {},

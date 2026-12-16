@@ -182,7 +182,7 @@ const approvedFixtureBundleIdentityPatterns = new Map<string, RegExp>(
 const approvedVisualAssetDigests = new Map<string, string>([
   [
     "assets/prod/saint-hero.jpeg",
-    "07fbd00bde259b5ed2c69f404c00c1347de2fa46fa4a5e2aa70f016912dc2490",
+    "0049051b2c41f336b2265ae01a025a0fb9be3dde4219e7b30084fc8b7b852ab6",
   ],
 ]);
 

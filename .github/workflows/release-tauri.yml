@@ -382,8 +382,19 @@ jobs:
           TAG: ${{ needs.preflight.outputs.tag }}
           VERSION: ${{ needs.preflight.outputs.version }}
         run: |
+          PREV_TAG="$(git tag --list 'v*' --sort=-v:refname | grep -Fx -A 1 "$TAG" | tail -n 1 || true)"
+          if [ "$PREV_TAG" = "$TAG" ]; then
+            PREV_TAG=""
+          fi
+          NOTES_ARGS="--generate-notes"
+          if bun run scripts/extract-release-notes.ts "$VERSION" "$PREV_TAG" > release-notes.md; then
+            NOTES_ARGS="--notes-file release-notes.md"
+          fi
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" tauri-release-artifacts/* --clobber
+            if [ -s release-notes.md ]; then
+              gh release edit "$TAG" --notes-file release-notes.md
+            fi
           else
-            gh release create "$TAG" tauri-release-artifacts/* --target "$GITHUB_SHA" --title "Saint v$VERSION" --generate-notes --latest
+            gh release create "$TAG" tauri-release-artifacts/* --target "$GITHUB_SHA" --title "Saint v$VERSION" $NOTES_ARGS --latest
           fi

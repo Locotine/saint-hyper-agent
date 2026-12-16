@@ -64,7 +64,11 @@ import {
   SIDEBAR_ROW_HOVER_CLASS_NAME,
   SIDEBAR_ROW_IDLE_TEXT_CLASS_NAME,
 } from "~/sidebarRowStyles";
-import { remoteHostRows, remoteHostStatus } from "./settings/remoteHostsSettingsModel";
+import {
+  remoteHostRows,
+  remoteHostStatus,
+  resolveEffectiveRemoteHostStatus,
+} from "./settings/remoteHostsSettingsModel";
 import { ComposerPickerMenuPopup } from "./chat/ComposerPickerMenuPopup";
 import { GitLabAuthControl } from "./GitLabAuthControl";
 import { ProjectContextMenu, type ProjectContextMenuId } from "./ProjectContextMenu";
@@ -392,15 +396,17 @@ function RemoteHostGroup(props: {
 }) {
   const { host, hostKey, hostState, activeThreadParam, collapsed } = props;
   const hostId = sshHostId(hostKey);
-  const status = remoteHostSidebarStatus(hostState);
   const catalog = useRemoteHostCatalog(hostKey);
-  // Offline hosts keep their last known rows, dimmed; their chats open read-only.
-  const offline = status !== "connected" || catalog.status === "error";
-  // The desktop can still report a tunnel as connected after its stream went quiet.
-  const streamStale = useSyncExternalStore(
+  const streamStatus = useSyncExternalStore(hostStores.subscribe, () => hostStores.status(hostId));
+  const hydrated = useSyncExternalStore(
     hostStores.subscribe,
-    () => hostStores.status(hostId).status === "stale",
+    () => hostStores.peek(hostId)?.getState().threadsHydrated ?? false,
   );
+  const effective = resolveEffectiveRemoteHostStatus(hostState, streamStatus, hydrated);
+  const status: RemoteHostSidebarStatus =
+    effective.tone === "disconnected" ? "offline" : effective.tone;
+  // Offline hosts keep their last known rows, dimmed; their chats open read-only.
+  const offline = effective.offline || catalog.status === "error";
   const { busy: reconnecting, reconnect } = useReconnectHost({
     host,
     hostKey,
@@ -408,9 +414,8 @@ function RemoteHostGroup(props: {
     hostState,
   });
   const needsReconnect =
-    status !== "connecting" &&
-    (status === "offline" || status === "error" || catalog.status === "error" || streamStale);
-  const label = `${host} · ${remoteHostStatus(hostState)}`;
+    effective.tone !== "connecting" && (effective.needsReconnect || catalog.status === "error");
+  const label = `${host} · ${effective.statusLine}`;
   const hostCollapseKey = `host:${hostKey}`;
   const hostOpen = !collapsed.isCollapsed(hostCollapseKey);
 

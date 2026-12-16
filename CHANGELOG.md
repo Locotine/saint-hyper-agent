@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.5.9 — 2026-12-16
+
+**Full responsive pinch-to-zoom across all chat content (prose, headings, tables, code blocks, Mermaid diagrams, and composer) in mobile PWAs, unified Remote Host status between Sidebar and Settings, non-blocking remote host connections across app updates, quiet steer-message interrupts without model-interrupted error banners, and automated icon-decorated GitHub Release notes.**
+
+### Improved
+
+- **Automated icon-decorated GitHub Release notes (`scripts/extract-release-notes.ts`, `.github/workflows/release-tauri.yml`)**: extracts the matching version section from `CHANGELOG.md`, decorates section headings with category icons (`✨ Added`, `🚀 Improved`, `🐛 Fixed`, `🔒 Security`, `⚡ Performance`, `🔄 Changed`, `🗑️ Removed`), and appends the `🔗 **Full Changelog**` comparison link automatically on every release.
+- **Non-blocking Remote SSH connections across version updates (`apps/desktop-rust/src/remote_ssh.rs`)**: removed version-mismatch refusal gates in `decide_running_server` so updating Saint never blocks Remote SSH hosts or features; incompatible hosts automatically start a compatible server inside the client's isolated per-client home (`.saint-remote/clients/<client_id>`).
+
+### Fixed
+
+- **Responsive pinch-to-zoom inside mobile PWA chat (`apps/web/src/components/chat/chatTypography.ts`, `apps/web/src/components/chat/MessagesTimeline.tsx`, `apps/web/src/components/chat/AgentActivityDetailView.tsx`, `apps/web/src/components/MermaidDiagram.tsx`, `apps/web/src/lib/pwaSafeArea.ts`, `apps/web/src/index.css`)**: scaled inline chat transcript, user message, and footer typography by `usePwaZoomScale()` so prose, headings, tables, code blocks, Mermaid diagrams (both zoom-in and zoom-out), and the composer all reflow cleanly together; captured 2-finger pinch gestures at the `window` capture phase with `touch-action: pan-x pan-y`.
+- **Unified Remote Host status across Sidebar & Settings (`apps/web/src/components/settings/remoteHostsSettingsModel.ts`, `apps/web/src/components/settings/RemoteHostsSettingsPanel.tsx`, `apps/web/src/components/RemoteHostsSidebarSection.tsx`)**: introduced `resolveEffectiveRemoteHostStatus` combining SSH tunnel phase and live WebSocket `hostStores` stream health so Sidebar and Settings → Remote hosts always display identical status dots, badges, and error messages.
+- **Steer messages no longer surface false model-interrupted errors (`apps/server/src/orchestration/Layers/ProviderCommandReactor.ts`, `apps/web/src/workLog.ts`, `apps/web/src/components/chat/MessagesTimeline.logic.ts`)**: marked steer-triggered interrupts as user-initiated (`requestedBy: "user"`), suppressed `reportInterruptFailure` when preserving queued steer work, and prevented `Task interrupted` error cards or provider-error headers from appearing on steer-interrupted turns.
+
 ## 1.5.8 — 2026-12-15
 
 **Fixed mobile/PWA Browser Panel crashes on non-secure HTTP LAN connections, added inline `<iframe>` preview for remote/local HTML inside the PWA Browser Panel, and added Termius-style responsive pinch-to-zoom for mobile PWAs.**
