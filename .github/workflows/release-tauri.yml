@@ -387,7 +387,7 @@ jobs:
             PREV_TAG=""
           fi
           NOTES_ARGS="--generate-notes"
-          if bun run scripts/extract-release-notes.ts "$VERSION" "$PREV_TAG" > release-notes.md; then
+          if node scripts/extract-release-notes.ts "$VERSION" "$PREV_TAG" > release-notes.md; then
             NOTES_ARGS="--notes-file release-notes.md"
           fi
           if gh release view "$TAG" >/dev/null 2>&1; then
