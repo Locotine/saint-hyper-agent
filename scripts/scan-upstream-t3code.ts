@@ -25,6 +25,7 @@ const LOOKBACK_HOURS = Math.max(
   Math.min(24 * 30, Number.parseInt(process.env.LOOKBACK_HOURS ?? "26", 10) || 26),
 );
 const DRY_RUN = /^(?:1|true|yes)$/i.test(process.env.DRY_RUN ?? "");
+const INCLUDE_ALL_CATEGORIES = /^(?:1|true|yes)$/i.test(process.env.INCLUDE_ALL_CATEGORIES ?? "");
 const LABEL_NAME = "upstream-sync";
 const MAX_PR_FILE_LOOKUPS = 40;
 const MAX_BODY_CHARS = 60_000;
@@ -217,6 +218,11 @@ function mapSaintAreas(files: ReadonlyArray<string>, title: string): ReadonlyArr
   return [...areas];
 }
 
+const CORE_PATH_RE =
+  /^(?:apps\/server|apps\/desktop|packages\/contracts|packages\/shared|packages\/provider)/i;
+const UI_ONLY_SCOPE_RE =
+  /^(?:fix|feat|refactor|perf|chore)\((?:web|mobile|ui|i18n|css|docs|marketing)\)/i;
+
 function classifyItem(input: {
   readonly title: string;
   readonly body: string | null;
@@ -224,26 +230,29 @@ function classifyItem(input: {
   readonly labels: ReadonlyArray<string>;
 }): { readonly category: CategoryId; readonly priority: Priority } {
   const text = `${input.title}\n${input.labels.join(" ")}\n${input.files.join(" ")}\n${(input.body ?? "").slice(0, 500)}`;
-  const touchesCorePath = input.files.some((file) =>
-    /^(?:apps\/server|packages\/contracts|packages\/shared|apps\/desktop)/i.test(file),
-  );
+  const hasFileList = input.files.length > 0;
+  const touchesCorePath = input.files.some((file) => CORE_PATH_RE.test(file));
+  const isUiOnlyTitle = UI_ONLY_SCOPE_RE.test(input.title);
 
   if (SECURITY_RE.test(input.title) || input.labels.some((l) => /security/i.test(l))) {
     return { category: "security", priority: "high" };
   }
-  if (PERF_RE.test(input.title) || input.labels.some((l) => /perf/i.test(l))) {
-    return {
-      category: "performance",
-      priority: touchesCorePath || CORE_RE.test(input.title) ? "high" : "medium",
-    };
-  }
-  if (CORE_RE.test(input.title) || touchesCorePath) {
-    const isCoreBugOrOpt =
-      BUGFIX_RE.test(input.title) || PERF_RE.test(text) || SECURITY_RE.test(text);
+  // Core & architecture (including core performance/reliability improvements).
+  if (touchesCorePath || (!hasFileList && !isUiOnlyTitle && CORE_RE.test(input.title))) {
+    const isHighImpact =
+      BUGFIX_RE.test(input.title) ||
+      PERF_RE.test(text) ||
+      SECURITY_RE.test(text) ||
+      /\b(?:server|acp|codex|claude|provider|orchestrat|sqlite|migration|worktree|ssh|mcp|pty|reconnect|recovery)\b/i.test(
+        input.title,
+      );
     return {
       category: "core",
-      priority: isCoreBugOrOpt ? "high" : "medium",
+      priority: isHighImpact ? "high" : "medium",
     };
+  }
+  if (PERF_RE.test(input.title) || input.labels.some((l) => /perf/i.test(l))) {
+    return { category: "performance", priority: "medium" };
   }
   if (BUGFIX_RE.test(input.title) || input.labels.some((l) => /bug/i.test(l))) {
     return { category: "bugfix", priority: "medium" };
@@ -449,14 +458,18 @@ async function fetchUpstreamItems(
     });
   }
 
+  const filtered = INCLUDE_ALL_CATEGORIES
+    ? items
+    : items.filter((item) => item.category === "security" || item.category === "core");
+
   const priorityRank: Record<Priority, number> = { high: 0, medium: 1, low: 2 };
-  items.sort((a, b) => {
+  filtered.sort((a, b) => {
     const pDiff = priorityRank[a.priority] - priorityRank[b.priority];
     if (pDiff !== 0) return pDiff;
     return b.timestamp.localeCompare(a.timestamp);
   });
 
-  return items;
+  return filtered;
 }
 
 function priorityBadge(priority: Priority): string {
