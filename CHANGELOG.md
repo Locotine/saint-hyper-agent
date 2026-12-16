@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.5.10 — 2026-12-16
+
+**Fixed Explorer Back/Up navigation causing infinite WebSocket reconnect loops on client-scoped remote hosts, allowed downloading browsed files and ZIP folders outside the active project root while preserving multi-client isolation, and added a daily upstream Core & Security sync workflow.**
+
+### Added
+
+- **Daily upstream Core & Security sync workflow**: scheduled at 08:00 ICT (01:00 UTC) daily to scan merged Core & Security PRs and commits from the upstream repository and log deduplicated daily digest issues labeled `upstream-sync`.
+
+### Fixed
+
+- **Explorer Back/Up WebSocket reconnect loop (`apps/web/src/wsTransport.ts`, `apps/web/src/wsTransport.test.ts`)**: prevented failures on optional `projects.file-change:` and `projects.workspace-change:` watch streams (such as browsing into a parent folder outside the project root on a client-scoped remote host) from tearing down and reconnecting the entire host WebSocket in a 500ms loop.
+- **Downloading files and ZIP folders outside the project root (`apps/server/src/clientPathAccess.ts`, `apps/server/src/http.ts`, `apps/server/src/clientPathAccess.test.ts`)**: added `clientMayDownloadPathAsync` so downloading individual files or directory `.zip` archives browsed outside the active project root succeeds on client-scoped remote hosts while still blocking paths inside or enclosing another client's project or worktree.
+
 ## 1.5.9 — 2026-12-16
 
 **Full responsive pinch-to-zoom across all chat content (prose, headings, tables, code blocks, Mermaid diagrams, and composer) in mobile PWAs, unified Remote Host status between Sidebar and Settings, non-blocking remote host connections across app updates, quiet steer-message interrupts without model-interrupted error banners, and automated icon-decorated GitHub Release notes.**

@@ -12,6 +12,7 @@ import { CurrentClientScope } from "./clientScope.ts";
 import {
   CLIENT_PATH_FIELDS,
   clientMayCreatePreviewGrantAsync,
+  clientMayDownloadPathAsync,
   clientMayUsePath,
   clientMayUsePathAsync,
   clientRoots,
@@ -193,6 +194,25 @@ describe("clientPathAccess", () => {
     expect(
       await clientMayUsePathAsync(readModel, "alice-00000001", "/wt", "/home/shared/other.txt"),
     ).toBe(false);
+    expect(
+      await clientMayDownloadPathAsync(
+        readModel,
+        "alice-00000001",
+        "/wt",
+        "/projects/alice/sibling/notes.md",
+      ),
+    ).toBe(true);
+    expect(
+      await clientMayDownloadPathAsync(
+        readModel,
+        "alice-00000001",
+        "/wt",
+        "/projects/bob/app/secret.png",
+      ),
+    ).toBe(false);
+    expect(await clientMayDownloadPathAsync(readModel, "alice-00000001", "/wt", "/projects")).toBe(
+      false,
+    );
   });
 
   it("allows a fresh worktree nobody claimed, never another client's", () => {

@@ -2947,7 +2947,12 @@ export class WsTransport {
               return;
             }
           }
-          if (restart && Exit.isFailure(exit) && shouldReconnectAfterStreamFailure(exit.cause)) {
+          if (
+            restart &&
+            Exit.isFailure(exit) &&
+            !isProjectWatchStreamKey(key) &&
+            shouldReconnectAfterStreamFailure(exit.cause)
+          ) {
             window.setTimeout(
               () => {
                 if (

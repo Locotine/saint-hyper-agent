@@ -256,6 +256,47 @@ export async function isOwnedByAnotherClientAsync(
 }
 
 /**
+ * Whether `scope` may download a file or directory archive at `candidate`.
+ *
+ * Allows everything `clientMayUsePathAsync` permits, plus browsed paths outside
+ * the client's project roots as long as `candidate` is neither inside nor an
+ * ancestor of another client's project or worktree.
+ */
+export async function clientMayDownloadPathAsync(
+  readModel: Pick<OrchestrationReadModel, "projects" | "threads">,
+  scope: Exclude<ClientScope, null>,
+  worktreesDir: string,
+  candidate: string,
+  reserved: ReadonlyMap<string, string> = new Map(),
+): Promise<boolean> {
+  if (!nodePath.isAbsolute(candidate)) return false;
+  if (await clientMayUsePathAsync(readModel, scope, worktreesDir, candidate, reserved)) {
+    return true;
+  }
+  const canonicalCandidate = await canonicalizePathAsync(candidate);
+  for (const root of otherClientsRoots(readModel, scope)) {
+    const canonicalRoot = await canonicalizePathAsync(root);
+    if (
+      isPathWithin(canonicalRoot, canonicalCandidate) ||
+      isPathWithin(canonicalCandidate, canonicalRoot)
+    ) {
+      return false;
+    }
+  }
+  for (const [path, creator] of reserved) {
+    if (creator === scope) continue;
+    const canonicalReserved = await canonicalizePathAsync(path);
+    if (
+      isPathWithin(canonicalReserved, canonicalCandidate) ||
+      isPathWithin(canonicalCandidate, canonicalReserved)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
  * Whether `scope` may create a read-only local preview grant for `candidate`.
  *
  * Allows everything `clientMayUsePathAsync` permits, plus server temp dirs

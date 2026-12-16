@@ -1,6 +1,6 @@
 [package]
 name = "saint-desktop"
-version = "1.5.9"
+version = "1.5.10"
 description = "Saint Desktop Shell (Rust / Tauri v2)"
 authors = ["Locotine"]
 license = "GPL-3.0-only"

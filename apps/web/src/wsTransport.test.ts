@@ -1593,6 +1593,34 @@ describe("WsTransport", () => {
     }
   });
 
+  it("does not reconnect the socket when a workspace watch stream fails with access denied", async () => {
+    vi.useFakeTimers();
+    bindWindowTimersToCurrentGlobals();
+    try {
+      const { internals } = makeBareTransport();
+      const key = "projects.workspace-change:/Users/remote/Projects/parent\u0000\u00000";
+      const restart = vi.fn();
+      const reconnect = vi.mocked(internals.reconnect);
+      const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+
+      internals.startStream(
+        {},
+        key,
+        Stream.fail(new Error("That item does not belong to this computer.")),
+        () => undefined,
+        restart,
+      );
+      await Promise.resolve();
+      await vi.advanceTimersByTimeAsync(2_000);
+
+      expect(reconnect).not.toHaveBeenCalled();
+      expect(restart).not.toHaveBeenCalled();
+      warnSpy.mockRestore();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("retries resnapshot demands in place with bounded attempts", () => {
     const resnapshot = Cause.fail({
       code: "ORCHESTRATION_RESNAPSHOT_REQUIRED",

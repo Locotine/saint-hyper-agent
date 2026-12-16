@@ -88,6 +88,7 @@ import { resolveScratchWorkspacesRoot } from "./scratchWorkspaces.ts";
 import { ProjectFaviconResolver } from "./project/Services/ProjectFaviconResolver";
 import {
   clientMayCreatePreviewGrantAsync,
+  clientMayDownloadPathAsync,
   clientMayUsePathAsync,
   isOwnedByAnotherClientAsync,
 } from "./clientPathAccess";
@@ -1042,7 +1043,13 @@ export const workspaceDownloadEffectRouteLayer = HttpRouter.add(
         { status: 400, headers: corsHeaders },
       );
     }
-    const downloadDenied = yield* clientAccessDenied(url, corsHeaders, mayUsePath(cwd));
+    const downloadTargetPath = nodePath.resolve(cwd, relativePath);
+    const downloadDenied = yield* clientAccessDenied(
+      url,
+      corsHeaders,
+      ({ readModel, scope, worktreesDir }) =>
+        clientMayDownloadPathAsync(readModel, scope, worktreesDir, downloadTargetPath),
+    );
     if (downloadDenied) return downloadDenied;
     const workspaceFileSystem = yield* WorkspaceFileSystem;
     return yield* workspaceFileSystem.openFileForDownload({ cwd, relativePath }).pipe(
