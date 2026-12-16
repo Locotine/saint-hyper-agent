@@ -3108,6 +3108,12 @@ const makeWsRpcHandlersLayer = () =>
               Effect.andThen(
                 Effect.gen(function* () {
                   const scope = yield* CurrentClientScope;
+                  // Ensure the loopback dynamic GitLab shim is initialized before spawning any
+                  // terminal so even terminals opened prior to signing in auto-reload renewed
+                  // GitLab tokens live without restarting.
+                  yield* Effect.promise(() =>
+                    defaultGitLabLoginSessionStore.ensureShimReady().catch(() => null),
+                  );
                   const gitLabEnv = getActiveGitLabLoginEnv(scope);
                   const shimEnv = getActiveGitLabShimEnv(
                     scope,
@@ -3166,6 +3172,12 @@ const makeWsRpcHandlersLayer = () =>
               Effect.andThen(
                 Effect.gen(function* () {
                   const scope = yield* CurrentClientScope;
+                  // Ensure the loopback dynamic GitLab shim is initialized before spawning any
+                  // terminal so even terminals opened prior to signing in auto-reload renewed
+                  // GitLab tokens live without restarting.
+                  yield* Effect.promise(() =>
+                    defaultGitLabLoginSessionStore.ensureShimReady().catch(() => null),
+                  );
                   const gitLabEnv = getActiveGitLabLoginEnv(scope);
                   const shimEnv = getActiveGitLabShimEnv(
                     scope,

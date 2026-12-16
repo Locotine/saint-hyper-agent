@@ -27,11 +27,13 @@ const MAX_RAW_OUTPUT_CHARS = 4096;
 export const SAINT_GITLAB_SHIM_URL_ENV = "SAINT_GITLAB_SHIM_URL";
 export const SAINT_GITLAB_SHIM_TOKEN_ENV = "SAINT_GITLAB_SHIM_TOKEN";
 export const SAINT_GITLAB_SHIM_SCOPE_ENV = "SAINT_GITLAB_SHIM_SCOPE";
+export const SAINT_GITLAB_SHIM_BIN_DIR_ENV = "SAINT_GITLAB_SHIM_BIN_DIR";
 
 export const SAINT_GITLAB_SHIM_ENV_KEYS = [
   SAINT_GITLAB_SHIM_URL_ENV,
   SAINT_GITLAB_SHIM_TOKEN_ENV,
   SAINT_GITLAB_SHIM_SCOPE_ENV,
+  SAINT_GITLAB_SHIM_BIN_DIR_ENV,
 ] as const;
 
 const IGNORED_SHELL_ENV_KEYS = new Set([
@@ -170,6 +172,7 @@ interface ActiveLoginProcess {
 interface ScopeSessionState {
   envDelta: Record<string, string>;
   knownKeys: Set<string>;
+  envVersion: number;
   expired: boolean;
   expiresAt: string | null;
   gitlabUrl: string | null;
@@ -398,11 +401,13 @@ export class GitLabLoginSessionStore {
     readonly scope: ClientScope;
     readonly env: Readonly<Record<string, string>>;
     readonly knownKeys: ReadonlyArray<string>;
+    readonly version: number;
   } | null {
     let matched: {
       readonly scope: ClientScope;
       readonly env: Readonly<Record<string, string>>;
       readonly knownKeys: ReadonlyArray<string>;
+      readonly version: number;
     } | null = null;
     for (const [key, state] of this.scopes.entries()) {
       const scope: ClientScope = key === "__local__" ? null : key;
@@ -413,9 +418,29 @@ export class GitLabLoginSessionStore {
       if (matched !== null) {
         return null;
       }
-      matched = { scope, env, knownKeys: [...state.knownKeys] };
+      matched = { scope, env, knownKeys: [...state.knownKeys], version: state.envVersion };
     }
     return matched;
+  }
+
+  private resolveShimPayload(rawScope: string | undefined): {
+    readonly env: Readonly<Record<string, string>>;
+    readonly unsetKeys: ReadonlyArray<string>;
+    readonly version: number;
+  } {
+    if (rawScope && rawScope.trim().length > 0) {
+      const scope: ClientScope = rawScope === "__local__" ? null : rawScope;
+      const env = this.getEnv(scope);
+      const state = this.scopes.get(scopeKey(scope));
+      const unsetKeys = state ? [...state.knownKeys].filter((k) => !Object.hasOwn(env, k)) : [];
+      return { env, unsetKeys, version: state?.envVersion ?? 0 };
+    }
+    const sole = this.resolveSoleActiveScope();
+    if (sole) {
+      const unsetKeys = sole.knownKeys.filter((k) => !Object.hasOwn(sole.env, k));
+      return { env: sole.env, unsetKeys, version: sole.version };
+    }
+    return { env: {}, unsetKeys: [], version: 0 };
   }
 
   /**
@@ -429,6 +454,9 @@ export class GitLabLoginSessionStore {
     const hadSession = Object.keys(state.envDelta).length > 0;
     const changed = hadSession || !state.expired || state.statusText !== reason;
     state.envDelta = {};
+    if (hadSession) {
+      state.envVersion += 1;
+    }
     state.expiresAt = null;
     state.expired = true;
     state.statusText = reason;
@@ -470,6 +498,7 @@ export class GitLabLoginSessionStore {
       const runnerPath = path.join(binDir, "git-shim.mjs");
       const gitWrapperPath = path.join(binDir, "git");
       const cliWrapperPath = path.join(binDir, "gitlab-login");
+      const glabWrapperPath = path.join(binDir, "glab");
       await writeFile(runnerPath, buildDynamicShimRunnerSource(binDir), { mode: 0o600 });
       await writeFile(
         gitWrapperPath,
@@ -483,11 +512,23 @@ export class GitLabLoginSessionStore {
         { mode: 0o700 },
       );
       await chmod(cliWrapperPath, 0o700);
+      await writeFile(
+        glabWrapperPath,
+        `#!/bin/sh\nexec ${shellQuote(process.execPath)} ${shellQuote(runnerPath)} glab "$@"\n`,
+        { mode: 0o700 },
+      );
+      await chmod(glabWrapperPath, 0o700);
 
       const server = http.createServer((req, res) => {
         const auth = req.headers.authorization ?? "";
         const expected = `Bearer ${token}`;
-        if (req.method !== "GET" || req.url !== "/env" || !safeTokenEquals(auth, expected)) {
+        const parsedUrl = new URL(req.url ?? "/", "http://127.0.0.1");
+        const pathname = parsedUrl.pathname;
+        if (
+          req.method !== "GET" ||
+          (pathname !== "/env" && pathname !== "/shell-env") ||
+          !safeTokenEquals(auth, expected)
+        ) {
           res.writeHead(403, { "Content-Type": "application/json" });
           res.end('{"error":"forbidden"}');
           return;
@@ -495,21 +536,34 @@ export class GitLabLoginSessionStore {
 
         const scopeHeader = req.headers["x-saint-client-scope"];
         const rawScope = Array.isArray(scopeHeader) ? scopeHeader[0] : scopeHeader;
-        let payload: { env: Readonly<Record<string, string>>; unsetKeys: ReadonlyArray<string> };
-        if (rawScope && rawScope.trim().length > 0) {
-          const scope: ClientScope = rawScope === "__local__" ? null : rawScope;
-          const env = this.getEnv(scope);
-          const state = this.scopes.get(scopeKey(scope));
-          const unsetKeys = state ? [...state.knownKeys].filter((k) => !Object.hasOwn(env, k)) : [];
-          payload = { env, unsetKeys };
-        } else {
-          const sole = this.resolveSoleActiveScope();
-          if (sole) {
-            const unsetKeys = sole.knownKeys.filter((k) => !Object.hasOwn(sole.env, k));
-            payload = { env: sole.env, unsetKeys };
-          } else {
-            payload = { env: {}, unsetKeys: [] };
+        const payload = this.resolveShimPayload(rawScope);
+
+        if (pathname === "/shell-env") {
+          const sinceRaw = parsedUrl.searchParams.get("since");
+          const sinceVersion = sinceRaw !== null ? Number.parseInt(sinceRaw, 10) : Number.NaN;
+          if (Number.isFinite(sinceVersion) && sinceVersion === payload.version) {
+            res.writeHead(204, { "Cache-Control": "no-store" });
+            res.end();
+            return;
           }
+          const lines: string[] = [];
+          for (const key of payload.unsetKeys) {
+            if (/^[A-Za-z_][A-Za-z0-9_]*$/u.test(key)) {
+              lines.push(`unset ${key}`);
+            }
+          }
+          for (const [key, value] of Object.entries(payload.env)) {
+            if (/^[A-Za-z_][A-Za-z0-9_]*$/u.test(key)) {
+              lines.push(`export ${key}=${shellQuote(value)}`);
+            }
+          }
+          lines.push(`_SAINT_GITLAB_ENV_VER=${payload.version}`);
+          res.writeHead(200, {
+            "Content-Type": "text/plain; charset=utf-8",
+            "Cache-Control": "no-store",
+          });
+          res.end(`${lines.join("\n")}\n`);
+          return;
         }
 
         res.writeHead(200, {
@@ -570,6 +624,7 @@ export class GitLabLoginSessionStore {
       [SAINT_GITLAB_SHIM_URL_ENV]: runtime.url,
       [SAINT_GITLAB_SHIM_TOKEN_ENV]: runtime.token,
       [SAINT_GITLAB_SHIM_SCOPE_ENV]: scope ?? "",
+      [SAINT_GITLAB_SHIM_BIN_DIR_ENV]: runtime.binDir,
     };
   }
 
@@ -823,6 +878,7 @@ export class GitLabLoginSessionStore {
   ): Promise<void> {
     // Atomic swap: replace envDelta in memory without touching running remote sessions.
     state.envDelta = delta;
+    state.envVersion += 1;
     for (const key of Object.keys(delta)) {
       state.knownKeys.add(key);
     }
@@ -937,6 +993,9 @@ export class GitLabLoginSessionStore {
   ): void {
     const hadSession = Object.keys(state.envDelta).length > 0;
     state.envDelta = {};
+    if (hadSession) {
+      state.envVersion += 1;
+    }
     state.expired = false;
     state.expiresAt = null;
     state.statusText = statusText;
@@ -970,6 +1029,7 @@ export class GitLabLoginSessionStore {
       state = {
         envDelta: {},
         knownKeys: new Set<string>(),
+        envVersion: 0,
         expired: false,
         expiresAt: null,
         gitlabUrl: null,

@@ -261,11 +261,43 @@ describe("GitLabLoginSessionService", () => {
       `API_TOKEN=${reloginToken}|PATH=user`,
     );
 
+    // 5b) /shell-env serves versioned shell exports for interactive terminals and 204 when unchanged.
+    const shimUrl = runningSessionEnv.SAINT_GITLAB_SHIM_URL!;
+    const shimToken = runningSessionEnv.SAINT_GITLAB_SHIM_TOKEN!;
+    const shellEnvUrl = shimUrl.replace(/\/env$/, "/shell-env");
+    expect(runningSessionEnv.SAINT_GITLAB_SHIM_BIN_DIR).toBeDefined();
+    const firstShellRes = await fetch(`${shellEnvUrl}?since=0`, {
+      headers: {
+        Authorization: `Bearer ${shimToken}`,
+        "X-Saint-Client-Scope": "alice-00000001",
+      },
+    });
+    expect(firstShellRes.status).toBe(200);
+    const firstShellBody = await firstShellRes.text();
+    expect(firstShellBody).toContain(`export GITLAB_EPHEMERAL_TOKEN='${reloginToken}'`);
+    const verMatch = firstShellBody.match(/_SAINT_GITLAB_ENV_VER=(\d+)/);
+    expect(verMatch?.[1]).toBeDefined();
+    const cachedRes = await fetch(`${shellEnvUrl}?since=${verMatch![1]}`, {
+      headers: {
+        Authorization: `Bearer ${shimToken}`,
+        "X-Saint-Client-Scope": "alice-00000001",
+      },
+    });
+    expect(cachedRes.status).toBe(204);
+
     // 6) Logout revokes the latest token and immediately strips token from the running session.
     await store.logout("alice-00000001");
     expect((await runGitInRunningSession(["pull"])).stdout.trim()).toBe(
       "TOKEN=<empty>|AUTHOR=<empty>|ARGS=pull",
     );
+    const afterLogoutShellRes = await fetch(`${shellEnvUrl}?since=${verMatch![1]}`, {
+      headers: {
+        Authorization: `Bearer ${shimToken}`,
+        "X-Saint-Client-Scope": "alice-00000001",
+      },
+    });
+    expect(afterLogoutShellRes.status).toBe(200);
+    expect(await afterLogoutShellRes.text()).toContain("unset GITLAB_EPHEMERAL_TOKEN");
     expect(readFileSync(logoutLogFile, "utf8").trim()).toBe(reloginToken);
   });
 });

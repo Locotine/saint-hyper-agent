@@ -2,7 +2,7 @@
 
 ## 1.5.10 — 2026-12-16
 
-**Fixed Explorer Back/Up navigation causing infinite WebSocket reconnect loops on client-scoped remote hosts, allowed downloading browsed files and ZIP folders outside the active project root while preserving multi-client isolation, and added a daily upstream Core & Security sync workflow.**
+**Fixed Explorer Back/Up navigation causing infinite WebSocket reconnect loops on client-scoped remote hosts, allowed downloading browsed files and ZIP folders outside the active project root while preserving multi-client isolation, added automatic live GitLab token reload for running terminals after re-login, and added a daily upstream Core & Security sync workflow.**
 
 ### Added
 
@@ -10,6 +10,7 @@
 
 ### Fixed
 
+- **Live GitLab token auto-reload in running terminals (`apps/server/src/git/GitLabLoginSessionService.ts`, `apps/server/src/terminal/managedTerminalWrappers.ts`, `apps/server/src/wsRpc.ts`)**: initialized the loopback GitLab shim on `terminalOpen`/`terminalRestart` so terminals opened prior to signing in still receive live updates, added a `glab` wrapper and versioned `/shell-env` endpoint (`204` when unchanged, `export`/`unset` on renewal or expiry), and added `zsh` `precmd`/`preexec` hooks to keep the shim at the front of `PATH` and refresh shell environment variables automatically without restarting open terminals.
 - **Explorer Back/Up WebSocket reconnect loop (`apps/web/src/wsTransport.ts`, `apps/web/src/wsTransport.test.ts`)**: prevented failures on optional `projects.file-change:` and `projects.workspace-change:` watch streams (such as browsing into a parent folder outside the project root on a client-scoped remote host) from tearing down and reconnecting the entire host WebSocket in a 500ms loop.
 - **Downloading files and ZIP folders outside the project root (`apps/server/src/clientPathAccess.ts`, `apps/server/src/http.ts`, `apps/server/src/clientPathAccess.test.ts`)**: added `clientMayDownloadPathAsync` so downloading individual files or directory `.zip` archives browsed outside the active project root succeeds on client-scoped remote hosts while still blocking paths inside or enclosing another client's project or worktree.
 

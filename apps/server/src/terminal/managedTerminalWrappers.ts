@@ -416,9 +416,41 @@ if [ -n "\${SAINT_MANAGED_BIN_DIR:-}" ] && [ -d "\${SAINT_MANAGED_BIN_DIR}" ]; t
       *:\${SAINT_MANAGED_BIN_DIR}:*) ;;
       *) PATH="\${SAINT_MANAGED_BIN_DIR}:$PATH" ;;
     esac
+    if [ -n "\${SAINT_GITLAB_SHIM_BIN_DIR:-}" ] && [ -d "\${SAINT_GITLAB_SHIM_BIN_DIR}" ]; then
+      case ":$PATH:" in
+        ":\${SAINT_GITLAB_SHIM_BIN_DIR}:"*) ;;
+        *) PATH="\${SAINT_GITLAB_SHIM_BIN_DIR}:$PATH" ;;
+      esac
+    fi
   }
   {
     precmd_functions=(\${precmd_functions:#_saint_ensure_managed_bin} _saint_ensure_managed_bin)
+  } 2>/dev/null || true
+fi
+if [ -n "\${SAINT_GITLAB_SHIM_BIN_DIR:-}" ] && [ -d "\${SAINT_GITLAB_SHIM_BIN_DIR}" ]; then
+  case ":$PATH:" in
+    ":\${SAINT_GITLAB_SHIM_BIN_DIR}:"*) ;;
+    *) export PATH="\${SAINT_GITLAB_SHIM_BIN_DIR}:$PATH" ;;
+  esac
+fi
+if [ -n "\${SAINT_GITLAB_SHIM_URL:-}" ] && [ -n "\${SAINT_GITLAB_SHIM_TOKEN:-}" ]; then
+  typeset -ga precmd_functions 2>/dev/null || true
+  typeset -ga preexec_functions 2>/dev/null || true
+  _saint_sync_gitlab_env() {
+    [ -n "\${SAINT_GITLAB_SHIM_URL:-}" ] && [ -n "\${SAINT_GITLAB_SHIM_TOKEN:-}" ] || return 0
+    local _saint_gl_endpoint="\${SAINT_GITLAB_SHIM_URL%/env}/shell-env?since=\${_SAINT_GITLAB_ENV_VER:-0}"
+    local _saint_gl_out=""
+    if command -v curl >/dev/null 2>&1; then
+      _saint_gl_out="$(curl -fsS --max-time 0.3 -H "Authorization: Bearer \${SAINT_GITLAB_SHIM_TOKEN}" -H "X-Saint-Client-Scope: \${SAINT_GITLAB_SHIM_SCOPE:-}" "$_saint_gl_endpoint" 2>/dev/null || true)"
+    fi
+    if [ -n "$_saint_gl_out" ]; then
+      eval "$_saint_gl_out" 2>/dev/null || true
+    fi
+  }
+  _saint_sync_gitlab_env
+  {
+    precmd_functions=(\${precmd_functions:#_saint_sync_gitlab_env} _saint_sync_gitlab_env)
+    preexec_functions=(\${preexec_functions:#_saint_sync_gitlab_env} _saint_sync_gitlab_env)
   } 2>/dev/null || true
 fi
 `;
