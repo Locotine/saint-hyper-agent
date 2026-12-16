@@ -677,11 +677,15 @@ export function RemoteHostListRow(props: {
 }) {
   const { row, testing, testResult, pendingAction } = props;
   const hostId = row.state?.hostKey ? sshHostId(row.state.hostKey) : null;
-  const streamStatus = useSyncExternalStore(hostStores.subscribe, () =>
-    hostId ? hostStores.status(hostId) : null,
+  const streamStatus = useSyncExternalStore(
+    hostStores.subscribe,
+    () => (hostId ? hostStores.status(hostId) : null),
+    () => null,
   );
-  const hydrated = useSyncExternalStore(hostStores.subscribe, () =>
-    hostId ? (hostStores.peek(hostId)?.getState().threadsHydrated ?? false) : false,
+  const hydrated = useSyncExternalStore(
+    hostStores.subscribe,
+    () => (hostId ? (hostStores.peek(hostId)?.getState().threadsHydrated ?? false) : false),
+    () => false,
   );
   const effective = resolveEffectiveRemoteHostStatus(row.state, streamStatus, hydrated);
   const phase = row.state?.phase ?? null;

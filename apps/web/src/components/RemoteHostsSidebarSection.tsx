@@ -397,10 +397,15 @@ function RemoteHostGroup(props: {
   const { host, hostKey, hostState, activeThreadParam, collapsed } = props;
   const hostId = sshHostId(hostKey);
   const catalog = useRemoteHostCatalog(hostKey);
-  const streamStatus = useSyncExternalStore(hostStores.subscribe, () => hostStores.status(hostId));
+  const streamStatus = useSyncExternalStore(
+    hostStores.subscribe,
+    () => hostStores.status(hostId),
+    () => null,
+  );
   const hydrated = useSyncExternalStore(
     hostStores.subscribe,
     () => hostStores.peek(hostId)?.getState().threadsHydrated ?? false,
+    () => false,
   );
   const effective = resolveEffectiveRemoteHostStatus(hostState, streamStatus, hydrated);
   const status: RemoteHostSidebarStatus =
