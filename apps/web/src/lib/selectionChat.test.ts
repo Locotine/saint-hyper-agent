@@ -9,8 +9,11 @@ import { createSidechatThread } from "./sidechatCreation";
 import { addSelectionToSide, startSelectionChat } from "./selectionChat";
 
 const status = vi.fn();
+const listBranches = vi.fn();
 const openPane = vi.fn();
-vi.mock("../nativeApi", () => ({ ensureLocalNativeApi: () => ({ git: { status } }) }));
+vi.mock("../nativeApi", () => ({
+  ensureLocalNativeApi: () => ({ git: { status, listBranches } }),
+}));
 vi.mock("./sidechatCreation", () => ({ createSidechatThread: vi.fn() }));
 vi.mock("../rightDockStore", () => ({ useRightDockStore: { getState: () => ({ openPane }) } }));
 
@@ -36,7 +39,7 @@ function input() {
 beforeEach(() => {
   vi.clearAllMocks();
   useComposerDraftStore.setState({ draftsByThreadId: {} });
-  useProjectEnvironmentStore.setState({ envModeByProjectId: {} });
+  useProjectEnvironmentStore.setState(useProjectEnvironmentStore.getInitialState(), true);
 });
 
 describe("startSelectionChat", () => {
@@ -95,6 +98,20 @@ describe("startSelectionChat", () => {
     expect(
       useProjectEnvironmentStore.getState().envModeByProjectId[scopeLocalProject(projectId)],
     ).toBe("worktree");
+  });
+
+  it("starts a fresh worktree from the project's remembered base branch", async () => {
+    status.mockResolvedValue({ branch: "feature/current" });
+    listBranches.mockResolvedValue({ branches: [{ name: "feature/current" }, { name: "main" }] });
+    useProjectEnvironmentStore
+      .getState()
+      .setProjectWorktreeBaseBranch(scopeLocalProject(projectId), "main");
+    const options = { ...input(), envMode: "worktree" as const };
+    await startSelectionChat(options);
+    expect(options.createThread).toHaveBeenCalledWith(
+      projectId,
+      expect.objectContaining({ envMode: "worktree", branch: "main" }),
+    );
   });
 
   it("does not create a local fallback when the worktree has no base branch", async () => {

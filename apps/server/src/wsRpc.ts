@@ -2942,8 +2942,13 @@ const makeWsRpcHandlersLayer = () =>
           bufferLiveUiStream(
             Stream.callback<GitWorktreeSetupProgressEvent, WsRpcError>((queue) => {
               const progressId = input.progressId ?? null;
+              // The network fetch runs before the repository mutation guard is taken.
+              const refreshBase = input.startFromUpstream
+                ? git.refreshWorktreeBase(input)
+                : Effect.void;
               return refuseMultiFolderProjectWorktree(input.cwd)
                 .pipe(
+                  Effect.andThen(refreshBase),
                   Effect.andThen(
                     refreshGitStatusAfter(
                       input.cwd,

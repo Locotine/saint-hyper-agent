@@ -121,6 +121,7 @@ type ChatTurnExecutionInput = Pick<
   | "setStoreThreadWorkspace"
   | "clearLocalDispatchWorktreeSetup"
   | "createWorktreeMutation"
+  | "settings"
   | "beginLocalDispatch"
   | "isLocalDraftThread"
   | "threadNotes"
@@ -177,6 +178,7 @@ export function useChatTurnExecution({
   setStoreThreadWorkspace,
   clearLocalDispatchWorktreeSetup,
   createWorktreeMutation,
+  settings: { fetchBeforeCreatingWorktree },
   beginLocalDispatch,
   isLocalDraftThread,
   threadNotes,
@@ -471,6 +473,7 @@ export function useChatTurnExecution({
                 ref: baseBranchForWorktree,
                 newBranch: buildTemporaryWorktreeBranchName(),
                 progressId: worktreeProgressId,
+                startFromUpstream: fetchBeforeCreatingWorktree,
                 ...(worktreeCopiesLocalChanges ? { copyChangesFrom: targetProjectCwdForSend } : {}),
               }),
             resolution: worktreeSetupResolution,
@@ -1021,6 +1024,7 @@ export function useChatTurnExecution({
       setStoreThreadWorkspace,
       clearLocalDispatchWorktreeSetup,
       createWorktreeMutation,
+      fetchBeforeCreatingWorktree,
       beginLocalDispatch,
       isLocalDraftThread,
       threadNotes,

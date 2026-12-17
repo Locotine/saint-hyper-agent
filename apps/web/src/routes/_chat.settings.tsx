@@ -496,6 +496,9 @@ function SettingsRouteView() {
       ? ["Move sent messages to top"]
       : []),
     ...(settings.showOpenThreadTabs !== defaults.showOpenThreadTabs ? ["Thread tabs"] : []),
+    ...(settings.fetchBeforeCreatingWorktree !== defaults.fetchBeforeCreatingWorktree
+      ? ["Fetch before creating worktrees"]
+      : []),
     ...(settings.archiveDeletesOrphanedWorktree !== defaults.archiveDeletesOrphanedWorktree
       ? ["Delete worktree on archive"]
       : []),
@@ -875,6 +878,15 @@ function SettingsRouteView() {
             </SettingsSelectControl>
           }
         />
+
+        {renderBooleanSettingRow({
+          settingKey: "fetchBeforeCreatingWorktree",
+          title: "Fetch before creating worktrees",
+          description:
+            "Start new worktrees from the latest remote commit of their base branch. Your local branch doesn't move. When off, they start from the local branch as it is.",
+          resetLabel: "fetch before creating worktrees",
+          ariaLabel: "Fetch before creating worktrees",
+        })}
 
         {renderBooleanSettingRow({
           settingKey: "archiveDeletesOrphanedWorktree",

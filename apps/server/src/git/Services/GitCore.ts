@@ -390,6 +390,15 @@ export interface GitCoreShape {
   ) => Effect.Effect<GitCreateDetachedWorktreeResult, GitCommandError>;
 
   /**
+   * Best effort: fetch the remote branch a new worktree's base follows. Short deadline,
+   * never fails; offline or unauthenticated repositories keep their cached remote refs.
+   */
+  readonly refreshWorktreeBase: (input: {
+    readonly cwd: string;
+    readonly ref: string;
+  }) => Effect.Effect<void>;
+
+  /**
    * Materialize a GitHub pull request head as a local branch without switching checkout.
    */
   readonly fetchPullRequestBranch: (

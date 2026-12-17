@@ -220,6 +220,7 @@ export function useChatTurnSubmission({
     setStoreThreadWorkspace,
     clearLocalDispatchWorktreeSetup,
     createWorktreeMutation,
+    settings,
     beginLocalDispatch,
     isLocalDraftThread,
     threadNotes,

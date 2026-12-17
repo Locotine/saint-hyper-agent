@@ -1107,6 +1107,7 @@ export function gitCreateDetachedWorktreeMutationOptions(input: {
       copyChangesFrom,
       newBranch,
       progressId,
+      startFromUpstream,
     }: {
       cwd: string;
       ref: string;
@@ -1114,6 +1115,7 @@ export function gitCreateDetachedWorktreeMutationOptions(input: {
       copyChangesFrom?: string;
       newBranch?: string;
       progressId?: string;
+      startFromUpstream?: boolean;
     }) => {
       const api = gitApiFor(input.hostId ?? LOCAL_HOST_ID);
       if (!cwd) throw new Error("Git worktree creation is unavailable.");
@@ -1124,6 +1126,7 @@ export function gitCreateDetachedWorktreeMutationOptions(input: {
         ...(copyChangesFrom ? { copyChangesFrom } : {}),
         ...(newBranch ? { newBranch } : {}),
         ...(progressId ? { progressId } : {}),
+        ...(startFromUpstream ? { startFromUpstream } : {}),
       });
     },
     mutationKey: ["git", "mutation", "create-detached-worktree"] as const,

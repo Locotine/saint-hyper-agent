@@ -286,6 +286,9 @@ export const GitCreateDetachedWorktreeInput = Schema.Struct({
   // Caller-chosen correlation id echoed on every setup progress event, so
   // concurrent creations can be told apart by progress subscribers.
   progressId: Schema.optional(TrimmedNonEmptyStringSchema),
+  // Fetch the base branch first and start from its upstream when the local
+  // branch is only behind it. The local branch itself never moves.
+  startFromUpstream: Schema.optional(Schema.Boolean),
 });
 export type GitCreateDetachedWorktreeInput = typeof GitCreateDetachedWorktreeInput.Type;
 

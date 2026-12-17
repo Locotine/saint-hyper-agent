@@ -2,6 +2,7 @@ import { scopeThread, scopeProject } from "@saint/shared/hostId";
 import { useHostHandle } from "~/hosts/hostScope";
 import { useStore } from "../../store";
 import {
+  type GitBranch,
   type NativeApi,
   type OrchestrationShellSnapshot,
   type ProjectId,
@@ -22,6 +23,7 @@ import {
 import { useProjectEnvironmentStore } from "../../projectEnvironmentStore";
 import type { Project, Thread } from "../../types";
 import { useWorkspacePathsStore } from "../../workspacePathsStore";
+import { resolveDefaultWorktreeBaseBranch } from "../BranchToolbar.logic";
 import { type ComposerPromptEditorHandle } from "../ComposerPromptEditor";
 const LOCAL_PROJECT_DRAFT_CONTEXT = {
   envMode: "local",
@@ -66,6 +68,7 @@ interface ChatWorkspaceSelectionInput {
   activeThread: Thread | undefined;
   activeProject: Project | undefined;
   activeRootBranch: string | null;
+  gitBranches: ReadonlyArray<GitBranch> | undefined;
   isServerThread: boolean;
   isLocalDraftThread: boolean;
   isHomeChatContainer: boolean;
@@ -81,6 +84,7 @@ export function useChatWorkspaceSelection({
   activeThread,
   activeProject,
   activeRootBranch,
+  gitBranches,
   isServerThread,
   isLocalDraftThread,
   isHomeChatContainer,
@@ -107,15 +111,28 @@ export function useChatWorkspaceSelection({
           .getState()
           .setProjectEnvMode(scopeProject(chatHost.hostId, activeProject.id), mode);
       }
-      const nextBranch =
-        mode === "worktree"
-          ? (activeThread?.branch ?? draftThread?.branch ?? activeRootBranch ?? null)
+      const rememberedBranch = activeProject
+        ? useProjectEnvironmentStore.getState().worktreeBaseBranchByProjectId[
+            scopeProject(chatHost.hostId, activeProject.id)
+          ]
+        : undefined;
+      // Leave the base unset until the picker or first send can validate the remembered ref.
+      const awaitingWorktreeBase =
+        mode === "worktree" && rememberedBranch !== undefined && gitBranches === undefined;
+      const nextBranch = awaitingWorktreeBase
+        ? null
+        : mode === "worktree"
+          ? resolveDefaultWorktreeBaseBranch({
+              rememberedBranch,
+              branches: gitBranches,
+              fallbackBranch: activeThread?.branch ?? draftThread?.branch ?? activeRootBranch,
+            })
           : (activeThread?.branch ?? draftThread?.branch ?? null);
       if (isLocalDraftThread) {
         setDraftThreadContext(scopeThread(chatHost.hostId, threadId), {
           envMode: mode,
           ...(mode === "local" ? { worktreePath: null } : {}),
-          ...(nextBranch ? { branch: nextBranch } : {}),
+          ...(nextBranch || awaitingWorktreeBase ? { branch: nextBranch } : {}),
         });
       }
       if (isServerThread && activeThread && !hasNativeUserMessages && !activeThread.session) {
@@ -126,7 +143,7 @@ export function useChatWorkspaceSelection({
             commandId: newCommandId(),
             threadId,
             envMode: mode,
-            ...(nextBranch ? { branch: nextBranch } : {}),
+            ...(nextBranch || awaitingWorktreeBase ? { branch: nextBranch } : {}),
             ...(mode === "local" ? { worktreePath: null } : {}),
           });
         }
@@ -139,6 +156,7 @@ export function useChatWorkspaceSelection({
       activeThread,
       activeRootBranch,
       draftThread?.branch,
+      gitBranches,
       hasNativeUserMessages,
       isLocalDraftThread,
       isServerThread,
