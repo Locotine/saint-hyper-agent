@@ -249,8 +249,9 @@ impl DesktopSharedState {
         let appsnap = Arc::new(AppSnapHost::new(paths.clone()));
         let remote_ssh = Arc::new(RemoteSshManager::new(paths.clone()));
         remote_ssh.start_monitor();
-        // Hosts connected when the app last ran come back; their rows show any failure.
-        remote_ssh.auto_connect_saved_hosts();
+        // Note: `remote_ssh.auto_connect_saved_hosts()` is kicked off in `lib.rs` right after
+        // the `desktop:remote-ssh-state` event subscriber is attached so startup phase transitions
+        // and passphrase prompts are never missed by the webview.
         let pty_host = Arc::new(PtyHostManager::new());
         let fast_tools_host = Arc::new(FastToolsHostManager::start());
         let updater = Arc::new(UpdaterCoordinator::new());

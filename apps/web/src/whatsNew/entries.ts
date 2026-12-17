@@ -22,6 +22,18 @@ import type { WhatsNewEntry } from "./logic";
 
 export const WHATS_NEW_ENTRIES: readonly WhatsNewEntry[] = [
   {
+    version: "1.5.12",
+    date: "Dec 17",
+    features: [
+      {
+        id: "remote-ssh-post-update-autoconnect-fix",
+        title: "Reliable Remote SSH reconnect after app updates",
+        description:
+          "Fixes remote SSH hosts getting stuck in the yellow Connecting state when restarting after an update, by cleaning up orphaned ControlMaster sockets, retrying transient startup failures automatically, and attaching state listeners before auto-connect begins.",
+      },
+    ],
+  },
+  {
     version: "1.5.11",
     date: "Dec 17",
     features: [

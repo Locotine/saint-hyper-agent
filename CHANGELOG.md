@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.5.12 — 2026-12-17
+
+**Fixed remote SSH hosts getting stuck in the yellow "Connecting…" state after an app update and restart, eliminating the need to manually cancel and reconnect.**
+
+### Fixed
+
+- **Remote SSH auto-connect hang after app update & restart (`apps/desktop-rust/src/remote_ssh.rs`, `apps/desktop-rust/src/state.rs`, `apps/desktop-rust/src/lib.rs`)**: cleaned up orphaned dead `ControlMaster` sockets on `SshProcess` drop and cancelled in-flight connect generations in `kill_all_tunnels()`, waited for a detached master to stop answering `-O exit` before binding a new shared socket in `ensure_control_master()`, enabled clean connection reset + automatic transient retry + incompatible server upgrade on startup `AutoConnect`, and started `auto_connect_saved_hosts()` only after the `desktop:remote-ssh-state` event subscriber is attached so initial phase transitions and passphrase prompts are never dropped.
+
 ## 1.5.11 — 2026-12-17
 
 **Fullscreen Mermaid diagram viewer, Projects header "Mark all as read", External MCP `saint_send_message`, remembered worktree base branches with upstream refresh, opt-in background compaction for Codex & Claude Code, unified high-performance Node/Bun SQLite engine with synchronous rollback guard, short Claude probe sessions replacing `claude auth status`, security & performance hardening, and immediate startup display of the remote host GitLab key icon.**

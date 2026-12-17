@@ -488,9 +488,14 @@ impl Drop for SshProcess {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
-        if self.owns_control_path {
-            if let Some(socket) = self.control_path.as_deref() {
+        if let Some(socket) = self.control_path.as_deref() {
+            if self.owns_control_path {
                 let _ = std::fs::remove_file(socket);
+            } else {
+                // Clean up an orphaned ControlMaster socket after SIGKILL (e.g. app restart on
+                // update) only when nothing is listening on it anymore, so another process's live
+                // master is never touched.
+                remove_refusing_socket(socket);
             }
         }
     }
@@ -1455,8 +1460,12 @@ impl RemoteSshManager {
         mode: ConnectMode,
     ) -> Result<DesktopRemoteSshHostState, String> {
         let user_connect = matches!(mode, ConnectMode::UserConnect);
+        let auto_connect = matches!(mode, ConnectMode::AutoConnect);
         let force_reconnect = matches!(mode, ConnectMode::Reconnect);
-        let allow_incompatible_upgrade = user_connect;
+        // Matches `decide_running_server`: compatible live servers are always reused, while an
+        // incompatible running server (e.g. after an app update) is replaced inside this client's
+        // isolated home rather than failing with `Incompatible` on startup auto-connect.
+        let allow_incompatible_upgrade = true;
         let trimmed_host = input.host.trim().to_string();
         let generation = self.generation(&trimmed_host);
         let host_lock = self.connect_lock_for(&trimmed_host);
@@ -1512,10 +1521,10 @@ impl RemoteSshManager {
         if force_reconnect && connected {
             self.set_phase(&host, &host_key, &remote_root, "reconnecting", None);
         }
-        // Connect clicked by the user always wins locally: drop whatever connection this desktop
-        // still holds to the host (a hung master, an old tunnel), so ensure_control_master
-        // also asks any leftover master on the shared socket to exit and starts a fresh one.
-        if user_connect {
+        // Connect clicked by the user (or fresh startup auto-connect) always starts clean: drop
+        // whatever stale connection this desktop holds to the host so ensure_control_master asks
+        // any leftover master on the shared socket to exit and starts a fresh one.
+        if user_connect || auto_connect {
             self.drop_host_connection(&host);
         }
 
@@ -1527,20 +1536,30 @@ impl RemoteSshManager {
             allow_incompatible_upgrade,
             generation,
         );
-        if user_connect {
+        if (user_connect || auto_connect) && self.generation(&host) == generation {
             if let Err(ConnectError::Transient(message)) = &attempt {
                 eprintln!(
                     "[remote-ssh] {host} connect failed, retrying on a new connection: {message}"
                 );
                 self.drop_host_connection(&host);
-                attempt = self.run_connect(
-                    &entry,
-                    &remote_root,
-                    &host_key,
-                    false,
-                    allow_incompatible_upgrade,
-                    generation,
-                );
+                if auto_connect {
+                    // Brief pause on startup auto-connect so a restarting app's torn-down
+                    // ControlMaster socket or waking network stack settles before the retry.
+                    let retry_until = Instant::now() + Duration::from_secs(1);
+                    while Instant::now() < retry_until && self.generation(&host) == generation {
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                }
+                if self.generation(&host) == generation {
+                    attempt = self.run_connect(
+                        &entry,
+                        &remote_root,
+                        &host_key,
+                        false,
+                        allow_incompatible_upgrade,
+                        generation,
+                    );
+                }
             }
         }
         match attempt {
@@ -2497,8 +2516,17 @@ impl RemoteSshManager {
         };
         let answers = || Self::control_request_at(&socket, host, &["-O", "check"]).is_ok();
         if answers() {
-            // Not this desktop's (a detached master from an older Saint): one login only.
+            // Not this desktop's (a detached master from an older Saint): ask it to exit and
+            // wait briefly until its socket actually stops answering before binding a new one,
+            // otherwise the new `ssh -M` hits EADDRINUSE and hangs until the 20s deadline.
             let _ = Self::control_request_at(&socket, host, &["-O", "exit"]);
+            let exit_deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < exit_deadline && self.generation(host) == generation {
+                if !answers() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
         }
         self.remove_stale_control_socket(entry, &socket);
         let askpass = self.start_askpass_session(host);
@@ -3962,6 +3990,26 @@ impl RemoteSshManager {
     }
 
     pub fn kill_all_tunnels(&self) {
+        // Cancel any in-flight connect/reconnect threads first so they abort immediately during
+        // app quit/update restart instead of spawning new ssh processes after teardown.
+        let hosts_to_cancel: Vec<String> = {
+            let mut set = BTreeSet::new();
+            if let Ok(saved) = self.saved_hosts.lock() {
+                for entry in saved.iter() {
+                    set.insert(entry.host.clone());
+                }
+            }
+            if let Ok(live) = self.live_hosts.lock() {
+                for entry in live.iter() {
+                    set.insert(entry.host.clone());
+                }
+            }
+            set.into_iter().collect()
+        };
+        for host in &hosts_to_cancel {
+            self.cancel_connects(host);
+            self.passphrases.cancel_for_host(host);
+        }
         self.close_port_forwards(None);
         let children: Vec<SshProcess> = self
             .tunnels
@@ -5120,5 +5168,48 @@ mod tests {
             decide_running_server("ac-ubuntu-7", Some(&legacy_older), "1.3.9-222222222222", true),
             RunningServerDecision::StartMine
         );
+    }
+
+    #[test]
+    fn kill_all_tunnels_cancels_inflight_connect_generations() {
+        let dir = std::env::temp_dir().join(format!("saint-kill-all-test-{}", Uuid::new_v4()));
+        let paths = SaintPaths::from_base_dir(dir.clone());
+        let manager = RemoteSshManager::new(paths);
+        manager.set_phase("devbox", "hk-devbox", ".saint-remote", "checking", None);
+
+        let before = manager.generation("devbox");
+        manager.kill_all_tunnels();
+        let after = manager.generation("devbox");
+
+        assert_eq!(after, before + 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dropping_non_owning_ssh_process_removes_dead_control_socket() {
+        use std::os::unix::net::UnixListener;
+
+        let dir = std::env::temp_dir().join(format!("saint-ssh-drop-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let socket_path = dir.join("cm-dead.sock");
+        {
+            let _listener = UnixListener::bind(&socket_path).expect("bind");
+        }
+        assert!(socket_path.exists());
+
+        let child = Command::new("true").spawn().expect("spawn true");
+        let proc = SshProcess {
+            child,
+            control_path: Some(socket_path.clone()),
+            owns_control_path: false,
+        };
+        drop(proc);
+
+        assert!(
+            !socket_path.exists(),
+            "dead control socket should be removed on SshProcess drop"
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

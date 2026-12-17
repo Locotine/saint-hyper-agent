@@ -2892,6 +2892,10 @@ pub fn run() {
                         }
                     }
                 });
+                // Start auto-connecting saved hosts only after `subscribe_state_changes()` is
+                // attached above, so startup phase transitions and passphrase prompts are never
+                // dropped during app relaunch (e.g. right after an update).
+                state.remote_ssh.auto_connect_saved_hosts();
             }
 
             // Push every LAN / Tailscale relay state change (device paired via QR, online/offline
