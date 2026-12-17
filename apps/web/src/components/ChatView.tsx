@@ -233,6 +233,7 @@ import {
   resolveSplitViewFocusedThreadId,
   selectSplitView,
   useSplitViewStore,
+  type SplitView,
   type SplitViewPanePanelState,
 } from "../splitViewStore";
 import {
@@ -632,6 +633,92 @@ interface ChatViewProps {
 // exchange. These never reach a provider and are not persisted; they render the
 // back-and-forth (user request, Saint's clarifying questions) inline like Codex.
 
+// V8 shares a render's closure context, so memoized command handlers in ChatView can pin prior transcripts across switches.
+function useChatThreadActions(
+  chatHost: ReturnType<typeof useHostHandle>,
+  activeSplitView: SplitView | null,
+  activeProjectId: ProjectId | null,
+  navigate: ReturnType<typeof useNavigate>,
+) {
+  const { handleNewThread } = useHandleNewThread();
+  const { handleNewChat } = useHandleNewChat();
+  const removeThreadFromSplitViews = useSplitViewStore((store) => store.removeThreadFromSplitViews);
+  const deletePlaceholderTerminalThread = useCallback(
+    async (terminalThreadId: ThreadId) => {
+      const api = chatHost.api();
+      if (!api) return;
+      // Body kept in a nested function: React Compiler's BuildHIR cannot lower a value block
+      // (`?.`, `??`, ternary) that sits directly inside a `try`, and one of them makes the
+      // whole component bail out of compilation. The catch below still sees every rejection.
+      const deleteEmptyTerminalThread = async () => {
+        await api.orchestration.dispatchCommand({
+          type: "thread.delete",
+          commandId: newCommandId(),
+          threadId: terminalThreadId,
+        });
+        void reconcileDeletedThreadFromClient({
+          threadId: terminalThreadId,
+          removeDeletedThreadFromClientState:
+            chatHost.store.getState().removeDeletedThreadFromClientState,
+        });
+        useComposerDraftStore
+          .getState()
+          .clearDraftThread(scopeThread(chatHost.hostId, terminalThreadId));
+        useTerminalStateStore
+          .getState()
+          .clearTerminalState(scopeThread(chatHost.hostId, terminalThreadId));
+        removeThreadFromSplitViews(chatHost.hostId, terminalThreadId);
+        if (activeSplitView) {
+          const nextSplitView = useSplitViewStore.getState().splitViewsById[activeSplitView.id];
+          const nextThreadId = nextSplitView
+            ? resolveSplitViewFocusedThreadId(nextSplitView)
+            : null;
+          if (nextSplitView && nextThreadId) {
+            await navigate({
+              to: "/$threadId",
+              params: { threadId: threadRouteParam(chatHost.hostId, nextThreadId) },
+              replace: true,
+              search: () => ({ splitViewId: nextSplitView.id }),
+            });
+            return;
+          }
+        }
+        // A remote chat's new chat opens on its host, in the closed chat's project.
+        await handleNewChat({ hostProjectId: activeProjectId });
+      };
+
+      try {
+        await deleteEmptyTerminalThread();
+      } catch (error) {
+        console.error("Failed to delete empty terminal thread after closing its last terminal", {
+          threadId: terminalThreadId,
+          error,
+        });
+      }
+    },
+    [
+      chatHost,
+      activeProjectId,
+      activeSplitView,
+      handleNewChat,
+      navigate,
+      removeThreadFromSplitViews,
+    ],
+  );
+  const handleClearConversation = useCallback(async () => {
+    if (!activeProjectId) {
+      toastManager.add({
+        type: "warning",
+        title: "Clear is unavailable",
+        description: "Open a project before starting a fresh thread.",
+      });
+      return;
+    }
+    await handleNewThread(activeProjectId, { entryPoint: "chat" });
+  }, [activeProjectId, handleNewThread]);
+  return { deletePlaceholderTerminalThread, handleClearConversation, handleNewThread };
+}
+
 export default function ChatView({
   threadId,
   hideHeader: hideHeaderProp,
@@ -694,8 +781,6 @@ export default function ChatView({
     () => ({ start: startHostThread, startInNewProject: startHostThreadInNewProject }),
     [startHostThread, startHostThreadInNewProject],
   );
-  const { handleNewThread } = useHandleNewThread();
-  const { handleNewChat } = useHandleNewChat();
   const { continueThreadHandoff, createThreadHandoff, createTranscriptHandoff } =
     useThreadHandoff();
   const rawSearch = useDiffRouteSearch();
@@ -705,7 +790,6 @@ export default function ChatView({
       [rawSearch.splitViewId, chatHost.hostId],
     ),
   );
-  const removeThreadFromSplitViews = useSplitViewStore((store) => store.removeThreadFromSplitViews);
   const { resolvedTheme } = useTheme();
   const queryClient = useQueryClient();
   const createWorktreeMutation = useMutation(
@@ -1148,68 +1232,8 @@ export default function ChatView({
   const activeProject = useStore(
     useMemo(() => createProjectSelector(activeProjectId), [activeProjectId]),
   );
-  const deletePlaceholderTerminalThread = useCallback(
-    async (terminalThreadId: ThreadId) => {
-      const api = chatHost.api();
-      if (!api) return;
-      // Body kept in a nested function: React Compiler's BuildHIR cannot lower a value block
-      // (`?.`, `??`, ternary) that sits directly inside a `try`, and one of them makes the
-      // whole component bail out of compilation. The catch below still sees every rejection.
-      const deleteEmptyTerminalThread = async () => {
-        await api.orchestration.dispatchCommand({
-          type: "thread.delete",
-          commandId: newCommandId(),
-          threadId: terminalThreadId,
-        });
-        void reconcileDeletedThreadFromClient({
-          threadId: terminalThreadId,
-          removeDeletedThreadFromClientState:
-            chatHost.store.getState().removeDeletedThreadFromClientState,
-        });
-        useComposerDraftStore
-          .getState()
-          .clearDraftThread(scopeThread(chatHost.hostId, terminalThreadId));
-        useTerminalStateStore
-          .getState()
-          .clearTerminalState(scopeThread(chatHost.hostId, terminalThreadId));
-        removeThreadFromSplitViews(chatHost.hostId, terminalThreadId);
-        if (activeSplitView) {
-          const nextSplitView = useSplitViewStore.getState().splitViewsById[activeSplitView.id];
-          const nextThreadId = nextSplitView
-            ? resolveSplitViewFocusedThreadId(nextSplitView)
-            : null;
-          if (nextSplitView && nextThreadId) {
-            await navigate({
-              to: "/$threadId",
-              params: { threadId: threadRouteParam(chatHost.hostId, nextThreadId) },
-              replace: true,
-              search: () => ({ splitViewId: nextSplitView.id }),
-            });
-            return;
-          }
-        }
-        // A remote chat's new chat opens on its host, in the closed chat's project.
-        await handleNewChat({ hostProjectId: activeProjectId });
-      };
-
-      try {
-        await deleteEmptyTerminalThread();
-      } catch (error) {
-        console.error("Failed to delete empty terminal thread after closing its last terminal", {
-          threadId: terminalThreadId,
-          error,
-        });
-      }
-    },
-    [
-      chatHost,
-      activeProjectId,
-      activeSplitView,
-      handleNewChat,
-      navigate,
-      removeThreadFromSplitViews,
-    ],
-  );
+  const { deletePlaceholderTerminalThread, handleClearConversation, handleNewThread } =
+    useChatThreadActions(chatHost, activeSplitView, activeProject?.id ?? null, navigate);
   const {
     terminalState,
     terminalFocusRequestId,
@@ -5424,17 +5448,7 @@ export default function ChatView({
         params: { threadId: threadRouteParam(chatHost.hostId, nextThreadId) },
         ...(options?.splitViewId ? { search: () => ({ splitViewId: options.splitViewId }) } : {}),
       }),
-    handleClearConversation: async () => {
-      if (!activeProject) {
-        toastManager.add({
-          type: "warning",
-          title: "Clear is unavailable",
-          description: "Open a project before starting a fresh thread.",
-        });
-        return;
-      }
-      await handleNewThread(activeProject.id, { entryPoint: "chat" });
-    },
+    handleClearConversation,
     handleInteractionModeChange,
     openForkTargetPicker: () => {
       setComposerCommandPicker("fork-target");

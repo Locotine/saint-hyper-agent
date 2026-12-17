@@ -4,6 +4,7 @@
 // Exports: retain/release helpers, the connection lease selector, and a React listener.
 
 import { WS_STREAM_LIMITS, type ThreadId } from "@saint/contracts";
+import { estimateJsonChars } from "@saint/shared/schemaJson";
 import { useSyncExternalStore } from "react";
 import { useStore } from "./store";
 import type { AppState } from "./storeState";
@@ -16,12 +17,64 @@ const THREAD_DETAIL_RETENTION_EVICTION_MS = 15 * 60 * 1000;
 // window + split-view threads + a parent's live subagent children), otherwise the
 // map sits permanently over capacity and evicts warm detail on every store write.
 export const MAX_CACHED_THREAD_DETAIL_SUBSCRIPTIONS = 32;
+// Count cannot bound memory: a mounted 5,000-message thread measured ~1.09 KB per message; 48 MB is ~37,800 estimated messages.
+export const MAX_CACHED_THREAD_DETAIL_BYTES = 48 * 1024 * 1024;
+const RETAINED_MESSAGE_OVERHEAD_BYTES = 640;
+const RETAINED_ACTIVITY_OVERHEAD_BYTES = 480;
+const RETAINED_PROPOSED_PLAN_OVERHEAD_BYTES = 480;
+const UTF16_BYTES_PER_CHARACTER = 2;
+let retentionByteBudget = MAX_CACHED_THREAD_DETAIL_BYTES;
 
 type RetainedThreadEntry = {
   refCount: number;
   lastAccessedAt: number;
+  estimatedBytes: number;
   evictionTimeout: ReturnType<typeof setTimeout> | null;
 };
+
+function estimateThreadDetailBytes(state: AppState, threadId: ThreadId): number {
+  let bytes = 0;
+  const messages = state.messageByThreadId?.[threadId];
+  if (messages) {
+    for (const message of Object.values(messages)) {
+      if (bytes > retentionByteBudget) return bytes;
+      bytes += RETAINED_MESSAGE_OVERHEAD_BYTES + message.text.length * UTF16_BYTES_PER_CHARACTER;
+    }
+  }
+  const activities = state.activityByThreadId?.[threadId];
+  if (activities) {
+    for (const activity of Object.values(activities)) {
+      if (bytes > retentionByteBudget) return bytes;
+      const remainingChars = Math.max(0, (retentionByteBudget - bytes) / UTF16_BYTES_PER_CHARACTER);
+      bytes +=
+        RETAINED_ACTIVITY_OVERHEAD_BYTES +
+        (activity.summary.length + estimateJsonChars(activity.payload, remainingChars)) *
+          UTF16_BYTES_PER_CHARACTER;
+    }
+  }
+  const proposedPlans = state.proposedPlanByThreadId?.[threadId];
+  if (proposedPlans) {
+    for (const plan of Object.values(proposedPlans)) {
+      if (bytes > retentionByteBudget) return bytes;
+      bytes +=
+        RETAINED_PROPOSED_PLAN_OVERHEAD_BYTES +
+        plan.planMarkdown.length * UTF16_BYTES_PER_CHARACTER;
+    }
+  }
+  return bytes;
+}
+
+function refreshRetainedThreadBytes(threadId: ThreadId, entry: RetainedThreadEntry): void {
+  entry.estimatedBytes = estimateThreadDetailBytes(useStore.getState(), threadId);
+}
+
+function totalRetainedBytes(): number {
+  let total = 0;
+  for (const entry of retainedThreadEntries.values()) {
+    total += entry.estimatedBytes;
+  }
+  return total;
+}
 
 const retainedThreadEntries = new Map<ThreadId, RetainedThreadEntry>();
 const listeners = new Set<() => void>();
@@ -204,7 +257,10 @@ function scheduleEviction(threadId: ThreadId, entry: RetainedThreadEntry): void 
 }
 
 function evictIdleEntriesToCapacity(): void {
-  if (retainedThreadEntries.size <= MAX_CACHED_THREAD_DETAIL_SUBSCRIPTIONS) {
+  if (
+    retainedThreadEntries.size <= MAX_CACHED_THREAD_DETAIL_SUBSCRIPTIONS &&
+    totalRetainedBytes() <= retentionByteBudget
+  ) {
     return;
   }
 
@@ -216,7 +272,10 @@ function evictIdleEntriesToCapacity(): void {
 
   let changed = false;
   for (const [threadId] of idleEntries) {
-    if (retainedThreadEntries.size <= MAX_CACHED_THREAD_DETAIL_SUBSCRIPTIONS) {
+    if (
+      retainedThreadEntries.size <= MAX_CACHED_THREAD_DETAIL_SUBSCRIPTIONS &&
+      totalRetainedBytes() <= retentionByteBudget
+    ) {
       break;
     }
     const entry = retainedThreadEntries.get(threadId);
@@ -251,10 +310,28 @@ function reconcileRetentionEntries(): void {
 // claimed. The eviction notice is the one part that must not run inline — lease
 // owners answer it by queueing a stream refresh rather than writing state here.
 useStore.subscribe((current, previous) => {
-  if (!shouldReconcileThreadDetailRetention(current, previous)) {
-    return;
+  let refreshedIdleDetail = false;
+  if (
+    current.activityByThreadId !== previous.activityByThreadId ||
+    current.messageByThreadId !== previous.messageByThreadId
+  ) {
+    // A snapshot can arrive after release, while the original eviction timer is already armed.
+    for (const [threadId, entry] of retainedThreadEntries) {
+      if (
+        entry.evictionTimeout !== null &&
+        (current.activityByThreadId?.[threadId] !== previous.activityByThreadId?.[threadId] ||
+          current.messageByThreadId?.[threadId] !== previous.messageByThreadId?.[threadId])
+      ) {
+        refreshRetainedThreadBytes(threadId, entry);
+        refreshedIdleDetail = true;
+      }
+    }
   }
-  reconcileRetentionEntries();
+  if (shouldReconcileThreadDetailRetention(current, previous)) {
+    reconcileRetentionEntries();
+  } else if (refreshedIdleDetail) {
+    evictIdleEntriesToCapacity();
+  }
 });
 
 export function retainThreadDetailSubscription(threadId: ThreadId): () => void {
@@ -269,12 +346,14 @@ export function retainThreadDetailSubscription(threadId: ThreadId): () => void {
     clearEvictionTimeout(existing);
     existing.refCount += 1;
     existing.lastAccessedAt = Date.now();
+    refreshRetainedThreadBytes(threadId, existing);
     return release;
   }
 
   retainedThreadEntries.set(threadId, {
     refCount: 1,
     lastAccessedAt: Date.now(),
+    estimatedBytes: estimateThreadDetailBytes(useStore.getState(), threadId),
     evictionTimeout: null,
   });
   emitChange();
@@ -291,6 +370,7 @@ export function releaseThreadDetailSubscription(threadId: ThreadId): void {
 
   entry.refCount = Math.max(0, entry.refCount - 1);
   entry.lastAccessedAt = Date.now();
+  refreshRetainedThreadBytes(threadId, entry);
   if (entry.refCount > 0) {
     return;
   }
@@ -374,11 +454,16 @@ export function useRetainedThreadDetailIds(): readonly ThreadId[] {
   );
 }
 
+export function setRetainedThreadDetailByteBudgetForTests(bytes: number): void {
+  retentionByteBudget = bytes;
+}
+
 export function resetRetainedThreadDetailSubscriptionsForTests(): void {
   for (const entry of retainedThreadEntries.values()) {
     clearEvictionTimeout(entry);
   }
   retainedThreadEntries.clear();
   visibleThreadIds = new Set();
+  retentionByteBudget = MAX_CACHED_THREAD_DETAIL_BYTES;
   emitChange();
 }
