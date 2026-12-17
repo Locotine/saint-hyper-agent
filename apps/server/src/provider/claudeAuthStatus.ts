@@ -1,133 +1,46 @@
-/**
- * claudeAuthStatus - Pure interpretation of `claude auth status` output.
- *
- * Decides authenticated/unauthenticated/unknown from the CLI's JSON or text
- * output, detects the structured false negatives produced by refresh-token
- * rotation races, and derives subscription metadata labels. Pure functions
- * only; the health check in ProviderHealth owns spawning, locking, and
- * retries.
- */
-import type { ServerProviderAuthStatus, ServerProviderStatusState } from "@saint/contracts";
+import { toTitleCaseWords } from "./providerCliOutput";
 
-import {
-  detailFromResult,
-  extractAuthBoolean,
-  toTitleCaseWords,
-  type CommandResult,
-} from "./providerCliOutput";
-
-function claudeAuthOutput(result: CommandResult): string {
-  return `${result.stdout}\n${result.stderr}`.toLowerCase();
+export interface ClaudeSessionAccount {
+  readonly email?: string | undefined;
+  readonly organization?: string | undefined;
+  readonly subscriptionType?: string | undefined;
+  /** Where the session's OAuth token came from; "none" when no token is stored. */
+  readonly tokenSource?: string | undefined;
+  readonly apiKeySource?: string | undefined;
+  /** "firstParty" for Anthropic; Bedrock, Vertex and others authenticate elsewhere. */
+  readonly apiProvider?: string | undefined;
 }
 
-function hasClaudeUnsupportedAuthStatusText(result: CommandResult): boolean {
-  const lowerOutput = claudeAuthOutput(result);
-  return (
-    lowerOutput.includes("unknown command") ||
-    lowerOutput.includes("unrecognized command") ||
-    lowerOutput.includes("unexpected argument")
-  );
+function hasClaudeApiKey(apiKeySource: string | undefined): boolean {
+  return Boolean(apiKeySource) && apiKeySource !== "none";
 }
 
-function hasClaudeLoginRequiredText(result: CommandResult): boolean {
-  const lowerOutput = claudeAuthOutput(result);
-  return (
-    lowerOutput.includes("not logged in") ||
-    lowerOutput.includes("login required") ||
-    lowerOutput.includes("authentication required") ||
-    lowerOutput.includes("run `claude login`") ||
-    lowerOutput.includes("run claude login")
-  );
+// A completed startup only proves the CLI ran; this is the one signature of a signed-out account.
+export function claudeAuthStatusFromSessionAccount(
+  account: ClaudeSessionAccount,
+): "authenticated" | "unauthenticated" {
+  if (account.apiProvider !== undefined && account.apiProvider !== "firstParty") {
+    return "authenticated";
+  }
+  if (account.tokenSource !== "none") return "authenticated";
+  return hasClaudeApiKey(account.apiKeySource) || account.email || account.subscriptionType
+    ? "authenticated"
+    : "unauthenticated";
 }
 
-function readClaudeAuthStatusJsonMarker(result: CommandResult): {
-  readonly attemptedJsonParse: boolean;
-  readonly auth: boolean | undefined;
-} {
-  const trimmed = result.stdout.trim();
-  if (!trimmed || (!trimmed.startsWith("{") && !trimmed.startsWith("["))) {
-    return { attemptedJsonParse: false, auth: undefined };
-  }
-  try {
-    return {
-      attemptedJsonParse: true,
-      auth: extractAuthBoolean(JSON.parse(trimmed)),
-    };
-  } catch {
-    return { attemptedJsonParse: true, auth: undefined };
-  }
-}
+export type ClaudeSubscriptionPlan = "max" | "enterprise" | "team" | "pro" | "free";
 
-export function parseClaudeAuthStatusFromOutput(result: CommandResult): {
-  readonly status: ServerProviderStatusState;
-  readonly authStatus: ServerProviderAuthStatus;
-  readonly message?: string;
-} {
-  if (hasClaudeUnsupportedAuthStatusText(result)) {
-    return {
-      status: "warning",
-      authStatus: "unknown",
-      message:
-        "Claude Agent authentication status command is unavailable in this version of Claude.",
-    };
-  }
+const CLAUDE_SUBSCRIPTION_LABELS: Record<ClaudeSubscriptionPlan, string> = {
+  max: "Max",
+  enterprise: "Enterprise",
+  team: "Team",
+  pro: "Pro",
+  free: "Free",
+};
 
-  if (hasClaudeLoginRequiredText(result)) {
-    return {
-      status: "error",
-      authStatus: "unauthenticated",
-      message: "Claude is not authenticated. Run `claude auth login` and try again.",
-    };
-  }
-
-  // `claude auth status` returns JSON with a `loggedIn` boolean.
-  const parsedAuth = readClaudeAuthStatusJsonMarker(result);
-
-  if (parsedAuth.auth === true) {
-    return { status: "ready", authStatus: "authenticated" };
-  }
-  if (parsedAuth.auth === false) {
-    return {
-      status: "error",
-      authStatus: "unauthenticated",
-      message: "Claude is not authenticated. Run `claude auth login` and try again.",
-    };
-  }
-  if (parsedAuth.attemptedJsonParse) {
-    return {
-      status: "warning",
-      authStatus: "unknown",
-      message:
-        "Could not verify Claude authentication status from JSON output (missing auth marker).",
-    };
-  }
-  if (result.code === 0) {
-    return { status: "ready", authStatus: "authenticated" };
-  }
-
-  const detail = detailFromResult(result);
-  return {
-    status: "warning",
-    authStatus: "unknown",
-    message: detail
-      ? `Could not verify Claude authentication status. ${detail}`
-      : "Could not verify Claude authentication status.",
-  };
-}
-
-export function isStructuredClaudeAuthFalseNegativeCandidate(
-  result: CommandResult,
-  parsed: ReturnType<typeof parseClaudeAuthStatusFromOutput>,
-): boolean {
-  return (
-    parsed.authStatus === "unauthenticated" &&
-    result.code === 0 &&
-    readClaudeAuthStatusJsonMarker(result).auth === false &&
-    !hasClaudeLoginRequiredText(result)
-  );
-}
-
-function claudeSubscriptionLabel(subscriptionType: string | undefined): string | undefined {
+export function claudeSubscriptionPlan(
+  subscriptionType: string | undefined,
+): ClaudeSubscriptionPlan | undefined {
   const normalized = subscriptionType?.toLowerCase().replace(/[\s_-]+/g, "");
   if (!normalized) return undefined;
   switch (normalized) {
@@ -135,40 +48,76 @@ function claudeSubscriptionLabel(subscriptionType: string | undefined): string |
     case "maxplan":
     case "max5":
     case "max20":
-      return "Max";
+    case "claudemax":
+      return "max";
     case "enterprise":
-      return "Enterprise";
+    case "claudeenterprise":
+      return "enterprise";
     case "team":
-      return "Team";
+    case "claudeteam":
+      return "team";
     case "pro":
-      return "Pro";
+    case "claudepro":
+      return "pro";
     case "free":
-      return "Free";
+    case "claudefree":
+      return "free";
     default:
-      return toTitleCaseWords(subscriptionType!);
+      return undefined;
   }
 }
 
-function normalizeClaudeAuthMethod(authMethod: string | undefined): string | undefined {
-  const normalized = authMethod?.toLowerCase().replace(/[\s_-]+/g, "");
-  if (!normalized) return undefined;
-  if (normalized === "apikey") return "apiKey";
-  return undefined;
+/** A session reports the plan as a display name ("Claude Team"); status consumers key on the bare plan ("team"). */
+function normalizeClaudeSubscriptionType(subscriptionType: string | undefined): string | undefined {
+  const bare = subscriptionType
+    ?.trim()
+    .replace(/^claude[\s_-]+/i, "")
+    .replace(/[\s_-]+(subscription|plan)$/i, "")
+    .trim()
+    .toLowerCase();
+  return bare || undefined;
+}
+
+function claudeSubscriptionLabel(subscriptionType: string | undefined): string | undefined {
+  if (!subscriptionType?.replace(/[\s_-]+/g, "")) return undefined;
+  const plan = claudeSubscriptionPlan(subscriptionType);
+  return plan ? CLAUDE_SUBSCRIPTION_LABELS[plan] : toTitleCaseWords(subscriptionType);
 }
 
 export function claudeAuthMetadata(input: {
   readonly subscriptionType: string | undefined;
-  readonly authMethod: string | undefined;
+  readonly apiKeySource: string | undefined;
 }): { readonly type: string; readonly label: string } | undefined {
-  if (normalizeClaudeAuthMethod(input.authMethod) === "apiKey") {
+  if (hasClaudeApiKey(input.apiKeySource)) {
     return { type: "apiKey", label: "Claude API Key" };
   }
-  if (input.subscriptionType) {
-    const subscriptionLabel = claudeSubscriptionLabel(input.subscriptionType);
+  const subscriptionType = normalizeClaudeSubscriptionType(input.subscriptionType);
+  if (subscriptionType) {
+    const subscriptionLabel = claudeSubscriptionLabel(subscriptionType);
     return {
-      type: input.subscriptionType,
-      label: `Claude ${subscriptionLabel ?? toTitleCaseWords(input.subscriptionType)} Subscription`,
+      type: subscriptionType,
+      label: `Claude ${subscriptionLabel ?? toTitleCaseWords(subscriptionType)} Subscription`,
     };
   }
   return undefined;
+}
+
+export interface ClaudeAccountIdentity {
+  readonly email?: string;
+  readonly organization?: string;
+}
+
+/** Only a claude.ai login names an account; an API key or third-party provider has none. */
+export function claudeAccountIdentityFromSessionAccount(
+  account: ClaudeSessionAccount,
+): ClaudeAccountIdentity {
+  if (
+    hasClaudeApiKey(account.apiKeySource) ||
+    (account.apiProvider !== undefined && account.apiProvider !== "firstParty")
+  ) {
+    return {};
+  }
+  const email = account.email?.trim();
+  const organization = account.organization?.trim();
+  return { ...(email ? { email } : {}), ...(organization ? { organization } : {}) };
 }

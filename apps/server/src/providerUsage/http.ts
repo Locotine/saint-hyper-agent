@@ -12,6 +12,25 @@ export interface FetchJsonResult {
 
 const DEFAULT_TIMEOUT_MS = 10_000;
 
+let readShutdownController = new AbortController();
+
+/** Shared abort signal tripped when the server shuts down, so settling provider probes exit promptly. */
+export function providerUsageReadSignal(): AbortSignal {
+  return readShutdownController.signal;
+}
+
+export function stopProviderUsageReads(): void {
+  if (!readShutdownController.signal.aborted) {
+    readShutdownController.abort();
+  }
+}
+
+export function resumeProviderUsageReads(): void {
+  if (readShutdownController.signal.aborted) {
+    readShutdownController = new AbortController();
+  }
+}
+
 export async function fetchJson(input: {
   service: string;
   url: string;

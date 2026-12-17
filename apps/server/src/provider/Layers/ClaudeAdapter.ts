@@ -14,7 +14,8 @@ import { makeClaudeCompactionCopyStore } from "../claudeCompactionCopyStore.ts";
  *
  * @module ClaudeAdapterLive
  */
-import { execProcessFile, spawnProcess } from "@saint/shared/processRuntime";
+import { execProcessFile } from "@saint/shared/processRuntime";
+import { spawnOwnedClaudeCodeProcess, type ClaudeOwnedProcess } from "../claudeOwnedProcess.ts";
 import type {
   AgentInfo,
   CanUseTool,
@@ -208,7 +209,6 @@ import { type EventNdjsonLogger, makeEventNdjsonLogger } from "./EventNdjsonLogg
 import {
   teardownChildProcessTree,
   teardownProviderProcessTree,
-  type ProcessExitHandle,
 } from "../supervisedProcessTeardown.ts";
 
 export { claudeHomeEnvironment } from "../claudeEnvironment.ts";
@@ -746,24 +746,8 @@ function cancellableClaudeMessageStream(
   return messageIterator;
 }
 
-export type ClaudeOwnedProcess = ClaudeSpawnedProcess & ProcessExitHandle;
-
 interface ClaudeProcessOwner {
   process?: ClaudeOwnedProcess;
-}
-
-function spawnOwnedClaudeCodeProcess(
-  options: ClaudeSpawnOptions,
-  lowerPriority: boolean,
-): ClaudeOwnedProcess {
-  return spawnProcess(options.command, options.args, {
-    lowerPriority,
-    requireExecutable: true,
-    ...(options.cwd ? { cwd: options.cwd } : {}),
-    env: options.env,
-    signal: options.signal,
-    stdio: ["pipe", "pipe", "inherit"],
-  }) as unknown as ClaudeOwnedProcess;
 }
 
 async function readInstalledClaudeCliVersion(input: {
@@ -2660,7 +2644,7 @@ function makeClaudeAdapter(options?: ClaudeAdapterLiveOptions) {
           : spawnOptions;
         const process = options?.spawnClaudeCodeProcess
           ? options.spawnClaudeCodeProcess(effectiveOptions)
-          : spawnOwnedClaudeCodeProcess(effectiveOptions, lowerPriority);
+          : spawnOwnedClaudeCodeProcess(effectiveOptions, { lowerPriority });
         if (threadId) recordAgentProcess(threadId, process.pid);
         owner.process = process;
         return process;

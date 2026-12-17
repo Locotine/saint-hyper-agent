@@ -38,6 +38,8 @@ export interface SupervisedProcessTeardownInput {
   readonly forceExitMs?: number;
   readonly pollMs?: number;
   readonly inspectIntervalMs?: number;
+  /** Lets the root finish by itself: runs after its tree is captured and before anything is signalled. */
+  readonly requestExit?: () => Promise<void>;
 }
 
 export interface ProcessExitHandle {
@@ -366,6 +368,7 @@ export async function teardownProviderProcessTree(
         })
       ).catch(() => false));
     const capturedBeforeRootExit = rootRunningAfterCapture && !rootExited;
+    await input.requestExit?.();
     const signalErrors: Error[] = [];
 
     const signal = (

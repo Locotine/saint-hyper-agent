@@ -630,9 +630,8 @@ Saint state directory and does not inherit ambient provider credentials, like Pi
 directory** (or the profile directory) sets `PI_CODING_AGENT_DIR`. Sessions, forks, model and command
 discovery, imported history, and the instance's terminal command all use that account.
 
-With `SAINT_CLAUDE_KEEPALIVE=1` on macOS, the Claude OAuth keepalive runs `claude auth status` for
-every enabled Claude account in that account's own environment, so each account's Keychain token
-stays fresh.
+Saint does not renew Claude logins in the background. Health checks and fallback usage reads ask a
+short Claude session that sends no message rather than spawning `claude auth status`.
 
 Sensitive environment values are never serialized into terminal shim files. Directory-backed
 authentication works directly. A profile that depends only on a secret environment credential

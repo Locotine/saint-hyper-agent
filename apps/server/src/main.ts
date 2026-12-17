@@ -7,20 +7,8 @@
  * @module CliConfig
  */
 import OS from "node:os";
-import {
-  Config,
-  Data,
-  Effect,
-  FileSystem,
-  Layer,
-  Option,
-  Path,
-  Schema,
-  ServiceMap,
-  Stream,
-} from "effect";
+import { Config, Data, Effect, FileSystem, Layer, Option, Path, Schema, ServiceMap } from "effect";
 import { Command, Flag } from "effect/unstable/cli";
-import type { ServerSettings } from "@saint/contracts";
 import { NetService } from "@saint/shared/Net";
 import {
   MIGRATION_DIVERGENCE_CONSENT_ENV,
@@ -57,10 +45,7 @@ import { ProviderRuntimeEventRepositoryLive } from "./persistence/Layers/Provide
 import { makeServerApplicationLayers } from "./serverLayers";
 import { IDLE_EXIT_ENV, parseIdleExitMs } from "./idleExit";
 import { startServerMemoryDiagnostics } from "./memoryDiagnostics";
-import {
-  claudeCredentialKeepaliveTargets,
-  createClaudeCredentialKeepaliveController,
-} from "./provider/claudeCredentialKeepalive";
+import { resumeProviderUsageReads, stopProviderUsageReads } from "./providerUsage/http";
 import { ProjectionSnapshotQuery } from "./orchestration/Services/ProjectionSnapshotQuery";
 import { ProviderSessionReaperLive } from "./provider/Layers/ProviderSessionReaper";
 import { EconomyLive } from "./economy/Layers/Economy";
@@ -68,7 +53,6 @@ import { ProjectFolderReaperLive } from "./orchestration/Layers/ProjectFolderRea
 import { ProviderRuntimeReconcilerLive } from "./provider/Layers/ProviderRuntimeReconciler";
 import { Server } from "./effectServer";
 import { ServerLoggerLive } from "./serverLogger";
-import { ServerSettingsService } from "./serverSettings";
 import { formatHostForUrl, isLoopbackHost, isWildcardHost } from "./startupAccess";
 import { OrchestrationEngineService } from "./orchestration/Services/OrchestrationEngine";
 import { startThreadRetentionJob } from "./threadRetention";
@@ -449,7 +433,8 @@ const makeServerProgram = (input: CliInput) =>
     const { start, stopSignal } = yield* Server;
     const openDeps = yield* Open;
     const serverAuth = yield* ServerAuth;
-    const serverSettings = yield* ServerSettingsService;
+    yield* Effect.sync(resumeProviderUsageReads);
+    yield* Effect.addFinalizer(() => Effect.sync(stopProviderUsageReads));
     yield* cliConfig.fixPath;
 
     const config = yield* ServerConfig;
@@ -495,34 +480,6 @@ const makeServerProgram = (input: CliInput) =>
     if (process.env[SAINT_DESKTOP_BUNDLE_ID_ENV] === SAINT_BETA_BUNDLE_ID) {
       yield* startBetaUsageSnapshotJob(config.baseDir);
     }
-    // Optional Claude OAuth keepalive. Disabled by default because it touches
-    // Claude Code auth data in the background; users can opt in with
-    // SAINT_CLAUDE_KEEPALIVE=1.
-    const claudeKeepalive = createClaudeCredentialKeepaliveController({
-      homeDir: config.homeDir,
-      log: (message) => Effect.runFork(Effect.logInfo(message)),
-    });
-    const reconcileClaudeKeepalive = (settings: ServerSettings) =>
-      Effect.promise(() =>
-        claudeKeepalive.reconcile(
-          claudeCredentialKeepaliveTargets(settings, {
-            homeDir: config.homeDir,
-            stateDir: config.stateDir,
-          }),
-        ),
-      );
-    // Attach before reading the initial snapshot. The settings PubSub does not
-    // replay, so reading first could miss a disable/path update in the small
-    // window before the stream consumer subscribes.
-    const claudeKeepaliveSettingsChanges = yield* serverSettings.streamChanges.pipe(
-      Stream.toQueue({ capacity: "unbounded" }),
-    );
-    yield* reconcileClaudeKeepalive(yield* serverSettings.getSettings);
-    yield* Stream.fromQueue(claudeKeepaliveSettingsChanges).pipe(
-      Stream.runForEach(reconcileClaudeKeepalive),
-      Effect.ensuring(Effect.promise(() => claudeKeepalive.stop())),
-      Effect.forkChild,
-    );
 
     yield* Effect.logInfo("Saint running", makeServerStartupLogData(config));
     if (startupPairingUrl) {
