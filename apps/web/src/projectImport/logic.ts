@@ -67,7 +67,7 @@ export function buildProjectImportQueue(options: {
 
 export const PROJECT_IMPORT_CONCURRENCY = 4;
 
-/** Starts items in order with at most `limit` in flight; a stop keeps new items from starting and lets started ones finish. */
+/** Starts items in order with at most limit items in flight; a stop keeps new items from starting and lets started ones finish. */
 export async function forEachProjectImportItem<T>(
   items: readonly T[],
   limit: number,
