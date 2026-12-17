@@ -216,7 +216,6 @@ export function OpenThreadTabStrip(props: {
       );
       if (row) closeTabsInScope(tab.threadId, row.scope);
     };
-    // The sidebar's thread menu acts on this computer's threads; a remote tab gets only its close rows.
     if (
       hostId === LOCAL_HOST_ID &&
       showThreadContextMenu(tab.threadId, position, {
@@ -226,11 +225,31 @@ export function OpenThreadTabStrip(props: {
     ) {
       return;
     }
-    // A phone's closed sidebar sheet cannot show thread actions; keep the tab's close rows available.
     const api = readLocalNativeApi();
-    if (!api || closeItems.length === 0) return;
-    void api.contextMenu.show(closeItems, position).then((itemId) => {
-      if (itemId) onCloseAction(itemId);
+    if (!api) return;
+    const remoteItems =
+      hostId !== LOCAL_HOST_ID
+        ? [
+            ...(tab.threadId === activeThreadId
+              ? [{ id: "remote-tab-rename", label: "Rename thread" }]
+              : []),
+            { id: "remote-tab-copy-id", label: "Copy thread ID" },
+            { id: "remote-tab-close", label: "Close tab", separatorBefore: true },
+            ...closeItems,
+          ]
+        : closeItems;
+    if (remoteItems.length === 0) return;
+    void api.contextMenu.show(remoteItems, position).then((itemId) => {
+      if (!itemId) return;
+      if (itemId === "remote-tab-rename") {
+        props.onRenameActiveThread();
+      } else if (itemId === "remote-tab-copy-id") {
+        void navigator.clipboard?.writeText(tab.threadId);
+      } else if (itemId === "remote-tab-close") {
+        closeTab(tab.threadId, tab.projectId);
+      } else {
+        onCloseAction(itemId);
+      }
     });
   };
 
