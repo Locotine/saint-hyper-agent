@@ -5,6 +5,9 @@
 
 use std::sync::Arc;
 
+pub mod workspace;
+pub mod ws_proxy;
+
 use axum::{
     Json, Router,
     body::{Body, to_bytes},
@@ -36,6 +39,15 @@ impl AppState {
 pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/health", get(health_handler))
+        .route("/ws", get(ws_proxy::ws_proxy_handler))
+        .route(
+            "/api/rust/workspace/list",
+            get(workspace::list_workspace_handler),
+        )
+        .route(
+            "/api/rust/workspace/read",
+            get(workspace::read_workspace_handler),
+        )
         .fallback(proxy_fallback)
         .with_state(Arc::new(state))
 }
@@ -184,5 +196,112 @@ mod tests {
 
         proxy_server.abort();
         upstream_server.abort();
+    }
+
+    #[tokio::test]
+    async fn proxies_websocket_messages_bidirectionally() {
+        use axum::extract::WebSocketUpgrade;
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::{connect_async, tungstenite::Message as TungMessage};
+
+        let upstream_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let upstream_addr = upstream_listener.local_addr().expect("addr");
+        let upstream_app = Router::new().route(
+            "/ws",
+            get(|ws: WebSocketUpgrade| async move {
+                ws.on_upgrade(|mut socket| async move {
+                    while let Some(Ok(msg)) = socket.recv().await {
+                        if let axum::extract::ws::Message::Text(text) = msg {
+                            let _ = socket
+                                .send(axum::extract::ws::Message::Text(
+                                    format!("echo:{text}").into(),
+                                ))
+                                .await;
+                        }
+                    }
+                })
+            }),
+        );
+        let upstream_server = tokio::spawn(async move {
+            axum::serve(upstream_listener, upstream_app)
+                .await
+                .expect("serve upstream ws");
+        });
+
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let proxy_addr = proxy_listener.local_addr().expect("addr");
+        let proxy_app = build_router(AppState::new(Some(format!("http://{upstream_addr}"))));
+        let proxy_server = tokio::spawn(async move {
+            axum::serve(proxy_listener, proxy_app)
+                .await
+                .expect("serve proxy ws");
+        });
+
+        let (mut client, _) = connect_async(format!("ws://{proxy_addr}/ws"))
+            .await
+            .expect("connect ws");
+        client
+            .send(TungMessage::Text("hello-saint".into()))
+            .await
+            .expect("send");
+        let reply = client.next().await.expect("reply").expect("ok");
+        assert_eq!(reply, TungMessage::Text("echo:hello-saint".into()));
+
+        proxy_server.abort();
+        upstream_server.abort();
+    }
+
+    #[tokio::test]
+    async fn workspace_endpoints_list_read_and_block_traversal() {
+        let dir = std::env::temp_dir().join(format!(
+            "saint-rust-ws-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        std::fs::write(dir.join("hello.txt"), "rust-native-read").expect("write");
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let app = build_router(AppState::new(None));
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("serve");
+        });
+
+        let root_str = dir.to_string_lossy().to_string();
+        let client = reqwest::Client::new();
+        let list_resp: workspace::WorkspaceListResponse = client
+            .get(format!("http://{addr}/api/rust/workspace/list"))
+            .query(&[("root", root_str.as_str())])
+            .send()
+            .await
+            .expect("list")
+            .json()
+            .await
+            .expect("list json");
+        assert_eq!(list_resp.entries.len(), 1);
+        assert_eq!(list_resp.entries[0].name, "hello.txt");
+
+        let read_resp: workspace::WorkspaceReadResponse = client
+            .get(format!("http://{addr}/api/rust/workspace/read"))
+            .query(&[("root", root_str.as_str()), ("path", "hello.txt")])
+            .send()
+            .await
+            .expect("read")
+            .json()
+            .await
+            .expect("read json");
+        assert_eq!(read_resp.content, "rust-native-read");
+
+        let traversal = client
+            .get(format!("http://{addr}/api/rust/workspace/read"))
+            .query(&[("root", root_str.as_str()), ("path", "../../etc/passwd")])
+            .send()
+            .await
+            .expect("traversal");
+        assert_eq!(traversal.status(), StatusCode::BAD_REQUEST);
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
