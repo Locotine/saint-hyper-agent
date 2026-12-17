@@ -2,15 +2,38 @@
 
 ## 1.5.11 — 2026-12-17
 
-**Fixed the remote host GitLab key icon not appearing immediately on app startup, and switched the daily 08:00 ICT upstream Core & Security sync workflow to `Emanuele-web04/synara` with automatic checkpoint tracking.**
+**Fullscreen Mermaid diagram viewer, Projects header "Mark all as read", External MCP `saint_send_message`, remembered worktree base branches with upstream refresh, opt-in background compaction for Codex & Claude Code, unified high-performance Node/Bun SQLite engine with synchronous rollback guard, short Claude probe sessions replacing `claude auth status`, security & performance hardening, and immediate startup display of the remote host GitLab key icon.**
+
+### Added
+
+- **Fullscreen Mermaid diagram viewer (`apps/web/src/components/MermaidDiagram.tsx`)**: added an expand button on rendered Mermaid blocks to inspect complex diagrams in a fullscreen dialog while preserving responsive mobile PWA pinch-zoom.
+- **"Mark all as read" in Projects header (`apps/web/src/components/Sidebar.tsx`, `apps/web/src/components/sidebar/ProjectsHeader.tsx`)**: added a one-click action in the Projects header to clear unread badges across threads.
+- **External MCP `saint_send_message` tool (`packages/contracts/src/externalMcp.ts`, `apps/server/src/externalMcp/Layers/ExternalMcpGateway.ts`, `apps/web/src/components/settings/ExternalMcpSettingsPanel.tsx`, `docs/external-mcp.md`)**: allows paired external MCP clients to send follow-up messages to existing tasks under the opt-in `tasks:message` capability toggle.
+- **Remembered worktree base branch & upstream refresh (`apps/web/src/projectEnvironmentStore.ts`, `apps/server/src/git/Layers/GitCore.ts`, `apps/web/src/components/BranchToolbar.tsx`, `apps/web/src/routes/_chat.settings.tsx`)**: remembers the last chosen worktree base branch per project, adds `startFromUpstream` / `refreshWorktreeBase` support, and adds a `fetchBeforeCreatingWorktree` setting.
+- **Opt-in background compaction for Codex & Claude Code (`apps/server/src/provider/claudeBackgroundCompaction.ts`, `apps/server/src/provider/Layers/ClaudeAdapter.ts`, `apps/server/src/provider/Layers/CodexAdapter.ts`, `apps/web/src/routes/_chat.settings.tsx`, `docs/providers.md`)**: enables asynchronous context compaction for Codex 0.169+ (`--config features.async_compaction=true`) and Claude Code via Settings.
 
 ### Improved
 
-- **Checkpoint-based daily upstream Core & Security sync (`.github/workflows/upstream-sync.yml`, `scripts/scan-upstream.ts`)**: switched the scheduled 08:00 ICT (01:00 UTC) scanner to `Emanuele-web04/synara`; the first run scans from the Saint fork & rename baseline (after `v1.0.9` / `#2006`) to the present with pagination, and subsequent daily runs scan incrementally from the last 24h / saved checkpoint while deduplicating previously logged PRs and commits.
+- **Checkpoint-based daily upstream sync (`.github/workflows/upstream-sync.yml`, `scripts/scan-upstream.ts`)**: switched the scheduled 08:00 ICT (01:00 UTC) scanner to `Emanuele-web04/synara` across all merged PRs and commits; the initial run scans from the Saint fork & rename baseline (`v1.0.9` / `#2006`) to present with pagination, and subsequent daily runs scan incrementally from the saved checkpoint while deduplicating logged items.
+
+### Performance
+
+- **Unified high-performance SQLite engine for Node & Bun (`apps/server/src/persistence/sqliteEngine.ts`, `apps/server/src/persistence/BunSqliteClient.ts`, `apps/server/src/persistence/NodeSqliteClient.ts`, `apps/server/src/persistence/Layers/Sqlite.ts`)**: replaced the legacy client wrappers with a shared monomorphic SQLite engine featuring zero-allocation 0–3 param fast paths, reusable prepared transaction statements, and an atomic synchronous rollback guard verified on both Node and Bun.
+- **Faster workspace content search (`apps/server/src/workspaceContentSearch.ts`, `apps/web/src/components/FileSearchDialog.tsx`)**: added early-stop limits, Boyer–Moore–Horspool ASCII fast path, and `AbortSignal` cancellation for responsive large-repo searches.
+- **Bounded 48 MiB thread-detail cache (`apps/web/src/threadDetailCache.ts`, `apps/web/src/components/ChatView.tsx`)**: capped in-memory thread detail caching to 48 MiB with nested payload sizing and extracted `useChatThreadActions` to avoid unnecessary re-renders.
+- **Concurrent conversation import (`apps/server/src/projectImportRoute.ts`, `apps/web/src/projectImport/logic.ts`)**: split destination reservation and per-conversation locks so up to 4 conversations copy concurrently.
+- **Lighter Git status polling (`apps/server/src/git/Layers/GitCore.ts`, `apps/server/src/git/Layers/GitStatusBroadcaster.ts`)**: added generation-guarded single-flight deduplication and skipped unused remote metadata subprocesses (`includeRemoteMetadata?: boolean`).
 
 ### Fixed
 
+- **Claude health & usage probes no longer run `claude auth status` (`apps/server/src/provider/claudeProbeSession.ts`, `apps/server/src/provider/Layers/ProviderHealth.ts`, `apps/server/src/providerUsage/providers/claude.ts`, `apps/server/src/main.ts`, `docs/providers/claude.md`)**: replaced `claude auth status` health/usage probes and background keepalive (`claudeCredentialKeepalive`) with short message-free Claude probe sessions so single-use rotating OAuth refresh tokens are never raced or invalidated.
+- **Guarded steer rejection on ended turns (`packages/contracts/src/orchestration.ts`, `apps/server/src/provider/Layers/CodexAdapter.ts`, `apps/server/src/orchestration/Layers/ProviderCommandReactor.ts`)**: refuses guarded steer requests (`expectedActiveTurnId`) whose target turn is no longer running instead of misrouting them into a new turn.
+- **Codex CLI 0.177 compatibility & 64 KiB git status streaming (`apps/server/src/provider/codexAppServerManager.ts`, `apps/server/src/git/Layers/GitCore.ts`)**: fixed Codex 0.177 protocol compatibility and large (`>64 KiB`) git status output streaming.
 - **Remote host GitLab key icon appears immediately on app launch (`apps/web/src/components/GitLabAuthControl.tsx`)**: subscribed `GitLabAuthControl` to `hostConnections` and `addHostWsTransportStateListener` (`open` state) with bounded startup retries (`1s` → `3s` → `6s`) so the GitLab key icon loads and displays alongside the remote host status dot on initial launch without requiring navigating away and back.
+
+### Security
+
+- **Upstream security, Keychain & environment isolation fixes (`apps/server/src/provider/claudeProcessEnv.ts`, `apps/server/src/providerUsage/credentials.ts`)**: hardened provider environment sanitization and macOS Keychain credential handling.
 
 ## 1.5.10 — 2026-12-16
 

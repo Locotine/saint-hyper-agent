@@ -26,22 +26,34 @@ export const WHATS_NEW_ENTRIES: readonly WhatsNewEntry[] = [
     date: "Dec 17",
     features: [
       {
+        id: "mermaid-fullscreen-and-mark-all-read",
+        title: "Fullscreen Mermaid viewer & Mark all as read",
+        description:
+          "Open any Mermaid diagram in a fullscreen modal (with mobile PWA pinch-zoom preserved) and clear unread thread indicators across projects in one click from the Projects header.",
+      },
+      {
+        id: "worktree-base-branch-and-background-compaction",
+        title: "Remembered worktree base branch & Background compaction",
+        description:
+          "Saint now remembers your preferred worktree base branch per project (with optional fetch-before-create) and adds opt-in background compaction for Codex 0.169+ and Claude Code.",
+      },
+      {
+        id: "external-mcp-send-message",
+        title: "External MCP follow-up messaging (saint_send_message)",
+        description:
+          "Paired external MCP clients can now send follow-up messages to running tasks when you enable the tasks:message capability in Settings.",
+      },
+      {
+        id: "sqlite-engine-and-claude-probe-reliability",
+        title: "Faster SQLite engine, faster search & safer Claude probes",
+        description:
+          "Unified Node/Bun SQLite engine with synchronous rollback protection, 4x concurrent conversation imports, bounded 48 MiB thread cache, and message-free Claude probe sessions that never race OAuth refresh tokens.",
+      },
+      {
         id: "gitlab-key-icon-immediate-startup",
         title: "Remote host GitLab key icon on startup",
         description:
           "The GitLab key icon now appears immediately alongside each remote host's connection status on app launch instead of waiting until you switch views and return.",
-      },
-      {
-        id: "live-gitlab-token-terminal-reload",
-        title: "Automatic GitLab token reload in running terminals",
-        description:
-          "Renewing an expired GitLab session now refreshes git, gitlab-login, glab, and shell environment variables automatically in already-open terminals without restarting them.",
-      },
-      {
-        id: "explorer-out-of-root-downloads-and-stability",
-        title: "Stable Explorer Back/Up navigation & out-of-root downloads",
-        description:
-          "Navigating outside the active project folder on remote hosts no longer triggers WebSocket reconnect loops, and downloading browsed files or ZIP folders works while preserving multi-client isolation.",
       },
     ],
   },
