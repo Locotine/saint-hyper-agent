@@ -1040,6 +1040,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "saint-providers"
+version = "1.5.12"
+dependencies = [
+ "saint-contracts",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "saint-server"
 version = "1.5.12"
 dependencies = [

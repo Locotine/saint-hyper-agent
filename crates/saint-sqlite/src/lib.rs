@@ -85,6 +85,40 @@ pub struct AutomationRow {
     pub archived_at: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrchestrationEventRow {
+    pub sequence: i64,
+    pub event_id: String,
+    pub aggregate_kind: String,
+    pub stream_id: String,
+    pub stream_version: i64,
+    pub event_type: String,
+    pub occurred_at: String,
+    pub command_id: Option<String>,
+    pub causation_event_id: Option<String>,
+    pub correlation_id: Option<String>,
+    pub actor_kind: String,
+    pub payload_json: String,
+    pub metadata_json: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewOrchestrationEvent {
+    pub event_id: String,
+    pub aggregate_kind: String,
+    pub stream_id: String,
+    pub stream_version: i64,
+    pub event_type: String,
+    pub occurred_at: String,
+    pub command_id: Option<String>,
+    pub causation_event_id: Option<String>,
+    pub correlation_id: Option<String>,
+    pub actor_kind: String,
+    pub payload_json: String,
+    pub metadata_json: String,
+}
+
 pub struct SqliteStore {
     conn: Connection,
 }
@@ -290,6 +324,71 @@ impl SqliteStore {
                     created_at: row.get(9)?,
                     updated_at: row.get(10)?,
                     archived_at: row.get(11)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Appends one event to `orchestration_events` (mirrors `001_OrchestrationEvents.ts`).
+    pub fn append_orchestration_event(
+        &self,
+        event: &NewOrchestrationEvent,
+    ) -> Result<i64, SqliteStoreError> {
+        self.conn.execute(
+            "INSERT INTO orchestration_events (
+                event_id, aggregate_kind, stream_id, stream_version, event_type,
+                occurred_at, command_id, causation_event_id, correlation_id,
+                actor_kind, payload_json, metadata_json
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            rusqlite::params![
+                event.event_id,
+                event.aggregate_kind,
+                event.stream_id,
+                event.stream_version,
+                event.event_type,
+                event.occurred_at,
+                event.command_id,
+                event.causation_event_id,
+                event.correlation_id,
+                event.actor_kind,
+                event.payload_json,
+                event.metadata_json,
+            ],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    /// Reads ordered events for one aggregate stream.
+    pub fn list_orchestration_events_by_stream(
+        &self,
+        aggregate_kind: &str,
+        stream_id: &str,
+    ) -> Result<Vec<OrchestrationEventRow>, SqliteStoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT sequence, event_id, aggregate_kind, stream_id, stream_version, event_type,
+                    occurred_at, command_id, causation_event_id, correlation_id,
+                    actor_kind, payload_json, metadata_json
+             FROM orchestration_events
+             WHERE aggregate_kind = ?1 AND stream_id = ?2
+             ORDER BY sequence ASC",
+        )?;
+        let rows = stmt
+            .query_map(rusqlite::params![aggregate_kind, stream_id], |row| {
+                Ok(OrchestrationEventRow {
+                    sequence: row.get(0)?,
+                    event_id: row.get(1)?,
+                    aggregate_kind: row.get(2)?,
+                    stream_id: row.get(3)?,
+                    stream_version: row.get(4)?,
+                    event_type: row.get(5)?,
+                    occurred_at: row.get(6)?,
+                    command_id: row.get(7)?,
+                    causation_event_id: row.get(8)?,
+                    correlation_id: row.get(9)?,
+                    actor_kind: row.get(10)?,
+                    payload_json: row.get(11)?,
+                    metadata_json: row.get(12)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;

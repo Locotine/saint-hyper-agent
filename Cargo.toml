@@ -4,6 +4,7 @@ members = [
   "crates/saint-contracts",
   "crates/saint-core",
   "crates/saint-git",
+  "crates/saint-providers",
   "crates/saint-sqlite",
   "crates/saint-server",
 ]
