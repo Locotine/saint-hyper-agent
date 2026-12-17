@@ -4,9 +4,14 @@
 use std::{path::Path, sync::Arc};
 
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use walkdir::WalkDir;
 
 use crate::{AppState, http_native::resolve_contained_path, rpc_ws::RpcError};
+
+fn file_version_sha256(bytes: &[u8]) -> String {
+    format!("sha256:{}", hex::encode(Sha256::digest(bytes)))
+}
 
 fn req_str<'a>(payload: &'a Value, key: &str) -> Result<&'a str, RpcError> {
     payload
@@ -268,17 +273,7 @@ pub async fn handle(_state: Arc<AppState>, method: &str, payload: Value) -> Resu
             };
             let meta = std::fs::symlink_metadata(&target).ok();
             let symlink = meta.as_ref().is_some_and(|m| m.file_type().is_symlink());
-            let version = std::fs::metadata(&target)
-                .ok()
-                .map(|m| {
-                    let mtime = m
-                        .modified()
-                        .ok()
-                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                        .map(|d| d.as_millis())
-                        .unwrap_or(0);
-                    format!("{}:{}", m.len(), mtime)
-                });
+            let version = file_version_sha256(&raw_bytes);
             Ok(json!({
                 "relativePath": rel,
                 "contents": contents,
@@ -293,13 +288,41 @@ pub async fn handle(_state: Arc<AppState>, method: &str, payload: Value) -> Resu
             let cwd = req_str(&payload, "cwd")?;
             let rel = req_str(&payload, "relativePath")?;
             let contents = payload.get("contents").and_then(Value::as_str).unwrap_or("");
+            let expected_version = payload
+                .get("expectedVersion")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty());
+            let encoding = payload.get("encoding").and_then(Value::as_str);
+            let line_ending = payload.get("lineEnding").and_then(Value::as_str);
             let target = resolve_contained_path(Path::new(cwd), rel).map_err(RpcError::new)?;
+            if let Some(expected) = expected_version {
+                if let Ok(existing) = std::fs::read(&target) {
+                    let actual = file_version_sha256(&existing);
+                    if actual != expected {
+                        return Err(RpcError::new(
+                            "File changed on disk. Reload before saving.",
+                        ));
+                    }
+                }
+            }
+            let normalized = match line_ending {
+                Some("crlf") => contents.replace("\r\n", "\n").replace('\r', "\n").replace('\n', "\r\n"),
+                Some("cr") => contents.replace("\r\n", "\n").replace('\n', "\r"),
+                Some("lf") => contents.replace("\r\n", "\n").replace('\r', "\n"),
+                _ => contents.to_string(),
+            };
+            let mut bytes = Vec::with_capacity(normalized.len() + 3);
+            if encoding == Some("utf8-bom") {
+                bytes.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+            }
+            bytes.extend_from_slice(normalized.as_bytes());
             if let Some(parent) = target.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
-            std::fs::write(&target, contents)
+            std::fs::write(&target, &bytes)
                 .map_err(|e| RpcError::new(format!("Failed to write {rel}: {e}")))?;
-            Ok(json!({ "relativePath": rel, "sizeBytes": contents.len() }))
+            let version = file_version_sha256(&bytes);
+            Ok(json!({ "relativePath": rel, "version": version }))
         }
         "projects.createEntry" => {
             let cwd = req_str(&payload, "cwd")?;
@@ -436,8 +459,10 @@ pub async fn handle(_state: Arc<AppState>, method: &str, payload: Value) -> Resu
                         "hasWorkingTreeChanges": false,
                         "workingTree": { "files": [], "insertions": 0, "deletions": 0 },
                         "hasUpstream": false,
+                        "upstreamBranch": Value::Null,
                         "aheadCount": 0,
                         "behindCount": 0,
+                        "pr": Value::Null,
                     });
                 };
                 let stats = if st.entries.is_empty() {
@@ -473,6 +498,7 @@ pub async fn handle(_state: Arc<AppState>, method: &str, payload: Value) -> Resu
                         "deletions": stats.deletions,
                     },
                     "hasUpstream": st.upstream.is_some(),
+                    "upstreamBranch": st.upstream,
                     "aheadCount": st.ahead,
                     "behindCount": st.behind,
                     "pr": Value::Null,
@@ -491,7 +517,20 @@ pub async fn handle(_state: Arc<AppState>, method: &str, payload: Value) -> Resu
                     "hasOriginRemote": false,
                 }));
             }
-            let branches = saint_git::git_list_branches(cwd).unwrap_or_default();
+            let raw_branches = saint_git::git_list_branches(cwd).unwrap_or_default();
+            let branches: Vec<Value> = raw_branches
+                .iter()
+                .map(|b| {
+                    let is_default = matches!(b.name.as_str(), "main" | "master")
+                        || (raw_branches.len() == 1 && b.current);
+                    json!({
+                        "name": b.name,
+                        "current": b.current,
+                        "isDefault": is_default,
+                        "worktreePath": Value::Null,
+                    })
+                })
+                .collect();
             let has_origin = saint_git::git_status(cwd)
                 .map(|s| s.upstream.is_some())
                 .unwrap_or(false);
@@ -545,26 +584,128 @@ pub async fn handle(_state: Arc<AppState>, method: &str, payload: Value) -> Resu
             Ok(json!({ "ok": true }))
         }
         "git.readWorkingTreeDiff" => {
-            let cwd = Path::new(req_str(&payload, "cwd")?);
-            let diff = saint_git::git_read_working_tree_diff(cwd).map_err(|e| RpcError::new(e.to_string()))?;
-            Ok(json!({ "diff": diff, "patch": diff }))
+            let cwd = req_str(&payload, "cwd")?.to_string();
+            let scope = payload
+                .get("scope")
+                .and_then(Value::as_str)
+                .unwrap_or("workingTree")
+                .to_string();
+            let compare_ref = payload
+                .get("compareRef")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            let file_path = payload
+                .get("filePath")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            let diff = tokio::task::spawn_blocking(move || {
+                saint_git::git_read_working_tree_diff_scoped(
+                    Path::new(&cwd),
+                    &scope,
+                    compare_ref.as_deref(),
+                    file_path.as_deref(),
+                )
+            })
+            .await
+            .map_err(|e| RpcError::new(e.to_string()))?
+            .map_err(|e| RpcError::new(e.to_string()))?;
+            const MAX_DIFF_BYTES: usize = 2_000_000;
+            let (patch, truncated) = if diff.len() > MAX_DIFF_BYTES {
+                let mut end = MAX_DIFF_BYTES;
+                while end > 0 && !diff.is_char_boundary(end) {
+                    end -= 1;
+                }
+                (diff[..end].to_string(), true)
+            } else {
+                (diff, false)
+            };
+            Ok(json!({ "patch": patch, "truncated": truncated }))
         }
         "git.workingTreeDiffStats" => {
-            let cwd = Path::new(req_str(&payload, "cwd")?);
-            let stats = saint_git::git_working_tree_diff_stats(cwd).map_err(|e| RpcError::new(e.to_string()))?;
-            Ok(serde_json::to_value(stats).unwrap_or_else(|_| json!({})))
+            let cwd = req_str(&payload, "cwd")?.to_string();
+            let scope = payload
+                .get("scope")
+                .and_then(Value::as_str)
+                .unwrap_or("workingTree")
+                .to_string();
+            let compare_ref = payload
+                .get("compareRef")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            let stats = tokio::task::spawn_blocking(move || {
+                saint_git::git_working_tree_diff_stats_scoped(
+                    Path::new(&cwd),
+                    &scope,
+                    compare_ref.as_deref(),
+                )
+            })
+            .await
+            .map_err(|e| RpcError::new(e.to_string()))?
+            .map_err(|e| RpcError::new(e.to_string()))?;
+            Ok(json!({
+                "additions": stats.insertions,
+                "deletions": stats.deletions,
+                "fileCount": stats.files_changed,
+            }))
         }
         "git.readFileAtRev" => {
-            let cwd = Path::new(req_str(&payload, "cwd")?);
-            let rev = payload.get("rev").and_then(Value::as_str).unwrap_or("HEAD");
-            let rel = req_str(&payload, "relativePath")?;
-            let contents = saint_git::git_read_file_at_rev(cwd, rev, rel).map_err(|e| RpcError::new(e.to_string()))?;
-            Ok(json!({ "contents": contents }))
+            let cwd = req_str(&payload, "cwd")?.to_string();
+            let file_path = payload
+                .get("filePath")
+                .or_else(|| payload.get("relativePath"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| RpcError::new("Missing required field: filePath"))?
+                .to_string();
+            let rev = payload.get("rev").and_then(Value::as_str).map(ToString::to_string);
+            let base = payload.get("base").and_then(Value::as_str).map(ToString::to_string);
+            let max_bytes = payload
+                .get("maxBytes")
+                .and_then(Value::as_u64)
+                .map(|n| n.clamp(1, 1_000_000) as usize)
+                .unwrap_or(1_000_000);
+            let res = tokio::task::spawn_blocking(move || {
+                saint_git::git_read_file_at_rev_detailed(
+                    Path::new(&cwd),
+                    rev.as_deref(),
+                    base.as_deref(),
+                    &file_path,
+                )
+            })
+            .await
+            .map_err(|e| RpcError::new(e.to_string()))?;
+            let (contents, truncated) = if res.contents.len() > max_bytes {
+                let mut end = max_bytes;
+                while end > 0 && !res.contents.is_char_boundary(end) {
+                    end -= 1;
+                }
+                (res.contents[..end].to_string(), true)
+            } else {
+                (res.contents, false)
+            };
+            Ok(json!({
+                "contents": contents,
+                "resolvedRev": res.resolved_rev,
+                "missing": res.missing,
+                "truncated": truncated,
+            }))
         }
         "git.listRecentCommits" => {
             let cwd = Path::new(req_str(&payload, "cwd")?);
             let limit = payload.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize;
-            let commits = saint_git::git_list_recent_commits(cwd, limit).map_err(|e| RpcError::new(e.to_string()))?;
+            let raw_commits =
+                saint_git::git_list_recent_commits(cwd, limit).map_err(|e| RpcError::new(e.to_string()))?;
+            let commits: Vec<Value> = raw_commits
+                .into_iter()
+                .map(|c| {
+                    json!({
+                        "sha": c.hash,
+                        "shortSha": c.short_hash,
+                        "subject": c.subject,
+                        "committedAt": c.authored_at,
+                    })
+                })
+                .collect();
             Ok(json!({ "commits": commits }))
         }
         "git.blameLine" => {

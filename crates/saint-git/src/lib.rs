@@ -212,19 +212,79 @@ pub fn git_unstage_files(cwd: &Path, paths: &[String]) -> Result<(), GitError> {
 }
 
 pub fn git_read_working_tree_diff(cwd: &Path) -> Result<String, GitError> {
-    let staged = run_git(cwd, &["diff", "--cached"]).unwrap_or_default();
-    let unstaged = run_git(cwd, &["diff"]).unwrap_or_default();
-    let mut combined = String::new();
-    if !staged.is_empty() {
-        combined.push_str(&staged);
-    }
-    if !unstaged.is_empty() {
-        if !combined.is_empty() && !combined.ends_with('\n') {
-            combined.push('\n');
+    git_read_working_tree_diff_scoped(cwd, "workingTree", None, None)
+}
+
+pub fn git_read_working_tree_diff_scoped(
+    cwd: &Path,
+    scope: &str,
+    compare_ref: Option<&str>,
+    file_path: Option<&str>,
+) -> Result<String, GitError> {
+    let mut args: Vec<&str> = vec!["diff", "--no-ext-diff", "-M"];
+    match scope {
+        "staged" => args.push("--cached"),
+        "unstaged" => {}
+        "ref" => {
+            if let Some(r) = compare_ref.filter(|s| !s.is_empty() && !s.starts_with('-')) {
+                args.push(r);
+            } else {
+                args.push("HEAD");
+            }
         }
-        combined.push_str(&unstaged);
+        "branch" => {
+            if let Ok(base) = run_git(cwd, &["merge-base", "HEAD", "@{upstream}"]) {
+                let base_trimmed = base.trim().to_string();
+                let mut owned_args: Vec<String> = vec![
+                    "diff".into(),
+                    "--no-ext-diff".into(),
+                    "-M".into(),
+                    base_trimmed,
+                ];
+                if let Some(fp) = file_path.filter(|s| !s.is_empty()) {
+                    owned_args.push("--".into());
+                    owned_args.push(fp.into());
+                }
+                let refs: Vec<&str> = owned_args.iter().map(String::as_str).collect();
+                return Ok(run_git(cwd, &refs).unwrap_or_default());
+            }
+            args.push("HEAD");
+        }
+        _ => {
+            // Default `workingTree`: diff HEAD against working tree when HEAD exists;
+            // fall back to staged + unstaged on unborn branches.
+            if run_git(cwd, &["rev-parse", "--verify", "HEAD"]).is_ok() {
+                args.push("HEAD");
+            } else {
+                let mut staged_args = vec!["diff", "--no-ext-diff", "-M", "--cached"];
+                let mut unstaged_args = vec!["diff", "--no-ext-diff", "-M"];
+                if let Some(fp) = file_path.filter(|s| !s.is_empty()) {
+                    staged_args.push("--");
+                    staged_args.push(fp);
+                    unstaged_args.push("--");
+                    unstaged_args.push(fp);
+                }
+                let staged = run_git(cwd, &staged_args).unwrap_or_default();
+                let unstaged = run_git(cwd, &unstaged_args).unwrap_or_default();
+                let mut combined = String::new();
+                if !staged.is_empty() {
+                    combined.push_str(&staged);
+                }
+                if !unstaged.is_empty() {
+                    if !combined.is_empty() && !combined.ends_with('\n') {
+                        combined.push('\n');
+                    }
+                    combined.push_str(&unstaged);
+                }
+                return Ok(combined);
+            }
+        }
     }
-    Ok(combined)
+    if let Some(fp) = file_path.filter(|s| !s.is_empty()) {
+        args.push("--");
+        args.push(fp);
+    }
+    Ok(run_git(cwd, &args).unwrap_or_default())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -235,10 +295,7 @@ pub struct GitDiffStats {
     pub deletions: u32,
 }
 
-pub fn git_working_tree_diff_stats(cwd: &Path) -> Result<GitDiffStats, GitError> {
-    let out = run_git(cwd, &["diff", "HEAD", "--numstat"])
-        .or_else(|_| run_git(cwd, &["diff", "--numstat"]))
-        .unwrap_or_default();
+fn parse_numstat(out: &str) -> GitDiffStats {
     let mut files_changed = 0u32;
     let mut insertions = 0u32;
     let mut deletions = 0u32;
@@ -252,16 +309,91 @@ pub fn git_working_tree_diff_stats(cwd: &Path) -> Result<GitDiffStats, GitError>
             deletions += del;
         }
     }
-    Ok(GitDiffStats {
+    GitDiffStats {
         files_changed,
         insertions,
         deletions,
-    })
+    }
+}
+
+pub fn git_working_tree_diff_stats(cwd: &Path) -> Result<GitDiffStats, GitError> {
+    git_working_tree_diff_stats_scoped(cwd, "workingTree", None)
+}
+
+pub fn git_working_tree_diff_stats_scoped(
+    cwd: &Path,
+    scope: &str,
+    compare_ref: Option<&str>,
+) -> Result<GitDiffStats, GitError> {
+    let out = match scope {
+        "staged" => run_git(cwd, &["diff", "--cached", "--numstat"]).unwrap_or_default(),
+        "unstaged" => run_git(cwd, &["diff", "--numstat"]).unwrap_or_default(),
+        "ref" => {
+            let r = compare_ref.filter(|s| !s.is_empty() && !s.starts_with('-')).unwrap_or("HEAD");
+            run_git(cwd, &["diff", r, "--numstat"]).unwrap_or_default()
+        }
+        "branch" => {
+            if let Ok(base) = run_git(cwd, &["merge-base", "HEAD", "@{upstream}"]) {
+                run_git(cwd, &["diff", base.trim(), "--numstat"]).unwrap_or_default()
+            } else {
+                run_git(cwd, &["diff", "HEAD", "--numstat"]).unwrap_or_default()
+            }
+        }
+        _ => run_git(cwd, &["diff", "HEAD", "--numstat"])
+            .or_else(|_| run_git(cwd, &["diff", "--numstat"]))
+            .unwrap_or_default(),
+    };
+    Ok(parse_numstat(&out))
 }
 
 pub fn git_read_file_at_rev(cwd: &Path, rev: &str, relative_path: &str) -> Result<String, GitError> {
     let spec = format!("{rev}:{relative_path}");
     run_git(cwd, &["show", &spec])
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitFileAtRev {
+    pub contents: String,
+    pub resolved_rev: String,
+    pub missing: bool,
+}
+
+pub fn git_read_file_at_rev_detailed(
+    cwd: &Path,
+    rev: Option<&str>,
+    base: Option<&str>,
+    file_path: &str,
+) -> GitFileAtRev {
+    let normalized = file_path.replace('\\', "/");
+    let resolved_rev = match base {
+        Some("index") => ":0".to_string(),
+        Some("branch") => run_git(cwd, &["merge-base", "HEAD", "@{upstream}"])
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "HEAD".to_string()),
+        _ => rev
+            .filter(|s| !s.is_empty() && !s.starts_with('-'))
+            .unwrap_or("HEAD")
+            .to_string(),
+    };
+    let spec = if resolved_rev == ":0" {
+        format!(":{normalized}")
+    } else {
+        format!("{resolved_rev}:{normalized}")
+    };
+    match run_git(cwd, &["show", &spec]) {
+        Ok(contents) => GitFileAtRev {
+            contents,
+            resolved_rev,
+            missing: false,
+        },
+        Err(_) => GitFileAtRev {
+            contents: String::new(),
+            resolved_rev,
+            missing: true,
+        },
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

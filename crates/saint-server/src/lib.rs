@@ -97,6 +97,8 @@ pub struct AppState {
         Arc<std::sync::RwLock<Option<(std::time::Instant, serde_json::Value)>>>,
     pub editors_cache: Arc<std::sync::OnceLock<Vec<String>>>,
     pub claude_sessions: Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
+    pub editor: crate::rpc::editor::EditorIntelligenceRuntime,
+    pub editor_debug: crate::rpc::editor_debug::EditorDebugRuntime,
 }
 
 impl AppState {
@@ -164,6 +166,8 @@ impl AppState {
             provider_statuses_cache: Arc::new(std::sync::RwLock::new(None)),
             editors_cache: Arc::new(std::sync::OnceLock::new()),
             claude_sessions: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            editor: crate::rpc::editor::EditorIntelligenceRuntime::new(),
+            editor_debug: crate::rpc::editor_debug::EditorDebugRuntime::new(),
         }
     }
 }

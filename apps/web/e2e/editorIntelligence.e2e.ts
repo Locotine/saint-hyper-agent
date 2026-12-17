@@ -137,7 +137,11 @@ async function seed(page: Page) {
         threadId,
         projectId,
         title: "Native editor intelligence",
-        modelSelection: { provider: "codex", model: "gpt-5.4" },
+        modelSelection: {
+          provider: "codex",
+          model: "gpt-5.4",
+          options: { reasoningEffort: "medium" },
+        },
         runtimeMode: "full-access",
         interactionMode: "default",
         branch: "main",

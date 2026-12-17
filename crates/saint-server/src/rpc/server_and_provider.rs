@@ -389,10 +389,10 @@ pub async fn handle(
         "economy.agent" => RpcOutcome::Unary(Ok(json!({ "ok": true }))),
 
         // --- Editor / UI Sync / Device / Computer ---
-        "editor.intelligence" => RpcOutcome::Unary(Ok(json!({ "items": [] }))),
-        "editor.debug.start" | "editor.debug.action" | "editor.debug.poll" => {
-            RpcOutcome::Unary(Err(RpcError::new("Native debugger session is not active.")))
-        }
+        "editor.intelligence" => RpcOutcome::Unary(state.editor.request(payload).await),
+        "editor.debug.start" => RpcOutcome::Unary(state.editor_debug.start(payload).await),
+        "editor.debug.action" => RpcOutcome::Unary(state.editor_debug.action(payload).await),
+        "editor.debug.poll" => RpcOutcome::Unary(state.editor_debug.poll(payload).await),
         "uiSync.seed" => RpcOutcome::Unary(Ok(json!({ "ops": [], "version": 0, "presence": [] }))),
         "uiSync.applyOps" => {
             let _ = state.events.ui_sync.send(payload.clone());
