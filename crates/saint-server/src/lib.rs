@@ -5,6 +5,7 @@
 
 use std::sync::Arc;
 
+pub mod git_routes;
 pub mod workspace;
 pub mod ws_proxy;
 
@@ -47,6 +48,11 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/rust/workspace/read",
             get(workspace::read_workspace_handler),
+        )
+        .route("/api/rust/git/status", get(git_routes::git_status_handler))
+        .route(
+            "/api/rust/git/branches",
+            get(git_routes::git_branches_handler),
         )
         .fallback(proxy_fallback)
         .with_state(Arc::new(state))

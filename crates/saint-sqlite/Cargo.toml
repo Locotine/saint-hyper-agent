@@ -1,0 +1,13 @@
+[package]
+name = "saint-sqlite"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "SQLite persistence layer compatible with Saint's existing state.sqlite schema"
+
+[dependencies]
+rusqlite = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
