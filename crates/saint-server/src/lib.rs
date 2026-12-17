@@ -7,9 +7,14 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+pub mod auth;
+pub mod config;
 pub mod db_routes;
 pub mod git_routes;
+pub mod http_native;
 pub mod orchestration_routes;
+pub mod rpc;
+pub mod rpc_ws;
 pub mod workspace;
 pub mod ws_proxy;
 
@@ -25,7 +30,36 @@ use reqwest::Client;
 use saint_contracts::HealthResponse;
 use saint_core::orchestration::OrchestrationSnapshot;
 use saint_providers::ProviderRegistry;
-use tokio::sync::Mutex;
+use saint_sqlite::SqliteStore;
+use saint_terminal::TerminalManager;
+use tokio::sync::{Mutex, broadcast};
+
+use crate::{auth::AuthRuntime, config::ServerConfig};
+
+#[derive(Clone)]
+pub struct EventBus {
+    pub orchestration: broadcast::Sender<serde_json::Value>,
+    pub todos: broadcast::Sender<serde_json::Value>,
+    pub automations: broadcast::Sender<serde_json::Value>,
+    pub config: broadcast::Sender<serde_json::Value>,
+    pub settings: broadcast::Sender<serde_json::Value>,
+    pub lifecycle: broadcast::Sender<serde_json::Value>,
+    pub ui_sync: broadcast::Sender<serde_json::Value>,
+}
+
+impl Default for EventBus {
+    fn default() -> Self {
+        Self {
+            orchestration: broadcast::channel(512).0,
+            todos: broadcast::channel(128).0,
+            automations: broadcast::channel(128).0,
+            config: broadcast::channel(64).0,
+            settings: broadcast::channel(64).0,
+            lifecycle: broadcast::channel(64).0,
+            ui_sync: broadcast::channel(128).0,
+        }
+    }
+}
 
 const HOP_BY_HOP_HEADERS: &[&str] = &[
     "connection",
@@ -48,6 +82,12 @@ fn is_hop_by_hop(name: &str) -> bool {
 pub struct AppState {
     pub upstream_url: Option<String>,
     pub db_path: Option<PathBuf>,
+    pub db: Option<Arc<std::sync::Mutex<SqliteStore>>>,
+    pub config: Arc<ServerConfig>,
+    pub auth: Arc<AuthRuntime>,
+    pub terminal: TerminalManager,
+    pub events: EventBus,
+    pub started_at: std::time::Instant,
     pub http_client: Client,
     pub orchestration: Arc<Mutex<OrchestrationSnapshot>>,
     pub providers: Arc<ProviderRegistry>,
@@ -59,17 +99,53 @@ impl AppState {
     }
 
     pub fn with_db(upstream_url: Option<String>, db_path: Option<PathBuf>) -> Self {
+        let mut cfg = ServerConfig::from_env_and_args();
+        cfg.upstream_url = upstream_url.clone();
+        if let Some(ref p) = db_path {
+            cfg.db_path = p.clone();
+        }
+        Self::from_config_inner(cfg, db_path, upstream_url.is_none())
+    }
+
+    pub fn from_config(config: ServerConfig) -> Self {
+        config.ensure_dirs();
+        let db_path = Some(config.db_path.clone());
+        let is_standalone = config.upstream_url.is_none();
+        Self::from_config_inner(config, db_path, is_standalone)
+    }
+
+    fn from_config_inner(config: ServerConfig, db_path: Option<PathBuf>, open_rw_db: bool) -> Self {
         let initial_snapshot = db_path
             .as_deref()
             .map(orchestration_routes::replay_snapshot_from_sqlite)
             .unwrap_or_default();
+        let db = if open_rw_db {
+            if let Some(ref p) = db_path {
+                SqliteStore::open_and_migrate(p)
+                    .ok()
+                    .map(|s| Arc::new(std::sync::Mutex::new(s)))
+            } else {
+                SqliteStore::open_in_memory()
+                    .ok()
+                    .and_then(|s| s.run_migrations().ok().map(|_| s))
+                    .map(|s| Arc::new(std::sync::Mutex::new(s)))
+            }
+        } else {
+            None
+        };
         let http_client = Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap_or_else(|_| Client::new());
         Self {
-            upstream_url: upstream_url.map(|u| u.trim_end_matches('/').to_string()),
+            upstream_url: config.upstream_url.as_ref().map(|u| u.trim_end_matches('/').to_string()),
             db_path,
+            db,
+            config: Arc::new(config),
+            auth: Arc::new(AuthRuntime::default()),
+            terminal: TerminalManager::new(),
+            events: EventBus::default(),
+            started_at: std::time::Instant::now(),
             http_client,
             orchestration: Arc::new(Mutex::new(initial_snapshot)),
             providers: Arc::new(ProviderRegistry::with_defaults()),
@@ -78,7 +154,8 @@ impl AppState {
 }
 
 pub fn build_router(state: AppState) -> Router {
-    Router::new()
+    let standalone = state.upstream_url.is_none();
+    let mut router = Router::new()
         .route("/health", get(health_handler))
         .route("/api/rust/health", get(rust_health_handler))
         .route(
@@ -117,9 +194,22 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/rust/threads/turn/stream",
             post(orchestration_routes::stream_turn_handler),
-        )
-        .fallback(proxy_fallback)
-        .with_state(Arc::new(state))
+        );
+
+    if standalone {
+        router = router
+            .route("/ws/negotiate", get(http_native::get_ws_negotiate))
+            .route("/api/auth/session", get(auth::get_session))
+            .route("/api/auth/bootstrap", post(auth::post_bootstrap))
+            .route("/api/auth/pairing-token", post(auth::post_pairing_token))
+            .route("/api/auth/ws-token", post(auth::post_ws_token))
+            .route("/api/auth/logout", post(auth::post_logout))
+            .route("/api/auth/clients", get(auth::get_clients))
+            .route("/api/workspace/upload", post(http_native::post_workspace_upload))
+            .route("/api/workspace/download", get(http_native::get_workspace_download));
+    }
+
+    router.fallback(proxy_fallback).with_state(Arc::new(state))
 }
 
 async fn rust_health_handler(State(state): State<Arc<AppState>>) -> Json<HealthResponse> {
@@ -192,17 +282,28 @@ async fn proxy_fallback(State(state): State<Arc<AppState>>, req: Request) -> Res
         let uri = parts.uri.clone();
         let headers = parts.headers.clone();
         return match WebSocketUpgrade::from_request_parts(&mut parts, &state).await {
-            Ok(ws) => ws_proxy::handle_ws_upgrade(ws, uri, headers, state).await,
+            Ok(ws) => {
+                if state.upstream_url.is_some() {
+                    ws_proxy::handle_ws_upgrade(ws, uri, headers, state).await
+                } else if uri.path() == "/ws/bootstrap" {
+                    rpc_ws::handle_native_ws_bootstrap(ws, headers, state).await
+                } else {
+                    rpc_ws::handle_native_ws_feature(ws, uri, headers, state).await
+                }
+            }
             Err(rejection) => rejection.into_response(),
         };
     }
 
     let Some(upstream) = state.upstream_url.as_deref() else {
+        if req.method() == axum::http::Method::GET || req.method() == axum::http::Method::HEAD {
+            return http_native::serve_static_or_spa(&state, req.uri().path()).await;
+        }
         return (
-            StatusCode::NOT_IMPLEMENTED,
+            StatusCode::NOT_FOUND,
             Json(serde_json::json!({
-                "error": "route_not_migrated",
-                "message": "This route is not yet migrated to saint-server (Rust) and no upstream Bun server is configured."
+                "error": "not_found",
+                "message": format!("Route not found: {} {}", req.method(), req.uri().path())
             })),
         )
             .into_response();

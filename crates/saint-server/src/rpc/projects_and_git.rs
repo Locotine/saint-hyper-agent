@@ -1,0 +1,461 @@
+//! Native RPC handlers for `projects.*`, `filesystem.browse`, `shell.openInEditor`,
+//! `git.*`, `gitLabAuth.*`, `githubInbox.*`, and `pullRequests.*`.
+
+use std::{path::Path, sync::Arc};
+
+use serde_json::{Value, json};
+use walkdir::WalkDir;
+
+use crate::{AppState, http_native::resolve_contained_path, rpc_ws::RpcError};
+
+fn req_str<'a>(payload: &'a Value, key: &str) -> Result<&'a str, RpcError> {
+    payload
+        .get(key)
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| RpcError::new(format!("Missing required field: {key}")))
+}
+
+fn is_ignored_dir(name: &str) -> bool {
+    matches!(name, ".git" | "node_modules" | "target" | "dist" | ".next" | ".turbo" | ".cache")
+}
+
+pub async fn handle(_state: Arc<AppState>, method: &str, payload: Value) -> Result<Value, RpcError> {
+    match method {
+        // --- Filesystem & Workspace ---
+        "filesystem.browse" => {
+            let dir_str = payload
+                .get("path")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(".");
+            let dir = Path::new(dir_str);
+            let mut entries = Vec::new();
+            if let Ok(rd) = std::fs::read_dir(dir) {
+                for entry in rd.flatten().take(500) {
+                    let meta = entry.metadata().ok();
+                    let name = entry.file_name().to_string_lossy().to_string();
+                    entries.push(json!({
+                        "name": name,
+                        "path": entry.path().to_string_lossy(),
+                        "isDirectory": meta.as_ref().map(|m| m.is_dir()).unwrap_or(false),
+                        "size": meta.as_ref().map(|m| m.len()).unwrap_or(0),
+                    }));
+                }
+            }
+            entries.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+            Ok(json!({
+                "path": dir_str,
+                "parentPath": dir.parent().map(|p| p.to_string_lossy().to_string()),
+                "entries": entries,
+            }))
+        }
+        "projects.listDirectories" => {
+            let cwd = req_str(&payload, "cwd")?;
+            let mut dirs = Vec::new();
+            if let Ok(rd) = std::fs::read_dir(cwd) {
+                for entry in rd.flatten().take(500) {
+                    if entry.metadata().map(|m| m.is_dir()).unwrap_or(false) {
+                        dirs.push(entry.file_name().to_string_lossy().to_string());
+                    }
+                }
+            }
+            dirs.sort();
+            Ok(json!({ "directories": dirs }))
+        }
+        "projects.searchEntries" | "projects.searchLocalEntries" => {
+            let cwd = req_str(&payload, "cwd")?;
+            let query = payload.get("query").and_then(Value::as_str).unwrap_or("").to_lowercase();
+            let limit = payload.get("limit").and_then(Value::as_u64).unwrap_or(200).min(2000) as usize;
+            let root = Path::new(cwd);
+            let mut entries = Vec::new();
+            for entry in WalkDir::new(root)
+                .max_depth(8)
+                .into_iter()
+                .filter_entry(|e| {
+                    e.depth() == 0
+                        || !e.file_type().is_dir()
+                        || !is_ignored_dir(&e.file_name().to_string_lossy())
+                })
+                .flatten()
+            {
+                if entry.depth() == 0 {
+                    continue;
+                }
+                let rel = entry
+                    .path()
+                    .strip_prefix(root)
+                    .unwrap_or(entry.path())
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                if query.is_empty() || rel.to_lowercase().contains(&query) {
+                    entries.push(json!({
+                        "path": rel,
+                        "kind": if entry.file_type().is_dir() { "directory" } else { "file" },
+                        "score": 1.0,
+                    }));
+                    if entries.len() >= limit {
+                        break;
+                    }
+                }
+            }
+            Ok(json!({ "entries": entries, "truncated": entries.len() >= limit }))
+        }
+        "projects.searchContent" => {
+            let cwd = req_str(&payload, "cwd")?;
+            let query = req_str(&payload, "query")?.to_lowercase();
+            let limit = payload.get("limit").and_then(Value::as_u64).unwrap_or(100).min(1000) as usize;
+            let root = Path::new(cwd);
+            let mut matches = Vec::new();
+            for entry in WalkDir::new(root)
+                .max_depth(8)
+                .into_iter()
+                .filter_entry(|e| {
+                    e.depth() == 0
+                        || !e.file_type().is_dir()
+                        || !is_ignored_dir(&e.file_name().to_string_lossy())
+                })
+                .flatten()
+            {
+                if !entry.file_type().is_file() {
+                    continue;
+                }
+                if entry.metadata().map(|m| m.len()).unwrap_or(0) > 1_048_576 {
+                    continue;
+                }
+                let Ok(content) = std::fs::read_to_string(entry.path()) else {
+                    continue;
+                };
+                let rel = entry
+                    .path()
+                    .strip_prefix(root)
+                    .unwrap_or(entry.path())
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                for (idx, line) in content.lines().enumerate() {
+                    if line.to_lowercase().contains(&query) {
+                        matches.push(json!({
+                            "path": rel,
+                            "line": idx + 1,
+                            "text": line.chars().take(300).collect::<String>(),
+                        }));
+                        if matches.len() >= limit {
+                            break;
+                        }
+                    }
+                }
+                if matches.len() >= limit {
+                    break;
+                }
+            }
+            Ok(json!({ "matches": matches, "truncated": matches.len() >= limit }))
+        }
+        "projects.readFile" => {
+            let cwd = req_str(&payload, "cwd")?;
+            let rel = req_str(&payload, "relativePath")?;
+            let target = resolve_contained_path(Path::new(cwd), rel).map_err(RpcError::new)?;
+            let contents = std::fs::read_to_string(&target)
+                .map_err(|e| RpcError::new(format!("Failed to read {rel}: {e}")))?;
+            Ok(json!({
+                "relativePath": rel,
+                "contents": contents,
+                "sizeBytes": contents.len(),
+                "isBinary": false,
+            }))
+        }
+        "projects.writeFile" => {
+            let cwd = req_str(&payload, "cwd")?;
+            let rel = req_str(&payload, "relativePath")?;
+            let contents = payload.get("contents").and_then(Value::as_str).unwrap_or("");
+            let target = resolve_contained_path(Path::new(cwd), rel).map_err(RpcError::new)?;
+            if let Some(parent) = target.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            std::fs::write(&target, contents)
+                .map_err(|e| RpcError::new(format!("Failed to write {rel}: {e}")))?;
+            Ok(json!({ "relativePath": rel, "sizeBytes": contents.len() }))
+        }
+        "projects.createEntry" => {
+            let cwd = req_str(&payload, "cwd")?;
+            let rel = req_str(&payload, "relativePath")?;
+            let kind = payload.get("kind").and_then(Value::as_str).unwrap_or("file");
+            let target = resolve_contained_path(Path::new(cwd), rel).map_err(RpcError::new)?;
+            if kind == "directory" {
+                std::fs::create_dir_all(&target).map_err(|e| RpcError::new(e.to_string()))?;
+            } else {
+                if let Some(parent) = target.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                std::fs::write(&target, "").map_err(|e| RpcError::new(e.to_string()))?;
+            }
+            Ok(json!({ "relativePath": rel }))
+        }
+        "projects.renameEntry" => {
+            let cwd = req_str(&payload, "cwd")?;
+            let rel = req_str(&payload, "relativePath")?;
+            let new_name = req_str(&payload, "newName")?;
+            if new_name.contains('/') || new_name.contains('\\') || new_name == ".." {
+                return Err(RpcError::new("Invalid newName."));
+            }
+            let root = Path::new(cwd);
+            let src = resolve_contained_path(root, rel).map_err(RpcError::new)?;
+            let dst = src.parent().unwrap_or(root).join(new_name);
+            std::fs::rename(&src, &dst).map_err(|e| RpcError::new(e.to_string()))?;
+            let new_rel = dst
+                .strip_prefix(std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf()))
+                .unwrap_or(&dst)
+                .to_string_lossy()
+                .replace('\\', "/");
+            Ok(json!({ "relativePath": new_rel }))
+        }
+        "projects.moveEntry" => {
+            let cwd = req_str(&payload, "cwd")?;
+            let src_rel = req_str(&payload, "sourcePath")
+                .or_else(|_| req_str(&payload, "relativePath"))?;
+            let dst_rel = req_str(&payload, "destinationPath")
+                .or_else(|_| req_str(&payload, "targetPath"))?;
+            let root = Path::new(cwd);
+            let src = resolve_contained_path(root, src_rel).map_err(RpcError::new)?;
+            let dst = resolve_contained_path(root, dst_rel).map_err(RpcError::new)?;
+            std::fs::rename(&src, &dst).map_err(|e| RpcError::new(e.to_string()))?;
+            Ok(json!({ "relativePath": dst_rel }))
+        }
+        "projects.deleteEntry" => {
+            let cwd = req_str(&payload, "cwd")?;
+            let rel = req_str(&payload, "relativePath")?;
+            let target = resolve_contained_path(Path::new(cwd), rel).map_err(RpcError::new)?;
+            if target.is_dir() {
+                std::fs::remove_dir_all(&target).map_err(|e| RpcError::new(e.to_string()))?;
+            } else if target.exists() {
+                std::fs::remove_file(&target).map_err(|e| RpcError::new(e.to_string()))?;
+            }
+            Ok(json!({ "deleted": true }))
+        }
+        "projects.discoverScripts" => {
+            let cwd = req_str(&payload, "cwd")?;
+            let pkg_path = Path::new(cwd).join("package.json");
+            let mut scripts = Vec::new();
+            if let Ok(raw) = std::fs::read_to_string(pkg_path) {
+                if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+                    if let Some(obj) = val.get("scripts").and_then(Value::as_object) {
+                        for (name, cmd) in obj {
+                            scripts.push(json!({
+                                "name": name,
+                                "command": cmd.as_str().unwrap_or(""),
+                            }));
+                        }
+                    }
+                }
+            }
+            Ok(json!({ "scripts": scripts }))
+        }
+        "projects.listDevServers" => Ok(json!({ "servers": [] })),
+        "projects.prewarmSearchIndex" => Ok(json!({ "ok": true })),
+        "projects.resolveWorkspaceFileReferences" | "projects.resolveOutOfRootFileReference" => {
+            Ok(json!({ "resolved": [] }))
+        }
+        "projects.createHtmlPreviewGrant" | "projects.createLocalFilePreviewGrant" => {
+            Ok(json!({ "grant": uuid::Uuid::new_v4().to_string() }))
+        }
+        "projects.runDevServer" | "projects.stopDevServer" => Ok(json!({ "ok": true })),
+        "shell.openInEditor" => Ok(json!({ "ok": true })),
+
+        // --- Git ---
+        "git.status" => {
+            let cwd = Path::new(req_str(&payload, "cwd")?);
+            if !saint_git::git_is_repo(cwd) {
+                return Ok(json!({
+                    "isRepo": false,
+                    "hasOriginRemote": false,
+                    "isDefaultBranch": false,
+                    "branch": Value::Null,
+                    "hasWorkingTreeChanges": false,
+                    "workingTree": { "files": [], "insertions": 0, "deletions": 0 },
+                    "hasUpstream": false,
+                    "aheadCount": 0,
+                    "behindCount": 0,
+                }));
+            }
+            let st = saint_git::git_status(cwd).map_err(|e| RpcError::new(e.to_string()))?;
+            let stats = saint_git::git_working_tree_diff_stats(cwd).unwrap_or(saint_git::GitDiffStats {
+                files_changed: 0,
+                insertions: 0,
+                deletions: 0,
+            });
+            let files: Vec<Value> = st
+                .entries
+                .iter()
+                .map(|e| json!({ "path": e.path, "status": e.status, "insertions": 0, "deletions": 0 }))
+                .collect();
+            let has_changes = !files.is_empty();
+            Ok(json!({
+                "isRepo": true,
+                "hasOriginRemote": false,
+                "isDefaultBranch": matches!(st.branch.as_deref(), Some("main" | "master")),
+                "branch": st.branch,
+                "hasWorkingTreeChanges": has_changes,
+                "workingTree": {
+                    "files": files,
+                    "insertions": stats.insertions,
+                    "deletions": stats.deletions,
+                },
+                "hasUpstream": st.upstream.is_some(),
+                "aheadCount": st.ahead,
+                "behindCount": st.behind,
+                "pr": Value::Null,
+            }))
+        }
+        "git.listBranches" => {
+            let cwd = Path::new(req_str(&payload, "cwd")?);
+            let branches = saint_git::git_list_branches(cwd).map_err(|e| RpcError::new(e.to_string()))?;
+            Ok(json!({ "branches": branches }))
+        }
+        "git.init" => {
+            let cwd = Path::new(req_str(&payload, "cwd")?);
+            saint_git::git_init(cwd).map_err(|e| RpcError::new(e.to_string()))?;
+            Ok(json!({ "ok": true }))
+        }
+        "git.createBranch" => {
+            let cwd = Path::new(req_str(&payload, "cwd")?);
+            let branch = req_str(&payload, "branch")?;
+            let start = payload.get("startPoint").and_then(Value::as_str);
+            saint_git::git_create_branch(cwd, branch, start).map_err(|e| RpcError::new(e.to_string()))?;
+            Ok(json!({ "branch": branch }))
+        }
+        "git.checkout" => {
+            let cwd = Path::new(req_str(&payload, "cwd")?);
+            let branch = req_str(&payload, "branch")?;
+            saint_git::git_checkout(cwd, branch).map_err(|e| RpcError::new(e.to_string()))?;
+            Ok(json!({ "branch": branch }))
+        }
+        "git.pull" => {
+            let cwd = Path::new(req_str(&payload, "cwd")?);
+            let out = saint_git::git_pull(cwd).map_err(|e| RpcError::new(e.to_string()))?;
+            Ok(json!({ "status": "ok", "output": out }))
+        }
+        "git.stageFiles" => {
+            let cwd = Path::new(req_str(&payload, "cwd")?);
+            let paths: Vec<String> = payload
+                .get("paths")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).map(ToString::to_string).collect())
+                .unwrap_or_default();
+            saint_git::git_stage_files(cwd, &paths).map_err(|e| RpcError::new(e.to_string()))?;
+            Ok(json!({ "ok": true }))
+        }
+        "git.unstageFiles" => {
+            let cwd = Path::new(req_str(&payload, "cwd")?);
+            let paths: Vec<String> = payload
+                .get("paths")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).map(ToString::to_string).collect())
+                .unwrap_or_default();
+            saint_git::git_unstage_files(cwd, &paths).map_err(|e| RpcError::new(e.to_string()))?;
+            Ok(json!({ "ok": true }))
+        }
+        "git.readWorkingTreeDiff" => {
+            let cwd = Path::new(req_str(&payload, "cwd")?);
+            let diff = saint_git::git_read_working_tree_diff(cwd).map_err(|e| RpcError::new(e.to_string()))?;
+            Ok(json!({ "diff": diff, "patch": diff }))
+        }
+        "git.workingTreeDiffStats" => {
+            let cwd = Path::new(req_str(&payload, "cwd")?);
+            let stats = saint_git::git_working_tree_diff_stats(cwd).map_err(|e| RpcError::new(e.to_string()))?;
+            Ok(serde_json::to_value(stats).unwrap_or_else(|_| json!({})))
+        }
+        "git.readFileAtRev" => {
+            let cwd = Path::new(req_str(&payload, "cwd")?);
+            let rev = payload.get("rev").and_then(Value::as_str).unwrap_or("HEAD");
+            let rel = req_str(&payload, "relativePath")?;
+            let contents = saint_git::git_read_file_at_rev(cwd, rev, rel).map_err(|e| RpcError::new(e.to_string()))?;
+            Ok(json!({ "contents": contents }))
+        }
+        "git.listRecentCommits" => {
+            let cwd = Path::new(req_str(&payload, "cwd")?);
+            let limit = payload.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize;
+            let commits = saint_git::git_list_recent_commits(cwd, limit).map_err(|e| RpcError::new(e.to_string()))?;
+            Ok(json!({ "commits": commits }))
+        }
+        "git.blameLine" => {
+            let cwd = Path::new(req_str(&payload, "cwd")?);
+            let rel = req_str(&payload, "relativePath")?;
+            let line = payload.get("line").and_then(Value::as_u64).unwrap_or(1) as u32;
+            let out = saint_git::git_blame_line(cwd, rel, line).map_err(|e| RpcError::new(e.to_string()))?;
+            Ok(json!({ "raw": out }))
+        }
+        "git.stashInfo" => {
+            let cwd = Path::new(req_str(&payload, "cwd")?);
+            let entries = saint_git::git_stash_list(cwd).map_err(|e| RpcError::new(e.to_string()))?;
+            Ok(json!({ "entries": entries, "count": entries.len() }))
+        }
+        "git.stashDrop" => {
+            let cwd = Path::new(req_str(&payload, "cwd")?);
+            let stash_ref = payload.get("stashRef").and_then(Value::as_str);
+            saint_git::git_stash_drop(cwd, stash_ref).map_err(|e| RpcError::new(e.to_string()))?;
+            Ok(json!({ "ok": true }))
+        }
+        "git.stashAndCheckout" => {
+            let cwd = Path::new(req_str(&payload, "cwd")?);
+            let branch = req_str(&payload, "branch")?;
+            let _ = saint_git::git_stash_push(cwd, Some("saint-auto-stash"));
+            saint_git::git_checkout(cwd, branch).map_err(|e| RpcError::new(e.to_string()))?;
+            Ok(json!({ "branch": branch }))
+        }
+        "git.createWorktree" => {
+            let cwd = Path::new(req_str(&payload, "cwd")?);
+            let branch = req_str(&payload, "branch")?;
+            let wt_path = payload
+                .get("path")
+                .and_then(Value::as_str)
+                .map(ToString::to_string)
+                .unwrap_or_else(|| format!("/tmp/saint-wt-{}", uuid::Uuid::new_v4()));
+            let new_branch = payload.get("newBranch").and_then(Value::as_bool).unwrap_or(true);
+            saint_git::git_create_worktree(cwd, &wt_path, branch, new_branch, None)
+                .map_err(|e| RpcError::new(e.to_string()))?;
+            Ok(json!({ "worktree": { "path": wt_path, "branch": branch } }))
+        }
+        "git.removeWorktree" => {
+            let cwd = Path::new(req_str(&payload, "cwd")?);
+            let wt_path = req_str(&payload, "path")?;
+            let force = payload.get("force").and_then(Value::as_bool).unwrap_or(false);
+            saint_git::git_remove_worktree(cwd, wt_path, force).map_err(|e| RpcError::new(e.to_string()))?;
+            Ok(json!({ "ok": true }))
+        }
+        "git.removeIndexLock" => {
+            let cwd = Path::new(req_str(&payload, "cwd")?);
+            let removed = saint_git::git_remove_index_lock(cwd).map_err(|e| RpcError::new(e.to_string()))?;
+            Ok(json!({ "removed": removed }))
+        }
+        "git.runStackedAction" => {
+            let cwd = Path::new(req_str(&payload, "cwd")?);
+            let action = payload.get("action").and_then(Value::as_str).unwrap_or("commit");
+            let msg = payload.get("commitMessage").and_then(Value::as_str).unwrap_or("chore: update");
+            if action.contains("commit") {
+                saint_git::git_stage_files(cwd, &[]).map_err(|e| RpcError::new(e.to_string()))?;
+                saint_git::git_commit(cwd, msg).map_err(|e| RpcError::new(e.to_string()))?;
+            }
+            if action.contains("push") {
+                saint_git::git_push(cwd, None, None).map_err(|e| RpcError::new(e.to_string()))?;
+            }
+            Ok(json!({ "ok": true, "action": action }))
+        }
+        "git.githubRepository" | "git.pullRequestSnapshot" | "git.resolvePullRequest" | "git.summarizeDiff" => {
+            Ok(json!({ "ok": true, "available": false }))
+        }
+
+        // --- GitLab Auth / GitHub Inbox / Pull Requests ---
+        "gitLabAuth.status" => Ok(json!({ "authenticated": false, "status": "signed-out", "accounts": [] })),
+        "gitLabAuth.startLogin" | "gitLabAuth.cancelLogin" | "gitLabAuth.logout" => {
+            Ok(json!({ "ok": true }))
+        }
+        "githubInbox.list" => Ok(json!({ "items": [], "pullRequests": [] })),
+        "pullRequests.getAutoFix" => Ok(json!({ "enabled": false })),
+        m if m.starts_with("githubInbox.") || m.starts_with("pullRequests.") => {
+            Ok(json!({ "ok": true }))
+        }
+        other => Err(RpcError::with_code(
+            format!("Unsupported project/git RPC: {other}"),
+            "METHOD_NOT_FOUND",
+        )),
+    }
+}

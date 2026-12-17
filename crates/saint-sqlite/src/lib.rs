@@ -7,6 +7,10 @@ use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub mod repo;
+
+pub const CANONICAL_SCHEMA_SQL: &str = include_str!("schema.sql");
+
 #[derive(Debug, Error)]
 pub enum SqliteStoreError {
     #[error("sqlite error: {0}")]
@@ -130,6 +134,26 @@ impl SqliteStore {
         let conn = Connection::open(path)?;
         configure_connection(&conn)?;
         Ok(Self { conn })
+    }
+
+    /// Opens (creating parent directories if needed) and applies Saint's
+    /// canonical idempotent schema (all 88 tables, 105 indexes, 2 views,
+    /// 6 triggers — matching all 192 legacy TypeScript migrations).
+    pub fn open_and_migrate(path: &Path) -> Result<Self, SqliteStoreError> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+        }
+        let store = Self::open(path)?;
+        store.run_migrations()?;
+        Ok(store)
+    }
+
+    /// Runs the idempotent canonical schema SQL against this connection.
+    pub fn run_migrations(&self) -> Result<(), SqliteStoreError> {
+        self.conn.execute_batch(CANONICAL_SCHEMA_SQL)?;
+        Ok(())
     }
 
     /// Opens a concurrent-safe read-only connection to a WAL-mode `state.sqlite`.
@@ -518,5 +542,70 @@ mod tests {
         assert_eq!(threads.len(), 1);
         assert_eq!(threads[0].thread_id, "t-1");
         assert_eq!(store.orchestration_event_count().expect("count"), 2);
+    }
+
+    #[test]
+    fn canonical_schema_migrates_idempotently_and_supports_repo_crud() {
+        let store = SqliteStore::open_in_memory().expect("open mem");
+        store.run_migrations().expect("migrate 1");
+        store.run_migrations().expect("migrate 2 (idempotent)");
+
+        let table_count: i64 = store
+            .connection()
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("count tables");
+        assert!(table_count >= 85, "expected >= 85 tables, got {table_count}");
+
+        // Todo CRUD
+        store
+            .create_todo("td-1", "Test Rust", "notes", "high", None, None)
+            .expect("create todo");
+        assert_eq!(store.list_todos_json().expect("list todos").len(), 1);
+        let updated = store
+            .update_todo("td-1", Some("Updated"), None, None, Some(true))
+            .expect("update todo")
+            .expect("found");
+        assert_eq!(updated["title"], "Updated");
+        assert!(updated["completedAt"].is_string());
+        assert!(store.delete_todo("td-1").expect("delete todo"));
+
+        // Ledger hash-chain verify
+        store
+            .append_ledger_event("flow.started", "system", Some("f-1"), None, "{}")
+            .expect("ledger 1");
+        store
+            .append_ledger_event("node.done", "coder", Some("f-1"), Some("n-1"), "{}")
+            .expect("ledger 2");
+        let (intact, count) = store.verify_ledger().expect("verify");
+        assert!(intact);
+        assert_eq!(count, 2);
+
+        // Auth pairing link + session
+        store
+            .insert_pairing_link(&repo::AuthPairingLinkRow {
+                id: "pl-1".into(),
+                credential: "ABC123".into(),
+                method: "one-time-token".into(),
+                role: "owner".into(),
+                subject: "owner-bootstrap".into(),
+                label: Some("Test".into()),
+                created_at: "2026-01-01T00:00:00Z".into(),
+                expires_at: "2099-01-01T00:00:00Z".into(),
+                consumed_at: None,
+                revoked_at: None,
+            })
+            .expect("insert pairing");
+        assert!(store
+            .consume_pairing_link("ABC123", "2026-01-01T00:01:00Z")
+            .expect("consume 1")
+            .is_some());
+        assert!(store
+            .consume_pairing_link("ABC123", "2026-01-01T00:01:01Z")
+            .expect("consume 2 (already used)")
+            .is_none());
     }
 }

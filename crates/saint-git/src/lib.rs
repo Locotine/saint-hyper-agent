@@ -153,6 +153,236 @@ pub fn git_list_branches(cwd: &Path) -> Result<Vec<GitBranchInfo>, GitError> {
     Ok(branches)
 }
 
+pub fn git_is_repo(cwd: &Path) -> bool {
+    run_git(cwd, &["rev-parse", "--is-inside-work-tree"])
+        .map(|s| s.trim() == "true")
+        .unwrap_or(false)
+}
+
+pub fn git_init(cwd: &Path) -> Result<(), GitError> {
+    run_git(cwd, &["init", "-b", "main"])?;
+    Ok(())
+}
+
+pub fn git_create_branch(cwd: &Path, branch: &str, start_point: Option<&str>) -> Result<(), GitError> {
+    let mut args = vec!["branch", branch];
+    if let Some(sp) = start_point {
+        args.push(sp);
+    }
+    run_git(cwd, &args)?;
+    Ok(())
+}
+
+pub fn git_checkout(cwd: &Path, branch: &str) -> Result<(), GitError> {
+    run_git(cwd, &["checkout", branch])?;
+    Ok(())
+}
+
+pub fn git_pull(cwd: &Path) -> Result<String, GitError> {
+    run_git(cwd, &["pull", "--ff-only"])
+}
+
+pub fn git_stage_files(cwd: &Path, paths: &[String]) -> Result<(), GitError> {
+    if paths.is_empty() {
+        run_git(cwd, &["add", "-A"])?;
+        return Ok(());
+    }
+    let mut args = vec!["add", "--"];
+    for p in paths {
+        args.push(p.as_str());
+    }
+    run_git(cwd, &args)?;
+    Ok(())
+}
+
+pub fn git_unstage_files(cwd: &Path, paths: &[String]) -> Result<(), GitError> {
+    if paths.is_empty() {
+        run_git(cwd, &["reset", "HEAD"])?;
+        return Ok(());
+    }
+    let mut args = vec!["reset", "HEAD", "--"];
+    for p in paths {
+        args.push(p.as_str());
+    }
+    run_git(cwd, &args)?;
+    Ok(())
+}
+
+pub fn git_read_working_tree_diff(cwd: &Path) -> Result<String, GitError> {
+    let staged = run_git(cwd, &["diff", "--cached"]).unwrap_or_default();
+    let unstaged = run_git(cwd, &["diff"]).unwrap_or_default();
+    let mut combined = String::new();
+    if !staged.is_empty() {
+        combined.push_str(&staged);
+    }
+    if !unstaged.is_empty() {
+        if !combined.is_empty() && !combined.ends_with('\n') {
+            combined.push('\n');
+        }
+        combined.push_str(&unstaged);
+    }
+    Ok(combined)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitDiffStats {
+    pub files_changed: u32,
+    pub insertions: u32,
+    pub deletions: u32,
+}
+
+pub fn git_working_tree_diff_stats(cwd: &Path) -> Result<GitDiffStats, GitError> {
+    let out = run_git(cwd, &["diff", "HEAD", "--numstat"])
+        .or_else(|_| run_git(cwd, &["diff", "--numstat"]))
+        .unwrap_or_default();
+    let mut files_changed = 0u32;
+    let mut insertions = 0u32;
+    let mut deletions = 0u32;
+    for line in out.lines() {
+        let mut parts = line.split('\t');
+        let ins = parts.next().unwrap_or("0").parse::<u32>().unwrap_or(0);
+        let del = parts.next().unwrap_or("0").parse::<u32>().unwrap_or(0);
+        if parts.next().is_some() {
+            files_changed += 1;
+            insertions += ins;
+            deletions += del;
+        }
+    }
+    Ok(GitDiffStats {
+        files_changed,
+        insertions,
+        deletions,
+    })
+}
+
+pub fn git_read_file_at_rev(cwd: &Path, rev: &str, relative_path: &str) -> Result<String, GitError> {
+    let spec = format!("{rev}:{relative_path}");
+    run_git(cwd, &["show", &spec])
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitCommitInfo {
+    pub hash: String,
+    pub short_hash: String,
+    pub subject: String,
+    pub author_name: String,
+    pub author_email: String,
+    pub authored_at: String,
+}
+
+pub fn git_list_recent_commits(cwd: &Path, limit: usize) -> Result<Vec<GitCommitInfo>, GitError> {
+    let max_arg = format!("-n{}", limit.clamp(1, 200));
+    let out = run_git(
+        cwd,
+        &[
+            "log",
+            &max_arg,
+            "--format=%H\t%h\t%s\t%an\t%ae\t%aI",
+        ],
+    )?;
+    let mut commits = Vec::new();
+    for line in out.lines() {
+        let parts: Vec<&str> = line.split('\t').collect();
+        if parts.len() >= 6 {
+            commits.push(GitCommitInfo {
+                hash: parts[0].to_string(),
+                short_hash: parts[1].to_string(),
+                subject: parts[2].to_string(),
+                author_name: parts[3].to_string(),
+                author_email: parts[4].to_string(),
+                authored_at: parts[5].to_string(),
+            });
+        }
+    }
+    Ok(commits)
+}
+
+pub fn git_blame_line(cwd: &Path, relative_path: &str, line: u32) -> Result<String, GitError> {
+    let range = format!("{line},{line}");
+    run_git(cwd, &["blame", "-L", &range, "--porcelain", "--", relative_path])
+}
+
+pub fn git_stash_list(cwd: &Path) -> Result<Vec<String>, GitError> {
+    let out = run_git(cwd, &["stash", "list"]).unwrap_or_default();
+    Ok(out.lines().map(ToString::to_string).collect())
+}
+
+pub fn git_stash_push(cwd: &Path, message: Option<&str>) -> Result<String, GitError> {
+    let mut args = vec!["stash", "push", "-u"];
+    if let Some(m) = message {
+        args.push("-m");
+        args.push(m);
+    }
+    run_git(cwd, &args)
+}
+
+pub fn git_stash_drop(cwd: &Path, stash_ref: Option<&str>) -> Result<String, GitError> {
+    let mut args = vec!["stash", "drop"];
+    if let Some(r) = stash_ref {
+        args.push(r);
+    }
+    run_git(cwd, &args)
+}
+
+pub fn git_create_worktree(
+    cwd: &Path,
+    worktree_path: &str,
+    branch: &str,
+    new_branch: bool,
+    start_point: Option<&str>,
+) -> Result<String, GitError> {
+    let mut args = vec!["worktree", "add"];
+    if new_branch {
+        args.push("-b");
+        args.push(branch);
+        args.push(worktree_path);
+        if let Some(sp) = start_point {
+            args.push(sp);
+        }
+    } else {
+        args.push(worktree_path);
+        args.push(branch);
+    }
+    run_git(cwd, &args)
+}
+
+pub fn git_remove_worktree(cwd: &Path, worktree_path: &str, force: bool) -> Result<String, GitError> {
+    let mut args = vec!["worktree", "remove"];
+    if force {
+        args.push("--force");
+    }
+    args.push(worktree_path);
+    run_git(cwd, &args)
+}
+
+pub fn git_remove_index_lock(cwd: &Path) -> Result<bool, GitError> {
+    let git_dir = run_git(cwd, &["rev-parse", "--git-dir"])?;
+    let lock_path = cwd.join(git_dir.trim()).join("index.lock");
+    if lock_path.exists() {
+        std::fs::remove_file(&lock_path)?;
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
+pub fn git_commit(cwd: &Path, message: &str) -> Result<String, GitError> {
+    run_git(cwd, &["commit", "-m", message])
+}
+
+pub fn git_push(cwd: &Path, remote: Option<&str>, branch: Option<&str>) -> Result<String, GitError> {
+    let mut args = vec!["push"];
+    if let Some(r) = remote {
+        args.push(r);
+    }
+    if let Some(b) = branch {
+        args.push(b);
+    }
+    run_git(cwd, &args)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

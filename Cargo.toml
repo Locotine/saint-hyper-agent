@@ -6,6 +6,7 @@ members = [
   "crates/saint-git",
   "crates/saint-providers",
   "crates/saint-sqlite",
+  "crates/saint-terminal",
   "crates/saint-server",
 ]
 # Keep the Tauri desktop shell crate isolated with its own Cargo.lock until Phase 5 cutover.
@@ -20,7 +21,13 @@ license = "GPL-3.0-only"
 
 [workspace.dependencies]
 axum = { version = "0.8", features = ["ws"] }
+base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
 futures-util = "0.3"
+hex = "0.4"
+mime_guess = "2.0"
+portable-pty = "0.9"
+rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = [
   "json",
   "rustls-tls",
@@ -29,6 +36,8 @@ reqwest = { version = "0.12", default-features = false, features = [
 rusqlite = { version = "0.35", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+serde_yaml = "0.9"
+sha2 = "0.10"
 thiserror = "2.0"
 tokio = { version = "1.44", features = [
   "rt-multi-thread",
@@ -39,8 +48,11 @@ tokio = { version = "1.44", features = [
   "signal",
   "sync",
   "time",
+  "fs",
 ] }
 tokio-stream = "0.1"
 tokio-tungstenite = "0.26"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1.16", features = ["v4", "serde"] }
+walkdir = "2.5"

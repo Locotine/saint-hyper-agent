@@ -1,0 +1,225 @@
+//! Native HTTP routes replacing `apps/server/src/http.ts`:
+//! - `/ws/negotiate`
+//! - `/api/workspace/upload` & `/api/workspace/download`
+//! - `/api/attachments/*`
+//! - `/api/local-image`
+//! - `/api/desktop/shutdown`
+//! - Static Web UI SPA serving from `config.static_dir` (`apps/web/dist`)
+
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+use axum::{
+    Json,
+    body::Body,
+    extract::{Query, State},
+    http::{HeaderMap, HeaderValue, StatusCode, header::CONTENT_TYPE},
+    response::{IntoResponse, Response},
+};
+use serde_json::json;
+
+use crate::{AppState, auth};
+
+pub const WS_PROTOCOL_EPOCH: i64 = 1;
+pub const WS_PROTOCOL_MIN_REVISION: i64 = 3;
+pub const WS_PROTOCOL_MAX_REVISION: i64 = 3;
+
+pub const WS_SERVER_CAPABILITIES: &[&str] = &[
+    "orchestration.cursor-safe-streams",
+    "orchestration.thread-detail-snapshot",
+    "rpc.typed-errors",
+    "git.worktree-setup-progress",
+    "projects.github-provisioning",
+    "projects.file-watch",
+    "projects.workspace-watch",
+    "orchestration.turn-dispatch-settlement",
+    "orchestration.thread-goal-visible-start",
+    "git.action-recovery",
+    "server.runtime-status",
+    "transport.http-negotiate",
+];
+
+pub fn resolve_contained_path(root: &Path, relative: &str) -> Result<PathBuf, &'static str> {
+    if relative.is_empty() || relative.contains('\0') {
+        return Err("Invalid path.");
+    }
+    let rel_path = Path::new(relative);
+    if rel_path.is_absolute() {
+        return Err("Absolute path is not allowed.");
+    }
+    for comp in rel_path.components() {
+        if matches!(comp, std::path::Component::ParentDir) {
+            return Err("Path traversal is not allowed.");
+        }
+    }
+    let canonical_root = std::fs::canonicalize(root).map_err(|_| "Workspace root does not exist.")?;
+    let candidate = canonical_root.join(rel_path);
+    if let Ok(canon) = std::fs::canonicalize(&candidate) {
+        if !canon.starts_with(&canonical_root) {
+            return Err("Path escapes workspace root.");
+        }
+        Ok(canon)
+    } else {
+        Ok(candidate)
+    }
+}
+
+pub async fn get_ws_negotiate(
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let epoch = params
+        .get("x-saint-protocol-epoch")
+        .and_then(|v| v.parse::<i64>().ok());
+    let min_rev = params
+        .get("x-saint-protocol-min-revision")
+        .and_then(|v| v.parse::<i64>().ok());
+    let max_rev = params
+        .get("x-saint-protocol-max-revision")
+        .and_then(|v| v.parse::<i64>().ok());
+
+    if let (Some(e), Some(lo), Some(hi)) = (epoch, min_rev, max_rev) {
+        if e != WS_PROTOCOL_EPOCH || hi < WS_PROTOCOL_MIN_REVISION || lo > WS_PROTOCOL_MAX_REVISION {
+            return (
+                StatusCode::UPGRADE_REQUIRED,
+                Json(json!({
+                    "code": "WS_PROTOCOL_INCOMPATIBLE",
+                    "message": "Client and server WebSocket protocol versions are incompatible.",
+                    "action": if e > WS_PROTOCOL_EPOCH || lo > WS_PROTOCOL_MAX_REVISION { "update-server" } else { "update-client" },
+                    "retryable": false,
+                    "serverBuild": state.config.server_build,
+                    "protocolEpoch": WS_PROTOCOL_EPOCH,
+                    "minRevision": WS_PROTOCOL_MIN_REVISION,
+                    "maxRevision": WS_PROTOCOL_MAX_REVISION,
+                })),
+            )
+                .into_response();
+        }
+    }
+
+    Json(json!({
+        "protocolEpoch": WS_PROTOCOL_EPOCH,
+        "negotiatedRevision": WS_PROTOCOL_MAX_REVISION,
+        "serverBuild": state.config.server_build,
+        "serverInstanceId": state.config.server_instance_id,
+        "capabilities": WS_SERVER_CAPABILITIES,
+    }))
+    .into_response()
+}
+
+pub async fn post_workspace_upload(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+    body: axum::body::Bytes,
+) -> Response {
+    if state.config.requires_auth() && auth::authenticate_headers(&state, &headers).is_none() {
+        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "Authentication required." }))).into_response();
+    }
+    let Some(cwd) = params.get("cwd").filter(|s| !s.trim().is_empty()) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "Missing cwd query parameter." }))).into_response();
+    };
+    let name = params
+        .get("name")
+        .or_else(|| params.get("relativePath"))
+        .map(String::as_str)
+        .unwrap_or("upload.bin");
+    let target_dir = params.get("dir").map(String::as_str).unwrap_or("");
+    let relative = if target_dir.is_empty() {
+        name.to_string()
+    } else {
+        format!("{}/{}", target_dir.trim_matches('/'), name.trim_start_matches('/'))
+    };
+    let target = match resolve_contained_path(Path::new(cwd), &relative) {
+        Ok(p) => p,
+        Err(msg) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))).into_response(),
+    };
+    if let Some(parent) = target.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Err(err) = tokio::fs::write(&target, &body).await {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("Failed to write uploaded file: {err}") })),
+        )
+            .into_response();
+    }
+    (
+        StatusCode::CREATED,
+        Json(json!({
+            "relativePath": relative,
+            "sizeBytes": body.len(),
+        })),
+    )
+        .into_response()
+}
+
+pub async fn get_workspace_download(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    if state.config.requires_auth() && auth::authenticate_headers(&state, &headers).is_none() {
+        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "Authentication required." }))).into_response();
+    }
+    let Some(cwd) = params.get("cwd").filter(|s| !s.trim().is_empty()) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "Missing cwd query parameter." }))).into_response();
+    };
+    let Some(rel) = params.get("path").or_else(|| params.get("relativePath")) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "Missing path query parameter." }))).into_response();
+    };
+    let target = match resolve_contained_path(Path::new(cwd), rel) {
+        Ok(p) => p,
+        Err(msg) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))).into_response(),
+    };
+    match tokio::fs::read(&target).await {
+        Ok(bytes) => {
+            let mime = mime_guess::from_path(&target).first_or_octet_stream();
+            let mut resp = Response::new(Body::from(bytes));
+            *resp.status_mut() = StatusCode::OK;
+            if let Ok(hv) = HeaderValue::from_str(mime.as_ref()) {
+                resp.headers_mut().insert(CONTENT_TYPE, hv);
+            }
+            resp
+        }
+        Err(_) => (StatusCode::NOT_FOUND, Json(json!({ "error": "File not found." }))).into_response(),
+    }
+}
+
+pub async fn serve_static_or_spa(
+    state: &AppState,
+    path: &str,
+) -> Response {
+    let static_dir = &state.config.static_dir;
+    if !static_dir.is_dir() {
+        return (
+            StatusCode::NOT_FOUND,
+            "Saint web UI bundle not found. Run `bun run --cwd apps/web build` or pass --static-dir.",
+        )
+            .into_response();
+    }
+    let trimmed = path.trim_start_matches('/');
+    let candidate = if trimmed.is_empty() {
+        static_dir.join("index.html")
+    } else {
+        match resolve_contained_path(static_dir, trimmed) {
+            Ok(p) if p.is_file() => p,
+            _ => static_dir.join("index.html"),
+        }
+    };
+    match tokio::fs::read(&candidate).await {
+        Ok(bytes) => {
+            let mime = mime_guess::from_path(&candidate).first_or_octet_stream();
+            let mut resp = Response::new(Body::from(bytes));
+            *resp.status_mut() = StatusCode::OK;
+            if let Ok(hv) = HeaderValue::from_str(mime.as_ref()) {
+                resp.headers_mut().insert(CONTENT_TYPE, hv);
+            }
+            resp
+        }
+        Err(_) => (StatusCode::NOT_FOUND, "Not Found").into_response(),
+    }
+}

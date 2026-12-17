@@ -13,17 +13,27 @@ path = "src/main.rs"
 
 [dependencies]
 axum = { workspace = true }
+base64 = { workspace = true }
+chrono = { workspace = true }
 futures-util = { workspace = true }
+hex = { workspace = true }
+mime_guess = { workspace = true }
+rand = { workspace = true }
 reqwest = { workspace = true }
 saint-contracts = { path = "../saint-contracts" }
 saint-core = { path = "../saint-core" }
 saint-git = { path = "../saint-git" }
 saint-providers = { path = "../saint-providers" }
 saint-sqlite = { path = "../saint-sqlite" }
+saint-terminal = { path = "../saint-terminal" }
 serde = { workspace = true }
 serde_json = { workspace = true }
+serde_yaml = { workspace = true }
+sha2 = { workspace = true }
 tokio = { workspace = true }
 tokio-stream = { workspace = true }
 tokio-tungstenite = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
+uuid = { workspace = true }
+walkdir = { workspace = true }
