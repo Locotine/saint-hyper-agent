@@ -1060,6 +1060,7 @@ dependencies = [
  "saint-contracts",
  "saint-core",
  "saint-git",
+ "saint-providers",
  "saint-sqlite",
  "serde",
  "serde_json",

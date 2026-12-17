@@ -23,6 +23,7 @@ use axum::{
 use reqwest::Client;
 use saint_contracts::HealthResponse;
 use saint_core::orchestration::OrchestrationSnapshot;
+use saint_providers::ProviderRegistry;
 use tokio::sync::Mutex;
 
 const MAX_PROXY_BODY_BYTES: usize = 32 * 1024 * 1024;
@@ -33,6 +34,7 @@ pub struct AppState {
     pub db_path: Option<PathBuf>,
     pub http_client: Client,
     pub orchestration: Arc<Mutex<OrchestrationSnapshot>>,
+    pub providers: Arc<ProviderRegistry>,
 }
 
 impl AppState {
@@ -46,6 +48,7 @@ impl AppState {
             db_path,
             http_client: Client::new(),
             orchestration: Arc::new(Mutex::new(OrchestrationSnapshot::default())),
+            providers: Arc::new(ProviderRegistry::with_defaults()),
         }
     }
 }
@@ -78,6 +81,14 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/rust/orchestration/dispatch",
             post(orchestration_routes::dispatch_command_handler),
+        )
+        .route(
+            "/api/rust/orchestration/snapshot",
+            get(orchestration_routes::snapshot_handler),
+        )
+        .route(
+            "/api/rust/flows/validate",
+            post(orchestration_routes::validate_flow_handler),
         )
         .fallback(proxy_fallback)
         .with_state(Arc::new(state))
@@ -401,5 +412,85 @@ mod tests {
         assert_eq!(ok_thread.status(), StatusCode::OK);
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn persists_orchestration_events_to_sqlite_and_validates_flow_dag() {
+        let db_file = std::env::temp_dir().join(format!(
+            "saint-rust-orch-{}.sqlite",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&db_file);
+        {
+            let store = saint_sqlite::SqliteStore::open(&db_file).expect("open db");
+            store
+                .connection()
+                .execute_batch(
+                    "CREATE TABLE orchestration_events (
+                      sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+                      event_id TEXT NOT NULL UNIQUE,
+                      aggregate_kind TEXT NOT NULL,
+                      stream_id TEXT NOT NULL,
+                      stream_version INTEGER NOT NULL,
+                      event_type TEXT NOT NULL,
+                      occurred_at TEXT NOT NULL,
+                      command_id TEXT,
+                      causation_event_id TEXT,
+                      correlation_id TEXT,
+                      actor_kind TEXT NOT NULL,
+                      payload_json TEXT NOT NULL,
+                      metadata_json TEXT NOT NULL
+                    );",
+                )
+                .expect("create table");
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let app = build_router(AppState::with_db(None, Some(db_file.clone())));
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("serve");
+        });
+
+        let client = reqwest::Client::new();
+        let dispatch = client
+            .post(format!("http://{addr}/api/rust/orchestration/dispatch"))
+            .json(&serde_json::json!({
+                "type": "project.create",
+                "project_id": "p-sqlite",
+                "title": "Persisted",
+                "workspace_root": "/repo",
+                "created_at": "2026-01-01T00:00:00Z"
+            }))
+            .send()
+            .await
+            .expect("dispatch");
+        assert_eq!(dispatch.status(), StatusCode::OK);
+
+        let verify_store = saint_sqlite::SqliteStore::open_read_only(&db_file).expect("reopen");
+        assert_eq!(verify_store.orchestration_event_count().expect("count"), 1);
+
+        let flow_resp = client
+            .post(format!("http://{addr}/api/rust/flows/validate"))
+            .json(&serde_json::json!({
+                "name": "Check",
+                "nodes": [
+                    { "id": "a", "role": "Plan", "prompt": "Plan" },
+                    { "id": "b", "role": "Run", "prompt": "Run" }
+                ],
+                "edges": [{ "from": "a", "to": "b" }],
+                "defaultModelSelection": {
+                    "provider": "claudeAgent",
+                    "model": "claude-opus-4-8",
+                    "options": { "effort": "auto" }
+                }
+            }))
+            .send()
+            .await
+            .expect("flow validate");
+        assert_eq!(flow_resp.status(), StatusCode::OK);
+
+        server.abort();
+        let _ = std::fs::remove_file(&db_file);
     }
 }
