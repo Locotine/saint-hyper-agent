@@ -239,10 +239,14 @@ async fn wait_for_event(
                 return ev.clone();
             }
         }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "timed out waiting for debug event '{wanted}'; last snapshot={snap}"
-        );
+        if tokio::time::Instant::now() >= deadline {
+            let full = state
+                .editor_debug
+                .poll(json!({ "sessionId": session_id, "after": 0 }))
+                .await
+                .unwrap_or(snap);
+            panic!("timed out waiting for debug event '{wanted}'; all events={full}");
+        }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }

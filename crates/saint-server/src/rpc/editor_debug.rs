@@ -91,7 +91,10 @@ impl SessionInner {
         let stripped = url.strip_prefix("file://").unwrap_or(url);
         #[cfg(windows)]
         let stripped = stripped.strip_prefix('/').unwrap_or(stripped);
-        let decoded = stripped.replace("%20", " ");
+        let decoded = stripped
+            .replace("%20", " ")
+            .replace("%3A", ":")
+            .replace("%3a", ":");
         let p = Path::new(&decoded);
         let norm_cwd = Self::normalize_path_str(&self.cwd);
         let norm_p = Self::normalize_path_str(p);
@@ -119,6 +122,27 @@ impl SessionInner {
             }
         }
         (None, source_name)
+    }
+
+    fn is_initial_bp_match(&self, top: &StoredCallFrame) -> bool {
+        let line1 = top.line_zero_based + 1;
+        let url = self.scripts.get(&top.script_id).cloned().unwrap_or_default();
+        let (rel, _) = self.url_to_relative_and_name(&url);
+        let Some(r) = rel else {
+            return false;
+        };
+        let norm_r = r.replace('\\', "/");
+        self.initial_breakpoints.iter().any(|(br, bl)| {
+            if *bl != line1 {
+                return false;
+            }
+            let norm_br = br.replace('\\', "/");
+            if cfg!(windows) {
+                norm_br.eq_ignore_ascii_case(&norm_r)
+            } else {
+                norm_br == norm_r
+            }
+        })
     }
 
     fn file_url_for_rel(&self, rel: &str) -> String {
@@ -207,9 +231,10 @@ impl EditorDebugRuntime {
             .unwrap_or(program)
             .to_string();
 
+        let target_arg = SessionInner::normalize_path_str(&target_path);
         let mut cmd = Command::new("node");
         cmd.arg("--inspect-brk=127.0.0.1:0")
-            .arg(&target_path)
+            .arg(&target_arg)
             .args(&args)
             .current_dir(&cwd)
             .stdin(Stdio::null())
@@ -349,8 +374,45 @@ impl EditorDebugRuntime {
                                     params.get("url").and_then(Value::as_str),
                                 ) {
                                     if !url.is_empty() {
-                                        let mut s = pump_sess.lock().await;
-                                        s.scripts.insert(sid.to_string(), url.to_string());
+                                        let to_bind: Vec<(u64, u64)> = {
+                                            let mut s = pump_sess.lock().await;
+                                            s.scripts.insert(sid.to_string(), url.to_string());
+                                            let (rel, _) = s.url_to_relative_and_name(url);
+                                            if let Some(r) = rel {
+                                                let norm_r = r.replace('\\', "/");
+                                                s.initial_breakpoints
+                                                    .iter()
+                                                    .filter(|(br, _)| {
+                                                        let norm_br = br.replace('\\', "/");
+                                                        if cfg!(windows) {
+                                                            norm_br.eq_ignore_ascii_case(&norm_r)
+                                                        } else {
+                                                            norm_br == norm_r
+                                                        }
+                                                    })
+                                                    .map(|(_, line)| {
+                                                        let cdp_id = s.next_cdp_id.fetch_add(1, Ordering::Relaxed) + 1;
+                                                        (cdp_id, line.saturating_sub(1))
+                                                    })
+                                                    .collect()
+                                            } else {
+                                                Vec::new()
+                                            }
+                                        };
+                                        for (cdp_id, line_zero) in to_bind {
+                                            let msg = json!({
+                                                "id": cdp_id,
+                                                "method": "Debugger.setBreakpoint",
+                                                "params": {
+                                                    "location": {
+                                                        "scriptId": sid,
+                                                        "lineNumber": line_zero,
+                                                    }
+                                                }
+                                            })
+                                            .to_string();
+                                            let _ = ws_write.send(WsMsg::Text(msg.into())).await;
+                                        }
                                     }
                                 }
                             }
@@ -401,6 +463,10 @@ impl EditorDebugRuntime {
                                     })
                                     .unwrap_or_default();
 
+                                let has_hit_bps = params
+                                    .get("hitBreakpoints")
+                                    .and_then(Value::as_array)
+                                    .is_some_and(|a| !a.is_empty());
                                 let auto_resume = {
                                     let mut s = pump_sess.lock().await;
                                     s.call_frames = frames.clone();
@@ -412,14 +478,8 @@ impl EditorDebugRuntime {
                                             s.pending_entry_pause = true;
                                             false
                                         } else {
-                                            let hit_user_bp = frames.first().is_some_and(|top| {
-                                                let line1 = top.line_zero_based + 1;
-                                                let url = s.scripts.get(&top.script_id).cloned().unwrap_or_default();
-                                                let (rel, _) = s.url_to_relative_and_name(&url);
-                                                rel.is_some_and(|r| {
-                                                    s.initial_breakpoints.iter().any(|(br, bl)| br == &r && *bl == line1)
-                                                })
-                                            });
+                                            let hit_user_bp = has_hit_bps
+                                                || frames.first().is_some_and(|top| s.is_initial_bp_match(top));
                                             if hit_user_bp {
                                                 s.push_event("stopped", reason, Some(1), None);
                                                 false
@@ -510,14 +570,7 @@ impl EditorDebugRuntime {
             s.ready_for_auto_resume = true;
             if s.pending_entry_pause {
                 s.pending_entry_pause = false;
-                let hit_user_bp = s.call_frames.first().is_some_and(|top| {
-                    let line1 = top.line_zero_based + 1;
-                    let url = s.scripts.get(&top.script_id).cloned().unwrap_or_default();
-                    let (rel, _) = s.url_to_relative_and_name(&url);
-                    rel.is_some_and(|r| {
-                        s.initial_breakpoints.iter().any(|(br, bl)| br == &r && *bl == line1)
-                    })
-                });
+                let hit_user_bp = s.call_frames.first().is_some_and(|top| s.is_initial_bp_match(top));
                 if hit_user_bp {
                     s.push_event("stopped", "breakpoint", Some(1), None);
                     false
