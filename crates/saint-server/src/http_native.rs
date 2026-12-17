@@ -19,8 +19,9 @@ use axum::{
     http::{
         HeaderMap, HeaderValue, StatusCode,
         header::{
-            ACCEPT_ENCODING, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_ENCODING, CONTENT_TYPE,
-            ETAG, IF_NONE_MATCH, VARY,
+            ACCEPT_ENCODING, ACCESS_CONTROL_ALLOW_CREDENTIALS, ACCESS_CONTROL_ALLOW_ORIGIN,
+            CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_ENCODING, CONTENT_TYPE, ETAG,
+            IF_NONE_MATCH, ORIGIN, VARY,
         },
     },
     response::{IntoResponse, Response},
@@ -73,8 +74,30 @@ pub fn resolve_contained_path(root: &Path, relative: &str) -> Result<PathBuf, &'
     }
 }
 
+fn attach_dev_cors_headers(resp: &mut Response, req_headers: &HeaderMap) {
+    let Some(origin) = req_headers.get(ORIGIN).and_then(|v| v.to_str().ok()) else {
+        return;
+    };
+    let dev_origin = std::env::var("VITE_DEV_SERVER_URL").ok();
+    let allowed = dev_origin
+        .as_deref()
+        .is_some_and(|d| d.trim_end_matches('/') == origin.trim_end_matches('/'))
+        || origin.starts_with("http://127.0.0.1:")
+        || origin.starts_with("http://localhost:");
+    if allowed {
+        if let Ok(hv) = HeaderValue::from_str(origin) {
+            resp.headers_mut().insert(ACCESS_CONTROL_ALLOW_ORIGIN, hv);
+            resp.headers_mut()
+                .insert(ACCESS_CONTROL_ALLOW_CREDENTIALS, HeaderValue::from_static("true"));
+            resp.headers_mut()
+                .insert(VARY, HeaderValue::from_static("Origin"));
+        }
+    }
+}
+
 pub async fn get_ws_negotiate(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
     let epoch = params
@@ -106,14 +129,16 @@ pub async fn get_ws_negotiate(
         }
     }
 
-    Json(json!({
+    let mut resp = Json(json!({
         "protocolEpoch": WS_PROTOCOL_EPOCH,
         "negotiatedRevision": WS_PROTOCOL_MAX_REVISION,
         "serverBuild": state.config.server_build,
         "serverInstanceId": state.config.server_instance_id,
         "capabilities": WS_SERVER_CAPABILITIES,
     }))
-    .into_response()
+    .into_response();
+    attach_dev_cors_headers(&mut resp, &headers);
+    resp
 }
 
 pub async fn post_workspace_upload(

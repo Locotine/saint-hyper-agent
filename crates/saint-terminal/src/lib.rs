@@ -625,6 +625,10 @@ mod tests {
         assert_eq!(snap.status, "running");
         assert!(snap.pid.is_some());
 
+        #[cfg(windows)]
+        mgr.write("t-pty", "default", "\x1b[1;1Recho SAINT_RUST_PTY_OK\r\n")
+            .expect("write");
+        #[cfg(not(windows))]
         mgr.write("t-pty", "default", "echo SAINT_RUST_PTY_OK\r")
             .expect("write");
 
@@ -641,7 +645,8 @@ mod tests {
                     }
                 }
                 Ok(Ok(_)) => {}
-                _ => break,
+                Err(_) => continue,
+                Ok(Err(_)) => break,
             }
         }
         assert!(saw_output, "expected PTY output, got: {collected:?}");

@@ -372,7 +372,7 @@ export function useTaskDelegation(options: {
       ? buildModelSelection(
           selectedProvider,
           storedDraftSelection?.model ?? selectedModel,
-          storedDraftSelection?.options,
+          storedDraftSelection?.options ?? draft.selectedProviderModelOptions,
           selectedProvider === "claudeAgent" ? selectedModelSupportsAutoMode : undefined,
           { instanceId: selectedProviderInstanceId },
         )
