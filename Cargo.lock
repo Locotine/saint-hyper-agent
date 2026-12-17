@@ -1022,6 +1022,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "saint-core"
+version = "1.5.12"
+dependencies = [
+ "saint-contracts",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "saint-git"
 version = "1.5.12"
 dependencies = [
@@ -1038,6 +1048,7 @@ dependencies = [
  "reqwest",
  "saint-contracts",
  "saint-git",
+ "saint-sqlite",
  "serde",
  "serde_json",
  "tokio",

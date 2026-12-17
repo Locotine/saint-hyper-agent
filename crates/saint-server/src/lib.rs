@@ -3,8 +3,10 @@
 //! Serves native Rust routes (starting with `/health`) and forwards unmigrated
 //! HTTP routes to the legacy Bun `apps/server` upstream when configured.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
+pub mod db_routes;
 pub mod git_routes;
 pub mod workspace;
 pub mod ws_proxy;
@@ -25,13 +27,19 @@ const MAX_PROXY_BODY_BYTES: usize = 32 * 1024 * 1024;
 #[derive(Clone)]
 pub struct AppState {
     pub upstream_url: Option<String>,
+    pub db_path: Option<PathBuf>,
     pub http_client: Client,
 }
 
 impl AppState {
     pub fn new(upstream_url: Option<String>) -> Self {
+        Self::with_db(upstream_url, None)
+    }
+
+    pub fn with_db(upstream_url: Option<String>, db_path: Option<PathBuf>) -> Self {
         Self {
             upstream_url: upstream_url.map(|u| u.trim_end_matches('/').to_string()),
+            db_path,
             http_client: Client::new(),
         }
     }
@@ -53,6 +61,14 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/rust/git/branches",
             get(git_routes::git_branches_handler),
+        )
+        .route("/api/rust/db/projects", get(db_routes::list_projects_handler))
+        .route("/api/rust/db/threads", get(db_routes::list_threads_handler))
+        .route("/api/rust/db/todos", get(db_routes::list_todos_handler))
+        .route("/api/rust/db/flows", get(db_routes::list_flows_handler))
+        .route(
+            "/api/rust/db/automations",
+            get(db_routes::list_automations_handler),
         )
         .fallback(proxy_fallback)
         .with_state(Arc::new(state))

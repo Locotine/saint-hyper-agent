@@ -18,14 +18,18 @@ async fn main() {
     let upstream_url = std::env::var("SAINT_RUST_UPSTREAM_URL")
         .ok()
         .filter(|v| !v.trim().is_empty());
+    let db_path = std::env::var("SAINT_RUST_DB_PATH")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .map(std::path::PathBuf::from);
 
     let addr: SocketAddr = format!("{host}:{port}")
         .parse()
         .expect("valid SAINT_RUST_SERVER_HOST:SAINT_RUST_SERVER_PORT");
     let listener = TcpListener::bind(addr).await.expect("bind tcp listener");
-    tracing::info!(%addr, ?upstream_url, "saint-server (Rust) listening");
+    tracing::info!(%addr, ?upstream_url, ?db_path, "saint-server (Rust) listening");
 
-    let app = build_router(AppState::new(upstream_url));
+    let app = build_router(AppState::with_db(upstream_url, db_path));
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
         .await

@@ -41,6 +41,50 @@ pub struct ThreadRow {
     pub deleted_at: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TodoRow {
+    pub todo_id: String,
+    pub title: String,
+    pub notes: String,
+    pub priority: String,
+    pub project_id: Option<String>,
+    pub due_date: Option<String>,
+    pub thread_id: Option<String>,
+    pub completed_at: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FlowRunRow {
+    pub flow_id: String,
+    pub project_id: String,
+    pub status: String,
+    pub revision: i64,
+    pub record_json: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutomationRow {
+    pub automation_id: String,
+    pub project_id: String,
+    pub name: String,
+    pub prompt: String,
+    pub enabled: bool,
+    pub mode: String,
+    pub model_selection_json: String,
+    pub runtime_mode: String,
+    pub next_run_at: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+    pub archived_at: Option<String>,
+}
+
 pub struct SqliteStore {
     conn: Connection,
 }
@@ -128,6 +172,124 @@ impl SqliteStore {
                     created_at: row.get(7)?,
                     updated_at: row.get(8)?,
                     deleted_at: row.get(9)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Lists to-dos from `todos`.
+    pub fn list_todos(&self, project_id: Option<&str>) -> Result<Vec<TodoRow>, SqliteStoreError> {
+        let (sql, params): (&str, Vec<&str>) = match project_id {
+            Some(pid) => (
+                "SELECT todo_id, title, notes, priority, project_id, due_date, thread_id, completed_at, created_at, updated_at
+                 FROM todos
+                 WHERE project_id = ?1
+                 ORDER BY created_at DESC",
+                vec![pid],
+            ),
+            None => (
+                "SELECT todo_id, title, notes, priority, project_id, due_date, thread_id, completed_at, created_at, updated_at
+                 FROM todos
+                 ORDER BY created_at DESC",
+                vec![],
+            ),
+        };
+        let mut stmt = self.conn.prepare(sql)?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(params), |row| {
+                Ok(TodoRow {
+                    todo_id: row.get(0)?,
+                    title: row.get(1)?,
+                    notes: row.get(2)?,
+                    priority: row.get(3)?,
+                    project_id: row.get(4)?,
+                    due_date: row.get(5)?,
+                    thread_id: row.get(6)?,
+                    completed_at: row.get(7)?,
+                    created_at: row.get(8)?,
+                    updated_at: row.get(9)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Lists flow runs from `flow_runs`.
+    pub fn list_flow_runs(
+        &self,
+        project_id: Option<&str>,
+    ) -> Result<Vec<FlowRunRow>, SqliteStoreError> {
+        let (sql, params): (&str, Vec<&str>) = match project_id {
+            Some(pid) => (
+                "SELECT flow_id, project_id, status, revision, record_json, created_at, updated_at
+                 FROM flow_runs
+                 WHERE project_id = ?1
+                 ORDER BY created_at DESC",
+                vec![pid],
+            ),
+            None => (
+                "SELECT flow_id, project_id, status, revision, record_json, created_at, updated_at
+                 FROM flow_runs
+                 ORDER BY created_at DESC",
+                vec![],
+            ),
+        };
+        let mut stmt = self.conn.prepare(sql)?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(params), |row| {
+                Ok(FlowRunRow {
+                    flow_id: row.get(0)?,
+                    project_id: row.get(1)?,
+                    status: row.get(2)?,
+                    revision: row.get(3)?,
+                    record_json: row.get(4)?,
+                    created_at: row.get(5)?,
+                    updated_at: row.get(6)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Lists non-archived automation definitions from `automation_definitions`.
+    pub fn list_automations(
+        &self,
+        project_id: Option<&str>,
+    ) -> Result<Vec<AutomationRow>, SqliteStoreError> {
+        let (sql, params): (&str, Vec<&str>) = match project_id {
+            Some(pid) => (
+                "SELECT automation_id, project_id, name, prompt, enabled, mode, model_selection_json, runtime_mode, next_run_at, created_at, updated_at, archived_at
+                 FROM automation_definitions
+                 WHERE archived_at IS NULL AND project_id = ?1
+                 ORDER BY updated_at DESC",
+                vec![pid],
+            ),
+            None => (
+                "SELECT automation_id, project_id, name, prompt, enabled, mode, model_selection_json, runtime_mode, next_run_at, created_at, updated_at, archived_at
+                 FROM automation_definitions
+                 WHERE archived_at IS NULL
+                 ORDER BY updated_at DESC",
+                vec![],
+            ),
+        };
+        let mut stmt = self.conn.prepare(sql)?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(params), |row| {
+                let enabled_int: i64 = row.get(4)?;
+                Ok(AutomationRow {
+                    automation_id: row.get(0)?,
+                    project_id: row.get(1)?,
+                    name: row.get(2)?,
+                    prompt: row.get(3)?,
+                    enabled: enabled_int != 0,
+                    mode: row.get(5)?,
+                    model_selection_json: row.get(6)?,
+                    runtime_mode: row.get(7)?,
+                    next_run_at: row.get(8)?,
+                    created_at: row.get(9)?,
+                    updated_at: row.get(10)?,
+                    archived_at: row.get(11)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
