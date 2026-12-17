@@ -1058,6 +1058,7 @@ dependencies = [
  "futures-util",
  "reqwest",
  "saint-contracts",
+ "saint-core",
  "saint-git",
  "saint-sqlite",
  "serde",

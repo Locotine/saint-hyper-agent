@@ -16,6 +16,7 @@ axum = { workspace = true }
 futures-util = { workspace = true }
 reqwest = { workspace = true }
 saint-contracts = { path = "../saint-contracts" }
+saint-core = { path = "../saint-core" }
 saint-git = { path = "../saint-git" }
 saint-sqlite = { path = "../saint-sqlite" }
 serde = { workspace = true }

@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 pub mod db_routes;
 pub mod git_routes;
+pub mod orchestration_routes;
 pub mod workspace;
 pub mod ws_proxy;
 
@@ -17,10 +18,12 @@ use axum::{
     extract::{Request, State},
     http::{HeaderName, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
-    routing::get,
+    routing::{get, post},
 };
 use reqwest::Client;
 use saint_contracts::HealthResponse;
+use saint_core::orchestration::OrchestrationSnapshot;
+use tokio::sync::Mutex;
 
 const MAX_PROXY_BODY_BYTES: usize = 32 * 1024 * 1024;
 
@@ -29,6 +32,7 @@ pub struct AppState {
     pub upstream_url: Option<String>,
     pub db_path: Option<PathBuf>,
     pub http_client: Client,
+    pub orchestration: Arc<Mutex<OrchestrationSnapshot>>,
 }
 
 impl AppState {
@@ -41,6 +45,7 @@ impl AppState {
             upstream_url: upstream_url.map(|u| u.trim_end_matches('/').to_string()),
             db_path,
             http_client: Client::new(),
+            orchestration: Arc::new(Mutex::new(OrchestrationSnapshot::default())),
         }
     }
 }
@@ -69,6 +74,10 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/rust/db/automations",
             get(db_routes::list_automations_handler),
+        )
+        .route(
+            "/api/rust/orchestration/dispatch",
+            post(orchestration_routes::dispatch_command_handler),
         )
         .fallback(proxy_fallback)
         .with_state(Arc::new(state))
@@ -325,5 +334,72 @@ mod tests {
 
         server.abort();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn orchestration_dispatch_enforces_effort_and_updates_snapshot() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let app = build_router(AppState::new(None));
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("serve");
+        });
+
+        let client = reqwest::Client::new();
+        let url = format!("http://{addr}/api/rust/orchestration/dispatch");
+
+        let p_resp = client
+            .post(&url)
+            .json(&serde_json::json!({
+                "type": "project.create",
+                "project_id": "p-rust",
+                "title": "Saint",
+                "workspace_root": "/repo",
+                "created_at": "2026-01-01T00:00:00Z"
+            }))
+            .send()
+            .await
+            .expect("create project");
+        assert_eq!(p_resp.status(), StatusCode::OK);
+
+        // Missing effort -> rejected with 400
+        let bad_thread = client
+            .post(&url)
+            .json(&serde_json::json!({
+                "type": "thread.create",
+                "thread_id": "t-bad",
+                "project_id": "p-rust",
+                "title": "No effort",
+                "model_selection": { "provider": "codex", "model": "gpt-5.4" },
+                "runtime_mode": "approval-required",
+                "created_at": "2026-01-01T00:00:01Z"
+            }))
+            .send()
+            .await
+            .expect("bad thread");
+        assert_eq!(bad_thread.status(), StatusCode::BAD_REQUEST);
+
+        // Valid effort -> accepted with 200
+        let ok_thread = client
+            .post(&url)
+            .json(&serde_json::json!({
+                "type": "thread.create",
+                "thread_id": "t-ok",
+                "project_id": "p-rust",
+                "title": "With effort",
+                "model_selection": {
+                    "provider": "codex",
+                    "model": "gpt-5.4",
+                    "options": { "reasoningEffort": "high" }
+                },
+                "runtime_mode": "approval-required",
+                "created_at": "2026-01-01T00:00:02Z"
+            }))
+            .send()
+            .await
+            .expect("ok thread");
+        assert_eq!(ok_thread.status(), StatusCode::OK);
+
+        server.abort();
     }
 }

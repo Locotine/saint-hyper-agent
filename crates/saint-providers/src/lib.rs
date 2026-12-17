@@ -1,6 +1,10 @@
 //! Provider adapter trait and native Rust provider implementations (Phase 5).
 
+pub mod claude;
 pub mod codex;
+
+use std::collections::HashMap;
+use std::sync::Arc;
 
 use saint_contracts::{ModelSelection, ProviderKind, RuntimeMode};
 use serde::{Deserialize, Serialize};
@@ -67,4 +71,27 @@ pub trait ProviderAdapter: Send + Sync {
         request: StartTurnRequest,
         events_tx: mpsc::Sender<ProviderEvent>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), ProviderError>> + Send + '_>>;
+}
+
+/// Registry holding native Rust provider adapters indexed by `ProviderKind`.
+#[derive(Default)]
+pub struct ProviderRegistry {
+    adapters: HashMap<ProviderKind, Arc<dyn ProviderAdapter>>,
+}
+
+impl ProviderRegistry {
+    pub fn with_defaults() -> Self {
+        let mut reg = Self::default();
+        reg.register(Arc::new(codex::CodexJsonRpcAdapter::default()));
+        reg.register(Arc::new(claude::ClaudeCliAdapter::default()));
+        reg
+    }
+
+    pub fn register(&mut self, adapter: Arc<dyn ProviderAdapter>) {
+        self.adapters.insert(adapter.kind(), adapter);
+    }
+
+    pub fn get(&self, kind: ProviderKind) -> Option<Arc<dyn ProviderAdapter>> {
+        self.adapters.get(&kind).cloned()
+    }
 }
