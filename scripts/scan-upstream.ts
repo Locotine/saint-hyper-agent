@@ -621,6 +621,7 @@ function formatIssueMarkdown(input: {
   } else {
     lines.push(
       `> Upstream scan of **[${UPSTREAM_REPO}](https://github.com/${UPSTREAM_REPO})** (since \`${sinceIso}\`, mode: ${modeDescription}).`,
+      `> **Architecture note (Rust backend):** This repository's backend is **100% native Rust** (\`crates/saint-*\`; legacy \`apps/server\` TypeScript/Bun has been removed). When porting changes from upstream \`apps/server/*\`, inspect the intent/contract and convert the implementation to native Rust.`,
       `> Review items below and tick the ones worth porting or adapting to **Saint Hyper Agent**.`,
     );
   }

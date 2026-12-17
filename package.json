@@ -26,10 +26,10 @@
   "type": "module",
   "scripts": {
     "dev": "node scripts/dev-runner.ts dev",
-    "dev:server": "node scripts/dev-runner.ts dev:server",
+    "dev:server": "cargo run -p saint-server",
     "dev:web": "node scripts/dev-runner.ts dev:web",
     "dev:desktop": "node scripts/dev-runner.ts dev:desktop",
-    "start": "turbo run start --filter=@saint/cli",
+    "start": "cargo run --release -p saint-server",
     "start:desktop": "bun run dev:desktop",
     "build": "turbo run build",
     "build:server": "cargo build --release -p saint-server",

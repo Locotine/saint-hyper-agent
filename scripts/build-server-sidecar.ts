@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // FILE: build-server-sidecar.ts
-// Purpose: Compiles `apps/server` (`@saint/cli`) into a standalone single-file executable
-//          for Tauri v2 `externalBin` sidecar packaging via `bun build --compile` (Option 4A).
+// Purpose: Compiles native Rust `saint-server` into a standalone executable
+//          for Tauri v2 `externalBin` sidecar packaging via `cargo build --release`.
 // Layer: Build / Packaging script
 
 import { spawnSync } from "node:child_process";
