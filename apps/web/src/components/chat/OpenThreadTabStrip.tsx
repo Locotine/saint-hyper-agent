@@ -11,7 +11,9 @@ import type { ProjectId, ResolvedKeybindingsConfig, ThreadId } from "@saint/cont
 import { LOCAL_HOST_ID, scopeThread } from "@saint/shared/hostId";
 import { useEffect, useState, type RefObject } from "react";
 
+import { useAppSettings } from "~/appSettings";
 import { useComposerDraftStore } from "~/composerDraftStore";
+import { confirmDeleteHostThread } from "~/components/RemoteThreadRow";
 import { useHandleNewThread } from "~/hooks/useHandleNewThread";
 import {
   useActivateThreadTab,
@@ -21,12 +23,15 @@ import {
 } from "~/hooks/useOpenThreadTabs";
 import { useOptimisticTabSelection } from "~/hooks/useOptimisticTabSelection";
 import { useStableCallback } from "~/hooks/useStableCallback";
-import { useHostId } from "~/hosts/hostScope";
+import { hostHandle, useHostId } from "~/hosts/hostScope";
+import { updateHostThreadMeta } from "~/hosts/hostThreadCreate";
 import { resolveShortcutCommand } from "~/keybindings";
 import { PlusSignIcon, TerminalIcon } from "~/lib/icons";
 import { isTerminalFocused } from "~/lib/terminalFocus";
+import { archiveThreadFromClient } from "~/lib/threadArchive";
 import { showThreadContextMenu } from "~/lib/threadContextMenu";
 import { readLocalNativeApi } from "~/nativeApi";
+import { usePinnedThreadsStore } from "~/pinnedThreadsStore";
 import {
   closeOpenThreadTab,
   closeOpenThreadTabs,
@@ -68,6 +73,7 @@ export function OpenThreadTabStrip(props: {
 }) {
   const { activeThreadId, keybindings } = props;
   const hostId = useHostId();
+  const { settings } = useAppSettings();
   useRecordOpenThreadTab(activeThreadId);
   const tabs = useOpenThreadTabs({ activeThreadId });
   const closeThreadTab = useOpenThreadTabsStore((state) => state.closeThreadTab);
@@ -216,7 +222,6 @@ export function OpenThreadTabStrip(props: {
       );
       if (row) closeTabsInScope(tab.threadId, row.scope);
     };
-    // The sidebar's thread menu acts on this computer's threads; a remote tab gets only its close rows.
     if (
       hostId === LOCAL_HOST_ID &&
       showThreadContextMenu(tab.threadId, position, {
@@ -226,11 +231,65 @@ export function OpenThreadTabStrip(props: {
     ) {
       return;
     }
-    // A phone's closed sidebar sheet cannot show thread actions; keep the tab's close rows available.
     const api = readLocalNativeApi();
-    if (!api || closeItems.length === 0) return;
-    void api.contextMenu.show(closeItems, position).then((itemId) => {
-      if (itemId) onCloseAction(itemId);
+    if (!api) return;
+    const scopedId = scopeThread(hostId, tab.threadId);
+    const isPinned = usePinnedThreadsStore.getState().pinnedThreadIds.includes(scopedId);
+    const remoteItems =
+      hostId !== LOCAL_HOST_ID
+        ? [
+            ...(tab.threadId === activeThreadId
+              ? [{ id: "remote-tab-rename", label: "Rename thread" }]
+              : []),
+            {
+              id: "remote-tab-toggle-pin",
+              label: isPinned ? "Unpin thread" : "Pin thread",
+            },
+            { id: "remote-tab-copy-id", label: "Copy thread ID" },
+            { id: "remote-tab-archive", label: "Archive", separatorBefore: true },
+            { id: "remote-tab-delete", label: "Delete", destructive: true },
+            { id: "remote-tab-close", label: "Close tab", separatorBefore: true },
+            ...closeItems,
+          ]
+        : closeItems;
+    if (remoteItems.length === 0) return;
+    void api.contextMenu.show(remoteItems, position).then((itemId) => {
+      if (!itemId) return;
+      if (itemId === "remote-tab-rename") {
+        props.onRenameActiveThread();
+      } else if (itemId === "remote-tab-toggle-pin") {
+        const pins = usePinnedThreadsStore.getState();
+        const next = !isPinned;
+        if (next) pins.pinThread(scopedId);
+        else pins.unpinThread(scopedId);
+        void updateHostThreadMeta(hostId, tab.threadId, { isPinned: next }).catch(() => {
+          if (next) pins.unpinThread(scopedId);
+          else pins.pinThread(scopedId);
+        });
+      } else if (itemId === "remote-tab-copy-id") {
+        void navigator.clipboard?.writeText(tab.threadId);
+      } else if (itemId === "remote-tab-archive") {
+        void archiveThreadFromClient(
+          hostHandle(hostId).requireApi().orchestration,
+          tab.threadId,
+        ).then(() => {
+          closeTab(tab.threadId, tab.projectId);
+        });
+      } else if (itemId === "remote-tab-delete") {
+        void confirmDeleteHostThread({
+          hostId,
+          host: undefined,
+          threadId: tab.threadId,
+          title: tab.title,
+          confirm: settings.confirmThreadDelete,
+          confirmDialog: (message) => api.dialogs.confirm(message),
+          onDeleted: () => closeTab(tab.threadId, tab.projectId),
+        });
+      } else if (itemId === "remote-tab-close") {
+        closeTab(tab.threadId, tab.projectId);
+      } else {
+        onCloseAction(itemId);
+      }
     });
   };
 

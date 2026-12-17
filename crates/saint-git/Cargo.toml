@@ -1,0 +1,12 @@
+[package]
+name = "saint-git"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Native Git read-only hot paths and worktree helpers for saint-server"
+
+[dependencies]
+serde = { workspace = true }
+thiserror = { workspace = true }

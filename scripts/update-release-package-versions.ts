@@ -3,7 +3,6 @@ import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 export const releasePackageFiles = [
-  "apps/server/package.json",
   "apps/desktop-rust/package.json",
   "apps/web/package.json",
   "packages/contracts/package.json",

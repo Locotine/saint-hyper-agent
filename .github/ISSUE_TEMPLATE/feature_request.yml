@@ -28,7 +28,7 @@ body:
       description: Which part of the project would this change affect?
       options:
         - apps/web
-        - apps/server
+        - crates/saint-server (Rust)
         - apps/desktop-rust
         - packages/contracts or packages/shared
         - Build, CI, or release tooling

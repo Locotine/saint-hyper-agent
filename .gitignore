@@ -16,7 +16,6 @@ release/
 /.saint/electron-dev
 /.saint/backups
 /.saint-*/
-/apps/server/.saint-*/
 /.saint/
 /.saint-*/
 .idea/
@@ -67,3 +66,6 @@ graphify-out/
 
 # Provisioned desktop helpers (cua-driver, appsnap)
 apps/desktop-rust/resources/
+
+# Rust workspace build artifacts
+/target/

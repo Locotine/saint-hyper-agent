@@ -152,6 +152,7 @@ function workspaceManifests(dir: string, depth: number): string[] {
 }
 
 const files = [...new Set([...scopedRoots.flatMap(walk), ...scopedFiles])]
+  .filter((file) => fs.existsSync(path.join(repoRoot, file)))
   .filter((file) => !isTestOrFixture(file))
   .toSorted();
 

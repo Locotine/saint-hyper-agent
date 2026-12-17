@@ -377,6 +377,9 @@ export function providerComposerCapabilitiesQueryOptions(
       });
     },
     staleTime: Infinity,
+    gcTime: 30 * 60_000,
+    refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
   });
 }
 

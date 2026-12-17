@@ -43,6 +43,13 @@ import {
 import { AutomationProposalActions } from "~/components/automation/AutomationProposalActions";
 import { AutomationRiskConfirmPopover } from "~/components/automation/AutomationRiskConfirmPopover";
 import { AutomationRunRow } from "~/components/automation/AutomationRunRow";
+import {
+  Select,
+  SelectItem,
+  SelectPopup,
+  SelectTrigger,
+  SelectValue,
+} from "~/components/ui/select";
 import { formatRunTimestamp } from "~/components/automation/automationRunDisplay";
 import {
   CHAT_SURFACE_HEADER_DIVIDER_CLASS_NAME,
@@ -1043,29 +1050,32 @@ function AutomationDetailView() {
         onConfirm={confirmModeChange}
       >
         {pendingModeChange?.mode === "heartbeat" ? (
-          <div className="relative flex items-center">
-            <select
-              value={pendingModeChange.targetThreadId}
-              aria-label="Target thread"
-              onChange={(event) =>
-                setPendingModeChange({ mode: "heartbeat", targetThreadId: event.target.value })
+          <Select
+            value={pendingModeChange.targetThreadId}
+            onValueChange={(next) => {
+              if (typeof next === "string") {
+                setPendingModeChange({ mode: "heartbeat", targetThreadId: next });
               }
-              className="w-full appearance-none rounded-md border border-border bg-transparent px-2 py-1.5 pr-6 text-ui leading-snug outline-none focus-visible:ring-1 focus-visible:ring-ring"
-            >
-              {pendingModeChange.targetThreadId === "" ? (
-                <option value="">Pick a thread…</option>
-              ) : null}
+            }}
+          >
+            <SelectTrigger aria-label="Target thread" size="sm" className="w-full">
+              <SelectValue>
+                {pendingModeChange.targetThreadId === ""
+                  ? "Pick a thread…"
+                  : resolveThreadPickerTitle(
+                      projectThreads.find((t) => t.id === pendingModeChange.targetThreadId)
+                        ?.title ?? pendingModeChange.targetThreadId,
+                    )}
+              </SelectValue>
+            </SelectTrigger>
+            <SelectPopup surface="settings">
               {projectThreads.map((thread) => (
-                <option key={thread.id} value={thread.id}>
+                <SelectItem key={thread.id} value={thread.id}>
                   {resolveThreadPickerTitle(thread.title)}
-                </option>
+                </SelectItem>
               ))}
-            </select>
-            <CentralIcon
-              name="chevron-down-small"
-              className="pointer-events-none absolute right-2 size-3 text-muted-foreground"
-            />
-          </div>
+            </SelectPopup>
+          </Select>
         ) : null}
       </AutomationRiskConfirmPopover>
     </RouteInsetSurface>

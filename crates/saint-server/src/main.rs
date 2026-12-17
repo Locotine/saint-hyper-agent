@@ -1,0 +1,93 @@
+use std::net::SocketAddr;
+
+use saint_server::{AppState, auth, build_router, config::ServerConfig};
+use tokio::net::TcpListener;
+use tracing_subscriber::EnvFilter;
+
+#[tokio::main]
+async fn main() {
+    tracing_subscriber::fmt()
+        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
+        .init();
+
+    let config = ServerConfig::from_env_and_args();
+    let addr: SocketAddr = format!("{}:{}", config.host, config.port)
+        .parse()
+        .unwrap_or_else(|_| SocketAddr::from(([127, 0, 0, 1], config.port)));
+    let listener = TcpListener::bind(addr).await.expect("bind tcp listener");
+    let local_addr = listener.local_addr().unwrap_or(addr);
+
+    let mode_label = if config.upstream_url.is_some() {
+        "proxy"
+    } else {
+        "standalone-native"
+    };
+    let state = AppState::from_config(config.clone());
+    let terminal_for_shutdown = state.terminal.clone();
+
+    if config.upstream_url.is_none() {
+        if let Some(pairing_url) = auth::issue_startup_pairing_url(&state) {
+            tracing::info!(%pairing_url, "Remote access requires an authenticated owner session");
+            println!("pairingUrl={pairing_url}");
+        }
+    }
+
+    tracing::info!(
+        addr = %local_addr,
+        mode = mode_label,
+        db_path = %config.db_path.display(),
+        static_dir = %config.static_dir.display(),
+        auth_enabled = config.requires_auth(),
+        "Saint running (saint-server Rust)"
+    );
+
+    let app = build_router(state);
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await
+        .expect("axum serve");
+
+    terminal_for_shutdown.close_all();
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            sig.recv().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    let parent_stdin_eof = async {
+        let watch = std::env::var("SAINT_DESKTOP_PARENT_STDIN")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        if !watch {
+            std::future::pending::<()>().await;
+            return;
+        }
+        use tokio::io::AsyncReadExt;
+        let mut stdin = tokio::io::stdin();
+        let mut buf = [0u8; 64];
+        loop {
+            match stdin.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
+    };
+
+    tokio::select! {
+        _ = ctrl_c => tracing::info!("saint-server received SIGINT"),
+        _ = terminate => tracing::info!("saint-server received SIGTERM"),
+        _ = parent_stdin_eof => tracing::info!("saint-server parent stdin closed; shutting down"),
+    }
+}

@@ -142,9 +142,9 @@ describe("attentionItems", () => {
 });
 
 describe("cyberSecurityHostSupported", () => {
-  it("accepts this computer and no remote host", () => {
+  it("accepts both this computer and connected remote hosts", () => {
     expect(cyberSecurityHostSupported(LOCAL_HOST_ID)).toBe(true);
-    expect(cyberSecurityHostSupported("ac-ubuntu-3" as HostId)).toBe(false);
+    expect(cyberSecurityHostSupported("ac-ubuntu-3" as HostId)).toBe(true);
   });
 });
 

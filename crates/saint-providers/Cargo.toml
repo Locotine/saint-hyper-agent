@@ -1,0 +1,15 @@
+[package]
+name = "saint-providers"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Provider adapter trait and native Rust provider clients (Codex, Claude, ACP, ...)"
+
+[dependencies]
+saint-contracts = { path = "../saint-contracts" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }

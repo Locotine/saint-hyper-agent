@@ -18,6 +18,6 @@
   // computer-use-fixtures is the fixture runner family: it crosses into
   // apps/server sources on purpose and is bundled by bun, so it stays outside
   // the composite project list.
-  "include": ["**/*.ts", "../apps/server/src/device/helperSandbox.ts"],
+  "include": ["**/*.ts"],
   "exclude": ["computer-use-fixtures"]
 }

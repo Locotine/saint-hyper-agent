@@ -16,13 +16,16 @@ Run the unified Fast Harness verification gate before committing or pushing:
 
 ```bash
 # Standard pre-push gate (Ubuntu-LF oxfmt, brand/windows-runtime/migrations/lint/typecheck,
-# Cargo.lock + check:rust + test:rust, live TS<->Rust bit-for-bit parity, 12-task benchmark,
+# Cargo.lock + check:rust + test:rust, Rust server workspace tests + clippy -D warnings,
 # and Chromium effort/composer CI browser tests):
 bun run verify:fast-harness
 
-# Full pre-push + release-readiness gate (adds web/server/preloadBridge/remote-install builds,
-# node-pty smoke, and Windows process regression tests on Windows):
+# Full pre-push + release-readiness gate (adds web/rust-server/preloadBridge/remote-install builds,
+# and Windows process shared tests on Windows):
 bun run verify:fast-harness -- --full
+
+# Complete release gate (static + Rust clippy/tests + desktop-rust + TS tests + web/server/remote-install builds):
+bun run verify:release
 
 # Fast inner-loop without Chromium browser tests:
 bun run verify:fast-harness -- --skip-browser
@@ -33,17 +36,18 @@ bun run verify:fast-harness -- --full --sidecar
 
 ### What `.github/workflows/ci.yml` + `release-tauri.yml` check (and why `verify:fast-harness` catches it)
 
-| CI / Release Lane                                                                               | Covered by `verify:fast-harness`                                                                | Notes                                                                                                                                                                                                                |
-| ----------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `static-fast` (`fmt:check`, `brand:check`, `windows-runtime:check`, `lint`)                     | Yes (always)                                                                                    | Normalizes changed files `CRLF -> LF` in a temp dir before running `oxfmt --check`, matching Ubuntu CI even on Windows checkouts.                                                                                    |
-| `static-typecheck` (`bun run typecheck`)                                                        | Yes (always)                                                                                    | Native `tsgo` across all 6 workspace packages.                                                                                                                                                                       |
-| `migration_lineage` (`bun run migrations:check`)                                                | Yes (always)                                                                                    | Checks all released migration tags.                                                                                                                                                                                  |
-| `unit` (`@saint/contracts`, `@saint/shared`, `@saint/cli`, `@saint/web`, `@saint/desktop-rust`) | Fast Harness core suites + `--full` windows_process                                             | For broad non-Fast-Harness refactors, also run `bun run test` (or shard `@saint/cli` with `--shard=1/3..3/3`).                                                                                                       |
-| `browser` (`components` + `chat-workflows`)                                                     | Effort & composer suites (`TraitsPicker`, `ComposerModelPicker`, `ChatView` `Shift+Tab`/effort) | Always pass `--project=<name>` to `test:browser:ci` to avoid port `51100` collision across browser projects on Windows.                                                                                              |
-| `build` (`apps/web build`, `apps/desktop-rust build:bridge`)                                    | Yes (`--full`)                                                                                  | Verifies `apps/desktop-rust/dist-bridge/preloadBridge.iife.js` exports `desktopBridge`.                                                                                                                              |
-| `windows_process` (`node-pty` + Windows shared/server tests)                                    | Yes (`--full` on Windows)                                                                       | Matches exact test file list in `ci.yml`.                                                                                                                                                                            |
-| `release-tauri.yml` `preflight` (`Cargo.lock`, `apps/desktop-rust test`, `test:rust`)           | Yes (always)                                                                                    | `ci.yml` does **not** run `cargo test`; `verify:fast-harness` always runs `cargo metadata --locked`, `check:rust`, `test:rust`, and builds `fast_tools_bridge` so Rust regressions never wait until release tagging. |
-| `release-tauri.yml` `build_tauri` (`build:remote-install`, `build-server-sidecar.ts`)           | `--full` / `--sidecar`                                                                          | `fast_tools_host` compiles directly into `saint-desktop` (pure Rust, no extra sidecar, no `tauri.conf.json` change).                                                                                                 |
+| CI / Release Lane                                                                                   | Covered by `verify:fast-harness`                                                                | Notes                                                                                                                                                                                                   |
+| --------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `static-fast` (`fmt:check`, `brand:check`, `windows-runtime:check`, `lint`)                         | Yes (always)                                                                                    | Normalizes changed files `CRLF -> LF` in a temp dir before running `oxfmt --check`, matching Ubuntu CI even on Windows checkouts.                                                                       |
+| `static-typecheck` (`bun run typecheck`)                                                            | Yes (always)                                                                                    | Native `tsgo` across all 5 TS workspace packages (legacy `apps/server` was removed and replaced by `crates/saint-server`).                                                                              |
+| `migration_lineage` (`bun run migrations:check`)                                                    | Yes (always)                                                                                    | Checks canonical schema lineage against released migration tags.                                                                                                                                        |
+| `rust-server-ci.yml` (`cargo test --workspace`, `cargo clippy --all-targets -- -D warnings`)        | Yes (always)                                                                                    | Validates the standalone native Rust backend (`crates/saint-*`), including SQLite, PTY (`portable-pty`), git, providers, and RPC handlers.                                                              |
+| `unit` (`@saint/contracts`, `@saint/shared`, `@saint/web`, `@saint/desktop-rust`, `@saint/scripts`) | Core suites + `--full` windows_process                                                          | For broad refactors, also run `bun run test` (or `bun run verify:release`).                                                                                                                             |
+| `browser` (`components` + `chat-workflows`)                                                         | Effort & composer suites (`TraitsPicker`, `ComposerModelPicker`, `ChatView` `Shift+Tab`/effort) | Always pass `--project=<name>` to `test:browser:ci` to avoid port `51100` collision across browser projects on Windows.                                                                                 |
+| `build` (`apps/web build`, `bun run build:server`, `apps/desktop-rust build:bridge`)                | Yes (`--full`)                                                                                  | Verifies native Rust `saint-server` binary and `apps/desktop-rust/dist-bridge/preloadBridge.iife.js` exporting `desktopBridge`.                                                                         |
+| `windows_process` (`packages/shared` Windows process tests)                                         | Yes (`--full` on Windows)                                                                       | `node-pty` was replaced by native Rust `portable-pty` inside `crates/saint-terminal`.                                                                                                                   |
+| `release-tauri.yml` `preflight` (`Cargo.lock`, `apps/desktop-rust test`, `test:rust:desktop`)       | Yes (always)                                                                                    | Runs `cargo metadata --locked`, `check:rust`, and `desktop-rust` lib tests so Rust regressions never wait until release tagging.                                                                        |
+| `release-tauri.yml` `build_remote_servers` + `build_tauri` (`build:remote-install`)                 | `--full` / `--sidecar`                                                                          | Builds multi-arch POSIX `saint-server` bundles (`linux-x64`, `linux-arm64`, `darwin-arm64`, `darwin-x64`) into `bundle-<os>-<arch>.tar.gz` with GitHub Release download fallback + SHA256 verification. |
 
 ## 2. Isolated Runtime Launch (with optional live Rust Fast Tools bridge)
 
@@ -57,12 +61,12 @@ cargo build --manifest-path apps/desktop-rust/Cargo.toml --release --example fas
 #   {"port": <PORT>, "token": "<TOKEN>"}
 # Keep its stdin open while the isolated server runs, and pass SAINT_RUST_TOOLS_PORT / SAINT_RUST_TOOLS_TOKEN below.
 
-# 1. Server (from the directory you want as the workspace/project cwd):
+# 1. Server (native Rust `saint-server`, from the directory you want as the workspace/project cwd):
 SAINT_HOME=<scratch>/saint-home \
 SAINT_PORT=3899 SAINT_MODE=web SAINT_NO_BROWSER=1 \
 SAINT_RUST_TOOLS_PORT=<BRIDGE_PORT> SAINT_RUST_TOOLS_TOKEN=<BRIDGE_TOKEN> \
 VITE_DEV_SERVER_URL=http://localhost:5899 \
-bun <repo>/apps/server/src/index.ts &
+cargo run --manifest-path <repo>/Cargo.toml -p saint-server &
 
 # 2. Web (vite dev):
 cd <repo>/apps/web && PORT=5899 VITE_WS_URL=ws://localhost:3899 bun run dev &
@@ -70,7 +74,7 @@ cd <repo>/apps/web && PORT=5899 VITE_WS_URL=ws://localhost:3899 bun run dev &
 
 Then open http://localhost:5899/.
 
-This launches only `apps/server` and `apps/web` (plus the optional `fast_tools_bridge` loopback host). It never builds the desktop app; the desktop shell is `apps/desktop-rust` (Tauri), and `apps/desktop` (Electron) no longer exists.
+This launches only `crates/saint-server` (native Rust) and `apps/web` (plus the optional `fast_tools_bridge` loopback host). Legacy `apps/server` (TypeScript/Bun) and `apps/desktop` (Electron) have been removed.
 
 ### Fast Harness Runtime Verification Checklist (Real Provider Sessions)
 

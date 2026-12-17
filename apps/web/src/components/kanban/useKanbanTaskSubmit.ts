@@ -4,6 +4,7 @@
 // Exports: useKanbanTaskSubmit
 
 import { scopeLocalThread } from "@saint/shared/hostId";
+import { validateModelSelectionEffort } from "@saint/shared/model";
 import type {
   AssistantDeliveryMode,
   ModelSlug,
@@ -89,10 +90,32 @@ export function useKanbanTaskSubmit(input: UseKanbanTaskSubmitInput) {
   // the loading state, and two passes here would create two tasks.
   const isCreatingRef = useRef(false);
 
+  const storedSelectionForValidation = useComposerDraftStore(
+    (state) =>
+      state.draftsByThreadId[scopeLocalThread(scratchThreadId)]?.modelSelectionByProvider[
+        providerInstanceModelSelectionKey(selectedProvider, selectedProviderInstanceId)
+      ],
+  );
+  const candidateSelectionForValidation =
+    selectedModel !== null
+      ? buildModelSelection(
+          selectedProvider,
+          storedSelectionForValidation?.model ?? selectedModel,
+          storedSelectionForValidation?.options,
+          selectedProvider === "claudeAgent" ? selectedModelSupportsAutoMode : undefined,
+          { instanceId: selectedProviderInstanceId },
+        )
+      : null;
+  const effortValid =
+    sendAsDraft ||
+    (candidateSelectionForValidation !== null &&
+      validateModelSelectionEffort({ selection: candidateSelectionForValidation }).ok);
+
   const canCreate =
     selectedProjectId !== null &&
     hasSendableContent &&
     selectedModel !== null &&
+    effortValid &&
     !isCreating &&
     !isPreparingImages;
 
@@ -101,6 +124,7 @@ export function useKanbanTaskSubmit(input: UseKanbanTaskSubmitInput) {
       !selectedProjectId ||
       !hasSendableContent ||
       selectedModel === null ||
+      !effortValid ||
       isCreating ||
       isCreatingRef.current
     ) {

@@ -6,7 +6,13 @@
 
 import type { AutomationMode, AutomationWorktreeMode } from "@saint/contracts";
 
-import { CentralIcon } from "~/lib/central-icons";
+import {
+  Select,
+  SelectItem,
+  SelectPopup,
+  SelectTrigger,
+  SelectValue,
+} from "~/components/ui/select";
 import { useCommitDraft, useCommitDraftBlurHandlers } from "~/lib/automationInlineDraft";
 import { cn } from "~/lib/utils";
 
@@ -119,31 +125,36 @@ export function InlineSelect({
   readonly disabled?: boolean | undefined;
   readonly title?: string | undefined;
 }) {
+  const currentLabel = options.find((option) => option.value === value)?.label ?? value;
   return (
-    <div className="relative flex min-w-0 items-center">
-      <select
-        value={value}
-        disabled={disabled}
+    <Select
+      value={value}
+      disabled={disabled}
+      onValueChange={(next) => {
+        if (typeof next === "string") onChange(next);
+      }}
+    >
+      <SelectTrigger
+        variant="ghost"
+        size="sm"
         title={title}
-        onChange={(event) => onChange(event.target.value)}
-        className={cn(INLINE_CONTROL_CLASS, "max-w-[11rem] appearance-none truncate pr-5")}
+        className="max-w-[12rem] min-w-0 justify-end gap-1 px-2 text-ui"
       >
+        <SelectValue className="truncate">{currentLabel}</SelectValue>
+      </SelectTrigger>
+      <SelectPopup surface="composer">
         {options.map((option) => (
-          <option
+          <SelectItem
             key={option.value}
             value={option.value}
             disabled={option.disabled}
             title={option.title}
           >
             {option.label}
-          </option>
+          </SelectItem>
         ))}
-      </select>
-      <CentralIcon
-        name="chevron-down-small"
-        className="pointer-events-none absolute right-1 size-3 text-muted-foreground"
-      />
-    </div>
+      </SelectPopup>
+    </Select>
   );
 }
 

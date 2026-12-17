@@ -8,6 +8,7 @@
 
 import { scopeLocalThread } from "@saint/shared/hostId";
 import type { ServerProviderStatus, ThreadId, Todo, TodoUpdateInput } from "@saint/contracts";
+import { validateModelSelectionEffort } from "@saint/shared/model";
 import { useNavigate } from "@tanstack/react-router";
 import { useRef, useState } from "react";
 
@@ -18,6 +19,7 @@ import {
   useAppSettings,
 } from "~/appSettings";
 import { toastManager } from "~/components/ui/toast";
+import { getRuntimeAwareModelCapabilities } from "~/components/chat/runtimeModelCapabilities";
 import { useRefreshProviderStatusesNow } from "~/hooks/useProviderStatusRefresh";
 import type { ScratchModelDraft } from "~/hooks/useScratchComposerDraft";
 import type { ScratchModelCatalog } from "~/hooks/useScratchModelCatalog";
@@ -359,8 +361,34 @@ export function useTaskDelegation(options: {
     return started;
   };
 
-  const canStart =
-    !isStarting && (existingChat !== null || (target !== null && selectedModel !== null));
+  const storedDraftSelection = useComposerDraftStore(
+    (state) =>
+      state.draftsByThreadId[scopeLocalThread(scratchThreadId)]?.modelSelectionByProvider[
+        providerInstanceModelSelectionKey(selectedProvider, selectedProviderInstanceId)
+      ],
+  );
+  const candidateSelection =
+    selectedModel !== null
+      ? buildModelSelection(
+          selectedProvider,
+          storedDraftSelection?.model ?? selectedModel,
+          storedDraftSelection?.options ?? draft.selectedProviderModelOptions,
+          selectedProvider === "claudeAgent" ? selectedModelSupportsAutoMode : undefined,
+          { instanceId: selectedProviderInstanceId },
+        )
+      : null;
+  const newChatModelValid =
+    candidateSelection !== null &&
+    validateModelSelectionEffort({
+      selection: candidateSelection,
+      capabilities: getRuntimeAwareModelCapabilities({
+        provider: candidateSelection.provider,
+        model: candidateSelection.model,
+        runtimeModel: runtimeModelForCapabilities,
+      }),
+    }).ok;
+
+  const canStart = !isStarting && (existingChat !== null || (target !== null && newChatModelValid));
 
   const handleStart = async () => {
     if (!canStart || isStartingRef.current) return;

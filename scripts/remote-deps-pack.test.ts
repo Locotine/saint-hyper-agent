@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -14,13 +14,16 @@ import {
 } from "./lib/remote-deps-pack.ts";
 
 const repoRoot = fileURLToPath(new URL("..", import.meta.url));
+const hasLegacyServerRemoteDeps =
+  existsSync(join(repoRoot, "apps/server/package.json")) &&
+  existsSync(join(repoRoot, "apps/server/remote-deps/deps.json"));
 
 const temporaryDirs: string[] = [];
 afterEach(() => {
   for (const dir of temporaryDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
-describe("committed remote dependency pack", () => {
+describe.skipIf(!hasLegacyServerRemoteDeps)("committed remote dependency pack", () => {
   it("matches this checkout's remote dependencies, patches and lockfile versions", () => {
     const problems = checkRemoteDepsPack(repoRoot, undefined, {
       recomputeTrees: process.platform !== "win32",
@@ -38,7 +41,7 @@ describe("committed remote dependency pack", () => {
   });
 });
 
-describe("checkRemoteDepsPack tree hashes", () => {
+describe.skipIf(!hasLegacyServerRemoteDeps)("checkRemoteDepsPack tree hashes", () => {
   const packFixture = (trees: Record<string, string> | undefined) => {
     const dir = mkdtempSync(join(tmpdir(), "saint-remote-deps-check-"));
     temporaryDirs.push(dir);

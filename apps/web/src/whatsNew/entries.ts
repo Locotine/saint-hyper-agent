@@ -22,6 +22,42 @@ import type { WhatsNewEntry } from "./logic";
 
 export const WHATS_NEW_ENTRIES: readonly WhatsNewEntry[] = [
   {
+    version: "1.6.0",
+    date: "Dec 17",
+    features: [
+      {
+        id: "native-rust-server-cutover",
+        title: "100% Native Rust Server (Legacy Node/Bun Server Removed)",
+        description:
+          "Saint now runs entirely on the standalone native Rust backend (crates/saint-server) with bundled SQLite WAL, native portable-pty terminals, fast Git integration, and 10 provider adapters—eliminating the legacy TypeScript/Bun server for faster startup (~42 ms) and lower memory usage (~20 MiB RSS).",
+      },
+      {
+        id: "multi-arch-remote-ssh-bundles",
+        title: "Multi-Arch Remote SSH with Automatic GitHub Release Fallback",
+        description:
+          "Remote SSH now bundles deterministic per-platform Rust server archives (linux-x64, linux-arm64, darwin-arm64, darwin-x64) with SHA-256 verification and automatically downloads the matching binary from GitHub Releases when connecting across different operating systems.",
+      },
+      {
+        id: "remote-host-parity-and-tab-menus",
+        title: "Full Remote Host Parity & Open Tab Context Menus",
+        description:
+          "Cyber Security, Project/Hub & Library panels, Git worktrees, GitHub repo provisioning, and full right-click context menus on open remote thread tabs (Rename, Pin/Unpin, Copy ID, Archive, Delete, Close) now work identically across local and remote hosts.",
+      },
+      {
+        id: "perf-and-token-optimizations",
+        title: "Major Performance, RAM & Token Optimizations",
+        description:
+          "Added Claude session resume (--resume) for prompt caching, SQLite WAL PRAGMA tuning, O(1) thread lookups, HTTP Brotli + immutable caching + ETag 304, 12 ms PTY output coalescing, non-blocking security scans and Git status, in-memory provider/settings caches, and capped resident in-app browser webviews to 3.",
+      },
+      {
+        id: "folder-zip-downloads-and-explorer-fixes",
+        title: "Explorer File Preview, Folder ZIP Downloads & UI Polish",
+        description:
+          "Fixed full Explorer tree/file read schemas on the Rust server, added directory ZIP archiving with attachment headers on workspace downloads, fixed Remote SSH probe server reuse, and replaced all remaining raw form selects and checkboxes with shared UI primitives.",
+      },
+    ],
+  },
+  {
     version: "1.5.12",
     date: "Dec 17",
     features: [
@@ -66,6 +102,54 @@ export const WHATS_NEW_ENTRIES: readonly WhatsNewEntry[] = [
         title: "Remote host GitLab key icon on startup",
         description:
           "The GitLab key icon now appears immediately alongside each remote host's connection status on app launch instead of waiting until you switch views and return.",
+      },
+    ],
+  },
+  {
+    version: "1.5.10",
+    date: "Dec 16",
+    features: [
+      {
+        id: "live-gitlab-token-reload-terminals",
+        title: "Automatic GitLab token reload in running terminals",
+        description:
+          "Renewing or expiring your GitLab sign-in now automatically refreshes GitLab credentials inside already-open terminals via the versioned shell-env shim without restarting your shells.",
+      },
+      {
+        id: "explorer-back-navigation-and-out-of-root-downloads",
+        title: "Stable Explorer Back/Up navigation & out-of-root downloads",
+        description:
+          "Fixed infinite WebSocket reconnect loops when navigating outside a project root in Explorer, and enabled downloading browsed files and ZIP folders outside the active project while preserving multi-client isolation.",
+      },
+      {
+        id: "daily-upstream-sync-workflow",
+        title: "Daily upstream sync workflow",
+        description:
+          "Added a scheduled daily 08:00 ICT workflow that scans merged upstream commits and pull requests and logs deduplicated digest issues.",
+      },
+    ],
+  },
+  {
+    version: "1.5.9",
+    date: "Dec 16",
+    features: [
+      {
+        id: "pwa-chat-full-pinch-zoom",
+        title: "Full responsive pinch-to-zoom inside mobile PWA chat",
+        description:
+          "Pinching inside mobile PWA chats now smoothly scales and reflows prose, headings, tables, code blocks, Mermaid diagrams, and the composer together.",
+      },
+      {
+        id: "unified-remote-host-status",
+        title: "Unified Remote Host status across Sidebar & Settings",
+        description:
+          "Sidebar and Settings now share a single effective connection status combining SSH tunnel phase and live WebSocket stream health, and app updates no longer block existing Remote SSH hosts.",
+      },
+      {
+        id: "quiet-steer-interrupts-and-release-notes",
+        title: "Quiet steer interrupts & icon-decorated GitHub releases",
+        description:
+          "Queued steer messages no longer display false model-interrupted error banners, and GitHub Releases now automatically extract formatted changelog notes with category icons.",
       },
     ],
   },

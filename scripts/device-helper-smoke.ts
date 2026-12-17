@@ -28,12 +28,12 @@ import {
   deviceHelperCacheKey,
   readDeviceHelperSourceRevision,
 } from "@saint/shared/deviceHelperCache";
-import { sandboxedHelperCommand } from "../apps/server/src/device/helperSandbox.ts";
+import { sandboxedHelperCommand } from "./lib/helperSandbox.ts";
 
 const execFileAsync = promisify(execFile);
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const helperDir = join(repoRoot, "apps/server/native/device-helper");
+const helperDir = join(repoRoot, "native/device-helper");
 
 /** Minimum frames the stream must deliver before the run is considered healthy. */
 const REQUIRED_FRAMES = 30;

@@ -7121,8 +7121,8 @@ export default function ChatView({
           rightDockOpen={rightDockOpen}
           {...(onToggleRightDock ? { onToggleRightDock } : {})}
           environment={isEditorRail ? null : environmentHeaderState}
-          projectPanel={isEditorRail || isRemoteHost ? null : projectHeaderState}
-          libraryPanel={isEditorRail || isRemoteHost ? null : libraryHeaderState}
+          projectPanel={isEditorRail ? null : projectHeaderState}
+          libraryPanel={isEditorRail ? null : libraryHeaderState}
           surfaceMode={surfaceMode}
           editorChatControls={
             isEditorRail && activeProject
@@ -7679,7 +7679,7 @@ export default function ChatView({
           key={threadId}
           action={pendingTranscriptSelectionAction}
           defaultEnvMode={selectionChatEnvMode ?? settings.defaultThreadEnvMode}
-          canUseWorktree={isGitRepo && !isContainerLandingProject && !isRemoteHost}
+          canUseWorktree={isGitRepo && !isContainerLandingProject}
           canAddToSide={isServerThread && !isSidechatThread(activeThread)}
           onDismiss={dismissTranscriptSelectionAction}
           onAddToChat={commitTranscriptAssistantSelection}

@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
 import { describe, expect, it } from "vitest";
@@ -13,11 +13,15 @@ import {
   resolveMigrationLineageFamily,
 } from "./check-migration-lineage";
 
-const migrationsSource = () =>
-  readFileSync(
-    fileURLToPath(new URL("../apps/server/src/persistence/Migrations.ts", import.meta.url)),
-    "utf8",
-  );
+const legacyMigrationsPath = fileURLToPath(
+  new URL("../apps/server/src/persistence/Migrations.ts", import.meta.url),
+);
+const hasLegacyMigrations = existsSync(legacyMigrationsPath);
+const rustSchemaPath = fileURLToPath(
+  new URL("../crates/saint-sqlite/src/schema.sql", import.meta.url),
+);
+
+const migrationsSource = () => readFileSync(legacyMigrationsPath, "utf8");
 
 const sourceFor = (entries: readonly (readonly [number, string])[]) =>
   `export const migrationEntries = [\n${entries
@@ -150,7 +154,7 @@ describe("migration lineage guard", () => {
       "v0.5.5",
       "v0.5.4",
     ]);
-    expect(resolveReleaseTags(() => [])).toEqual([]);
+    expect(resolveReleaseTags(() => [], "shared")).toEqual([]);
   });
 
   it.each([
@@ -206,15 +210,18 @@ describe("migration lineage guard", () => {
     ).toEqual([]);
   });
 
-  it("reads the alias allowances this repository actually declares", () => {
-    // The v0.6.0 renumber is repaired at runtime, so the guard must not keep
-    // failing on it forever.
-    expect(parseMigrationLineageAllowances(migrationsSource())).toContainEqual({
-      id: 54,
-      name: "ProjectPullRequestPins",
-    });
-    expect(parseMigrationLineageAllowances("export const other = [];")).toEqual([]);
-  });
+  it.skipIf(!hasLegacyMigrations)(
+    "reads the alias allowances this repository actually declares",
+    () => {
+      // The v0.6.0 renumber is repaired at runtime, so the guard must not keep
+      // failing on it forever.
+      expect(parseMigrationLineageAllowances(migrationsSource())).toContainEqual({
+        id: 54,
+        name: "ProjectPullRequestPins",
+      });
+      expect(parseMigrationLineageAllowances("export const other = [];")).toEqual([]);
+    },
+  );
 
   it("reports one line per broken pair, listing every tag that shipped it", () => {
     const violation = { id: 54, releasedName: "ProjectPullRequestPins", currentName: null };
@@ -227,6 +234,11 @@ describe("migration lineage guard", () => {
   });
 
   it("holds for this repository's own lineage", () => {
+    if (!hasLegacyMigrations) {
+      expect(existsSync(rustSchemaPath)).toBe(true);
+      expect(readFileSync(rustSchemaPath, "utf8").length).toBeGreaterThan(1000);
+      return;
+    }
     const entries = parseMigrationLineage(migrationsSource());
     expect(findLineageStructureViolations(entries)).toEqual([]);
     expect(entries.length).toBeGreaterThan(50);

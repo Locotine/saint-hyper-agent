@@ -28,6 +28,16 @@ pub struct WsProtocolIdentity {
     pub required_capabilities: Vec<String>,
 }
 
+/// One pre-staged native Rust server bundle for a specific POSIX target (`linux-x64`, `darwin-arm64`, ...).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteTargetAsset {
+    pub file: String,
+    pub sha256: String,
+    #[serde(default)]
+    pub bin_sha256: Option<String>,
+}
+
 /// What `stage-remote-install.ts` wrote to `identity.json`.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -47,6 +57,16 @@ pub struct InstallIdentity {
     /// Version of the security-scanner pack this build ships; absent when it ships none.
     #[serde(default)]
     pub scanners_version: Option<String>,
+    /// Backend runtime kind: `"rust"` for standalone native `saint-server`, or `None`/legacy `"node"`.
+    #[serde(default)]
+    pub runtime: Option<String>,
+    /// Pre-staged native Rust server archives keyed by `<os>-<arch>` (e.g. `linux-x64`, `darwin-arm64`).
+    #[serde(default)]
+    pub targets: std::collections::BTreeMap<String, RemoteTargetAsset>,
+    /// Base URL for downloading `saint-server-<os>-<arch>.tar.gz` directly on the remote host
+    /// when the desktop bundle does not include a local archive for that platform.
+    #[serde(default)]
+    pub release_base_url: Option<String>,
 }
 
 pub struct Target<'a> {
@@ -343,10 +363,10 @@ const SERVER_ALIVE_FUNCTION: &str = r#"server_alive() {
   [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null || return 1
   if [ -r "/proc/$pid/cmdline" ]; then
     command_line=$(tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null || true)
-    case "$command_line" in *dist/index.mjs*) return 0 ;; esac
+    case "$command_line" in *dist/index.mjs*|*saint-server*) return 0 ;; esac
   fi
   command_line=$(COLUMNS= ps -ww -p "$pid" -o args= 2>/dev/null || ps -p "$pid" -o args= 2>/dev/null) || return 0
-  case "$command_line" in *dist/index.mjs*) return 0 ;; esac
+  case "$command_line" in *dist/index.mjs*|*saint-server*) return 0 ;; esac
   return 1
 }"#;
 
@@ -437,7 +457,52 @@ const START_GUARD_JS: &str = r#"const [raw,myVersion,allowReplaceRaw]=process.ar
 
 /// Reports node/tar availability, whether this version is installed, and any live server
 /// (including loopback reachability and `/ws/negotiate` compatibility).
+pub fn is_rust_runtime(t: &Target) -> bool {
+    t.identity.runtime.as_deref() == Some("rust")
+}
+
 pub fn probe_script(t: &Target) -> Result<String, String> {
+    if is_rust_runtime(t) {
+        return Ok(format!(
+            r#"{}
+{SERVER_ALIVE_FUNCTION}
+{LIFECYCLE_LOCK_FUNCTIONS}
+pick_install_dir
+wait_lifecycle_lock
+tar_ok=false
+if command -v tar >/dev/null 2>&1; then tar_ok=true; fi
+installed=false
+if [ -x "$install_dir/bin/saint-server" ] && [ -f "$install_dir/.installed" ]; then installed=true; fi
+os_name=$(uname -s 2>/dev/null | tr 'A-Z' 'a-z' || echo unknown)
+arch_name=$(uname -m 2>/dev/null || echo unknown)
+case "$arch_name" in x86_64|amd64) arch_name=x64 ;; aarch64|arm64) arch_name=arm64 ;; esac
+host_platform="${{os_name}}-${{arch_name}}"
+server=null
+if server_alive && [ -f "$run_dir/server.json" ] && [ -f "$run_dir/token" ]; then
+  if command -v python3 >/dev/null 2>&1; then
+    server=$(python3 - "$run_dir/server.json" "$run_dir/token" "$run_dir/server.pid" <<'PY' 2>/dev/null || echo null
+import json, sys, urllib.request
+try:
+    info = json.load(open(sys.argv[1]))
+    token = open(sys.argv[2]).read().strip()
+    pid = int(open(sys.argv[3]).read().strip())
+    port = int(info["port"])
+    r = urllib.request.urlopen(f"http://127.0.0.1:{{port}}/health", timeout=3)
+    if r.status == 200:
+        print(json.dumps({{"info": {{"port": port, "version": info.get("version", "")}}, "token": token, "pid": pid, "reachable": True, "compatible": True}}))
+    else:
+        print("null")
+except Exception:
+    print("null")
+PY
+)
+  fi
+fi
+report "{{\"kind\":\"probe\",\"node\":\"rust\",\"tar\":$tar_ok,\"installed\":$installed,\"deps\":true,\"platform\":\"$host_platform\",\"scanners\":true,\"server\":$server}}"
+"#,
+            preamble(t)?,
+        ));
+    }
     let negotiate_query = ws_negotiate_query(t.identity)?;
     Ok(format!(
         r#"{}
@@ -522,9 +587,117 @@ try {
 ' "$@"
 }"#;
 
+/// Downloads `saint-server-<platform>.tar.gz` directly on the remote host from
+/// `identity.release_base_url`, verifies its `.sha256` from the release (plus optional
+/// `expected_bin_sha256` on the extracted `bin/saint-server`), and unpacks it into `$staging`.
+pub fn download_bundle_script(
+    t: &Target,
+    platform: &str,
+    expected_bin_sha256: Option<&str>,
+) -> Result<String, String> {
+    if !all(platform, |c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-') {
+        return Err(format!(
+            "Unsupported remote platform for server download: {platform}"
+        ));
+    }
+    let base_url = t
+        .identity
+        .release_base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| {
+            u.starts_with("https://")
+                || u.starts_with("http://127.0.0.1")
+                || u.starts_with("http://localhost")
+        })
+        .ok_or_else(|| {
+            format!(
+                "No valid release download URL configured for remote platform {platform}."
+            )
+        })?;
+    if let Some(sha) = expected_bin_sha256 {
+        if !is_hex(sha, 64, 64) {
+            return Err(format!("Invalid SHA256 checksum for {platform}: {sha}"));
+        }
+    }
+    let archive_url = format!("{}/saint-server-{platform}.tar.gz", base_url.trim_end_matches('/'));
+    let sha_url = format!("{archive_url}.sha256");
+    let expected_bin = expected_bin_sha256.unwrap_or("");
+    Ok(format!(
+        r#"{}
+rm -rf "$staging"
+mkdir -p "$staging"
+tmp_archive="$staging/.bundle.tar.gz"
+archive_url={}
+sha_url={}
+expected_bin_sha={}
+if command -v curl >/dev/null 2>&1; then
+  curl -fsSL "$archive_url" -o "$tmp_archive"
+  expected_archive_sha=$(curl -fsSL "$sha_url" 2>/dev/null | awk '{{print $1}}' || true)
+elif command -v wget >/dev/null 2>&1; then
+  wget -qO "$tmp_archive" "$archive_url"
+  expected_archive_sha=$(wget -qO- "$sha_url" 2>/dev/null | awk '{{print $1}}' || true)
+else
+  echo "Neither curl nor wget is available on the remote host to download saint-server." >&2
+  exit 1
+fi
+sha256_of() {{
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{{print $1}}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$1" | awk '{{print $1}}'
+  fi
+}}
+if [ -n "$expected_archive_sha" ]; then
+  actual_archive_sha=$(sha256_of "$tmp_archive")
+  if [ -n "$actual_archive_sha" ] && [ "$actual_archive_sha" != "$expected_archive_sha" ]; then
+    echo "Downloaded saint-server archive checksum mismatch (expected $expected_archive_sha, got $actual_archive_sha)." >&2
+    rm -f "$tmp_archive"
+    exit 1
+  fi
+fi
+tar -xzf "$tmp_archive" -C "$staging"
+rm -f "$tmp_archive"
+if [ -n "$expected_bin_sha" ] && [ -f "$staging/bin/saint-server" ]; then
+  actual_bin_sha=$(sha256_of "$staging/bin/saint-server")
+  if [ -n "$actual_bin_sha" ] && [ "$actual_bin_sha" != "$expected_bin_sha" ]; then
+    echo "Extracted saint-server binary checksum mismatch (expected $expected_bin_sha, got $actual_bin_sha)." >&2
+    rm -rf "$staging"
+    exit 1
+  fi
+fi
+report '{{"kind":"downloaded"}}'
+"#,
+        preamble(t)?,
+        quote_shell(&archive_url),
+        quote_shell(&sha_url),
+        quote_shell(expected_bin),
+    ))
+}
+
 /// Unpacks the uploaded dependency pack into `deps/` (once per pack, platform and Node ABI),
 /// links the version's `node_modules` there and publishes the version with one rename.
 pub fn install_script(t: &Target) -> Result<String, String> {
+    if is_rust_runtime(t) {
+        return Ok(format!(
+            r#"{}
+mkdir -p "$store_root/versions"
+if [ ! -f "$staging/bin/saint-server" ]; then
+  echo "Saint did not upload the native Rust saint-server binary." >&2
+  exit 1
+fi
+chmod +x "$staging/bin/saint-server"
+: >"$staging/.installed"
+target_dir="$store_root/versions/$version"
+rm -rf "$target_dir"
+mv "$staging" "$target_dir"
+rm -rf "$root/staging/$version"
+rmdir "$root/staging" 2>/dev/null || true
+report '{{"kind":"installed"}}'
+"#,
+            preamble(t)?,
+        ));
+    }
     Ok(format!(
         r#"{}
 {PUBLISH_FUNCTION}
@@ -659,15 +832,42 @@ mkdir -p "$run_dir" "$root/home"
 chmod 700 "$root" "$run_dir"
 acquire_lifecycle_lock
 if server_alive && [ -f "$run_dir/server.json" ] && [ -f "$run_dir/token" ]; then
-  existing_server=$(node -e {probe_js} "$run_dir/server.json" "$run_dir/token" "$run_dir/server.pid" {negotiate_query} 5000 2>/dev/null || echo null)
-  guard_report=$(node -e {guard_js} "$existing_server" "$version" {allow_replace_str} 2>/dev/null || true)
+  if command -v node >/dev/null 2>&1; then
+    existing_server=$(node -e {probe_js} "$run_dir/server.json" "$run_dir/token" "$run_dir/server.pid" {negotiate_query} 5000 2>/dev/null || echo null)
+    guard_report=$(node -e {guard_js} "$existing_server" "$version" {allow_replace_str} 2>/dev/null || true)
+  elif [ -x "$install_dir/bin/saint-server" ] && command -v python3 >/dev/null 2>&1; then
+    guard_report=$(python3 - "$run_dir/server.json" "$run_dir/token" "$version" <<'PY' 2>/dev/null || true
+import json, sys, urllib.request
+try:
+    info = json.load(open(sys.argv[1]))
+    token = open(sys.argv[2]).read().strip()
+    target_ver = sys.argv[3]
+    port = int(info["port"])
+    ver = str(info.get("version", ""))
+    if token and ver == target_ver:
+        r = urllib.request.urlopen(f"http://127.0.0.1:{{port}}/health", timeout=3)
+        if r.status == 200:
+            print(json.dumps({{"kind": "started", "port": port, "token": token, "version": ver}}))
+except Exception:
+    pass
+PY
+)
+  else
+    guard_report=""
+  fi
   if [ -n "$guard_report" ]; then
     report "$guard_report"
     exit 0
   fi
 fi
 {STOP_SERVER_LINES}
-port=$(node -e 'const s=require("net").createServer();s.listen(0,"127.0.0.1",()=>{{process.stdout.write(String(s.address().port));s.close()}})')
+if command -v node >/dev/null 2>&1; then
+  port=$(node -e 'const s=require("net").createServer();s.listen(0,"127.0.0.1",()=>{{process.stdout.write(String(s.address().port));s.close()}})')
+elif command -v python3 >/dev/null 2>&1; then
+  port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')
+else
+  port=38421
+fi
 umask 077
 printf '%s' {token} >"$run_dir/token"
 quote() {{ printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }}
@@ -685,7 +885,11 @@ quote() {{ printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }}
   if [ -n "$auto_shared" ] && [ "$install_dir" = "$auto_shared/versions/$version" ]; then
     echo "if ! node -e {auto_preexec_js} $(quote "$auto_shared") $(quote "$auto_shared/versions/$version") $(quote "$auto_shared/deps/$deps_key"); then echo 'Refusing to launch from tampered shared store.' >&2; exit 1; fi"
   fi
-  echo "exec node {SERVER_NODE_FLAGS} $(quote "$install_dir/dist/index.mjs") --mode web --host 127.0.0.1 --port $port --home-dir $(quote "$root/home") --no-browser{dev_url_flag} >>$(quote "$run_dir/server.log") 2>&1"
+  if [ -x "$install_dir/bin/saint-server" ]; then
+    echo "exec $(quote "$install_dir/bin/saint-server") --mode web --host 127.0.0.1 --port $port --home-dir $(quote "$root/home") --no-browser >>$(quote "$run_dir/server.log") 2>&1"
+  else
+    echo "exec node {SERVER_NODE_FLAGS} $(quote "$install_dir/dist/index.mjs") --mode web --host 127.0.0.1 --port $port --home-dir $(quote "$root/home") --no-browser{dev_url_flag} >>$(quote "$run_dir/server.log") 2>&1"
+  fi
 }} >"$run_dir/server.sh"
 printf '{{"port":%s,"version":"%s"}}' "$port" "$version" >"$run_dir/server.json"
 if command -v tmux >/dev/null 2>&1; then
@@ -693,20 +897,43 @@ if command -v tmux >/dev/null 2>&1; then
 else
   nohup sh "$run_dir/server.sh" </dev/null >/dev/null 2>&1 &
 fi
-if ! node -e '
+ready=0
+if command -v curl >/dev/null 2>&1; then
+  waited=0
+  while [ "$waited" -lt 180 ]; do
+    if curl -fsS "http://127.0.0.1:$port/health" >/dev/null 2>&1; then ready=1; break; fi
+    sleep 0.5
+    waited=$((waited + 1))
+  done
+elif command -v node >/dev/null 2>&1; then
+  if node -e '
 const url = "http://127.0.0.1:" + process.argv[1] + "/health";
 const deadline = Date.now() + 90000;
 const poll = () => fetch(url).then((r) => {{ if (r.ok) process.exit(0); throw 0; }})
   .catch(() => Date.now() > deadline ? process.exit(1) : setTimeout(poll, 500));
 poll();
-' "$port"; then
+' "$port"; then ready=1; fi
+elif command -v python3 >/dev/null 2>&1; then
+  if python3 -c '
+import sys, time, urllib.request
+url = f"http://127.0.0.1:{{sys.argv[1]}}/health"
+end = time.time() + 90
+while time.time() < end:
+    try:
+        if urllib.request.urlopen(url, timeout=2).status == 200: sys.exit(0)
+    except Exception: pass
+    time.sleep(0.5)
+sys.exit(1)
+' "$port"; then ready=1; fi
+fi
+if [ "$ready" -ne 1 ]; then
   echo "The Saint server did not become ready on the remote host:" >&2
   tail -n 40 "$run_dir/server.log" >&2 2>/dev/null || true
   exit 1
 fi
 in_use() {{
   command -v pgrep >/dev/null 2>&1 || return 0
-  pgrep -f -- "$1/dist/index.mjs" >/dev/null 2>&1
+  pgrep -f -- "$1/dist/index.mjs" >/dev/null 2>&1 || pgrep -f -- "$1/bin/saint-server" >/dev/null 2>&1
 }}
 for other in "$store"/*; do
   [ -e "$other" ] || continue
@@ -1036,7 +1263,52 @@ mod tests {
                 ],
             }),
             scanners_version: Some("0123456789ab".into()),
+            runtime: None,
+            targets: Default::default(),
+            release_base_url: None,
         }
+    }
+
+    #[test]
+    fn download_bundle_script_validates_inputs_and_parses_with_sh() {
+        let mut id = identity();
+        id.runtime = Some("rust".into());
+        id.release_base_url =
+            Some("https://github.com/Locotine/saint-hyper-agent/releases/download/v1.5.12".into());
+        let t = Target {
+            remote_root: ".saint-remote",
+            store_root: ".saint-remote",
+            identity: &id,
+        };
+        let sha = "a".repeat(64);
+        let script = download_bundle_script(&t, "linux-arm64", Some(&sha)).unwrap();
+        assert!(script.contains("saint-server-linux-arm64.tar.gz"));
+        #[cfg(unix)]
+        {
+            let mut child = std::process::Command::new("sh")
+                .arg("-n")
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            std::io::Write::write_all(child.stdin.as_mut().unwrap(), script.as_bytes()).unwrap();
+            assert!(child.wait().unwrap().success(), "sh -n rejected:\n{script}");
+        }
+        assert!(download_bundle_script(&t, "bad;platform", None).is_err());
+        assert!(download_bundle_script(&t, "linux-x64", Some("not-hex")).is_err());
+    }
+
+    #[test]
+    fn parse_probe_reads_rust_probe_server_info() {
+        let out = r#"SAINT_REMOTE {"kind":"probe","node":"rust","tar":true,"installed":true,"deps":true,"platform":"linux-x64","scanners":true,"server":{"info":{"port":3989,"version":"1.5.12-abc"},"token":"tok123","pid":42,"reachable":true,"compatible":true}}"#;
+        let report = parse_probe(out).expect("probe parsed");
+        assert!(report.installed);
+        assert_eq!(report.platform.as_deref(), Some("linux-x64"));
+        let server = report.server.expect("running server parsed");
+        assert_eq!(server.port, 3989);
+        assert_eq!(server.version, "1.5.12-abc");
+        assert_eq!(server.token, "tok123");
+        assert_eq!(server.reachable, Some(true));
+        assert_eq!(server.compatible, Some(true));
     }
 
     #[test]
@@ -1085,6 +1357,9 @@ mod tests {
             tree_hash_script: Some("process.exit(0)".into()),
             ws_protocol: None,
             scanners_version: Some("0123456789ab".into()),
+            runtime: None,
+            targets: Default::default(),
+            release_base_url: None,
         };
         let t = Target {
             remote_root: ".saint-remote",
@@ -1374,6 +1649,9 @@ mod tests {
                 required_capabilities: vec!["orchestration.cursor-safe-streams".into()],
             }),
             scanners_version: None,
+            runtime: None,
+            targets: Default::default(),
+            release_base_url: None,
         };
         let target = Target {
             remote_root: ".saint-remote",
@@ -1554,9 +1832,15 @@ mod tests {
         };
         let probe = parse_probe(&run("sh -s", probe_script(&t).unwrap().into_bytes())).unwrap();
         assert!(!probe.installed && probe.server.is_none(), "{probe:?}");
+        let bundle_file = id
+            .targets
+            .values()
+            .next()
+            .map(|a| a.file.as_str())
+            .unwrap_or("bundle.tar.gz");
         run(
             &upload_command(&t),
-            std::fs::read(dir.join("bundle.tar.gz")).unwrap(),
+            std::fs::read(dir.join(bundle_file)).unwrap(),
         );
         run(
             &deps_upload_command(&t),

@@ -104,7 +104,7 @@ describe("workspace TypeScript preparation", () => {
 
   it("propagates the failing patcher's exit and does not start later compilers", () => {
     const root = fixture();
-    install(root, "apps/server", "typescript-fails", true);
+    install(root, "apps/web", "typescript-fails", true);
     install(root, "scripts", "typescript-later");
     let failure: unknown;
     try {

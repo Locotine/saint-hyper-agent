@@ -165,9 +165,10 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   const budget = JSON.parse(
     fs.readFileSync(path.join(import.meta.dirname, "server-sync-fs-budget.json"), "utf8"),
   ) as SyncFsBudget;
-  const sources = ["apps/server/src", "packages/shared/src"].flatMap((directory) =>
-    serverSources(path.join(root, directory)),
-  );
+  const hasTsServer = fs.existsSync(path.join(root, "apps/server/src"));
+  const sources = ["apps/server/src", "packages/shared/src"]
+    .filter((directory) => fs.existsSync(path.join(root, directory)))
+    .flatMap((directory) => serverSources(path.join(root, directory)));
   const violations = sources.flatMap((file) =>
     syncFsViolations(
       path.relative(root, file).replaceAll("\\", "/"),
@@ -176,8 +177,10 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     ),
   );
   const present = new Set(sources.map((file) => path.relative(root, file).replaceAll("\\", "/")));
-  for (const file of Object.keys(budget))
+  for (const file of Object.keys(budget)) {
+    if (!hasTsServer && file.startsWith("apps/server/")) continue;
     if (!present.has(file)) violations.push(`${file}: stale budget for a removed source file.`);
+  }
   if (violations.length) {
     console.error(violations.join("\n"));
     process.exitCode = 1;

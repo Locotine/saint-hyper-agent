@@ -1,7 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 import type { BrowserCookieImportResult, BrowserVaultMethods, ThreadId } from "@saint/contracts";
 import { Button } from "./ui/button";
+import { Checkbox } from "./ui/checkbox";
 import { DisclosureRegion } from "./ui/DisclosureRegion";
+import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "./ui/select";
 
 export interface BrowserCookieDestination {
   threadId: ThreadId;
@@ -167,77 +169,97 @@ export function BrowserCookieImport({
       </Button>
       <DisclosureRegion open={open}>
         <div className="space-y-3 pt-3 text-ui leading-snug">
-          <label className="block space-y-1">
+          <div className="space-y-1">
             <span>Import scope</span>
-            <select
-              aria-label="Cookie import scope"
-              className="h-8 w-full rounded-md border bg-background px-2"
+            <Select
               value={scope}
               disabled={busy}
-              onChange={(event) => {
-                setScope(event.target.value === "profile" ? "profile" : "site");
+              onValueChange={(next) => {
+                setScope(next === "profile" ? "profile" : "site");
                 setConfirmed(false);
                 setStatus(null);
               }}
             >
-              {destination.origin ? (
-                <option value="site">This site: {destination.origin}</option>
-              ) : null}
-              <option value="profile">All sites in this profile</option>
-            </select>
-          </label>
+              <SelectTrigger aria-label="Cookie import scope" size="sm">
+                <SelectValue>
+                  {scope === "profile"
+                    ? "All sites in this profile"
+                    : destination.origin
+                      ? `This site: ${destination.origin}`
+                      : "All sites in this profile"}
+                </SelectValue>
+              </SelectTrigger>
+              <SelectPopup surface="settings">
+                {destination.origin ? (
+                  <SelectItem value="site">This site: {destination.origin}</SelectItem>
+                ) : null}
+                <SelectItem value="profile">All sites in this profile</SelectItem>
+              </SelectPopup>
+            </Select>
+          </div>
           <p className="text-ui leading-snug text-muted-foreground">
             {scope === "profile"
               ? "Imports all compatible cookies from the selected profile. Every imported signed-in session becomes available across Saint browser tabs and agent workflows."
               : "Imports this site, its subdomains, and matching parent domains. Imported sessions are shared across Saint browser tabs and agent workflows."}
           </p>
           <div className="grid grid-cols-2 gap-3">
-            <label className="min-w-0 space-y-1">
+            <div className="min-w-0 space-y-1">
               <span>Browser</span>
-              <select
-                aria-label="Cookie source browser"
-                className="h-8 w-full rounded-md border bg-background px-2"
+              <Select
                 value={source}
                 disabled={busy}
-                onChange={(event) => {
-                  void loadProfiles(event.target.value);
+                onValueChange={(next) => {
+                  if (typeof next === "string") void loadProfiles(next);
                 }}
               >
-                {sources.map(({ id, name }) => (
-                  <option key={id} value={id}>
-                    {name}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <label className="min-w-0 space-y-1">
+                <SelectTrigger aria-label="Cookie source browser" size="sm">
+                  <SelectValue>
+                    {sources.find((item) => item.id === source)?.name ?? source}
+                  </SelectValue>
+                </SelectTrigger>
+                <SelectPopup surface="settings">
+                  {sources.map(({ id, name }) => (
+                    <SelectItem key={id} value={id}>
+                      {name}
+                    </SelectItem>
+                  ))}
+                </SelectPopup>
+              </Select>
+            </div>
+            <div className="min-w-0 space-y-1">
               <span>Profile</span>
-              <select
-                aria-label="Cookie source profile"
-                className="h-8 w-full rounded-md border bg-background px-2"
+              <Select
                 value={profile}
                 disabled={busy}
-                onChange={(event) => {
-                  setProfile(event.target.value);
-                  setConfirmed(false);
+                onValueChange={(next) => {
+                  if (typeof next === "string") {
+                    setProfile(next);
+                    setConfirmed(false);
+                  }
                 }}
               >
-                {profiles.map(({ id, name }) => (
-                  <option key={id} value={id}>
-                    {name}
-                  </option>
-                ))}
-              </select>
-            </label>
+                <SelectTrigger aria-label="Cookie source profile" size="sm">
+                  <SelectValue>
+                    {profiles.find((item) => item.id === profile)?.name ?? profile}
+                  </SelectValue>
+                </SelectTrigger>
+                <SelectPopup surface="settings">
+                  {profiles.map(({ id, name }) => (
+                    <SelectItem key={id} value={id}>
+                      {name}
+                    </SelectItem>
+                  ))}
+                </SelectPopup>
+              </Select>
+            </div>
           </div>
           <DisclosureRegion open={scope === "profile"}>
-            <label className="flex items-start gap-2 text-ui leading-snug">
-              <input
-                type="checkbox"
+            <label className="flex cursor-pointer items-start gap-2 text-ui leading-snug">
+              <Checkbox
                 className="mt-0.5"
                 checked={confirmed}
                 disabled={busy}
-                onChange={(event) => setConfirmed(event.target.checked)}
+                onCheckedChange={(checked) => setConfirmed(checked === true)}
               />
               <span>
                 I allow Saint and its agents to use all imported signed-in sessions from this

@@ -486,7 +486,7 @@ export function CreateProjectDialog(props: {
             className="mt-4"
             value={source}
             disabled={submitting}
-            githubAvailable={props.githubProvisioningAvailable && !isRemote}
+            githubAvailable={props.githubProvisioningAvailable}
             onValueChange={(nextSource) => {
               setSource(nextSource);
               setFormError(null);

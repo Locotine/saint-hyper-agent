@@ -458,10 +458,8 @@ export default function BranchToolbar({
     ],
   );
 
-  // Worktree mode is not offered on a connected host.
-  const isRemoteHost = chatHost.hostId !== LOCAL_HOST_ID;
+  // Both local and connected remote hosts run the same native Rust server with full worktree support.
   const canHandoffToWorktree = Boolean(
-    !isRemoteHost &&
     !usesFixedLocalWorkspace &&
     hasServerThread &&
     envLocked &&
@@ -472,11 +470,7 @@ export default function BranchToolbar({
     !usesFixedLocalWorkspace && hasServerThread && activeWorktreePath,
   );
   const canSwitchToWorktree = Boolean(
-    !isRemoteHost &&
-    !usesFixedLocalWorkspace &&
-    !envLocked &&
-    !activeWorktreePath &&
-    effectiveEnvMode === "local",
+    !usesFixedLocalWorkspace && !envLocked && !activeWorktreePath && effectiveEnvMode === "local",
   );
   const canSwitchToLocal = Boolean(
     !usesFixedLocalWorkspace && !envLocked && effectiveEnvMode === "worktree",

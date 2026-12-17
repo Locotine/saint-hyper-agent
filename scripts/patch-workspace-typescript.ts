@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { realpathSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -8,7 +8,6 @@ import { fileURLToPath } from "node:url";
 // postinstall owns the pass: Bun may run workspace prepare hooks concurrently
 // even with --concurrent-scripts=1, and isolated installs share compiler files.
 export const LEGACY_TYPESCRIPT_WORKSPACES = [
-  "apps/server",
   "apps/web",
   "packages/contracts",
   "packages/shared",
@@ -18,9 +17,11 @@ export const LEGACY_TYPESCRIPT_WORKSPACES = [
 export function patchWorkspaceTypeScript(root: string): void {
   const targets = new Map<string, { cli: string; cwd: string }>();
   for (const workspace of LEGACY_TYPESCRIPT_WORKSPACES) {
+    const pkgJson = join(root, workspace, "package.json");
+    if (!existsSync(pkgJson)) continue;
     // Resolve as the workspace would: hoisted installs can place dependencies
     // at the root, while isolated installs keep workspace links.
-    const require = createRequire(join(root, workspace, "package.json"));
+    const require = createRequire(pkgJson);
     let compiler: string;
     try {
       compiler = require.resolve("typescript/package.json");

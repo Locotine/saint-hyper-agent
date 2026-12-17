@@ -1,0 +1,919 @@
+//! Saint Rust server — Strangler Fig front-door & native Rust runtime.
+//!
+//! Serves native Rust routes (`/api/rust/*`, streaming proxy, universal WS proxy
+//! across `/`, `/ws`, `/ws/bootstrap`, `/ws/feature`, etc.) while keeping 100%
+//! wire compatibility with existing Saint Web, Desktop, and CLI clients.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+pub mod auth;
+pub mod config;
+pub mod db_routes;
+pub mod git_routes;
+pub mod http_native;
+pub mod orchestration_routes;
+pub mod rpc;
+pub mod rpc_ws;
+pub mod workspace;
+pub mod ws_proxy;
+
+use axum::{
+    Json, Router,
+    body::Body,
+    extract::{FromRequestParts, Request, State, ws::WebSocketUpgrade},
+    http::{HeaderName, HeaderValue, StatusCode},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use reqwest::Client;
+use saint_contracts::HealthResponse;
+use saint_core::orchestration::OrchestrationSnapshot;
+use saint_providers::ProviderRegistry;
+use saint_sqlite::SqliteStore;
+use saint_terminal::TerminalManager;
+use tokio::sync::{Mutex, broadcast};
+
+use crate::{auth::AuthRuntime, config::ServerConfig};
+
+#[derive(Clone)]
+pub struct EventBus {
+    pub orchestration: broadcast::Sender<serde_json::Value>,
+    pub todos: broadcast::Sender<serde_json::Value>,
+    pub automations: broadcast::Sender<serde_json::Value>,
+    pub config: broadcast::Sender<serde_json::Value>,
+    pub settings: broadcast::Sender<serde_json::Value>,
+    pub lifecycle: broadcast::Sender<serde_json::Value>,
+    pub ui_sync: broadcast::Sender<serde_json::Value>,
+}
+
+impl Default for EventBus {
+    fn default() -> Self {
+        Self {
+            orchestration: broadcast::channel(512).0,
+            todos: broadcast::channel(128).0,
+            automations: broadcast::channel(128).0,
+            config: broadcast::channel(64).0,
+            settings: broadcast::channel(64).0,
+            lifecycle: broadcast::channel(64).0,
+            ui_sync: broadcast::channel(128).0,
+        }
+    }
+}
+
+const HOP_BY_HOP_HEADERS: &[&str] = &[
+    "connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "te",
+    "trailers",
+    "transfer-encoding",
+    "upgrade",
+];
+
+fn is_hop_by_hop(name: &str) -> bool {
+    HOP_BY_HOP_HEADERS
+        .iter()
+        .any(|h| h.eq_ignore_ascii_case(name))
+}
+
+pub struct DevServerProcess {
+    pub id: String,
+    pub name: String,
+    pub command: String,
+    pub cwd: String,
+    pub started_at: String,
+    pub child: tokio::process::Child,
+}
+
+#[derive(Clone)]
+pub struct AppState {
+    pub upstream_url: Option<String>,
+    pub db_path: Option<PathBuf>,
+    pub db: Option<Arc<std::sync::Mutex<SqliteStore>>>,
+    pub config: Arc<ServerConfig>,
+    pub auth: Arc<AuthRuntime>,
+    pub terminal: TerminalManager,
+    pub events: EventBus,
+    pub started_at: std::time::Instant,
+    pub http_client: Client,
+    pub orchestration: Arc<Mutex<OrchestrationSnapshot>>,
+    pub providers: Arc<ProviderRegistry>,
+    pub event_seq: Arc<std::sync::atomic::AtomicI64>,
+    pub settings_cache: Arc<std::sync::RwLock<Option<serde_json::Value>>>,
+    pub provider_statuses_cache:
+        Arc<std::sync::RwLock<Option<(std::time::Instant, serde_json::Value)>>>,
+    pub editors_cache: Arc<std::sync::OnceLock<Vec<String>>>,
+    pub claude_sessions: Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
+    pub editor: crate::rpc::editor::EditorIntelligenceRuntime,
+    pub editor_debug: crate::rpc::editor_debug::EditorDebugRuntime,
+    pub dev_servers: Arc<Mutex<std::collections::HashMap<String, DevServerProcess>>>,
+    pub ui_sync_state: Arc<Mutex<UiSyncState>>,
+}
+
+#[derive(Default)]
+pub struct UiSyncState {
+    pub version: u64,
+    pub ops: Vec<serde_json::Value>,
+    pub presence: std::collections::HashMap<String, serde_json::Value>,
+}
+
+impl AppState {
+    pub fn new(upstream_url: Option<String>) -> Self {
+        Self::with_db(upstream_url, None)
+    }
+
+    pub fn with_db(upstream_url: Option<String>, db_path: Option<PathBuf>) -> Self {
+        let mut cfg = ServerConfig::from_env_and_args();
+        cfg.upstream_url = upstream_url.clone();
+        if let Some(ref p) = db_path {
+            cfg.db_path = p.clone();
+        }
+        Self::from_config_inner(cfg, db_path, upstream_url.is_none())
+    }
+
+    pub fn from_config(config: ServerConfig) -> Self {
+        config.ensure_dirs();
+        let db_path = Some(config.db_path.clone());
+        let is_standalone = config.upstream_url.is_none();
+        Self::from_config_inner(config, db_path, is_standalone)
+    }
+
+    fn from_config_inner(config: ServerConfig, db_path: Option<PathBuf>, open_rw_db: bool) -> Self {
+        let initial_snapshot = db_path
+            .as_deref()
+            .map(orchestration_routes::replay_snapshot_from_sqlite)
+            .unwrap_or_default();
+        let db = if open_rw_db {
+            if let Some(ref p) = db_path {
+                SqliteStore::open_and_migrate(p)
+                    .ok()
+                    .map(|s| Arc::new(std::sync::Mutex::new(s)))
+            } else {
+                SqliteStore::open_in_memory()
+                    .ok()
+                    .and_then(|s| s.run_migrations().ok().map(|_| s))
+                    .map(|s| Arc::new(std::sync::Mutex::new(s)))
+            }
+        } else {
+            None
+        };
+        let initial_event_seq = db
+            .as_ref()
+            .and_then(|d| d.lock().ok()?.orchestration_event_count().ok())
+            .unwrap_or(0);
+        let http_client = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap_or_else(|_| Client::new());
+        Self {
+            upstream_url: config.upstream_url.as_ref().map(|u| u.trim_end_matches('/').to_string()),
+            db_path,
+            db,
+            config: Arc::new(config),
+            auth: Arc::new(AuthRuntime::default()),
+            terminal: TerminalManager::new(),
+            events: EventBus::default(),
+            started_at: std::time::Instant::now(),
+            http_client,
+            orchestration: Arc::new(Mutex::new(initial_snapshot)),
+            providers: Arc::new(ProviderRegistry::with_defaults()),
+            event_seq: Arc::new(std::sync::atomic::AtomicI64::new(initial_event_seq)),
+            settings_cache: Arc::new(std::sync::RwLock::new(None)),
+            provider_statuses_cache: Arc::new(std::sync::RwLock::new(None)),
+            editors_cache: Arc::new(std::sync::OnceLock::new()),
+            claude_sessions: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            editor: crate::rpc::editor::EditorIntelligenceRuntime::new(),
+            editor_debug: crate::rpc::editor_debug::EditorDebugRuntime::new(),
+            dev_servers: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            ui_sync_state: Arc::new(Mutex::new(UiSyncState::default())),
+        }
+    }
+}
+
+pub fn build_router(state: AppState) -> Router {
+    let standalone = state.upstream_url.is_none();
+    let mut router = Router::new()
+        .route("/health", get(health_handler))
+        .route("/api/rust/health", get(rust_health_handler))
+        .route(
+            "/api/rust/workspace/list",
+            get(workspace::list_workspace_handler),
+        )
+        .route(
+            "/api/rust/workspace/read",
+            get(workspace::read_workspace_handler),
+        )
+        .route("/api/rust/git/status", get(git_routes::git_status_handler))
+        .route(
+            "/api/rust/git/branches",
+            get(git_routes::git_branches_handler),
+        )
+        .route("/api/rust/db/projects", get(db_routes::list_projects_handler))
+        .route("/api/rust/db/threads", get(db_routes::list_threads_handler))
+        .route("/api/rust/db/todos", get(db_routes::list_todos_handler))
+        .route("/api/rust/db/flows", get(db_routes::list_flows_handler))
+        .route(
+            "/api/rust/db/automations",
+            get(db_routes::list_automations_handler),
+        )
+        .route(
+            "/api/rust/orchestration/dispatch",
+            post(orchestration_routes::dispatch_command_handler),
+        )
+        .route(
+            "/api/rust/orchestration/snapshot",
+            get(orchestration_routes::snapshot_handler),
+        )
+        .route(
+            "/api/rust/flows/validate",
+            post(orchestration_routes::validate_flow_handler),
+        )
+        .route(
+            "/api/rust/threads/turn/stream",
+            post(orchestration_routes::stream_turn_handler),
+        );
+
+    if standalone {
+        router = router
+            .route("/ws/negotiate", get(http_native::get_ws_negotiate))
+            .route("/api/auth/session", get(auth::get_session))
+            .route("/api/auth/bootstrap", post(auth::post_bootstrap))
+            .route("/api/auth/pairing-token", post(auth::post_pairing_token))
+            .route("/api/auth/ws-token", post(auth::post_ws_token))
+            .route("/api/auth/logout", post(auth::post_logout))
+            .route("/api/auth/clients", get(auth::get_clients))
+            .route("/api/workspace/upload", post(http_native::post_workspace_upload))
+            .route("/api/workspace/download", get(http_native::get_workspace_download))
+            .route("/api/attachments/{*path}", get(http_native::get_attachment))
+            .route("/attachments/{*path}", get(http_native::get_attachment))
+            .route("/api/desktop/shutdown", post(http_native::post_desktop_shutdown))
+            .route("/api/remote-ssh/state", get(http_native::get_remote_ssh_state))
+            .route("/api/lan-relay/session", get(http_native::get_lan_relay_session));
+    }
+
+    router.fallback(proxy_fallback).with_state(Arc::new(state))
+}
+
+async fn rust_health_handler(State(state): State<Arc<AppState>>) -> Json<HealthResponse> {
+    Json(HealthResponse {
+        ok: true,
+        runtime: "rust".to_string(),
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        upstream: state.upstream_url.clone(),
+    })
+}
+
+/// Keeps full wire compatibility with Saint's `/health` readiness contract
+/// (`status: "ok"`, `startupReady`, `pushBusReady`, `projection`, etc.) while
+/// annotating `frontDoor: "rust"`.
+async fn health_handler(State(state): State<Arc<AppState>>) -> Response {
+    if let Some(upstream) = state.upstream_url.as_deref() {
+        let url = format!("{upstream}/health");
+        match state.http_client.get(&url).send().await {
+            Ok(resp) => {
+                let status = resp.status();
+                if let Ok(mut body) = resp.json::<serde_json::Value>().await {
+                    if let Some(obj) = body.as_object_mut() {
+                        obj.insert(
+                            "frontDoor".to_string(),
+                            serde_json::Value::String("rust".to_string()),
+                        );
+                    }
+                    return (status, Json(body)).into_response();
+                }
+                return (
+                    StatusCode::BAD_GATEWAY,
+                    Json(serde_json::json!({ "status": "error", "error": "Invalid upstream /health JSON" })),
+                )
+                    .into_response();
+            }
+            Err(err) => {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(serde_json::json!({
+                        "status": "starting",
+                        "frontDoor": "rust",
+                        "startupReady": false,
+                        "error": format!("Upstream not ready: {err}")
+                    })),
+                )
+                    .into_response();
+            }
+        }
+    }
+
+    Json(serde_json::json!({
+        "status": "ok",
+        "ok": true,
+        "runtime": "rust",
+        "frontDoor": "rust",
+        "version": env!("CARGO_PKG_VERSION"),
+        "startupReady": true,
+        "pushBusReady": true,
+        "keybindingsReady": true,
+        "terminalSubscriptionsReady": true,
+        "orchestrationSubscriptionsReady": true
+    }))
+    .into_response()
+}
+
+async fn proxy_fallback(State(state): State<Arc<AppState>>, req: Request) -> Response {
+    // Handle WebSocket upgrades on ANY path (`/`, `/ws`, `/ws/bootstrap`, `/ws/feature`, etc.)
+    if ws_proxy::is_websocket_upgrade(req.headers()) {
+        let (mut parts, _body) = req.into_parts();
+        let uri = parts.uri.clone();
+        let headers = parts.headers.clone();
+        return match WebSocketUpgrade::from_request_parts(&mut parts, &state).await {
+            Ok(ws) => {
+                if state.upstream_url.is_some() {
+                    ws_proxy::handle_ws_upgrade(ws, uri, headers, state).await
+                } else if uri.path() == "/ws/bootstrap" {
+                    rpc_ws::handle_native_ws_bootstrap(ws, headers, state).await
+                } else {
+                    rpc_ws::handle_native_ws_feature(ws, uri, headers, state).await
+                }
+            }
+            Err(rejection) => rejection.into_response(),
+        };
+    }
+
+    let Some(upstream) = state.upstream_url.as_deref() else {
+        if req.method() == axum::http::Method::GET || req.method() == axum::http::Method::HEAD {
+            return http_native::serve_static_or_spa(&state, req.uri().path(), req.headers()).await;
+        }
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({
+                "error": "not_found",
+                "message": format!("Route not found: {} {}", req.method(), req.uri().path())
+            })),
+        )
+            .into_response();
+    };
+
+    let path_and_query = req
+        .uri()
+        .path_and_query()
+        .map(|pq| pq.as_str())
+        .unwrap_or("/");
+    let target_url = format!("{upstream}{path_and_query}");
+    let method = req.method().clone();
+    let headers = req.headers().clone();
+
+    let mut outbound = state.http_client.request(method, &target_url);
+    for (name, value) in &headers {
+        let name_str = name.as_str();
+        if is_hop_by_hop(name_str) {
+            continue;
+        }
+        outbound = outbound.header(name, value);
+    }
+    if let Some(host_hdr) = headers.get("host") {
+        if !headers.contains_key("x-forwarded-host") {
+            outbound = outbound.header("x-forwarded-host", host_hdr);
+        }
+    }
+
+    // Stream request body directly to upstream (supports large uploads without buffering)
+    let body_stream = req.into_body().into_data_stream();
+    outbound = outbound.body(reqwest::Body::wrap_stream(body_stream));
+
+    match outbound.send().await {
+        Ok(resp) => {
+            let status = resp.status();
+            let resp_headers = resp.headers().clone();
+            let mut builder = Response::builder().status(status);
+            for (name, value) in &resp_headers {
+                if is_hop_by_hop(name.as_str()) {
+                    continue;
+                }
+                if let (Ok(hn), Ok(hv)) = (
+                    HeaderName::from_bytes(name.as_str().as_bytes()),
+                    HeaderValue::from_bytes(value.as_bytes()),
+                ) {
+                    builder = builder.header(hn, hv);
+                }
+            }
+            // Stream response body directly to client (supports SSE, zip downloads, attachments)
+            builder
+                .body(Body::from_stream(resp.bytes_stream()))
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+        }
+        Err(err) => (
+            StatusCode::BAD_GATEWAY,
+            format!("Upstream server unreachable: {err}"),
+        )
+            .into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn health_returns_rust_runtime() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let app = build_router(AppState::new(None));
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("serve");
+        });
+
+        let rust_health: HealthResponse = reqwest::get(format!("http://{addr}/api/rust/health"))
+            .await
+            .expect("get /api/rust/health")
+            .json()
+            .await
+            .expect("json");
+        assert!(rust_health.ok);
+        assert_eq!(rust_health.runtime, "rust");
+        assert_eq!(rust_health.upstream, None);
+
+        let compat_health: serde_json::Value = reqwest::get(format!("http://{addr}/health"))
+            .await
+            .expect("get /health")
+            .json()
+            .await
+            .expect("json");
+        assert_eq!(compat_health["status"], "ok");
+        assert_eq!(compat_health["startupReady"], true);
+        assert_eq!(compat_health["frontDoor"], "rust");
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn proxies_unmigrated_routes_to_upstream() {
+        let upstream_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let upstream_addr = upstream_listener.local_addr().expect("addr");
+        let upstream_app = Router::new().route("/api/ping", get(|| async { "pong-from-bun" }));
+        let upstream_server = tokio::spawn(async move {
+            axum::serve(upstream_listener, upstream_app)
+                .await
+                .expect("serve upstream");
+        });
+
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let proxy_addr = proxy_listener.local_addr().expect("addr");
+        let proxy_app = build_router(AppState::new(Some(format!("http://{upstream_addr}"))));
+        let proxy_server = tokio::spawn(async move {
+            axum::serve(proxy_listener, proxy_app)
+                .await
+                .expect("serve proxy");
+        });
+
+        let body = reqwest::get(format!("http://{proxy_addr}/api/ping"))
+            .await
+            .expect("get /api/ping")
+            .text()
+            .await
+            .expect("text");
+        assert_eq!(body, "pong-from-bun");
+
+        proxy_server.abort();
+        upstream_server.abort();
+    }
+
+    #[tokio::test]
+    async fn proxies_websocket_messages_bidirectionally_on_any_path_with_headers() {
+        use axum::http::HeaderMap;
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::{
+            connect_async,
+            tungstenite::{Message as TungMessage, client::IntoClientRequest},
+        };
+
+        let upstream_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let upstream_addr = upstream_listener.local_addr().expect("addr");
+        let upstream_app = Router::new().route(
+            "/ws/bootstrap",
+            get(|headers: HeaderMap, ws: WebSocketUpgrade| async move {
+                let auth = headers
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("missing")
+                    .to_string();
+                ws.on_upgrade(move |mut socket| async move {
+                    while let Some(Ok(msg)) = socket.recv().await {
+                        if let axum::extract::ws::Message::Text(text) = msg {
+                            let _ = socket
+                                .send(axum::extract::ws::Message::Text(
+                                    format!("echo:{auth}:{text}").into(),
+                                ))
+                                .await;
+                        }
+                    }
+                })
+            }),
+        );
+        let upstream_server = tokio::spawn(async move {
+            axum::serve(upstream_listener, upstream_app)
+                .await
+                .expect("serve upstream ws");
+        });
+
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let proxy_addr = proxy_listener.local_addr().expect("addr");
+        let proxy_app = build_router(AppState::new(Some(format!("http://{upstream_addr}"))));
+        let proxy_server = tokio::spawn(async move {
+            axum::serve(proxy_listener, proxy_app)
+                .await
+                .expect("serve proxy ws");
+        });
+
+        let mut req = format!("ws://{proxy_addr}/ws/bootstrap?token=abc")
+            .into_client_request()
+            .expect("req");
+        req.headers_mut()
+            .insert("authorization", HeaderValue::from_static("Bearer secret-1"));
+
+        let (mut client, _) = connect_async(req).await.expect("connect ws");
+        client
+            .send(TungMessage::Text("hello-saint".into()))
+            .await
+            .expect("send");
+        let reply = client.next().await.expect("reply").expect("ok");
+        assert_eq!(
+            reply,
+            TungMessage::Text("echo:Bearer secret-1:hello-saint".into())
+        );
+
+        proxy_server.abort();
+        upstream_server.abort();
+    }
+
+    #[tokio::test]
+    async fn propagates_upstream_http_426_on_ws_handshake_rejection() {
+        use tokio_tungstenite::{connect_async, tungstenite::Error as TungError};
+
+        let upstream_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let upstream_addr = upstream_listener.local_addr().expect("addr");
+        let upstream_app = Router::new().route(
+            "/ws",
+            get(|| async { (StatusCode::UPGRADE_REQUIRED, "negotiation required") }),
+        );
+        let upstream_server = tokio::spawn(async move {
+            axum::serve(upstream_listener, upstream_app)
+                .await
+                .expect("serve upstream");
+        });
+
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let proxy_addr = proxy_listener.local_addr().expect("addr");
+        let proxy_app = build_router(AppState::new(Some(format!("http://{upstream_addr}"))));
+        let proxy_server = tokio::spawn(async move {
+            axum::serve(proxy_listener, proxy_app)
+                .await
+                .expect("serve proxy");
+        });
+
+        let err = connect_async(format!("ws://{proxy_addr}/ws"))
+            .await
+            .expect_err("expected 426 rejection");
+        match err {
+            TungError::Http(resp) => assert_eq!(resp.status().as_u16(), 426),
+            other => panic!("expected HTTP 426 error, got {other:?}"),
+        }
+
+        proxy_server.abort();
+        upstream_server.abort();
+    }
+
+    #[tokio::test]
+    async fn workspace_endpoints_list_read_and_block_traversal() {
+        let dir = std::env::temp_dir().join(format!(
+            "saint-rust-ws-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        std::fs::write(dir.join("hello.txt"), "rust-native-read").expect("write");
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let app = build_router(AppState::new(None));
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("serve");
+        });
+
+        let root_str = dir.to_string_lossy().to_string();
+        let client = reqwest::Client::new();
+        let list_resp: workspace::WorkspaceListResponse = client
+            .get(format!("http://{addr}/api/rust/workspace/list"))
+            .query(&[("root", root_str.as_str())])
+            .send()
+            .await
+            .expect("list")
+            .json()
+            .await
+            .expect("list json");
+        assert_eq!(list_resp.entries.len(), 1);
+        assert_eq!(list_resp.entries[0].name, "hello.txt");
+
+        let read_resp: workspace::WorkspaceReadResponse = client
+            .get(format!("http://{addr}/api/rust/workspace/read"))
+            .query(&[("root", root_str.as_str()), ("path", "hello.txt")])
+            .send()
+            .await
+            .expect("read")
+            .json()
+            .await
+            .expect("read json");
+        assert_eq!(read_resp.content, "rust-native-read");
+
+        let traversal = client
+            .get(format!("http://{addr}/api/rust/workspace/read"))
+            .query(&[("root", root_str.as_str()), ("path", "../../etc/passwd")])
+            .send()
+            .await
+            .expect("traversal");
+        assert_eq!(traversal.status(), StatusCode::BAD_REQUEST);
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn orchestration_dispatch_enforces_effort_and_updates_snapshot() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let app = build_router(AppState::new(None));
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("serve");
+        });
+
+        let client = reqwest::Client::new();
+        let url = format!("http://{addr}/api/rust/orchestration/dispatch");
+
+        let p_resp = client
+            .post(&url)
+            .json(&serde_json::json!({
+                "type": "project.create",
+                "project_id": "p-rust",
+                "title": "Saint",
+                "workspace_root": "/repo",
+                "created_at": "2026-01-01T00:00:00Z"
+            }))
+            .send()
+            .await
+            .expect("create project");
+        assert_eq!(p_resp.status(), StatusCode::OK);
+
+        let bad_thread = client
+            .post(&url)
+            .json(&serde_json::json!({
+                "type": "thread.create",
+                "thread_id": "t-bad",
+                "project_id": "p-rust",
+                "title": "No effort",
+                "model_selection": { "provider": "codex", "model": "gpt-5.4" },
+                "runtime_mode": "approval-required",
+                "created_at": "2026-01-01T00:00:01Z"
+            }))
+            .send()
+            .await
+            .expect("bad thread");
+        assert_eq!(bad_thread.status(), StatusCode::BAD_REQUEST);
+
+        let ok_thread = client
+            .post(&url)
+            .json(&serde_json::json!({
+                "type": "thread.create",
+                "thread_id": "t-ok",
+                "project_id": "p-rust",
+                "title": "With effort",
+                "model_selection": {
+                    "provider": "codex",
+                    "model": "gpt-5.4",
+                    "options": { "reasoningEffort": "high" }
+                },
+                "runtime_mode": "approval-required",
+                "created_at": "2026-01-01T00:00:02Z"
+            }))
+            .send()
+            .await
+            .expect("ok thread");
+        assert_eq!(ok_thread.status(), StatusCode::OK);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn persists_orchestration_events_to_sqlite_and_validates_flow_dag() {
+        let db_file = std::env::temp_dir().join(format!(
+            "saint-rust-orch-{}.sqlite",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&db_file);
+        {
+            let store = saint_sqlite::SqliteStore::open(&db_file).expect("open db");
+            store
+                .connection()
+                .execute_batch(
+                    "CREATE TABLE orchestration_events (
+                      sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+                      event_id TEXT NOT NULL UNIQUE,
+                      aggregate_kind TEXT NOT NULL,
+                      stream_id TEXT NOT NULL,
+                      stream_version INTEGER NOT NULL,
+                      event_type TEXT NOT NULL,
+                      occurred_at TEXT NOT NULL,
+                      command_id TEXT,
+                      causation_event_id TEXT,
+                      correlation_id TEXT,
+                      actor_kind TEXT NOT NULL,
+                      payload_json TEXT NOT NULL,
+                      metadata_json TEXT NOT NULL
+                    );",
+                )
+                .expect("create table");
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let app = build_router(AppState::with_db(None, Some(db_file.clone())));
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("serve");
+        });
+
+        let client = reqwest::Client::new();
+        let dispatch = client
+            .post(format!("http://{addr}/api/rust/orchestration/dispatch"))
+            .json(&serde_json::json!({
+                "type": "project.create",
+                "project_id": "p-sqlite",
+                "title": "Persisted",
+                "workspace_root": "/repo",
+                "created_at": "2026-01-01T00:00:00Z"
+            }))
+            .send()
+            .await
+            .expect("dispatch");
+        assert_eq!(dispatch.status(), StatusCode::OK);
+
+        let verify_store = saint_sqlite::SqliteStore::open_read_only(&db_file).expect("reopen");
+        assert_eq!(verify_store.orchestration_event_count().expect("count"), 1);
+
+        let flow_resp = client
+            .post(format!("http://{addr}/api/rust/flows/validate"))
+            .json(&serde_json::json!({
+                "name": "Check",
+                "nodes": [
+                    { "id": "a", "role": "Plan", "prompt": "Plan" },
+                    { "id": "b", "role": "Run", "prompt": "Run" }
+                ],
+                "edges": [{ "from": "a", "to": "b" }],
+                "defaultModelSelection": {
+                    "provider": "claudeAgent",
+                    "model": "claude-opus-4-8",
+                    "options": { "effort": "auto" }
+                }
+            }))
+            .send()
+            .await
+            .expect("flow validate");
+        assert_eq!(flow_resp.status(), StatusCode::OK);
+
+        let replayed = AppState::with_db(None, Some(db_file.clone()));
+        let replayed_snap = replayed.orchestration.lock().await;
+        assert!(replayed_snap.projects.contains_key("p-sqlite"));
+
+        server.abort();
+        let _ = std::fs::remove_file(&db_file);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn streams_provider_events_over_sse() {
+        let mut registry = ProviderRegistry::default();
+        let script = r#"echo '{"type":"assistant","message":{"content":[{"type":"text","text":"sse-ok"}]}}'; echo '{"type":"result","is_error":false}'"#;
+        registry.register(Arc::new(saint_providers::claude::ClaudeCliAdapter::with_args(
+            "sh",
+            vec!["-c".to_string(), script.to_string()],
+        )));
+        let mut state = AppState::new(None);
+        state.providers = Arc::new(registry);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let app = build_router(state);
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("serve");
+        });
+
+        let client = reqwest::Client::new();
+        let resp = client
+            .post(format!("http://{addr}/api/rust/threads/turn/stream"))
+            .json(&serde_json::json!({
+                "threadId": "t-sse",
+                "turnId": "turn-sse",
+                "cwd": std::env::temp_dir().to_string_lossy(),
+                "prompt": "Hi",
+                "modelSelection": {
+                    "provider": "claudeAgent",
+                    "model": "claude-opus-4-8",
+                    "options": { "effort": "auto" }
+                },
+                "runtimeMode": "auto"
+            }))
+            .send()
+            .await
+            .expect("sse post");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.text().await.expect("sse body");
+        assert!(body.contains("sse-ok"));
+        assert!(body.contains("turnCompleted"));
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn preserves_client_host_header_on_http_and_ws_proxy() {
+        use axum::{extract::ws::WebSocketUpgrade, http::HeaderMap};
+        use tokio_tungstenite::{connect_async, tungstenite::client::IntoClientRequest};
+
+        let upstream_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind upstream");
+        let upstream_addr = upstream_listener.local_addr().expect("upstream addr");
+        let upstream_app = Router::new()
+            .route(
+                "/api/check-origin",
+                axum::routing::post(|headers: HeaderMap| async move {
+                    let host = headers
+                        .get("host")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    let origin = headers
+                        .get("origin")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    if origin == format!("http://{host}") {
+                        (StatusCode::OK, host)
+                    } else {
+                        (StatusCode::FORBIDDEN, format!("origin={origin} host={host}"))
+                    }
+                }),
+            )
+            .route(
+                "/ws",
+                get(|headers: HeaderMap, ws: WebSocketUpgrade| async move {
+                    let host = headers
+                        .get("host")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    let origin = headers
+                        .get("origin")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    if origin != format!("http://{host}") {
+                        return StatusCode::FORBIDDEN.into_response();
+                    }
+                    ws.on_upgrade(|_| async {})
+                }),
+            );
+        let upstream_server = tokio::spawn(async move {
+            axum::serve(upstream_listener, upstream_app)
+                .await
+                .expect("serve upstream");
+        });
+
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind proxy");
+        let proxy_addr = proxy_listener.local_addr().expect("proxy addr");
+        let proxy_app = build_router(AppState::new(Some(format!("http://{upstream_addr}"))));
+        let proxy_server = tokio::spawn(async move {
+            axum::serve(proxy_listener, proxy_app)
+                .await
+                .expect("serve proxy");
+        });
+
+        let client = reqwest::Client::new();
+        let http_resp = client
+            .post(format!("http://{proxy_addr}/api/check-origin"))
+            .header("origin", format!("http://{proxy_addr}"))
+            .send()
+            .await
+            .expect("post /api/check-origin");
+        assert_eq!(http_resp.status(), StatusCode::OK);
+        assert_eq!(http_resp.text().await.expect("body"), proxy_addr.to_string());
+
+        let mut ws_req = format!("ws://{proxy_addr}/ws")
+            .into_client_request()
+            .expect("ws req");
+        ws_req.headers_mut().insert(
+            HeaderName::from_static("origin"),
+            HeaderValue::from_str(&format!("http://{proxy_addr}")).expect("origin hdr"),
+        );
+        let (_socket, ws_resp) = connect_async(ws_req).await.expect("ws same-origin ok");
+        assert_eq!(ws_resp.status().as_u16(), 101);
+
+        proxy_server.abort();
+        upstream_server.abort();
+    }
+}

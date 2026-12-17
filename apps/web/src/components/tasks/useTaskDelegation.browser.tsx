@@ -245,7 +245,7 @@ it.each(
             selectedProviderInstanceId: "codex",
             selectedModel: "gpt-5.4",
             selectedModelSupportsAutoMode: undefined,
-            selectedProviderModelOptions: undefined,
+            selectedProviderModelOptions: { reasoningEffort: "medium" },
             handleProviderModelChange: () => {},
           },
           catalog: {

@@ -1,0 +1,553 @@
+//! Native Git operations for `saint-server` (Phase 1 hot-path offload).
+
+use std::path::Path;
+use std::process::Command;
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum GitError {
+    #[error("git command failed to spawn: {0}")]
+    Spawn(#[from] std::io::Error),
+    #[error("git exited with status {code:?}: {stderr}")]
+    CommandFailed { code: Option<i32>, stderr: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitStatusEntry {
+    pub path: String,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitStatusSummary {
+    pub branch: Option<String>,
+    pub upstream: Option<String>,
+    pub ahead: u32,
+    pub behind: u32,
+    pub staged: u32,
+    pub unstaged: u32,
+    pub untracked: u32,
+    pub entries: Vec<GitStatusEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitBranchInfo {
+    pub name: String,
+    pub current: bool,
+    pub upstream: Option<String>,
+}
+
+fn run_git(cwd: &Path, args: &[&str]) -> Result<String, GitError> {
+    let mut cmd = Command::new("git");
+    cmd.args(args).current_dir(cwd).env("LC_ALL", "C");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let output = cmd.output()?;
+    if !output.status.success() {
+        return Err(GitError::CommandFailed {
+            code: output.status.code(),
+            stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+        });
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).to_string())
+}
+
+pub fn git_status(cwd: &Path) -> Result<GitStatusSummary, GitError> {
+    let stdout = run_git(cwd, &["status", "--porcelain=v2", "--branch"])?;
+    let mut branch = None;
+    let mut upstream = None;
+    let mut ahead = 0u32;
+    let mut behind = 0u32;
+    let mut staged = 0u32;
+    let mut unstaged = 0u32;
+    let mut untracked = 0u32;
+    let mut entries = Vec::new();
+
+    for line in stdout.lines() {
+        if let Some(rest) = line.strip_prefix("# branch.head ") {
+            if rest != "(detached)" {
+                branch = Some(rest.to_string());
+            }
+        } else if let Some(rest) = line.strip_prefix("# branch.upstream ") {
+            upstream = Some(rest.to_string());
+        } else if let Some(rest) = line.strip_prefix("# branch.ab ") {
+            for token in rest.split_whitespace() {
+                if let Some(a) = token.strip_prefix('+') {
+                    ahead = a.parse().unwrap_or(0);
+                } else if let Some(b) = token.strip_prefix('-') {
+                    behind = b.parse().unwrap_or(0);
+                }
+            }
+        } else if let Some(path) = line.strip_prefix("? ") {
+            untracked += 1;
+            entries.push(GitStatusEntry {
+                path: path.to_string(),
+                status: "untracked".to_string(),
+            });
+        } else if line.starts_with("1 ") || line.starts_with("2 ") {
+            let mut parts = line.splitn(9, ' ');
+            let _tag = parts.next();
+            let xy = parts.next().unwrap_or("..");
+            let bytes = xy.as_bytes();
+            if bytes.first().copied().unwrap_or(b'.') != b'.' {
+                staged += 1;
+            }
+            if bytes.get(1).copied().unwrap_or(b'.') != b'.' {
+                unstaged += 1;
+            }
+            if let Some(path_part) = parts.last() {
+                let path = path_part.split('\t').next().unwrap_or(path_part);
+                entries.push(GitStatusEntry {
+                    path: path.to_string(),
+                    status: xy.to_string(),
+                });
+            }
+        }
+    }
+
+    Ok(GitStatusSummary {
+        branch,
+        upstream,
+        ahead,
+        behind,
+        staged,
+        unstaged,
+        untracked,
+        entries,
+    })
+}
+
+pub fn git_list_branches(cwd: &Path) -> Result<Vec<GitBranchInfo>, GitError> {
+    let stdout = run_git(
+        cwd,
+        &[
+            "for-each-ref",
+            "--format=%(HEAD)\t%(refname:short)\t%(upstream:short)",
+            "refs/heads",
+        ],
+    )?;
+    let mut branches = Vec::new();
+    for line in stdout.lines() {
+        let mut parts = line.split('\t');
+        let head = parts.next().unwrap_or("");
+        let name = parts.next().unwrap_or("").trim();
+        if name.is_empty() {
+            continue;
+        }
+        let upstream = parts
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        branches.push(GitBranchInfo {
+            name: name.to_string(),
+            current: head == "*",
+            upstream,
+        });
+    }
+    Ok(branches)
+}
+
+pub fn git_is_repo(cwd: &Path) -> bool {
+    run_git(cwd, &["rev-parse", "--is-inside-work-tree"])
+        .map(|s| s.trim() == "true")
+        .unwrap_or(false)
+}
+
+pub fn git_init(cwd: &Path) -> Result<(), GitError> {
+    run_git(cwd, &["init", "-b", "main"])?;
+    Ok(())
+}
+
+pub fn git_create_branch(cwd: &Path, branch: &str, start_point: Option<&str>) -> Result<(), GitError> {
+    let mut args = vec!["branch", branch];
+    if let Some(sp) = start_point {
+        args.push(sp);
+    }
+    run_git(cwd, &args)?;
+    Ok(())
+}
+
+pub fn git_checkout(cwd: &Path, branch: &str) -> Result<(), GitError> {
+    run_git(cwd, &["checkout", branch])?;
+    Ok(())
+}
+
+pub fn git_pull(cwd: &Path) -> Result<String, GitError> {
+    run_git(cwd, &["pull", "--ff-only"])
+}
+
+pub fn git_stage_files(cwd: &Path, paths: &[String]) -> Result<(), GitError> {
+    if paths.is_empty() {
+        run_git(cwd, &["add", "-A"])?;
+        return Ok(());
+    }
+    let mut args = vec!["add", "--"];
+    for p in paths {
+        args.push(p.as_str());
+    }
+    run_git(cwd, &args)?;
+    Ok(())
+}
+
+pub fn git_unstage_files(cwd: &Path, paths: &[String]) -> Result<(), GitError> {
+    if paths.is_empty() {
+        run_git(cwd, &["reset", "HEAD"])?;
+        return Ok(());
+    }
+    let mut args = vec!["reset", "HEAD", "--"];
+    for p in paths {
+        args.push(p.as_str());
+    }
+    run_git(cwd, &args)?;
+    Ok(())
+}
+
+pub fn git_read_working_tree_diff(cwd: &Path) -> Result<String, GitError> {
+    git_read_working_tree_diff_scoped(cwd, "workingTree", None, None)
+}
+
+pub fn git_read_working_tree_diff_scoped(
+    cwd: &Path,
+    scope: &str,
+    compare_ref: Option<&str>,
+    file_path: Option<&str>,
+) -> Result<String, GitError> {
+    let mut args: Vec<&str> = vec!["diff", "--no-ext-diff", "-M"];
+    match scope {
+        "staged" => args.push("--cached"),
+        "unstaged" => {}
+        "ref" => {
+            if let Some(r) = compare_ref.filter(|s| !s.is_empty() && !s.starts_with('-')) {
+                args.push(r);
+            } else {
+                args.push("HEAD");
+            }
+        }
+        "branch" => {
+            if let Ok(base) = run_git(cwd, &["merge-base", "HEAD", "@{upstream}"]) {
+                let base_trimmed = base.trim().to_string();
+                let mut owned_args: Vec<String> = vec![
+                    "diff".into(),
+                    "--no-ext-diff".into(),
+                    "-M".into(),
+                    base_trimmed,
+                ];
+                if let Some(fp) = file_path.filter(|s| !s.is_empty()) {
+                    owned_args.push("--".into());
+                    owned_args.push(fp.into());
+                }
+                let refs: Vec<&str> = owned_args.iter().map(String::as_str).collect();
+                return Ok(run_git(cwd, &refs).unwrap_or_default());
+            }
+            args.push("HEAD");
+        }
+        _ => {
+            // Default `workingTree`: diff HEAD against working tree when HEAD exists;
+            // fall back to staged + unstaged on unborn branches.
+            if run_git(cwd, &["rev-parse", "--verify", "HEAD"]).is_ok() {
+                args.push("HEAD");
+            } else {
+                let mut staged_args = vec!["diff", "--no-ext-diff", "-M", "--cached"];
+                let mut unstaged_args = vec!["diff", "--no-ext-diff", "-M"];
+                if let Some(fp) = file_path.filter(|s| !s.is_empty()) {
+                    staged_args.push("--");
+                    staged_args.push(fp);
+                    unstaged_args.push("--");
+                    unstaged_args.push(fp);
+                }
+                let staged = run_git(cwd, &staged_args).unwrap_or_default();
+                let unstaged = run_git(cwd, &unstaged_args).unwrap_or_default();
+                let mut combined = String::new();
+                if !staged.is_empty() {
+                    combined.push_str(&staged);
+                }
+                if !unstaged.is_empty() {
+                    if !combined.is_empty() && !combined.ends_with('\n') {
+                        combined.push('\n');
+                    }
+                    combined.push_str(&unstaged);
+                }
+                return Ok(combined);
+            }
+        }
+    }
+    if let Some(fp) = file_path.filter(|s| !s.is_empty()) {
+        args.push("--");
+        args.push(fp);
+    }
+    Ok(run_git(cwd, &args).unwrap_or_default())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitDiffStats {
+    pub files_changed: u32,
+    pub insertions: u32,
+    pub deletions: u32,
+}
+
+fn parse_numstat(out: &str) -> GitDiffStats {
+    let mut files_changed = 0u32;
+    let mut insertions = 0u32;
+    let mut deletions = 0u32;
+    for line in out.lines() {
+        let mut parts = line.split('\t');
+        let ins = parts.next().unwrap_or("0").parse::<u32>().unwrap_or(0);
+        let del = parts.next().unwrap_or("0").parse::<u32>().unwrap_or(0);
+        if parts.next().is_some() {
+            files_changed += 1;
+            insertions += ins;
+            deletions += del;
+        }
+    }
+    GitDiffStats {
+        files_changed,
+        insertions,
+        deletions,
+    }
+}
+
+pub fn git_working_tree_diff_stats(cwd: &Path) -> Result<GitDiffStats, GitError> {
+    git_working_tree_diff_stats_scoped(cwd, "workingTree", None)
+}
+
+pub fn git_working_tree_diff_stats_scoped(
+    cwd: &Path,
+    scope: &str,
+    compare_ref: Option<&str>,
+) -> Result<GitDiffStats, GitError> {
+    let out = match scope {
+        "staged" => run_git(cwd, &["diff", "--cached", "--numstat"]).unwrap_or_default(),
+        "unstaged" => run_git(cwd, &["diff", "--numstat"]).unwrap_or_default(),
+        "ref" => {
+            let r = compare_ref.filter(|s| !s.is_empty() && !s.starts_with('-')).unwrap_or("HEAD");
+            run_git(cwd, &["diff", r, "--numstat"]).unwrap_or_default()
+        }
+        "branch" => {
+            if let Ok(base) = run_git(cwd, &["merge-base", "HEAD", "@{upstream}"]) {
+                run_git(cwd, &["diff", base.trim(), "--numstat"]).unwrap_or_default()
+            } else {
+                run_git(cwd, &["diff", "HEAD", "--numstat"]).unwrap_or_default()
+            }
+        }
+        _ => run_git(cwd, &["diff", "HEAD", "--numstat"])
+            .or_else(|_| run_git(cwd, &["diff", "--numstat"]))
+            .unwrap_or_default(),
+    };
+    Ok(parse_numstat(&out))
+}
+
+pub fn git_read_file_at_rev(cwd: &Path, rev: &str, relative_path: &str) -> Result<String, GitError> {
+    let spec = format!("{rev}:{relative_path}");
+    run_git(cwd, &["show", &spec])
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitFileAtRev {
+    pub contents: String,
+    pub resolved_rev: String,
+    pub missing: bool,
+}
+
+pub fn git_read_file_at_rev_detailed(
+    cwd: &Path,
+    rev: Option<&str>,
+    base: Option<&str>,
+    file_path: &str,
+) -> GitFileAtRev {
+    let normalized = file_path.replace('\\', "/");
+    let resolved_rev = match base {
+        Some("index") => ":0".to_string(),
+        Some("branch") => run_git(cwd, &["merge-base", "HEAD", "@{upstream}"])
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "HEAD".to_string()),
+        _ => rev
+            .filter(|s| !s.is_empty() && !s.starts_with('-'))
+            .unwrap_or("HEAD")
+            .to_string(),
+    };
+    let spec = if resolved_rev == ":0" {
+        format!(":{normalized}")
+    } else {
+        format!("{resolved_rev}:{normalized}")
+    };
+    match run_git(cwd, &["show", &spec]) {
+        Ok(contents) => GitFileAtRev {
+            contents,
+            resolved_rev,
+            missing: false,
+        },
+        Err(_) => GitFileAtRev {
+            contents: String::new(),
+            resolved_rev,
+            missing: true,
+        },
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitCommitInfo {
+    pub hash: String,
+    pub short_hash: String,
+    pub subject: String,
+    pub author_name: String,
+    pub author_email: String,
+    pub authored_at: String,
+}
+
+pub fn git_list_recent_commits(cwd: &Path, limit: usize) -> Result<Vec<GitCommitInfo>, GitError> {
+    let max_arg = format!("-n{}", limit.clamp(1, 200));
+    let out = run_git(
+        cwd,
+        &[
+            "log",
+            &max_arg,
+            "--format=%H\t%h\t%s\t%an\t%ae\t%aI",
+        ],
+    )?;
+    let mut commits = Vec::new();
+    for line in out.lines() {
+        let parts: Vec<&str> = line.split('\t').collect();
+        if parts.len() >= 6 {
+            commits.push(GitCommitInfo {
+                hash: parts[0].to_string(),
+                short_hash: parts[1].to_string(),
+                subject: parts[2].to_string(),
+                author_name: parts[3].to_string(),
+                author_email: parts[4].to_string(),
+                authored_at: parts[5].to_string(),
+            });
+        }
+    }
+    Ok(commits)
+}
+
+pub fn git_blame_line(cwd: &Path, relative_path: &str, line: u32) -> Result<String, GitError> {
+    let range = format!("{line},{line}");
+    run_git(cwd, &["blame", "-L", &range, "--porcelain", "--", relative_path])
+}
+
+pub fn git_stash_list(cwd: &Path) -> Result<Vec<String>, GitError> {
+    let out = run_git(cwd, &["stash", "list"]).unwrap_or_default();
+    Ok(out.lines().map(ToString::to_string).collect())
+}
+
+pub fn git_stash_push(cwd: &Path, message: Option<&str>) -> Result<String, GitError> {
+    let mut args = vec!["stash", "push", "-u"];
+    if let Some(m) = message {
+        args.push("-m");
+        args.push(m);
+    }
+    run_git(cwd, &args)
+}
+
+pub fn git_stash_drop(cwd: &Path, stash_ref: Option<&str>) -> Result<String, GitError> {
+    let mut args = vec!["stash", "drop"];
+    if let Some(r) = stash_ref {
+        args.push(r);
+    }
+    run_git(cwd, &args)
+}
+
+pub fn git_create_worktree(
+    cwd: &Path,
+    worktree_path: &str,
+    branch: &str,
+    new_branch: bool,
+    start_point: Option<&str>,
+) -> Result<String, GitError> {
+    let mut args = vec!["worktree", "add"];
+    if new_branch {
+        args.push("-b");
+        args.push(branch);
+        args.push(worktree_path);
+        if let Some(sp) = start_point {
+            args.push(sp);
+        }
+    } else {
+        args.push(worktree_path);
+        args.push(branch);
+    }
+    run_git(cwd, &args)
+}
+
+pub fn git_remove_worktree(cwd: &Path, worktree_path: &str, force: bool) -> Result<String, GitError> {
+    let mut args = vec!["worktree", "remove"];
+    if force {
+        args.push("--force");
+    }
+    args.push(worktree_path);
+    run_git(cwd, &args)
+}
+
+pub fn git_remove_index_lock(cwd: &Path) -> Result<bool, GitError> {
+    let git_dir = run_git(cwd, &["rev-parse", "--git-dir"])?;
+    let lock_path = cwd.join(git_dir.trim()).join("index.lock");
+    if lock_path.exists() {
+        std::fs::remove_file(&lock_path)?;
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
+pub fn git_commit(cwd: &Path, message: &str) -> Result<String, GitError> {
+    run_git(cwd, &["commit", "-m", message])
+}
+
+pub fn git_push(cwd: &Path, remote: Option<&str>, branch: Option<&str>) -> Result<String, GitError> {
+    let mut args = vec!["push"];
+    if let Some(r) = remote {
+        args.push(r);
+    }
+    if let Some(b) = branch {
+        args.push(b);
+    }
+    run_git(cwd, &args)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_status_and_branches_from_temp_repo() {
+        let dir = std::env::temp_dir().join(format!("saint-git-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+
+        run_git(&dir, &["init", "-b", "main"]).expect("git init");
+        run_git(&dir, &["config", "user.email", "test@saint.local"]).expect("email");
+        run_git(&dir, &["config", "user.name", "Saint Test"]).expect("name");
+        std::fs::write(dir.join("README.md"), "# test\n").expect("write");
+        run_git(&dir, &["add", "README.md"]).expect("add");
+        run_git(&dir, &["commit", "-m", "initial"]).expect("commit");
+        std::fs::write(dir.join("notes.txt"), "untracked\n").expect("write untracked");
+
+        let status = git_status(&dir).expect("status");
+        assert_eq!(status.branch.as_deref(), Some("main"));
+        assert_eq!(status.untracked, 1);
+        assert_eq!(status.staged, 0);
+        assert_eq!(status.entries.len(), 1);
+        assert_eq!(status.entries[0].path, "notes.txt");
+
+        let branches = git_list_branches(&dir).expect("branches");
+        assert_eq!(branches.len(), 1);
+        assert_eq!(branches[0].name, "main");
+        assert!(branches[0].current);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

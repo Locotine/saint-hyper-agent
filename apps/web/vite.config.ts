@@ -66,7 +66,6 @@ function centralIconPrunePlugin(): Plugin {
   };
 }
 
-const gzip = promisify(zlib.gzip);
 const brotliCompress = promisify(zlib.brotliCompress);
 
 const PRECOMPRESS_EXTENSIONS = new Set([".js", ".mjs", ".css", ".html", ".svg", ".json", ".map"]);
@@ -121,19 +120,14 @@ function precompressPlugin(): Plugin {
           // wall-clock; below 16 KiB quality 9 is byte-for-byte competitive.
           const brotliQuality =
             source.byteLength < 16 * 1024 ? 9 : zlib.constants.BROTLI_MAX_QUALITY;
-          const [gzipped, brotlied] = await Promise.all([
-            gzip(source, { level: zlib.constants.Z_BEST_COMPRESSION }),
-            brotliCompress(source, {
-              params: {
-                [zlib.constants.BROTLI_PARAM_QUALITY]: brotliQuality,
-                [zlib.constants.BROTLI_PARAM_SIZE_HINT]: source.byteLength,
-              },
-            }),
-          ]);
+          const brotlied = await brotliCompress(source, {
+            params: {
+              [zlib.constants.BROTLI_PARAM_QUALITY]: brotliQuality,
+              [zlib.constants.BROTLI_PARAM_SIZE_HINT]: source.byteLength,
+            },
+          });
           await Promise.all([
-            gzipped.byteLength < source.byteLength
-              ? writeSidecarAtomically(`${file}.gz`, gzipped)
-              : removeStale(`${file}.gz`),
+            removeStale(`${file}.gz`),
             brotlied.byteLength < source.byteLength
               ? writeSidecarAtomically(`${file}.br`, brotlied)
               : removeStale(`${file}.br`),
@@ -141,7 +135,7 @@ function precompressPlugin(): Plugin {
           sidecarCount += 1;
         }),
       );
-      console.info(`[precompress] emitted gzip+brotli sidecars for ${sidecarCount} files.`);
+      console.info(`[precompress] emitted brotli sidecars for ${sidecarCount} files.`);
     },
   };
 }

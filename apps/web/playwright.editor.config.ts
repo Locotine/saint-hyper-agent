@@ -28,7 +28,7 @@ export default defineConfig({
   },
   webServer: [
     {
-      command: "bun run ../server/src/index.ts",
+      command: "cargo run --manifest-path ../../Cargo.toml -p saint-server",
       url: `http://127.0.0.1:${serverPort}/health`,
       reuseExistingServer: false,
       timeout: 120_000,

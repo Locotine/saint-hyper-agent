@@ -20,7 +20,7 @@ pub const MAX_BROWSER_PIPE_FRAME_BYTES: usize = 12 * 1024 * 1024;
 pub const MAX_BROWSER_SCREENSHOT_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_TAB_HISTORY_ENTRIES: usize = 100;
 pub const MAX_CLOSED_BROWSER_THREAD_SESSIONS: usize = 32;
-pub const MAX_RESIDENT_BROWSER_WEBVIEWS: usize = 6;
+pub const MAX_RESIDENT_BROWSER_WEBVIEWS: usize = 3;
 const MAX_BROWSER_TABS_SUMMARY: usize = 24;
 
 // Valid 1x1 transparent PNG used only when a native guest webview is not yet
@@ -2517,14 +2517,23 @@ mod tests {
         // Under or at cap: nothing evicted.
         assert!(select_browser_webviews_to_evict(&resident[..6], Some("tab-1"), &last_used, 6).is_empty());
 
-        // Over cap (8 resident, cap 6): evict 2 oldest non-active tabs -> tab-3 (ts 2), tab-6 (ts 3).
+        // Over cap (8 resident, cap 3): evict 5 oldest non-active tabs while protecting active tab-1.
         let evicted = select_browser_webviews_to_evict(
             &resident,
             Some("tab-1"),
             &last_used,
             MAX_RESIDENT_BROWSER_WEBVIEWS,
         );
-        assert_eq!(evicted, vec!["tab-3".to_string(), "tab-6".to_string()]);
+        assert_eq!(
+            evicted,
+            vec![
+                "tab-3".to_string(),
+                "tab-6".to_string(),
+                "tab-5".to_string(),
+                "tab-2".to_string(),
+                "tab-8".to_string(),
+            ]
+        );
         assert!(!evicted.contains(&"tab-1".to_string()));
 
         // Even with max_resident == 0, active tab is never evicted.

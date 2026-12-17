@@ -5,9 +5,13 @@
 // Exports: FlowsIndexView, FlowTemplateStarter
 
 import type { FlowRun, ModelSelection, ProjectId } from "@saint/contracts";
+import { validateModelSelectionEffort } from "@saint/shared/model";
 import { useQuery } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { useState } from "react";
+
+import { useAppSettings } from "~/appSettings";
+import { resolveDefaultModelSelection } from "~/composerDraftModels";
 
 import { ProjectMenuPicker } from "~/components/ProjectMenuPicker";
 import { RouteInsetSurface } from "~/components/RouteInsetSurface";
@@ -185,12 +189,14 @@ export function FlowTemplateStarter({
 }) {
   const templates = useQuery(flowTemplatesQueryOptions());
   const startFlow = useStartFlow();
+  const { settings } = useAppSettings();
   const project = useStore((state) =>
     state.projects.find((candidate) => candidate.id === projectId),
   );
   const [templateId, setTemplateId] = useState<string | null>(null);
   const [goal, setGoal] = useState("");
   const [gateCmd, setGateCmd] = useState("");
+  const [flowModelSelection, setFlowModelSelection] = useState<ModelSelection | null>(null);
   const [nodeModelsByTemplate, setNodeModelsByTemplate] = useState<
     Record<string, Record<string, ModelSelection>>
   >({});
@@ -198,9 +204,35 @@ export function FlowTemplateStarter({
   const selected = list.find((template) => template.id === templateId) ?? list[0];
   if (!selected) return null;
 
-  const defaultSelection = resolveFlowDefaultModelSelection(project);
+  const settingsDefault = resolveDefaultModelSelection({
+    defaultProvider: settings.defaultProvider,
+    defaultModel: settings.defaultModel,
+    defaultEffort: settings.defaultEffort,
+  });
+  const defaultSelection =
+    flowModelSelection ??
+    project?.defaultModelSelection ??
+    settingsDefault ??
+    resolveFlowDefaultModelSelection(project);
   const selectedNodeModels = nodeModelsByTemplate[selected.id] ?? {};
   const templateNodes = selected.nodes ?? [];
+  const defaultEffortCheck = validateModelSelectionEffort({ selection: defaultSelection });
+  const invalidNodeCheck = templateNodes
+    .map((node) => {
+      const effective = selectedNodeModels[node.id] ?? defaultSelection;
+      const check = validateModelSelectionEffort({
+        selection: effective,
+        contextLabel: node.role,
+      });
+      return check.ok ? null : check.message;
+    })
+    .find((message): message is string => message !== null);
+  const modelBlockMessage =
+    templateNodes.length > 0
+      ? (invalidNodeCheck ?? (defaultEffortCheck.ok ? null : defaultEffortCheck.message))
+      : defaultEffortCheck.ok
+        ? null
+        : defaultEffortCheck.message;
   const setNodeModel = (nodeId: string, next: ModelSelection | null) => {
     setNodeModelsByTemplate((current) => {
       const existing = { ...(current[selected.id] ?? {}) };
@@ -215,7 +247,10 @@ export function FlowTemplateStarter({
 
   return (
     <section aria-label="Start from a template" className="flex flex-col gap-3">
-      <ButtonGroup label="Templates" className="flex-wrap [&_button]:!w-auto [&_button]:px-3">
+      <ButtonGroup
+        label="Templates"
+        className="flex-wrap rounded-2xl sm:rounded-full [&_button]:!w-auto [&_button]:px-3"
+      >
         {list.map((template) => (
           <Button
             key={template.id}
@@ -230,6 +265,18 @@ export function FlowTemplateStarter({
         ))}
       </ButtonGroup>
       <p className="text-ui-sm text-muted-foreground">{selected.description}</p>
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border/60 bg-card/40 px-3 py-2">
+        <span className="text-ui-xs font-medium text-muted-foreground">Default model & effort</span>
+        <FlowStepModelPicker
+          compact
+          hideReset
+          selection={flowModelSelection}
+          defaultSelection={defaultSelection}
+          projectCwd={project?.cwd ?? ""}
+          disabled={startFlow.isPending}
+          onChange={(next) => setFlowModelSelection(next)}
+        />
+      </div>
       {templateNodes.length > 0 ? (
         <div
           aria-label="Agent models"
@@ -262,7 +309,7 @@ export function FlowTemplateStarter({
         className="flex flex-col gap-2 sm:flex-row"
         onSubmit={(event) => {
           event.preventDefault();
-          if (!goal.trim()) return;
+          if (!goal.trim() || modelBlockMessage !== null) return;
           const activeNodeModels = Object.fromEntries(
             templateNodes
               .filter((node) => selectedNodeModels[node.id] !== undefined)
@@ -273,6 +320,7 @@ export function FlowTemplateStarter({
               projectId,
               template: selected.id,
               goal: goal.trim(),
+              modelSelection: defaultSelection,
               ...(gateCmd.trim() ? { gateCmd: gateCmd.trim() } : {}),
               ...(Object.keys(activeNodeModels).length > 0 ? { nodeModels: activeNodeModels } : {}),
             },
@@ -294,10 +342,18 @@ export function FlowTemplateStarter({
           onChange={(event) => setGateCmd(event.target.value)}
           className="sm:w-56"
         />
-        <Button type="submit" disabled={!goal.trim() || startFlow.isPending}>
+        <Button
+          type="submit"
+          disabled={!goal.trim() || modelBlockMessage !== null || startFlow.isPending}
+        >
           Run
         </Button>
       </form>
+      {modelBlockMessage ? (
+        <p className="text-ui-xs text-amber-600 dark:text-amber-400" role="alert">
+          {modelBlockMessage}
+        </p>
+      ) : null}
     </section>
   );
 }

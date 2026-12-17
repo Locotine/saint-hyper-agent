@@ -11,8 +11,7 @@ on:
       - "apps/web/src/lib/workspaceEditorSession*"
       - "apps/web/e2e/editorIntelligence.e2e.ts"
       - "apps/web/playwright.editor.config.ts"
-      - "apps/server/tsdown.config.ts"
-      - "apps/server/src/platform/protocolProcessTeardown*"
+      - "crates/saint-server/**"
       - "apps/web/src/components/chat/RightDockGlassSurface.browser.tsx"
       - "packages/contracts/src/editor*"
       - ".github/workflows/editor-integration-check.yml"
@@ -35,10 +34,8 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - uses: ./.github/actions/setup-workspace
-      - name: Test real compiler and DAP lifecycle
-        env:
-          SAINT_TEST_JS_DEBUG: "1"
-        run: bun run --cwd apps/server test src/editor/ src/platform/protocolProcessTeardown.test.ts
+      - name: Test native Rust server workspace
+        run: cargo test --workspace
   # ci.yml already runs every browser test; this job adds only the editor acceptance journey.
   browser:
     name: Native editor and real application acceptance
@@ -47,6 +44,9 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - uses: ./.github/actions/setup-workspace
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build native Rust server for editor E2E
+        run: cargo build -p saint-server
       - run: bun run --cwd apps/web test:browser:install
       - name: Shared sessions and file safety
         run: bun run --cwd apps/web test src/lib/workspaceEditorSession.test.ts src/lib/workspaceFileEditor.test.ts

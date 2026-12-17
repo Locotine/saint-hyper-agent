@@ -33,7 +33,6 @@ const FMT_IGNORE_PREFIXES = [
   "apps/desktop-rust/dist-bridge/",
   "apps/desktop-rust/binaries/",
   "apps/desktop-rust/resources/",
-  "apps/server/remote-deps/",
   "node_modules/",
 ];
 const FMT_IGNORE_EXACT = new Set(["bun.lock", "apps/web/public/mockServiceWorker.js"]);
@@ -81,7 +80,7 @@ function parseArgs(argv: readonly string[]): CliOptions {
           "",
           "Options:",
           "  --skip-browser   Skip Playwright/Chromium effort browser tests",
-          "  --full           Also run web/server/bridge/remote-install builds + node-pty + windows_process tests",
+          "  --full           Also run web/rust-server/bridge/remote-install builds + windows_process shared tests",
           "  --sidecar        Also compile the standalone saint-server sidecar binary",
           "  --all-fmt        Run full-repo `bun run fmt:check` (Linux/macOS or LF checkout)",
           "  --base <ref>     Git base ref for Ubuntu-LF oxfmt check (default: @{u}, origin/main, or HEAD~1)",
@@ -266,7 +265,7 @@ async function main() {
     runCommand(BUN_BIN, ["run", "windows-runtime:check"]),
   );
   await runStep("Migration lineage check", () => runCommand(BUN_BIN, ["run", "migrations:check"]));
-  await runStep("Lint & server-sync-fs check", () => runCommand(BUN_BIN, ["run", "lint"]));
+  await runStep("Lint check", () => runCommand(BUN_BIN, ["run", "lint"]));
   await runStep("Workspace typecheck", () => runCommand(BUN_BIN, ["run", "typecheck"]));
 
   // 2. Rust Fast Tools & Tauri release preflight (`release-tauri.yml` preflight)
@@ -322,36 +321,9 @@ async function main() {
     runCommand(BUN_BIN, ["run", "--cwd", "packages/shared", "test", "src/model.test.ts"]);
   });
 
-  await runStep("Server Fast Harness + live TS<->Rust parity tests", () => {
-    const binPath = resolveFastToolsBridgeBinary();
-    if (!fs.existsSync(binPath)) {
-      throw new Error(`Live Rust bridge missing at ${binPath}; parity test would silently skip.`);
-    }
-    runCommand(BUN_BIN, [
-      "run",
-      "--cwd",
-      "apps/server",
-      "test",
-      "src/fastTools/fastTools.test.ts",
-      "src/fastTools/logFilter.test.ts",
-      "src/agentGateway/fastFileTools.test.ts",
-      "src/agentGateway/browserTools.test.ts",
-      "src/browserAutomation/browserHostRpcClient.test.ts",
-      "src/agentGateway/Layers/AgentGateway.test.ts",
-      "src/agentGateway/harnessPolicy.test.ts",
-      "src/agentGateway/editorTools.test.ts",
-      "src/agentGateway/mcpTransport.test.ts",
-      "src/agentGateway/contextPressure.test.ts",
-      "src/agentGateway/sessionLease.test.ts",
-      "src/orchestration/effortRouter.test.ts",
-      "src/provider/saintToolDispatchProjection.test.ts",
-      "src/provider/Layers/ClaudeAdapter.test.ts",
-      "src/provider/Layers/CodexAdapter.test.ts",
-      "src/provider/Layers/AntigravityAdapter.test.ts",
-      "src/provider/Layers/AntigravityAcpAdapter.test.ts",
-      "src/provider/Layers/OpenCodeAdapter.test.ts",
-      "src/codexAppServerManager.test.ts",
-    ]);
+  await runStep("Rust server workspace unit tests & clippy", () => {
+    runCommand("cargo", ["test", "--workspace"]);
+    runCommand("cargo", ["clippy", "--workspace", "--all-targets", "--", "-D", "warnings"]);
   });
 
   await runStep("Web composer Auto-effort & model registry unit tests", () =>
@@ -363,15 +335,6 @@ async function main() {
       "src/components/chat/composerTraits.test.ts",
       "src/components/chat/composerProviderRegistry.test.tsx",
       "src/composerDraftStore.models.test.ts",
-    ]),
-  );
-
-  await runStep("12-task Fast Harness benchmark parity (TS + live Rust)", () =>
-    runCommand(BUN_BIN, [
-      "run",
-      "benchmarks/fast-harness/run-tasks.ts",
-      "--no-write",
-      "--require-rust",
     ]),
   );
 
@@ -405,20 +368,16 @@ async function main() {
 
   // 5. Full CI build + Windows process regression (`--full`)
   if (options.full) {
-    await runStep("Build web client, server, preloadBridge, remote-install", () => {
+    await runStep("Build web client, native Rust server, preloadBridge, remote-install", () => {
       runCommand(BUN_BIN, ["run", "--cwd", "apps/web", "build"]);
-      runCommand(BUN_BIN, ["run", "--cwd", "apps/server", "build"]);
+      runCommand(BUN_BIN, ["run", "build:server"]);
       runCommand(BUN_BIN, ["run", "--cwd", "apps/desktop-rust", "build:bridge"]);
       runCommand(BUN_BIN, ["run", "--cwd", "apps/desktop-rust", "build:remote-install"]);
       return verifyPreloadBridgeArtifact();
     });
 
-    await runStep("Verify node-pty native dependency", () =>
-      runCommand(BUN_BIN, ["scripts/node-pty-smoke.mjs"]),
-    );
-
     if (process.platform === "win32") {
-      await runStep("Windows process regression suite (shared + server)", () => {
+      await runStep("Windows process regression suite (shared)", () => {
         runCommand(BUN_BIN, [
           "run",
           "--cwd",
@@ -430,31 +389,6 @@ async function main() {
           "src/filesystemPlatform.test.ts",
           "src/platformEnvironment.test.ts",
           "src/migrationRecovery.test.ts",
-        ]);
-        runCommand(BUN_BIN, [
-          "run",
-          "--cwd",
-          "apps/server",
-          "test",
-          "src/platform/processTreeController.test.ts",
-          "src/platform/effectProcessSignals.test.ts",
-          "src/provider/supervisedProcessTeardown.test.ts",
-          "src/provider/providerStartupLifecycle.test.ts",
-          "src/processRunner.test.ts",
-          "src/orchestration/projectImportPaths.test.ts",
-          "src/orchestration/projectImportCatalog.test.ts",
-          "src/windowsProcessEffect.test.ts",
-          "src/persistence/MigrationBackup.test.ts",
-          "src/persistence/Migrations/MigrationReplay.test.ts",
-        ]);
-        runCommand(BUN_BIN, [
-          "run",
-          "--cwd",
-          "apps/server",
-          "test",
-          "src/providerUsage/providers/droidSecureStorage.test.ts",
-          "-t",
-          "compiles the Windows bridge",
         ]);
       });
     }
