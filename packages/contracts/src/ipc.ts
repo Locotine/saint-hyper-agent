@@ -1485,8 +1485,12 @@ export interface NativeApi {
     searchEntries: (input: ProjectSearchEntriesInput) => Promise<ProjectSearchEntriesResult>;
     searchLocalEntries: (
       input: ProjectSearchLocalEntriesInput,
+      options?: { readonly signal?: AbortSignal },
     ) => Promise<ProjectSearchLocalEntriesResult>;
-    searchContent: (input: ProjectSearchContentInput) => Promise<ProjectSearchContentResult>;
+    searchContent: (
+      input: ProjectSearchContentInput,
+      options?: { readonly signal?: AbortSignal },
+    ) => Promise<ProjectSearchContentResult>;
     prewarmSearchIndex: (
       input: ProjectPrewarmSearchIndexInput,
     ) => Promise<ProjectPrewarmSearchIndexResult>;

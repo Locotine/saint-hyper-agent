@@ -737,9 +737,16 @@ function buildNativeApi(
       discoverScripts: (input) => transport.request(WS_METHODS.projectsDiscoverScripts, input),
       listDirectories: (input) => transport.request(WS_METHODS.projectsListDirectories, input),
       searchEntries: (input) => transport.request(WS_METHODS.projectsSearchEntries, input),
-      searchLocalEntries: (input) =>
-        transport.request(WS_METHODS.projectsSearchLocalEntries, input),
-      searchContent: (input) => transport.request(WS_METHODS.projectsSearchContent, input),
+      searchLocalEntries: (input, options) =>
+        options?.signal
+          ? transport.request(WS_METHODS.projectsSearchLocalEntries, input, {
+              signal: options.signal,
+            })
+          : transport.request(WS_METHODS.projectsSearchLocalEntries, input),
+      searchContent: (input, options) =>
+        options?.signal
+          ? transport.request(WS_METHODS.projectsSearchContent, input, { signal: options.signal })
+          : transport.request(WS_METHODS.projectsSearchContent, input),
       prewarmSearchIndex: (input) =>
         transport.request(WS_METHODS.projectsPrewarmSearchIndex, input),
       readFile: (input, options) =>

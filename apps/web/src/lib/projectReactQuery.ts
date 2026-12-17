@@ -511,17 +511,20 @@ export function projectSearchLocalEntriesQueryOptions(input: {
       projectQueryKeys.searchLocalEntries(input.rootPath, trimmedQuery, limit),
       hostId,
     ),
-    queryFn: async () => {
+    queryFn: async ({ signal }) => {
       const api = projectApiFor(hostId);
       if (!input.rootPath) {
         throw new Error("Local entry search is unavailable.");
       }
-      return api.projects.searchLocalEntries({
-        rootPath: input.rootPath,
-        query: trimmedQuery,
-        limit,
-        ...(input.includeFiles !== undefined ? { includeFiles: input.includeFiles } : {}),
-      });
+      return api.projects.searchLocalEntries(
+        {
+          rootPath: input.rootPath,
+          query: trimmedQuery,
+          limit,
+          ...(input.includeFiles !== undefined ? { includeFiles: input.includeFiles } : {}),
+        },
+        { signal },
+      );
     },
     enabled: (input.enabled ?? true) && input.rootPath !== null && trimmedQuery.length >= 2,
     staleTime: input.staleTime ?? DEFAULT_SEARCH_LOCAL_ENTRIES_STALE_TIME,
@@ -543,16 +546,19 @@ export function projectSearchContentQueryOptions(input: {
   const hostId = input.hostId ?? LOCAL_HOST_ID;
   return queryOptions({
     queryKey: withHostKey(projectQueryKeys.searchContent(input.cwd, trimmedQuery, limit), hostId),
-    queryFn: async () => {
+    queryFn: async ({ signal }) => {
       const api = projectApiFor(hostId);
       if (!input.cwd) {
         throw new Error("Workspace content search is unavailable.");
       }
-      return api.projects.searchContent({
-        cwd: input.cwd,
-        query: trimmedQuery,
-        limit,
-      });
+      return api.projects.searchContent(
+        {
+          cwd: input.cwd,
+          query: trimmedQuery,
+          limit,
+        },
+        { signal },
+      );
     },
     enabled:
       (input.enabled ?? true) &&
