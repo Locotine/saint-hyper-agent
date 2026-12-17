@@ -52,16 +52,91 @@ pub async fn handle(_state: Arc<AppState>, method: &str, payload: Value) -> Resu
         }
         "projects.listDirectories" => {
             let cwd = req_str(&payload, "cwd")?;
-            let mut dirs = Vec::new();
-            if let Ok(rd) = std::fs::read_dir(cwd) {
-                for entry in rd.flatten().take(500) {
-                    if entry.metadata().map(|m| m.is_dir()).unwrap_or(false) {
-                        dirs.push(entry.file_name().to_string_lossy().to_string());
+            let rel_prefix = payload
+                .get("relativePath")
+                .and_then(Value::as_str)
+                .map(|s| s.trim_matches('/').trim_matches('\\'))
+                .filter(|s| !s.is_empty());
+            let max_depth = payload
+                .get("depth")
+                .and_then(Value::as_u64)
+                .unwrap_or(1)
+                .clamp(1, 6) as usize;
+            let include_files = payload
+                .get("includeFiles")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let include_hidden = payload
+                .get("includeHidden")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+
+            let root = Path::new(cwd);
+            let target_dir = match rel_prefix {
+                Some(rel) => root.join(rel),
+                None => root.to_path_buf(),
+            };
+            let mut entries: Vec<Value> = Vec::new();
+            for entry in WalkDir::new(&target_dir)
+                .max_depth(max_depth)
+                .into_iter()
+                .filter_entry(|e| {
+                    if e.depth() == 0 {
+                        return true;
                     }
+                    let name = e.file_name().to_string_lossy();
+                    include_hidden || name != ".git"
+                })
+                .flatten()
+            {
+                if entry.depth() == 0 {
+                    continue;
+                }
+                let is_dir = entry.file_type().is_dir();
+                if !is_dir && !include_files {
+                    continue;
+                }
+                let name = entry.file_name().to_string_lossy().to_string();
+                let rel = entry
+                    .path()
+                    .strip_prefix(root)
+                    .unwrap_or(entry.path())
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                if rel.is_empty() {
+                    continue;
+                }
+                let parent_path = Path::new(&rel)
+                    .parent()
+                    .map(|p| p.to_string_lossy().replace('\\', "/"))
+                    .filter(|s| !s.is_empty());
+                let mut obj = serde_json::Map::new();
+                obj.insert("path".into(), json!(rel));
+                obj.insert("name".into(), json!(name));
+                obj.insert("kind".into(), json!(if is_dir { "directory" } else { "file" }));
+                if let Some(pp) = parent_path {
+                    obj.insert("parentPath".into(), json!(pp));
+                }
+                if is_dir {
+                    let has_children = std::fs::read_dir(entry.path())
+                        .ok()
+                        .and_then(|mut rd| rd.next())
+                        .is_some();
+                    obj.insert("hasChildren".into(), json!(has_children));
+                }
+                entries.push(Value::Object(obj));
+                if entries.len() >= 2000 {
+                    break;
                 }
             }
-            dirs.sort();
-            Ok(json!({ "directories": dirs }))
+            entries.sort_by(|a, b| {
+                let a_dir = a["kind"] == "directory";
+                let b_dir = b["kind"] == "directory";
+                b_dir
+                    .cmp(&a_dir)
+                    .then_with(|| a["path"].as_str().cmp(&b["path"].as_str()))
+            });
+            Ok(json!({ "entries": entries }))
         }
         "projects.searchEntries" | "projects.searchLocalEntries" => {
             let cwd = req_str(&payload, "cwd")?;
