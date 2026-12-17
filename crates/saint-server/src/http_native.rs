@@ -18,7 +18,10 @@ use axum::{
     extract::{Query, State},
     http::{
         HeaderMap, HeaderValue, StatusCode,
-        header::{CONTENT_DISPOSITION, CONTENT_TYPE},
+        header::{
+            ACCEPT_ENCODING, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_ENCODING, CONTENT_TYPE,
+            ETAG, IF_NONE_MATCH, VARY,
+        },
     },
     response::{IntoResponse, Response},
 };
@@ -310,6 +313,7 @@ pub async fn post_desktop_shutdown(headers: HeaderMap) -> Response {
 pub async fn serve_static_or_spa(
     state: &AppState,
     path: &str,
+    headers: &HeaderMap,
 ) -> Response {
     if path.starts_with("/api/") || path == "/api" || path.starts_with("/ws/") || path == "/ws" {
         return (
@@ -327,6 +331,7 @@ pub async fn serve_static_or_spa(
             .into_response();
     }
     let trimmed = path.trim_start_matches('/');
+    let is_hashed_asset = trimmed.starts_with("assets/");
     let candidate = if trimmed.is_empty() {
         static_dir.join("index.html")
     } else {
@@ -335,13 +340,72 @@ pub async fn serve_static_or_spa(
             _ => static_dir.join("index.html"),
         }
     };
-    match tokio::fs::read(&candidate).await {
+
+    let accept_enc = headers
+        .get(ACCEPT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let (serve_path, content_encoding): (PathBuf, Option<&'static str>) = {
+        let br_path = PathBuf::from(format!("{}.br", candidate.display()));
+        let gz_path = PathBuf::from(format!("{}.gz", candidate.display()));
+        if accept_enc.contains("br") && br_path.is_file() {
+            (br_path, Some("br"))
+        } else if accept_enc.contains("gzip") && gz_path.is_file() {
+            (gz_path, Some("gzip"))
+        } else {
+            (candidate.clone(), None)
+        }
+    };
+
+    let etag = tokio::fs::metadata(&serve_path).await.ok().map(|m| {
+        let mtime = m
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        format!("W/\"{}-{}\"", m.len(), mtime)
+    });
+    if let (Some(ref tag), Some(inm)) = (
+        &etag,
+        headers.get(IF_NONE_MATCH).and_then(|v| v.to_str().ok()),
+    ) {
+        if inm.trim() == tag.as_str() {
+            let mut resp = Response::new(Body::empty());
+            *resp.status_mut() = StatusCode::NOT_MODIFIED;
+            if let Ok(hv) = HeaderValue::from_str(tag) {
+                resp.headers_mut().insert(ETAG, hv);
+            }
+            return resp;
+        }
+    }
+
+    match tokio::fs::read(&serve_path).await {
         Ok(bytes) => {
             let mime = mime_guess::from_path(&candidate).first_or_octet_stream();
             let mut resp = Response::new(Body::from(bytes));
             *resp.status_mut() = StatusCode::OK;
             if let Ok(hv) = HeaderValue::from_str(mime.as_ref()) {
                 resp.headers_mut().insert(CONTENT_TYPE, hv);
+            }
+            if let Some(enc) = content_encoding {
+                resp.headers_mut()
+                    .insert(CONTENT_ENCODING, HeaderValue::from_static(enc));
+                resp.headers_mut()
+                    .insert(VARY, HeaderValue::from_static("Accept-Encoding"));
+            }
+            resp.headers_mut().insert(
+                CACHE_CONTROL,
+                HeaderValue::from_static(if is_hashed_asset {
+                    "public, max-age=31536000, immutable"
+                } else {
+                    "no-cache"
+                }),
+            );
+            if let Some(ref tag) = etag {
+                if let Ok(hv) = HeaderValue::from_str(tag) {
+                    resp.headers_mut().insert(ETAG, hv);
+                }
             }
             resp
         }

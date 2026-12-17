@@ -300,41 +300,70 @@ impl TerminalManager {
         let terminal_id = opts.terminal_id;
         let reader_session = Arc::downgrade(&session);
         std::thread::spawn(move || {
-            let mut buf = [0u8; 4096];
+            let mut buf = [0u8; 16_384];
+            let mut pending = String::new();
+            let mut last_flush = std::time::Instant::now();
+            let flush = |pending: &mut String,
+                         reader_session: &std::sync::Weak<Mutex<SessionState>>,
+                         events_tx: &broadcast::Sender<TerminalEvent>,
+                         thread_id: &str,
+                         terminal_id: &str|
+             -> bool {
+                if pending.is_empty() {
+                    return true;
+                }
+                let Some(strong) = reader_session.upgrade() else {
+                    return false;
+                };
+                let chunk = std::mem::take(pending);
+                let now = Utc::now().to_rfc3339();
+                let seq = {
+                    let mut st = strong.lock().unwrap();
+                    st.snapshot.output_seq += 1;
+                    st.snapshot.history.push_str(&chunk);
+                    if st.snapshot.history.len() > MAX_HISTORY_BYTES {
+                        let trim = st.snapshot.history.len() - MAX_HISTORY_BYTES;
+                        let mut idx = trim;
+                        while idx < st.snapshot.history.len()
+                            && !st.snapshot.history.is_char_boundary(idx)
+                        {
+                            idx += 1;
+                        }
+                        st.snapshot.history.drain(..idx);
+                    }
+                    st.snapshot.updated_at = now.clone();
+                    st.snapshot.output_seq
+                };
+                let _ = events_tx.send(TerminalEvent::Output {
+                    thread_id: thread_id.to_string(),
+                    terminal_id: terminal_id.to_string(),
+                    created_at: now,
+                    data: chunk,
+                    seq,
+                });
+                true
+            };
             loop {
                 match reader.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        let chunk = String::from_utf8_lossy(&buf[..n]).to_string();
-                        let Some(strong) = reader_session.upgrade() else {
-                            break;
-                        };
-                        let seq = {
-                            let mut st = strong.lock().unwrap();
-                            st.snapshot.output_seq += 1;
-                            st.snapshot.history.push_str(&chunk);
-                            if st.snapshot.history.len() > MAX_HISTORY_BYTES {
-                                let trim = st.snapshot.history.len() - MAX_HISTORY_BYTES;
-                                let mut idx = trim;
-                                while idx < st.snapshot.history.len()
-                                    && !st.snapshot.history.is_char_boundary(idx)
-                                {
-                                    idx += 1;
-                                }
-                                st.snapshot.history.drain(..idx);
-                            }
-                            st.snapshot.updated_at = Utc::now().to_rfc3339();
-                            st.snapshot.output_seq
-                        };
-                        let _ = events_tx.send(TerminalEvent::Output {
-                            thread_id: thread_id.clone(),
-                            terminal_id: terminal_id.clone(),
-                            created_at: Utc::now().to_rfc3339(),
-                            data: chunk,
-                            seq,
-                        });
+                    Ok(0) => {
+                        let _ = flush(&mut pending, &reader_session, &events_tx, &thread_id, &terminal_id);
+                        break;
                     }
-                    Err(_) => break,
+                    Ok(n) => {
+                        pending.push_str(&String::from_utf8_lossy(&buf[..n]));
+                        if pending.len() >= 32_768
+                            || last_flush.elapsed() >= std::time::Duration::from_millis(12)
+                        {
+                            if !flush(&mut pending, &reader_session, &events_tx, &thread_id, &terminal_id) {
+                                break;
+                            }
+                            last_flush = std::time::Instant::now();
+                        }
+                    }
+                    Err(_) => {
+                        let _ = flush(&mut pending, &reader_session, &events_tx, &thread_id, &terminal_id);
+                        break;
+                    }
                 }
             }
             if let Some(strong) = reader_session.upgrade() {

@@ -564,26 +564,44 @@ pub async fn handle(
             })))
         }
         "cyberSecurity.start" => {
-            let res = (|| {
-                let project_id = req_str(&payload, "projectId")?;
+            let res: Result<Value, RpcError> = async {
+                let project_id = req_str(&payload, "projectId")?.to_string();
                 let ms = payload
                     .get("modelSelection")
                     .ok_or_else(|| RpcError::new("Cyber Security: Select a model and reasoning effort."))?;
                 validate_effort_value(ms, "Cyber Security")?;
                 let assessment_id = format!("csa-{}", Uuid::new_v4());
                 let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-                let threshold = payload.get("threshold").and_then(Value::as_str).unwrap_or("high");
-                let mut findings_count = 0usize;
+                let threshold = payload
+                    .get("threshold")
+                    .and_then(Value::as_str)
+                    .unwrap_or("high")
+                    .to_string();
 
-                if let Some(db_mutex) = &state.db {
-                    let db = db_mutex.lock().unwrap();
-                    let root = db
-                        .get_project_json(project_id)
+                let root = state.db.as_ref().and_then(|db_mutex| {
+                    db_mutex
+                        .lock()
+                        .ok()?
+                        .get_project_json(&project_id)
                         .ok()
                         .flatten()
-                        .and_then(|p| p["workspaceRoot"].as_str().map(ToString::to_string));
-                    if let Some(ref root_dir) = root {
-                        for entry in walkdir::WalkDir::new(root_dir)
+                        .and_then(|p| p["workspaceRoot"].as_str().map(ToString::to_string))
+                });
+
+                // Run filesystem walk completely outside the SQLite mutex on a blocking thread.
+                type FindingTuple = (
+                    String,
+                    &'static str,
+                    &'static str,
+                    String,
+                    Option<i64>,
+                    &'static str,
+                    &'static str,
+                );
+                let scanned: Vec<FindingTuple> = if let Some(root_dir) = root {
+                    tokio::task::spawn_blocking(move || {
+                        let mut out = Vec::new();
+                        for entry in walkdir::WalkDir::new(&root_dir)
                             .max_depth(4)
                             .into_iter()
                             .filter_entry(|e| {
@@ -603,76 +621,87 @@ pub async fn handle(
                             let fname = entry.file_name().to_string_lossy();
                             let rel = entry
                                 .path()
-                                .strip_prefix(root_dir)
+                                .strip_prefix(&root_dir)
                                 .unwrap_or(entry.path())
                                 .to_string_lossy()
                                 .replace('\\', "/");
                             if fname == ".env" || fname == ".env.local" {
-                                findings_count += 1;
-                                let _ = db.insert_cyber_finding(
-                                    &format!("csf-{}", Uuid::new_v4()),
-                                    project_id,
-                                    &assessment_id,
-                                    "Environment secret file present in workspace",
+                                out.push((
+                                    "Environment secret file present in workspace".to_string(),
                                     "medium",
                                     "secrets",
-                                    Some(&rel),
+                                    rel.clone(),
                                     None,
                                     "Ensure .env files are gitignored and contain no production credentials.",
                                     "Add .env* to .gitignore and rotate any exposed secrets.",
-                                );
+                                ));
                             }
                             if entry.metadata().map(|m| m.len()).unwrap_or(0) <= 262_144 {
-                                if let Ok(text) = std::fs::read_to_string(entry.path()) {
-                                    for (idx, line) in text.lines().enumerate() {
-                                        if line.contains("AKIA") || line.contains("ghp_") || line.contains("PRIVATE KEY-----") {
-                                            findings_count += 1;
-                                            let _ = db.insert_cyber_finding(
-                                                &format!("csf-{}", Uuid::new_v4()),
-                                                project_id,
-                                                &assessment_id,
-                                                "Potential hardcoded credential detected",
+                                if let Ok(bytes) = std::fs::read(entry.path()) {
+                                    for (idx, line) in bytes.split(|&b| b == b'\n').enumerate() {
+                                        if line.windows(4).any(|w| w == b"AKIA" || w == b"ghp_")
+                                            || line.windows(16).any(|w| w == b"PRIVATE KEY-----")
+                                        {
+                                            out.push((
+                                                "Potential hardcoded credential detected".to_string(),
                                                 "high",
                                                 "secrets",
-                                                Some(&rel),
+                                                rel.clone(),
                                                 Some((idx + 1) as i64),
                                                 "Matched high-entropy secret marker pattern.",
                                                 "Move secret to environment variables or a secret manager and revoke it.",
-                                            );
+                                            ));
                                             break;
                                         }
                                     }
                                 }
                             }
                         }
+                        out
+                    })
+                    .await
+                    .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+
+                let findings_count = scanned.len();
+                let verdict = if findings_count > 0 { "fail" } else { "pass" };
+                if let Some(db_mutex) = &state.db {
+                    let db = db_mutex.lock().unwrap();
+                    for (title, sev, cat, rel, line, desc, rem) in &scanned {
+                        let _ = db.insert_cyber_finding(
+                            &format!("csf-{}", Uuid::new_v4()),
+                            &project_id,
+                            &assessment_id,
+                            title,
+                            sev,
+                            cat,
+                            Some(rel.as_str()),
+                            *line,
+                            desc,
+                            rem,
+                        );
                     }
-                    let verdict = if findings_count > 0 { "fail" } else { "pass" };
                     let _ = db.insert_cyber_assessment(
                         &assessment_id,
-                        project_id,
+                        &project_id,
                         verdict,
-                        threshold,
+                        &threshold,
                         "{}",
                         "[\"secrets\",\"env\"]",
                     );
-                    return Ok(json!({
-                        "assessmentId": assessment_id,
-                        "projectId": project_id,
-                        "verdict": verdict,
-                        "findingsCount": findings_count,
-                        "startedAt": now,
-                        "finishedAt": now,
-                    }));
                 }
                 Ok(json!({
                     "assessmentId": assessment_id,
                     "projectId": project_id,
-                    "verdict": "pass",
-                    "findingsCount": 0,
+                    "verdict": verdict,
+                    "findingsCount": findings_count,
                     "startedAt": now,
                     "finishedAt": now,
                 }))
-            })();
+            }
+            .await;
             RpcOutcome::Unary(res)
         }
         "cyberSecurity.setFindingStatus" => {

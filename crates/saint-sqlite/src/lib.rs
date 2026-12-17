@@ -480,6 +480,11 @@ impl SqliteStore {
 fn configure_connection(conn: &Connection) -> Result<(), rusqlite::Error> {
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
     conn.pragma_update(None, "journal_mode", "WAL")?;
+    conn.pragma_update(None, "synchronous", "NORMAL")?;
+    conn.pragma_update(None, "temp_store", "MEMORY")?;
+    conn.pragma_update(None, "cache_size", -16384)?;
+    conn.pragma_update(None, "mmap_size", 67_108_864)?;
+    conn.pragma_update(None, "wal_autocheckpoint", 1000)?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
     Ok(())
 }

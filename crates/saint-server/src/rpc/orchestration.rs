@@ -50,9 +50,12 @@ fn emit_domain_event(
 ) -> i64 {
     let occurred_at = Utc::now().to_rfc3339();
     let event_id = format!("ev-{}", Uuid::new_v4());
+    let next_ver = state
+        .event_seq
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        + 1;
     let seq = if let Some(db_mutex) = &state.db {
         let db = db_mutex.lock().unwrap();
-        let next_ver = db.orchestration_event_count().unwrap_or(0) + 1;
         db.append_orchestration_event(&NewOrchestrationEvent {
             event_id: event_id.clone(),
             aggregate_kind: aggregate_kind.to_string(),
@@ -69,7 +72,7 @@ fn emit_domain_event(
         })
         .unwrap_or(next_ver)
     } else {
-        1
+        next_ver
     };
 
     let envelope = json!({
@@ -89,13 +92,9 @@ fn emit_domain_event(
 
 fn build_thread_detail_snapshot(state: &AppState, thread_id: &str) -> Option<Value> {
     let db = state.db.as_ref()?.lock().ok()?;
-    let mut thread = db
-        .list_threads_json()
-        .ok()?
-        .into_iter()
-        .find(|t| t["id"] == thread_id)?;
+    let mut thread = db.get_thread_json(thread_id).ok()??;
     let messages = db.list_thread_messages_json(thread_id).unwrap_or_default();
-    let snapshot_seq = db.orchestration_event_count().unwrap_or(0);
+    let snapshot_seq = state.event_seq.load(std::sync::atomic::Ordering::Relaxed);
     if let Some(obj) = thread.as_object_mut() {
         obj.insert("messages".to_string(), Value::Array(messages.clone()));
         obj.entry("proposedPlans".to_string())
@@ -726,21 +725,28 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
         }
     };
     cmd.env_remove("CLAUDECODE");
+    cmd.stdin(std::process::Stdio::null());
     if let Some(cwd) = &req.cwd {
         if std::path::Path::new(cwd).is_dir() {
             cmd.current_dir(cwd);
         }
     }
 
+    let existing_claude_session = if bin_name == "claude" {
+        req.state
+            .claude_sessions
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&req.thread_id).cloned())
+    } else {
+        None
+    };
     match bin_name {
         "claude" => {
-            cmd.args([
-                "-p",
-                &req.prompt,
-                "--output-format",
-                "text",
-                "--no-session-persistence",
-            ]);
+            cmd.args(["-p", &req.prompt, "--output-format", "json"]);
+            if let Some(ref sid) = existing_claude_session {
+                cmd.args(["--resume", sid]);
+            }
             if let Some(model) = &req.model {
                 if !model.is_empty() && model != "default" && model != "auto" {
                     cmd.args(["--model", model]);
@@ -761,8 +767,29 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
     let output = tokio::time::timeout(std::time::Duration::from_secs(90), cmd.output()).await;
     let (status, text) = match output {
         Ok(Ok(out)) if out.status.success() => {
-            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            ("completed", stdout)
+            let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if bin_name == "claude" {
+                if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
+                    if let Some(sid) = parsed.get("session_id").and_then(Value::as_str) {
+                        if !sid.is_empty() {
+                            if let Ok(mut map) = req.state.claude_sessions.lock() {
+                                map.insert(req.thread_id.clone(), sid.to_string());
+                            }
+                        }
+                    }
+                    let reply = parsed
+                        .get("result")
+                        .and_then(Value::as_str)
+                        .unwrap_or(&raw)
+                        .trim()
+                        .to_string();
+                    ("completed", reply)
+                } else {
+                    ("completed", raw)
+                }
+            } else {
+                ("completed", raw)
+            }
         }
         Ok(Ok(out)) => {
             let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();

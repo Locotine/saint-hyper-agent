@@ -177,53 +177,60 @@ pub async fn handle(_state: Arc<AppState>, method: &str, payload: Value) -> Resu
             Ok(json!({ "entries": entries, "truncated": entries.len() >= limit }))
         }
         "projects.searchContent" => {
-            let cwd = req_str(&payload, "cwd")?;
+            let cwd = req_str(&payload, "cwd")?.to_string();
             let query = req_str(&payload, "query")?.to_lowercase();
             let limit = payload.get("limit").and_then(Value::as_u64).unwrap_or(100).min(1000) as usize;
-            let root = Path::new(cwd);
-            let mut matches = Vec::new();
-            for entry in WalkDir::new(root)
-                .max_depth(8)
-                .into_iter()
-                .filter_entry(|e| {
-                    e.depth() == 0
-                        || !e.file_type().is_dir()
-                        || !is_ignored_dir(&e.file_name().to_string_lossy())
-                })
-                .flatten()
-            {
-                if !entry.file_type().is_file() {
-                    continue;
-                }
-                if entry.metadata().map(|m| m.len()).unwrap_or(0) > 1_048_576 {
-                    continue;
-                }
-                let Ok(content) = std::fs::read_to_string(entry.path()) else {
-                    continue;
-                };
-                let rel = entry
-                    .path()
-                    .strip_prefix(root)
-                    .unwrap_or(entry.path())
-                    .to_string_lossy()
-                    .replace('\\', "/");
-                for (idx, line) in content.lines().enumerate() {
-                    if line.to_lowercase().contains(&query) {
-                        matches.push(json!({
-                            "path": rel,
-                            "line": idx + 1,
-                            "text": line.chars().take(300).collect::<String>(),
-                        }));
-                        if matches.len() >= limit {
+            let (matches, truncated) = tokio::task::spawn_blocking(move || {
+                use std::io::{BufRead, BufReader};
+                let root = Path::new(&cwd);
+                let mut matches = Vec::new();
+                for entry in WalkDir::new(root)
+                    .max_depth(8)
+                    .into_iter()
+                    .filter_entry(|e| {
+                        e.depth() == 0
+                            || !e.file_type().is_dir()
+                            || !is_ignored_dir(&e.file_name().to_string_lossy())
+                    })
+                    .flatten()
+                {
+                    if !entry.file_type().is_file() {
+                        continue;
+                    }
+                    if entry.metadata().map(|m| m.len()).unwrap_or(0) > 1_048_576 {
+                        continue;
+                    }
+                    let Ok(file) = std::fs::File::open(entry.path()) else {
+                        continue;
+                    };
+                    let rel = entry
+                        .path()
+                        .strip_prefix(root)
+                        .unwrap_or(entry.path())
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    for (idx, line_res) in BufReader::new(file).lines().enumerate() {
+                        let Ok(line) = line_res else {
                             break;
+                        };
+                        if line.to_lowercase().contains(&query) {
+                            matches.push(json!({
+                                "path": rel,
+                                "line": idx + 1,
+                                "text": line.chars().take(300).collect::<String>(),
+                            }));
+                            if matches.len() >= limit {
+                                return (matches, true);
+                            }
                         }
                     }
                 }
-                if matches.len() >= limit {
-                    break;
-                }
-            }
-            Ok(json!({ "matches": matches, "truncated": matches.len() >= limit }))
+                let truncated = matches.len() >= limit;
+                (matches, truncated)
+            })
+            .await
+            .unwrap_or_default();
+            Ok(json!({ "matches": matches, "truncated": truncated }))
         }
         "projects.readFile" => {
             let cwd = req_str(&payload, "cwd")?;
@@ -417,48 +424,63 @@ pub async fn handle(_state: Arc<AppState>, method: &str, payload: Value) -> Resu
 
         // --- Git ---
         "git.status" => {
-            let cwd = Path::new(req_str(&payload, "cwd")?);
-            if !saint_git::git_is_repo(cwd) {
-                return Ok(json!({
-                    "isRepo": false,
+            let cwd = req_str(&payload, "cwd")?.to_string();
+            let result = tokio::task::spawn_blocking(move || {
+                let cwd_path = Path::new(&cwd);
+                let Ok(st) = saint_git::git_status(cwd_path) else {
+                    return json!({
+                        "isRepo": false,
+                        "hasOriginRemote": false,
+                        "isDefaultBranch": false,
+                        "branch": Value::Null,
+                        "hasWorkingTreeChanges": false,
+                        "workingTree": { "files": [], "insertions": 0, "deletions": 0 },
+                        "hasUpstream": false,
+                        "aheadCount": 0,
+                        "behindCount": 0,
+                    });
+                };
+                let stats = if st.entries.is_empty() {
+                    saint_git::GitDiffStats {
+                        files_changed: 0,
+                        insertions: 0,
+                        deletions: 0,
+                    }
+                } else {
+                    saint_git::git_working_tree_diff_stats(cwd_path).unwrap_or(
+                        saint_git::GitDiffStats {
+                            files_changed: 0,
+                            insertions: 0,
+                            deletions: 0,
+                        },
+                    )
+                };
+                let files: Vec<Value> = st
+                    .entries
+                    .iter()
+                    .map(|e| json!({ "path": e.path, "status": e.status, "insertions": 0, "deletions": 0 }))
+                    .collect();
+                let has_changes = !files.is_empty();
+                json!({
+                    "isRepo": true,
                     "hasOriginRemote": false,
-                    "isDefaultBranch": false,
-                    "branch": Value::Null,
-                    "hasWorkingTreeChanges": false,
-                    "workingTree": { "files": [], "insertions": 0, "deletions": 0 },
-                    "hasUpstream": false,
-                    "aheadCount": 0,
-                    "behindCount": 0,
-                }));
-            }
-            let st = saint_git::git_status(cwd).map_err(|e| RpcError::new(e.to_string()))?;
-            let stats = saint_git::git_working_tree_diff_stats(cwd).unwrap_or(saint_git::GitDiffStats {
-                files_changed: 0,
-                insertions: 0,
-                deletions: 0,
-            });
-            let files: Vec<Value> = st
-                .entries
-                .iter()
-                .map(|e| json!({ "path": e.path, "status": e.status, "insertions": 0, "deletions": 0 }))
-                .collect();
-            let has_changes = !files.is_empty();
-            Ok(json!({
-                "isRepo": true,
-                "hasOriginRemote": false,
-                "isDefaultBranch": matches!(st.branch.as_deref(), Some("main" | "master")),
-                "branch": st.branch,
-                "hasWorkingTreeChanges": has_changes,
-                "workingTree": {
-                    "files": files,
-                    "insertions": stats.insertions,
-                    "deletions": stats.deletions,
-                },
-                "hasUpstream": st.upstream.is_some(),
-                "aheadCount": st.ahead,
-                "behindCount": st.behind,
-                "pr": Value::Null,
-            }))
+                    "isDefaultBranch": matches!(st.branch.as_deref(), Some("main" | "master")),
+                    "branch": st.branch,
+                    "hasWorkingTreeChanges": has_changes,
+                    "workingTree": {
+                        "files": files,
+                        "insertions": stats.insertions,
+                        "deletions": stats.deletions,
+                    },
+                    "hasUpstream": st.upstream.is_some(),
+                    "aheadCount": st.ahead,
+                    "behindCount": st.behind,
+                    "pr": Value::Null,
+                })
+            })
+            .await
+            .map_err(|e| RpcError::new(e.to_string()))?;
+            Ok(result)
         }
         "git.listBranches" => {
             let cwd = Path::new(req_str(&payload, "cwd")?);

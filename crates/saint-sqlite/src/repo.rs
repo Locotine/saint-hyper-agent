@@ -476,6 +476,57 @@ impl SqliteStore {
         Ok(rows)
     }
 
+    pub fn get_thread_json(&self, thread_id: &str) -> Result<Option<Value>, SqliteStoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT thread_id, project_id, title, branch, worktree_path, latest_turn_id, created_at, updated_at, runtime_mode, interaction_mode, model_selection_json, env_mode, archived_at, is_pinned, parent_thread_id, goal
+             FROM projection_threads WHERE thread_id = ?1 AND deleted_at IS NULL LIMIT 1",
+        )?;
+        let mut rows = stmt.query_map([thread_id], |r| {
+            let model_selection: Value = r
+                .get::<_, Option<String>>(10)?
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_else(|| {
+                    json!({ "provider": "codex", "model": "gpt-5.4", "options": { "reasoningEffort": "medium" } })
+                });
+            let mut obj = json!({
+                "id": r.get::<_, String>(0)?,
+                "projectId": r.get::<_, String>(1)?,
+                "title": r.get::<_, String>(2)?,
+                "branch": r.get::<_, Option<String>>(3)?,
+                "worktreePath": r.get::<_, Option<String>>(4)?,
+                "latestTurn": Value::Null,
+                "createdAt": r.get::<_, String>(6)?,
+                "updatedAt": r.get::<_, String>(7)?,
+                "runtimeMode": r.get::<_, String>(8)?,
+                "interactionMode": r.get::<_, String>(9)?,
+                "modelSelection": model_selection,
+                "envMode": r.get::<_, String>(11)?,
+                "archivedAt": r.get::<_, Option<String>>(12)?,
+                "isPinned": r.get::<_, i64>(13)? != 0,
+                "parentThreadId": r.get::<_, Option<String>>(14)?,
+                "handoff": Value::Null,
+                "messages": [],
+                "activities": [],
+                "proposedPlans": [],
+                "checkpoints": [],
+                "session": Value::Null,
+                "pendingApprovalCount": 0,
+                "pendingUserInputCount": 0,
+                "hasActionableProposedPlan": false,
+            });
+            if let Some(goal) = r.get::<_, Option<String>>(15)? {
+                if !goal.trim().is_empty() {
+                    obj["goal"] = Value::String(goal);
+                }
+            }
+            Ok(obj)
+        })?;
+        match rows.next() {
+            Some(row) => Ok(Some(row?)),
+            None => Ok(None),
+        }
+    }
+
     pub fn insert_thread_message(
         &self,
         thread_id: &str,

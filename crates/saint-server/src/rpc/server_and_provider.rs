@@ -16,22 +16,31 @@ use crate::{
 };
 
 pub fn load_settings(state: &AppState) -> Value {
-    if let Ok(raw) = std::fs::read_to_string(&state.config.settings_path) {
-        if let Ok(val) = serde_json::from_str::<Value>(&raw) {
-            return val;
+    if let Ok(guard) = state.settings_cache.read() {
+        if let Some(cached) = guard.as_ref() {
+            return cached.clone();
         }
     }
-    json!({
-        "backgroundCompactionEnabled": true,
-        "enableAssistantStreaming": true,
-        "enableProviderUpdateChecks": false,
-        "keepAwakeMode": "off",
-        "lowerProviderProcessPriority": false,
-        "defaultThreadEnvMode": "local",
-        "githubInboxIncludeUpstreams": false,
-        "sidechatExpiry": "24h",
-        "providers": default_providers_settings_json(),
-    })
+    let loaded = std::fs::read_to_string(&state.config.settings_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .unwrap_or_else(|| {
+            json!({
+                "backgroundCompactionEnabled": true,
+                "enableAssistantStreaming": true,
+                "enableProviderUpdateChecks": false,
+                "keepAwakeMode": "off",
+                "lowerProviderProcessPriority": false,
+                "defaultThreadEnvMode": "local",
+                "githubInboxIncludeUpstreams": false,
+                "sidechatExpiry": "24h",
+                "providers": default_providers_settings_json(),
+            })
+        });
+    if let Ok(mut guard) = state.settings_cache.write() {
+        *guard = Some(loaded.clone());
+    }
+    loaded
 }
 
 pub fn save_settings(state: &AppState, settings: &Value) -> Result<(), RpcError> {
@@ -39,7 +48,38 @@ pub fn save_settings(state: &AppState, settings: &Value) -> Result<(), RpcError>
         let _ = std::fs::create_dir_all(parent);
     }
     let body = serde_json::to_string_pretty(settings).map_err(|e| RpcError::new(e.to_string()))?;
-    std::fs::write(&state.config.settings_path, body).map_err(|e| RpcError::new(e.to_string()))
+    std::fs::write(&state.config.settings_path, body).map_err(|e| RpcError::new(e.to_string()))?;
+    if let Ok(mut guard) = state.settings_cache.write() {
+        *guard = Some(settings.clone());
+    }
+    if let Ok(mut guard) = state.provider_statuses_cache.write() {
+        *guard = None;
+    }
+    Ok(())
+}
+
+fn cached_provider_statuses(state: &AppState, force_refresh: bool) -> Value {
+    const TTL: std::time::Duration = std::time::Duration::from_secs(60);
+    if !force_refresh {
+        if let Ok(guard) = state.provider_statuses_cache.read() {
+            if let Some((at, ref val)) = *guard {
+                if at.elapsed() < TTL {
+                    return val.clone();
+                }
+            }
+        }
+    }
+    let settings = load_settings(state);
+    let now = Utc::now().to_rfc3339();
+    let providers = serde_json::to_value(all_provider_statuses(
+        settings.get("providers").and_then(Value::as_object),
+        &now,
+    ))
+    .unwrap_or_else(|_| Value::Array(Vec::new()));
+    if let Ok(mut guard) = state.provider_statuses_cache.write() {
+        *guard = Some((std::time::Instant::now(), providers.clone()));
+    }
+    providers
 }
 
 fn load_keybindings(state: &AppState) -> Value {
@@ -172,9 +212,7 @@ pub async fn handle(
             "issues": [],
         }))),
         "server.refreshProviders" => {
-            let settings = load_settings(&state);
-            let now = Utc::now().to_rfc3339();
-            let providers = all_provider_statuses(settings.get("providers").and_then(Value::as_object), &now);
+            let providers = cached_provider_statuses(&state, true);
             RpcOutcome::Unary(Ok(json!({ "providers": providers })))
         }
         "server.updateProvider" => {
@@ -189,8 +227,7 @@ pub async fn handle(
                 }
             }
             let _ = save_settings(&state, &settings);
-            let now = Utc::now().to_rfc3339();
-            let providers = all_provider_statuses(settings.get("providers").and_then(Value::as_object), &now);
+            let providers = cached_provider_statuses(&state, true);
             RpcOutcome::Unary(Ok(json!({ "providers": providers })))
         }
         "server.upsertKeybinding" | "server.editKeybindings" => {
@@ -243,17 +280,13 @@ pub async fn handle(
         // --- Provider RPCs ---
         "provider.listModels" => {
             let requested = payload.get("provider").and_then(Value::as_str).unwrap_or("");
-            let settings = load_settings(&state);
-            let now = Utc::now().to_rfc3339();
-            let statuses = all_provider_statuses(settings.get("providers").and_then(Value::as_object), &now);
-            let found = statuses.into_iter().find(|s| {
-                serde_json::to_value(s.provider)
-                    .ok()
-                    .and_then(|v| v.as_str().map(|k| k == requested))
-                    .unwrap_or(false)
-            });
+            let force = payload.get("refresh").and_then(Value::as_bool).unwrap_or(false);
+            let statuses = cached_provider_statuses(&state, force);
+            let found = statuses
+                .as_array()
+                .and_then(|arr| arr.iter().find(|s| s["provider"].as_str() == Some(requested)));
             match found {
-                Some(st) => RpcOutcome::Unary(Ok(json!({ "models": st.models }))),
+                Some(st) => RpcOutcome::Unary(Ok(json!({ "models": st["models"] }))),
                 None => RpcOutcome::Unary(Err(RpcError::new(format!("Unknown provider: {requested}")))),
             }
         }
@@ -377,9 +410,8 @@ pub async fn handle(
 }
 
 pub fn build_config_payload(state: &AppState) -> Value {
-    let settings = load_settings(state);
-    let now = Utc::now().to_rfc3339();
-    let providers = all_provider_statuses(settings.get("providers").and_then(Value::as_object), &now);
+    let providers = cached_provider_statuses(state, false);
+    let editors = state.editors_cache.get_or_init(detect_editors);
     json!({
         "cwd": state.config.cwd.to_string_lossy(),
         "homeDir": state.config.home_dir.to_string_lossy(),
@@ -389,7 +421,7 @@ pub fn build_config_payload(state: &AppState) -> Value {
         "keybindings": load_keybindings(state),
         "issues": [],
         "providers": providers,
-        "availableEditors": detect_editors(),
+        "availableEditors": editors,
         "groupsWorkspaceRoot": state.config.groups_workspace_root.to_string_lossy(),
         "studioWorkspaceRoot": state.config.studio_workspace_root.to_string_lossy(),
     })

@@ -91,6 +91,12 @@ pub struct AppState {
     pub http_client: Client,
     pub orchestration: Arc<Mutex<OrchestrationSnapshot>>,
     pub providers: Arc<ProviderRegistry>,
+    pub event_seq: Arc<std::sync::atomic::AtomicI64>,
+    pub settings_cache: Arc<std::sync::RwLock<Option<serde_json::Value>>>,
+    pub provider_statuses_cache:
+        Arc<std::sync::RwLock<Option<(std::time::Instant, serde_json::Value)>>>,
+    pub editors_cache: Arc<std::sync::OnceLock<Vec<String>>>,
+    pub claude_sessions: Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
 }
 
 impl AppState {
@@ -133,6 +139,10 @@ impl AppState {
         } else {
             None
         };
+        let initial_event_seq = db
+            .as_ref()
+            .and_then(|d| d.lock().ok()?.orchestration_event_count().ok())
+            .unwrap_or(0);
         let http_client = Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .build()
@@ -149,6 +159,11 @@ impl AppState {
             http_client,
             orchestration: Arc::new(Mutex::new(initial_snapshot)),
             providers: Arc::new(ProviderRegistry::with_defaults()),
+            event_seq: Arc::new(std::sync::atomic::AtomicI64::new(initial_event_seq)),
+            settings_cache: Arc::new(std::sync::RwLock::new(None)),
+            provider_statuses_cache: Arc::new(std::sync::RwLock::new(None)),
+            editors_cache: Arc::new(std::sync::OnceLock::new()),
+            claude_sessions: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         }
     }
 }
@@ -302,7 +317,7 @@ async fn proxy_fallback(State(state): State<Arc<AppState>>, req: Request) -> Res
 
     let Some(upstream) = state.upstream_url.as_deref() else {
         if req.method() == axum::http::Method::GET || req.method() == axum::http::Method::HEAD {
-            return http_native::serve_static_or_spa(&state, req.uri().path()).await;
+            return http_native::serve_static_or_spa(&state, req.uri().path(), req.headers()).await;
         }
         return (
             StatusCode::NOT_FOUND,
