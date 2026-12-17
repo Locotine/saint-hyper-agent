@@ -74,7 +74,7 @@ pub fn resolve_contained_path(root: &Path, relative: &str) -> Result<PathBuf, &'
     }
 }
 
-fn attach_dev_cors_headers(resp: &mut Response, req_headers: &HeaderMap) {
+pub fn attach_dev_cors_headers(resp: &mut Response, req_headers: &HeaderMap) {
     let Some(origin) = req_headers.get(ORIGIN).and_then(|v| v.to_str().ok()) else {
         return;
     };
@@ -440,11 +440,15 @@ pub async fn serve_static_or_spa(
 
 /// Standalone non-relay probe response so the web client does not trigger 404 noise.
 /// Intentionally omits the `X-Saint-Lan-Relay: 1` header so the client knows no relay is active.
-pub async fn get_remote_ssh_state() -> impl IntoResponse {
-    (StatusCode::OK, Json(json!({ "hosts": [] })))
+pub async fn get_remote_ssh_state(headers: HeaderMap) -> Response {
+    let mut resp = (StatusCode::OK, Json(json!({ "hosts": [] }))).into_response();
+    attach_dev_cors_headers(&mut resp, &headers);
+    resp
 }
 
 /// Standalone non-relay session probe response.
-pub async fn get_lan_relay_session() -> impl IntoResponse {
-    (StatusCode::OK, Json(json!({ "authenticated": false })))
+pub async fn get_lan_relay_session(headers: HeaderMap) -> Response {
+    let mut resp = (StatusCode::OK, Json(json!({ "authenticated": false }))).into_response();
+    attach_dev_cors_headers(&mut resp, &headers);
+    resp
 }

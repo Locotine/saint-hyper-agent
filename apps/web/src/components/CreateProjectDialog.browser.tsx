@@ -284,7 +284,7 @@ describe("CreateProjectDialog host", () => {
     await expect.element(page.getByText("Space", { exact: true })).toBeInTheDocument();
   });
 
-  it("creates the project on the chosen host, with no Space and no GitHub", async () => {
+  it("creates the project on the chosen host, with no Space and GitHub enabled", async () => {
     sshState.current = CONNECTED_HOST_STATE;
     const onSubmit = await renderDialog();
 
@@ -294,7 +294,7 @@ describe("CreateProjectDialog host", () => {
     expect(document.body.textContent).not.toContain("Space");
     expect(
       (page.getByRole("radio", { name: "GitHub" }).element() as HTMLButtonElement).disabled,
-    ).toBe(true);
+    ).toBe(false);
 
     await page.getByLabelText("Project folder path").fill("/home/dev/app");
     await page.getByRole("button", { name: "Create project" }).click();

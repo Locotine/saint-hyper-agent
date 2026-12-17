@@ -162,6 +162,13 @@ pub fn is_trusted_origin(origin: &str, headers: &HeaderMap, config: &ServerConfi
             }
         }
     }
+    if let Ok(dev_url) = std::env::var("VITE_DEV_SERVER_URL") {
+        if let Ok(parsed) = reqwest::Url::parse(dev_url.trim()) {
+            if parsed.origin().ascii_serialization() == trimmed {
+                return true;
+            }
+        }
+    }
     let host_hdr = headers
         .get("host")
         .and_then(|v| v.to_str().ok())
@@ -307,7 +314,7 @@ pub async fn get_session(
     headers: HeaderMap,
 ) -> Response {
     let descriptor = auth_descriptor(&state.config);
-    if let Some(sess) = authenticate_headers(&state, &headers) {
+    let mut resp = if let Some(sess) = authenticate_headers(&state, &headers) {
         Json(json!({
             "authenticated": true,
             "auth": descriptor,
@@ -321,7 +328,9 @@ pub async fn get_session(
             "auth": descriptor,
         }))
         .into_response()
-    }
+    };
+    crate::http_native::attach_dev_cors_headers(&mut resp, &headers);
+    resp
 }
 
 #[derive(Deserialize)]
