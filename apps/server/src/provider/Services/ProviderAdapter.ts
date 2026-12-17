@@ -78,6 +78,8 @@ export interface ProviderSteerSubagentPayload {
 }
 /** Local preparation controls; never serialized into provider input or persisted history. */
 export interface ProviderTurnDispatchOptions {
+  /** Only an ordinary chat send that passed the cache review gate. */
+  readonly usePreparedClaudeCompaction?: true;
   readonly claudeCompactionCancellation?: Deferred.Deferred<void>;
   /** Guard native steering so it fails closed unless this exact turn is still active. */
   readonly expectedTurnId?: TurnId;
@@ -144,9 +146,13 @@ export interface ProviderContinuationLaunchRequirements {
   readonly expectedCodexContinuationGeneration?: string;
 }
 
+export type ProviderCompactionOptions = Pick<ProviderSession, "backgroundCompactionEnabled">;
+
 export type ProviderAdapterSessionStartInput = ProviderSessionStartInput &
+  ProviderCompactionOptions &
   ProviderContinuationLaunchRequirements;
 export type ProviderAdapterForkThreadInput = ProviderForkThreadInput &
+  ProviderCompactionOptions &
   ProviderContinuationLaunchRequirements;
 
 export interface ProviderAdapterShape<TError> {
@@ -172,6 +178,15 @@ export interface ProviderAdapterShape<TError> {
     input: ProviderSessionStartInput,
     session: ProviderSession,
   ) => boolean;
+
+  /** Claim a verified idle copy before rotating the generation. Never sends the user's prompt. */
+  readonly prepareClaudeCompactionSwap?: (
+    input: ProviderSendTurnInput,
+    expectedGeneration: string,
+  ) => Effect.Effect<
+    ((generation: string) => Effect.Effect<ProviderSession, TError>) | undefined,
+    TError
+  >;
 
   /**
    * Send a turn to an active provider session.

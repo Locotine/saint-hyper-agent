@@ -555,6 +555,9 @@ function SettingsRouteView() {
       : []),
     ...(settings.followUpBehavior !== defaults.followUpBehavior ? ["Follow-up behavior"] : []),
     ...(settings.sidechatExpiry !== defaults.sidechatExpiry ? ["Side chat expiry"] : []),
+    ...(settings.backgroundCompactionEnabled !== defaults.backgroundCompactionEnabled
+      ? ["Background compaction"]
+      : []),
     ...(settings.voiceEnterBehavior !== defaults.voiceEnterBehavior
       ? ["Enter while dictating"]
       : []),
@@ -1621,6 +1624,15 @@ function SettingsRouteView() {
             />
           }
         />
+
+        {renderBooleanSettingRow({
+          settingKey: "backgroundCompactionEnabled",
+          title: "Background compaction",
+          description:
+            "Let Codex and Claude Code prepare a summary while they work to reduce pauses in long chats. Applies on the next turn when supported. May use extra tokens.",
+          resetLabel: "background compaction",
+          ariaLabel: "Background compaction",
+        })}
 
         {renderBooleanSettingRow({
           settingKey: "enableAssistantStreaming",

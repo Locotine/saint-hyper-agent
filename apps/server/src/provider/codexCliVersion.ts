@@ -14,6 +14,7 @@ export const CODEX_CLI_UNPARSEABLE_VERSION_MESSAGE = `Codex CLI version check su
 export const MINIMUM_CODEX_AUTO_REVIEW_CLI_VERSION = "0.124.0";
 // `excludeTurns` for thread/resume and thread/fork shipped in rust-v0.125.0.
 export const MINIMUM_CODEX_EXCLUDE_TURNS_CLI_VERSION = "0.125.0";
+export const MINIMUM_CODEX_ASYNC_COMPACTION_CLI_VERSION = "0.169.0";
 
 function parseSemver(version: string): ParsedCliVersion | null {
   const normalized = normalizeCliVersion(version);

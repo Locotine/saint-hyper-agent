@@ -86,6 +86,7 @@ import {
   buildCodexAppServerArgs,
   buildCodexProcessLaunchContext,
   buildCodexProcessEnv,
+  codexBackgroundCompactionArgs,
   CodexPreparedHomeFileSnapshotError,
   prepareCodexAuthTracking,
   readCodexAuthFingerprintAsync,
@@ -93,7 +94,10 @@ import {
   type CodexProcessEnvInput,
   type PreparedCodexAuthTracking,
 } from "./codexProcessEnv.ts";
-import type { ProviderAdapterForkThreadInput } from "./provider/Services/ProviderAdapter.ts";
+import type {
+  ProviderAdapterForkThreadInput,
+  ProviderCompactionOptions,
+} from "./provider/Services/ProviderAdapter.ts";
 import { withoutProviderCredentialEnvironment } from "./providerChildEnvironment.ts";
 import { resolveCodexServiceTier } from "./codexServiceTier.ts";
 import { classifyTerminalTurnApplicability } from "./provider/terminalTurnApplicability.ts";
@@ -396,7 +400,7 @@ export interface CodexAppServerSteerSubagentResult {
 
 type CodexAppServerReviewTarget = ProviderStartReviewInput["target"];
 
-export interface CodexAppServerStartSessionInput {
+export interface CodexAppServerStartSessionInput extends ProviderCompactionOptions {
   readonly autoApproveSaintTools?: boolean;
   readonly threadId: ThreadId;
   readonly provider?: "codex";
@@ -915,6 +919,7 @@ export function resolveCodexModelForAccount(
 }
 
 function spawnCodexAppServer(input: {
+  readonly compactionArgs?: readonly string[];
   readonly lowerPriority: boolean;
   readonly binaryPath: string;
   readonly cwd: string;
@@ -928,7 +933,12 @@ function spawnCodexAppServer(input: {
   }
   return spawnProcess(
     input.binaryPath,
-    [...buildCodexAppServerArgs(sourceHomePath), "--config", "thread_unload_delay_secs=0"],
+    [
+      ...buildCodexAppServerArgs(sourceHomePath),
+      ...(input.compactionArgs ?? []),
+      "--config",
+      "thread_unload_delay_secs=0",
+    ],
     {
       lowerPriority: input.lowerPriority,
       requireExecutable: true,
@@ -1475,6 +1485,7 @@ export class CodexAppServerManager extends EventEmitter<CodexAppServerManagerEve
 
       const session: ProviderSession = {
         provider: "codex",
+        ...(input.backgroundCompactionEnabled ? { backgroundCompactionEnabled: true } : {}),
         ...(input.providerInstanceId ? { providerInstanceId: input.providerInstanceId } : {}),
         status: "connecting",
         runtimeMode: input.runtimeMode,
@@ -1504,7 +1515,7 @@ export class CodexAppServerManager extends EventEmitter<CodexAppServerManagerEve
       const codexShadowHomePath = codexOptions.shadowHomePath;
       const codexAccountId = codexOptions.accountId;
       const codexEnvironment = codexOptions.environment;
-      await this.assertSupportedCodexCliVersion({
+      const cliVersion = await this.assertSupportedCodexCliVersion({
         binaryPath: codexBinaryPath,
         cwd: resolvedCwd,
         ...(minimumVersion
@@ -1534,6 +1545,12 @@ export class CodexAppServerManager extends EventEmitter<CodexAppServerManagerEve
       );
       const launchAuthFingerprint = processLaunch.authFingerprint;
       const child = this.spawnAppServer({
+        compactionArgs: input.backgroundCompactionEnabled
+          ? codexBackgroundCompactionArgs(
+              cliVersion,
+              processLaunch.authTracking.sourceConfigSnapshot,
+            )
+          : [],
         lowerPriority: (await this.runPromise(providerProcessPriorityEnabled)) as boolean,
         binaryPath: codexBinaryPath,
         cwd: resolvedCwd,
@@ -2588,6 +2605,7 @@ export class CodexAppServerManager extends EventEmitter<CodexAppServerManagerEve
       const resolvedCwd = input.cwd ?? ensureIsolatedScratchWorkspace(threadId);
       const session: ProviderSession = {
         provider: "codex",
+        ...(input.backgroundCompactionEnabled ? { backgroundCompactionEnabled: true } : {}),
         ...(input.providerInstanceId
           ? { providerInstanceId: input.providerInstanceId }
           : input.modelSelection?.provider === "codex" && input.modelSelection.instanceId
@@ -2618,7 +2636,7 @@ export class CodexAppServerManager extends EventEmitter<CodexAppServerManagerEve
         runtimeMode: input.runtimeMode,
         threadOpenMethod: "thread/fork",
       });
-      await this.assertSupportedCodexCliVersion({
+      const cliVersion = await this.assertSupportedCodexCliVersion({
         binaryPath: codexBinaryPath,
         cwd: resolvedCwd,
         ...(minimumVersion
@@ -2649,6 +2667,12 @@ export class CodexAppServerManager extends EventEmitter<CodexAppServerManagerEve
       const lowerPriority = (await this.runPromise(providerProcessPriorityEnabled)) as boolean;
       signal?.throwIfAborted();
       const child = this.spawnAppServer({
+        compactionArgs: input.backgroundCompactionEnabled
+          ? codexBackgroundCompactionArgs(
+              cliVersion,
+              processLaunch.authTracking.sourceConfigSnapshot,
+            )
+          : [],
         lowerPriority,
         binaryPath: codexBinaryPath,
         cwd: resolvedCwd,
@@ -5364,8 +5388,8 @@ export class CodexAppServerManager extends EventEmitter<CodexAppServerManagerEve
     readonly minimumVersion?: string;
     readonly minimumVersionRequirement?: string;
     readonly expectedSharedContinuationGeneration?: string;
-  }): Promise<void> {
-    await assertSupportedCodexCliVersion(input);
+  }): Promise<string | undefined> {
+    return assertSupportedCodexCliVersion(input);
   }
 
   private updateSession(context: CodexSessionContext, updates: Partial<ProviderSession>): void {
@@ -5981,7 +6005,10 @@ async function runCodexCliVersionGate(input: {
   readonly minimumVersion?: string;
   readonly minimumVersionRequirement?: string;
   readonly expectedSharedContinuationGeneration?: string;
-}): Promise<CodexCliBinaryFingerprint | null> {
+}): Promise<{
+  readonly version: string;
+  readonly fingerprint: CodexCliBinaryFingerprint | null;
+}> {
   const codexOptions = normalizeCodexDiscoveryOptions({
     ...(input.homePath ? { homePath: input.homePath } : {}),
     ...(input.shadowHomePath ? { shadowHomePath: input.shadowHomePath } : {}),
@@ -6040,11 +6067,14 @@ async function runCodexCliVersionGate(input: {
     throw new Error(formatCodexCliUpgradeMessage(parsedVersion, minimumVersion));
   }
 
-  return resolvedPath && identity ? { path: resolvedPath, identity } : null;
+  return {
+    version: parsedVersion,
+    fingerprint: resolvedPath && identity ? { path: resolvedPath, identity } : null,
+  };
 }
 
 interface CodexCliVersionGateEntry {
-  promise: Promise<void>;
+  promise: Promise<string | undefined>;
   /** 0 until the probe resolves successfully; failed verdicts are never reused. */
   expiresAt: number;
   /**
@@ -6113,7 +6143,7 @@ async function assertSupportedCodexCliVersion(input: {
   readonly minimumVersion?: string;
   readonly minimumVersionRequirement?: string;
   readonly expectedSharedContinuationGeneration?: string;
-}): Promise<void> {
+}): Promise<string | undefined> {
   // Prefer an explicit cwd check before spawning. A missing working directory
   // produces ENOENT that is otherwise misreported as a missing Codex binary. This
   // is per-call state, so it must run even when the version verdict is cached.
@@ -6134,12 +6164,10 @@ async function assertSupportedCodexCliVersion(input: {
     // expiresAt === 0 means the probe is still in flight: concurrent session
     // starts share it instead of each spawning their own Codex process.
     if (existing.expiresAt === 0) {
-      await existing.promise;
-      return;
+      return existing.promise;
     }
     if (existing.expiresAt > now && !isCodexCliVersionGateStale(existing)) {
-      await existing.promise;
-      return;
+      return existing.promise;
     }
     codexCliVersionGates.delete(key);
   }
@@ -6151,14 +6179,15 @@ async function assertSupportedCodexCliVersion(input: {
   }
 
   const entry: CodexCliVersionGateEntry = {
-    promise: Promise.resolve(),
+    promise: Promise.resolve(undefined),
     expiresAt: 0,
     fingerprint: null,
   };
   entry.promise = runCodexCliVersionGate(input).then(
-    (fingerprint) => {
+    ({ version, fingerprint }) => {
       entry.fingerprint = fingerprint;
       entry.expiresAt = Date.now() + CODEX_VERSION_CHECK_CACHE_TTL_MS;
+      return version;
     },
     (error: unknown) => {
       // Never cache a failure: the user may install or upgrade Codex at any time.
@@ -6169,7 +6198,7 @@ async function assertSupportedCodexCliVersion(input: {
     },
   );
   codexCliVersionGates.set(key, entry);
-  await entry.promise;
+  return entry.promise;
 }
 
 export const __codexCliVersionGateTesting = {
