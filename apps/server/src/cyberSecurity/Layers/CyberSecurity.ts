@@ -14,6 +14,7 @@ import type {
   FlowRunId,
   ProjectId,
 } from "@saint/contracts";
+import { validateModelSelectionEffort } from "@saint/shared/model";
 import { Effect, Layer, Option } from "effect";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 
@@ -580,6 +581,15 @@ const make = Effect.gen(function* () {
       // record the scan and pass.
       let flowId: string | null = null;
       if (matched.length > 0) {
+        const effortCheck = validateModelSelectionEffort({
+          selection: input.modelSelection,
+          contextLabel: "Cyber Security assessment",
+        });
+        if (!effortCheck.ok) {
+          return yield* new CyberSecurityError({
+            message: effortCheck.message ?? "Select a model and reasoning effort before running.",
+          });
+        }
         const spec = buildAssessmentFlow({
           name: "Cyber Security assessment",
           inventory,

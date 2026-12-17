@@ -5,6 +5,7 @@
 // Exports: GroupSettingsDialog
 
 import type { ModelSelection, ProjectAgentOverview, ProjectId } from "@saint/contracts";
+import { validateModelSelectionEffort } from "@saint/shared/model";
 import { useEffect, useRef, useState, type ComponentType } from "react";
 
 import { createCentralIconComponent } from "~/lib/central-icons";
@@ -467,13 +468,40 @@ export function GroupSettingsDialog(props: {
               <p className="me-auto self-center text-ui text-destructive" role="alert">
                 {saveError}
               </p>
+            ) : draft !== null ? (
+              (() => {
+                const coordCheck = validateModelSelectionEffort({
+                  selection: draft.coordinatorModelSelection,
+                  contextLabel: "Coordinator",
+                });
+                const workerCheck = validateModelSelectionEffort({
+                  selection: draft.workerModelSelection,
+                  contextLabel: "Thread default",
+                });
+                const hint = !coordCheck.ok
+                  ? coordCheck.message
+                  : !workerCheck.ok
+                    ? workerCheck.message
+                    : null;
+                return hint ? (
+                  <p className="me-auto self-center text-ui-xs text-amber-600 dark:text-amber-400">
+                    {hint}
+                  </p>
+                ) : null;
+              })()
             ) : null}
             <Button type="button" variant="ghost" disabled={saving} onClick={() => requestClose()}>
               Cancel
             </Button>
             <Button
               type="button"
-              disabled={saving || draft === null || (props.mode === "edit" && !dirty)}
+              disabled={
+                saving ||
+                draft === null ||
+                (props.mode === "edit" && !dirty) ||
+                !validateModelSelectionEffort({ selection: draft.coordinatorModelSelection }).ok ||
+                !validateModelSelectionEffort({ selection: draft.workerModelSelection }).ok
+              }
               onClick={() => void handleSave()}
             >
               {props.mode === "onboarding" ? "Create hub" : "Save"}

@@ -104,6 +104,7 @@ describe("agent gateway target resolver", () => {
           target: {
             provider: "claudeAgent",
             model: DEFAULT_MODEL_BY_PROVIDER.claudeAgent,
+            options: { effort: "medium" },
             supportsAutoMode: true,
           },
           discovery: {
@@ -825,6 +826,7 @@ describe("agent gateway target resolver", () => {
       const defaultTarget = {
         provider: "codex" as const,
         model: DEFAULT_MODEL_BY_PROVIDER.codex,
+        options: { reasoningEffort: "medium" as const },
       };
       assert.deepEqual(
         yield* resolveAgentGatewayTarget({

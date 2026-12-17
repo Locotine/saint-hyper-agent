@@ -27,6 +27,7 @@ import {
   completionPolicyFromStopWhen,
   stopWhenFromCompletionPolicy,
 } from "@saint/shared/automationCompletionPolicy";
+import { validateModelSelectionEffort } from "@saint/shared/model";
 import {
   automationContinuationThreadId,
   automationRequiresTargetThread,
@@ -749,6 +750,12 @@ export function automationFormSubmitBlockReason(
   if (!form.projectId) return "Pick a project";
   if (automationRequiresTargetThread(form.mode) && !form.targetThreadId) {
     return "Pick a target thread";
+  }
+  if (!automationRequiresTargetThread(form.mode)) {
+    const effortCheck = validateModelSelectionEffort({ selection: form.modelSelection });
+    if (!effortCheck.ok) {
+      return effortCheck.message ?? "Select a model and reasoning effort";
+    }
   }
   const fastIntervalMessage = automationFastIntervalLimitMessage(form);
   if (fastIntervalMessage) return fastIntervalMessage;

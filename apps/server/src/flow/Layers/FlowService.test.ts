@@ -354,13 +354,33 @@ edges: [{ from: coder, to: docs }]
       yield* flows.start({
         projectId: ProjectId.makeUnsafe("project-1"),
         spec,
-        modelSelection: { provider: "claudeAgent", model: "claude-sonnet-5" },
+        modelSelection: {
+          provider: "claudeAgent",
+          model: "claude-sonnet-5",
+          options: { effort: "medium" },
+        },
         runtimeMode: "auto",
         startedBy: "user",
       });
       const create = dispatched.find((command) => command.type === "thread.create");
       assert.deepInclude(create?.modelSelection ?? {}, { supportsAutoMode: true });
       yield* flows.killAll("user");
+    }),
+  );
+
+  it.effect("rejects starting a flow without effort when the model supports effort", () =>
+    Effect.gen(function* () {
+      const flows = yield* FlowService;
+      const error = yield* flows
+        .start({
+          projectId: ProjectId.makeUnsafe("project-1"),
+          spec,
+          modelSelection: { provider: "codex", model: "gpt-5.4" },
+          runtimeMode: "auto",
+          startedBy: "user",
+        })
+        .pipe(Effect.flip);
+      assert.match(error.message, /reasoning effort/i);
     }),
   );
 

@@ -1211,3 +1211,101 @@ export function modelSelectionsEqual(left: ModelSelection, right: ModelSelection
       (left.supportsAutoMode ?? null) === (right.supportsAutoMode ?? null))
   );
 }
+
+export interface ModelSelectionEffortValidation {
+  readonly ok: boolean;
+  readonly reason: "missing-model" | "missing-effort" | null;
+  readonly optionKey: string | null;
+  readonly requiresEffort: boolean;
+  readonly message: string | null;
+}
+
+/** Primary option key that stores effort/thinking/variant for a provider. */
+export function getPrimaryEffortOptionKey(provider: ProviderKind): string {
+  return reasoningDescriptorId(provider);
+}
+
+/** Returns the explicitly configured effort/thinking/variant string on a selection, or null. */
+export function getModelSelectionEffortValue(
+  selection: ModelSelection | null | undefined,
+): string | null {
+  if (!selection) return null;
+  const primaryKey = getPrimaryEffortOptionKey(selection.provider);
+  const primary = trimOrNull(getModelSelectionStringOptionValue(selection, primaryKey));
+  if (primary !== null) return primary;
+  if (selection.provider === "devin") {
+    return trimOrNull(getModelSelectionStringOptionValue(selection, "modelVariant"));
+  }
+  return null;
+}
+
+/**
+ * Validates that a `ModelSelection` specifies both a non-empty model and, whenever
+ * the model exposes effort/thinking/variant options, an explicit effort choice
+ * (including `"auto"`). Models with no effort options pass without one.
+ */
+export function validateModelSelectionEffort(input: {
+  readonly selection: ModelSelection | null | undefined;
+  readonly capabilities?: ModelCapabilities | null | undefined;
+  readonly contextLabel?: string | undefined;
+}): ModelSelectionEffortValidation {
+  const { selection, contextLabel } = input;
+  const prefix = contextLabel ? `${contextLabel}: ` : "";
+  if (!selection || trimOrNull(selection.model) === null) {
+    return {
+      ok: false,
+      reason: "missing-model",
+      optionKey: selection ? getPrimaryEffortOptionKey(selection.provider) : null,
+      requiresEffort: false,
+      message: `${prefix}Select a model before continuing.`,
+    };
+  }
+  const caps = input.capabilities ?? getModelCapabilities(selection.provider, selection.model);
+  const primaryKey = getPrimaryEffortOptionKey(selection.provider);
+  // OpenCode uses `variant` rather than a reasoning-effort ladder; do not force it as effort.
+  if (selection.provider === "opencode") {
+    return {
+      ok: true,
+      reason: null,
+      optionKey: primaryKey,
+      requiresEffort: false,
+      message: null,
+    };
+  }
+  const descriptors = getProviderOptionDescriptors({
+    provider: selection.provider,
+    caps,
+  });
+  const primaryDescriptor = descriptors.find(
+    (descriptor) =>
+      descriptor.type === "select" && descriptor.options.length > 0 && descriptor.id === primaryKey,
+  );
+  if (!primaryDescriptor) {
+    return {
+      ok: true,
+      reason: null,
+      optionKey: primaryKey,
+      requiresEffort: false,
+      message: null,
+    };
+  }
+  const value =
+    trimOrNull(getModelSelectionStringOptionValue(selection, primaryDescriptor.id)) ??
+    getModelSelectionEffortValue(selection);
+  if (value === null) {
+    return {
+      ok: false,
+      reason: "missing-effort",
+      optionKey: primaryDescriptor.id,
+      requiresEffort: true,
+      message: `${prefix}Select a reasoning effort (${primaryDescriptor.id}) for ${selection.provider}/${selection.model}.`,
+    };
+  }
+  return {
+    ok: true,
+    reason: null,
+    optionKey: primaryDescriptor.id,
+    requiresEffort: true,
+    message: null,
+  };
+}

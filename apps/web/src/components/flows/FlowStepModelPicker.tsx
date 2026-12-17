@@ -13,6 +13,7 @@ import {
   resolveSelectableProviderInstanceId,
   useAppSettings,
 } from "~/appSettings";
+import { ModelEffortPicker } from "~/components/chat/ModelEffortPicker";
 import { ProviderModelPicker } from "~/components/chat/ProviderModelPicker";
 import { resolveRuntimeModelDescriptor } from "~/components/chat/runtimeModelCapabilities";
 import { useProviderModelCatalog } from "~/hooks/useProviderModelCatalog";
@@ -36,6 +37,7 @@ export function FlowStepModelPicker({
   onChange,
   compact = false,
   disabled = false,
+  hideReset = false,
   className,
 }: {
   /** Explicit per-step model override, or null when inheriting the flow/project default. */
@@ -45,6 +47,7 @@ export function FlowStepModelPicker({
   readonly onChange: (next: ModelSelection | null) => void;
   readonly compact?: boolean;
   readonly disabled?: boolean;
+  readonly hideReset?: boolean;
   readonly className?: string;
 }) {
   const { settings } = useAppSettings();
@@ -121,7 +124,13 @@ export function FlowStepModelPicker({
           );
         }}
       />
-      {selection !== null ? (
+      <ModelEffortPicker
+        selection={effectiveSelection}
+        projectCwd={projectCwd.length > 0 ? projectCwd : null}
+        disabled={disabled}
+        onChange={(next) => onChange(next)}
+      />
+      {hideReset ? null : selection !== null ? (
         <button
           type="button"
           disabled={disabled}

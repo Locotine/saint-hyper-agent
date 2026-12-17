@@ -35,6 +35,7 @@ import {
   automationRequiresTargetThread,
 } from "@saint/shared/automationMode";
 import { buildTemporaryWorktreeBranchName } from "@saint/shared/git";
+import { validateModelSelectionEffort } from "@saint/shared/model";
 import { providerStartOptionsFromServerSettings } from "@saint/shared/serverSettings";
 import { autoRuntimeModeSelectionIssue } from "@saint/shared/runtimeMode";
 import { Cause, Effect, Layer, Option, PubSub, Queue, Stream } from "effect";
@@ -1091,6 +1092,24 @@ export const AutomationServiceLive = Layer.effect(
           )
         : Effect.void;
 
+    const validateAutomationModelEffort = (
+      modelSelection: AutomationDefinition["modelSelection"],
+      mode: AutomationDefinition["mode"] | undefined,
+    ) => {
+      if (mode === "heartbeat") return Effect.void;
+      const check = validateModelSelectionEffort({
+        selection: modelSelection,
+        contextLabel: "Automation",
+      });
+      return check.ok
+        ? Effect.void
+        : Effect.fail(
+            new AutomationServiceError({
+              message: `${check.message} Edit this automation to choose a model and reasoning effort before saving or running it.`,
+            }),
+          );
+    };
+
     const validateRiskAcknowledgements = (input: {
       readonly runtimeMode: AutomationDefinition["runtimeMode"];
       readonly worktreeMode: AutomationDefinition["worktreeMode"];
@@ -1337,6 +1356,7 @@ export const AutomationServiceLive = Layer.effect(
         }
 
         yield* validateResolvedAutomationIdentity(definition.modelSelection);
+        yield* validateAutomationModelEffort(modelSelection, definition.mode);
 
         // Enforce the gate at dispatch, not just create/update, so an enabled automation that
         // reached a run unacknowledged (e.g. inserted via the API/DB without consent) cannot run
@@ -2953,6 +2973,7 @@ export const AutomationServiceLive = Layer.effect(
           return yield* Effect.fail(new AutomationServiceError({ message: proposalError }));
         }
         yield* validateResolvedAutomationIdentity(input.modelSelection);
+        yield* validateAutomationModelEffort(input.modelSelection, input.mode ?? "standalone");
         yield* requireProject(input.projectId);
         yield* validateSchedulePolicy({
           schedule: input.schedule,
@@ -3036,6 +3057,7 @@ export const AutomationServiceLive = Layer.effect(
       Effect.gen(function* () {
         if (definition.enabled) {
           yield* validateResolvedAutomationIdentity(definition.modelSelection);
+          yield* validateAutomationModelEffort(definition.modelSelection, definition.mode);
         }
         yield* requireProject(definition.projectId);
         yield* validateSchedulePolicy({
@@ -3449,6 +3471,7 @@ export const AutomationServiceLive = Layer.effect(
           );
         }
         yield* validateResolvedAutomationIdentity(definition.modelSelection);
+        yield* validateAutomationModelEffort(definition.modelSelection, definition.mode);
         if (!definition.enabled && definition.disabledReason === "failures") {
           return yield* Effect.fail(
             new AutomationServiceError({

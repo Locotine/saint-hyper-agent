@@ -18,6 +18,8 @@ import {
   getDefaultContextWindow,
   EMPTY_MODEL_CAPABILITIES,
   getModelCapabilities,
+  getModelSelectionEffortValue,
+  getPrimaryEffortOptionKey,
   humanizeModelSlug,
   hasContextWindowOption,
   hasAutoCompactWindowOption,
@@ -33,6 +35,7 @@ import {
   normalizeModelSlug,
   normalizePiModelOptions,
   parseCursorCliReasoningEffort,
+  validateModelSelectionEffort,
   resolveApiModelId,
   resolveDevinModelVariant,
   resolveSelectableModel,
@@ -1339,5 +1342,83 @@ describe("Auto effort routing (D2)", () => {
         { provider: "claudeAgent", model: "claude-opus-4-8", options: { effort: "auto" } },
       ),
     ).toBe(false);
+  });
+});
+
+describe("validateModelSelectionEffort", () => {
+  it("maps provider primary effort keys", () => {
+    expect(getPrimaryEffortOptionKey("codex")).toBe("reasoningEffort");
+    expect(getPrimaryEffortOptionKey("claudeAgent")).toBe("effort");
+    expect(getPrimaryEffortOptionKey("pi")).toBe("thinkingLevel");
+    expect(getPrimaryEffortOptionKey("omp")).toBe("thinkingLevel");
+    expect(getPrimaryEffortOptionKey("opencode")).toBe("variant");
+  });
+
+  it("rejects null or empty model selections", () => {
+    expect(validateModelSelectionEffort({ selection: null }).reason).toBe("missing-model");
+    expect(
+      validateModelSelectionEffort({
+        selection: { provider: "codex", model: "   " },
+        contextLabel: "Flow",
+      }),
+    ).toMatchObject({
+      ok: false,
+      reason: "missing-model",
+      message: "Flow: Select a model before continuing.",
+    });
+  });
+
+  it("requires reasoningEffort for codex models that support effort", () => {
+    const missing = validateModelSelectionEffort({
+      selection: { provider: "codex", model: "gpt-5.4" },
+      contextLabel: "Automation",
+    });
+    expect(missing).toMatchObject({
+      ok: false,
+      reason: "missing-effort",
+      optionKey: "reasoningEffort",
+      requiresEffort: true,
+    });
+    expect(missing.message).toContain("Automation:");
+
+    expect(
+      validateModelSelectionEffort({
+        selection: { provider: "codex", model: "gpt-5.4", options: { reasoningEffort: "high" } },
+      }),
+    ).toMatchObject({ ok: true, requiresEffort: true, reason: null });
+  });
+
+  it("requires effort for claudeAgent and accepts auto", () => {
+    expect(
+      validateModelSelectionEffort({
+        selection: { provider: "claudeAgent", model: "claude-opus-4-8" },
+      }),
+    ).toMatchObject({ ok: false, reason: "missing-effort", optionKey: "effort" });
+
+    expect(
+      validateModelSelectionEffort({
+        selection: {
+          provider: "claudeAgent",
+          model: "claude-opus-4-8",
+          options: { effort: "auto" },
+        },
+      }),
+    ).toMatchObject({ ok: true, requiresEffort: true, reason: null });
+    expect(
+      getModelSelectionEffortValue({
+        provider: "claudeAgent",
+        model: "claude-opus-4-8",
+        options: { effort: "auto" },
+      }),
+    ).toBe("auto");
+  });
+
+  it("passes without effort when the model exposes no effort options", () => {
+    expect(
+      validateModelSelectionEffort({
+        selection: { provider: "codex", model: "custom-no-effort" },
+        capabilities: EMPTY_MODEL_CAPABILITIES,
+      }),
+    ).toMatchObject({ ok: true, requiresEffort: false, reason: null });
   });
 });

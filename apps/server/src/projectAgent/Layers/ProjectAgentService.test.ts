@@ -1167,7 +1167,11 @@ it.effect("applies a saved coordinator model to the live thread and heartbeat", 
     harness.runNowCalls.length = 0;
     harness.automationUpdates.length = 0;
 
-    const nextModel = { provider: "claudeAgent" as const, model: "claude-sonnet-4-6" };
+    const nextModel = {
+      provider: "claudeAgent" as const,
+      model: "claude-sonnet-4-6",
+      options: { effort: "medium" as const },
+    };
     yield* service.configure(
       {
         requestId: "req-model-2",
@@ -1218,7 +1222,11 @@ it.effect("does not stop the session when the coordinator model keeps the same p
     harness.dispatched.length = 0;
     harness.runNowCalls.length = 0;
 
-    const nextModel = { provider: "codex" as const, model: "gpt-5.3-codex" };
+    const nextModel = {
+      provider: "codex" as const,
+      model: "gpt-5.3-codex",
+      options: { reasoningEffort: "medium" as const },
+    };
     yield* service.configure(
       {
         requestId: "req-model-same-2",

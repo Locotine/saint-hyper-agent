@@ -17,12 +17,15 @@ import type {
   ProjectId,
   ThreadId,
 } from "@saint/contracts";
-import { getDefaultModel } from "@saint/shared/model";
+import { getDefaultModel, validateModelSelectionEffort } from "@saint/shared/model";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
 
+import { useAppSettings } from "~/appSettings";
+import { FlowStepModelPicker } from "~/components/flows/FlowStepModelPicker";
 import { RouteInsetSurface } from "~/components/RouteInsetSurface";
 import { RouteSurface, RouteSurfaceHeader } from "~/components/RouteSurface";
+import { resolveDefaultModelSelection } from "~/composerDraftModels";
 import { SEVERITY_TONE } from "./cyberSecurity.logic";
 import {
   AlertDialog,
@@ -205,15 +208,30 @@ export function CyberSecurityView({ projectId }: { projectId: ProjectId }) {
   // The steps the confirmed scan was asked for: absent means the whole assessment.
   const [scanSteps, setScanSteps] = useState<string[] | undefined>(undefined);
 
+  const { settings } = useAppSettings();
+  const [selectedModelSelection, setSelectedModelSelection] = useState<ModelSelection | null>(null);
+  const settingsDefaultModel = resolveDefaultModelSelection({
+    defaultProvider: settings.defaultProvider,
+    defaultModel: settings.defaultModel,
+    defaultEffort: settings.defaultEffort,
+  });
+  const effectiveModelSelection: ModelSelection = selectedModelSelection ??
+    project?.defaultModelSelection ??
+    settingsDefaultModel ?? {
+      provider: "codex",
+      model: getDefaultModel("codex"),
+    };
+  const modelSelectionCheck = validateModelSelectionEffort({
+    selection: effectiveModelSelection,
+    contextLabel: "Cyber Security assessment",
+  });
+  const modelSelectionInvalid = !modelSelectionCheck.ok;
+
   const start = useMutation({
     mutationFn: (run: { dynamicScan?: CyberDynamicScanRequest; steps?: string[] }) => {
-      const modelSelection: ModelSelection = project?.defaultModelSelection ?? {
-        provider: "codex",
-        model: getDefaultModel("codex"),
-      };
       return api().cyberSecurity.start({
         projectId,
-        modelSelection,
+        modelSelection: effectiveModelSelection,
         ...(run.dynamicScan ? { dynamicScan: run.dynamicScan } : {}),
         ...(run.steps ? { steps: run.steps } : {}),
       });
@@ -326,7 +344,16 @@ export function CyberSecurityView({ projectId }: { projectId: ProjectId }) {
                 </p>
               </div>
               {status ? (
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <FlowStepModelPicker
+                    compact
+                    hideReset
+                    selection={selectedModelSelection}
+                    defaultSelection={effectiveModelSelection}
+                    projectCwd={project?.cwd ?? ""}
+                    disabled={running || start.isPending}
+                    onChange={(next) => setSelectedModelSelection(next)}
+                  />
                   <label
                     className={cn(
                       "flex items-center gap-2 text-ui-sm",
@@ -344,14 +371,22 @@ export function CyberSecurityView({ projectId }: { projectId: ProjectId }) {
                   <Button
                     variant="outline"
                     size="sm"
-                    disabled={targets.length === 0 || fix.isPending}
-                    onClick={() => fix.mutate({ findings: targets })}
+                    disabled={targets.length === 0 || fix.isPending || modelSelectionInvalid}
+                    title={
+                      modelSelectionInvalid ? (modelSelectionCheck.message ?? undefined) : undefined
+                    }
+                    onClick={() =>
+                      fix.mutate({ findings: targets, modelSelection: effectiveModelSelection })
+                    }
                   >
                     Fix all{targets.length > 0 ? ` (${targets.length})` : ""}
                   </Button>
                   <Button
                     size="sm"
-                    disabled={running || start.isPending}
+                    disabled={running || start.isPending || modelSelectionInvalid}
+                    title={
+                      modelSelectionInvalid ? (modelSelectionCheck.message ?? undefined) : undefined
+                    }
                     onClick={() => {
                       if (scanApp && dynamicScript.ok) {
                         setScanSteps(undefined);
@@ -370,7 +405,7 @@ export function CyberSecurityView({ projectId }: { projectId: ProjectId }) {
                           <Button
                             variant="outline"
                             size="sm"
-                            disabled={running || start.isPending}
+                            disabled={running || start.isPending || modelSelectionInvalid}
                           />
                         }
                       >
@@ -516,7 +551,12 @@ export function CyberSecurityView({ projectId }: { projectId: ProjectId }) {
                         severityFilter={severityFilter}
                         fixing={fix.isPending}
                         onMove={(finding, next) => move.mutate({ finding, status: next })}
-                        onFix={(finding) => fix.mutate({ findings: [finding] })}
+                        onFix={(finding) =>
+                          fix.mutate({
+                            findings: [finding],
+                            modelSelection: effectiveModelSelection,
+                          })
+                        }
                       />
                     </section>
                   </>

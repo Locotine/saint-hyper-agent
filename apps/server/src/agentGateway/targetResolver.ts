@@ -17,7 +17,9 @@ import {
 import {
   AUTO_EFFORT_ROUTING_LEVELS,
   getClaudeContextWindowSuffix,
+  getModelCapabilities,
   stripClaudeContextWindowSuffix,
+  validateModelSelectionEffort,
 } from "@saint/shared/model";
 import { defaultInstanceIdForProvider } from "@saint/shared/providerInstances";
 import { Effect } from "effect";
@@ -844,6 +846,26 @@ export function resolveAgentGatewayTarget(input: {
         if (error instanceof AgentGatewayTargetError) return yield* Effect.fail(error);
         throw error;
       }
+      const effortCheckWithoutCatalog = validateModelSelectionEffort({
+        selection: target,
+        contextLabel: "Target",
+      });
+      if (!effortCheckWithoutCatalog.ok) {
+        return yield* Effect.fail(
+          new AgentGatewayTargetError(
+            effortCheckWithoutCatalog.reason === "missing-model"
+              ? "model_unavailable"
+              : "model_option_unavailable",
+            effortCheckWithoutCatalog.message ??
+              `Target ${target.provider}/${target.model} requires a reasoning effort.`,
+            {
+              provider: target.provider,
+              model: target.model,
+              optionKey: effortCheckWithoutCatalog.optionKey,
+            },
+          ),
+        );
+      }
       return target;
     }
 
@@ -852,6 +874,43 @@ export function resolveAgentGatewayTarget(input: {
     } catch (error) {
       if (error instanceof AgentGatewayTargetError) return yield* Effect.fail(error);
       throw error;
+    }
+    const staticCaps = getModelCapabilities(target.provider, target.model);
+    const descriptorCaps =
+      descriptor !== undefined
+        ? {
+            ...staticCaps,
+            ...(descriptor.optionDescriptors !== undefined
+              ? { optionDescriptors: descriptor.optionDescriptors }
+              : {}),
+            ...(descriptor.supportedReasoningEfforts !== undefined
+              ? {
+                  reasoningEffortLevels: descriptor.supportedReasoningEfforts.map((entry) => ({
+                    value: entry.value,
+                    label: entry.label ?? entry.value,
+                  })),
+                }
+              : {}),
+          }
+        : staticCaps;
+    const effortCheck = validateModelSelectionEffort({
+      selection: target,
+      capabilities: descriptorCaps,
+      contextLabel: "Target",
+    });
+    if (!effortCheck.ok) {
+      return yield* Effect.fail(
+        new AgentGatewayTargetError(
+          effortCheck.reason === "missing-model" ? "model_unavailable" : "model_option_unavailable",
+          effortCheck.message ??
+            `Target ${target.provider}/${target.model} requires a reasoning effort.`,
+          {
+            provider: target.provider,
+            model: target.model,
+            optionKey: effortCheck.optionKey,
+          },
+        ),
+      );
     }
     // Explicit Claude windows must reach the runtime with the same concrete model
     // whose capabilities were discovered; custom SDK aliases have no static caps.

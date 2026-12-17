@@ -7,6 +7,7 @@ import type {
   ProviderKind,
   ProviderModelDescriptor,
 } from "@saint/contracts";
+import { getModelSelectionEffortValue } from "@saint/shared/model";
 
 import {
   type AppSettings,
@@ -315,9 +316,12 @@ export function GroupEffortRow(props: {
     );
   };
 
-  const currentEffort = traits.effort ?? effortOptions[0]!.value;
+  const explicitEffort = getModelSelectionEffortValue(props.selection);
+  const currentEffort = explicitEffort ?? "";
   const currentLabel =
-    effortOptions.find((option) => option.value === currentEffort)?.label ?? currentEffort;
+    explicitEffort !== null
+      ? (effortOptions.find((option) => option.value === explicitEffort)?.label ?? explicitEffort)
+      : "Select effort";
 
   return (
     <SettingsRow

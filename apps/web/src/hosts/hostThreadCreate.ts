@@ -85,7 +85,10 @@ async function resolveHostModelSelection(
 export async function createHostThread(
   hostId: HostId,
   projectId: ProjectId,
-  options?: { readonly entryPoint?: "chat" | "terminal" },
+  options?: {
+    readonly entryPoint?: "chat" | "terminal";
+    readonly modelSelection?: ModelSelection | undefined;
+  },
 ): Promise<ThreadId> {
   const host = hostHandle(hostId);
   const api = host.requireApi();
@@ -96,10 +99,12 @@ export async function createHostThread(
     .map((id) => getThreadFromState(state, id))
     .filter((thread) => thread?.projectId === projectId)
     .toSorted((a, b) => (b?.updatedAt ?? "").localeCompare(a?.updatedAt ?? ""))[0];
-  const modelSelection = await resolveHostModelSelection(hostId, api, [
-    latestThread?.modelSelection,
-    project.defaultModelSelection,
-  ]);
+  const modelSelection =
+    options?.modelSelection ??
+    (await resolveHostModelSelection(hostId, api, [
+      latestThread?.modelSelection,
+      project.defaultModelSelection,
+    ]));
 
   const threadId = newThreadId();
   await api.orchestration.dispatchCommand({

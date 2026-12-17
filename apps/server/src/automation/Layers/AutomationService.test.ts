@@ -719,7 +719,13 @@ layer("AutomationService", (it) => {
       resetHarness();
       const service = yield* AutomationService;
       const target = readModelSelectionArg(
-        { target: { provider: "claudeAgent", model: "claude-sonnet-5" } },
+        {
+          target: {
+            provider: "claudeAgent",
+            model: "claude-sonnet-5",
+            options: { effort: "medium" },
+          },
+        },
         "target",
       )!;
       const resolved = yield* resolveAgentGatewayTarget({
@@ -739,6 +745,7 @@ layer("AutomationService", (it) => {
       assert.deepEqual(created.modelSelection, {
         provider: "claudeAgent",
         model: target.model,
+        options: { effort: "medium" },
         supportsAutoMode: true,
       });
       const updated = yield* service.update({
@@ -754,6 +761,7 @@ layer("AutomationService", (it) => {
           provider: "claudeAgent",
           instanceId: "claudeAgent",
           model: target.model,
+          options: { effort: "medium" },
           supportsAutoMode: true,
         },
       );
@@ -774,7 +782,11 @@ layer("AutomationService", (it) => {
         // Before any run, the automation has no provider-owned task to preserve.
         const selected = yield* service.update({
           id: created.id,
-          modelSelection: { provider: "claudeAgent", model: "claude-sonnet-5" },
+          modelSelection: {
+            provider: "claudeAgent",
+            model: "claude-sonnet-5",
+            options: { effort: "medium" },
+          },
         });
         assert.strictEqual(selected.targetThreadId, null);
         const first = yield* service.runNow({ automationId: created.id });
@@ -834,7 +846,11 @@ layer("AutomationService", (it) => {
           ? service
               .update({
                 id: created.id,
-                modelSelection: { provider: "claudeAgent", model: "claude-sonnet-5" },
+                modelSelection: {
+                  provider: "claudeAgent",
+                  model: "claude-sonnet-5",
+                  options: { effort: "medium" },
+                },
               })
               .pipe(
                 Effect.match({
@@ -872,7 +888,11 @@ layer("AutomationService", (it) => {
         threadShell = Option.some(makeThreadShell({ id: ownedThreadId }));
         const unstarted = yield* service.update({
           id: created.id,
-          modelSelection: { provider: "claudeAgent", model: "claude-sonnet-5" },
+          modelSelection: {
+            provider: "claudeAgent",
+            model: "claude-sonnet-5",
+            options: { effort: "medium" },
+          },
         });
         assert.strictEqual(unstarted.targetThreadId, ownedThreadId);
         // The actual session wins over a stale stored automation/model selection.

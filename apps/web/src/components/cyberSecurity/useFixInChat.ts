@@ -5,7 +5,12 @@
 // Layer: Web cyber security hook
 // Exports: useFixInChat
 
-import type { CyberFinding, CyberSecurityStatus, ProjectId } from "@saint/contracts";
+import type {
+  CyberFinding,
+  CyberSecurityStatus,
+  ModelSelection,
+  ProjectId,
+} from "@saint/contracts";
 import { scopeThread } from "@saint/shared/hostId";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
@@ -24,7 +29,10 @@ export function useFixInChat(projectId: ProjectId) {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: async (input: { readonly findings: ReadonlyArray<CyberFinding> }) => {
+    mutationFn: async (input: {
+      readonly findings: ReadonlyArray<CyberFinding>;
+      readonly modelSelection?: ModelSelection | undefined;
+    }) => {
       const api = hostHandle(hostId).requireApi();
       const queryKey = flowQueryKeys.cyberSecurity(hostId, projectId);
       // The cards glide into Fixing at once; the chat opens after they have landed.
@@ -41,7 +49,9 @@ export function useFixInChat(projectId: ProjectId) {
           : current,
       );
       const shownAt = Date.now();
-      const threadId = await createHostThread(hostId, projectId);
+      const threadId = await createHostThread(hostId, projectId, {
+        ...(input.modelSelection ? { modelSelection: input.modelSelection } : {}),
+      });
       await api.orchestration.dispatchCommand({
         type: "thread.turn.start",
         commandId: newCommandId(),

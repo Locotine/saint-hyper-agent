@@ -46,6 +46,7 @@ import {
   type ProviderSession,
 } from "@saint/contracts";
 import { groupThreadStateLabel, resolveGroupThreadState } from "@saint/shared/groupThreadState";
+import { validateModelSelectionEffort } from "@saint/shared/model";
 import { HubWorkRepository } from "../../persistence/Services/HubWorkRepository";
 import { coordinatorCheckinTurnReport } from "@saint/shared/coordinatorCheckin";
 import { resolveThreadWorkspaceCwd } from "@saint/shared/threadEnvironment";
@@ -2934,6 +2935,29 @@ export const makeProjectAgentService = Effect.gen(function* () {
                 "invalid",
               ),
             );
+          }
+          const coordinatorEffortCheck = validateModelSelectionEffort({
+            selection: input.coordinatorModelSelection,
+            contextLabel: "Coordinator",
+          });
+          if (!coordinatorEffortCheck.ok) {
+            return yield* Effect.fail(
+              fail(
+                coordinatorEffortCheck.message ?? "Select a coordinator model and effort.",
+                "invalid",
+              ),
+            );
+          }
+          if (input.workerRouting?.modelSelection !== undefined) {
+            const workerEffortCheck = validateModelSelectionEffort({
+              selection: input.workerRouting.modelSelection,
+              contextLabel: "Thread default",
+            });
+            if (!workerEffortCheck.ok) {
+              return yield* Effect.fail(
+                fail(workerEffortCheck.message ?? "Select a thread model and effort.", "invalid"),
+              );
+            }
           }
           const now = isoNow();
           const coordinatorName = input.coordinatorName ?? project.title;

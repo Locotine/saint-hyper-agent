@@ -29,6 +29,7 @@ import {
   ComposerPickerMenuPopup,
   ComposerPickerMenuSubPopup,
 } from "~/components/chat/ComposerPickerMenuPopup";
+import { ModelEffortPicker } from "~/components/chat/ModelEffortPicker";
 import { ProviderModelPicker } from "~/components/chat/ProviderModelPicker";
 import { Alert, AlertDescription, AlertTitle } from "~/components/ui/alert";
 import { Button } from "~/components/ui/button";
@@ -1086,6 +1087,19 @@ export function AutomationDialog({
               }}
               onAutoModeSupportChange={handleAutoModeSupportChange}
             />
+
+            {!automationRequiresTargetThread(form.mode) ? (
+              <ModelEffortPicker
+                selection={form.modelSelection}
+                projectCwd={selectedProject?.cwd ?? null}
+                onChange={(value) => {
+                  onFormChange({
+                    ...form,
+                    modelSelection: value,
+                  });
+                }}
+              />
+            ) : null}
 
             <Menu>
               <MenuTrigger render={<Button variant="ghost" size="sm" className={CHIP_CLASS} />}>

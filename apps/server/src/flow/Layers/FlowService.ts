@@ -17,6 +17,12 @@ import * as NodeFs from "node:fs/promises";
 import * as NodePath from "node:path";
 
 import { makeDrainableWorker, startDrainableWorkerProducers } from "@saint/shared/DrainableWorker";
+import {
+  getDefaultEffort,
+  getModelCapabilities,
+  getPrimaryEffortOptionKey,
+  validateModelSelectionEffort,
+} from "@saint/shared/model";
 import { Cause, Duration, Effect, Layer, Option, Schema, Stream } from "effect";
 import * as Semaphore from "effect/Semaphore";
 
@@ -76,6 +82,37 @@ const toError = (message: string) => (cause: unknown) =>
 const FLOW_SPECS_DIR = "flows";
 const decodeModelSelection = Schema.decodeUnknownEffect(ModelSelection);
 
+const assertValidFlowModelSelection = (selection: ModelSelection, contextLabel: string) => {
+  const check = validateModelSelectionEffort({ selection, contextLabel });
+  return check.ok
+    ? Effect.void
+    : Effect.fail(new FlowServiceError({ message: check.message ?? "Select a model and effort." }));
+};
+
+const decodeFailoverModelSelection = (provider: ModelSelection["provider"]) =>
+  decodeModelSelection({ provider }).pipe(
+    Effect.mapError(toError(`Unknown provider "${provider}".`)),
+    Effect.flatMap((decoded) => {
+      const check = validateModelSelectionEffort({ selection: decoded });
+      if (check.ok || check.reason !== "missing-effort") {
+        return Effect.succeed(decoded);
+      }
+      const fallbackEffort = getDefaultEffort(
+        getModelCapabilities(decoded.provider, decoded.model),
+      );
+      if (!fallbackEffort) {
+        return Effect.succeed(decoded);
+      }
+      const key = check.optionKey ?? getPrimaryEffortOptionKey(decoded.provider);
+      return decodeModelSelection({
+        provider: decoded.provider,
+        ...(decoded.instanceId !== undefined ? { instanceId: decoded.instanceId } : {}),
+        model: decoded.model,
+        options: { ...(decoded.options ?? {}), [key]: fallbackEffort },
+      }).pipe(Effect.orElseSucceed(() => decoded));
+    }),
+  );
+
 const validateNodeModelSelection = (spec: FlowNodeSpec, runSelection?: ModelSelection) =>
   Effect.gen(function* () {
     const targetProvider = spec.provider ?? runSelection?.provider;
@@ -116,6 +153,7 @@ const validateNodeModelSelection = (spec: FlowNodeSpec, runSelection?: ModelSele
         }
       }
     }
+    yield* assertValidFlowModelSelection(decoded, `Node "${spec.id}"`);
     return decoded;
   });
 
@@ -304,6 +342,7 @@ const make = Effect.gen(function* () {
       const threadId = flowNodeThreadId(run.id, node.nodeId, attempt);
       const commandKey = `flow:${run.id}:${node.nodeId}:${attempt}`;
       const modelSelection = yield* nodeModelSelection(run, spec, node);
+      yield* assertValidFlowModelSelection(modelSelection, `Node "${spec.id}"`);
       const incoming = run.spec.edges
         .filter((edge) => edge.to === node.nodeId)
         .map((edge) => ({
@@ -523,6 +562,7 @@ const make = Effect.gen(function* () {
           revision: 0,
           updatedAt: now,
         }));
+        yield* assertValidFlowModelSelection(run.modelSelection, "Flow");
         for (const nodeSpec of spec.nodes) {
           if (nodeSpec.provider || nodeSpec.instanceId || nodeSpec.model || nodeSpec.options) {
             yield* validateNodeModelSelection(nodeSpec, run.modelSelection);
@@ -677,6 +717,7 @@ const make = Effect.gen(function* () {
           });
           yield* saveRun(run, { consecutiveFailures: failures(decision.countsAsFailure) });
           const modelSelection = yield* nodeModelSelection(run, spec, node);
+          yield* assertValidFlowModelSelection(modelSelection, `Node "${spec.id}"`);
           yield* orchestrationEngine
             .dispatch({
               type: "thread.turn.start",
@@ -712,9 +753,7 @@ const make = Effect.gen(function* () {
               ...(node.quotaExhausted ?? []),
             ]);
             if (next) {
-              const modelOverride = yield* decodeModelSelection({ provider: next }).pipe(
-                Effect.mapError(toError(`Unknown provider "${next}".`)),
-              );
+              const modelOverride = yield* decodeFailoverModelSelection(next);
               // Back to running: a gating step cannot be continued, and a later gate pass would
               // find it still gating and hand it to the person anyway.
               yield* saveNode(node, {
@@ -1040,9 +1079,7 @@ const make = Effect.gen(function* () {
         );
       switch (decision.type) {
         case "switch": {
-          const modelOverride = yield* decodeModelSelection({ provider: decision.provider }).pipe(
-            Effect.mapError(toError(`Unknown provider "${decision.provider}".`)),
-          );
+          const modelOverride = yield* decodeFailoverModelSelection(decision.provider);
           yield* saveNode(node, { lastTurnId: turnId, quotaExhausted: exhausted, modelOverride });
           yield* record(
             run,
