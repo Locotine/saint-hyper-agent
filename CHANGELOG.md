@@ -1,5 +1,38 @@
 # Changelog
 
+## 1.6.0 — 2026-12-17
+
+**Full migration to the standalone 100% native Rust server (`crates/saint-server`) removing legacy `apps/server` (TypeScript/Bun), multi-arch Remote SSH packaging with deterministic checksums and GitHub Release fallback, full Local ↔ Remote host UI & feature parity, zero raw form controls, end-to-end P0–P3 performance & token optimizations, and unified Rust verify/release gates.**
+
+### Added
+
+- **100% native Rust backend (`crates/saint-*`)**: replaced the legacy TypeScript/Bun `apps/server` completely (`-698,308` lines) with standalone native Rust crates covering SQLite (`rusqlite`, WAL mode, canonical 88-table schema), PTY terminals (`portable-pty`), Git operations (`saint-git`), 10 provider adapters (`saint-providers`), Effect-RPC WebSocket/HTTP transport (`axum`), and live turn/orchestration execution.
+- **Multi-arch Remote SSH staging & GitHub Release fallback (`apps/desktop-rust/scripts/stage-remote-install.ts`, `apps/desktop-rust/src/remote_ssh.rs`, `apps/desktop-rust/src/remote_ssh_scripts.rs`, `.github/workflows/release-tauri.yml`)**: packages deterministic gzip-level-9 `bundle-<os>-<arch>.tar.gz` archives (with both `sha256` and extracted `binSha256`) across `linux-x64`, `linux-arm64`, `darwin-arm64`, and `darwin-x64` without duplicating `bundle.tar.gz`; uploads the matching local archive offline when bundled and falls back to downloading `saint-server-<os>-<arch>.tar.gz` + `.sha256` directly from GitHub Releases on cross-OS hosts.
+- **Full context menu on open remote thread tabs (`apps/web/src/components/chat/OpenThreadTabStrip.tsx`)**: right-clicking an open remote host tab in the center chat header now exposes the full shared menu (`Rename thread`, `Pin/Unpin thread`, `Copy thread ID`, `Archive`, `Delete`, `Close tab`, and `Close other/left/right tabs`) via `api.contextMenu.show`.
+- **Full Local ↔ Remote host feature parity (`cyberSecurity.logic.ts`, `ChatView.tsx`, `BranchToolbar.tsx`, `CreateProjectDialog.tsx`)**: unlocked Cyber Security assessments, Project/Hub & Library panels, Git worktree switching/handoff, and GitHub repository provisioning on Remote SSH hosts.
+- **Unified native-Rust verify & release gate (`package.json`, `scripts/verify-fast-harness.ts`, `.claude/skills/verify/SKILL.md`, `docs/release.md`)**: added `lint:rust`, `test:rust:desktop`, and `verify:release`, and updated `/verify` and release workflows to run `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`, and multi-arch `build_remote_servers`.
+
+### Performance
+
+- **Lower input-token usage with Claude session resume (`crates/saint-server/src/rpc/orchestration.rs`)**: switched `claude` CLI turns to `--output-format json` and persisted `session_id` per `thread_id` with `--resume` (and `Stdio::null()`) to reuse prompt caching instead of `--no-session-persistence`.
+- **SQLite PRAGMA tuning & O(1) thread lookups (`crates/saint-sqlite/src/lib.rs`, `crates/saint-sqlite/src/repo.rs`, `crates/saint-server/src/rpc/orchestration.rs`)**: enabled `synchronous=NORMAL`, `temp_store=MEMORY`, `cache_size=-16384` (16 MiB), `mmap_size=64 MiB`, and `wal_autocheckpoint=1000`; added `get_thread_json(id)` O(1) PK lookup and replaced per-event `COUNT(*)` with an `AtomicI64` sequence counter.
+- **HTTP Brotli/gzip serving, immutable caching & smaller web dist (`crates/saint-server/src/http_native.rs`, `apps/web/vite.config.ts`)**: `serve_static_or_spa` now serves precompressed `.br`/`.gz` assets with `Vary: Accept-Encoding`, `Cache-Control: public, max-age=31536000, immutable` on `/assets/*`, and `ETag` (`304 Not Modified`); pruned redundant `.gz` sidecars to shrink `apps/web/dist/` from 63 MiB to 52 MiB.
+- **In-memory server caches (`crates/saint-server/src/rpc/server_and_provider.rs`, `crates/saint-server/src/lib.rs`, `apps/web/src/lib/providerDiscoveryReactQuery.ts`)**: cached `settings.json`, provider discovery statuses (60s TTL), and detected editors (`OnceLock`), and added `gcTime` / `refetchOnWindowFocus: false` on composer capability queries.
+- **Smoother PTY streaming & non-blocking scans (`crates/saint-terminal/src/lib.rs`, `crates/saint-server/src/rpc/features.rs`, `crates/saint-server/src/rpc/projects_and_git.rs`)**: added 16 KiB read buffer with 12ms / 32 KiB PTY output coalescing; moved `cyberSecurity.start` (byte-slice scanning), `git.status` (skipping redundant `git_is_repo` and empty `diff_stats`), and `projects.searchContent` (`BufReader` line streaming) onto `spawn_blocking` outside the SQLite mutex.
+- **Lower desktop RAM & smaller release binaries (`apps/desktop-rust/src/browser.rs`, `Cargo.toml`)**: lowered `MAX_RESIDENT_BROWSER_WEBVIEWS` from 6 to 3 and added `[profile.release]` (`strip = "symbols"`, `lto = "thin"`, `codegen-units = 1`, `panic = "abort"`).
+
+### Fixed
+
+- **Remote SSH server probe reuse & node-free start guard (`apps/desktop-rust/src/remote_ssh_scripts.rs`)**: wrapped `port` and `version` inside `info` in the Rust probe report so `parse_probe` reliably detects and reuses running remote servers, and added a `python3` health-check reuse guard fallback when `node` is not installed on the remote host.
+- **Remote SSH binary staging priority (`apps/desktop-rust/scripts/stage-remote-install.ts`)**: prioritized `SAINT_REMOTE_BINARIES_DIR`, `target/<triple>/release`, `target/release`, and `target/debug` ahead of `apps/desktop-rust/binaries/` so fresh Rust builds are never shadowed by stale binaries.
+- **Explorer tree listing, file reading & folder ZIP downloads (`crates/saint-server/src/rpc/projects_and_git.rs`, `crates/saint-server/src/http_native.rs`)**: returned full `ProjectListDirectoriesResult` and `ProjectReadFileResult` (`truncated`, `version`, `encoding`, `lineEnding`, `symlink`) schemas, and added directory `.zip` archiving (`zip`/`python3`) plus sanitized `Content-Disposition: attachment` headers on `/api/workspace/download`.
+- **Replaced remaining raw HTML form controls & responsive polish**: replaced all remaining raw `<select>` and form `<input type="checkbox">` elements with shared UI `Select` and `Checkbox` primitives, fixed Flows mobile template pill rounding, and fixed Cyber Security `"fail"` verdict & Windows/macOS path normalization.
+- **Added missing `1.5.9` and `1.5.10` release history entries (`apps/web/src/whatsNew/entries.ts`)**: backfilled `1.5.9` and `1.5.10` into the in-app Release history dialog so all versions render continuously.
+
+### Removed
+
+- **Legacy `apps/server` (TypeScript/Bun)**, `remote:deps-pack`, `node-pty` runtime dependency, and npm CLI publishing (`@saint/cli`).
+
 ## 1.5.12 — 2026-12-17
 
 **Fixed remote SSH hosts getting stuck in the yellow "Connecting…" state after an app update and restart, eliminating the need to manually cancel and reconnect.**
