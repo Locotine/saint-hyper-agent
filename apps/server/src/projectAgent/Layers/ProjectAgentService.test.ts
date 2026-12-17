@@ -1319,6 +1319,7 @@ it.effect("rejects a coordinator model whose provider is disabled in settings", 
           coordinatorModelSelection: {
             provider: "claudeAgent" as const,
             model: "claude-sonnet-4-6",
+            options: { effort: "auto" as const },
           },
         },
         { kind: "user" },
@@ -1361,7 +1362,11 @@ it.effect("rejects a coordinator model whose provider is not installed", () => {
         {
           requestId: "req-unavailable-provider-2",
           projectId: groupId,
-          coordinatorModelSelection: { provider: "grok" as const, model: "grok-code-fast-1" },
+          coordinatorModelSelection: {
+            provider: "grok" as const,
+            model: "grok-code-fast-1",
+            options: { reasoningEffort: "medium" as const },
+          },
         },
         { kind: "user" },
       ),

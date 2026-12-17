@@ -577,19 +577,19 @@ const make = Effect.gen(function* () {
       const threshold = input.threshold ?? DEFAULT_THRESHOLD;
       const startedAt = new Date().toISOString();
 
+      const effortCheck = validateModelSelectionEffort({
+        selection: input.modelSelection,
+        contextLabel: "Cyber Security assessment",
+      });
+      if (!effortCheck.ok) {
+        return yield* new CyberSecurityError({
+          message: effortCheck.message ?? "Select a model and reasoning effort before running.",
+        });
+      }
       // The model reviews the areas the repo has; the scanners run beside it. Nothing for either:
       // record the scan and pass.
       let flowId: string | null = null;
       if (matched.length > 0) {
-        const effortCheck = validateModelSelectionEffort({
-          selection: input.modelSelection,
-          contextLabel: "Cyber Security assessment",
-        });
-        if (!effortCheck.ok) {
-          return yield* new CyberSecurityError({
-            message: effortCheck.message ?? "Select a model and reasoning effort before running.",
-          });
-        }
         const spec = buildAssessmentFlow({
           name: "Cyber Security assessment",
           inventory,

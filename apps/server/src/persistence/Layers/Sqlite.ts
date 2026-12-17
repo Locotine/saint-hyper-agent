@@ -78,7 +78,8 @@ const makeSetup = ({
   Layer.effectDiscard(
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
-      if (dbPath) {
+      const allowSharedReaders = process.env.SAINT_SQLITE_SHARED_READERS === "1";
+      if (dbPath && !allowSharedReaders) {
         // The runtime owns this database for its entire lifetime (enforced by
         // DatabaseLifecycleLock), so make SQLite enforce the same boundary.
         // This must happen before the first WAL access: SQLite then keeps its
@@ -134,7 +135,7 @@ const makeSetup = ({
       // small temp structures in memory and only spills when they grow.
       const memoryBudget = resolveSqliteMemoryBudget(totalmem());
       yield* sql`PRAGMA cache_size = ${sql.literal(String(memoryBudget.cacheSizePragma))};`;
-      if (dbPath) {
+      if (dbPath && !allowSharedReaders) {
         // mmap serves large sequential reads (event replay, VACUUM INTO
         // backups) through the OS page cache without double-buffering into
         // the SQLite heap cache. In-memory databases have nothing to map.

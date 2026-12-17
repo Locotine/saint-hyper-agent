@@ -1,7 +1,8 @@
-//! Saint Rust server — Phase 0 Strangler Fig front-door.
+//! Saint Rust server — Strangler Fig front-door & native Rust runtime.
 //!
-//! Serves native Rust routes (starting with `/health`) and forwards unmigrated
-//! HTTP routes to the legacy Bun `apps/server` upstream when configured.
+//! Serves native Rust routes (`/api/rust/*`, streaming proxy, universal WS proxy
+//! across `/`, `/ws`, `/ws/bootstrap`, `/ws/feature`, etc.) while keeping 100%
+//! wire compatibility with existing Saint Web, Desktop, and CLI clients.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -14,8 +15,8 @@ pub mod ws_proxy;
 
 use axum::{
     Json, Router,
-    body::{Body, to_bytes},
-    extract::{Request, State},
+    body::Body,
+    extract::{FromRequestParts, Request, State, ws::WebSocketUpgrade},
     http::{HeaderName, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -26,7 +27,22 @@ use saint_core::orchestration::OrchestrationSnapshot;
 use saint_providers::ProviderRegistry;
 use tokio::sync::Mutex;
 
-const MAX_PROXY_BODY_BYTES: usize = 32 * 1024 * 1024;
+const HOP_BY_HOP_HEADERS: &[&str] = &[
+    "connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "te",
+    "trailers",
+    "transfer-encoding",
+    "upgrade",
+];
+
+fn is_hop_by_hop(name: &str) -> bool {
+    HOP_BY_HOP_HEADERS
+        .iter()
+        .any(|h| h.eq_ignore_ascii_case(name))
+}
 
 #[derive(Clone)]
 pub struct AppState {
@@ -47,10 +63,14 @@ impl AppState {
             .as_deref()
             .map(orchestration_routes::replay_snapshot_from_sqlite)
             .unwrap_or_default();
+        let http_client = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap_or_else(|_| Client::new());
         Self {
             upstream_url: upstream_url.map(|u| u.trim_end_matches('/').to_string()),
             db_path,
-            http_client: Client::new(),
+            http_client,
             orchestration: Arc::new(Mutex::new(initial_snapshot)),
             providers: Arc::new(ProviderRegistry::with_defaults()),
         }
@@ -60,7 +80,7 @@ impl AppState {
 pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/health", get(health_handler))
-        .route("/ws", get(ws_proxy::ws_proxy_handler))
+        .route("/api/rust/health", get(rust_health_handler))
         .route(
             "/api/rust/workspace/list",
             get(workspace::list_workspace_handler),
@@ -102,7 +122,7 @@ pub fn build_router(state: AppState) -> Router {
         .with_state(Arc::new(state))
 }
 
-async fn health_handler(State(state): State<Arc<AppState>>) -> Json<HealthResponse> {
+async fn rust_health_handler(State(state): State<Arc<AppState>>) -> Json<HealthResponse> {
     Json(HealthResponse {
         ok: true,
         runtime: "rust".to_string(),
@@ -111,7 +131,72 @@ async fn health_handler(State(state): State<Arc<AppState>>) -> Json<HealthRespon
     })
 }
 
+/// Keeps full wire compatibility with Saint's `/health` readiness contract
+/// (`status: "ok"`, `startupReady`, `pushBusReady`, `projection`, etc.) while
+/// annotating `frontDoor: "rust"`.
+async fn health_handler(State(state): State<Arc<AppState>>) -> Response {
+    if let Some(upstream) = state.upstream_url.as_deref() {
+        let url = format!("{upstream}/health");
+        match state.http_client.get(&url).send().await {
+            Ok(resp) => {
+                let status = resp.status();
+                if let Ok(mut body) = resp.json::<serde_json::Value>().await {
+                    if let Some(obj) = body.as_object_mut() {
+                        obj.insert(
+                            "frontDoor".to_string(),
+                            serde_json::Value::String("rust".to_string()),
+                        );
+                    }
+                    return (status, Json(body)).into_response();
+                }
+                return (
+                    StatusCode::BAD_GATEWAY,
+                    Json(serde_json::json!({ "status": "error", "error": "Invalid upstream /health JSON" })),
+                )
+                    .into_response();
+            }
+            Err(err) => {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(serde_json::json!({
+                        "status": "starting",
+                        "frontDoor": "rust",
+                        "startupReady": false,
+                        "error": format!("Upstream not ready: {err}")
+                    })),
+                )
+                    .into_response();
+            }
+        }
+    }
+
+    Json(serde_json::json!({
+        "status": "ok",
+        "ok": true,
+        "runtime": "rust",
+        "frontDoor": "rust",
+        "version": env!("CARGO_PKG_VERSION"),
+        "startupReady": true,
+        "pushBusReady": true,
+        "keybindingsReady": true,
+        "terminalSubscriptionsReady": true,
+        "orchestrationSubscriptionsReady": true
+    }))
+    .into_response()
+}
+
 async fn proxy_fallback(State(state): State<Arc<AppState>>, req: Request) -> Response {
+    // Handle WebSocket upgrades on ANY path (`/`, `/ws`, `/ws/bootstrap`, `/ws/feature`, etc.)
+    if ws_proxy::is_websocket_upgrade(req.headers()) {
+        let (mut parts, _body) = req.into_parts();
+        let uri = parts.uri.clone();
+        let headers = parts.headers.clone();
+        return match WebSocketUpgrade::from_request_parts(&mut parts, &state).await {
+            Ok(ws) => ws_proxy::handle_ws_upgrade(ws, uri, headers, state).await,
+            Err(rejection) => rejection.into_response(),
+        };
+    }
+
     let Some(upstream) = state.upstream_url.as_deref() else {
         return (
             StatusCode::NOT_IMPLEMENTED,
@@ -132,44 +217,33 @@ async fn proxy_fallback(State(state): State<Arc<AppState>>, req: Request) -> Res
     let method = req.method().clone();
     let headers = req.headers().clone();
 
-    let body_bytes = match to_bytes(req.into_body(), MAX_PROXY_BODY_BYTES).await {
-        Ok(bytes) => bytes,
-        Err(err) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                format!("Failed to read request body: {err}"),
-            )
-                .into_response();
-        }
-    };
-
     let mut outbound = state.http_client.request(method, &target_url);
     for (name, value) in &headers {
-        if name.as_str().eq_ignore_ascii_case("host") {
+        let name_str = name.as_str();
+        if is_hop_by_hop(name_str) {
             continue;
         }
         outbound = outbound.header(name, value);
     }
-    if !body_bytes.is_empty() {
-        outbound = outbound.body(body_bytes);
+    if let Some(host_hdr) = headers.get("host") {
+        if !headers.contains_key("x-forwarded-host") {
+            outbound = outbound.header("x-forwarded-host", host_hdr);
+        }
     }
+
+    // Stream request body directly to upstream (supports large uploads without buffering)
+    let body_stream = req.into_body().into_data_stream();
+    outbound = outbound.body(reqwest::Body::wrap_stream(body_stream));
 
     match outbound.send().await {
         Ok(resp) => {
             let status = resp.status();
             let resp_headers = resp.headers().clone();
-            let bytes = match resp.bytes().await {
-                Ok(b) => b,
-                Err(err) => {
-                    return (
-                        StatusCode::BAD_GATEWAY,
-                        format!("Failed to read upstream response: {err}"),
-                    )
-                        .into_response();
-                }
-            };
             let mut builder = Response::builder().status(status);
             for (name, value) in &resp_headers {
+                if is_hop_by_hop(name.as_str()) {
+                    continue;
+                }
                 if let (Ok(hn), Ok(hv)) = (
                     HeaderName::from_bytes(name.as_str().as_bytes()),
                     HeaderValue::from_bytes(value.as_bytes()),
@@ -177,8 +251,9 @@ async fn proxy_fallback(State(state): State<Arc<AppState>>, req: Request) -> Res
                     builder = builder.header(hn, hv);
                 }
             }
+            // Stream response body directly to client (supports SSE, zip downloads, attachments)
             builder
-                .body(Body::from(bytes))
+                .body(Body::from_stream(resp.bytes_stream()))
                 .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
         }
         Err(err) => (
@@ -203,15 +278,25 @@ mod tests {
             axum::serve(listener, app).await.expect("serve");
         });
 
-        let resp: HealthResponse = reqwest::get(format!("http://{addr}/health"))
+        let rust_health: HealthResponse = reqwest::get(format!("http://{addr}/api/rust/health"))
+            .await
+            .expect("get /api/rust/health")
+            .json()
+            .await
+            .expect("json");
+        assert!(rust_health.ok);
+        assert_eq!(rust_health.runtime, "rust");
+        assert_eq!(rust_health.upstream, None);
+
+        let compat_health: serde_json::Value = reqwest::get(format!("http://{addr}/health"))
             .await
             .expect("get /health")
             .json()
             .await
             .expect("json");
-        assert!(resp.ok);
-        assert_eq!(resp.runtime, "rust");
-        assert_eq!(resp.upstream, None);
+        assert_eq!(compat_health["status"], "ok");
+        assert_eq!(compat_health["startupReady"], true);
+        assert_eq!(compat_health["frontDoor"], "rust");
 
         server.abort();
     }
@@ -249,22 +334,30 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn proxies_websocket_messages_bidirectionally() {
-        use axum::extract::WebSocketUpgrade;
+    async fn proxies_websocket_messages_bidirectionally_on_any_path_with_headers() {
+        use axum::http::HeaderMap;
         use futures_util::{SinkExt, StreamExt};
-        use tokio_tungstenite::{connect_async, tungstenite::Message as TungMessage};
+        use tokio_tungstenite::{
+            connect_async,
+            tungstenite::{Message as TungMessage, client::IntoClientRequest},
+        };
 
         let upstream_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let upstream_addr = upstream_listener.local_addr().expect("addr");
         let upstream_app = Router::new().route(
-            "/ws",
-            get(|ws: WebSocketUpgrade| async move {
-                ws.on_upgrade(|mut socket| async move {
+            "/ws/bootstrap",
+            get(|headers: HeaderMap, ws: WebSocketUpgrade| async move {
+                let auth = headers
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("missing")
+                    .to_string();
+                ws.on_upgrade(move |mut socket| async move {
                     while let Some(Ok(msg)) = socket.recv().await {
                         if let axum::extract::ws::Message::Text(text) = msg {
                             let _ = socket
                                 .send(axum::extract::ws::Message::Text(
-                                    format!("echo:{text}").into(),
+                                    format!("echo:{auth}:{text}").into(),
                                 ))
                                 .await;
                         }
@@ -287,15 +380,59 @@ mod tests {
                 .expect("serve proxy ws");
         });
 
-        let (mut client, _) = connect_async(format!("ws://{proxy_addr}/ws"))
-            .await
-            .expect("connect ws");
+        let mut req = format!("ws://{proxy_addr}/ws/bootstrap?token=abc")
+            .into_client_request()
+            .expect("req");
+        req.headers_mut()
+            .insert("authorization", HeaderValue::from_static("Bearer secret-1"));
+
+        let (mut client, _) = connect_async(req).await.expect("connect ws");
         client
             .send(TungMessage::Text("hello-saint".into()))
             .await
             .expect("send");
         let reply = client.next().await.expect("reply").expect("ok");
-        assert_eq!(reply, TungMessage::Text("echo:hello-saint".into()));
+        assert_eq!(
+            reply,
+            TungMessage::Text("echo:Bearer secret-1:hello-saint".into())
+        );
+
+        proxy_server.abort();
+        upstream_server.abort();
+    }
+
+    #[tokio::test]
+    async fn propagates_upstream_http_426_on_ws_handshake_rejection() {
+        use tokio_tungstenite::{connect_async, tungstenite::Error as TungError};
+
+        let upstream_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let upstream_addr = upstream_listener.local_addr().expect("addr");
+        let upstream_app = Router::new().route(
+            "/ws",
+            get(|| async { (StatusCode::UPGRADE_REQUIRED, "negotiation required") }),
+        );
+        let upstream_server = tokio::spawn(async move {
+            axum::serve(upstream_listener, upstream_app)
+                .await
+                .expect("serve upstream");
+        });
+
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let proxy_addr = proxy_listener.local_addr().expect("addr");
+        let proxy_app = build_router(AppState::new(Some(format!("http://{upstream_addr}"))));
+        let proxy_server = tokio::spawn(async move {
+            axum::serve(proxy_listener, proxy_app)
+                .await
+                .expect("serve proxy");
+        });
+
+        let err = connect_async(format!("ws://{proxy_addr}/ws"))
+            .await
+            .expect_err("expected 426 rejection");
+        match err {
+            TungError::Http(resp) => assert_eq!(resp.status().as_u16(), 426),
+            other => panic!("expected HTTP 426 error, got {other:?}"),
+        }
 
         proxy_server.abort();
         upstream_server.abort();
@@ -381,7 +518,6 @@ mod tests {
             .expect("create project");
         assert_eq!(p_resp.status(), StatusCode::OK);
 
-        // Missing effort -> rejected with 400
         let bad_thread = client
             .post(&url)
             .json(&serde_json::json!({
@@ -398,7 +534,6 @@ mod tests {
             .expect("bad thread");
         assert_eq!(bad_thread.status(), StatusCode::BAD_REQUEST);
 
-        // Valid effort -> accepted with 200
         let ok_thread = client
             .post(&url)
             .json(&serde_json::json!({
@@ -498,7 +633,6 @@ mod tests {
             .expect("flow validate");
         assert_eq!(flow_resp.status(), StatusCode::OK);
 
-        // Verify a fresh AppState replays the persisted project from SQLite on startup
         let replayed = AppState::with_db(None, Some(db_file.clone()));
         let replayed_snap = replayed.orchestration.lock().await;
         assert!(replayed_snap.projects.contains_key("p-sqlite"));
@@ -550,5 +684,91 @@ mod tests {
         assert!(body.contains("turnCompleted"));
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn preserves_client_host_header_on_http_and_ws_proxy() {
+        use axum::{extract::ws::WebSocketUpgrade, http::HeaderMap};
+        use tokio_tungstenite::{connect_async, tungstenite::client::IntoClientRequest};
+
+        let upstream_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind upstream");
+        let upstream_addr = upstream_listener.local_addr().expect("upstream addr");
+        let upstream_app = Router::new()
+            .route(
+                "/api/check-origin",
+                axum::routing::post(|headers: HeaderMap| async move {
+                    let host = headers
+                        .get("host")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    let origin = headers
+                        .get("origin")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    if origin == format!("http://{host}") {
+                        (StatusCode::OK, host)
+                    } else {
+                        (StatusCode::FORBIDDEN, format!("origin={origin} host={host}"))
+                    }
+                }),
+            )
+            .route(
+                "/ws",
+                get(|headers: HeaderMap, ws: WebSocketUpgrade| async move {
+                    let host = headers
+                        .get("host")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    let origin = headers
+                        .get("origin")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    if origin != format!("http://{host}") {
+                        return StatusCode::FORBIDDEN.into_response();
+                    }
+                    ws.on_upgrade(|_| async {})
+                }),
+            );
+        let upstream_server = tokio::spawn(async move {
+            axum::serve(upstream_listener, upstream_app)
+                .await
+                .expect("serve upstream");
+        });
+
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind proxy");
+        let proxy_addr = proxy_listener.local_addr().expect("proxy addr");
+        let proxy_app = build_router(AppState::new(Some(format!("http://{upstream_addr}"))));
+        let proxy_server = tokio::spawn(async move {
+            axum::serve(proxy_listener, proxy_app)
+                .await
+                .expect("serve proxy");
+        });
+
+        let client = reqwest::Client::new();
+        let http_resp = client
+            .post(format!("http://{proxy_addr}/api/check-origin"))
+            .header("origin", format!("http://{proxy_addr}"))
+            .send()
+            .await
+            .expect("post /api/check-origin");
+        assert_eq!(http_resp.status(), StatusCode::OK);
+        assert_eq!(http_resp.text().await.expect("body"), proxy_addr.to_string());
+
+        let mut ws_req = format!("ws://{proxy_addr}/ws")
+            .into_client_request()
+            .expect("ws req");
+        ws_req.headers_mut().insert(
+            HeaderName::from_static("origin"),
+            HeaderValue::from_str(&format!("http://{proxy_addr}")).expect("origin hdr"),
+        );
+        let (_socket, ws_resp) = connect_async(ws_req).await.expect("ws same-origin ok");
+        assert_eq!(ws_resp.status().as_u16(), 101);
+
+        proxy_server.abort();
+        upstream_server.abort();
     }
 }

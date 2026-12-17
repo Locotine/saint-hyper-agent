@@ -2910,6 +2910,29 @@ export const makeProjectAgentService = Effect.gen(function* () {
           const existing = yield* repository
             .getConfig(input.projectId)
             .pipe(Effect.mapError(toServiceError("Failed to load project coordinator.")));
+          const coordinatorEffortCheck = validateModelSelectionEffort({
+            selection: input.coordinatorModelSelection,
+            contextLabel: "Coordinator",
+          });
+          if (!coordinatorEffortCheck.ok) {
+            return yield* Effect.fail(
+              fail(
+                coordinatorEffortCheck.message ?? "Select a coordinator model and effort.",
+                "invalid",
+              ),
+            );
+          }
+          if (input.workerRouting?.modelSelection !== undefined) {
+            const workerEffortCheck = validateModelSelectionEffort({
+              selection: input.workerRouting.modelSelection,
+              contextLabel: "Thread default",
+            });
+            if (!workerEffortCheck.ok) {
+              return yield* Effect.fail(
+                fail(workerEffortCheck.message ?? "Select a thread model and effort.", "invalid"),
+              );
+            }
+          }
           // The stored coordinator selection is the rebind signal
           // ProviderCommandReactor keys off: saving an unusable provider would
           // tear the working session down and wedge every heartbeat check-in
@@ -2935,29 +2958,6 @@ export const makeProjectAgentService = Effect.gen(function* () {
                 "invalid",
               ),
             );
-          }
-          const coordinatorEffortCheck = validateModelSelectionEffort({
-            selection: input.coordinatorModelSelection,
-            contextLabel: "Coordinator",
-          });
-          if (!coordinatorEffortCheck.ok) {
-            return yield* Effect.fail(
-              fail(
-                coordinatorEffortCheck.message ?? "Select a coordinator model and effort.",
-                "invalid",
-              ),
-            );
-          }
-          if (input.workerRouting?.modelSelection !== undefined) {
-            const workerEffortCheck = validateModelSelectionEffort({
-              selection: input.workerRouting.modelSelection,
-              contextLabel: "Thread default",
-            });
-            if (!workerEffortCheck.ok) {
-              return yield* Effect.fail(
-                fail(workerEffortCheck.message ?? "Select a thread model and effort.", "invalid"),
-              );
-            }
           }
           const now = isoNow();
           const coordinatorName = input.coordinatorName ?? project.title;
