@@ -1692,11 +1692,11 @@ describe("AgentGateway", () => {
             assert.lengthOf(harness.dispatched, 0);
 
             for (const options of [
-              undefined,
-              { autoCompactWindow: "auto" },
-              { autoCompactWindow: "200k" },
-              { autoCompactWindow: "1m" },
-              { contextWindow: "1m" },
+              { effort: "medium" },
+              { effort: "medium", autoCompactWindow: "auto" },
+              { effort: "medium", autoCompactWindow: "200k" },
+              { effort: "medium", autoCompactWindow: "1m" },
+              { effort: "medium", contextWindow: "1m" },
             ]) {
               const parent = makeThreadDetail(baseThreads[0]!);
               harness.setThreadDetail({
@@ -1761,7 +1761,7 @@ describe("AgentGateway", () => {
               const query = runtime.queries.at(-1)!;
               const window = options?.autoCompactWindow ?? options?.contextWindow;
               const expectedModel =
-                options && model.resolvedModel
+                window && model.resolvedModel
                   ? `${model.resolvedModel}${model.value.endsWith("[1m]") ? "[1m]" : ""}`
                   : model.value;
               assert.equal(
@@ -2002,7 +2002,11 @@ describe("AgentGateway", () => {
           threads: [
             {
               prompt: "should not run",
-              target: { provider: "codex", model: "gpt-5.5" },
+              target: {
+                provider: "codex",
+                model: "gpt-5.5",
+                options: { reasoningEffort: "medium" },
+              },
             },
           ],
         },
@@ -2316,7 +2320,11 @@ describe("AgentGateway", () => {
             threads: [
               {
                 prompt: requestId,
-                target: { provider: "codex", model: "gpt-5.5" },
+                target: {
+                  provider: "codex",
+                  model: "gpt-5.5",
+                  options: { reasoningEffort: "medium" },
+                },
               },
             ],
           },
@@ -3118,6 +3126,7 @@ describe("AgentGateway", () => {
           requestId: "create-grok",
           prompt: "analyze the feature",
           provider: "grok",
+          options: { reasoningEffort: "medium" },
         },
       });
       assert.isFalse(isToolError(response.result), toolErrorText(response.result));
@@ -3159,7 +3168,7 @@ describe("AgentGateway", () => {
           const harness = yield* makeHarness;
           const spec = {
             prompt: "delegated task",
-            target: { provider: "codex", model: "gpt-5.5" },
+            target: { provider: "codex", model: "gpt-5.5", options: { reasoningEffort: "medium" } },
             notifyCreatorOnComplete: true,
           };
           const response = yield* harness.callTool({
@@ -3241,6 +3250,7 @@ describe("AgentGateway", () => {
           requestId: "create-worktree",
           prompt: "refactor module X",
           provider: "claudeAgent",
+          options: { effort: "medium" },
           environment: "worktree",
         },
       });
@@ -3279,6 +3289,7 @@ describe("AgentGateway", () => {
           requestId: "explicit-head-from-caller-worktree",
           prompt: "continue from this checkout",
           provider: "codex",
+          options: { reasoningEffort: "medium" },
           environment: "worktree",
           baseRef: "HEAD",
         },
@@ -3304,6 +3315,7 @@ describe("AgentGateway", () => {
           requestId: "github-pr-head",
           prompt: "review the pull request",
           provider: "codex",
+          options: { reasoningEffort: "medium" },
           environment: "worktree",
           baseRef: "https://github.com/example/repo/pull/425",
         },
@@ -3330,6 +3342,7 @@ describe("AgentGateway", () => {
           requestId: "local-pull-path-ref",
           prompt: "continue from the local ref",
           provider: "codex",
+          options: { reasoningEffort: "medium" },
           environment: "worktree",
           baseRef: "feature/pull/425",
         },
@@ -3360,6 +3373,7 @@ describe("AgentGateway", () => {
           requestId: "create-crowded",
           prompt: "one more",
           provider: "codex",
+          options: { reasoningEffort: "medium" },
         },
       });
       assert.isFalse(isToolError(response.result), toolErrorText(response.result));
@@ -3791,7 +3805,11 @@ describe("AgentGateway", () => {
           threads: [
             {
               prompt: "must not reuse it",
-              target: { provider: "codex", model: "gpt-5.5" },
+              target: {
+                provider: "codex",
+                model: "gpt-5.5",
+                options: { reasoningEffort: "medium" },
+              },
               environment: "worktree",
               branchName: "agent/user-owned",
             },
@@ -3831,7 +3849,11 @@ describe("AgentGateway", () => {
                 threads: [
                   {
                     prompt: "worker from turn A",
-                    target: { provider: "codex", model: "gpt-5.5" },
+                    target: {
+                      provider: "codex",
+                      model: "gpt-5.5",
+                      options: { reasoningEffort: "medium" },
+                    },
                     environment: "worktree",
                   },
                 ],
@@ -3849,7 +3871,11 @@ describe("AgentGateway", () => {
                 threads: [
                   {
                     prompt: "late worker",
-                    target: { provider: "codex", model: "gpt-5.5" },
+                    target: {
+                      provider: "codex",
+                      model: "gpt-5.5",
+                      options: { reasoningEffort: "medium" },
+                    },
                   },
                 ],
               },
@@ -3916,7 +3942,11 @@ describe("AgentGateway", () => {
             threads: [
               {
                 prompt: "late",
-                target: { provider: "codex", model: "gpt-5.5" },
+                target: {
+                  provider: "codex",
+                  model: "gpt-5.5",
+                  options: { reasoningEffort: "medium" },
+                },
               },
             ],
           },
@@ -3993,11 +4023,15 @@ describe("AgentGateway", () => {
         threads: [
           {
             prompt: "worker one",
-            target: { provider: "codex", model: "gpt-5.5" },
+            target: { provider: "codex", model: "gpt-5.5", options: { reasoningEffort: "medium" } },
           },
           {
             prompt: "worker two",
-            target: { provider: "claudeAgent", model: "claude-sonnet-5" },
+            target: {
+              provider: "claudeAgent",
+              model: "claude-sonnet-5",
+              options: { effort: "medium" },
+            },
           },
         ],
       };
@@ -4126,7 +4160,11 @@ describe("AgentGateway", () => {
             threads: [
               {
                 prompt: "one exact worker",
-                target: { provider: "codex", model: "gpt-5.5" },
+                target: {
+                  provider: "codex",
+                  model: "gpt-5.5",
+                  options: { reasoningEffort: "medium" },
+                },
                 environment: "worktree",
               },
             ],
@@ -4164,7 +4202,16 @@ describe("AgentGateway", () => {
           name: "saint_create_threads",
           args: {
             requestId,
-            threads: [{ prompt, target: { provider: "codex", model: "gpt-5.5" } }],
+            threads: [
+              {
+                prompt,
+                target: {
+                  provider: "codex",
+                  model: "gpt-5.5",
+                  options: { reasoningEffort: "medium" },
+                },
+              },
+            ],
           },
         });
       yield* create("first-plan", "first");
@@ -4218,7 +4265,11 @@ describe("AgentGateway", () => {
           threads: [
             {
               prompt: "must not dispatch",
-              target: { provider: "claudeAgent", model: "claude-sonnet-5" },
+              target: {
+                provider: "claudeAgent",
+                model: "claude-sonnet-5",
+                options: { effort: "medium" },
+              },
             },
           ],
         },
@@ -4279,7 +4330,11 @@ describe("AgentGateway", () => {
           threads: [
             {
               prompt: "valid",
-              target: { provider: "codex", model: "gpt-5.5" },
+              target: {
+                provider: "codex",
+                model: "gpt-5.5",
+                options: { reasoningEffort: "medium" },
+              },
             },
             {
               prompt: "invalid",
@@ -4313,7 +4368,11 @@ describe("AgentGateway", () => {
             threads: [
               {
                 prompt: "must not leak a worktree",
-                target: { provider: "codex", model: "gpt-5.5" },
+                target: {
+                  provider: "codex",
+                  model: "gpt-5.5",
+                  options: { reasoningEffort: "medium" },
+                },
                 environment: "worktree",
               },
             ],
@@ -4351,7 +4410,11 @@ describe("AgentGateway", () => {
           threads: [
             {
               prompt: "retain cleanup evidence",
-              target: { provider: "codex", model: "gpt-5.5" },
+              target: {
+                provider: "codex",
+                model: "gpt-5.5",
+                options: { reasoningEffort: "medium" },
+              },
               environment: "worktree",
             },
           ],
@@ -4392,7 +4455,11 @@ describe("AgentGateway", () => {
             threads: [
               {
                 prompt: "must not strand a reserved operation",
-                target: { provider: "codex", model: "gpt-5.5" },
+                target: {
+                  provider: "codex",
+                  model: "gpt-5.5",
+                  options: { reasoningEffort: "medium" },
+                },
               },
             ],
           },
@@ -4434,7 +4501,11 @@ describe("AgentGateway", () => {
             threads: [
               {
                 prompt: "must compensate the interrupted worktree",
-                target: { provider: "codex", model: "gpt-5.5" },
+                target: {
+                  provider: "codex",
+                  model: "gpt-5.5",
+                  options: { reasoningEffort: "medium" },
+                },
                 environment: "worktree",
               },
             ],
@@ -4497,7 +4568,11 @@ describe("AgentGateway", () => {
             threads: [
               {
                 prompt: "must not block interruption on the setup script",
-                target: { provider: "codex", model: "gpt-5.5" },
+                target: {
+                  provider: "codex",
+                  model: "gpt-5.5",
+                  options: { reasoningEffort: "medium" },
+                },
                 environment: "worktree",
               },
             ],
@@ -4545,7 +4620,11 @@ describe("AgentGateway", () => {
             threads: [
               {
                 prompt: "must compensate the interrupted child",
-                target: { provider: "codex", model: "gpt-5.5" },
+                target: {
+                  provider: "codex",
+                  model: "gpt-5.5",
+                  options: { reasoningEffort: "medium" },
+                },
               },
             ],
           },
@@ -4594,7 +4673,7 @@ describe("AgentGateway", () => {
         threads: [
           {
             prompt: "keep the committed child",
-            target: { provider: "codex", model: "gpt-5.5" },
+            target: { provider: "codex", model: "gpt-5.5", options: { reasoningEffort: "medium" } },
           },
         ],
       },
@@ -4651,12 +4730,20 @@ describe("AgentGateway", () => {
           threads: [
             {
               prompt: "first",
-              target: { provider: "codex", model: "gpt-5.5" },
+              target: {
+                provider: "codex",
+                model: "gpt-5.5",
+                options: { reasoningEffort: "medium" },
+              },
               environment: "worktree",
             },
             {
               prompt: "second",
-              target: { provider: "claudeAgent", model: "claude-sonnet-5" },
+              target: {
+                provider: "claudeAgent",
+                model: "claude-sonnet-5",
+                options: { effort: "medium" },
+              },
               environment: "worktree",
             },
           ],
@@ -4702,7 +4789,14 @@ describe("AgentGateway", () => {
         args: {
           requestId: "registration-failure",
           threads: [
-            { prompt: "track before committing", target: { provider: "codex", model: "gpt-5.5" } },
+            {
+              prompt: "track before committing",
+              target: {
+                provider: "codex",
+                model: "gpt-5.5",
+                options: { reasoningEffort: "medium" },
+              },
+            },
           ],
         },
       } as const;
@@ -4737,7 +4831,11 @@ describe("AgentGateway", () => {
           threads: [
             {
               prompt: "dispatch then compensate",
-              target: { provider: "codex", model: "gpt-5.5" },
+              target: {
+                provider: "codex",
+                model: "gpt-5.5",
+                options: { reasoningEffort: "medium" },
+              },
             },
           ],
         },
@@ -4774,7 +4872,11 @@ describe("AgentGateway", () => {
           threads: [
             {
               prompt: "fail and compensate",
-              target: { provider: "codex", model: "gpt-5.5" },
+              target: {
+                provider: "codex",
+                model: "gpt-5.5",
+                options: { reasoningEffort: "medium" },
+              },
             },
           ],
         },
@@ -5032,7 +5134,11 @@ describe("AgentGateway", () => {
           },
           {
             prompt: "What is this repository about?",
-            target: { provider: "claudeAgent", model: "claude-sonnet-5" },
+            target: {
+              provider: "claudeAgent",
+              model: "claude-sonnet-5",
+              options: { effort: "medium" },
+            },
           },
         ],
       };
@@ -5148,6 +5254,7 @@ describe("AgentGateway", () => {
             provider: "claudeAgent",
             instanceId: "claudeAgent",
             model: "claude-sonnet-5",
+            options: { effort: "medium" },
           },
         ],
       );
@@ -5553,6 +5660,7 @@ describe("AgentGateway", () => {
           requestId: "create-local-rejected",
           prompt: "touch the main checkout",
           provider: "codex",
+          options: { reasoningEffort: "medium" },
           environment: "local",
         },
       });
@@ -5568,6 +5676,7 @@ describe("AgentGateway", () => {
           requestId: "create-isolated",
           prompt: "do isolated work",
           provider: "codex",
+          options: { reasoningEffort: "medium" },
         },
       });
       assert.isFalse(isToolError(defaulted.result), toolErrorText(defaulted.result));
@@ -5591,6 +5700,7 @@ describe("AgentGateway", () => {
           requestId: "create-escalated",
           prompt: "escalate please",
           provider: "codex",
+          options: { reasoningEffort: "medium" },
           runtimeMode: "full-access",
         },
       });
@@ -6322,7 +6432,11 @@ describe("AgentGateway", () => {
         args: {
           name: "Switch session",
           prompt: "This heartbeat cannot switch its session.",
-          target: { provider: "claudeAgent", model: "claude-sonnet-5" },
+          target: {
+            provider: "claudeAgent",
+            model: "claude-sonnet-5",
+            options: { effort: "medium" },
+          },
         },
       });
       assert.isTrue(isToolError(created.result));
@@ -6342,7 +6456,11 @@ describe("AgentGateway", () => {
           stopAfterConsecutiveFailures: definition.stopAfterConsecutiveFailures,
           notificationPolicy: "all",
           completionPolicy: { type: "none" },
-          target: { provider: "claudeAgent", model: "claude-sonnet-5" },
+          target: {
+            provider: "claudeAgent",
+            model: "claude-sonnet-5",
+            options: { effort: "medium" },
+          },
         },
       });
       assert.isTrue(isToolError(updated.result));

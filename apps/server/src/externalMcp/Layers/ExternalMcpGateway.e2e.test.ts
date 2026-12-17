@@ -578,6 +578,7 @@ describe("external MCP gateway stdio flow", () => {
                 provider: "codex",
                 instanceId: "codex_work",
                 model: "gpt-5.5",
+                options: { reasoningEffort: "medium" },
                 prompt,
               },
             },
