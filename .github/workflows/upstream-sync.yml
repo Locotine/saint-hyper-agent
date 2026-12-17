@@ -1,4 +1,4 @@
-name: Upstream Sync (pingdotgg/t3code)
+name: Upstream Sync (Emanuele-web04/synara)
 
 on:
   schedule:
@@ -6,10 +6,15 @@ on:
     - cron: "0 1 * * *"
   workflow_dispatch:
     inputs:
-      lookback_hours:
-        description: "Hours to look back for merged PRs and commits"
+      since_iso:
+        description: "Optional ISO-8601 start timestamp override (blank = auto: checkpoint/24h, or fork baseline on first run)"
         required: false
-        default: "26"
+        default: ""
+        type: string
+      lookback_hours:
+        description: "Optional lookback hours override (default: 24h after first checkpoint)"
+        required: false
+        default: ""
         type: string
       dry_run:
         description: "Preview results in workflow summary without creating an issue"
@@ -27,12 +32,12 @@ permissions:
   issues: write
 
 concurrency:
-  group: upstream-t3code-sync
+  group: upstream-sync
   cancel-in-progress: false
 
 jobs:
   scan:
-    name: Scan pingdotgg/t3code for core fixes & ideas
+    name: Scan Emanuele-web04/synara for core & security updates
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -47,9 +52,10 @@ jobs:
       - name: Scan upstream and log GitHub issue
         env:
           GITHUB_TOKEN: ${{ github.token }}
-          UPSTREAM_REPO: pingdotgg/t3code
+          UPSTREAM_REPO: Emanuele-web04/synara
           TARGET_REPO: ${{ github.repository }}
-          LOOKBACK_HOURS: ${{ github.event.inputs.lookback_hours || '26' }}
+          SINCE_ISO: ${{ github.event.inputs.since_iso || '' }}
+          LOOKBACK_HOURS: ${{ github.event.inputs.lookback_hours || '' }}
           DRY_RUN: ${{ github.event.inputs.dry_run || 'false' }}
           INCLUDE_ALL_CATEGORIES: ${{ github.event.inputs.include_all_categories || 'false' }}
-        run: node scripts/scan-upstream-t3code.ts
+        run: node scripts/scan-upstream.ts

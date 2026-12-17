@@ -1,33 +1,41 @@
 #!/usr/bin/env node
 /**
- * Daily upstream scanner for `pingdotgg/t3code`.
+ * Daily upstream scanner for `Emanuele-web04/synara`.
  *
- * Scans recently merged pull requests and direct default-branch commits from
- * the upstream repository, classifies core/performance/security/bugfix/feature
- * ideas relevant to Saint Hyper Agent, deduplicates against previously logged
- * `upstream-sync` issues, and opens (or appends to) a daily digest GitHub issue
- * on the target repository for manual review.
+ * - First run (no checkpoint issue found for the upstream repo): scans from the
+ *   Saint fork/rename baseline (`INITIAL_FORK_SINCE`, right after v1.0.9 / PR #2006)
+ *   up to the current time.
+ * - Subsequent runs (checkpoint exists): scans the last 24 hours (or from the
+ *   last checkpoint if a scheduled run was slightly delayed, capped at 7 days).
+ * - Classifies Core & Security merged PRs and direct default-branch commits,
+ *   deduplicates against previously logged `upstream-sync` issues, and opens
+ *   (or appends to) a daily digest GitHub issue with an embedded checkpoint
+ *   marker for the next run.
  *
  * Designed to run with Node.js 24+ built-ins (no npm install required).
  */
 
 import { appendFileSync } from "node:fs";
 
-const UPSTREAM_REPO = (process.env.UPSTREAM_REPO ?? "pingdotgg/t3code").trim();
+const UPSTREAM_REPO = (process.env.UPSTREAM_REPO ?? "Emanuele-web04/synara").trim();
 const TARGET_REPO = (
   process.env.TARGET_REPO ??
   process.env.GITHUB_REPOSITORY ??
   "Locotine/saint-hyper-agent"
 ).trim();
 const GITHUB_TOKEN = (process.env.GITHUB_TOKEN ?? process.env.GH_TOKEN ?? "").trim();
-const LOOKBACK_HOURS = Math.max(
-  1,
-  Math.min(24 * 30, Number.parseInt(process.env.LOOKBACK_HOURS ?? "26", 10) || 26),
-);
+// Right after PR #2006 (2026-10-25T21:47:19Z), the last upstream commit included in Saint v1.0.10.
+const INITIAL_FORK_SINCE = (process.env.INITIAL_FORK_SINCE ?? "2026-10-25T21:47:20Z").trim();
+const EXPLICIT_SINCE_ISO = (process.env.SINCE_ISO ?? "").trim();
+const EXPLICIT_LOOKBACK_HOURS_RAW = (process.env.LOOKBACK_HOURS ?? "").trim();
+const DEFAULT_SUBSEQUENT_LOOKBACK_HOURS = 24;
+const MAX_CHECKPOINT_CATCHUP_DAYS = 7;
 const DRY_RUN = /^(?:1|true|yes)$/i.test(process.env.DRY_RUN ?? "");
 const INCLUDE_ALL_CATEGORIES = /^(?:1|true|yes)$/i.test(process.env.INCLUDE_ALL_CATEGORIES ?? "");
 const LABEL_NAME = "upstream-sync";
-const MAX_PR_FILE_LOOKUPS = 40;
+const MAX_PR_FILE_LOOKUPS = 60;
+const MAX_SEARCH_PAGES = 5;
+const MAX_COMMIT_PAGES = 10;
 const MAX_BODY_CHARS = 60_000;
 
 type CategoryId = "security" | "core" | "performance" | "bugfix" | "idea";
@@ -104,6 +112,7 @@ interface GitHubIssue {
   readonly state: string;
   readonly body: string | null;
   readonly html_url: string;
+  readonly created_at: string;
 }
 
 const BOT_LOGIN_RE = /(?:\[bot\]$|^dependabot|^renovate|^github-actions|^vercel|^changeset-bot)/i;
@@ -150,6 +159,37 @@ function getVietnamDateString(date: Date): string {
   // UTC+7 (Asia/Ho_Chi_Minh)
   const vnMs = date.getTime() + 7 * 60 * 60 * 1000;
   return new Date(vnMs).toISOString().slice(0, 10);
+}
+
+function toIsoSeconds(date: Date): string {
+  return date.toISOString().replace(/\.\d{3}Z$/, "Z");
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function buildCheckpointMarker(checkedAtIso: string): string {
+  return `<!-- upstream-sync-checkpoint: repo=${UPSTREAM_REPO} checked_at=${checkedAtIso} -->`;
+}
+
+function extractCheckpointIso(text: string): string | null {
+  const re = new RegExp(
+    `<!--\\s*upstream-sync-checkpoint:\\s*repo=${escapeRegExp(UPSTREAM_REPO)}\\s+checked_at=([^\\s]+)\\s*-->`,
+    "g",
+  );
+  let latestMs = -1;
+  let latestIso: string | null = null;
+  for (const match of text.matchAll(re)) {
+    const candidate = match[1];
+    if (!candidate) continue;
+    const ms = Date.parse(candidate);
+    if (Number.isFinite(ms) && ms > latestMs) {
+      latestMs = ms;
+      latestIso = toIsoSeconds(new Date(ms));
+    }
+  }
+  return latestIso;
 }
 
 /**
@@ -237,7 +277,6 @@ function classifyItem(input: {
   if (SECURITY_RE.test(input.title) || input.labels.some((l) => /security/i.test(l))) {
     return { category: "security", priority: "high" };
   }
-  // Core & architecture (including core performance/reliability improvements).
   if (touchesCorePath || (!hasFileList && !isUiOnlyTitle && CORE_RE.test(input.title))) {
     const isHighImpact =
       BUGFIX_RE.test(input.title) ||
@@ -277,52 +316,73 @@ async function fetchPreviouslySeen(): Promise<{
   readonly seenPrNumbers: Set<number>;
   readonly seenCommitShas: Set<string>;
   readonly existingTodayIssue: GitHubIssue | null;
+  readonly lastCheckpointIso: string | null;
   readonly todayDateStr: string;
 }> {
   const todayDateStr = getVietnamDateString(new Date());
   const seenPrNumbers = new Set<number>();
   const seenCommitShas = new Set<string>();
   let existingTodayIssue: GitHubIssue | null = null;
+  let lastCheckpointIso: string | null = null;
+  let lastCheckpointMs = -1;
+
+  const noteCheckpoint = (iso: string | null) => {
+    if (!iso) return;
+    const ms = Date.parse(iso);
+    if (Number.isFinite(ms) && ms > lastCheckpointMs) {
+      lastCheckpointMs = ms;
+      lastCheckpointIso = toIsoSeconds(new Date(ms));
+    }
+  };
 
   if (!GITHUB_TOKEN && DRY_RUN) {
-    return { seenPrNumbers, seenCommitShas, existingTodayIssue, todayDateStr };
+    return {
+      seenPrNumbers,
+      seenCommitShas,
+      existingTodayIssue,
+      lastCheckpointIso,
+      todayDateStr,
+    };
   }
 
   try {
     const issues = await ghFetchJson<GitHubIssue[]>(
       `https://api.github.com/repos/${TARGET_REPO}/issues?labels=${encodeURIComponent(LABEL_NAME)}&state=all&sort=created&direction=desc&per_page=50`,
     );
-    const prUrlRe = new RegExp(
-      `github\\.com/${UPSTREAM_REPO.replace("/", "\\/")}/pull/(\\d+)`,
-      "g",
-    );
+    const prUrlRe = new RegExp(`github\\.com/${escapeRegExp(UPSTREAM_REPO)}/pull/(\\d+)`, "g");
     const commitUrlRe = new RegExp(
-      `github\\.com/${UPSTREAM_REPO.replace("/", "\\/")}/commit/([0-9a-f]{7,40})`,
+      `github\\.com/${escapeRegExp(UPSTREAM_REPO)}/commit/([0-9a-f]{7,40})`,
       "g",
     );
 
     for (const issue of issues) {
+      const isForThisUpstream = issue.title.includes(UPSTREAM_REPO);
       if (
         existingTodayIssue === null &&
         issue.state === "open" &&
+        isForThisUpstream &&
         issue.title.includes(todayDateStr)
       ) {
         existingTodayIssue = issue;
       }
       const body = issue.body ?? "";
+      noteCheckpoint(extractCheckpointIso(body));
+      if (isForThisUpstream && lastCheckpointIso === null) {
+        noteCheckpoint(issue.created_at);
+      }
       for (const m of body.matchAll(prUrlRe)) {
         seenPrNumbers.add(Number.parseInt(m[1]!, 10));
       }
       for (const m of body.matchAll(commitUrlRe)) {
         seenCommitShas.add(m[1]!.slice(0, 7));
       }
-      // Also check comments on today's open issue to avoid duplicate comments on re-runs.
       if (existingTodayIssue && issue.number === existingTodayIssue.number) {
         const comments = await ghFetchJson<Array<{ readonly body?: string | null }>>(
           `https://api.github.com/repos/${TARGET_REPO}/issues/${issue.number}/comments?per_page=50`,
         ).catch(() => []);
         for (const comment of comments) {
           const cBody = comment.body ?? "";
+          noteCheckpoint(extractCheckpointIso(cBody));
           for (const m of cBody.matchAll(prUrlRe)) {
             seenPrNumbers.add(Number.parseInt(m[1]!, 10));
           }
@@ -339,7 +399,56 @@ async function fetchPreviouslySeen(): Promise<{
     console.warn("Warning: could not fetch existing issues in dry-run mode:", error);
   }
 
-  return { seenPrNumbers, seenCommitShas, existingTodayIssue, todayDateStr };
+  return {
+    seenPrNumbers,
+    seenCommitShas,
+    existingTodayIssue,
+    lastCheckpointIso,
+    todayDateStr,
+  };
+}
+
+function resolveScanWindow(input: {
+  readonly now: Date;
+  readonly lastCheckpointIso: string | null;
+}): { readonly sinceIso: string; readonly modeDescription: string } {
+  const { now, lastCheckpointIso } = input;
+  if (EXPLICIT_SINCE_ISO) {
+    const parsed = Date.parse(EXPLICIT_SINCE_ISO);
+    if (!Number.isFinite(parsed)) {
+      throw new Error(`Invalid SINCE_ISO timestamp: "${EXPLICIT_SINCE_ISO}"`);
+    }
+    return {
+      sinceIso: toIsoSeconds(new Date(parsed)),
+      modeDescription: "manual `since_iso` override",
+    };
+  }
+  if (EXPLICIT_LOOKBACK_HOURS_RAW) {
+    const hours = Math.max(
+      1,
+      Math.min(24 * 365, Number.parseInt(EXPLICIT_LOOKBACK_HOURS_RAW, 10) || 24),
+    );
+    return {
+      sinceIso: toIsoSeconds(new Date(now.getTime() - hours * 60 * 60 * 1000)),
+      modeDescription: `manual ${hours}h lookback`,
+    };
+  }
+  if (lastCheckpointIso !== null) {
+    const twentyFourHoursAgoMs = now.getTime() - DEFAULT_SUBSEQUENT_LOOKBACK_HOURS * 60 * 60 * 1000;
+    const maxCatchupFloorMs = now.getTime() - MAX_CHECKPOINT_CATCHUP_DAYS * 24 * 60 * 60 * 1000;
+    const checkpointMs = Date.parse(lastCheckpointIso);
+    const effectiveMs = Number.isFinite(checkpointMs)
+      ? Math.max(maxCatchupFloorMs, Math.min(twentyFourHoursAgoMs, checkpointMs))
+      : twentyFourHoursAgoMs;
+    return {
+      sinceIso: toIsoSeconds(new Date(effectiveMs)),
+      modeDescription: `24h incremental (last checkpoint \`${lastCheckpointIso}\`)`,
+    };
+  }
+  return {
+    sinceIso: INITIAL_FORK_SINCE,
+    modeDescription: `initial baseline scan since Saint fork & rename (after v1.0.9 / #2006)`,
+  };
 }
 
 async function fetchUpstreamItems(
@@ -352,16 +461,21 @@ async function fetchUpstreamItems(
   );
   const defaultBranch = repoInfo.default_branch ?? "main";
 
-  // 1. Fetch merged pull requests via Search API (avoids scanning closed-unmerged PRs).
+  // 1. Fetch merged pull requests via Search API (paginated).
   const searchQuery = `repo:${UPSTREAM_REPO} is:pr is:merged merged:>=${sinceIso}`;
-  const searchResult = await ghFetchJson<{ readonly items: GitHubSearchIssueItem[] }>(
-    `https://api.github.com/search/issues?q=${encodeURIComponent(searchQuery)}&sort=updated&order=desc&per_page=100`,
-  );
+  const allSearchItems: GitHubSearchIssueItem[] = [];
+  for (let page = 1; page <= MAX_SEARCH_PAGES; page += 1) {
+    const searchResult = await ghFetchJson<{ readonly items: GitHubSearchIssueItem[] }>(
+      `https://api.github.com/search/issues?q=${encodeURIComponent(searchQuery)}&sort=updated&order=desc&per_page=100&page=${page}`,
+    );
+    allSearchItems.push(...searchResult.items);
+    if (searchResult.items.length < 100) break;
+  }
 
   const items: UpstreamItem[] = [];
   const mergedPrNumbersThisWindow = new Set<number>();
 
-  const candidatePrs = searchResult.items.filter((pr) => {
+  const candidatePrs = allSearchItems.filter((pr) => {
     mergedPrNumbersThisWindow.add(pr.number);
     if (seenPrNumbers.has(pr.number)) return false;
     const author = pr.user?.login ?? "unknown";
@@ -408,12 +522,17 @@ async function fetchUpstreamItems(
     });
   }
 
-  // 2. Fetch direct commits on default branch (catch commits not linked to a merged PR).
-  const commits = await ghFetchJson<GitHubCommitItem[]>(
-    `https://api.github.com/repos/${UPSTREAM_REPO}/commits?sha=${encodeURIComponent(defaultBranch)}&since=${encodeURIComponent(sinceIso)}&per_page=100`,
-  );
+  // 2. Fetch direct commits on default branch (paginated).
+  const allCommits: GitHubCommitItem[] = [];
+  for (let page = 1; page <= MAX_COMMIT_PAGES; page += 1) {
+    const pageCommits = await ghFetchJson<GitHubCommitItem[]>(
+      `https://api.github.com/repos/${UPSTREAM_REPO}/commits?sha=${encodeURIComponent(defaultBranch)}&since=${encodeURIComponent(sinceIso)}&per_page=100&page=${page}`,
+    );
+    allCommits.push(...pageCommits);
+    if (pageCommits.length < 100) break;
+  }
 
-  for (const commit of commits) {
+  for (const commit of allCommits) {
     const shortSha = commit.sha.slice(0, 7);
     if (seenCommitShas.has(shortSha)) continue;
     const rawMessage = commit.commit.message ?? "";
@@ -486,10 +605,12 @@ function priorityBadge(priority: Priority): string {
 function formatIssueMarkdown(input: {
   readonly items: ReadonlyArray<UpstreamItem>;
   readonly sinceIso: string;
+  readonly checkedAtIso: string;
+  readonly modeDescription: string;
   readonly todayDateStr: string;
   readonly isFollowUpComment: boolean;
 }): string {
-  const { items, sinceIso, todayDateStr, isFollowUpComment } = input;
+  const { items, sinceIso, checkedAtIso, modeDescription, todayDateStr, isFollowUpComment } = input;
   const prCount = items.filter((i) => i.kind === "pr").length;
   const commitCount = items.filter((i) => i.kind === "commit").length;
   const highCount = items.filter((i) => i.priority === "high").length;
@@ -499,7 +620,7 @@ function formatIssueMarkdown(input: {
     lines.push(`## 🔄 Additional upstream updates (${todayDateStr})`);
   } else {
     lines.push(
-      `> Daily upstream scan of **[${UPSTREAM_REPO}](https://github.com/${UPSTREAM_REPO})** (since \`${sinceIso}\`, window \`${LOOKBACK_HOURS}h\`).`,
+      `> Upstream scan of **[${UPSTREAM_REPO}](https://github.com/${UPSTREAM_REPO})** (since \`${sinceIso}\`, mode: ${modeDescription}).`,
       `> Review items below and tick the ones worth porting or adapting to **Saint Hyper Agent**.`,
     );
   }
@@ -510,7 +631,7 @@ function formatIssueMarkdown(input: {
     "| :--- | :---: |",
     `| Merged PRs | **${prCount}** |`,
     `| Direct Commits | **${commitCount}** |`,
-    `| 🔴 High Priority (Core / Perf / Security) | **${highCount}** |`,
+    `| 🔴 High Priority (Core / Security) | **${highCount}** |`,
     "",
   );
 
@@ -540,13 +661,13 @@ function formatIssueMarkdown(input: {
     lines.push("");
   }
 
-  lines.push("---", `_Generated automatically by \`.github/workflows/upstream-t3code-sync.yml\`._`);
-
-  const rendered = lines.join("\n").trim() + "\n";
-  if (rendered.length <= MAX_BODY_CHARS) {
-    return rendered;
+  const footer = `\n---\n_Generated automatically by \`.github/workflows/upstream-sync.yml\`._\n${buildCheckpointMarker(checkedAtIso)}\n`;
+  const bodyContent = lines.join("\n").trim();
+  const maxContentLen = MAX_BODY_CHARS - footer.length - 80;
+  if (bodyContent.length <= maxContentLen) {
+    return `${bodyContent}${footer}`;
   }
-  return `${rendered.slice(0, MAX_BODY_CHARS)}\n\n_(Truncated due to GitHub issue size limit.)_\n`;
+  return `${bodyContent.slice(0, maxContentLen)}\n\n_(Truncated due to GitHub issue size limit.)_${footer}`;
 }
 
 async function ensureUpstreamLabel(): Promise<void> {
@@ -566,7 +687,7 @@ async function ensureUpstreamLabel(): Promise<void> {
     body: JSON.stringify({
       name: LABEL_NAME,
       color: "0e8a16",
-      description: `Daily upstream ideas & core fixes scanned from ${UPSTREAM_REPO}`,
+      description: `Daily upstream core & security updates scanned from ${UPSTREAM_REPO}`,
     }),
   }).catch(() => {});
 }
@@ -582,20 +703,21 @@ function writeStepSummary(markdown: string): void {
 }
 
 async function main(): Promise<void> {
-  const sinceDate = new Date(Date.now() - LOOKBACK_HOURS * 60 * 60 * 1000);
-  const sinceIso = sinceDate.toISOString().replace(/\.\d{3}Z$/, "Z");
+  const now = new Date();
+  const checkedAtIso = toIsoSeconds(now);
 
-  const { seenPrNumbers, seenCommitShas, existingTodayIssue, todayDateStr } =
+  const { seenPrNumbers, seenCommitShas, existingTodayIssue, lastCheckpointIso, todayDateStr } =
     await fetchPreviouslySeen();
+  const { sinceIso, modeDescription } = resolveScanWindow({ now, lastCheckpointIso });
   const items = await fetchUpstreamItems(sinceIso, seenPrNumbers, seenCommitShas);
 
   console.log(
-    `Scanned ${UPSTREAM_REPO} since ${sinceIso}: found ${items.length} new relevant item(s).`,
+    `Scanned ${UPSTREAM_REPO} since ${sinceIso} (${modeDescription}): found ${items.length} new relevant item(s).`,
   );
 
   if (items.length === 0) {
     writeStepSummary(
-      `### Upstream Sync (${UPSTREAM_REPO} — ${todayDateStr})\n\nNo new relevant merged PRs or core commits found since \`${sinceIso}\`. No issue created.`,
+      `### Upstream Sync (${UPSTREAM_REPO} — ${todayDateStr})\n\nNo new relevant merged PRs or core commits found since \`${sinceIso}\` (${modeDescription}). No issue created.`,
     );
     return;
   }
@@ -606,12 +728,16 @@ async function main(): Promise<void> {
   const body = formatIssueMarkdown({
     items,
     sinceIso,
+    checkedAtIso,
+    modeDescription,
     todayDateStr,
     isFollowUpComment: existingTodayIssue !== null,
   });
 
   if (DRY_RUN) {
-    console.log(`\n=== DRY RUN TITLE ===\n${title}\n\n=== DRY RUN BODY ===\n${body}`);
+    console.log(
+      `\n=== DRY RUN TITLE ===\n${title}\n\n=== DRY RUN BODY ===\n${body.slice(0, 4000)}`,
+    );
     writeStepSummary(`### DRY RUN — ${title}\n\n${body}`);
     return;
   }

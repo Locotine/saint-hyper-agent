@@ -222,17 +222,11 @@ function findApprovedIdentityLine(
   return index === -1 ? null : index;
 }
 
-const approvedUpstreamSyncFiles = new Set<string>([
-  `.github/workflows/upstream-${retiredFirstName}-sync.yml`,
-  `scripts/scan-upstream-${retiredFirstName}.ts`,
-]);
-
 export function findBrandIdentityViolations(
   files: readonly BrandIdentityFile[],
 ): BrandIdentityViolation[] {
   const violations: BrandIdentityViolation[] = [];
   for (const file of files) {
-    if (approvedUpstreamSyncFiles.has(file.path)) continue;
     if (containsForbiddenIdentity(file.path)) {
       violations.push({ path: file.path, line: null, text: file.path });
     }

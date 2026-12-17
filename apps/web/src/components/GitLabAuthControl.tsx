@@ -3,10 +3,12 @@
 
 import type { GitLabAuthStatus } from "@saint/contracts";
 import type { HostId } from "@saint/shared/hostId";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 
 import { apiFor } from "~/hosts/hostApi";
+import { hostConnections } from "~/hosts/hostConnectionRegistry";
 import { readLocalNativeApi } from "~/nativeApi";
+import { addHostWsTransportStateListener } from "~/wsTransportEvents";
 import { SidebarIconButton } from "./SidebarIconButton";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
@@ -48,6 +50,10 @@ function formatExpiryTime(expiresAt: string | null): string | null {
 }
 
 const GITLAB_URL_STORAGE_PREFIX = "saint:gitlab-url:v1:";
+const INITIAL_STATUS_RETRY_DELAYS_MS = [1_000, 3_000, 6_000] as const;
+
+const subscribeHostConnections = (listener: () => void) => hostConnections.subscribe(listener);
+const getServerHostTransport = () => undefined;
 
 function readStoredGitLabUrl(hostId: HostId): string {
   try {
@@ -82,6 +88,11 @@ export function GitLabAuthControl(props: {
   const [busy, setBusy] = useState(false);
   const [gitlabUrlInput, setGitlabUrlInput] = useState(() => readStoredGitLabUrl(hostId));
   const notifiedExpiredRef = useRef(false);
+  const hostTransport = useSyncExternalStore(
+    subscribeHostConnections,
+    () => hostConnections.peek(hostId),
+    getServerHostTransport,
+  );
 
   useEffect(() => {
     setGitlabUrlInput(readStoredGitLabUrl(hostId));
@@ -99,14 +110,16 @@ export function GitLabAuthControl(props: {
     return api?.git?.gitLabAuth ?? null;
   }, [hostId]);
 
-  const refreshStatus = useCallback(async () => {
+  const refreshStatus = useCallback(async (): Promise<boolean> => {
     const authApi = resolveAuthApi();
-    if (!authApi) return;
+    if (!authApi) return false;
     try {
       const next = await authApi.status();
       setStatus(next);
+      return true;
     } catch {
-      // Older remote servers may not implement gitLabAuth yet; stay hidden.
+      // Older remote servers may not implement gitLabAuth yet, or the socket may still be warming up.
+      return false;
     }
   }, [resolveAuthApi]);
 
@@ -116,8 +129,45 @@ export function GitLabAuthControl(props: {
       notifiedExpiredRef.current = false;
       return;
     }
-    void refreshStatus();
-  }, [offline, refreshStatus]);
+
+    let cancelled = false;
+    let retryTimer: number | null = null;
+    let retryIndex = 0;
+
+    const clearRetryTimer = () => {
+      if (retryTimer !== null) {
+        window.clearTimeout(retryTimer);
+        retryTimer = null;
+      }
+    };
+
+    const runRefresh = async () => {
+      clearRetryTimer();
+      const loaded = await refreshStatus();
+      if (cancelled || loaded) return;
+      const delayMs = INITIAL_STATUS_RETRY_DELAYS_MS[retryIndex];
+      if (delayMs === undefined) return;
+      retryIndex += 1;
+      retryTimer = window.setTimeout(() => {
+        retryTimer = null;
+        void runRefresh();
+      }, delayMs);
+    };
+
+    void runRefresh();
+
+    const unsubscribeTransportState = addHostWsTransportStateListener(hostId, (state) => {
+      if (cancelled || state !== "open") return;
+      retryIndex = 0;
+      void runRefresh();
+    });
+
+    return () => {
+      cancelled = true;
+      clearRetryTimer();
+      unsubscribeTransportState();
+    };
+  }, [hostId, hostTransport, offline, refreshStatus]);
 
   // Poll status while a device-authorization flow is waiting for browser approval.
   useEffect(() => {

@@ -22,6 +22,30 @@ import type { WhatsNewEntry } from "./logic";
 
 export const WHATS_NEW_ENTRIES: readonly WhatsNewEntry[] = [
   {
+    version: "1.5.11",
+    date: "Dec 17",
+    features: [
+      {
+        id: "gitlab-key-icon-immediate-startup",
+        title: "Remote host GitLab key icon on startup",
+        description:
+          "The GitLab key icon now appears immediately alongside each remote host's connection status on app launch instead of waiting until you switch views and return.",
+      },
+      {
+        id: "live-gitlab-token-terminal-reload",
+        title: "Automatic GitLab token reload in running terminals",
+        description:
+          "Renewing an expired GitLab session now refreshes git, gitlab-login, glab, and shell environment variables automatically in already-open terminals without restarting them.",
+      },
+      {
+        id: "explorer-out-of-root-downloads-and-stability",
+        title: "Stable Explorer Back/Up navigation & out-of-root downloads",
+        description:
+          "Navigating outside the active project folder on remote hosts no longer triggers WebSocket reconnect loops, and downloading browsed files or ZIP folders works while preserving multi-client isolation.",
+      },
+    ],
+  },
+  {
     version: "1.5.8",
     date: "Dec 15",
     features: [

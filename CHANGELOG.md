@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.5.11 — 2026-12-17
+
+**Fixed the remote host GitLab key icon not appearing immediately on app startup, and switched the daily 08:00 ICT upstream Core & Security sync workflow to `Emanuele-web04/synara` with automatic checkpoint tracking.**
+
+### Improved
+
+- **Checkpoint-based daily upstream Core & Security sync (`.github/workflows/upstream-sync.yml`, `scripts/scan-upstream.ts`)**: switched the scheduled 08:00 ICT (01:00 UTC) scanner to `Emanuele-web04/synara`; the first run scans from the Saint fork & rename baseline (after `v1.0.9` / `#2006`) to the present with pagination, and subsequent daily runs scan incrementally from the last 24h / saved checkpoint while deduplicating previously logged PRs and commits.
+
+### Fixed
+
+- **Remote host GitLab key icon appears immediately on app launch (`apps/web/src/components/GitLabAuthControl.tsx`)**: subscribed `GitLabAuthControl` to `hostConnections` and `addHostWsTransportStateListener` (`open` state) with bounded startup retries (`1s` → `3s` → `6s`) so the GitLab key icon loads and displays alongside the remote host status dot on initial launch without requiring navigating away and back.
+
 ## 1.5.10 — 2026-12-16
 
 **Fixed Explorer Back/Up navigation causing infinite WebSocket reconnect loops on client-scoped remote hosts, allowed downloading browsed files and ZIP folders outside the active project root while preserving multi-client isolation, added automatic live GitLab token reload for running terminals after re-login, and added a daily upstream Core & Security sync workflow.**
