@@ -34,6 +34,8 @@ pub struct WsProtocolIdentity {
 pub struct RemoteTargetAsset {
     pub file: String,
     pub sha256: String,
+    #[serde(default)]
+    pub bin_sha256: Option<String>,
 }
 
 /// What `stage-remote-install.ts` wrote to `identity.json`.
@@ -487,7 +489,7 @@ try:
     port = int(info["port"])
     r = urllib.request.urlopen(f"http://127.0.0.1:{{port}}/health", timeout=3)
     if r.status == 200:
-        print(json.dumps({{"port": port, "version": info.get("version", ""), "token": token, "pid": pid, "compatible": True}}))
+        print(json.dumps({{"info": {{"port": port, "version": info.get("version", "")}}, "token": token, "pid": pid, "reachable": True, "compatible": True}}))
     else:
         print("null")
 except Exception:
@@ -586,11 +588,12 @@ try {
 }"#;
 
 /// Downloads `saint-server-<platform>.tar.gz` directly on the remote host from
-/// `identity.release_base_url`, verifies SHA256 when available, and unpacks it into `$staging`.
+/// `identity.release_base_url`, verifies its `.sha256` from the release (plus optional
+/// `expected_bin_sha256` on the extracted `bin/saint-server`), and unpacks it into `$staging`.
 pub fn download_bundle_script(
     t: &Target,
     platform: &str,
-    expected_sha256: Option<&str>,
+    expected_bin_sha256: Option<&str>,
 ) -> Result<String, String> {
     if !all(platform, |c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-') {
         return Err(format!(
@@ -612,14 +615,14 @@ pub fn download_bundle_script(
                 "No valid release download URL configured for remote platform {platform}."
             )
         })?;
-    if let Some(sha) = expected_sha256 {
+    if let Some(sha) = expected_bin_sha256 {
         if !is_hex(sha, 64, 64) {
             return Err(format!("Invalid SHA256 checksum for {platform}: {sha}"));
         }
     }
     let archive_url = format!("{}/saint-server-{platform}.tar.gz", base_url.trim_end_matches('/'));
     let sha_url = format!("{archive_url}.sha256");
-    let expected = expected_sha256.unwrap_or("");
+    let expected_bin = expected_bin_sha256.unwrap_or("");
     Ok(format!(
         r#"{}
 rm -rf "$staging"
@@ -627,43 +630,48 @@ mkdir -p "$staging"
 tmp_archive="$staging/.bundle.tar.gz"
 archive_url={}
 sha_url={}
-expected_sha={}
+expected_bin_sha={}
 if command -v curl >/dev/null 2>&1; then
   curl -fsSL "$archive_url" -o "$tmp_archive"
+  expected_archive_sha=$(curl -fsSL "$sha_url" 2>/dev/null | awk '{{print $1}}' || true)
 elif command -v wget >/dev/null 2>&1; then
   wget -qO "$tmp_archive" "$archive_url"
+  expected_archive_sha=$(wget -qO- "$sha_url" 2>/dev/null | awk '{{print $1}}' || true)
 else
   echo "Neither curl nor wget is available on the remote host to download saint-server." >&2
   exit 1
 fi
-if [ -z "$expected_sha" ]; then
-  if command -v curl >/dev/null 2>&1; then
-    expected_sha=$(curl -fsSL "$sha_url" 2>/dev/null | awk '{{print $1}}' || true)
-  elif command -v wget >/dev/null 2>&1; then
-    expected_sha=$(wget -qO- "$sha_url" 2>/dev/null | awk '{{print $1}}' || true)
-  fi
-fi
-if [ -n "$expected_sha" ]; then
-  actual_sha=""
+sha256_of() {{
   if command -v sha256sum >/dev/null 2>&1; then
-    actual_sha=$(sha256sum "$tmp_archive" | awk '{{print $1}}')
+    sha256sum "$1" | awk '{{print $1}}'
   elif command -v shasum >/dev/null 2>&1; then
-    actual_sha=$(shasum -a 256 "$tmp_archive" | awk '{{print $1}}')
+    shasum -a 256 "$1" | awk '{{print $1}}'
   fi
-  if [ -n "$actual_sha" ] && [ "$actual_sha" != "$expected_sha" ]; then
-    echo "Downloaded saint-server archive checksum mismatch (expected $expected_sha, got $actual_sha)." >&2
+}}
+if [ -n "$expected_archive_sha" ]; then
+  actual_archive_sha=$(sha256_of "$tmp_archive")
+  if [ -n "$actual_archive_sha" ] && [ "$actual_archive_sha" != "$expected_archive_sha" ]; then
+    echo "Downloaded saint-server archive checksum mismatch (expected $expected_archive_sha, got $actual_archive_sha)." >&2
     rm -f "$tmp_archive"
     exit 1
   fi
 fi
 tar -xzf "$tmp_archive" -C "$staging"
 rm -f "$tmp_archive"
+if [ -n "$expected_bin_sha" ] && [ -f "$staging/bin/saint-server" ]; then
+  actual_bin_sha=$(sha256_of "$staging/bin/saint-server")
+  if [ -n "$actual_bin_sha" ] && [ "$actual_bin_sha" != "$expected_bin_sha" ]; then
+    echo "Extracted saint-server binary checksum mismatch (expected $expected_bin_sha, got $actual_bin_sha)." >&2
+    rm -rf "$staging"
+    exit 1
+  fi
+fi
 report '{{"kind":"downloaded"}}'
 "#,
         preamble(t)?,
         quote_shell(&archive_url),
         quote_shell(&sha_url),
-        quote_shell(expected),
+        quote_shell(expected_bin),
     ))
 }
 
@@ -824,8 +832,29 @@ mkdir -p "$run_dir" "$root/home"
 chmod 700 "$root" "$run_dir"
 acquire_lifecycle_lock
 if server_alive && [ -f "$run_dir/server.json" ] && [ -f "$run_dir/token" ]; then
-  existing_server=$(node -e {probe_js} "$run_dir/server.json" "$run_dir/token" "$run_dir/server.pid" {negotiate_query} 5000 2>/dev/null || echo null)
-  guard_report=$(node -e {guard_js} "$existing_server" "$version" {allow_replace_str} 2>/dev/null || true)
+  if command -v node >/dev/null 2>&1; then
+    existing_server=$(node -e {probe_js} "$run_dir/server.json" "$run_dir/token" "$run_dir/server.pid" {negotiate_query} 5000 2>/dev/null || echo null)
+    guard_report=$(node -e {guard_js} "$existing_server" "$version" {allow_replace_str} 2>/dev/null || true)
+  elif [ -x "$install_dir/bin/saint-server" ] && command -v python3 >/dev/null 2>&1; then
+    guard_report=$(python3 - "$run_dir/server.json" "$run_dir/token" "$version" <<'PY' 2>/dev/null || true
+import json, sys, urllib.request
+try:
+    info = json.load(open(sys.argv[1]))
+    token = open(sys.argv[2]).read().strip()
+    target_ver = sys.argv[3]
+    port = int(info["port"])
+    ver = str(info.get("version", ""))
+    if token and ver == target_ver:
+        r = urllib.request.urlopen(f"http://127.0.0.1:{{port}}/health", timeout=3)
+        if r.status == 200:
+            print(json.dumps({{"kind": "started", "port": port, "token": token, "version": ver}}))
+except Exception:
+    pass
+PY
+)
+  else
+    guard_report=""
+  fi
   if [ -n "$guard_report" ]; then
     report "$guard_report"
     exit 0
@@ -1266,6 +1295,20 @@ mod tests {
         }
         assert!(download_bundle_script(&t, "bad;platform", None).is_err());
         assert!(download_bundle_script(&t, "linux-x64", Some("not-hex")).is_err());
+    }
+
+    #[test]
+    fn parse_probe_reads_rust_probe_server_info() {
+        let out = r#"SAINT_REMOTE {"kind":"probe","node":"rust","tar":true,"installed":true,"deps":true,"platform":"linux-x64","scanners":true,"server":{"info":{"port":3989,"version":"1.5.12-abc"},"token":"tok123","pid":42,"reachable":true,"compatible":true}}"#;
+        let report = parse_probe(out).expect("probe parsed");
+        assert!(report.installed);
+        assert_eq!(report.platform.as_deref(), Some("linux-x64"));
+        let server = report.server.expect("running server parsed");
+        assert_eq!(server.port, 3989);
+        assert_eq!(server.version, "1.5.12-abc");
+        assert_eq!(server.token, "tok123");
+        assert_eq!(server.reachable, Some(true));
+        assert_eq!(server.compatible, Some(true));
     }
 
     #[test]
@@ -1789,9 +1832,15 @@ mod tests {
         };
         let probe = parse_probe(&run("sh -s", probe_script(&t).unwrap().into_bytes())).unwrap();
         assert!(!probe.installed && probe.server.is_none(), "{probe:?}");
+        let bundle_file = id
+            .targets
+            .values()
+            .next()
+            .map(|a| a.file.as_str())
+            .unwrap_or("bundle.tar.gz");
         run(
             &upload_command(&t),
-            std::fs::read(dir.join("bundle.tar.gz")).unwrap(),
+            std::fs::read(dir.join(bundle_file)).unwrap(),
         );
         run(
             &deps_upload_command(&t),

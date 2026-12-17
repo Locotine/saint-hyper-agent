@@ -1,10 +1,10 @@
 #!/usr/bin/env bun
 // FILE: stage-remote-install.ts
 // Purpose: Stages what the desktop uploads to a Remote SSH host into
-//          `apps/desktop-rust/resources/remote-install/`: multi-arch native Rust
-//          `saint-server` bundles (`bundle-<os>-<arch>.tar.gz`), backward-compatible
-//          `bundle.tar.gz`, an empty placeholder `deps.tar.gz`, and `identity.json`
-//          (`runtime: "rust"`, `targets`, `releaseBaseUrl`).
+//          `apps/desktop-rust/resources/remote-install/`: deterministic multi-arch
+//          native Rust `saint-server` bundles (`bundle-<os>-<arch>.tar.gz`), an
+//          empty placeholder `deps.tar.gz`, and `identity.json` (`runtime: "rust"`,
+//          `targets` with `sha256` + `binSha256`, `releaseBaseUrl`).
 // Layer: Build / Packaging script
 
 import * as Crypto from "node:crypto";
@@ -86,7 +86,7 @@ function tarHeader(path: string, size: number, mtime: number, mode: number): Buf
 }
 
 function tarGz(entries: readonly Entry[]): Buffer {
-  const mtime = Math.floor(Date.now() / 1000);
+  const mtime = 0;
   const chunks: Buffer[] = [];
   for (const entry of entries) {
     chunks.push(tarHeader(entry.path, entry.contents.length, mtime, entry.mode), entry.contents);
@@ -94,7 +94,13 @@ function tarGz(entries: readonly Entry[]): Buffer {
     if (pad > 0) chunks.push(Buffer.alloc(pad, 0));
   }
   chunks.push(Buffer.alloc(1024, 0));
-  return Zlib.gzipSync(Buffer.concat(chunks));
+  const gz = Buffer.from(Zlib.gzipSync(Buffer.concat(chunks), { level: 9 }));
+  // Zero gzip header mtime (bytes 4..7) and normalize OS byte (byte 9 = Unix) for determinism.
+  if (gz.length >= 10 && gz[0] === 0x1f && gz[1] === 0x8b) {
+    gz.writeUInt32LE(0, 4);
+    gz[9] = 3;
+  }
+  return gz;
 }
 
 function resolveTargetBinary(spec: RemoteTargetSpec, currentHost: string | null): string | null {
@@ -107,16 +113,18 @@ function resolveTargetBinary(spec: RemoteTargetSpec, currentHost: string | null)
       Path.join(extraDir, `saint-server-${spec.rustTriple}`),
     );
   }
-  candidates.push(
-    Path.join(repoRoot, "target", spec.rustTriple, "release", "saint-server"),
-    Path.join(repoRoot, "apps/desktop-rust/binaries", `saint-server-${spec.rustTriple}`),
-  );
+  candidates.push(Path.join(repoRoot, "target", spec.rustTriple, "release", "saint-server"));
   if (currentHost === spec.platform) {
     candidates.push(
       Path.join(repoRoot, "target/release/saint-server"),
       Path.join(repoRoot, "target/debug/saint-server"),
-      Path.join(repoRoot, "apps/desktop-rust/binaries/saint-server"),
     );
+  }
+  candidates.push(
+    Path.join(repoRoot, "apps/desktop-rust/binaries", `saint-server-${spec.rustTriple}`),
+  );
+  if (currentHost === spec.platform) {
+    candidates.push(Path.join(repoRoot, "apps/desktop-rust/binaries/saint-server"));
   }
   for (const candidate of candidates) {
     if (FS.existsSync(candidate) && FS.statSync(candidate).isFile()) {
@@ -137,6 +145,7 @@ const releaseBaseUrl =
 const staged: Array<{
   platform: string;
   file: string;
+  source: string;
   archive: Buffer;
   archiveSha256: string;
   binSha256: string;
@@ -149,13 +158,11 @@ for (const spec of REMOTE_TARGETS) {
   const binContents = FS.readFileSync(binPath);
   const archive = tarGz([{ path: "bin/saint-server", contents: binContents, mode: 0o755 }]);
   const archiveSha256 = Crypto.createHash("sha256").update(archive).digest("hex");
-  const binSha256 = Crypto.createHash("sha256")
-    .update(`${spec.platform}\0bin/saint-server\0`)
-    .update(binContents)
-    .digest("hex");
+  const binSha256 = Crypto.createHash("sha256").update(binContents).digest("hex");
   staged.push({
     platform: spec.platform,
     file: `bundle-${spec.platform}.tar.gz`,
+    source: Path.relative(repoRoot, binPath) || binPath,
     archive,
     archiveSha256,
     binSha256,
@@ -184,19 +191,14 @@ const depsSha = Crypto.createHash("sha256").update(emptyDepsArchive).digest("hex
 FS.rmSync(outDir, { recursive: true, force: true });
 FS.mkdirSync(outDir, { recursive: true });
 
-const targets: Record<string, { file: string; sha256: string }> = {};
+const targets: Record<string, { file: string; sha256: string; binSha256: string }> = {};
 for (const item of staged) {
   FS.writeFileSync(Path.join(outDir, item.file), item.archive);
-  targets[item.platform] = { file: item.file, sha256: item.archiveSha256 };
-}
-
-// Keep `bundle.tar.gz` for backward compatibility with older loaders/tests.
-const defaultBundle =
-  staged.find((item) => item.platform === currentHost) ??
-  staged.find((item) => item.platform === "linux-x64") ??
-  staged[0];
-if (defaultBundle) {
-  FS.writeFileSync(Path.join(outDir, "bundle.tar.gz"), defaultBundle.archive);
+  targets[item.platform] = {
+    file: item.file,
+    sha256: item.archiveSha256,
+    binSha256: item.binSha256,
+  };
 }
 FS.writeFileSync(Path.join(outDir, "deps.tar.gz"), emptyDepsArchive);
 
@@ -218,7 +220,10 @@ FS.writeFileSync(Path.join(outDir, "identity.json"), `${JSON.stringify(identity,
 const summary =
   staged.length > 0
     ? staged
-        .map((item) => `${item.platform} (${(item.sizeBytes / (1024 * 1024)).toFixed(1)} MiB)`)
+        .map(
+          (item) =>
+            `${item.platform} (${(item.sizeBytes / (1024 * 1024)).toFixed(1)} MiB -> ${(item.archive.length / (1024 * 1024)).toFixed(1)} MiB, from ${item.source})`,
+        )
         .join(", ")
     : "release-download-only (no local POSIX binary)";
 console.log(

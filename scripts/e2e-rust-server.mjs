@@ -1155,9 +1155,16 @@ async function runRemoteSshRoundTripSuite() {
     if (r.status !== 0) throw new Error(r.stderr || r.stdout);
     const id = JSON.parse(fs.readFileSync(path.join(installDir, "identity.json"), "utf8"));
     if (id.runtime !== "rust") throw new Error(`Expected runtime=rust, got ${id.runtime}`);
-    if (!fs.existsSync(path.join(installDir, "bundle.tar.gz")))
-      throw new Error("bundle.tar.gz missing");
-    return `version=${id.version}, runtime=${id.runtime}`;
+    if (!id.releaseBaseUrl) throw new Error("releaseBaseUrl missing");
+    const hostKey = `${process.platform}-${process.arch}`;
+    const target = id.targets?.[hostKey];
+    if (!target) throw new Error(`targets.${hostKey} missing in identity.json`);
+    if (!target.sha256 || !target.binSha256) throw new Error(`checksums missing for ${hostKey}`);
+    if (!fs.existsSync(path.join(installDir, target.file)))
+      throw new Error(`${target.file} missing`);
+    if (fs.existsSync(path.join(installDir, "bundle.tar.gz")))
+      throw new Error("duplicate bundle.tar.gz should not be emitted when targets exist");
+    return `version=${id.version}, runtime=${id.runtime}, target=${hostKey}`;
   });
 
   await check(
@@ -1169,9 +1176,11 @@ async function runRemoteSshRoundTripSuite() {
       fs.mkdirSync(versionDir, { recursive: true });
       fs.mkdirSync(dataHome, { recursive: true });
 
+      const hostKey = `${process.platform}-${process.arch}`;
+      const bundleFile = id.targets?.[hostKey]?.file ?? "bundle.tar.gz";
       const untar = spawnSync(
         "tar",
-        ["-xzf", path.join(installDir, "bundle.tar.gz"), "-C", versionDir],
+        ["-xzf", path.join(installDir, bundleFile), "-C", versionDir],
         { encoding: "utf8" },
       );
       if (untar.status !== 0) throw new Error(`tar extract failed: ${untar.stderr}`);

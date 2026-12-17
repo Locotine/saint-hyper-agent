@@ -16,7 +16,10 @@ use axum::{
     Json,
     body::Body,
     extract::{Query, State},
-    http::{HeaderMap, HeaderValue, StatusCode, header::CONTENT_TYPE},
+    http::{
+        HeaderMap, HeaderValue, StatusCode,
+        header::{CONTENT_DISPOSITION, CONTENT_TYPE},
+    },
     response::{IntoResponse, Response},
 };
 use serde_json::json;
@@ -175,13 +178,84 @@ pub async fn get_workspace_download(
         Ok(p) => p,
         Err(msg) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))).into_response(),
     };
+    let sanitize_filename = |name: &str| -> String {
+        name.chars()
+            .map(|c| if matches!(c, '"' | '\\' | '\r' | '\n' | '/') { '_' } else { c })
+            .collect()
+    };
+    if target.is_dir() {
+        let dir_name = target
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("folder");
+        let zip_name = format!("{}.zip", sanitize_filename(dir_name));
+        let tmp_zip = std::env::temp_dir().join(format!(
+            "saint-dl-{}.zip",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let parent = target.parent().unwrap_or_else(|| Path::new(cwd));
+        let zipped = tokio::process::Command::new("zip")
+            .arg("-rq")
+            .arg(&tmp_zip)
+            .arg(dir_name)
+            .current_dir(parent)
+            .status()
+            .await
+            .map(|s| s.success())
+            .unwrap_or(false)
+            || tokio::process::Command::new("python3")
+                .args(["-m", "zipfile", "-c"])
+                .arg(&tmp_zip)
+                .arg(dir_name)
+                .current_dir(parent)
+                .status()
+                .await
+                .map(|s| s.success())
+                .unwrap_or(false);
+        if !zipped {
+            let _ = tokio::fs::remove_file(&tmp_zip).await;
+            return (
+                StatusCode::NOT_IMPLEMENTED,
+                Json(json!({ "error": "Neither zip nor python3 is available to archive directories." })),
+            )
+                .into_response();
+        }
+        let bytes = tokio::fs::read(&tmp_zip).await;
+        let _ = tokio::fs::remove_file(&tmp_zip).await;
+        return match bytes {
+            Ok(data) => {
+                let mut resp = Response::new(Body::from(data));
+                *resp.status_mut() = StatusCode::OK;
+                resp.headers_mut()
+                    .insert(CONTENT_TYPE, HeaderValue::from_static("application/zip"));
+                if let Ok(cd) = HeaderValue::from_str(&format!("attachment; filename=\"{zip_name}\""))
+                {
+                    resp.headers_mut().insert(CONTENT_DISPOSITION, cd);
+                }
+                resp
+            }
+            Err(_) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": "Failed to read zipped directory." })),
+            )
+                .into_response(),
+        };
+    }
     match tokio::fs::read(&target).await {
         Ok(bytes) => {
             let mime = mime_guess::from_path(&target).first_or_octet_stream();
+            let file_name = target
+                .file_name()
+                .and_then(|s| s.to_str())
+                .map(&sanitize_filename)
+                .unwrap_or_else(|| "download".to_string());
             let mut resp = Response::new(Body::from(bytes));
             *resp.status_mut() = StatusCode::OK;
             if let Ok(hv) = HeaderValue::from_str(mime.as_ref()) {
                 resp.headers_mut().insert(CONTENT_TYPE, hv);
+            }
+            if let Ok(cd) = HeaderValue::from_str(&format!("attachment; filename=\"{file_name}\"")) {
+                resp.headers_mut().insert(CONTENT_DISPOSITION, cd);
             }
             resp
         }

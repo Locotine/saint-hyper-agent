@@ -1738,14 +1738,14 @@ impl RemoteSshManager {
                         } else if !remote_platform.is_empty() && identity.release_base_url.is_some()
                         {
                             step("uploading")?;
-                            let expected_sha = identity
+                            let expected_bin_sha = identity
                                 .targets
                                 .get(remote_platform)
-                                .map(|asset| asset.sha256.as_str());
+                                .and_then(|asset| asset.bin_sha256.as_deref());
                             let download_script = scripts::download_bundle_script(
                                 &target,
                                 remote_platform,
-                                expected_sha,
+                                expected_bin_sha,
                             )
                             .map_err(ConnectError::Transient)?;
                             let download = self
