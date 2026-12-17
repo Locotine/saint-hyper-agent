@@ -363,7 +363,7 @@ function makeFakeCodexBinary(dir: string, input: FakeCodexOptions) {
         "  fi",
         "fi",
         'if [ "$SAINT_FAKE_CODEX_REQUIRE_TOOL_ISOLATION" = "1" ]; then',
-        '  for required in "features.shell_tool=false" "features.unified_exec=false" "include_apply_patch_tool=false" "features.js_repl=false" "features.code_mode=false" "features.multi_agent=false" "features.apps=false" "features.connectors=false" "features.plugins=false" "features.tool_search=false" "web_search=\\\"disabled\\\"" "tools.view_image=false" "features.imagegen=false" "features.artifact=false" "features.memory_tool=false"; do',
+        '  for required in "features.shell_tool=false" "features.unified_exec=false" "features.js_repl=false" "features.code_mode=false" "features.multi_agent=false" "features.apps=false" "features.connectors=false" "features.plugins=false" "features.tool_search=false" "web_search=\\\"disabled\\\"" "features.artifact=false" "features.memory_tool=false"; do',
         '    printf "%s\n" "$config_overrides" | grep -F -x -- "$required" >/dev/null || { printf "%s\n" "missing tool override: $required" >&2; exit 24; }',
         "  done",
         '  node -e \'const fs=require("node:fs"); const text=fs.readFileSync(process.argv[1],"utf8"); const match=/^model_catalog_json\\s*=\\s*"([^"]+)"/m.exec(text); if(!match) process.exit(1); const model=JSON.parse(fs.readFileSync(match[1],"utf8")).models[0]; if(model.apply_patch_tool_type!==null||model.experimental_supported_tools.length!==0||JSON.stringify(model.input_modalities)!=="[\\\"text\\\"]") process.exit(2);\' "$CODEX_HOME/config.toml" || {',

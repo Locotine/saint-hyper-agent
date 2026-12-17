@@ -451,10 +451,31 @@ const LEGACY_TOOL_CONFIG_OVERRIDES = [
 ] as const;
 
 /**
- * Every entry uses Codex's highest-precedence `--config` channel. Unknown
- * feature names are accepted by 0.105 and remain useful as newer tool
- * surfaces appear. The private text-only model catalog additionally prevents
- * 0.105 model metadata from forcing apply_patch or usable image reads.
+ * Codex 0.177+ rejects any `--config` key missing from its schema and fails the
+ * whole command. These names are gone from that schema, so they are written
+ * only to the private config.toml: older CLIs still read them there, and
+ * newer ones ignore them.
+ */
+const CONFIG_FILE_ONLY_KEYS: ReadonlySet<string> = new Set([
+  "tools.view_image",
+  "include_apply_patch_tool",
+  "experimental_use_freeform_apply_patch",
+  "features.apps_mcp_gateway",
+  "features.imagegen",
+  "features.artifact_tool",
+  "features.dynamic_tools",
+]);
+
+function configOverrideKey(override: string): string {
+  const separator = override.indexOf("=");
+  return separator === -1 ? override : override.slice(0, separator);
+}
+
+/**
+ * Every entry uses Codex's highest-precedence `--config` channel, excluding
+ * legacy keys that Codex 0.177+ rejects on the command line (which remain in
+ * the private config.toml). The private text-only model catalog additionally
+ * prevents 0.105 model metadata from forcing apply_patch or usable image reads.
  */
 export function buildCodexTextGenerationCliConfigArgs(
   modelCatalogPath: string,
@@ -463,7 +484,7 @@ export function buildCodexTextGenerationCliConfigArgs(
     ...LEGACY_TOOL_CONFIG_OVERRIDES,
     ...TOOL_FEATURES_DISABLED.map((feature) => `features.${feature}=false`),
     `model_catalog_json=${JSON.stringify(modelCatalogPath)}`,
-  ];
+  ].filter((override) => !CONFIG_FILE_ONLY_KEYS.has(configOverrideKey(override)));
   return overrides.flatMap((override) => ["--config", override]);
 }
 

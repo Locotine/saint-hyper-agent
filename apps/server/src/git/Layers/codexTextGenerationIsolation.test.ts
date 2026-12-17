@@ -234,7 +234,6 @@ it.layer(NodeServices.layer)("Codex text-generation isolation", (it) => {
       for (const expected of [
         "features.shell_tool=false",
         "features.unified_exec=false",
-        "include_apply_patch_tool=false",
         "features.js_repl=false",
         "features.code_mode=false",
         "features.multi_agent=false",
@@ -243,13 +242,18 @@ it.layer(NodeServices.layer)("Codex text-generation isolation", (it) => {
         "features.plugins=false",
         "features.tool_search=false",
         'web_search="disabled"',
-        "tools.view_image=false",
-        "features.imagegen=false",
         "features.artifact=false",
         "features.memory_tool=false",
         `model_catalog_json=${JSON.stringify(catalogPath)}`,
       ]) {
         expect(overrides).toContain(expected);
+      }
+      for (const configFileOnly of [
+        "include_apply_patch_tool=false",
+        "tools.view_image=false",
+        "features.imagegen=false",
+      ]) {
+        expect(overrides).not.toContain(configFileOnly);
       }
       expect(args.filter((value) => value === "--config")).toHaveLength(overrides.length);
 
