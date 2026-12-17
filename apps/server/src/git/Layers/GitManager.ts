@@ -1388,7 +1388,7 @@ export const makeGitManager = Effect.gen(function* () {
   );
 
   const status: GitManagerShape["status"] = Effect.fnUntraced(function* (input) {
-    const details = yield* gitCore.statusDetails(input.cwd);
+    const details = yield* gitCore.statusDetails(input.cwd, { includeRemoteMetadata: false });
 
     const pr =
       details.branch !== null

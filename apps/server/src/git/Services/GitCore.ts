@@ -237,7 +237,10 @@ export interface GitCoreShape {
    * Read detailed working tree / branch status from local refs. Opportunistic background
    * refresh may update a later read; this response does not guarantee latest remote state.
    */
-  readonly statusDetails: (cwd: string) => Effect.Effect<GitStatusDetails, GitCommandError>;
+  readonly statusDetails: (
+    cwd: string,
+    options?: { readonly includeRemoteMetadata?: boolean },
+  ) => Effect.Effect<GitStatusDetails, GitCommandError>;
 
   /**
    * Read action preconditions from local refs without collecting paths, contents or diff stats.

@@ -1704,8 +1704,13 @@ export const makeGitCore = (options?: { executeOverride?: GitCoreShape["execute"
         return branchLastCommit;
       });
 
-    const readStatusDetails = (cwd: string, refreshUpstream: boolean) =>
+    const readStatusDetails = (
+      cwd: string,
+      refreshUpstream: boolean,
+      options: { readonly includeRemoteMetadata?: boolean } = {},
+    ) =>
       Effect.gen(function* () {
+        const includeRemoteMetadata = options.includeRemoteMetadata ?? true;
         const operation = "GitCore.statusDetails.isInsideWorkTree";
         const args = ["rev-parse", "--is-inside-work-tree"] as const;
         const isInsideWorkTree = yield* executeGit(operation, cwd, args, {
@@ -1802,9 +1807,9 @@ export const makeGitCore = (options?: { executeOverride?: GitCoreShape["execute"
         // helpers `listGitBranches` uses so the two stay consistent; each lookup degrades to a
         // safe default on failure so it never breaks the status read. `resolvePrimaryRemoteName`
         // returns "origin" only when that remote exists, so it doubles as the origin check.
-        const primaryRemoteName = yield* resolvePrimaryRemoteName(cwd).pipe(
-          Effect.catch(() => Effect.succeed(null)),
-        );
+        const primaryRemoteName = includeRemoteMetadata
+          ? yield* resolvePrimaryRemoteName(cwd).pipe(Effect.catch(() => Effect.succeed(null)))
+          : null;
         const defaultBranchName =
           primaryRemoteName === null
             ? null
@@ -1908,7 +1913,14 @@ export const makeGitCore = (options?: { executeOverride?: GitCoreShape["execute"
         };
       });
 
-    const statusDetails: GitCoreShape["statusDetails"] = (cwd) => readStatusDetails(cwd, true);
+    const statusDetails: GitCoreShape["statusDetails"] = (cwd, options) =>
+      readStatusDetails(
+        cwd,
+        true,
+        options?.includeRemoteMetadata !== undefined
+          ? { includeRemoteMetadata: options.includeRemoteMetadata }
+          : undefined,
+      );
 
     const readActionStatus: GitCoreShape["readActionStatus"] = (cwd) =>
       Effect.gen(function* () {
