@@ -81,23 +81,41 @@ impl SessionInner {
         }
     }
 
+    fn normalize_path_str(p: &Path) -> String {
+        let canon = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        let raw = canon.to_string_lossy().replace('\\', "/");
+        raw.strip_prefix("//?/").unwrap_or(&raw).to_string()
+    }
+
     fn url_to_relative_and_name(&self, url: &str) -> (Option<String>, String) {
         let stripped = url.strip_prefix("file://").unwrap_or(url);
         #[cfg(windows)]
         let stripped = stripped.strip_prefix('/').unwrap_or(stripped);
         let decoded = stripped.replace("%20", " ");
         let p = Path::new(&decoded);
-        let canon_cwd = std::fs::canonicalize(&self.cwd).unwrap_or_else(|_| self.cwd.clone());
-        let canon_p = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-        let source_name = canon_p
+        let norm_cwd = Self::normalize_path_str(&self.cwd);
+        let norm_p = Self::normalize_path_str(p);
+        let source_name = Path::new(&norm_p)
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or(url)
             .to_string();
-        if let Ok(rel) = canon_p.strip_prefix(&canon_cwd) {
-            let rel_str = rel.to_string_lossy().replace('\\', "/");
-            if !rel_str.is_empty() {
-                return (Some(rel_str), source_name);
+        let prefix = if norm_cwd.ends_with('/') {
+            norm_cwd.clone()
+        } else {
+            format!("{norm_cwd}/")
+        };
+        #[cfg(windows)]
+        let rel = if norm_p.to_ascii_lowercase().starts_with(&prefix.to_ascii_lowercase()) {
+            Some(norm_p[prefix.len()..].to_string())
+        } else {
+            None
+        };
+        #[cfg(not(windows))]
+        let rel = norm_p.strip_prefix(&prefix).map(ToString::to_string);
+        if let Some(r) = rel {
+            if !r.is_empty() {
+                return (Some(r), source_name);
             }
         }
         (None, source_name)
@@ -106,8 +124,7 @@ impl SessionInner {
     fn file_url_for_rel(&self, rel: &str) -> String {
         let abs = resolve_contained_path(&self.cwd, rel)
             .unwrap_or_else(|_| self.cwd.join(rel));
-        let canon = std::fs::canonicalize(&abs).unwrap_or(abs);
-        let s = canon.to_string_lossy().replace('\\', "/").replace(' ', "%20");
+        let s = Self::normalize_path_str(&abs).replace(' ', "%20");
         if s.starts_with('/') {
             format!("file://{s}")
         } else {
