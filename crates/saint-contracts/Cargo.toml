@@ -1,0 +1,13 @@
+[package]
+name = "saint-contracts"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Shared Rust wire contracts mirroring packages/contracts for saint-server"
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
