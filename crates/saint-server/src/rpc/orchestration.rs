@@ -183,10 +183,7 @@ async fn dispatch_command(state: Arc<AppState>, payload: Value) -> Result<Value,
                     candidate = groups_root.join(format!("{base_slug}-{n}"));
                 }
                 let _ = std::fs::create_dir_all(&candidate);
-                std::fs::canonicalize(&candidate)
-                    .unwrap_or(candidate)
-                    .to_string_lossy()
-                    .to_string()
+                normalize_display_path(&std::fs::canonicalize(&candidate).unwrap_or(candidate))
             } else {
                 let p = Path::new(raw_root);
                 if !p.exists() && create_if_missing {
@@ -198,10 +195,7 @@ async fn dispatch_command(state: Arc<AppState>, payload: Value) -> Result<Value,
                         "ORCHESTRATION_COMMAND_REJECTED",
                     ));
                 }
-                std::fs::canonicalize(p)
-                    .unwrap_or_else(|_| p.to_path_buf())
-                    .to_string_lossy()
-                    .to_string()
+                normalize_display_path(&std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()))
             };
 
             if kind != "group" && !Path::new(&workspace_root).is_dir() {
@@ -624,6 +618,20 @@ struct LiveTurnRequest {
     cwd: Option<String>,
 }
 
+fn normalize_display_path(p: &Path) -> String {
+    let s = p.to_string_lossy();
+    #[cfg(windows)]
+    {
+        if let Some(stripped) = s.strip_prefix(r"\\?\UNC\") {
+            return format!(r"\\{stripped}");
+        }
+        if let Some(stripped) = s.strip_prefix(r"\\?\") {
+            return stripped.to_string();
+        }
+    }
+    s.to_string()
+}
+
 fn resolve_provider_binary(provider: &str) -> Option<(String, &'static str)> {
     let bin = match provider {
         "claudeAgent" => "claude",
@@ -638,18 +646,41 @@ fn resolve_provider_binary(provider: &str) -> Option<(String, &'static str)> {
         "antigravity" => "antigravity",
         _ => return None,
     };
+    #[cfg(windows)]
+    let exts: &[&str] = &[".exe", ".cmd", ".bat", ""];
+    #[cfg(not(windows))]
+    let exts: &[&str] = &[""];
+
+    let mut dirs: Vec<std::path::PathBuf> = Vec::new();
     if let Ok(path_var) = std::env::var("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            let candidate = dir.join(bin);
+        dirs.extend(std::env::split_paths(&path_var));
+    }
+    if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
+        let h = std::path::PathBuf::from(home);
+        dirs.push(h.join(".local/bin"));
+        dirs.push(h.join(".bun/bin"));
+        dirs.push(h.join(".local/share/mise/shims"));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        dirs.push(std::path::PathBuf::from("/opt/homebrew/bin"));
+        dirs.push(std::path::PathBuf::from("/usr/local/bin"));
+    }
+    #[cfg(windows)]
+    {
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            dirs.push(std::path::PathBuf::from(appdata).join("npm"));
+        }
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            dirs.push(std::path::PathBuf::from(local).join("Programs"));
+        }
+    }
+    for dir in dirs {
+        for ext in exts {
+            let candidate = dir.join(format!("{bin}{ext}"));
             if candidate.is_file() {
                 return Some((candidate.to_string_lossy().to_string(), bin));
             }
-        }
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        let local_bin = std::path::PathBuf::from(home).join(".local/bin").join(bin);
-        if local_bin.is_file() {
-            return Some((local_bin.to_string_lossy().to_string(), bin));
         }
     }
     None
@@ -675,7 +706,25 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
         }),
     );
 
-    let mut cmd = tokio::process::Command::new(&bin_path);
+    let mut cmd = {
+        #[cfg(windows)]
+        {
+            let lower = bin_path.to_ascii_lowercase();
+            let mut c = if lower.ends_with(".cmd") || lower.ends_with(".bat") {
+                let mut shell = tokio::process::Command::new("cmd");
+                shell.args(["/C", &bin_path]);
+                shell
+            } else {
+                tokio::process::Command::new(&bin_path)
+            };
+            c.creation_flags(0x0800_0000);
+            c
+        }
+        #[cfg(not(windows))]
+        {
+            tokio::process::Command::new(&bin_path)
+        }
+    };
     cmd.env_remove("CLAUDECODE");
     if let Some(cwd) = &req.cwd {
         if std::path::Path::new(cwd).is_dir() {

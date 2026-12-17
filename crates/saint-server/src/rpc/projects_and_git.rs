@@ -266,20 +266,33 @@ pub async fn handle(_state: Arc<AppState>, method: &str, payload: Value) -> Resu
                 .and_then(Value::as_str)
                 .ok_or_else(|| RpcError::new("Missing path or cwd."))?;
             let editor = payload.get("editor").and_then(Value::as_str).unwrap_or("cursor");
-            let bin = match editor {
-                "vscode" | "code" => "code",
-                "cursor" => "cursor",
-                "zed" => "zed",
-                "windsurf" => "windsurf",
-                _ => {
-                    if cfg!(target_os = "macos") {
-                        "open"
-                    } else {
-                        "xdg-open"
-                    }
+            let bin = if cfg!(target_os = "windows") {
+                match editor {
+                    "vscode" | "code" => "code.cmd",
+                    "cursor" => "cursor.cmd",
+                    "windsurf" => "windsurf.cmd",
+                    "zed" => "zed.exe",
+                    _ => "cmd",
+                }
+            } else {
+                match editor {
+                    "vscode" | "code" => "code",
+                    "cursor" => "cursor",
+                    "zed" => "zed",
+                    "windsurf" => "windsurf",
+                    _ if cfg!(target_os = "macos") => "open",
+                    _ => "xdg-open",
                 }
             };
-            let _ = tokio::process::Command::new(bin).arg(target).spawn();
+            let mut cmd = tokio::process::Command::new(bin);
+            if bin == "cmd" {
+                cmd.args(["/C", "start", "", target]);
+            } else {
+                cmd.arg(target);
+            }
+            #[cfg(windows)]
+            cmd.creation_flags(0x0800_0000);
+            let _ = cmd.spawn();
             Ok(json!({ "ok": true, "editor": bin, "path": target }))
         }
 

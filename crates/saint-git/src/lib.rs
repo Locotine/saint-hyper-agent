@@ -43,11 +43,14 @@ pub struct GitBranchInfo {
 }
 
 fn run_git(cwd: &Path, args: &[&str]) -> Result<String, GitError> {
-    let output = Command::new("git")
-        .args(args)
-        .current_dir(cwd)
-        .env("LC_ALL", "C")
-        .output()?;
+    let mut cmd = Command::new("git");
+    cmd.args(args).current_dir(cwd).env("LC_ALL", "C");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let output = cmd.output()?;
     if !output.status.success() {
         return Err(GitError::CommandFailed {
             code: output.status.code(),

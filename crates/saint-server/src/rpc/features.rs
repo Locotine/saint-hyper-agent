@@ -646,7 +646,7 @@ pub async fn handle(
                             }
                         }
                     }
-                    let verdict = if findings_count > 0 { "warn" } else { "pass" };
+                    let verdict = if findings_count > 0 { "fail" } else { "pass" };
                     let _ = db.insert_cyber_assessment(
                         &assessment_id,
                         project_id,

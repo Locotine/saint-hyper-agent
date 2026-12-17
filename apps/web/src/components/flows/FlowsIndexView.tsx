@@ -247,7 +247,10 @@ export function FlowTemplateStarter({
 
   return (
     <section aria-label="Start from a template" className="flex flex-col gap-3">
-      <ButtonGroup label="Templates" className="flex-wrap [&_button]:!w-auto [&_button]:px-3">
+      <ButtonGroup
+        label="Templates"
+        className="flex-wrap rounded-2xl sm:rounded-full [&_button]:!w-auto [&_button]:px-3"
+      >
         {list.map((template) => (
           <Button
             key={template.id}
