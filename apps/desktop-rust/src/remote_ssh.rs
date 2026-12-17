@@ -233,6 +233,16 @@ pub(crate) fn sanitize_download_file_name_for_platform(name: &str, is_windows: b
     }
 }
 
+fn local_posix_platform() -> Option<&'static str> {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("linux", "x86_64") => Some("linux-x64"),
+        ("linux", "aarch64") => Some("linux-arm64"),
+        ("macos", "aarch64") => Some("darwin-arm64"),
+        ("macos", "x86_64") => Some("darwin-x64"),
+        _ => None,
+    }
+}
+
 fn is_windows_missing_posix_shell_stderr(stderr: &str) -> bool {
     let lower = stderr.to_ascii_lowercase();
     lower.contains("'sh' is not recognized")
@@ -1694,35 +1704,95 @@ impl RemoteSshManager {
                         )));
                     }
                     let dir = self.install_dir().map_err(ConnectError::Transient)?;
-                    step("uploading")?;
-                    let upload = self
-                        .run_ssh(
-                            entry,
-                            &scripts::upload_command(&target),
-                            SshInput::File(dir.join("bundle.tar.gz")),
-                            UPLOAD_TIMEOUT,
-                        )
-                        .map_err(ConnectError::from_run_err)?;
-                    if upload.code != Some(0) {
-                        return Err(ConnectError::Transient(Self::failure_message(
-                            "upload the server",
-                            &upload,
-                        )));
-                    }
-                    if !probe.deps_installed {
-                        let deps = self
+                    if identity.runtime.as_deref() == Some("rust") {
+                        let remote_platform = probe.platform.as_deref().unwrap_or("");
+                        let staged_target = identity
+                            .targets
+                            .get(remote_platform)
+                            .map(|asset| (dir.join(&asset.file), asset.sha256.as_str()));
+                        let local_bundle = match staged_target {
+                            Some((ref path, _)) if path.is_file() => Some(path.clone()),
+                            _ if Some(remote_platform) == local_posix_platform()
+                                && dir.join("bundle.tar.gz").is_file() =>
+                            {
+                                Some(dir.join("bundle.tar.gz"))
+                            }
+                            _ => None,
+                        };
+                        if let Some(bundle_path) = local_bundle {
+                            step("uploading")?;
+                            let upload = self
+                                .run_ssh(
+                                    entry,
+                                    &scripts::upload_command(&target),
+                                    SshInput::File(bundle_path),
+                                    UPLOAD_TIMEOUT,
+                                )
+                                .map_err(ConnectError::from_run_err)?;
+                            if upload.code != Some(0) {
+                                return Err(ConnectError::Transient(Self::failure_message(
+                                    "upload the server",
+                                    &upload,
+                                )));
+                            }
+                        } else if !remote_platform.is_empty() && identity.release_base_url.is_some()
+                        {
+                            step("uploading")?;
+                            let expected_sha = identity
+                                .targets
+                                .get(remote_platform)
+                                .map(|asset| asset.sha256.as_str());
+                            let download_script = scripts::download_bundle_script(
+                                &target,
+                                remote_platform,
+                                expected_sha,
+                            )
+                            .map_err(ConnectError::Transient)?;
+                            let download = self
+                                .run_script(entry, &download_script, UPLOAD_TIMEOUT)
+                                .map_err(ConnectError::from_run_err)?;
+                            if !scripts::has_report(&download.stdout, "downloaded") {
+                                return Err(ConnectError::Transient(Self::failure_message(
+                                    "download the server",
+                                    &download,
+                                )));
+                            }
+                        } else {
+                            return Err(ConnectError::Transient(format!(
+                                "No remote-install binary for platform '{remote_platform}' and no release download URL configured."
+                            )));
+                        }
+                    } else {
+                        step("uploading")?;
+                        let upload = self
                             .run_ssh(
                                 entry,
-                                &scripts::deps_upload_command(&target),
-                                SshInput::File(dir.join("deps.tar.gz")),
+                                &scripts::upload_command(&target),
+                                SshInput::File(dir.join("bundle.tar.gz")),
                                 UPLOAD_TIMEOUT,
                             )
                             .map_err(ConnectError::from_run_err)?;
-                        if deps.code != Some(0) {
+                        if upload.code != Some(0) {
                             return Err(ConnectError::Transient(Self::failure_message(
-                                "upload the dependencies",
-                                &deps,
+                                "upload the server",
+                                &upload,
                             )));
+                        }
+                        if !probe.deps_installed {
+                            let deps = self
+                                .run_ssh(
+                                    entry,
+                                    &scripts::deps_upload_command(&target),
+                                    SshInput::File(dir.join("deps.tar.gz")),
+                                    UPLOAD_TIMEOUT,
+                                )
+                                .map_err(ConnectError::from_run_err)?;
+                            if deps.code != Some(0) {
+                                return Err(ConnectError::Transient(Self::failure_message(
+                                    "upload the dependencies",
+                                    &deps,
+                                )));
+                            }
                         }
                     }
                     step("installing")?;

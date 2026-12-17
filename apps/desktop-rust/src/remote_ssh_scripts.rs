@@ -28,6 +28,14 @@ pub struct WsProtocolIdentity {
     pub required_capabilities: Vec<String>,
 }
 
+/// One pre-staged native Rust server bundle for a specific POSIX target (`linux-x64`, `darwin-arm64`, ...).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteTargetAsset {
+    pub file: String,
+    pub sha256: String,
+}
+
 /// What `stage-remote-install.ts` wrote to `identity.json`.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -50,6 +58,13 @@ pub struct InstallIdentity {
     /// Backend runtime kind: `"rust"` for standalone native `saint-server`, or `None`/legacy `"node"`.
     #[serde(default)]
     pub runtime: Option<String>,
+    /// Pre-staged native Rust server archives keyed by `<os>-<arch>` (e.g. `linux-x64`, `darwin-arm64`).
+    #[serde(default)]
+    pub targets: std::collections::BTreeMap<String, RemoteTargetAsset>,
+    /// Base URL for downloading `saint-server-<os>-<arch>.tar.gz` directly on the remote host
+    /// when the desktop bundle does not include a local archive for that platform.
+    #[serde(default)]
+    pub release_base_url: Option<String>,
 }
 
 pub struct Target<'a> {
@@ -569,6 +584,88 @@ try {
 }
 ' "$@"
 }"#;
+
+/// Downloads `saint-server-<platform>.tar.gz` directly on the remote host from
+/// `identity.release_base_url`, verifies SHA256 when available, and unpacks it into `$staging`.
+pub fn download_bundle_script(
+    t: &Target,
+    platform: &str,
+    expected_sha256: Option<&str>,
+) -> Result<String, String> {
+    if !all(platform, |c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-') {
+        return Err(format!(
+            "Unsupported remote platform for server download: {platform}"
+        ));
+    }
+    let base_url = t
+        .identity
+        .release_base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| {
+            u.starts_with("https://")
+                || u.starts_with("http://127.0.0.1")
+                || u.starts_with("http://localhost")
+        })
+        .ok_or_else(|| {
+            format!(
+                "No valid release download URL configured for remote platform {platform}."
+            )
+        })?;
+    if let Some(sha) = expected_sha256 {
+        if !is_hex(sha, 64, 64) {
+            return Err(format!("Invalid SHA256 checksum for {platform}: {sha}"));
+        }
+    }
+    let archive_url = format!("{}/saint-server-{platform}.tar.gz", base_url.trim_end_matches('/'));
+    let sha_url = format!("{archive_url}.sha256");
+    let expected = expected_sha256.unwrap_or("");
+    Ok(format!(
+        r#"{}
+rm -rf "$staging"
+mkdir -p "$staging"
+tmp_archive="$staging/.bundle.tar.gz"
+archive_url={}
+sha_url={}
+expected_sha={}
+if command -v curl >/dev/null 2>&1; then
+  curl -fsSL "$archive_url" -o "$tmp_archive"
+elif command -v wget >/dev/null 2>&1; then
+  wget -qO "$tmp_archive" "$archive_url"
+else
+  echo "Neither curl nor wget is available on the remote host to download saint-server." >&2
+  exit 1
+fi
+if [ -z "$expected_sha" ]; then
+  if command -v curl >/dev/null 2>&1; then
+    expected_sha=$(curl -fsSL "$sha_url" 2>/dev/null | awk '{{print $1}}' || true)
+  elif command -v wget >/dev/null 2>&1; then
+    expected_sha=$(wget -qO- "$sha_url" 2>/dev/null | awk '{{print $1}}' || true)
+  fi
+fi
+if [ -n "$expected_sha" ]; then
+  actual_sha=""
+  if command -v sha256sum >/dev/null 2>&1; then
+    actual_sha=$(sha256sum "$tmp_archive" | awk '{{print $1}}')
+  elif command -v shasum >/dev/null 2>&1; then
+    actual_sha=$(shasum -a 256 "$tmp_archive" | awk '{{print $1}}')
+  fi
+  if [ -n "$actual_sha" ] && [ "$actual_sha" != "$expected_sha" ]; then
+    echo "Downloaded saint-server archive checksum mismatch (expected $expected_sha, got $actual_sha)." >&2
+    rm -f "$tmp_archive"
+    exit 1
+  fi
+fi
+tar -xzf "$tmp_archive" -C "$staging"
+rm -f "$tmp_archive"
+report '{{"kind":"downloaded"}}'
+"#,
+        preamble(t)?,
+        quote_shell(&archive_url),
+        quote_shell(&sha_url),
+        quote_shell(expected),
+    ))
+}
 
 /// Unpacks the uploaded dependency pack into `deps/` (once per pack, platform and Node ABI),
 /// links the version's `node_modules` there and publishes the version with one rename.
@@ -1138,7 +1235,37 @@ mod tests {
             }),
             scanners_version: Some("0123456789ab".into()),
             runtime: None,
+            targets: Default::default(),
+            release_base_url: None,
         }
+    }
+
+    #[test]
+    fn download_bundle_script_validates_inputs_and_parses_with_sh() {
+        let mut id = identity();
+        id.runtime = Some("rust".into());
+        id.release_base_url =
+            Some("https://github.com/Locotine/saint-hyper-agent/releases/download/v1.5.12".into());
+        let t = Target {
+            remote_root: ".saint-remote",
+            store_root: ".saint-remote",
+            identity: &id,
+        };
+        let sha = "a".repeat(64);
+        let script = download_bundle_script(&t, "linux-arm64", Some(&sha)).unwrap();
+        assert!(script.contains("saint-server-linux-arm64.tar.gz"));
+        #[cfg(unix)]
+        {
+            let mut child = std::process::Command::new("sh")
+                .arg("-n")
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            std::io::Write::write_all(child.stdin.as_mut().unwrap(), script.as_bytes()).unwrap();
+            assert!(child.wait().unwrap().success(), "sh -n rejected:\n{script}");
+        }
+        assert!(download_bundle_script(&t, "bad;platform", None).is_err());
+        assert!(download_bundle_script(&t, "linux-x64", Some("not-hex")).is_err());
     }
 
     #[test]
@@ -1188,6 +1315,8 @@ mod tests {
             ws_protocol: None,
             scanners_version: Some("0123456789ab".into()),
             runtime: None,
+            targets: Default::default(),
+            release_base_url: None,
         };
         let t = Target {
             remote_root: ".saint-remote",
@@ -1478,6 +1607,8 @@ mod tests {
             }),
             scanners_version: None,
             runtime: None,
+            targets: Default::default(),
+            release_base_url: None,
         };
         let target = Target {
             remote_root: ".saint-remote",

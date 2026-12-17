@@ -120,9 +120,79 @@ jobs:
       - name: Verify Rust core unit tests
         run: bun run --cwd apps/desktop-rust test:rust
 
+  build_remote_servers:
+    name: Build Remote SSH Server (${{ matrix.id }})
+    needs: [preflight]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - id: linux-x64
+            runner: ubuntu-22.04
+            rust_target: x86_64-unknown-linux-gnu
+          - id: linux-arm64
+            runner: ubuntu-24.04-arm
+            rust_target: aarch64-unknown-linux-gnu
+          - id: darwin-arm64
+            runner: macos-15
+            rust_target: aarch64-apple-darwin
+          - id: darwin-x64
+            runner: macos-15
+            rust_target: x86_64-apple-darwin
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: remote-server-${{ matrix.id }}
+
+      - name: Build saint-server (${{ matrix.id }})
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release -p saint-server --target "${{ matrix.rust_target }}"
+          mkdir -p remote-bin remote-release stage/bin
+          cp "target/${{ matrix.rust_target }}/release/saint-server" "remote-bin/saint-server-${{ matrix.id }}"
+          cp "target/${{ matrix.rust_target }}/release/saint-server" "stage/bin/saint-server"
+          chmod +x "remote-bin/saint-server-${{ matrix.id }}" "stage/bin/saint-server"
+          tar -czf "remote-release/saint-server-${{ matrix.id }}.tar.gz" -C stage bin/saint-server
+          if command -v sha256sum >/dev/null 2>&1; then
+            (cd remote-release && sha256sum "saint-server-${{ matrix.id }}.tar.gz" > "saint-server-${{ matrix.id }}.tar.gz.sha256")
+          else
+            (cd remote-release && shasum -a 256 "saint-server-${{ matrix.id }}.tar.gz" > "saint-server-${{ matrix.id }}.tar.gz.sha256")
+          fi
+          ls -lh remote-bin remote-release
+
+      - name: Upload remote server binary for desktop bundling
+        uses: actions/upload-artifact@v7
+        with:
+          name: remote-server-bin-${{ matrix.id }}
+          path: remote-bin/saint-server-${{ matrix.id }}
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload remote server release archive
+        uses: actions/upload-artifact@v7
+        with:
+          name: remote-server-release-${{ matrix.id }}
+          path: remote-release/*
+          if-no-files-found: error
+          retention-days: 14
+
   build_tauri:
     name: Build Tauri (${{ matrix.label }})
-    needs: [preflight]
+    needs: [preflight, build_remote_servers]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     permissions:
@@ -177,7 +247,17 @@ jobs:
       - name: Build preload bridge (@saint/desktop-rust)
         run: bun run --cwd apps/desktop-rust build:bridge
 
+      - name: Download multi-arch remote SSH server binaries
+        uses: actions/download-artifact@v8
+        with:
+          pattern: remote-server-bin-*
+          path: remote-server-binaries
+          merge-multiple: true
+
       - name: Build standalone native Rust server sidecar and Remote SSH bundle
+        shell: bash
+        env:
+          SAINT_REMOTE_BINARIES_DIR: ${{ github.workspace }}/remote-server-binaries
         run: |
           bun run scripts/build-server-sidecar.ts --target "${{ matrix.rust_target }}"
           bun run --cwd apps/desktop-rust build:remote-install
@@ -357,6 +437,13 @@ jobs:
         uses: actions/download-artifact@v8
         with:
           pattern: tauri-desktop-*
+          path: tauri-release-artifacts
+          merge-multiple: true
+
+      - name: Download multi-arch remote SSH server archives
+        uses: actions/download-artifact@v8
+        with:
+          pattern: remote-server-release-*
           path: tauri-release-artifacts
           merge-multiple: true
 

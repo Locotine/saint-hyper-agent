@@ -1,9 +1,10 @@
 #!/usr/bin/env bun
 // FILE: stage-remote-install.ts
 // Purpose: Stages what the desktop uploads to a Remote SSH host into
-//          `apps/desktop-rust/resources/remote-install/`: the native Rust `saint-server`
-//          binary as a gzipped tar (`bundle.tar.gz`), an empty placeholder `deps.tar.gz`,
-//          and `identity.json` (`runtime: "rust"`).
+//          `apps/desktop-rust/resources/remote-install/`: multi-arch native Rust
+//          `saint-server` bundles (`bundle-<os>-<arch>.tar.gz`), backward-compatible
+//          `bundle.tar.gz`, an empty placeholder `deps.tar.gz`, and `identity.json`
+//          (`runtime: "rust"`, `targets`, `releaseBaseUrl`).
 // Layer: Build / Packaging script
 
 import * as Crypto from "node:crypto";
@@ -24,9 +25,29 @@ interface Entry {
   readonly mode: number;
 }
 
+interface RemoteTargetSpec {
+  readonly platform: string;
+  readonly rustTriple: string;
+}
+
+const REMOTE_TARGETS: readonly RemoteTargetSpec[] = [
+  { platform: "linux-x64", rustTriple: "x86_64-unknown-linux-gnu" },
+  { platform: "linux-arm64", rustTriple: "aarch64-unknown-linux-gnu" },
+  { platform: "darwin-arm64", rustTriple: "aarch64-apple-darwin" },
+  { platform: "darwin-x64", rustTriple: "x86_64-apple-darwin" },
+];
+
 const repoRoot = Path.resolve(import.meta.dirname, "../../..");
 const outDir = Path.join(repoRoot, "apps/desktop-rust/resources/remote-install");
 const readJson = (path: string) => JSON.parse(FS.readFileSync(path, "utf8"));
+
+function hostPosixPlatform(): string | null {
+  const os =
+    process.platform === "linux" ? "linux" : process.platform === "darwin" ? "darwin" : null;
+  if (!os) return null;
+  const arch = process.arch === "x64" ? "x64" : process.arch === "arm64" ? "arm64" : null;
+  return arch ? `${os}-${arch}` : null;
+}
 
 function tarHeader(path: string, size: number, mtime: number, mode: number): Buffer {
   const header = Buffer.alloc(512, 0);
@@ -76,50 +97,115 @@ function tarGz(entries: readonly Entry[]): Buffer {
   return Zlib.gzipSync(Buffer.concat(chunks));
 }
 
-function resolveRustServerBinary(): string | null {
-  const ext = process.platform === "win32" ? ".exe" : "";
-  const candidates = [
-    Path.join(repoRoot, "target/release", `saint-server${ext}`),
-    Path.join(repoRoot, "target/debug", `saint-server${ext}`),
-    Path.join(repoRoot, "apps/desktop-rust/binaries", `saint-server${ext}`),
-  ];
-  for (const c of candidates) {
-    if (FS.existsSync(c)) return c;
+function resolveTargetBinary(spec: RemoteTargetSpec, currentHost: string | null): string | null {
+  const extraDir = process.env.SAINT_REMOTE_BINARIES_DIR?.trim();
+  const candidates: string[] = [];
+  if (extraDir) {
+    candidates.push(
+      Path.join(extraDir, `saint-server-${spec.platform}`),
+      Path.join(extraDir, spec.platform, "saint-server"),
+      Path.join(extraDir, `saint-server-${spec.rustTriple}`),
+    );
+  }
+  candidates.push(
+    Path.join(repoRoot, "target", spec.rustTriple, "release", "saint-server"),
+    Path.join(repoRoot, "apps/desktop-rust/binaries", `saint-server-${spec.rustTriple}`),
+  );
+  if (currentHost === spec.platform) {
+    candidates.push(
+      Path.join(repoRoot, "target/release/saint-server"),
+      Path.join(repoRoot, "target/debug/saint-server"),
+      Path.join(repoRoot, "apps/desktop-rust/binaries/saint-server"),
+    );
+  }
+  for (const candidate of candidates) {
+    if (FS.existsSync(candidate) && FS.statSync(candidate).isFile()) {
+      return candidate;
+    }
   }
   return null;
 }
 
-const serverBin = resolveRustServerBinary();
-if (!serverBin) {
-  if (process.argv.includes("--optional")) {
-    console.warn("[remote-install] skipped: no native Rust saint-server binary found");
-    process.exit(0);
-  }
+const currentHost = hostPosixPlatform();
+const appVersion: string = readJson(
+  Path.join(repoRoot, "apps/desktop-rust/tauri.conf.json"),
+).version;
+const releaseBaseUrl =
+  process.env.SAINT_REMOTE_RELEASE_BASE_URL?.trim() ||
+  `https://github.com/Locotine/saint-hyper-agent/releases/download/v${appVersion}`;
+
+const staged: Array<{
+  platform: string;
+  file: string;
+  archive: Buffer;
+  archiveSha256: string;
+  binSha256: string;
+  sizeBytes: number;
+}> = [];
+
+for (const spec of REMOTE_TARGETS) {
+  const binPath = resolveTargetBinary(spec, currentHost);
+  if (!binPath) continue;
+  const binContents = FS.readFileSync(binPath);
+  const archive = tarGz([{ path: "bin/saint-server", contents: binContents, mode: 0o755 }]);
+  const archiveSha256 = Crypto.createHash("sha256").update(archive).digest("hex");
+  const binSha256 = Crypto.createHash("sha256")
+    .update(`${spec.platform}\0bin/saint-server\0`)
+    .update(binContents)
+    .digest("hex");
+  staged.push({
+    platform: spec.platform,
+    file: `bundle-${spec.platform}.tar.gz`,
+    archive,
+    archiveSha256,
+    binSha256,
+    sizeBytes: binContents.length,
+  });
+}
+
+if (staged.length === 0 && !process.argv.includes("--optional") && process.platform !== "win32") {
   throw new Error(
-    "The native Rust saint-server binary is missing. Run `cargo build --release -p saint-server` first.",
+    "No native Rust saint-server binary found for any POSIX remote target. Run `cargo build --release -p saint-server` first.",
   );
 }
 
-const binContents = FS.readFileSync(serverBin);
-const entries: Entry[] = [{ path: "bin/saint-server", contents: binContents, mode: 0o755 }];
-
-const bundleHash = Crypto.createHash("sha256")
-  .update("bin/saint-server\0")
-  .update(binContents)
-  .digest("hex");
+const combinedHash = Crypto.createHash("sha256");
+if (staged.length > 0) {
+  for (const item of staged) {
+    combinedHash.update(item.platform).update("\0").update(item.binSha256).update("\0");
+  }
+} else {
+  combinedHash.update(`release-only-${appVersion}`);
+}
+const bundleDigest = combinedHash.digest("hex");
 const emptyDepsArchive = tarGz([]);
 const depsSha = Crypto.createHash("sha256").update(emptyDepsArchive).digest("hex");
-const appVersion = readJson(Path.join(repoRoot, "apps/desktop-rust/tauri.conf.json")).version;
 
 FS.rmSync(outDir, { recursive: true, force: true });
 FS.mkdirSync(outDir, { recursive: true });
-FS.writeFileSync(Path.join(outDir, "bundle.tar.gz"), tarGz(entries));
+
+const targets: Record<string, { file: string; sha256: string }> = {};
+for (const item of staged) {
+  FS.writeFileSync(Path.join(outDir, item.file), item.archive);
+  targets[item.platform] = { file: item.file, sha256: item.archiveSha256 };
+}
+
+// Keep `bundle.tar.gz` for backward compatibility with older loaders/tests.
+const defaultBundle =
+  staged.find((item) => item.platform === currentHost) ??
+  staged.find((item) => item.platform === "linux-x64") ??
+  staged[0];
+if (defaultBundle) {
+  FS.writeFileSync(Path.join(outDir, "bundle.tar.gz"), defaultBundle.archive);
+}
 FS.writeFileSync(Path.join(outDir, "deps.tar.gz"), emptyDepsArchive);
 
 const identity = {
   runtime: "rust",
-  version: `${appVersion}-${bundleHash.slice(0, 12)}`,
+  version: `${appVersion}-${bundleDigest.slice(0, 12)}`,
   depsHash: depsSha.slice(0, 12),
+  targets,
+  releaseBaseUrl,
   wsProtocol: {
     epoch: WS_PROTOCOL_EPOCH,
     minRevision: WS_PROTOCOL_MIN_REVISION,
@@ -128,6 +214,13 @@ const identity = {
   },
 };
 FS.writeFileSync(Path.join(outDir, "identity.json"), `${JSON.stringify(identity, null, 2)}\n`);
+
+const summary =
+  staged.length > 0
+    ? staged
+        .map((item) => `${item.platform} (${(item.sizeBytes / (1024 * 1024)).toFixed(1)} MiB)`)
+        .join(", ")
+    : "release-download-only (no local POSIX binary)";
 console.log(
-  `[remote-install] staged native Rust saint-server ${identity.version} (${(binContents.length / (1024 * 1024)).toFixed(1)} MiB) in ${outDir}`,
+  `[remote-install] staged native Rust saint-server ${identity.version} [${summary}] in ${outDir}`,
 );
