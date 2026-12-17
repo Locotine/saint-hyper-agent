@@ -25,7 +25,7 @@ fn is_ignored_dir(name: &str) -> bool {
     matches!(name, ".git" | "node_modules" | "target" | "dist" | ".next" | ".turbo" | ".cache")
 }
 
-pub async fn handle(_state: Arc<AppState>, method: &str, payload: Value) -> Result<Value, RpcError> {
+pub async fn handle(state: Arc<AppState>, method: &str, payload: Value) -> Result<Value, RpcError> {
     match method {
         // --- Filesystem & Workspace ---
         "filesystem.browse" => {
@@ -382,32 +382,192 @@ pub async fn handle(_state: Arc<AppState>, method: &str, payload: Value) -> Resu
         }
         "projects.discoverScripts" => {
             let cwd = req_str(&payload, "cwd")?;
-            let pkg_path = Path::new(cwd).join("package.json");
-            let mut scripts = Vec::new();
-            if let Ok(raw) = std::fs::read_to_string(pkg_path) {
+            let root = Path::new(cwd);
+            let mut targets = Vec::new();
+            if let Ok(raw) = std::fs::read_to_string(root.join("package.json")) {
                 if let Ok(val) = serde_json::from_str::<Value>(&raw) {
                     if let Some(obj) = val.get("scripts").and_then(Value::as_object) {
                         for (name, cmd) in obj {
-                            scripts.push(json!({
+                            let cmd_str = cmd.as_str().unwrap_or("");
+                            targets.push(json!({
+                                "id": format!("pkg:{name}"),
                                 "name": name,
-                                "command": cmd.as_str().unwrap_or(""),
+                                "command": cmd_str,
+                                "cwd": cwd,
+                                "source": "package.json",
                             }));
                         }
                     }
                 }
             }
-            let _ = scripts;
-            Ok(json!({ "targets": [] }))
+            if root.join("Cargo.toml").exists() {
+                targets.push(json!({
+                    "id": "cargo:test",
+                    "name": "cargo test",
+                    "command": "cargo test",
+                    "cwd": cwd,
+                    "source": "Cargo.toml",
+                }));
+                targets.push(json!({
+                    "id": "cargo:check",
+                    "name": "cargo check",
+                    "command": "cargo check",
+                    "cwd": cwd,
+                    "source": "Cargo.toml",
+                }));
+            }
+            Ok(json!({ "targets": targets }))
         }
-        "projects.listDevServers" => Ok(json!({ "servers": [] })),
-        "projects.prewarmSearchIndex" => Ok(json!({ "ok": true })),
+        "projects.listDevServers" => {
+            let cwd_filter = payload.get("cwd").and_then(Value::as_str);
+            let mut guard = state.dev_servers.lock().await;
+            let mut dead = Vec::new();
+            let mut servers = Vec::new();
+            for (id, proc_entry) in guard.iter_mut() {
+                if let Ok(Some(_)) = proc_entry.child.try_wait() {
+                    dead.push(id.clone());
+                    continue;
+                }
+                if cwd_filter.is_none() || cwd_filter == Some(proc_entry.cwd.as_str()) {
+                    servers.push(json!({
+                        "id": proc_entry.id,
+                        "name": proc_entry.name,
+                        "command": proc_entry.command,
+                        "cwd": proc_entry.cwd,
+                        "pid": proc_entry.child.id(),
+                        "startedAt": proc_entry.started_at,
+                        "status": "running",
+                    }));
+                }
+            }
+            for id in dead {
+                guard.remove(&id);
+            }
+            Ok(json!({ "servers": servers }))
+        }
+        "projects.runDevServer" => {
+            let cwd = req_str(&payload, "cwd")?.to_string();
+            let command = req_str(&payload, "command")?.to_string();
+            let name = payload
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("dev-server")
+                .to_string();
+            let id = payload
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .unwrap_or_else(|| format!("dev-{}", uuid::Uuid::new_v4()));
+            let mut cmd = if cfg!(windows) {
+                let mut c = tokio::process::Command::new("cmd");
+                c.args(["/C", &command]);
+                c
+            } else {
+                let mut c = tokio::process::Command::new("sh");
+                c.args(["-lc", &command]);
+                c
+            };
+            cmd.current_dir(&cwd)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .kill_on_drop(true);
+            #[cfg(windows)]
+            cmd.creation_flags(0x0800_0000);
+            let child = cmd
+                .spawn()
+                .map_err(|e| RpcError::new(format!("Failed to start dev server: {e}")))?;
+            let pid = child.id();
+            let started_at = chrono::Utc::now().to_rfc3339();
+            state.dev_servers.lock().await.insert(
+                id.clone(),
+                crate::DevServerProcess {
+                    id: id.clone(),
+                    name: name.clone(),
+                    command: command.clone(),
+                    cwd: cwd.clone(),
+                    started_at: started_at.clone(),
+                    child,
+                },
+            );
+            Ok(json!({
+                "id": id,
+                "name": name,
+                "command": command,
+                "cwd": cwd,
+                "pid": pid,
+                "startedAt": started_at,
+                "status": "running",
+            }))
+        }
+        "projects.stopDevServer" => {
+            let id = req_str(&payload, "id")?;
+            let mut guard = state.dev_servers.lock().await;
+            if let Some(mut entry) = guard.remove(id) {
+                let _ = entry.child.kill().await;
+                Ok(json!({ "stopped": true, "id": id }))
+            } else {
+                Err(RpcError::new(format!("Dev server not found: {id}")))
+            }
+        }
+        "projects.prewarmSearchIndex" => {
+            let cwd = req_str(&payload, "cwd")?.to_string();
+            let count = tokio::task::spawn_blocking(move || {
+                WalkDir::new(&cwd)
+                    .max_depth(6)
+                    .into_iter()
+                    .filter_entry(|e| !is_ignored_dir(&e.file_name().to_string_lossy()))
+                    .flatten()
+                    .filter(|e| e.file_type().is_file())
+                    .take(2000)
+                    .count()
+            })
+            .await
+            .unwrap_or(0);
+            Ok(json!({ "indexedFiles": count }))
+        }
         "projects.resolveWorkspaceFileReferences" | "projects.resolveOutOfRootFileReference" => {
-            Ok(json!({ "resolved": [] }))
+            let cwd = payload.get("cwd").and_then(Value::as_str).unwrap_or(".");
+            let root = Path::new(cwd);
+            let refs: Vec<String> = payload
+                .get("references")
+                .or_else(|| payload.get("paths"))
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).map(ToString::to_string).collect())
+                .or_else(|| {
+                    payload
+                        .get("path")
+                        .and_then(Value::as_str)
+                        .map(|s| vec![s.to_string()])
+                })
+                .unwrap_or_default();
+            let mut resolved = Vec::new();
+            for r in refs {
+                let candidate = if method == "projects.resolveOutOfRootFileReference" {
+                    Path::new(&r).to_path_buf()
+                } else {
+                    match resolve_contained_path(root, &r) {
+                        Ok(p) => p,
+                        Err(_) => continue,
+                    }
+                };
+                if let Ok(meta) = std::fs::metadata(&candidate) {
+                    resolved.push(json!({
+                        "path": r,
+                        "absolutePath": candidate.to_string_lossy(),
+                        "exists": true,
+                        "kind": if meta.is_dir() { "directory" } else { "file" },
+                        "sizeBytes": meta.len(),
+                    }));
+                }
+            }
+            Ok(json!({ "resolved": resolved }))
         }
         "projects.createHtmlPreviewGrant" | "projects.createLocalFilePreviewGrant" => {
             Ok(json!({ "grant": uuid::Uuid::new_v4().to_string() }))
         }
-        "projects.runDevServer" | "projects.stopDevServer" => Ok(json!({ "ok": true })),
         "shell.openInEditor" => {
             let target = payload
                 .get("path")
@@ -771,8 +931,154 @@ pub async fn handle(_state: Arc<AppState>, method: &str, payload: Value) -> Resu
             }
             Ok(json!({ "ok": true, "action": action }))
         }
-        "git.githubRepository" | "git.pullRequestSnapshot" | "git.resolvePullRequest" | "git.summarizeDiff" => {
-            Ok(json!({ "ok": true, "available": false }))
+        "git.githubRepository" => {
+            let cwd = req_str(&payload, "cwd")?.to_string();
+            let out = tokio::process::Command::new("git")
+                .args(["-C", &cwd, "remote", "get-url", "origin"])
+                .output()
+                .await
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .unwrap_or_default();
+            let parsed = parse_github_remote(&out);
+            let repositories: Vec<Value> = parsed.iter().cloned().collect();
+            Ok(json!({
+                "repository": parsed.unwrap_or(Value::Null),
+                "repositories": repositories,
+            }))
+        }
+        "git.resolvePullRequest" | "git.pullRequestSnapshot" => {
+            let cwd = req_str(&payload, "cwd")?.to_string();
+            let pr_ref = payload
+                .get("reference")
+                .or_else(|| payload.get("branch"))
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            let mut args = vec![
+                "pr".to_string(),
+                "view".to_string(),
+                "--json".to_string(),
+                "number,title,url,baseRefName,headRefName,state,isDraft,mergeable,additions,deletions,changedFiles,statusCheckRollup".to_string(),
+            ];
+            if let Some(r) = pr_ref.filter(|s| !s.is_empty()) {
+                args.insert(2, r);
+            }
+            let out = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                tokio::process::Command::new("gh")
+                    .args(&args)
+                    .current_dir(&cwd)
+                    .output(),
+            )
+            .await
+            .map_err(|_| RpcError::new("Timed out querying GitHub pull request."))?
+            .map_err(|e| RpcError::new(format!("Failed to execute gh CLI: {e}")))?;
+            if !out.status.success() {
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                return Err(RpcError::new(if stderr.is_empty() {
+                    "No pull request found for current branch.".to_string()
+                } else {
+                    stderr
+                }));
+            }
+            let raw: Value = serde_json::from_slice(&out.stdout)
+                .map_err(|e| RpcError::new(format!("Invalid gh pr view JSON: {e}")))?;
+            let state_str = match raw["state"].as_str().unwrap_or("OPEN") {
+                "MERGED" => "merged",
+                "CLOSED" => "closed",
+                _ => "open",
+            };
+            let mergeability = match raw["mergeable"].as_str().unwrap_or("UNKNOWN") {
+                "MERGEABLE" => "mergeable",
+                "CONFLICTING" => "conflicting",
+                _ => "unknown",
+            };
+            let pr_obj = json!({
+                "number": raw["number"].as_u64().unwrap_or(1),
+                "title": raw["title"].as_str().unwrap_or("Pull Request"),
+                "url": raw["url"].as_str().unwrap_or(""),
+                "baseBranch": raw["baseRefName"].as_str().unwrap_or("main"),
+                "headBranch": raw["headRefName"].as_str().unwrap_or("HEAD"),
+                "state": state_str,
+                "isDraft": raw["isDraft"].as_bool().unwrap_or(false),
+                "mergeability": mergeability,
+                "additions": raw["additions"].as_u64(),
+                "deletions": raw["deletions"].as_u64(),
+                "changedFiles": raw["changedFiles"].as_u64(),
+            });
+            if method == "git.resolvePullRequest" {
+                Ok(json!({ "pullRequest": pr_obj }))
+            } else {
+                let checks: Vec<Value> = raw["statusCheckRollup"]
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .map(|c| {
+                                let conclusion = c["conclusion"]
+                                    .as_str()
+                                    .or_else(|| c["state"].as_str())
+                                    .unwrap_or("PENDING");
+                                let mapped = match conclusion {
+                                    "SUCCESS" => "success",
+                                    "FAILURE" | "ERROR" | "TIMED_OUT" => "failure",
+                                    "SKIPPED" => "skipped",
+                                    "NEUTRAL" => "neutral",
+                                    "CANCELLED" => "cancelled",
+                                    _ => "pending",
+                                };
+                                json!({
+                                    "name": c["name"].as_str().or_else(|| c["context"].as_str()).unwrap_or("check"),
+                                    "status": mapped,
+                                    "url": c["detailsUrl"].as_str().or_else(|| c["targetUrl"].as_str()),
+                                })
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                Ok(json!({
+                    "pullRequest": pr_obj,
+                    "checks": checks,
+                    "comments": [],
+                    "commentsTruncated": false,
+                    "commentsError": Value::Null,
+                }))
+            }
+        }
+        "git.summarizeDiff" => {
+            let cwd = req_str(&payload, "cwd")?.to_string();
+            let scope = payload
+                .get("scope")
+                .and_then(Value::as_str)
+                .unwrap_or("workingTree")
+                .to_string();
+            let summary = tokio::task::spawn_blocking(move || {
+                let path = Path::new(&cwd);
+                let stats = saint_git::git_working_tree_diff_stats_scoped(path, &scope, None)
+                    .unwrap_or(saint_git::GitDiffStats {
+                        files_changed: 0,
+                        insertions: 0,
+                        deletions: 0,
+                    });
+                let status = saint_git::git_status(path).ok();
+                let files: Vec<String> = status
+                    .map(|s| s.entries.into_iter().take(12).map(|e| e.path).collect())
+                    .unwrap_or_default();
+                if stats.files_changed == 0 && files.is_empty() {
+                    "Working tree is clean (no uncommitted changes).".to_string()
+                } else {
+                    format!(
+                        "{} file(s) changed (+{} / -{}): {}",
+                        stats.files_changed.max(files.len() as u32),
+                        stats.insertions,
+                        stats.deletions,
+                        files.join(", ")
+                    )
+                }
+            })
+            .await
+            .map_err(|e| RpcError::new(e.to_string()))?;
+            Ok(json!({ "summary": summary }))
         }
 
         // --- GitLab Auth / GitHub Inbox / Pull Requests ---
@@ -793,9 +1099,31 @@ pub async fn handle(_state: Arc<AppState>, method: &str, payload: Value) -> Resu
                 "accounts": [],
             }))
         }
-        "gitLabAuth.startLogin" | "gitLabAuth.cancelLogin" | "gitLabAuth.logout" => {
-            Ok(json!({ "ok": true }))
+        "gitLabAuth.logout" => {
+            let out = tokio::process::Command::new("glab")
+                .args(["auth", "logout"])
+                .output()
+                .await
+                .map_err(|e| RpcError::new(format!("Failed to execute glab: {e}")))?;
+            Ok(json!({ "loggedOut": out.status.success() }))
         }
+        "gitLabAuth.startLogin" => {
+            let hostname = payload
+                .get("hostname")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("gitlab.com");
+            let status = tokio::process::Command::new("glab")
+                .args(["auth", "status", "--hostname", hostname])
+                .output()
+                .await
+                .map_err(|e| RpcError::new(format!("glab CLI not available: {e}")))?;
+            Ok(json!({
+                "authenticated": status.status.success(),
+                "hostname": hostname,
+            }))
+        }
+        "gitLabAuth.cancelLogin" => Ok(json!({ "cancelled": true })),
         "githubInbox.list" => {
             let viewer_login = tokio::time::timeout(
                 std::time::Duration::from_secs(3),
@@ -810,23 +1138,103 @@ pub async fn handle(_state: Arc<AppState>, method: &str, payload: Value) -> Resu
             .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
             .filter(|login| !login.is_empty());
 
+            let items: Vec<Value> = if viewer_login.is_some() {
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(8),
+                    tokio::process::Command::new("gh")
+                        .args([
+                            "search",
+                            "prs",
+                            "--review-requested=@me",
+                            "--state=open",
+                            "--limit=30",
+                            "--json",
+                            "number,title,url,repository,author,updatedAt,isDraft",
+                        ])
+                        .output(),
+                )
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .filter(|o| o.status.success())
+                .and_then(|o| serde_json::from_slice::<Vec<Value>>(&o.stdout).ok())
+                .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let count = items.len();
             Ok(json!({
                 "viewer": viewer_login.map(Value::String).unwrap_or(Value::Null),
-                "items": [],
+                "items": items,
                 "errors": [],
                 "repositoryBatches": [],
                 "rateLimit": Value::Null,
-                "reviewRequestedCount": 0,
+                "reviewRequestedCount": count,
                 "reviewRequestedCountIncomplete": false,
             }))
         }
-        "pullRequests.getAutoFix" => Ok(json!({ "enabled": false })),
-        m if m.starts_with("githubInbox.") || m.starts_with("pullRequests.") => {
-            Ok(json!({ "ok": true }))
+        "pullRequests.getAutoFix" => {
+            let key = payload
+                .get("key")
+                .or_else(|| payload.get("url"))
+                .and_then(Value::as_str)
+                .unwrap_or("default");
+            let settings: Value = std::fs::read_to_string(&state.config.settings_path)
+                .ok()
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_else(|| json!({}));
+            let enabled = settings
+                .pointer(&format!("/prAutoFix/{key}"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            Ok(json!({ "enabled": enabled }))
+        }
+        "pullRequests.setAutoFix" => {
+            let key = payload
+                .get("key")
+                .or_else(|| payload.get("url"))
+                .and_then(Value::as_str)
+                .unwrap_or("default");
+            let enabled = payload.get("enabled").and_then(Value::as_bool).unwrap_or(false);
+            let mut settings: Value = std::fs::read_to_string(&state.config.settings_path)
+                .ok()
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_else(|| json!({}));
+            if let Some(obj) = settings.as_object_mut() {
+                let entry = obj.entry("prAutoFix").or_insert_with(|| json!({}));
+                if let Some(map) = entry.as_object_mut() {
+                    map.insert(key.to_string(), json!(enabled));
+                }
+            }
+            if let Ok(raw) = serde_json::to_string_pretty(&settings) {
+                let _ = std::fs::write(&state.config.settings_path, raw);
+            }
+            Ok(json!({ "enabled": enabled }))
         }
         other => Err(RpcError::with_code(
             format!("Unsupported project/git RPC: {other}"),
             "METHOD_NOT_FOUND",
         )),
     }
+}
+
+fn parse_github_remote(remote: &str) -> Option<Value> {
+    let trimmed = remote.trim().trim_end_matches(".git");
+    let slug = if let Some(rest) = trimmed.strip_prefix("git@github.com:") {
+        rest
+    } else if let Some(rest) = trimmed.strip_prefix("https://github.com/") {
+        rest
+    } else if let Some(rest) = trimmed.strip_prefix("http://github.com/") {
+        rest
+    } else {
+        trimmed.strip_prefix("ssh://git@github.com/")?
+    };
+    let slug = slug.trim_matches('/');
+    if slug.split('/').count() < 2 {
+        return None;
+    }
+    Some(json!({
+        "nameWithOwner": slug,
+        "url": format!("https://github.com/{slug}"),
+    }))
 }

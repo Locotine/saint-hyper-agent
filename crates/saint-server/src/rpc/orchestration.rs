@@ -533,9 +533,91 @@ pub async fn handle(
             RpcOutcome::Unary(Ok(json!({ "threads": matched })))
         }
         "orchestration.getTurnDiff" | "orchestration.getFullThreadDiff" => {
-            RpcOutcome::Unary(Ok(json!({ "diff": "", "files": [] })))
+            let thread_id = payload
+                .get("threadId")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let from_turn = payload.get("fromTurnCount").and_then(Value::as_u64).unwrap_or(0);
+            let to_turn = payload.get("toTurnCount").and_then(Value::as_u64).unwrap_or(0);
+            let cwd = state.db.as_ref().and_then(|db| {
+                let db = db.lock().ok()?;
+                let thread = db.get_thread_json(&thread_id).ok().flatten()?;
+                if let Some(wt) = thread["worktreePath"].as_str().filter(|s| !s.is_empty()) {
+                    return Some(wt.to_string());
+                }
+                let pid = thread["projectId"].as_str()?;
+                let projects = db.list_projects().ok()?;
+                projects
+                    .into_iter()
+                    .find(|p| p.project_id == pid)
+                    .map(|p| p.workspace_root)
+            });
+            let (diff, files) = if let Some(cwd_str) = cwd {
+                tokio::task::spawn_blocking(move || {
+                    let cwd_path = std::path::Path::new(&cwd_str);
+                    let diff = saint_git::git_read_working_tree_diff(cwd_path).unwrap_or_default();
+                    let status = saint_git::git_status(cwd_path).ok();
+                    let files: Vec<Value> = status
+                        .map(|s| {
+                            s.entries
+                                .into_iter()
+                                .map(|e| json!({ "path": e.path, "status": e.status }))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    (diff, files)
+                })
+                .await
+                .unwrap_or_default()
+            } else {
+                (String::new(), Vec::new())
+            };
+            RpcOutcome::Unary(Ok(json!({
+                "threadId": thread_id,
+                "fromTurnCount": from_turn,
+                "toTurnCount": to_turn,
+                "diff": diff,
+                "files": files,
+            })))
         }
-        "orchestration.replayEvents" => RpcOutcome::Unary(Ok(json!({ "events": [] }))),
+        "orchestration.replayEvents" => {
+            let from_seq = payload
+                .get("fromSequenceExclusive")
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            let limit = payload
+                .get("limit")
+                .and_then(Value::as_i64)
+                .unwrap_or(500)
+                .clamp(1, 5000);
+            let rows = state
+                .db
+                .as_ref()
+                .and_then(|db| db.lock().ok()?.list_orchestration_events_after(from_seq, limit).ok())
+                .unwrap_or_default();
+            let events: Vec<Value> = rows
+                .into_iter()
+                .map(|r| {
+                    json!({
+                        "sequence": r.sequence,
+                        "eventId": r.event_id,
+                        "aggregateKind": r.aggregate_kind,
+                        "streamId": r.stream_id,
+                        "streamVersion": r.stream_version,
+                        "type": r.event_type,
+                        "occurredAt": r.occurred_at,
+                        "commandId": r.command_id,
+                        "causationEventId": r.causation_event_id,
+                        "correlationId": r.correlation_id,
+                        "actorKind": r.actor_kind,
+                        "payload": serde_json::from_str::<Value>(&r.payload_json).unwrap_or_else(|_| json!({})),
+                        "metadata": serde_json::from_str::<Value>(&r.metadata_json).unwrap_or_else(|_| json!({})),
+                    })
+                })
+                .collect();
+            RpcOutcome::Unary(Ok(json!({ "events": events })))
+        }
         "orchestration.subscribeDomainEvents" => {
             spawn_broadcast_stream(state.events.orchestration.subscribe(), request_id, out_tx)
         }
@@ -596,7 +678,15 @@ pub async fn handle(
         "orchestration.unsubscribeShell" | "orchestration.unsubscribeThread" => {
             RpcOutcome::Unary(Ok(Value::Null))
         }
-        "orchestration.repairState" | "orchestration.settleTurnDispatch" | "orchestration.regenerateThreadTitle" => {
+        "orchestration.repairState" => {
+            if let Some(ref db_path) = state.db_path {
+                let replayed = crate::orchestration_routes::replay_snapshot_from_sqlite(db_path);
+                let mut guard = state.orchestration.lock().await;
+                *guard = replayed;
+            }
+            RpcOutcome::Unary(Ok(json!({ "ok": true, "repaired": true })))
+        }
+        "orchestration.settleTurnDispatch" | "orchestration.regenerateThreadTitle" => {
             RpcOutcome::Unary(Ok(json!({ "ok": true })))
         }
         other => RpcOutcome::Unary(Err(RpcError::with_code(

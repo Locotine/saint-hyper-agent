@@ -466,6 +466,43 @@ impl SqliteStore {
         Ok(rows)
     }
 
+    /// Lists orchestration events strictly after `from_sequence_exclusive`, up to `limit`.
+    pub fn list_orchestration_events_after(
+        &self,
+        from_sequence_exclusive: i64,
+        limit: i64,
+    ) -> Result<Vec<OrchestrationEventRow>, SqliteStoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT sequence, event_id, aggregate_kind, stream_id, stream_version, event_type,
+                    occurred_at, command_id, causation_event_id, correlation_id,
+                    actor_kind, payload_json, metadata_json
+             FROM orchestration_events
+             WHERE sequence > ?1
+             ORDER BY sequence ASC
+             LIMIT ?2",
+        )?;
+        let rows = stmt
+            .query_map(rusqlite::params![from_sequence_exclusive, limit], |row| {
+                Ok(OrchestrationEventRow {
+                    sequence: row.get(0)?,
+                    event_id: row.get(1)?,
+                    aggregate_kind: row.get(2)?,
+                    stream_id: row.get(3)?,
+                    stream_version: row.get(4)?,
+                    event_type: row.get(5)?,
+                    occurred_at: row.get(6)?,
+                    command_id: row.get(7)?,
+                    causation_event_id: row.get(8)?,
+                    correlation_id: row.get(9)?,
+                    actor_kind: row.get(10)?,
+                    payload_json: row.get(11)?,
+                    metadata_json: row.get(12)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
     /// Returns total orchestration event count (useful for replay parity checks).
     pub fn orchestration_event_count(&self) -> Result<i64, SqliteStoreError> {
         let count: i64 =

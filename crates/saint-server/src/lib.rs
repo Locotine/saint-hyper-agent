@@ -78,6 +78,15 @@ fn is_hop_by_hop(name: &str) -> bool {
         .any(|h| h.eq_ignore_ascii_case(name))
 }
 
+pub struct DevServerProcess {
+    pub id: String,
+    pub name: String,
+    pub command: String,
+    pub cwd: String,
+    pub started_at: String,
+    pub child: tokio::process::Child,
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub upstream_url: Option<String>,
@@ -99,6 +108,15 @@ pub struct AppState {
     pub claude_sessions: Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
     pub editor: crate::rpc::editor::EditorIntelligenceRuntime,
     pub editor_debug: crate::rpc::editor_debug::EditorDebugRuntime,
+    pub dev_servers: Arc<Mutex<std::collections::HashMap<String, DevServerProcess>>>,
+    pub ui_sync_state: Arc<Mutex<UiSyncState>>,
+}
+
+#[derive(Default)]
+pub struct UiSyncState {
+    pub version: u64,
+    pub ops: Vec<serde_json::Value>,
+    pub presence: std::collections::HashMap<String, serde_json::Value>,
 }
 
 impl AppState {
@@ -168,6 +186,8 @@ impl AppState {
             claude_sessions: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             editor: crate::rpc::editor::EditorIntelligenceRuntime::new(),
             editor_debug: crate::rpc::editor_debug::EditorDebugRuntime::new(),
+            dev_servers: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            ui_sync_state: Arc::new(Mutex::new(UiSyncState::default())),
         }
     }
 }
