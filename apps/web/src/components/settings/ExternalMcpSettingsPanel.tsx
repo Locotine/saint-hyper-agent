@@ -7,6 +7,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useState } from "react";
 
 import { Button } from "~/components/ui/button";
+import { Checkbox } from "~/components/ui/checkbox";
 import { DisclosureChevron } from "~/components/ui/DisclosureChevron";
 import { DisclosureRegion } from "~/components/ui/DisclosureRegion";
 import { Input } from "~/components/ui/input";
@@ -285,10 +286,9 @@ export function ExternalMcpSettingsPanel(props: { active: boolean }) {
                       )}
                     >
                       <span className="min-w-0 truncate">{project.title}</span>
-                      <input
-                        type="checkbox"
+                      <Checkbox
                         checked={checked}
-                        onChange={() =>
+                        onCheckedChange={() =>
                           setSelectedProjects((current) => {
                             const next = new Set(current);
                             if (checked) next.delete(project.id);

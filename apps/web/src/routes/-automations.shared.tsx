@@ -33,6 +33,7 @@ import { ModelEffortPicker } from "~/components/chat/ModelEffortPicker";
 import { ProviderModelPicker } from "~/components/chat/ProviderModelPicker";
 import { Alert, AlertDescription, AlertTitle } from "~/components/ui/alert";
 import { Button } from "~/components/ui/button";
+import { Checkbox } from "~/components/ui/checkbox";
 import { Dialog, DialogPopup, DialogTitle } from "~/components/ui/dialog";
 import {
   Menu,
@@ -1004,10 +1005,9 @@ export function AutomationDialog({
                   className="flex items-start gap-2 text-ui leading-snug text-muted-foreground"
                 >
                   {warning.requiresAcknowledgement ? (
-                    <input
-                      type="checkbox"
+                    <Checkbox
                       checked={acknowledgedWarningIds.has(warning.id)}
-                      onChange={(event) => onToggleWarning?.(warning.id, event.target.checked)}
+                      onCheckedChange={(checked) => onToggleWarning?.(warning.id, checked === true)}
                       className="mt-0.5"
                     />
                   ) : (

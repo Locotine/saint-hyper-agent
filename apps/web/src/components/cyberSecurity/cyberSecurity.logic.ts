@@ -148,8 +148,8 @@ export function attentionItems(
   return items;
 }
 
-/** Cyber Security runs on this computer's projects only for now; a remote host is added later. */
-export const cyberSecurityHostSupported = (hostId: HostId): boolean => hostId === LOCAL_HOST_ID;
+/** Cyber Security runs on both local and connected remote hosts (same native Rust server). */
+export const cyberSecurityHostSupported = (_hostId: HostId): boolean => true;
 
 export interface StepOption {
   /** What `cyberSecurity.start` takes in `steps`. */
