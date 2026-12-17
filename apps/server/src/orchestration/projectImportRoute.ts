@@ -72,14 +72,18 @@ interface ProjectImportRouteOptions {
 
 const CATALOG_TTL_MS = 30 * 60 * 1000;
 
+function settled(result: ImportProjectResult) {
+  return { settled: true as const, result };
+}
+
 export function makeProjectImportHandlers(options: ProjectImportRouteOptions) {
   const projects = new Map<string, { project: ResolvedImportProject; expiresAt: number }>();
   const sessions = new Map<
     string,
     { session: ResolvedImportSession; projectKey: string; expiresAt: number }
   >();
-  // One native copy at a time bounds subprocesses, and serializes project creation
-  // and origin reservations across browser clients sharing this server.
+  // The global "imports" lock serializes destination reservation and project creation
+  // across browser clients, while per-conversation locks let distinct copies run concurrently.
   const imports = makeKeyedLock<string>();
   const readHistory =
     options.readHistory ?? makeProjectImportHistoryReader(options.providerAdapterRegistry);
@@ -336,40 +340,48 @@ export function makeProjectImportHandlers(options: ProjectImportRouteOptions) {
     } satisfies ListProjectImportsResult;
   });
 
-  const importProject = (input: ImportProjectInput) =>
+  const resolveImportSelection = Effect.fn(function* (input: ImportProjectInput) {
+    const cached = projects.get(input.projectKey);
+    if (!cached || cached.expiresAt < Date.now())
+      return yield* new ProjectImportError({
+        message: "Refresh the project list before importing.",
+      });
+    const selected = input.threadKey ? sessions.get(input.threadKey) : undefined;
+    if (
+      input.threadKey &&
+      (!selected || selected.projectKey !== input.projectKey || selected.expiresAt < Date.now())
+    ) {
+      return yield* new ProjectImportError({
+        message: "This conversation is no longer in the project preview. Refresh the list.",
+      });
+    }
+    return { project: cached.project, session: selected?.session };
+  });
+
+  /** Runs under the global lock: everything that decides or reserves a destination, so parallel imports cannot create a project or a conversation twice. */
+  const reserveImportDestination = (
+    input: ImportProjectInput,
+    selection: Effect.Success<ReturnType<typeof resolveImportSelection>>,
+  ) =>
     imports.withLock(
       "imports",
       Effect.gen(function* () {
-        const cached = projects.get(input.projectKey);
-        if (!cached || cached.expiresAt < Date.now())
-          return yield* new ProjectImportError({
-            message: "Refresh the project list before importing.",
-          });
-        const selected = input.threadKey ? sessions.get(input.threadKey) : undefined;
-        if (
-          input.threadKey &&
-          (!selected || selected.projectKey !== input.projectKey || selected.expiresAt < Date.now())
-        ) {
-          return yield* new ProjectImportError({
-            message: "This conversation is no longer in the project preview. Refresh the list.",
-          });
-        }
-        const source = selected?.session;
+        const source = selection.session;
         let model = yield* options.orchestrationEngine.getReadModel();
         const destinations = makeProjectImportDestinations(model);
         const storedOrigin = source ? yield* options.repository.find(source.key) : undefined;
         let origin = destinations.findOrigin(storedOrigin);
         if (origin?.status === "completed")
-          return {
+          return settled({
             projectId: origin.projectId,
             threadId: origin.threadId,
             status: "already-present",
-          } satisfies ImportProjectResult;
+          });
         if (source && !origin) {
           const known = (yield* readKnownBindings(destinations)).get(
             `${source.provider}:${source.id}`,
           );
-          if (known) return { ...known, status: "already-present" } satisfies ImportProjectResult;
+          if (known) return settled({ ...known, status: "already-present" });
         }
         let importSource: ProjectImportSource | undefined;
         if (source) {
@@ -397,7 +409,7 @@ export function makeProjectImportHandlers(options: ProjectImportRouteOptions) {
             });
           }
         }
-        const rawRoot = input.workspaceRoot?.trim() || cached.project.workspaceRoot;
+        const rawRoot = input.workspaceRoot?.trim() || selection.project.workspaceRoot;
         const expandedRoot = rawRoot.startsWith("~/")
           ? nodePath.join(homedir(), rawRoot.slice(2))
           : rawRoot;
@@ -450,7 +462,7 @@ export function makeProjectImportHandlers(options: ProjectImportRouteOptions) {
               type: "project.create",
               commandId: CommandId.makeUnsafe(crypto.randomUUID()),
               projectId,
-              title: cached.project.title,
+              title: selection.project.title,
               workspaceRoot,
               kind: "project",
               defaultModelSelection: null,
@@ -471,11 +483,11 @@ export function makeProjectImportHandlers(options: ProjectImportRouteOptions) {
             });
         }
         if (!source)
-          return {
+          return settled({
             projectId: project.id,
             threadId: null,
             status: "project-linked",
-          } satisfies ImportProjectResult;
+          });
         if (
           !options.providerService.importExternalThread ||
           !options.providerService.stopRuntimeSession
@@ -508,7 +520,41 @@ export function makeProjectImportHandlers(options: ProjectImportRouteOptions) {
           return yield* new ProjectImportError({
             message: "The import destination was removed. Retry to create a new conversation copy.",
           });
-        const sourceAccount = importSource!;
+        return {
+          settled: false as const,
+          source,
+          project,
+          threadId,
+          createdAt,
+          threadExists: existingThread !== undefined,
+          sourceAccount: importSource!,
+          workspaceRoot,
+          directoryExists,
+        };
+      }),
+    );
+
+  const copyConversation = (
+    input: ImportProjectInput,
+    selection: Effect.Success<ReturnType<typeof resolveImportSelection>>,
+  ) =>
+    imports.withLock(
+      // Same identity as the already-imported check, so a repeated request waits for the first copy instead of making a second one.
+      selection.session
+        ? `conversation:${selection.session.provider}:${selection.session.id}`
+        : `project:${input.projectKey}`,
+      Effect.gen(function* () {
+        const reserved = yield* reserveImportDestination(input, selection);
+        if (reserved.settled) return reserved.result;
+        const {
+          source,
+          project,
+          threadId,
+          createdAt,
+          sourceAccount,
+          workspaceRoot,
+          directoryExists,
+        } = reserved;
         const accountInstance = sourceAccount.isDefault
           ? {}
           : { instanceId: sourceAccount.instanceId };
@@ -534,7 +580,7 @@ export function makeProjectImportHandlers(options: ProjectImportRouteOptions) {
           : null;
         const relinkedWorkspace = !workspaceRootsEqual(
           workspaceRoot,
-          cached.project.workspaceRoot,
+          selection.project.workspaceRoot,
           {
             platform: process.platform,
           },
@@ -564,7 +610,7 @@ export function makeProjectImportHandlers(options: ProjectImportRouteOptions) {
             }))
             ? sourceWorkingDirectory
             : null;
-        if (!existingThread) {
+        if (!reserved.threadExists) {
           yield* options.orchestrationEngine.dispatch({
             type: "thread.create",
             commandId: CommandId.makeUnsafe(`project-import:${threadId}:create`),
@@ -724,5 +770,11 @@ export function makeProjectImportHandlers(options: ProjectImportRouteOptions) {
         } satisfies ImportProjectResult;
       }),
     );
+
+  const importProject = (input: ImportProjectInput) =>
+    imports
+      .withLock("imports", resolveImportSelection(input))
+      .pipe(Effect.flatMap((selection) => copyConversation(input, selection)));
+
   return { listProjectImports, importProject, loadProjectImportHistory };
 }

@@ -15,7 +15,9 @@ import { ensureLocalNativeApi } from "~/nativeApi";
 import { useStore } from "~/store";
 import {
   buildProjectImportQueue,
+  forEachProjectImportItem,
   IMPORT_PROVIDERS,
+  PROJECT_IMPORT_CONCURRENCY,
   selectableProjectImportKeys,
   IMPORT_PROVIDER_LABELS,
   type ProjectImportQueueItem,
@@ -125,29 +127,47 @@ export function ProjectImportPanel(props: {
     setError(null);
     try {
       const api = ensureLocalNativeApi();
-      for (const [index, item] of items.entries()) {
-        if (stopRef.current) break;
-        setProgress({ current: index + 1, total: items.length, title: item.title });
-        try {
-          const result = await api.orchestration.importProject(item.input);
-          if (!mountedRef.current) break;
-          setOutcomes((current) => ({
-            ...current,
-            [item.key]: { title: item.title, error: null },
-          }));
-          const project = catalog?.projects.find((entry) => entry.key === item.input.projectKey);
-          props.onResult?.(result, item.workspaceRoot, project?.existingProjectId === null);
-        } catch (caught) {
-          if (!mountedRef.current) break;
-          setOutcomes((current) => ({
-            ...current,
-            [item.key]: {
-              title: item.title,
-              error: caught instanceof Error ? caught.message : "Import failed. Try again.",
-            },
-          }));
+      const total = items.length;
+      const inFlight = new Map<number, string>();
+      let settledCount = 0;
+      const showProgress = () => {
+        const [title] = inFlight.values();
+        if (title !== undefined) {
+          setProgress({ current: Math.min(settledCount + 1, total), total, title });
         }
-      }
+      };
+      await forEachProjectImportItem(
+        items,
+        PROJECT_IMPORT_CONCURRENCY,
+        () => stopRef.current || !mountedRef.current,
+        async (item, index) => {
+          inFlight.set(index, item.title);
+          showProgress();
+          try {
+            const result = await api.orchestration.importProject(item.input);
+            if (!mountedRef.current) return;
+            setOutcomes((current) => ({
+              ...current,
+              [item.key]: { title: item.title, error: null },
+            }));
+            const project = catalog?.projects.find((entry) => entry.key === item.input.projectKey);
+            props.onResult?.(result, item.workspaceRoot, project?.existingProjectId === null);
+          } catch (caught) {
+            if (!mountedRef.current) return;
+            setOutcomes((current) => ({
+              ...current,
+              [item.key]: {
+                title: item.title,
+                error: caught instanceof Error ? caught.message : "Import failed. Try again.",
+              },
+            }));
+          }
+          inFlight.delete(index);
+          settledCount += 1;
+          showProgress();
+        },
+      );
+      if (!mountedRef.current) return;
       // Refresh once per batch. Import events also update the live store while the batch runs.
       try {
         const snapshot = await api.orchestration.getShellSnapshot();

@@ -9,8 +9,9 @@ dismissible introduction card in the sidebar.
 1. Select Codex, Claude Code, or both, then choose **Find projects**.
 2. Select projects or expand a project to choose individual conversations. Enable **Include
    archived** to include archived Codex conversations; they remain archived in Saint.
-3. Review the destination folders and choose **Import selected**. The result lists failures
-   individually. **Retry failed** retries those items; **Stop after current** preserves completed work.
+3. Review the destination folders and choose **Import selected**. Up to four conversations are
+   copied at a time; **Stop after current** starts no new ones and lets those already copying
+   finish. The result lists failures individually, and **Retry failed** retries those items.
 
 Discovery reads local archives on the machine running the Saint server. A browser connected to a
 remote server sees that server's archives. Codex's configured home and `CODEX_SQLITE_HOME`, and
