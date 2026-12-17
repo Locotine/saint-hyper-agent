@@ -259,7 +259,29 @@ pub async fn handle(_state: Arc<AppState>, method: &str, payload: Value) -> Resu
             Ok(json!({ "grant": uuid::Uuid::new_v4().to_string() }))
         }
         "projects.runDevServer" | "projects.stopDevServer" => Ok(json!({ "ok": true })),
-        "shell.openInEditor" => Ok(json!({ "ok": true })),
+        "shell.openInEditor" => {
+            let target = payload
+                .get("path")
+                .or_else(|| payload.get("cwd"))
+                .and_then(Value::as_str)
+                .ok_or_else(|| RpcError::new("Missing path or cwd."))?;
+            let editor = payload.get("editor").and_then(Value::as_str).unwrap_or("cursor");
+            let bin = match editor {
+                "vscode" | "code" => "code",
+                "cursor" => "cursor",
+                "zed" => "zed",
+                "windsurf" => "windsurf",
+                _ => {
+                    if cfg!(target_os = "macos") {
+                        "open"
+                    } else {
+                        "xdg-open"
+                    }
+                }
+            };
+            let _ = tokio::process::Command::new(bin).arg(target).spawn();
+            Ok(json!({ "ok": true, "editor": bin, "path": target }))
+        }
 
         // --- Git ---
         "git.status" => {
@@ -445,19 +467,78 @@ pub async fn handle(_state: Arc<AppState>, method: &str, payload: Value) -> Resu
         }
 
         // --- GitLab Auth / GitHub Inbox / Pull Requests ---
-        "gitLabAuth.status" => Ok(json!({ "authenticated": false, "status": "signed-out", "accounts": [] })),
+        "gitLabAuth.status" => {
+            let out = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                tokio::process::Command::new("glab")
+                    .args(["auth", "status"])
+                    .output(),
+            )
+            .await
+            .ok()
+            .and_then(Result::ok);
+            let authenticated = out.as_ref().is_some_and(|o| o.status.success());
+            Ok(json!({
+                "authenticated": authenticated,
+                "status": if authenticated { "signed-in" } else { "signed-out" },
+                "accounts": [],
+            }))
+        }
         "gitLabAuth.startLogin" | "gitLabAuth.cancelLogin" | "gitLabAuth.logout" => {
             Ok(json!({ "ok": true }))
         }
-        "githubInbox.list" => Ok(json!({
-            "viewer": Value::Null,
-            "items": [],
-            "errors": [],
-            "repositoryBatches": [],
-            "rateLimit": Value::Null,
-            "reviewRequestedCount": 0,
-            "reviewRequestedCountIncomplete": false,
-        })),
+        "githubInbox.list" => {
+            let viewer_login = tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                tokio::process::Command::new("gh")
+                    .args(["api", "user", "--jq", ".login"])
+                    .output(),
+            )
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .filter(|out| out.status.success())
+            .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
+            .filter(|login| !login.is_empty());
+
+            let items = if viewer_login.is_some() {
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    tokio::process::Command::new("gh")
+                        .args([
+                            "search",
+                            "prs",
+                            "--involves",
+                            "@me",
+                            "--state",
+                            "open",
+                            "--json",
+                            "number,title,url,repository,updatedAt,author",
+                            "--limit",
+                            "20",
+                        ])
+                        .output(),
+                )
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .filter(|out| out.status.success())
+                .and_then(|out| serde_json::from_slice::<Vec<Value>>(&out.stdout).ok())
+                .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+
+            Ok(json!({
+                "viewer": viewer_login.map(|login| json!({ "login": login })).unwrap_or(Value::Null),
+                "items": items,
+                "errors": [],
+                "repositoryBatches": [],
+                "rateLimit": Value::Null,
+                "reviewRequestedCount": 0,
+                "reviewRequestedCountIncomplete": false,
+            }))
+        }
         "pullRequests.getAutoFix" => Ok(json!({ "enabled": false })),
         m if m.starts_with("githubInbox.") || m.starts_with("pullRequests.") => {
             Ok(json!({ "ok": true }))

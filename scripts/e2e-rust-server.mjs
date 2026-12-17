@@ -165,7 +165,7 @@ function cleanEnv(homeDir) {
   delete env.SAINT_RUST_UPSTREAM_URL;
   delete env.SAINT_PUBLIC_URL;
   env.SAINT_HOME = homeDir;
-  env.HOME = homeDir;
+  env.SAINT_STATE_DIR = homeDir;
   env.SAINT_NO_BROWSER = "1";
   env.RUST_LOG = "saint_server=warn";
   return env;
@@ -543,6 +543,55 @@ async function runCoreSuite() {
       await ws.call("terminal.clear", { threadId: "thread-1", terminalId: "default" });
       await ws.call("terminal.close", { threadId: "thread-1", terminalId: "default" });
       return `pid=${snap.pid}`;
+    });
+
+    await check("WS live provider turn (claudeAgent) produces real assistant reply", async () => {
+      const hasClaude =
+        fs.existsSync(path.join(os.homedir(), ".local/bin/claude")) ||
+        spawnSync("which", ["claude"]).status === 0;
+      if (!hasClaude) return "skipped (claude CLI not installed)";
+      await ws.call("orchestration.dispatchCommand", {
+        commandId: "cmd-live-turn-1",
+        type: "thread.turn.start",
+        threadId: "thread-1",
+        message: {
+          messageId: "msg-live-user-1",
+          text: "Reply with exactly the single token: RUST_E2E_OK",
+        },
+        modelSelection: {
+          provider: "claudeAgent",
+          model: "default",
+          options: { effort: "low" },
+        },
+      });
+      const deadline = Date.now() + 60_000;
+      let assistantReply = null;
+      while (Date.now() < deadline) {
+        const detail = await ws.call("orchestration.getThreadDetailSnapshot", {
+          threadId: "thread-1",
+        });
+        const found = (detail.messages ?? []).find(
+          (m) => m.role === "assistant" && typeof m.text === "string" && m.text.length > 0,
+        );
+        if (found) {
+          assistantReply = found.text;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 500));
+      }
+      if (!assistantReply) {
+        throw new Error("Timed out waiting for live claudeAgent assistant reply");
+      }
+      if (!assistantReply.includes("RUST_E2E_OK")) {
+        throw new Error(`Unexpected live reply: ${assistantReply.slice(0, 160)}`);
+      }
+      return `reply=${assistantReply.trim().slice(0, 40)}`;
+    });
+
+    await check("WS githubInbox.list returns valid GitHub inbox payload", async () => {
+      const inbox = await ws.call("githubInbox.list", {});
+      if (!Array.isArray(inbox.items)) throw new Error(JSON.stringify(inbox));
+      return `viewer=${inbox.viewer?.login ?? "null"}`;
     });
 
     await check(

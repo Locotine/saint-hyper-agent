@@ -1054,6 +1054,39 @@ impl SqliteStore {
         Ok(changed > 0)
     }
 
+    pub fn update_flow_run_status(
+        &self,
+        flow_id: &str,
+        status: &str,
+        now: &str,
+    ) -> Result<bool, SqliteStoreError> {
+        let changed = self.conn.execute(
+            "UPDATE flow_runs SET status = ?1, updated_at = ?2 WHERE id = ?3",
+            params![status, now, flow_id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn kill_all_flow_runs(&self, now: &str) -> Result<usize, SqliteStoreError> {
+        let changed = self.conn.execute(
+            "UPDATE flow_runs SET status = 'cancelled', updated_at = ?1 WHERE status IN ('running', 'queued', 'paused')",
+            params![now],
+        )?;
+        Ok(changed)
+    }
+
+    pub fn update_cyber_security_finding_status(
+        &self,
+        finding_id: &str,
+        status: &str,
+    ) -> Result<bool, SqliteStoreError> {
+        let changed = self.conn.execute(
+            "UPDATE cyber_security_findings SET status = ?1 WHERE id = ?2",
+            params![status, finding_id],
+        )?;
+        Ok(changed > 0)
+    }
+
     pub fn update_automation_fields(
         &self,
         automation_id: &str,

@@ -81,14 +81,5 @@ jobs:
         run: |
           bun run --cwd packages/shared test src/cuaActionDiagnostics.test.ts
 
-      - name: Run computer lifecycle and delivery regressions
-        run: >-
-          bun run --cwd apps/server test
-          src/computer/ComputerManager.test.ts
-          src/computer/ComputerManager.spaces.test.ts
-          src/computer/CuaComputerBackend.test.ts
-          src/computer/computerAuditLog.test.ts
-          src/computer/computerLockResume.test.ts
-          src/agentGateway/computerTools.test.ts
-          src/agentGateway/computerTools.menusFrames.test.ts
-          src/orchestration/Layers/ProviderRuntimeIngestion.test.ts
+      - name: Run native Rust server workspace regressions
+        run: cargo test --workspace

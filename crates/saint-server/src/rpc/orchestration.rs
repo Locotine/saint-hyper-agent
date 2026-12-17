@@ -415,6 +415,46 @@ async fn dispatch_command(state: Arc<AppState>, payload: Value) -> Result<Value,
                     "createdAt": now,
                 }),
             );
+
+            // Spawn real local provider CLI execution in the background when available.
+            if !message_text.trim().is_empty() {
+                let provider = payload
+                    .pointer("/modelSelection/provider")
+                    .and_then(Value::as_str)
+                    .unwrap_or("claudeAgent")
+                    .to_string();
+                let model = payload
+                    .pointer("/modelSelection/model")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string);
+                let cwd = state.db.as_ref().and_then(|db| {
+                    let guard = db.lock().ok()?;
+                    let threads = guard.list_threads_json().ok()?;
+                    let project_id = threads
+                        .into_iter()
+                        .find(|t| t["id"] == thread_id)
+                        .and_then(|t| t["projectId"].as_str().map(ToString::to_string))?;
+                    let projects = guard.list_projects_json().ok()?;
+                    projects
+                        .into_iter()
+                        .find(|p| p["id"] == project_id)
+                        .and_then(|p| p["workspaceRoot"].as_str().map(ToString::to_string))
+                });
+                let req = LiveTurnRequest {
+                    state: state.clone(),
+                    thread_id: thread_id.to_string(),
+                    turn_id: turn_id.clone(),
+                    command_id: command_id.map(ToString::to_string),
+                    provider,
+                    model,
+                    prompt: message_text.to_string(),
+                    cwd,
+                };
+                tokio::spawn(async move {
+                    run_live_provider_turn(req).await;
+                });
+            }
+
             Ok(json!({ "sequence": seq }))
         }
         _ => {
@@ -548,4 +588,162 @@ pub async fn handle(
             "METHOD_NOT_FOUND",
         ))),
     }
+}
+
+struct LiveTurnRequest {
+    state: Arc<AppState>,
+    thread_id: String,
+    turn_id: String,
+    command_id: Option<String>,
+    provider: String,
+    model: Option<String>,
+    prompt: String,
+    cwd: Option<String>,
+}
+
+fn resolve_provider_binary(provider: &str) -> Option<(String, &'static str)> {
+    let bin = match provider {
+        "claudeAgent" => "claude",
+        "codex" => "codex",
+        "opencode" => "opencode",
+        "cursor" => "cursor",
+        "droid" => "droid",
+        "devin" => "devin",
+        "pi" => "pi",
+        "omp" => "omp",
+        "grok" => "grok",
+        "antigravity" => "antigravity",
+        _ => return None,
+    };
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join(bin);
+            if candidate.is_file() {
+                return Some((candidate.to_string_lossy().to_string(), bin));
+            }
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let local_bin = std::path::PathBuf::from(home).join(".local/bin").join(bin);
+        if local_bin.is_file() {
+            return Some((local_bin.to_string_lossy().to_string(), bin));
+        }
+    }
+    None
+}
+
+async fn run_live_provider_turn(req: LiveTurnRequest) {
+    let Some((bin_path, bin_name)) = resolve_provider_binary(&req.provider) else {
+        return;
+    };
+
+    let started_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    emit_domain_event(
+        &req.state,
+        "thread",
+        &req.thread_id,
+        "thread.turn.started",
+        req.command_id.as_deref(),
+        json!({
+            "threadId": req.thread_id,
+            "turnId": req.turn_id,
+            "provider": req.provider,
+            "startedAt": started_at,
+        }),
+    );
+
+    let mut cmd = tokio::process::Command::new(&bin_path);
+    cmd.env_remove("CLAUDECODE");
+    if let Some(cwd) = &req.cwd {
+        if std::path::Path::new(cwd).is_dir() {
+            cmd.current_dir(cwd);
+        }
+    }
+
+    match bin_name {
+        "claude" => {
+            cmd.args([
+                "-p",
+                &req.prompt,
+                "--output-format",
+                "text",
+                "--no-session-persistence",
+            ]);
+            if let Some(model) = &req.model {
+                if !model.is_empty() && model != "default" && model != "auto" {
+                    cmd.args(["--model", model]);
+                }
+            }
+        }
+        "codex" => {
+            cmd.args(["exec", &req.prompt]);
+        }
+        "opencode" => {
+            cmd.args(["run", &req.prompt]);
+        }
+        _ => {
+            cmd.arg(&req.prompt);
+        }
+    }
+
+    let output = tokio::time::timeout(std::time::Duration::from_secs(90), cmd.output()).await;
+    let (status, text) = match output {
+        Ok(Ok(out)) if out.status.success() => {
+            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            ("completed", stdout)
+        }
+        Ok(Ok(out)) => {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let msg = if !stderr.is_empty() { stderr } else { stdout };
+            ("error", format!("Provider exited with error: {msg}"))
+        }
+        Ok(Err(err)) => ("error", format!("Failed to spawn provider: {err}")),
+        Err(_) => ("error", "Provider turn timed out after 90s.".to_string()),
+    };
+
+    let completed_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let assistant_msg_id = format!("msg-{}", Uuid::new_v4());
+    if !text.is_empty() {
+        if let Some(db) = &req.state.db {
+            let _ = db.lock().unwrap().insert_thread_message(
+                &req.thread_id,
+                &assistant_msg_id,
+                Some(&req.turn_id),
+                "assistant",
+                &text,
+                false,
+                &completed_at,
+            );
+        }
+        emit_domain_event(
+            &req.state,
+            "thread",
+            &req.thread_id,
+            "thread.message-sent",
+            req.command_id.as_deref(),
+            json!({
+                "threadId": req.thread_id,
+                "turnId": req.turn_id,
+                "messageId": assistant_msg_id,
+                "role": "assistant",
+                "text": text,
+                "createdAt": completed_at,
+            }),
+        );
+    }
+
+    emit_domain_event(
+        &req.state,
+        "thread",
+        &req.thread_id,
+        "thread.turn.completed",
+        req.command_id.as_deref(),
+        json!({
+            "threadId": req.thread_id,
+            "turnId": req.turn_id,
+            "status": status,
+            "completedAt": completed_at,
+        }),
+    );
 }

@@ -334,25 +334,8 @@ jobs:
           src/platformEnvironment.test.ts
           src/migrationRecovery.test.ts
 
-      - name: Test Windows server lifecycle and migration recovery
-        run: >-
-          bun run --cwd apps/server test
-          src/platform/processTreeController.test.ts
-          src/platform/effectProcessSignals.test.ts
-          src/provider/supervisedProcessTeardown.test.ts
-          src/provider/providerStartupLifecycle.test.ts
-          src/processRunner.test.ts
-          src/orchestration/projectImportPaths.test.ts
-          src/orchestration/projectImportCatalog.test.ts
-          src/windowsProcessEffect.test.ts
-          src/persistence/MigrationBackup.test.ts
-          src/persistence/Migrations/MigrationReplay.test.ts
-
-      - name: Verify Windows credential reader compilation without credentials
-        run: >-
-          bun run --cwd apps/server test
-          src/providerUsage/providers/droidSecureStorage.test.ts
-          -t "compiles the Windows bridge"
+      - name: Test Windows native Rust server workspace
+        run: cargo test --workspace
 
       # The 0.6.0 wedge hit Windows hardest, and the repair path is built out of
       # exactly what Windows treats differently: unlinking a marker, reclaiming

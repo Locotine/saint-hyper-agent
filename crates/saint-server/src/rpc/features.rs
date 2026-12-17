@@ -469,7 +469,30 @@ pub async fn handle(
             })();
             RpcOutcome::Unary(res)
         }
-        "flow.action" | "flow.killAll" => RpcOutcome::Unary(Ok(json!({ "ok": true }))),
+        "flow.action" => {
+            let flow_id = payload.get("flowId").or_else(|| payload.get("id")).and_then(Value::as_str);
+            let action = payload.get("action").and_then(Value::as_str).unwrap_or("cancel");
+            let next_status = match action {
+                "pause" => "paused",
+                "resume" => "running",
+                _ => "cancelled",
+            };
+            if let (Some(db), Some(fid)) = (&state.db, flow_id) {
+                let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+                let _ = db.lock().unwrap().update_flow_run_status(fid, next_status, &now);
+            }
+            RpcOutcome::Unary(Ok(json!({ "ok": true, "status": next_status })))
+        }
+        "flow.killAll" => {
+            let mut killed = 0usize;
+            if let Some(db) = &state.db {
+                let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+                if let Ok(n) = db.lock().unwrap().kill_all_flow_runs(&now) {
+                    killed = n;
+                }
+            }
+            RpcOutcome::Unary(Ok(json!({ "ok": true, "killed": killed })))
+        }
 
         "ledger.verify" => {
             let (intact, count) = state
@@ -634,7 +657,14 @@ pub async fn handle(
             })();
             RpcOutcome::Unary(res)
         }
-        "cyberSecurity.setFindingStatus" => RpcOutcome::Unary(Ok(json!({ "ok": true }))),
+        "cyberSecurity.setFindingStatus" => {
+            let finding_id = payload.get("findingId").or_else(|| payload.get("id")).and_then(Value::as_str);
+            let status = payload.get("status").and_then(Value::as_str).unwrap_or("resolved");
+            if let (Some(db), Some(fid)) = (&state.db, finding_id) {
+                let _ = db.lock().unwrap().update_cyber_security_finding_status(fid, status);
+            }
+            RpcOutcome::Unary(Ok(json!({ "ok": true, "status": status })))
+        }
 
         // --- Project Agents / Hubs ---
         "projectAgent.listSummaries" => {

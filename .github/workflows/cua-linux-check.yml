@@ -37,7 +37,7 @@ jobs:
       - name: Run protocol and computer regressions
         run: |
           bun run --cwd packages/shared test src/cuaDriverProtocol.test.ts src/cuaActionDiagnostics.test.ts
-          bun run --cwd apps/server test src/browserAutomation/browserHostRpcClient.test.ts src/computer/ComputerManager.test.ts src/computer/CuaComputerBackend.test.ts
+          cargo test --workspace
 
       - name: Install Linux build and disposable X11 dependencies
         run: |
