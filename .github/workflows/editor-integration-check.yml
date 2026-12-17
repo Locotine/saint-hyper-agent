@@ -44,6 +44,9 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - uses: ./.github/actions/setup-workspace
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build native Rust server for editor E2E
+        run: cargo build -p saint-server
       - run: bun run --cwd apps/web test:browser:install
       - name: Shared sessions and file safety
         run: bun run --cwd apps/web test src/lib/workspaceEditorSession.test.ts src/lib/workspaceFileEditor.test.ts
