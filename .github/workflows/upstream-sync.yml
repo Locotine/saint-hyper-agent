@@ -21,8 +21,8 @@ on:
         required: false
         default: false
         type: boolean
-      include_all_categories:
-        description: "Include non-core UI bugfixes & feature ideas (default: core & security only)"
+      core_and_security_only:
+        description: "Limit scan to Core & Security only (default: false = all categories)"
         required: false
         default: false
         type: boolean
@@ -37,7 +37,7 @@ concurrency:
 
 jobs:
   scan:
-    name: Scan Emanuele-web04/synara for core & security updates
+    name: Scan Emanuele-web04/synara for updates & ideas
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -57,5 +57,5 @@ jobs:
           SINCE_ISO: ${{ github.event.inputs.since_iso || '' }}
           LOOKBACK_HOURS: ${{ github.event.inputs.lookback_hours || '' }}
           DRY_RUN: ${{ github.event.inputs.dry_run || 'false' }}
-          INCLUDE_ALL_CATEGORIES: ${{ github.event.inputs.include_all_categories || 'false' }}
+          CORE_AND_SECURITY_ONLY: ${{ github.event.inputs.core_and_security_only || 'false' }}
         run: node scripts/scan-upstream.ts

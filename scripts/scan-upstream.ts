@@ -31,7 +31,7 @@ const EXPLICIT_LOOKBACK_HOURS_RAW = (process.env.LOOKBACK_HOURS ?? "").trim();
 const DEFAULT_SUBSEQUENT_LOOKBACK_HOURS = 24;
 const MAX_CHECKPOINT_CATCHUP_DAYS = 7;
 const DRY_RUN = /^(?:1|true|yes)$/i.test(process.env.DRY_RUN ?? "");
-const INCLUDE_ALL_CATEGORIES = /^(?:1|true|yes)$/i.test(process.env.INCLUDE_ALL_CATEGORIES ?? "");
+const CORE_AND_SECURITY_ONLY = /^(?:1|true|yes)$/i.test(process.env.CORE_AND_SECURITY_ONLY ?? "");
 const LABEL_NAME = "upstream-sync";
 const MAX_PR_FILE_LOOKUPS = 60;
 const MAX_SEARCH_PAGES = 5;
@@ -577,9 +577,9 @@ async function fetchUpstreamItems(
     });
   }
 
-  const filtered = INCLUDE_ALL_CATEGORIES
-    ? items
-    : items.filter((item) => item.category === "security" || item.category === "core");
+  const filtered = CORE_AND_SECURITY_ONLY
+    ? items.filter((item) => item.category === "security" || item.category === "core")
+    : items;
 
   const priorityRank: Record<Priority, number> = { high: 0, medium: 1, low: 2 };
   filtered.sort((a, b) => {
