@@ -9,9 +9,7 @@ members = [
   "crates/saint-server",
 ]
 # Keep the Tauri desktop shell crate isolated with its own Cargo.lock until Phase 5 cutover.
-exclude = [
-  "apps/desktop-rust",
-]
+exclude = ["apps/desktop-rust"]
 
 [workspace.package]
 version = "1.5.12"
@@ -23,12 +21,25 @@ license = "GPL-3.0-only"
 [workspace.dependencies]
 axum = { version = "0.8", features = ["ws"] }
 futures-util = "0.3"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+reqwest = { version = "0.12", default-features = false, features = [
+  "json",
+  "rustls-tls",
+  "stream",
+] }
 rusqlite = { version = "0.35", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2.0"
-tokio = { version = "1.44", features = ["rt-multi-thread", "macros", "net", "process", "io-util", "signal", "sync", "time"] }
+tokio = { version = "1.44", features = [
+  "rt-multi-thread",
+  "macros",
+  "net",
+  "process",
+  "io-util",
+  "signal",
+  "sync",
+  "time",
+] }
 tokio-stream = "0.1"
 tokio-tungstenite = "0.26"
 tracing = "0.1"
