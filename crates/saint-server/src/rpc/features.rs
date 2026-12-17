@@ -307,11 +307,23 @@ pub async fn handle(
         }
         "automation.update" => {
             let res = (|| {
-                let _id = req_str(&payload, "id")?;
-                if let Some(ms) = payload.get("modelSelection") {
+                let id = req_str(&payload, "id")?;
+                let model_json = if let Some(ms) = payload.get("modelSelection") {
                     validate_effort_value(ms, "Automation")?;
+                    Some(ms.to_string())
+                } else {
+                    None
+                };
+                let name = payload.get("name").and_then(Value::as_str);
+                let prompt = payload.get("prompt").and_then(Value::as_str);
+                let enabled = payload.get("enabled").and_then(Value::as_bool);
+                if let Some(db) = &state.db {
+                    db.lock()
+                        .unwrap()
+                        .update_automation_fields(id, name, prompt, enabled, model_json.as_deref())
+                        .map_err(|e| RpcError::new(e.to_string()))?;
                 }
-                Ok(json!({ "ok": true }))
+                Ok(json!({ "ok": true, "id": id }))
             })();
             RpcOutcome::Unary(res)
         }
@@ -518,11 +530,104 @@ pub async fn handle(
                     .ok_or_else(|| RpcError::new("Cyber Security: Select a model and reasoning effort."))?;
                 validate_effort_value(ms, "Cyber Security")?;
                 let assessment_id = format!("csa-{}", Uuid::new_v4());
-                let now = Utc::now().to_rfc3339();
+                let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+                let threshold = payload.get("threshold").and_then(Value::as_str).unwrap_or("high");
+                let mut findings_count = 0usize;
+
+                if let Some(db_mutex) = &state.db {
+                    let db = db_mutex.lock().unwrap();
+                    let root = db
+                        .get_project_json(project_id)
+                        .ok()
+                        .flatten()
+                        .and_then(|p| p["workspaceRoot"].as_str().map(ToString::to_string));
+                    if let Some(ref root_dir) = root {
+                        for entry in walkdir::WalkDir::new(root_dir)
+                            .max_depth(4)
+                            .into_iter()
+                            .filter_entry(|e| {
+                                e.depth() == 0
+                                    || !e.file_type().is_dir()
+                                    || !matches!(
+                                        e.file_name().to_string_lossy().as_ref(),
+                                        ".git" | "node_modules" | "target" | "dist"
+                                    )
+                            })
+                            .flatten()
+                            .take(400)
+                        {
+                            if !entry.file_type().is_file() {
+                                continue;
+                            }
+                            let fname = entry.file_name().to_string_lossy();
+                            let rel = entry
+                                .path()
+                                .strip_prefix(root_dir)
+                                .unwrap_or(entry.path())
+                                .to_string_lossy()
+                                .replace('\\', "/");
+                            if fname == ".env" || fname == ".env.local" {
+                                findings_count += 1;
+                                let _ = db.insert_cyber_finding(
+                                    &format!("csf-{}", Uuid::new_v4()),
+                                    project_id,
+                                    &assessment_id,
+                                    "Environment secret file present in workspace",
+                                    "medium",
+                                    "secrets",
+                                    Some(&rel),
+                                    None,
+                                    "Ensure .env files are gitignored and contain no production credentials.",
+                                    "Add .env* to .gitignore and rotate any exposed secrets.",
+                                );
+                            }
+                            if entry.metadata().map(|m| m.len()).unwrap_or(0) <= 262_144 {
+                                if let Ok(text) = std::fs::read_to_string(entry.path()) {
+                                    for (idx, line) in text.lines().enumerate() {
+                                        if line.contains("AKIA") || line.contains("ghp_") || line.contains("PRIVATE KEY-----") {
+                                            findings_count += 1;
+                                            let _ = db.insert_cyber_finding(
+                                                &format!("csf-{}", Uuid::new_v4()),
+                                                project_id,
+                                                &assessment_id,
+                                                "Potential hardcoded credential detected",
+                                                "high",
+                                                "secrets",
+                                                Some(&rel),
+                                                Some((idx + 1) as i64),
+                                                "Matched high-entropy secret marker pattern.",
+                                                "Move secret to environment variables or a secret manager and revoke it.",
+                                            );
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let verdict = if findings_count > 0 { "warn" } else { "pass" };
+                    let _ = db.insert_cyber_assessment(
+                        &assessment_id,
+                        project_id,
+                        verdict,
+                        threshold,
+                        "{}",
+                        "[\"secrets\",\"env\"]",
+                    );
+                    return Ok(json!({
+                        "assessmentId": assessment_id,
+                        "projectId": project_id,
+                        "verdict": verdict,
+                        "findingsCount": findings_count,
+                        "startedAt": now,
+                        "finishedAt": now,
+                    }));
+                }
                 Ok(json!({
                     "assessmentId": assessment_id,
                     "projectId": project_id,
                     "verdict": "pass",
+                    "findingsCount": 0,
                     "startedAt": now,
                     "finishedAt": now,
                 }))
@@ -543,10 +648,12 @@ pub async fn handle(
         "projectAgent.configure" => {
             let res = (|| {
                 let project_id = req_str(&payload, "projectId")?;
-                let project = state
-                    .db
-                    .as_ref()
-                    .and_then(|db| db.lock().ok()?.get_project_json(project_id).ok().flatten())
+                let db_mutex = state.db.as_ref().ok_or_else(|| RpcError::new("DB unavailable"))?;
+                let db = db_mutex.lock().unwrap();
+                let project = db
+                    .get_project_json(project_id)
+                    .ok()
+                    .flatten()
                     .ok_or_else(|| RpcError::new(format!("Project \"{project_id}\" was not found.")))?;
                 if project["kind"].as_str() != Some("group") {
                     return Err(RpcError::new("The coordinator is only available on hubs."));
@@ -558,12 +665,31 @@ pub async fn handle(
                 if let Some(worker_ms) = payload.pointer("/workerRouting/modelSelection") {
                     validate_effort_value(worker_ms, "Thread default")?;
                 }
-                let now = Utc::now().to_rfc3339();
+                let coord_name = payload
+                    .get("coordinatorName")
+                    .and_then(Value::as_str)
+                    .or_else(|| project["title"].as_str())
+                    .unwrap_or("Coordinator");
+                let coord_thread_id = format!("coord-{project_id}");
+                let worker_routing_json = payload.get("workerRouting").map(Value::to_string);
+                let goal = payload.get("goal").and_then(Value::as_str);
+                let revision = db
+                    .upsert_project_agent_config(
+                        project_id,
+                        &coord_thread_id,
+                        coord_name,
+                        &coord_ms.to_string(),
+                        worker_routing_json.as_deref(),
+                        goal,
+                    )
+                    .map_err(|e| RpcError::new(e.to_string()))?;
+                let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
                 Ok(json!({
                     "projectId": project_id,
-                    "coordinatorName": payload.get("coordinatorName").and_then(Value::as_str).unwrap_or("Coordinator"),
+                    "coordinatorThreadId": coord_thread_id,
+                    "coordinatorName": coord_name,
                     "coordinatorModelSelection": coord_ms,
-                    "revision": 1,
+                    "revision": revision,
                     "updatedAt": now,
                 }))
             })();
@@ -571,14 +697,27 @@ pub async fn handle(
         }
         "projectAgent.getOverview" => {
             let project_id = payload.get("projectId").and_then(Value::as_str).unwrap_or("");
+            let config = state
+                .db
+                .as_ref()
+                .and_then(|db| db.lock().ok()?.get_project_agent_config(project_id).ok().flatten());
             RpcOutcome::Unary(Ok(json!({
                 "projectId": project_id,
-                "config": Value::Null,
+                "config": config,
                 "tasks": [],
                 "documents": [],
                 "linkedProjects": [],
                 "activity": [],
             })))
+        }
+        "projectAgent.delete" => {
+            let project_id = payload.get("projectId").and_then(Value::as_str).unwrap_or("");
+            let deleted = state
+                .db
+                .as_ref()
+                .and_then(|db| db.lock().ok()?.delete_project_agent_config(project_id).ok())
+                .unwrap_or(false);
+            RpcOutcome::Unary(Ok(json!({ "ok": true, "deleted": deleted })))
         }
         "projectAgent.listTasks" => RpcOutcome::Unary(Ok(json!({ "tasks": [] }))),
         "projectAgent.listDocuments" => RpcOutcome::Unary(Ok(json!({ "documents": [] }))),

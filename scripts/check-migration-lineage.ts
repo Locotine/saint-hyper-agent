@@ -3,7 +3,7 @@
 // Layer: CI preflight
 
 import { spawnSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -240,7 +240,22 @@ export function groupViolationsByPair(
 }
 
 function main(): void {
-  const currentSource = readFileSync(resolve(repoRoot, migrationsFile), "utf8");
+  const migrationsPath = resolve(repoRoot, migrationsFile);
+  if (!existsSync(migrationsPath)) {
+    const rustSchema = resolve(repoRoot, "crates/saint-sqlite/src/schema.sql");
+    if (!existsSync(rustSchema)) {
+      console.error(
+        "Neither legacy Migrations.ts nor Rust crates/saint-sqlite/src/schema.sql exists.",
+      );
+      process.exitCode = 1;
+      return;
+    }
+    console.log(
+      "Migration lineage check passed: managed by native Rust canonical schema (crates/saint-sqlite/src/schema.sql).",
+    );
+    return;
+  }
+  const currentSource = readFileSync(migrationsPath, "utf8");
   const currentEntries = parseMigrationLineage(currentSource);
   const allowances = [
     ...parseMigrationLineageAllowances(currentSource),

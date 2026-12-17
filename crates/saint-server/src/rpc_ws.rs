@@ -95,7 +95,7 @@ pub async fn handle_native_ws_feature(
     let instance_id = query.get("x-saint-server-instance").map(String::as_str);
 
     if epoch != Some(WS_PROTOCOL_EPOCH)
-        || revision.is_none_or(|r| !(WS_PROTOCOL_MIN_REVISION..=WS_PROTOCOL_MAX_REVISION).contains(&r))
+        || revision.map_or(true, |r| !(WS_PROTOCOL_MIN_REVISION..=WS_PROTOCOL_MAX_REVISION).contains(&r))
         || instance_id != Some(state.config.server_instance_id.as_str())
     {
         return (
@@ -154,7 +154,7 @@ async fn serve_ws_loop(socket: WebSocket, state: Arc<AppState>, bootstrap_only: 
                     let tag = frame.get("_tag").and_then(Value::as_str).unwrap_or("");
                     match tag {
                         "Ping" => {
-                            let _ = out_tx.send(json!([{ "_tag": "Pong" }]).to_string()).await;
+                            let _ = out_tx.send(json!({ "_tag": "Pong" }).to_string()).await;
                         }
                         "Interrupt" => {
                             if let Some(req_id) = frame.get("requestId").map(value_to_id) {
@@ -167,6 +167,7 @@ async fn serve_ws_loop(socket: WebSocket, state: Arc<AppState>, bootstrap_only: 
                             let req_id = frame.get("id").map(value_to_id).unwrap_or_default();
                             let method = frame.get("tag").and_then(Value::as_str).unwrap_or("").to_string();
                             let payload = frame.get("payload").cloned().unwrap_or_else(|| json!({}));
+                            tracing::debug!(%req_id, %method, "ws rpc request");
 
                             if method == "bootstrap.negotiate" {
                                 let res = json!({
@@ -235,14 +236,14 @@ fn value_to_id(v: &Value) -> String {
 }
 
 pub fn encode_exit_ok(request_id: &str, value: Value) -> String {
-    json!([{
+    json!({
         "_tag": "Exit",
         "requestId": request_id,
         "exit": {
             "_tag": "Success",
             "value": value,
         }
-    }])
+    })
     .to_string()
 }
 
@@ -258,7 +259,7 @@ pub fn encode_exit_err(request_id: &str, err: &RpcError) -> String {
         error_obj.insert("code".into(), json!(code));
     }
     error_obj.insert("retryable".into(), json!(err.retryable));
-    json!([{
+    json!({
         "_tag": "Exit",
         "requestId": request_id,
         "exit": {
@@ -268,15 +269,15 @@ pub fn encode_exit_err(request_id: &str, err: &RpcError) -> String {
                 "error": Value::Object(error_obj),
             }]
         }
-    }])
+    })
     .to_string()
 }
 
 pub fn encode_chunk(request_id: &str, value: Value) -> String {
-    json!([{
+    json!({
         "_tag": "Chunk",
         "requestId": request_id,
         "values": [value],
-    }])
+    })
     .to_string()
 }

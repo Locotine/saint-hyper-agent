@@ -199,10 +199,9 @@ pub fn authenticate_headers(state: &AppState, headers: &HeaderMap) -> Option<Aut
     let now = Utc::now().to_rfc3339();
     let (token, source) = if let Some(b) = parse_bearer(headers) {
         (b, "bearer")
-    } else if let Some(c) = parse_cookie(headers, SESSION_COOKIE_NAME) {
-        (c, "cookie")
     } else {
-        return None;
+        let c = parse_cookie(headers, SESSION_COOKIE_NAME)?;
+        (c, "cookie")
     };
 
     let db = state.db.as_ref()?.lock().ok()?;
@@ -380,7 +379,7 @@ pub async fn post_bootstrap(
         last_connected_at: None,
         revoked_at: None,
     };
-    if let Err(_) = db_mutex.lock().unwrap().insert_auth_session(&session_row) {
+    if db_mutex.lock().unwrap().insert_auth_session(&session_row).is_err() {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": "Failed to create session." })),

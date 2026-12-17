@@ -1,5 +1,7 @@
 //! Full native SQLite CRUD repositories backing Saint's standalone Rust server.
 
+#![allow(clippy::too_many_arguments)]
+
 use chrono::Utc;
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -9,7 +11,7 @@ use sha2::{Digest, Sha256};
 use crate::{SqliteStore, SqliteStoreError};
 
 fn now_iso() -> String {
-    Utc::now().to_rfc3339()
+    Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
 fn sha256_hex(input: &str) -> String {
@@ -437,7 +439,7 @@ impl SqliteStore {
                 let model_selection: Value = r.get::<_, Option<String>>(10)?
                     .and_then(|s| serde_json::from_str(&s).ok())
                     .unwrap_or_else(|| json!({ "provider": "codex", "model": "gpt-5.4", "options": { "reasoningEffort": "medium" } }));
-                Ok(json!({
+                let mut obj = json!({
                     "id": r.get::<_, String>(0)?,
                     "projectId": r.get::<_, String>(1)?,
                     "title": r.get::<_, String>(2)?,
@@ -453,7 +455,7 @@ impl SqliteStore {
                     "archivedAt": r.get::<_, Option<String>>(12)?,
                     "isPinned": r.get::<_, i64>(13)? != 0,
                     "parentThreadId": r.get::<_, Option<String>>(14)?,
-                    "goal": r.get::<_, Option<String>>(15)?,
+                    "handoff": Value::Null,
                     "messages": [],
                     "activities": [],
                     "proposedPlans": [],
@@ -462,7 +464,13 @@ impl SqliteStore {
                     "pendingApprovalCount": 0,
                     "pendingUserInputCount": 0,
                     "hasActionableProposedPlan": false,
-                }))
+                });
+                if let Some(goal) = r.get::<_, Option<String>>(15)? {
+                    if !goal.trim().is_empty() {
+                        obj["goal"] = Value::String(goal);
+                    }
+                }
+                Ok(obj)
             })?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
@@ -559,9 +567,12 @@ impl SqliteStore {
             "projectId": project_id,
             "dueDate": due_date,
             "threadId": Value::Null,
+            "delegationBaseTurnId": Value::Null,
+            "linkedAt": Value::Null,
             "completedAt": Value::Null,
             "createdAt": now,
             "updatedAt": now,
+            "ownerClientId": Value::Null,
         }))
     }
 
@@ -580,9 +591,12 @@ impl SqliteStore {
                     "projectId": r.get::<_, Option<String>>(4)?,
                     "dueDate": r.get::<_, Option<String>>(5)?,
                     "threadId": r.get::<_, Option<String>>(6)?,
+                    "delegationBaseTurnId": Value::Null,
+                    "linkedAt": Value::Null,
                     "completedAt": r.get::<_, Option<String>>(7)?,
                     "createdAt": r.get::<_, String>(8)?,
                     "updatedAt": r.get::<_, String>(9)?,
+                    "ownerClientId": Value::Null,
                 }))
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -627,9 +641,12 @@ impl SqliteStore {
                         "projectId": r.get::<_, Option<String>>(4)?,
                         "dueDate": r.get::<_, Option<String>>(5)?,
                         "threadId": r.get::<_, Option<String>>(6)?,
+                        "delegationBaseTurnId": Value::Null,
+                        "linkedAt": Value::Null,
                         "completedAt": r.get::<_, Option<String>>(7)?,
                         "createdAt": r.get::<_, String>(8)?,
                         "updatedAt": r.get::<_, String>(9)?,
+                        "ownerClientId": Value::Null,
                     }))
                 },
             )
@@ -956,6 +973,149 @@ impl SqliteStore {
             })?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
+    }
+
+    pub fn upsert_project_agent_config(
+        &self,
+        project_id: &str,
+        coordinator_thread_id: &str,
+        coordinator_name: &str,
+        coordinator_model_selection_json: &str,
+        worker_routing_json: Option<&str>,
+        goal: Option<&str>,
+    ) -> Result<i64, SqliteStoreError> {
+        let now = now_iso();
+        let next_rev: i64 = self
+            .conn
+            .query_row(
+                "SELECT revision FROM project_agent_configs WHERE project_id = ?1",
+                params![project_id],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+            .unwrap_or(0)
+            + 1;
+        self.conn.execute(
+            "INSERT INTO project_agent_configs (
+               project_id, coordinator_thread_id, coordinator_name, coordinator_model_selection_json,
+               worker_routing_json, limits_json, capture_enabled, enabled, revision, created_at, updated_at, goal
+             ) VALUES (?1, ?2, ?3, ?4, ?5, '{}', 1, 1, ?6, ?7, ?7, ?8)
+             ON CONFLICT(project_id) DO UPDATE SET
+               coordinator_name = excluded.coordinator_name,
+               coordinator_model_selection_json = excluded.coordinator_model_selection_json,
+               worker_routing_json = excluded.worker_routing_json,
+               revision = excluded.revision,
+               updated_at = excluded.updated_at,
+               goal = COALESCE(excluded.goal, project_agent_configs.goal),
+               archived_at = NULL",
+            params![
+                project_id,
+                coordinator_thread_id,
+                coordinator_name,
+                coordinator_model_selection_json,
+                worker_routing_json,
+                next_rev,
+                now,
+                goal
+            ],
+        )?;
+        Ok(next_rev)
+    }
+
+    pub fn get_project_agent_config(&self, project_id: &str) -> Result<Option<Value>, SqliteStoreError> {
+        self.conn
+            .query_row(
+                "SELECT project_id, coordinator_thread_id, coordinator_name, coordinator_model_selection_json, enabled, revision, goal, created_at, updated_at
+                 FROM project_agent_configs WHERE project_id = ?1 AND archived_at IS NULL",
+                params![project_id],
+                |r| {
+                    Ok(json!({
+                        "projectId": r.get::<_, String>(0)?,
+                        "coordinatorThreadId": r.get::<_, String>(1)?,
+                        "coordinatorName": r.get::<_, String>(2)?,
+                        "coordinatorModelSelection": serde_json::from_str::<Value>(&r.get::<_, String>(3)?).unwrap_or_else(|_| json!({})),
+                        "enabled": r.get::<_, i64>(4)? != 0,
+                        "revision": r.get::<_, i64>(5)?,
+                        "goal": r.get::<_, Option<String>>(6)?,
+                        "createdAt": r.get::<_, String>(7)?,
+                        "updatedAt": r.get::<_, String>(8)?,
+                    }))
+                },
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn delete_project_agent_config(&self, project_id: &str) -> Result<bool, SqliteStoreError> {
+        let changed = self.conn.execute(
+            "DELETE FROM project_agent_configs WHERE project_id = ?1",
+            params![project_id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn update_automation_fields(
+        &self,
+        automation_id: &str,
+        name: Option<&str>,
+        prompt: Option<&str>,
+        enabled: Option<bool>,
+        model_selection_json: Option<&str>,
+    ) -> Result<bool, SqliteStoreError> {
+        let now = now_iso();
+        let enabled_int = enabled.map(|b| if b { 1 } else { 0 });
+        let changed = self.conn.execute(
+            "UPDATE automation_definitions SET
+               name = COALESCE(?1, name),
+               prompt = COALESCE(?2, prompt),
+               enabled = COALESCE(?3, enabled),
+               model_selection_json = COALESCE(?4, model_selection_json),
+               updated_at = ?5
+             WHERE automation_id = ?6",
+            params![name, prompt, enabled_int, model_selection_json, now, automation_id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn insert_cyber_assessment(
+        &self,
+        assessment_id: &str,
+        project_id: &str,
+        verdict: &str,
+        threshold: &str,
+        inventory_json: &str,
+        categories_json: &str,
+    ) -> Result<(), SqliteStoreError> {
+        let now = now_iso();
+        self.conn.execute(
+            "INSERT INTO cyber_security_assessments (assessment_id, project_id, verdict, threshold, inventory_json, categories_json, started_at, finished_at, ingested)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, 1)",
+            params![assessment_id, project_id, verdict, threshold, inventory_json, categories_json, now],
+        )?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_cyber_finding(
+        &self,
+        finding_id: &str,
+        project_id: &str,
+        assessment_id: &str,
+        title: &str,
+        severity: &str,
+        category: &str,
+        file: Option<&str>,
+        line: Option<i64>,
+        detail: &str,
+        fix: &str,
+    ) -> Result<(), SqliteStoreError> {
+        let now = now_iso();
+        self.conn.execute(
+            "INSERT INTO cyber_security_findings (finding_id, project_id, assessment_id, title, severity, category, file, line, detail, fix, status, source, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'open', 'scanner', ?11, ?11)",
+            params![finding_id, project_id, assessment_id, title, severity, category, file, line, detail, fix, now],
+        )?;
+        Ok(())
     }
 
     pub fn list_external_mcp_integrations(&self) -> Result<Vec<Value>, SqliteStoreError> {

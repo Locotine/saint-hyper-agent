@@ -28,12 +28,18 @@ pub struct ProviderModelInfo {
 #[serde(rename_all = "camelCase")]
 pub struct ProviderStatusInfo {
     pub provider: ProviderKind,
+    pub driver: ProviderKind,
+    pub instance_id: String,
+    pub display_name: String,
     pub name: String,
     pub binary: String,
     pub enabled: bool,
     pub installed: bool,
     pub available: bool,
     pub status: String,
+    pub auth_status: String,
+    pub checked_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
     pub models: Vec<ProviderModelInfo>,
 }
@@ -206,8 +212,13 @@ fn is_executable(path: &Path) -> bool {
     }
 }
 
-pub fn all_provider_statuses(enabled_map: Option<&serde_json::Map<String, Value>>) -> Vec<ProviderStatusInfo> {
-    let defs: &[(ProviderKind, &str, &str, &str, &[(&str, &str, &[&str])])] = &[
+pub fn all_provider_statuses(
+    enabled_map: Option<&serde_json::Map<String, Value>>,
+    checked_at: &str,
+) -> Vec<ProviderStatusInfo> {
+    type ModelDef = (&'static str, &'static str, &'static [&'static str]);
+    type ProviderDef = (ProviderKind, &'static str, &'static str, &'static str, &'static [ModelDef]);
+    let defs: &[ProviderDef] = &[
         (
             ProviderKind::Codex,
             "codex",
@@ -295,14 +306,8 @@ pub fn all_provider_statuses(enabled_map: Option<&serde_json::Map<String, Value>
                 .unwrap_or(true);
             let installed = find_binary_on_path(bin);
             let available = enabled && installed;
-            let status = if !enabled {
-                "disabled"
-            } else if installed {
-                "ready"
-            } else {
-                "unavailable"
-            }
-            .to_string();
+            let status = if available { "ready" } else { "warning" }.to_string();
+            let auth_status = if available { "authenticated" } else { "unknown" }.to_string();
             let message = if !installed {
                 Some(format!("{name} CLI ({bin}) is not installed or not executable."))
             } else {
@@ -310,12 +315,17 @@ pub fn all_provider_statuses(enabled_map: Option<&serde_json::Map<String, Value>
             };
             ProviderStatusInfo {
                 provider: *kind,
+                driver: *kind,
+                instance_id: (*key).to_string(),
+                display_name: (*name).to_string(),
                 name: (*name).to_string(),
                 binary: (*bin).to_string(),
                 enabled,
                 installed,
                 available,
                 status,
+                auth_status,
+                checked_at: checked_at.to_string(),
                 message,
                 models: models
                     .iter()

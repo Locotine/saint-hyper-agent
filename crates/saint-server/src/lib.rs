@@ -206,7 +206,10 @@ pub fn build_router(state: AppState) -> Router {
             .route("/api/auth/logout", post(auth::post_logout))
             .route("/api/auth/clients", get(auth::get_clients))
             .route("/api/workspace/upload", post(http_native::post_workspace_upload))
-            .route("/api/workspace/download", get(http_native::get_workspace_download));
+            .route("/api/workspace/download", get(http_native::get_workspace_download))
+            .route("/api/attachments/{*path}", get(http_native::get_attachment))
+            .route("/attachments/{*path}", get(http_native::get_attachment))
+            .route("/api/desktop/shutdown", post(http_native::post_desktop_shutdown));
     }
 
     router.fallback(proxy_fallback).with_state(Arc::new(state))

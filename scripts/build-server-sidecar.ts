@@ -4,37 +4,12 @@
 //          for Tauri v2 `externalBin` sidecar packaging via `bun build --compile` (Option 4A).
 // Layer: Build / Packaging script
 
-import { copyFileSync, mkdirSync, readFileSync, rmSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { copyFileSync, mkdirSync, rmSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-interface BunBuildPluginBuilder {
-  onLoad(
-    options: { readonly filter: RegExp },
-    callback: (args: { readonly path: string }) => {
-      readonly contents: string;
-      readonly loader: "ts";
-    },
-  ): void;
-}
-
-declare const Bun: {
-  build(options: {
-    readonly entrypoints: ReadonlyArray<string>;
-    readonly minify: boolean;
-    readonly compile: {
-      readonly outfile: string;
-      readonly target?: string;
-    };
-    readonly plugins: ReadonlyArray<{
-      readonly name: string;
-      setup(build: BunBuildPluginBuilder): void;
-    }>;
-  }): Promise<{ readonly success: boolean; readonly logs: ReadonlyArray<unknown> }>;
-};
-
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const serverEntry = join(repoRoot, "apps/server/src/index.ts");
 const binariesDir = join(repoRoot, "apps/desktop-rust/binaries");
 
 export function resolveBunCompileTarget(rustTriple: string): {
@@ -126,40 +101,27 @@ if (import.meta.main) {
       resolvedTarget?.arch ?? process.arch,
     );
 
-  console.log(
-    `[build-server-sidecar] Compiling ${serverEntry} -> ${tripleBinaryPath}${resolvedTarget ? ` (${resolvedTarget.bunTarget})` : ""}`,
-  );
-  const buildResult = await Bun.build({
-    entrypoints: [serverEntry],
-    minify: true,
-    compile: {
-      outfile: tripleBinaryPath,
-      ...(resolvedTarget ? { target: resolvedTarget.bunTarget } : {}),
-    },
-    plugins: [
-      {
-        name: "embed-create-require-modules",
-        setup(build) {
-          build.onLoad({ filter: /terminalModeReplay\.ts$/ }, (args) => {
-            const contents = readFileSync(args.path, "utf8").replace(
-              "const require = createRequire(import.meta.url);",
-              "",
-            );
-            return { contents, loader: "ts" };
-          });
-        },
-      },
-    ],
-  });
-  if (!buildResult.success) {
-    console.error("[build-server-sidecar] Build failed:", buildResult.logs);
-    process.exit(1);
+  const targetTriple = requestedTriple ?? resolveTauriTargetTriple();
+  const ext = (resolvedTarget?.platform ?? process.platform) === "win32" ? ".exe" : "";
+  const cargoArgs = ["build", "--release", "-p", "saint-server"];
+  if (requestedTriple) {
+    cargoArgs.push("--target", requestedTriple);
   }
+  console.log(`[build-server-sidecar] Compiling native Rust saint-server (${targetTriple})`);
+  const cargo = spawnSync("cargo", cargoArgs, { cwd: repoRoot, stdio: "inherit" });
+  if (cargo.status !== 0) {
+    console.error("[build-server-sidecar] cargo build failed with status", cargo.status);
+    process.exit(cargo.status ?? 1);
+  }
+  const builtBinary = requestedTriple
+    ? join(repoRoot, "target", requestedTriple, "release", `saint-server${ext}`)
+    : join(repoRoot, "target", "release", `saint-server${ext}`);
   // Unlink first: overwriting a sidecar that is still running fails with ETXTBSY on Linux.
   const replaceBinary = (destination: string) => {
     rmSync(destination, { force: true });
-    copyFileSync(tripleBinaryPath, destination);
+    copyFileSync(builtBinary, destination);
   };
+  replaceBinary(tripleBinaryPath);
   if (gnuBinaryPath) replaceBinary(gnuBinaryPath);
   if (gnullvmBinaryPath) replaceBinary(gnullvmBinaryPath);
   replaceBinary(plainBinaryPath);

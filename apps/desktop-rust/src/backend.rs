@@ -93,31 +93,6 @@ pub struct BackendSupervisor {
     child: Mutex<Option<Child>>,
 }
 
-fn resolve_bun_executable() -> PathBuf {
-    #[cfg(target_os = "windows")]
-    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
-        let mise_bun = PathBuf::from(local_app_data)
-            .join("mise")
-            .join("installs")
-            .join("bun")
-            .join("1.4.4")
-            .join("bin")
-            .join("bun.exe");
-        if mise_bun.is_file() {
-            return mise_bun;
-        }
-    }
-    #[cfg(not(target_os = "windows"))]
-    if let Some(home) = dirs::home_dir() {
-        let mise_bun = home
-            .join(".local/share/mise/installs/bun/1.4.4/bin/bun");
-        if mise_bun.is_file() {
-            return mise_bun;
-        }
-    }
-    PathBuf::from("bun")
-}
-
 impl BackendSupervisor {
     pub fn new(paths: SaintPaths) -> Self {
         // ponytail: Port is allocated once at supervisor creation so the window's
@@ -251,17 +226,22 @@ impl BackendSupervisor {
             c.arg("--port").arg(port.to_string());
             c
         } else {
-            // Development checkout fallback: invoke Mise `bun` on `apps/server/src/index.ts`.
+            // Development checkout fallback: prefer compiled native Rust `saint-server`,
+            // falling back to `cargo run -p saint-server`.
             let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                 .parent()
                 .and_then(|p| p.parent())
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from("."));
-            let server_entry = repo_root.join("apps/server/src/index.ts");
-            let mut c = Command::new(resolve_bun_executable());
-            c.arg("run")
-                .arg(server_entry)
-                .arg("--port")
+            let debug_bin = repo_root.join("target/debug").join(sidecar_name);
+            let mut c = if debug_bin.is_file() {
+                Command::new(debug_bin)
+            } else {
+                let mut cargo = Command::new("cargo");
+                cargo.args(["run", "-p", "saint-server", "--"]);
+                cargo
+            };
+            c.arg("--port")
                 .arg(port.to_string())
                 .current_dir(repo_root);
             c

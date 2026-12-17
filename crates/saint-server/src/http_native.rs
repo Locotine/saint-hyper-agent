@@ -189,10 +189,61 @@ pub async fn get_workspace_download(
     }
 }
 
+pub async fn get_attachment(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    axum::extract::Path(rel): axum::extract::Path<String>,
+) -> Response {
+    if state.config.requires_auth() && auth::authenticate_headers(&state, &headers).is_none() {
+        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "Authentication required." }))).into_response();
+    }
+    let target = match resolve_contained_path(&state.config.attachments_dir, &rel) {
+        Ok(p) => p,
+        Err(msg) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))).into_response(),
+    };
+    match tokio::fs::read(&target).await {
+        Ok(bytes) => {
+            let mime = mime_guess::from_path(&target).first_or_octet_stream();
+            let mut resp = Response::new(Body::from(bytes));
+            *resp.status_mut() = StatusCode::OK;
+            if let Ok(hv) = HeaderValue::from_str(mime.as_ref()) {
+                resp.headers_mut().insert(CONTENT_TYPE, hv);
+            }
+            resp
+        }
+        Err(_) => (StatusCode::NOT_FOUND, Json(json!({ "error": "Attachment not found." }))).into_response(),
+    }
+}
+
+pub async fn post_desktop_shutdown(headers: HeaderMap) -> Response {
+    let Ok(expected) = std::env::var("SAINT_DESKTOP_SHUTDOWN_TOKEN") else {
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": "Not Found" }))).into_response();
+    };
+    if expected.trim().is_empty() {
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": "Not Found" }))).into_response();
+    }
+    let provided = auth::parse_bearer(&headers);
+    if provided.as_deref() != Some(expected.as_str()) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "Unauthorized" }))).into_response();
+    }
+    tokio::spawn(async {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        std::process::exit(0);
+    });
+    (StatusCode::ACCEPTED, Json(json!({ "accepted": true }))).into_response()
+}
+
 pub async fn serve_static_or_spa(
     state: &AppState,
     path: &str,
 ) -> Response {
+    if path.starts_with("/api/") || path == "/api" || path.starts_with("/ws/") || path == "/ws" {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "not_found", "path": path })),
+        )
+            .into_response();
+    }
     let static_dir = &state.config.static_dir;
     if !static_dir.is_dir() {
         return (

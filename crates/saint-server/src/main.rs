@@ -51,6 +51,43 @@ async fn main() {
 }
 
 async fn shutdown_signal() {
-    let _ = tokio::signal::ctrl_c().await;
-    tracing::info!("saint-server shutting down");
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            sig.recv().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    let parent_stdin_eof = async {
+        let watch = std::env::var("SAINT_DESKTOP_PARENT_STDIN")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        if !watch {
+            std::future::pending::<()>().await;
+            return;
+        }
+        use tokio::io::AsyncReadExt;
+        let mut stdin = tokio::io::stdin();
+        let mut buf = [0u8; 64];
+        loop {
+            match stdin.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
+    };
+
+    tokio::select! {
+        _ = ctrl_c => tracing::info!("saint-server received SIGINT"),
+        _ = terminate => tracing::info!("saint-server received SIGTERM"),
+        _ = parent_stdin_eof => tracing::info!("saint-server parent stdin closed; shutting down"),
+    }
 }

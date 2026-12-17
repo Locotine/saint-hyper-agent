@@ -51,6 +51,13 @@ pub async fn dispatch(
     if method.starts_with("orchestration.") {
         return orchestration::handle(state, &method, payload, request_id, out_tx).await;
     }
+    if method.starts_with("projects.subscribe")
+        || method == "gitLabAuth.subscribeEvents"
+        || method == "device.subscribeEvents"
+        || method == "computer.subscribeEvents"
+    {
+        return spawn_broadcast_stream(state.events.lifecycle.subscribe(), request_id, out_tx);
+    }
     if method.starts_with("projects.")
         || method.starts_with("project.")
         || method.starts_with("git.")

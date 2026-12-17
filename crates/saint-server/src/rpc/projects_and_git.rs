@@ -247,7 +247,8 @@ pub async fn handle(_state: Arc<AppState>, method: &str, payload: Value) -> Resu
                     }
                 }
             }
-            Ok(json!({ "scripts": scripts }))
+            let _ = scripts;
+            Ok(json!({ "targets": [] }))
         }
         "projects.listDevServers" => Ok(json!({ "servers": [] })),
         "projects.prewarmSearchIndex" => Ok(json!({ "ok": true })),
@@ -448,7 +449,15 @@ pub async fn handle(_state: Arc<AppState>, method: &str, payload: Value) -> Resu
         "gitLabAuth.startLogin" | "gitLabAuth.cancelLogin" | "gitLabAuth.logout" => {
             Ok(json!({ "ok": true }))
         }
-        "githubInbox.list" => Ok(json!({ "items": [], "pullRequests": [] })),
+        "githubInbox.list" => Ok(json!({
+            "viewer": Value::Null,
+            "items": [],
+            "errors": [],
+            "repositoryBatches": [],
+            "rateLimit": Value::Null,
+            "reviewRequestedCount": 0,
+            "reviewRequestedCountIncomplete": false,
+        })),
         "pullRequests.getAutoFix" => Ok(json!({ "enabled": false })),
         m if m.starts_with("githubInbox.") || m.starts_with("pullRequests.") => {
             Ok(json!({ "ok": true }))

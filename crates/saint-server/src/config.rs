@@ -21,6 +21,8 @@ pub struct ServerConfig {
     pub logs_dir: PathBuf,
     pub static_dir: PathBuf,
     pub cwd: PathBuf,
+    pub home_dir: PathBuf,
+    pub chat_workspace_root: PathBuf,
     pub groups_workspace_root: PathBuf,
     pub studio_workspace_root: PathBuf,
     pub auth_token: Option<String>,
@@ -155,6 +157,7 @@ impl ServerConfig {
                 .unwrap_or_else(|| cwd.join("apps/web/dist"))
         });
 
+        let chat_workspace_root = user_home.join("Documents/Saint");
         let groups_workspace_root = user_home.join("Documents/Saint/Groups");
         let studio_workspace_root = user_home.join("Documents/Saint/Studio");
 
@@ -171,6 +174,8 @@ impl ServerConfig {
             logs_dir,
             static_dir,
             cwd,
+            home_dir: user_home,
+            chat_workspace_root,
             groups_workspace_root,
             studio_workspace_root,
             auth_token,

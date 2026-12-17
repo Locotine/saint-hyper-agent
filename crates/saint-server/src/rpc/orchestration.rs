@@ -52,7 +52,7 @@ fn emit_domain_event(
     let event_id = format!("ev-{}", Uuid::new_v4());
     let seq = if let Some(db_mutex) = &state.db {
         let db = db_mutex.lock().unwrap();
-        let next_ver = db.orchestration_event_count().unwrap_or(0) as i64 + 1;
+        let next_ver = db.orchestration_event_count().unwrap_or(0) + 1;
         db.append_orchestration_event(&NewOrchestrationEvent {
             event_id: event_id.clone(),
             aggregate_kind: aggregate_kind.to_string(),
@@ -507,17 +507,12 @@ pub async fn handle(
             let rx = state.events.orchestration.subscribe();
             let handle = tokio::spawn(async move {
                 let _ = out_tx
-                    .send(encode_chunk(&request_id, json!({ "type": "snapshot", "snapshot": snapshot })))
+                    .send(encode_chunk(&request_id, json!({ "kind": "snapshot", "snapshot": snapshot })))
                     .await;
                 let mut rx = rx;
-                while let Ok(ev) = rx.recv().await {
-                    if out_tx
-                        .send(encode_chunk(&request_id, json!({ "type": "event", "event": ev })))
-                        .await
-                        .is_err()
-                    {
-                        break;
-                    }
+                while let Ok(_ev) = rx.recv().await {
+                    // Domain events are streamed via orchestration.subscribeDomainEvents;
+                    // shell-level updates use OrchestrationShellStreamEvent `kind` variants.
                 }
             });
             RpcOutcome::Stream(handle)
@@ -543,7 +538,7 @@ pub async fn handle(
             RpcOutcome::Stream(handle)
         }
         "orchestration.unsubscribeShell" | "orchestration.unsubscribeThread" => {
-            RpcOutcome::Unary(Ok(json!({ "ok": true })))
+            RpcOutcome::Unary(Ok(Value::Null))
         }
         "orchestration.repairState" | "orchestration.settleTurnDispatch" | "orchestration.regenerateThreadTitle" => {
             RpcOutcome::Unary(Ok(json!({ "ok": true })))

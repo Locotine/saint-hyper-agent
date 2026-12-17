@@ -76,46 +76,22 @@ pub async fn handle(
     match method {
         // --- Streaming subscriptions ---
         "server.subscribeConfig" => {
-            let initial = build_config_payload(&state);
-            let rx = state.events.config.subscribe();
-            let handle = tokio::spawn(async move {
-                let _ = out_tx
-                    .send(encode_chunk(&request_id, json!({ "type": "snapshot", "config": initial })))
-                    .await;
-                let mut rx = rx;
-                while let Ok(ev) = rx.recv().await {
-                    if out_tx.send(encode_chunk(&request_id, ev)).await.is_err() {
-                        break;
-                    }
-                }
-            });
-            RpcOutcome::Stream(handle)
+            spawn_broadcast_stream(state.events.config.subscribe(), request_id, out_tx)
         }
         "server.subscribeSettings" => {
-            let initial = load_settings(&state);
-            let rx = state.events.settings.subscribe();
-            let handle = tokio::spawn(async move {
-                let _ = out_tx
-                    .send(encode_chunk(&request_id, json!({ "type": "snapshot", "settings": initial })))
-                    .await;
-                let mut rx = rx;
-                while let Ok(ev) = rx.recv().await {
-                    if out_tx.send(encode_chunk(&request_id, ev)).await.is_err() {
-                        break;
-                    }
-                }
-            });
-            RpcOutcome::Stream(handle)
+            spawn_broadcast_stream(state.events.settings.subscribe(), request_id, out_tx)
         }
         "server.subscribeLifecycle" => {
             let welcome = json!({
                 "type": "welcome",
-                "version": 1,
-                "sequence": 1,
-                "serverBuild": state.config.server_build,
-                "serverInstanceId": state.config.server_instance_id,
-                "cwd": state.config.cwd.to_string_lossy(),
-                "timestamp": Utc::now().to_rfc3339(),
+                "payload": {
+                    "cwd": state.config.cwd.to_string_lossy(),
+                    "homeDir": state.config.home_dir.to_string_lossy(),
+                    "chatWorkspaceRoot": state.config.chat_workspace_root.to_string_lossy(),
+                    "projectName": "Saint",
+                    "groupsWorkspaceRoot": state.config.groups_workspace_root.to_string_lossy(),
+                    "studioWorkspaceRoot": state.config.studio_workspace_root.to_string_lossy(),
+                }
             });
             let rx = state.events.lifecycle.subscribe();
             let handle = tokio::spawn(async move {
@@ -130,30 +106,10 @@ pub async fn handle(
             RpcOutcome::Stream(handle)
         }
         "server.subscribeProviderStatuses" => {
-            let settings = load_settings(&state);
-            let providers = all_provider_statuses(settings.get("providers").and_then(Value::as_object));
-            let rx = state.events.lifecycle.subscribe();
-            let handle = tokio::spawn(async move {
-                let _ = out_tx
-                    .send(encode_chunk(&request_id, json!({ "type": "snapshot", "providers": providers })))
-                    .await;
-                let mut rx = rx;
-                while let Ok(_) = rx.recv().await {
-                    // keep alive
-                }
-            });
-            RpcOutcome::Stream(handle)
+            spawn_broadcast_stream(state.events.lifecycle.subscribe(), request_id, out_tx)
         }
         "server.subscribeKeepAwake" => {
-            let rx = state.events.lifecycle.subscribe();
-            let handle = tokio::spawn(async move {
-                let _ = out_tx
-                    .send(encode_chunk(&request_id, json!({ "mode": "off", "active": false })))
-                    .await;
-                let mut rx = rx;
-                while let Ok(_) = rx.recv().await {}
-            });
-            RpcOutcome::Stream(handle)
+            spawn_broadcast_stream(state.events.lifecycle.subscribe(), request_id, out_tx)
         }
         "uiSync.subscribe" => spawn_broadcast_stream(state.events.ui_sync.subscribe(), request_id, out_tx),
         "device.subscribe" | "computer.subscribe" => {
@@ -186,15 +142,26 @@ pub async fn handle(
             "utilization": 0.01,
             "stallWindowCount": 0,
         }))),
-        "server.getEnvironment" => RpcOutcome::Unary(Ok(json!({
-            "environmentId": state.config.server_instance_id,
-            "platform": std::env::consts::OS,
-            "arch": std::env::consts::ARCH,
-            "runtime": "rust",
-            "version": state.config.server_build,
-            "baseDir": state.config.base_dir.to_string_lossy(),
-            "cwd": state.config.cwd.to_string_lossy(),
-        }))),
+        "server.getEnvironment" => {
+            let os = match std::env::consts::OS {
+                "macos" => "darwin",
+                "linux" => "linux",
+                "windows" => "windows",
+                _ => "unknown",
+            };
+            let arch = match std::env::consts::ARCH {
+                "aarch64" => "arm64",
+                "x86_64" => "x64",
+                _ => "other",
+            };
+            RpcOutcome::Unary(Ok(json!({
+                "environmentId": state.config.server_instance_id,
+                "label": "Local Rust Server",
+                "platform": { "os": os, "arch": arch },
+                "serverVersion": state.config.server_build,
+                "capabilities": { "repositoryIdentity": true },
+            })))
+        }
         "server.getDiagnostics" => RpcOutcome::Unary(Ok(json!({
             "runtime": "rust",
             "version": state.config.server_build,
@@ -206,7 +173,8 @@ pub async fn handle(
         }))),
         "server.refreshProviders" => {
             let settings = load_settings(&state);
-            let providers = all_provider_statuses(settings.get("providers").and_then(Value::as_object));
+            let now = Utc::now().to_rfc3339();
+            let providers = all_provider_statuses(settings.get("providers").and_then(Value::as_object), &now);
             RpcOutcome::Unary(Ok(json!({ "providers": providers })))
         }
         "server.updateProvider" => {
@@ -221,7 +189,8 @@ pub async fn handle(
                 }
             }
             let _ = save_settings(&state, &settings);
-            let providers = all_provider_statuses(settings.get("providers").and_then(Value::as_object));
+            let now = Utc::now().to_rfc3339();
+            let providers = all_provider_statuses(settings.get("providers").and_then(Value::as_object), &now);
             RpcOutcome::Unary(Ok(json!({ "providers": providers })))
         }
         "server.upsertKeybinding" | "server.editKeybindings" => {
@@ -258,7 +227,10 @@ pub async fn handle(
             RpcOutcome::Unary(Ok(json!({ "ok": true })))
         }
         "server.listWorktrees" => RpcOutcome::Unary(Ok(json!({ "worktrees": [] }))),
-        "server.listLocalServers" => RpcOutcome::Unary(Ok(json!({ "servers": [] }))),
+        "server.listLocalServers" => RpcOutcome::Unary(Ok(json!({
+            "generatedAt": Utc::now().to_rfc3339(),
+            "servers": [],
+        }))),
         "server.stopLocalServer" => RpcOutcome::Unary(Ok(json!({ "stopped": false }))),
         "server.getProviderUsageSnapshot" | "server.listProviderUsage" => {
             RpcOutcome::Unary(Ok(json!({ "snapshots": [], "updatedAt": Utc::now().to_rfc3339() })))
@@ -273,7 +245,8 @@ pub async fn handle(
         "provider.listModels" => {
             let requested = payload.get("provider").and_then(Value::as_str).unwrap_or("");
             let settings = load_settings(&state);
-            let statuses = all_provider_statuses(settings.get("providers").and_then(Value::as_object));
+            let now = Utc::now().to_rfc3339();
+            let statuses = all_provider_statuses(settings.get("providers").and_then(Value::as_object), &now);
             let found = statuses.into_iter().find(|s| {
                 serde_json::to_value(s.provider)
                     .ok()
@@ -342,14 +315,20 @@ pub async fn handle(
         "stats.getRecap" => RpcOutcome::Unary(Ok(json!({ "summary": "", "highlights": [] }))),
         "studio.listThreadOutputs" => RpcOutcome::Unary(Ok(json!({ "outputs": [] }))),
         "economy.status" => RpcOutcome::Unary(Ok(json!({
-            "enabled": true,
-            "mode": "balanced",
-            "maxConcurrentAgents": 4,
-            "activeAgents": 0,
-            "hibernatedAgents": 0,
-            "cpuPercent": 0,
-            "memoryPercent": 0,
-            "updatedAt": Utc::now().to_rfc3339(),
+            "settings": {
+                "idleMinutes": 15,
+                "warnUsedPct": 80,
+                "criticalUsedPct": 92,
+                "seatCap": Value::Null,
+                "hubShared": [],
+            },
+            "latest": Value::Null,
+            "samples": [],
+            "seatsUsed": 0,
+            "admission": Value::Null,
+            "agents": [],
+            "processes": [],
+            "hub": [],
         }))),
         "economy.update" => RpcOutcome::Unary(Ok(json!({ "ok": true }))),
         "economy.agent" => RpcOutcome::Unary(Ok(json!({ "ok": true }))),
@@ -377,33 +356,33 @@ pub async fn handle(
 
 pub fn build_config_payload(state: &AppState) -> Value {
     let settings = load_settings(state);
-    let providers = all_provider_statuses(settings.get("providers").and_then(Value::as_object));
+    let now = Utc::now().to_rfc3339();
+    let providers = all_provider_statuses(settings.get("providers").and_then(Value::as_object), &now);
     json!({
         "cwd": state.config.cwd.to_string_lossy(),
+        "homeDir": state.config.home_dir.to_string_lossy(),
+        "chatWorkspaceRoot": state.config.chat_workspace_root.to_string_lossy(),
+        "worktreesDir": state.config.worktrees_dir.to_string_lossy(),
         "keybindingsConfigPath": state.config.keybindings_path.to_string_lossy(),
         "keybindings": load_keybindings(state),
         "issues": [],
         "providers": providers,
         "availableEditors": detect_editors(),
-        "settings": settings,
         "groupsWorkspaceRoot": state.config.groups_workspace_root.to_string_lossy(),
         "studioWorkspaceRoot": state.config.studio_workspace_root.to_string_lossy(),
-        "runtime": "rust",
-        "version": state.config.server_build,
-        "auth": crate::auth::auth_descriptor(&state.config),
     })
 }
 
-fn detect_editors() -> Vec<Value> {
+fn detect_editors() -> Vec<String> {
     let candidates = [
-        ("vscode", "VS Code", "code"),
-        ("cursor", "Cursor", "cursor"),
-        ("zed", "Zed", "zed"),
-        ("windsurf", "Windsurf", "windsurf"),
+        ("vscode", "code"),
+        ("cursor", "cursor"),
+        ("zed", "zed"),
+        ("windsurf", "windsurf"),
     ];
     candidates
         .iter()
-        .filter(|(_, _, bin)| saint_providers::generic_cli::find_binary_on_path(bin))
-        .map(|(id, name, bin)| json!({ "id": id, "name": name, "command": bin }))
+        .filter(|(_, bin)| saint_providers::generic_cli::find_binary_on_path(bin))
+        .map(|(id, _)| (*id).to_string())
         .collect()
 }
