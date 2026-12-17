@@ -16,6 +16,7 @@ import {
   CopyIcon,
   DownloadIcon,
   EyeOpenIcon,
+  Maximize2,
   MinusIcon,
   PlusIcon,
   RotateCcwIcon,
@@ -24,6 +25,7 @@ import {
 import { renderMermaidSvg } from "~/lib/mermaid";
 import { usePwaZoomScale } from "~/lib/pwaZoom";
 import { cn } from "~/lib/utils";
+import { Dialog, DialogHeader, DialogPanel, DialogPopup, DialogTitle } from "./ui/dialog";
 import { IconButton } from "./ui/icon-button";
 
 const MIN_ZOOM = 0.25;
@@ -113,6 +115,7 @@ export function MermaidDiagram(props: MermaidDiagramProps) {
   const pwaZoomScale = usePwaZoomScale();
   const [viewMode, setViewMode] = useState<"diagram" | "code">("diagram");
   const [zoom, setZoom] = useState(1);
+  const [fullscreenOpen, setFullscreenOpen] = useState(false);
   const [copied, setCopied] = useState(false);
   const [dragging, setDragging] = useState(false);
   const [renderState, setRenderState] = useState<MermaidRenderState>({
@@ -373,9 +376,79 @@ export function MermaidDiagram(props: MermaidDiagramProps) {
             >
               <DownloadIcon className="size-3.5" />
             </IconButton>
+            <IconButton
+              onClick={() => setFullscreenOpen(true)}
+              disabled={!renderState.svg}
+              title="Fullscreen diagram"
+              label="Fullscreen diagram"
+              size="icon-xs"
+              variant="ghost"
+            >
+              <Maximize2 className="size-3.5" />
+            </IconButton>
           </div>
         </div>
         {diagramCanvas}
+        <Dialog open={fullscreenOpen} onOpenChange={setFullscreenOpen}>
+          <DialogPopup className="max-w-5xl">
+            <DialogHeader className="flex-row items-center justify-between gap-2">
+              <DialogTitle>Mermaid diagram</DialogTitle>
+              <div className="flex items-center gap-1 pr-6">
+                <IconButton
+                  onClick={zoomOut}
+                  disabled={zoom <= MIN_ZOOM}
+                  title="Zoom out"
+                  label="Zoom out"
+                  size="icon-xs"
+                  variant="ghost"
+                >
+                  <MinusIcon className="size-3.5" />
+                </IconButton>
+                <button
+                  type="button"
+                  onClick={resetZoom}
+                  title="Reset zoom"
+                  className="min-w-11 cursor-pointer rounded-md px-1.5 py-0.5 text-center font-mono text-ui-xs text-muted-foreground hover:bg-foreground/6 hover:text-foreground"
+                >
+                  {zoomPercent}
+                </button>
+                <IconButton
+                  onClick={zoomIn}
+                  disabled={zoom >= MAX_ZOOM}
+                  title="Zoom in"
+                  label="Zoom in"
+                  size="icon-xs"
+                  variant="ghost"
+                >
+                  <PlusIcon className="size-3.5" />
+                </IconButton>
+                <IconButton
+                  onClick={handleDownloadSvg}
+                  disabled={!renderState.svg}
+                  title="Download SVG"
+                  label="Download SVG"
+                  size="icon-xs"
+                  variant="ghost"
+                >
+                  <DownloadIcon className="size-3.5" />
+                </IconButton>
+              </div>
+            </DialogHeader>
+            <DialogPanel className="min-h-[60vh] overflow-auto">
+              {renderState.svg ? (
+                <div
+                  className="mermaid-diagram__canvas mx-auto flex min-h-full items-center justify-center p-4"
+                  style={
+                    renderState.intrinsicWidth !== null
+                      ? { width: `${Math.round(renderState.intrinsicWidth * effectiveZoom)}px` }
+                      : { width: `${Math.round(effectiveZoom * 100)}%` }
+                  }
+                  dangerouslySetInnerHTML={{ __html: renderState.svg }}
+                />
+              ) : null}
+            </DialogPanel>
+          </DialogPopup>
+        </Dialog>
       </div>
     );
   }
@@ -427,6 +500,16 @@ export function MermaidDiagram(props: MermaidDiagramProps) {
               >
                 <DownloadIcon className="size-3" />
               </IconButton>
+              <IconButton
+                className="chat-markdown-codeblock__action"
+                onClick={() => setFullscreenOpen(true)}
+                title="Fullscreen diagram"
+                label="Fullscreen diagram"
+                size="icon-xs"
+                variant="ghost"
+              >
+                <Maximize2 className="size-3" />
+              </IconButton>
             </>
           ) : null}
           <IconButton
@@ -464,6 +547,66 @@ export function MermaidDiagram(props: MermaidDiagramProps) {
             </pre>
           ))
         : diagramCanvas}
+      <Dialog open={fullscreenOpen} onOpenChange={setFullscreenOpen}>
+        <DialogPopup className="max-w-5xl">
+          <DialogHeader className="flex-row items-center justify-between gap-2">
+            <DialogTitle>Mermaid diagram</DialogTitle>
+            <div className="flex items-center gap-1 pr-6">
+              <IconButton
+                onClick={zoomOut}
+                disabled={zoom <= MIN_ZOOM}
+                title="Zoom out"
+                label="Zoom out"
+                size="icon-xs"
+                variant="ghost"
+              >
+                <MinusIcon className="size-3.5" />
+              </IconButton>
+              <button
+                type="button"
+                onClick={resetZoom}
+                title="Reset zoom"
+                className="min-w-11 cursor-pointer rounded-md px-1.5 py-0.5 text-center font-mono text-ui-xs text-muted-foreground hover:bg-foreground/6 hover:text-foreground"
+              >
+                {zoomPercent}
+              </button>
+              <IconButton
+                onClick={zoomIn}
+                disabled={zoom >= MAX_ZOOM}
+                title="Zoom in"
+                label="Zoom in"
+                size="icon-xs"
+                variant="ghost"
+              >
+                <PlusIcon className="size-3.5" />
+              </IconButton>
+              <IconButton
+                onClick={handleDownloadSvg}
+                disabled={!renderState.svg}
+                title="Download SVG"
+                label="Download SVG"
+                size="icon-xs"
+                variant="ghost"
+              >
+                <DownloadIcon className="size-3.5" />
+              </IconButton>
+            </div>
+          </DialogHeader>
+          <DialogPanel className="min-h-[60vh] overflow-auto">
+            {renderState.svg ? (
+              <div
+                className="mermaid-diagram__canvas mx-auto flex min-h-full items-center justify-center p-4"
+                style={
+                  renderState.intrinsicWidth !== null
+                    ? { width: `${Math.round(renderState.intrinsicWidth * effectiveZoom)}px` }
+                    : { width: `${Math.round(effectiveZoom * 100)}%` }
+                }
+                dangerouslySetInnerHTML={{ __html: renderState.svg }}
+              />
+            ) : null}
+          </DialogPanel>
+        </DialogPopup>
+      </Dialog>
     </div>
   );
 }

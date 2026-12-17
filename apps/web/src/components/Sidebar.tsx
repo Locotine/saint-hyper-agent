@@ -18,6 +18,7 @@ import {
   BookOpenIcon,
   BotIcon,
   BugReportIcon,
+  CheckIcon,
   CircleQuestionIcon,
   ClockIcon,
   CodeReviewIcon,
@@ -306,8 +307,10 @@ import {
   type ActivityGroupMode,
   type ActivityScopeSelection,
   buildActivityViewModel,
+  collectUnreadActivityThreads,
   findNextThreadNeedingAttention,
   hasActivityNeedingAttention,
+  markActivityThreadsRead,
   resolveActivityPriorityTier,
 } from "./SidebarActivityView.logic";
 import {
@@ -2514,6 +2517,10 @@ export default function Sidebar() {
         resolveActivityPriorityTierForSidebar,
       ),
     [activeSidebarThreadId, resolveActivityPriorityTierForSidebar, visibleNonGroupSidebarThreads],
+  );
+  const unreadSidebarThreads = useMemo(
+    () => collectUnreadActivityThreads(visibleNonGroupSidebarThreads),
+    [visibleNonGroupSidebarThreads],
   );
 
   useEffect(() => {
@@ -7750,6 +7757,17 @@ export default function Sidebar() {
                                   : "Expand all projects"
                               }
                               tooltipSide="bottom"
+                            />
+                          ) : null}
+                          {unreadSidebarThreads.length > 0 ? (
+                            <SidebarIconButton
+                              icon={CheckIcon}
+                              label="Mark all as read"
+                              tooltip="Mark all as read"
+                              tooltipSide="bottom"
+                              onClick={() =>
+                                markActivityThreadsRead(unreadSidebarThreads, markThreadVisited)
+                              }
                             />
                           ) : null}
                           <ProjectSortMenu
