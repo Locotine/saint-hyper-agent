@@ -274,3 +274,14 @@ pub async fn serve_static_or_spa(
         Err(_) => (StatusCode::NOT_FOUND, "Not Found").into_response(),
     }
 }
+
+/// Standalone non-relay probe response so the web client does not trigger 404 noise.
+/// Intentionally omits the `X-Saint-Lan-Relay: 1` header so the client knows no relay is active.
+pub async fn get_remote_ssh_state() -> impl IntoResponse {
+    (StatusCode::OK, Json(json!({ "hosts": [] })))
+}
+
+/// Standalone non-relay session probe response.
+pub async fn get_lan_relay_session() -> impl IntoResponse {
+    (StatusCode::OK, Json(json!({ "authenticated": false })))
+}

@@ -209,7 +209,9 @@ pub fn build_router(state: AppState) -> Router {
             .route("/api/workspace/download", get(http_native::get_workspace_download))
             .route("/api/attachments/{*path}", get(http_native::get_attachment))
             .route("/attachments/{*path}", get(http_native::get_attachment))
-            .route("/api/desktop/shutdown", post(http_native::post_desktop_shutdown));
+            .route("/api/desktop/shutdown", post(http_native::post_desktop_shutdown))
+            .route("/api/remote-ssh/state", get(http_native::get_remote_ssh_state))
+            .route("/api/lan-relay/session", get(http_native::get_lan_relay_session));
     }
 
     router.fallback(proxy_fallback).with_state(Arc::new(state))

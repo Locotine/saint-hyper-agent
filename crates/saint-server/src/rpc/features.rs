@@ -528,7 +528,7 @@ pub async fn handle(
         // --- Cyber Security ---
         "cyberSecurity.status" => {
             let project_id = payload.get("projectId").and_then(Value::as_str).unwrap_or("");
-            let (assessment, findings) = state
+            let (mut assessment, findings) = state
                 .db
                 .as_ref()
                 .and_then(|db| {
@@ -539,10 +539,28 @@ pub async fn handle(
                     ))
                 })
                 .unwrap_or((None, vec![]));
+            if let Some(a) = assessment.as_mut().and_then(Value::as_object_mut) {
+                let mut critical = 0u64;
+                let mut high = 0u64;
+                let mut medium = 0u64;
+                let mut low = 0u64;
+                for f in &findings {
+                    match f["severity"].as_str() {
+                        Some("critical") => critical += 1,
+                        Some("high") => high += 1,
+                        Some("medium") => medium += 1,
+                        _ => low += 1,
+                    }
+                }
+                a.insert(
+                    "counts".to_string(),
+                    json!({ "critical": critical, "high": high, "medium": medium, "low": low }),
+                );
+            }
             RpcOutcome::Unary(Ok(json!({
                 "assessment": assessment,
                 "findings": findings,
-                "running": false,
+                "scanners": [],
             })))
         }
         "cyberSecurity.start" => {

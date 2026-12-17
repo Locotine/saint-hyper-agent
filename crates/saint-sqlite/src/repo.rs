@@ -912,14 +912,24 @@ impl SqliteStore {
                  FROM cyber_security_assessments WHERE project_id = ?1 ORDER BY started_at DESC LIMIT 1",
                 params![project_id],
                 |r| {
+                    let assessment_id = r.get::<_, String>(0)?;
+                    let raw_inv: Value = serde_json::from_str(&r.get::<_, String>(5)?).unwrap_or_else(|_| json!({}));
+                    let inventory = json!({
+                        "languages": raw_inv.get("languages").cloned().unwrap_or_else(|| json!([])),
+                        "frameworks": raw_inv.get("frameworks").cloned().unwrap_or_else(|| json!([])),
+                        "surfaces": raw_inv.get("surfaces").cloned().unwrap_or_else(|| json!([])),
+                        "manifests": raw_inv.get("manifests").cloned().unwrap_or_else(|| json!([])),
+                    });
                     Ok(json!({
-                        "assessmentId": r.get::<_, String>(0)?,
+                        "id": assessment_id,
                         "projectId": r.get::<_, String>(1)?,
                         "flowId": r.get::<_, Option<String>>(2)?,
                         "verdict": r.get::<_, String>(3)?,
                         "threshold": r.get::<_, String>(4)?,
-                        "inventory": serde_json::from_str::<Value>(&r.get::<_, String>(5)?).unwrap_or_else(|_| json!({})),
+                        "inventory": inventory,
                         "categories": serde_json::from_str::<Value>(&r.get::<_, String>(6)?).unwrap_or_else(|_| json!([])),
+                        "steps": Value::Null,
+                        "counts": { "critical": 0, "high": 0, "medium": 0, "low": 0 },
                         "error": r.get::<_, Option<String>>(7)?,
                         "startedAt": r.get::<_, String>(8)?,
                         "finishedAt": r.get::<_, Option<String>>(9)?,
@@ -950,6 +960,7 @@ impl SqliteStore {
                     "fix": r.get::<_, String>(9)?,
                     "status": r.get::<_, String>(10)?,
                     "source": r.get::<_, String>(11)?,
+                    "fixThreadId": Value::Null,
                     "createdAt": r.get::<_, String>(12)?,
                     "updatedAt": r.get::<_, String>(13)?,
                 }))

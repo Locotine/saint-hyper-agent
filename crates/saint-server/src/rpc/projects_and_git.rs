@@ -330,8 +330,22 @@ pub async fn handle(_state: Arc<AppState>, method: &str, payload: Value) -> Resu
         }
         "git.listBranches" => {
             let cwd = Path::new(req_str(&payload, "cwd")?);
-            let branches = saint_git::git_list_branches(cwd).map_err(|e| RpcError::new(e.to_string()))?;
-            Ok(json!({ "branches": branches }))
+            if !saint_git::git_is_repo(cwd) {
+                return Ok(json!({
+                    "branches": [],
+                    "isRepo": false,
+                    "hasOriginRemote": false,
+                }));
+            }
+            let branches = saint_git::git_list_branches(cwd).unwrap_or_default();
+            let has_origin = saint_git::git_status(cwd)
+                .map(|s| s.upstream.is_some())
+                .unwrap_or(false);
+            Ok(json!({
+                "branches": branches,
+                "isRepo": true,
+                "hasOriginRemote": has_origin,
+            }))
         }
         "git.init" => {
             let cwd = Path::new(req_str(&payload, "cwd")?);

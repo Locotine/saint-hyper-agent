@@ -232,9 +232,8 @@ pub async fn handle(
             "servers": [],
         }))),
         "server.stopLocalServer" => RpcOutcome::Unary(Ok(json!({ "stopped": false }))),
-        "server.getProviderUsageSnapshot" | "server.listProviderUsage" => {
-            RpcOutcome::Unary(Ok(json!({ "snapshots": [], "updatedAt": Utc::now().to_rfc3339() })))
-        }
+        "server.getProviderUsageSnapshot" => RpcOutcome::Unary(Ok(Value::Null)),
+        "server.listProviderUsage" => RpcOutcome::Unary(Ok(Value::Array(Vec::new()))),
         "server.readThreadDiagnostics" => RpcOutcome::Unary(Ok(json!({ "items": [], "nextCursor": Value::Null }))),
         "server.prewarmVoice" | "server.consumeCodexResetCredit" => RpcOutcome::Unary(Ok(json!({ "ok": true }))),
         "server.transcribeVoice" => RpcOutcome::Unary(Err(RpcError::new("Voice transcription is not configured on this server."))),
@@ -265,16 +264,39 @@ pub async fn handle(
         "provider.listAgents" => RpcOutcome::Unary(Ok(json!({ "agents": [] }))),
         "provider.listPlugins" => RpcOutcome::Unary(Ok(json!({ "plugins": [] }))),
         "provider.readPlugin" => RpcOutcome::Unary(Err(RpcError::new("Plugin not found."))),
-        "provider.getComposerCapabilities" => RpcOutcome::Unary(Ok(json!({
-            "supportsImages": true,
-            "supportsFiles": true,
-            "supportsEffort": true,
-        }))),
+        "provider.getComposerCapabilities" => {
+            let provider = payload
+                .get("provider")
+                .and_then(Value::as_str)
+                .unwrap_or("claudeAgent");
+            RpcOutcome::Unary(Ok(json!({
+                "provider": provider,
+                "supportsSkillMentions": true,
+                "supportsSkillDiscovery": true,
+                "supportsNativeSlashCommandDiscovery": true,
+                "supportsPluginMentions": true,
+                "supportsPluginDiscovery": true,
+                "supportsRuntimeModelList": false,
+                "supportsThreadCompaction": true,
+                "supportsThreadImport": false,
+            })))
+        }
         "provider.getContextUsage" => RpcOutcome::Unary(Ok(json!({
-            "usedTokens": 0,
-            "maxTokens": 200_000,
+            "supported": false,
+            "live": false,
+            "categories": [],
+            "mcpTools": [],
+            "deferredBuiltinTools": [],
+            "systemTools": [],
+            "systemPromptSections": [],
+            "memoryFiles": [],
+            "agents": [],
         }))),
-        "provider.getMcpStatus" => RpcOutcome::Unary(Ok(json!({ "servers": [] }))),
+        "provider.getMcpStatus" => RpcOutcome::Unary(Ok(json!({
+            "supported": true,
+            "live": false,
+            "servers": [],
+        }))),
         "provider.compactThread" => RpcOutcome::Unary(Ok(json!({ "ok": true }))),
 
         // --- Stats / Studio / Economy ---
