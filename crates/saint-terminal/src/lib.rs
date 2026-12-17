@@ -299,10 +299,24 @@ impl TerminalManager {
         let thread_id = opts.thread_id;
         let terminal_id = opts.terminal_id;
         let reader_session = Arc::downgrade(&session);
+        let (chunk_tx, chunk_rx) = std::sync::mpsc::channel::<String>();
         std::thread::spawn(move || {
             let mut buf = [0u8; 16_384];
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let chunk = String::from_utf8_lossy(&buf[..n]).into_owned();
+                        if chunk_tx.send(chunk).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+
+        std::thread::spawn(move || {
             let mut pending = String::new();
-            let mut last_flush = std::time::Instant::now();
             let flush = |pending: &mut String,
                          reader_session: &std::sync::Weak<Mutex<SessionState>>,
                          events_tx: &broadcast::Sender<TerminalEvent>,
@@ -344,24 +358,47 @@ impl TerminalManager {
                 true
             };
             loop {
-                match reader.read(&mut buf) {
-                    Ok(0) => {
-                        let _ = flush(&mut pending, &reader_session, &events_tx, &thread_id, &terminal_id);
-                        break;
-                    }
-                    Ok(n) => {
-                        pending.push_str(&String::from_utf8_lossy(&buf[..n]));
+                let recv = if pending.is_empty() {
+                    chunk_rx
+                        .recv()
+                        .map_err(|_| std::sync::mpsc::RecvTimeoutError::Disconnected)
+                } else {
+                    chunk_rx.recv_timeout(std::time::Duration::from_millis(12))
+                };
+                match recv {
+                    Ok(chunk) => {
+                        pending.push_str(&chunk);
                         if pending.len() >= 32_768
-                            || last_flush.elapsed() >= std::time::Duration::from_millis(12)
+                            && !flush(
+                                &mut pending,
+                                &reader_session,
+                                &events_tx,
+                                &thread_id,
+                                &terminal_id,
+                            )
                         {
-                            if !flush(&mut pending, &reader_session, &events_tx, &thread_id, &terminal_id) {
-                                break;
-                            }
-                            last_flush = std::time::Instant::now();
+                            break;
                         }
                     }
-                    Err(_) => {
-                        let _ = flush(&mut pending, &reader_session, &events_tx, &thread_id, &terminal_id);
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        if !flush(
+                            &mut pending,
+                            &reader_session,
+                            &events_tx,
+                            &thread_id,
+                            &terminal_id,
+                        ) {
+                            break;
+                        }
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                        let _ = flush(
+                            &mut pending,
+                            &reader_session,
+                            &events_tx,
+                            &thread_id,
+                            &terminal_id,
+                        );
                         break;
                     }
                 }
