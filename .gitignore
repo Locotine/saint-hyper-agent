@@ -16,7 +16,6 @@ release/
 /.saint/electron-dev
 /.saint/backups
 /.saint-*/
-/apps/server/.saint-*/
 /.saint/
 /.saint-*/
 .idea/

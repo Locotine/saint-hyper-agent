@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
-description = "Saint backend server (Rust Strangler Fig migration from apps/server)"
+description = "Saint standalone native Rust backend server"
 
 [[bin]]
 name = "saint-server"

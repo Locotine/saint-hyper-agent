@@ -1,5 +1,4 @@
 bun.lock text eol=lf linguist-generated=true
-apps/server/remote-deps/*.tar.gz binary
 *.patch text eol=lf linguist-vendored=true
 
 # GitHub Linguist language statistics: keep TypeScript, Rust, and CSS as the repository's primary languages
@@ -9,7 +8,7 @@ docs/** linguist-documentation=true
 patches/** linguist-vendored=true
 **/fixtures/** linguist-vendored=true
 apps/desktop-rust/native/** linguist-vendored=true
-apps/server/native/** linguist-vendored=true
+native/** linguist-vendored=true
 *.js linguist-vendored=true
 *.mjs linguist-vendored=true
 *.cjs linguist-vendored=true
