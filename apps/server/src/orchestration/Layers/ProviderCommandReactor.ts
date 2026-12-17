@@ -193,6 +193,7 @@ import {
   OrchestrationCommandInternalError,
   OrchestrationCommandInvariantError,
   ProviderDeliveryRecoveryError,
+  STEER_TARGET_TURN_NOT_RUNNING,
   type OrchestrationDispatchError,
 } from "../Errors.ts";
 import { OrchestrationEngineService } from "../Services/OrchestrationEngine.ts";
@@ -3391,6 +3392,7 @@ const make = Effect.gen(function* () {
     readonly runtimeMode?: RuntimeMode;
     readonly interactionMode?: ProviderInteractionMode;
     readonly dispatchMode?: "queue" | "steer";
+    readonly expectedActiveTurnId?: TurnId;
     readonly turnKind?: "user" | "goal-continuation";
     readonly createdAt: string;
     readonly cacheReviewSource?: Extract<
@@ -4284,10 +4286,16 @@ const make = Effect.gen(function* () {
             ...providerTurnInput,
             ...(normalizedInput ? { input: normalizedInput } : {}),
           };
-          return yield* input.claudeCompactionCancellation
-            ? providerService.steerTurn(turnInput, {
-                claudeCompactionCancellation: input.claudeCompactionCancellation,
-              })
+          const steerOptions = {
+            ...(input.claudeCompactionCancellation
+              ? { claudeCompactionCancellation: input.claudeCompactionCancellation }
+              : {}),
+            ...(input.expectedActiveTurnId !== undefined
+              ? { expectedTurnId: input.expectedActiveTurnId }
+              : {}),
+          };
+          return yield* Object.keys(steerOptions).length > 0
+            ? providerService.steerTurn(turnInput, steerOptions)
             : providerService.steerTurn(turnInput);
         }),
       );
@@ -5065,6 +5073,18 @@ const make = Effect.gen(function* () {
       const providerName = thread.session?.providerName ?? thread.modelSelection.provider;
       const liveTurnId = yield* resolveLiveProviderTurnId(event.payload.threadId);
       const hasLiveTurn = liveTurnId !== undefined;
+      const expectedActiveTurnId = event.payload.expectedActiveTurnId;
+      if (expectedActiveTurnId !== undefined && liveTurnId !== expectedActiveTurnId) {
+        yield* appendProviderFailureActivity({
+          threadId: event.payload.threadId,
+          kind: "provider.turn.start.failed",
+          summary: "Provider turn start failed",
+          detail: STEER_TARGET_TURN_NOT_RUNNING,
+          turnId: null,
+          createdAt: event.payload.createdAt,
+        });
+        return;
+      }
       // Steering is only meaningful against a live turn. The projection can
       // lag the runtime in the other direction too (turn already settled but
       // still projected as running), so recheck live state and dispatch a
@@ -5234,6 +5254,7 @@ const make = Effect.gen(function* () {
           : {}),
         interactionMode: event.payload.interactionMode,
         dispatchMode: immediateDispatchMode,
+        ...(isNativeSteer && expectedActiveTurnId !== undefined ? { expectedActiveTurnId } : {}),
         createdAt: event.payload.createdAt,
       }).pipe(
         Effect.catchCause((cause) =>

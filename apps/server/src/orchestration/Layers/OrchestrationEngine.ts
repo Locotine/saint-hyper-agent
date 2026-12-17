@@ -91,6 +91,7 @@ import { ProjectionSnapshotQuery } from "../Services/ProjectionSnapshotQuery.ts"
 import { REQUIRED_SNAPSHOT_PROJECTORS } from "./ProjectionSnapshotQuery.ts";
 import {
   OrchestrationEngineService,
+  type OrchestrationDispatchContext,
   type OrchestrationEngineShape,
 } from "../Services/OrchestrationEngine.ts";
 
@@ -114,6 +115,7 @@ interface CommandEnvelope {
   command: OrchestrationCommand;
   settleOnly: boolean;
   attachmentPrincipal: ManagedAttachmentPrincipal;
+  readLiveSteerTurn: OrchestrationDispatchContext["readLiveSteerTurn"];
   result: Deferred.Deferred<{ sequence: number }, OrchestrationDispatchError>;
   executionState: Ref.Ref<CommandExecutionState>;
   deadlineAtMs: number;
@@ -1276,6 +1278,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
             command,
             readModel: deciderReadModel,
             workspacePaths: deciderWorkspacePaths,
+            readLiveSteerTurn: envelope.readLiveSteerTurn,
           });
           const eventBases = Array.isArray(eventBase) ? eventBase : [eventBase];
           const transactionalCommitEffect: Effect.Effect<
@@ -1962,6 +1965,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
         command,
         settleOnly: context?.settleOnly === true,
         attachmentPrincipal: context?.attachmentPrincipal ?? LOCAL_LOOPBACK_ATTACHMENT_PRINCIPAL,
+        readLiveSteerTurn: context?.readLiveSteerTurn,
         result,
         executionState,
         deadlineAtMs: Date.now() + ORCHESTRATION_DISPATCH_TIMEOUT_MS,

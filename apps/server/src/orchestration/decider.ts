@@ -5,6 +5,7 @@ import type {
   OrchestrationThread,
   ProjectKind,
   ThreadGoalAchievement,
+  ThreadId,
 } from "@saint/contracts";
 import {
   ASYNC_USER_INPUT_ALREADY_ANSWERED,
@@ -40,7 +41,7 @@ import { Effect } from "effect";
 
 import { computerActivationMetadata } from "../computer/computerActivation.ts";
 
-import { OrchestrationCommandInvariantError } from "./Errors.ts";
+import { OrchestrationCommandInvariantError, STEER_TARGET_TURN_NOT_RUNNING } from "./Errors.ts";
 import { commandOwner, readModelForOwner } from "./clientOwnership.ts";
 import { withProjectRelocationEvents } from "./projectRelocation.ts";
 import { buildForkThreadTitle } from "./forkThreadTitle.ts";
@@ -604,11 +605,15 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
   command,
   readModel: fullReadModel,
   workspacePaths,
+  readLiveSteerTurn,
 }: {
   readonly command: OrchestrationCommand;
   readonly readModel: OrchestrationReadModel;
   /** Reserved container roots; when provided, space assignment rejects legacy chat containers. */
   readonly workspacePaths?: SpaceAssignmentWorkspacePaths | undefined;
+  readonly readLiveSteerTurn?:
+    | ((ownerThreadId: ThreadId) => Effect.Effect<TurnId | undefined>)
+    | undefined;
 }): Effect.fn.Return<
   Omit<OrchestrationEvent, "sequence"> | ReadonlyArray<Omit<OrchestrationEvent, "sequence">>,
   OrchestrationCommandInvariantError
@@ -2059,6 +2064,29 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         targetThread.session?.providerName ?? targetThread.modelSelection.provider;
       const isThreadRunning =
         targetThread.session?.status === "running" && targetThread.session.activeTurnId !== null;
+      if (dispatchMode === "steer" && command.expectedActiveTurnId !== undefined) {
+        if (command.reviewTarget !== undefined) {
+          return yield* new OrchestrationCommandInvariantError({
+            commandType: command.type,
+            detail: "A review cannot steer an existing turn.",
+          });
+        }
+        const projectedTurnId = isThreadRunning ? targetThread.session?.activeTurnId : undefined;
+        // The serialized projection can lag the provider's terminal event.
+        const liveTurnId =
+          readLiveSteerTurn && projectedTurnId === command.expectedActiveTurnId
+            ? yield* readLiveSteerTurn(targetThread.parentThreadId ?? targetThread.id)
+            : projectedTurnId;
+        if (
+          projectedTurnId !== command.expectedActiveTurnId ||
+          liveTurnId !== command.expectedActiveTurnId
+        ) {
+          return yield* new OrchestrationCommandInvariantError({
+            commandType: command.type,
+            detail: STEER_TARGET_TURN_NOT_RUNNING,
+          });
+        }
+      }
       // Subagent threads never queue: their messages steer the running child task
       // through the parent session, so deferring until the turn settles would
       // deliver the message only after the subagent already finished.
@@ -2132,6 +2160,9 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         ...computerActivationMetadata({ ...command, userMessageText: command.message.text }),
         assistantDeliveryMode: command.assistantDeliveryMode ?? DEFAULT_ASSISTANT_DELIVERY_MODE,
         dispatchMode,
+        ...(dispatchMode === "steer" && command.expectedActiveTurnId !== undefined
+          ? { expectedActiveTurnId: command.expectedActiveTurnId }
+          : {}),
         dispatchOrigin: command.dispatchOrigin ?? "user",
         runtimeMode,
         interactionMode,

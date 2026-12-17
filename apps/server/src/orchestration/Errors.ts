@@ -2,6 +2,11 @@ import { SchemaIssue, Schema } from "effect";
 
 import type { ProjectionRepositoryError } from "../persistence/Errors.ts";
 
+// A steer named the turn it meant to join and that turn is no longer the one running.
+// Nothing was accepted; clients match this detail to send the message as a follow-up.
+export const STEER_TARGET_TURN_NOT_RUNNING =
+  "The turn this message was steering is no longer running.";
+
 export class OrchestrationCommandInvariantError extends Schema.TaggedErrorClass<OrchestrationCommandInvariantError>()(
   "OrchestrationCommandInvariantError",
   {

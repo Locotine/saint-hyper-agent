@@ -3718,7 +3718,7 @@ const makePiAdapter = (options?: PiAdapterLiveOptions) =>
         }),
       );
 
-    const steerTurn: NonNullable<PiAdapterShape["steerTurn"]> = (input) =>
+    const steerTurn: NonNullable<PiAdapterShape["steerTurn"]> = (input, options) =>
       dispatchLock.withLock(
         input.threadId,
         Effect.gen(function* () {
@@ -3759,6 +3759,13 @@ const makePiAdapter = (options?: PiAdapterLiveOptions) =>
             });
           }
           const joinedTurnId = context.activeTurnId;
+          if (options?.expectedTurnId !== undefined && joinedTurnId !== options.expectedTurnId) {
+            return yield* new ProviderAdapterValidationError({
+              provider: PROVIDER,
+              operation: "turn/steer.stale",
+              issue: "The requested steering turn has already ended or changed.",
+            });
+          }
           if (joinedTurnId === undefined && context.runtime.session.isStreaming) {
             return yield* new ProviderAdapterValidationError({
               provider: PROVIDER,

@@ -14,6 +14,8 @@ import type {
   OrchestrationCommand,
   OrchestrationEvent,
   OrchestrationReadModel,
+  ThreadId,
+  TurnId,
 } from "@saint/contracts";
 import { ServiceMap } from "effect";
 import type { Effect, Scope, Stream } from "effect";
@@ -32,6 +34,8 @@ export interface OrchestrationDispatchContext {
    * Client a new project or space is created for. Absent: the caller fiber's `CurrentClientScope`.
    */
   readonly clientScope?: ClientScope;
+  /** Runtime lookup for guarded steers, run by the engine before committing the command. */
+  readonly readLiveSteerTurn?: (ownerThreadId: ThreadId) => Effect.Effect<TurnId | undefined>;
   /** Resolve an uncertain turn start, durably rejecting it if it has not committed. Never execute it. */
   readonly settleOnly?: boolean;
 }

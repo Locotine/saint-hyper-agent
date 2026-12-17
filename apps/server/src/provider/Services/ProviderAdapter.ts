@@ -79,6 +79,8 @@ export interface ProviderSteerSubagentPayload {
 /** Local preparation controls; never serialized into provider input or persisted history. */
 export interface ProviderTurnDispatchOptions {
   readonly claudeCompactionCancellation?: Deferred.Deferred<void>;
+  /** Guard native steering so it fails closed unless this exact turn is still active. */
+  readonly expectedTurnId?: TurnId;
 }
 
 export type ProviderConversationRollbackMode = "native" | "restart-session";

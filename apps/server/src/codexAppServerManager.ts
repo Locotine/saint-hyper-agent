@@ -212,6 +212,7 @@ type CodexSessionApprovalOverride = {
 };
 
 export class CodexSessionAuthInvalidatedError extends Error {}
+export class CodexSteerRejectedError extends Error {}
 
 interface CodexSessionContext {
   authInvalidation?: string;
@@ -1905,10 +1906,21 @@ export class CodexAppServerManager extends EventEmitter<CodexAppServerManagerEve
     };
   }
 
-  async steerTurn(input: CodexAppServerSendTurnInput): Promise<ProviderTurnStartResult> {
+  async steerTurn(
+    input: CodexAppServerSendTurnInput,
+    expectedTurnId?: TurnId,
+  ): Promise<ProviderTurnStartResult> {
     const context = this.requireSession(input.threadId);
 
     const activeTurnId = context.session.activeTurnId;
+    if (
+      expectedTurnId !== undefined &&
+      (context.session.status !== "running" || activeTurnId !== expectedTurnId)
+    ) {
+      throw new CodexSteerRejectedError(
+        "The requested steering turn has already ended or changed.",
+      );
+    }
     if (context.session.status !== "running" || activeTurnId === undefined) {
       return this.sendTurn(input);
     }
@@ -5117,8 +5129,13 @@ export class CodexAppServerManager extends EventEmitter<CodexAppServerManagerEve
     if (!context.rpcRequests) {
       context.rpcRequests = new JsonRpcStdioRequestRegistry({
         pending: context.pending,
-        responseError: ({ method, error }) =>
-          new Error(`${method} failed: ${String(error.message)}`),
+        responseError: ({ method, error }) => {
+          const message = `${method} failed: ${String(error.message)}`;
+          // A negative RPC reply is distinct from a timeout or transport close.
+          return method === "turn/steer"
+            ? new CodexSteerRejectedError(message)
+            : new Error(message);
+        },
       });
     }
     return context.rpcRequests;
