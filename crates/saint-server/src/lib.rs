@@ -43,11 +43,15 @@ impl AppState {
     }
 
     pub fn with_db(upstream_url: Option<String>, db_path: Option<PathBuf>) -> Self {
+        let initial_snapshot = db_path
+            .as_deref()
+            .map(orchestration_routes::replay_snapshot_from_sqlite)
+            .unwrap_or_default();
         Self {
             upstream_url: upstream_url.map(|u| u.trim_end_matches('/').to_string()),
             db_path,
             http_client: Client::new(),
-            orchestration: Arc::new(Mutex::new(OrchestrationSnapshot::default())),
+            orchestration: Arc::new(Mutex::new(initial_snapshot)),
             providers: Arc::new(ProviderRegistry::with_defaults()),
         }
     }
@@ -89,6 +93,10 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/rust/flows/validate",
             post(orchestration_routes::validate_flow_handler),
+        )
+        .route(
+            "/api/rust/threads/turn/stream",
+            post(orchestration_routes::stream_turn_handler),
         )
         .fallback(proxy_fallback)
         .with_state(Arc::new(state))
@@ -490,7 +498,57 @@ mod tests {
             .expect("flow validate");
         assert_eq!(flow_resp.status(), StatusCode::OK);
 
+        // Verify a fresh AppState replays the persisted project from SQLite on startup
+        let replayed = AppState::with_db(None, Some(db_file.clone()));
+        let replayed_snap = replayed.orchestration.lock().await;
+        assert!(replayed_snap.projects.contains_key("p-sqlite"));
+
         server.abort();
         let _ = std::fs::remove_file(&db_file);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn streams_provider_events_over_sse() {
+        let mut registry = ProviderRegistry::default();
+        let script = r#"echo '{"type":"assistant","message":{"content":[{"type":"text","text":"sse-ok"}]}}'; echo '{"type":"result","is_error":false}'"#;
+        registry.register(Arc::new(saint_providers::claude::ClaudeCliAdapter::with_args(
+            "sh",
+            vec!["-c".to_string(), script.to_string()],
+        )));
+        let mut state = AppState::new(None);
+        state.providers = Arc::new(registry);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let app = build_router(state);
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("serve");
+        });
+
+        let client = reqwest::Client::new();
+        let resp = client
+            .post(format!("http://{addr}/api/rust/threads/turn/stream"))
+            .json(&serde_json::json!({
+                "threadId": "t-sse",
+                "turnId": "turn-sse",
+                "cwd": std::env::temp_dir().to_string_lossy(),
+                "prompt": "Hi",
+                "modelSelection": {
+                    "provider": "claudeAgent",
+                    "model": "claude-opus-4-8",
+                    "options": { "effort": "auto" }
+                },
+                "runtimeMode": "auto"
+            }))
+            .send()
+            .await
+            .expect("sse post");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.text().await.expect("sse body");
+        assert!(body.contains("sse-ok"));
+        assert!(body.contains("turnCompleted"));
+
+        server.abort();
     }
 }

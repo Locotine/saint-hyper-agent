@@ -1,5 +1,7 @@
 //! Phase 4 native Orchestration & Flow routes backed by `saint-core` and `saint-sqlite`.
 
+use std::convert::Infallible;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -7,15 +9,43 @@ use axum::{
     Json,
     extract::State,
     http::StatusCode,
-    response::{IntoResponse, Response},
+    response::{
+        IntoResponse, Response,
+        sse::{Event as SseEvent, KeepAlive, Sse},
+    },
 };
+use futures_util::StreamExt;
+use saint_contracts::validate_model_selection_effort;
 use saint_core::{
     flow_dag::{FlowSpecInput, validate_flow_dag},
-    orchestration::{OrchestrationCommand, OrchestrationEvent, apply, decide},
+    orchestration::{
+        OrchestrationCommand, OrchestrationEvent, OrchestrationSnapshot, apply, decide,
+    },
 };
+use saint_providers::{ProviderEvent, StartTurnRequest};
 use saint_sqlite::{NewOrchestrationEvent, SqliteStore};
+use tokio::sync::mpsc;
+use tokio_stream::wrappers::ReceiverStream;
 
 use crate::AppState;
+
+/// Replays all recognizable `OrchestrationEvent` rows from `orchestration_events`
+/// into a fresh in-memory snapshot at server startup.
+pub fn replay_snapshot_from_sqlite(db_path: &Path) -> OrchestrationSnapshot {
+    let mut snapshot = OrchestrationSnapshot::default();
+    let Ok(store) = SqliteStore::open_read_only(db_path) else {
+        return snapshot;
+    };
+    let Ok(rows) = store.list_all_orchestration_events() else {
+        return snapshot;
+    };
+    for row in rows {
+        if let Ok(event) = serde_json::from_str::<OrchestrationEvent>(&row.payload_json) {
+            apply(&mut snapshot, &event);
+        }
+    }
+    snapshot
+}
 
 static EVENT_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -166,4 +196,52 @@ pub async fn validate_flow_handler(Json(spec): Json<FlowSpecInput>) -> Response 
         )
             .into_response(),
     }
+}
+
+pub async fn stream_turn_handler(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<StartTurnRequest>,
+) -> Response {
+    if let Err(err) = validate_model_selection_effort(&request.model_selection, true, Some("Turn"))
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        )
+            .into_response();
+    }
+    let Some(adapter) = state.providers.get(request.model_selection.provider) else {
+        return (
+            StatusCode::NOT_IMPLEMENTED,
+            Json(serde_json::json!({
+                "error": format!(
+                    "Provider {:?} is not yet registered in saint-server (Rust).",
+                    request.model_selection.provider
+                )
+            })),
+        )
+            .into_response();
+    };
+
+    let (tx, rx) = mpsc::channel::<ProviderEvent>(32);
+    let turn_id = request.turn_id.clone();
+    tokio::spawn(async move {
+        if let Err(err) = adapter.start_turn(request, tx.clone()).await {
+            let _ = tx
+                .send(ProviderEvent::TurnFailed {
+                    turn_id,
+                    message: err.to_string(),
+                })
+                .await;
+        }
+    });
+
+    let stream = ReceiverStream::new(rx).map(|event| {
+        let data = serde_json::to_string(&event).unwrap_or_else(|_| "{}".to_string());
+        Ok::<SseEvent, Infallible>(SseEvent::default().data(data))
+    });
+
+    Sse::new(stream)
+        .keep_alive(KeepAlive::default())
+        .into_response()
 }
