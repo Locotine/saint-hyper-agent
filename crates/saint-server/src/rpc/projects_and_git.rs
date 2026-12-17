@@ -228,14 +228,58 @@ pub async fn handle(_state: Arc<AppState>, method: &str, payload: Value) -> Resu
         "projects.readFile" => {
             let cwd = req_str(&payload, "cwd")?;
             let rel = req_str(&payload, "relativePath")?;
+            let max_bytes = payload
+                .get("maxBytes")
+                .and_then(Value::as_u64)
+                .map(|n| n.clamp(1, 1_000_000) as usize);
             let target = resolve_contained_path(Path::new(cwd), rel).map_err(RpcError::new)?;
-            let contents = std::fs::read_to_string(&target)
+            let raw_bytes = std::fs::read(&target)
                 .map_err(|e| RpcError::new(format!("Failed to read {rel}: {e}")))?;
+            let truncated = max_bytes.is_some_and(|limit| raw_bytes.len() > limit);
+            let slice = match max_bytes {
+                Some(limit) if raw_bytes.len() > limit => &raw_bytes[..limit],
+                _ => &raw_bytes[..],
+            };
+            let has_bom = slice.starts_with(&[0xEF, 0xBB, 0xBF]);
+            let encoding = if has_bom { "utf8-bom" } else { "utf8" };
+            let text_bytes = if has_bom { &slice[3..] } else { slice };
+            let contents = String::from_utf8_lossy(text_bytes).into_owned();
+            let has_crlf = contents.contains("\r\n");
+            let stripped_crlf = if has_crlf {
+                contents.replace("\r\n", "")
+            } else {
+                contents.clone()
+            };
+            let has_lf = stripped_crlf.contains('\n');
+            let has_cr = stripped_crlf.contains('\r');
+            let line_ending = match (has_crlf, has_lf, has_cr) {
+                (true, false, false) => "crlf",
+                (false, true, false) => "lf",
+                (false, false, true) => "cr",
+                (false, false, false) => "lf",
+                _ => "mixed",
+            };
+            let meta = std::fs::symlink_metadata(&target).ok();
+            let symlink = meta.as_ref().is_some_and(|m| m.file_type().is_symlink());
+            let version = std::fs::metadata(&target)
+                .ok()
+                .map(|m| {
+                    let mtime = m
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_millis())
+                        .unwrap_or(0);
+                    format!("{}:{}", m.len(), mtime)
+                });
             Ok(json!({
                 "relativePath": rel,
                 "contents": contents,
-                "sizeBytes": contents.len(),
-                "isBinary": false,
+                "truncated": truncated,
+                "version": version,
+                "encoding": encoding,
+                "lineEnding": line_ending,
+                "symlink": symlink,
             }))
         }
         "projects.writeFile" => {
