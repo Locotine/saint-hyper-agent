@@ -65,6 +65,7 @@ export function ExternalMcpSettingsPanel(props: { active: boolean }) {
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [manualOpen, setManualOpen] = useState(false);
   const [allowProjectRead, setAllowProjectRead] = useState(false);
+  const [allowMessages, setAllowMessages] = useState(false);
   const [allowLocal, setAllowLocal] = useState(false);
   const [allowFullAccess, setAllowFullAccess] = useState(false);
   const [allowComputerControl, setAllowComputerControl] = useState(false);
@@ -94,11 +95,12 @@ export function ExternalMcpSettingsPanel(props: { active: boolean }) {
   const capabilities = useMemo(() => {
     const next = [...CORE_CAPABILITIES];
     if (allowProjectRead) next.push("tasks:read-project");
+    if (allowMessages) next.push("tasks:message");
     if (allowLocal) next.push("runtime:local");
     if (allowFullAccess) next.push("runtime:full-access");
     if (allowComputerControl) next.push("computer:control");
     return next;
-  }, [allowComputerControl, allowFullAccess, allowLocal, allowProjectRead]);
+  }, [allowComputerControl, allowFullAccess, allowLocal, allowMessages, allowProjectRead]);
 
   const createMutation = useMutation({
     mutationFn: () =>
@@ -114,6 +116,7 @@ export function ExternalMcpSettingsPanel(props: { active: boolean }) {
         expiresInDays: 30,
       }),
     onSuccess: (result) => {
+      setAllowMessages(false);
       setManualOpen(false);
       setSetup(result);
       void queryClient.invalidateQueries({ queryKey: INTEGRATIONS_QUERY_KEY });
@@ -332,6 +335,21 @@ export function ExternalMcpSettingsPanel(props: { active: boolean }) {
                   </div>
                 </div>
                 <Switch checked={allowProjectRead} onCheckedChange={setAllowProjectRead} />
+              </div>
+              <div className="flex items-start justify-between gap-4">
+                <div>
+                  <div className="text-ui leading-snug font-medium">Send follow-up messages</div>
+                  <div className="mt-0.5 text-ui-sm leading-relaxed text-muted-foreground">
+                    The agent can message tasks it creates. “Read other project tasks” adds all
+                    eligible tasks in allowed projects, or every project if “Access all of Saint” is
+                    on.
+                  </div>
+                </div>
+                <Switch
+                  checked={allowMessages}
+                  onCheckedChange={setAllowMessages}
+                  aria-label="Send follow-up messages"
+                />
               </div>
               <div className="flex items-start justify-between gap-4">
                 <div>

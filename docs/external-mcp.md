@@ -140,6 +140,11 @@ The advertised catalog is filtered by the integration's granted scopes. It expos
 - `saint_wait_for_task` — wait for an authorized task without changing it.
 - `saint_read_task` — read tasks created by the integration. Reading other tasks requires the
   separate `tasks:read-project` scope.
+- `saint_send_message` — queue a follow-up behind the current turn or start an idle task. Enable
+  **Send follow-up messages** (`tasks:message`, off by default) when creating the integration. It
+  requires `tasks:read` and respects task ownership, project, and runtime permissions. Archived
+  tasks, subagents, and auto execution are excluded. Pass `threadId` and `message` (up to 100,000
+  characters), plus an optional `requestId` (up to 256 characters) to retry safely.
 
 Creation requires an explicit `projectId`, `provider`, `model`, `prompt`, and stable `requestId`.
 The default environment is a managed worktree and the default runtime is approval-required. Local

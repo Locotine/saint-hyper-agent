@@ -199,6 +199,9 @@ export function describeExternalMcpPermissions(
   if (capabilities.includes("tasks:read-project")) {
     descriptions.push("Read other tasks in selected projects");
   }
+  if (capabilities.includes("tasks:message")) {
+    descriptions.push("Send follow-up messages");
+  }
   if (capabilities.includes("runtime:local")) {
     descriptions.push("Use the shared local checkout");
   }
