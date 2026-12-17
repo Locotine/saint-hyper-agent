@@ -28,6 +28,8 @@ const STATIC_DIR = path.join(ROOT, "apps", "web", "dist");
 const SKIP_BUILD = process.argv.includes("--skip-build");
 const shotIdx = process.argv.indexOf("--screenshot");
 const SCREENSHOT_PATH = shotIdx >= 0 ? process.argv[shotIdx + 1] : null;
+const shotDirIdx = process.argv.indexOf("--screenshot-dir");
+const SCREENSHOT_DIR = shotDirIdx >= 0 ? process.argv[shotDirIdx + 1] : null;
 
 const TMP_ROOT = fs.mkdtempSync(path.join(os.tmpdir(), "saint-rust-e2e-"));
 let totalPassed = 0;
@@ -591,7 +593,7 @@ async function runCoreSuite() {
     await check("WS githubInbox.list returns valid GitHub inbox payload", async () => {
       const inbox = await ws.call("githubInbox.list", {});
       if (!Array.isArray(inbox.items)) throw new Error(JSON.stringify(inbox));
-      return `viewer=${inbox.viewer?.login ?? "null"}`;
+      return `viewer=${typeof inbox.viewer === "string" ? inbox.viewer : "null"}`;
     });
 
     await check(
@@ -811,12 +813,56 @@ async function runFrontendChromeSuite() {
       projectId: "p-1",
       title: "Hello from Native Rust",
       modelSelection: {
+        provider: "claudeAgent",
+        model: "default",
+        options: { effort: "low" },
+      },
+    });
+    await ws.call("todo.create", { title: "Verify Rust Frontend", priority: "high" });
+    await ws.call("automation.create", {
+      projectId: "p-1",
+      name: "Daily Rust Audit",
+      prompt: "Audit repo health",
+      schedule: { type: "manual" },
+      modelSelection: {
+        provider: "codex",
+        model: "gpt-5.4",
+        options: { reasoningEffort: "low" },
+      },
+    });
+    await ws.call("flow.saveSpec", {
+      projectId: "p-1",
+      yaml: "version: flow-v1\nname: rust-browser-flow\nnodes:\n  - id: plan\n    role: Planner\n    prompt: Plan\nedges: []\n",
+    });
+    fs.writeFileSync(path.join(repo, ".env"), "AWS_SECRET=AKIAIOSFODNN7EXAMPLE\n");
+    await ws.call("cyberSecurity.start", {
+      projectId: "p-1",
+      modelSelection: {
+        provider: "claudeAgent",
+        model: "claude-opus-4-8",
+        options: { effort: "auto" },
+      },
+    });
+    const hubRepo = path.join(TMP_ROOT, "fe-hub");
+    fs.mkdirSync(hubRepo, { recursive: true });
+    await ws.call("orchestration.dispatchCommand", {
+      type: "project.create",
+      commandId: "c1-hub",
+      projectId: "hub-1",
+      title: "saint-rust-hub",
+      workspaceRoot: hubRepo,
+      kind: "group",
+    });
+    await ws.call("projectAgent.configure", {
+      projectId: "hub-1",
+      coordinatorName: "Rust Hub Coordinator",
+      coordinatorModelSelection: {
         provider: "codex",
         model: "gpt-5.4",
         options: { reasoningEffort: "medium" },
       },
+      goal: "Verify native Rust server across all routes",
     });
-    await ws.call("todo.create", { title: "Verify Rust Frontend", priority: "high" });
     ws.close();
 
     chrome = spawn(
@@ -897,8 +943,66 @@ async function runFrontendChromeSuite() {
       await new Promise((r) => setTimeout(r, 250));
     }
 
+    const snapShot = async (fileName) => {
+      if (!SCREENSHOT_DIR) return;
+      fs.mkdirSync(SCREENSHOT_DIR, { recursive: true });
+      const shot = await send("Page.captureScreenshot", { format: "png" });
+      fs.writeFileSync(path.join(SCREENSHOT_DIR, fileName), Buffer.from(shot.data, "base64"));
+    };
+
+    const navigateAndAssertRoute = async (
+      routePath,
+      label,
+      mustIncludeAny = [],
+      shotName = null,
+    ) => {
+      const errStart = errors.length;
+      const warnStart = warns.length;
+      await send("Page.navigate", { url: `${base}${routePath}` });
+      await new Promise((r) => setTimeout(r, 2000));
+      // Dismiss any modal/tour if it reappears
+      await send("Runtime.evaluate", {
+        expression: `(() => {
+          for (const b of document.querySelectorAll("button")) {
+            const t = b.textContent?.trim();
+            if (t === "Not now" || t === "Skip tour") { b.click(); return true; }
+          }
+          return false;
+        })()`,
+      });
+      await new Promise((r) => setTimeout(r, 400));
+      const ev = await send("Runtime.evaluate", {
+        expression: `JSON.stringify({
+          path: location.pathname,
+          textLen: document.body.innerText.trim().length,
+          textSample: document.body.innerText.slice(0, 600),
+          hasCrash: /something went wrong|unhandled error|application error|cannot read properties|failed to load project coordinator|loading automations\.\.\./i.test(document.body.innerText),
+          matched: ${JSON.stringify(mustIncludeAny)}.filter((s) => document.body.innerText.toLowerCase().includes(s.toLowerCase())),
+        })`,
+        returnByValue: true,
+      });
+      const dom = JSON.parse(ev.result.value);
+      const newErrors = errors.slice(errStart);
+      const newWarns = warns.slice(warnStart);
+      if (shotName) await snapShot(shotName);
+      if (dom.hasCrash) throw new Error(`Error boundary on ${routePath}: ${dom.textSample}`);
+      if (dom.textLen < 20) throw new Error(`Blank render on ${routePath}`);
+      if (mustIncludeAny.length > 0 && dom.matched.length === 0) {
+        throw new Error(
+          `Expected one of ${JSON.stringify(mustIncludeAny)} on ${routePath}, got: ${dom.textSample.slice(0, 260)}`,
+        );
+      }
+      if (newErrors.length > 0) {
+        throw new Error(`Console/page errors on ${routePath}: ${newErrors.join(" | ")}`);
+      }
+      if (newWarns.length > 0) {
+        throw new Error(`Console warnings on ${routePath}: ${newWarns.join(" | ")}`);
+      }
+      return `${label} path=${dom.path} textLen=${dom.textLen} matched=${dom.matched.join(",") || "-"}`;
+    };
+
     await check(
-      "React frontend renders project & thread from standalone Rust with 0 errors/warnings/disconnects",
+      "Browser [Home /]: renders project, thread & composer with 0 errors/warnings/disconnects",
       async () => {
         const ev = await send("Runtime.evaluate", {
           expression: `JSON.stringify({
@@ -916,11 +1020,114 @@ async function runFrontendChromeSuite() {
         if (errors.length > 0) throw new Error(`Console/page errors: ${errors.join(" | ")}`);
         if (warns.length > 0) throw new Error(`Console warnings: ${warns.join(" | ")}`);
         if (wsCloses > 0) throw new Error(`Unexpected WS disconnects: ${wsCloses}`);
+        await snapShot("01-home.png");
         return `title=${dom.title}, hasTour=${dom.hasTour}, errors=0, warns=0, wsCloses=0`;
       },
     );
 
+    await check(
+      "Browser [Chat /t-1]: opens thread & receives real live claudeAgent reply in UI",
+      async () => {
+        await navigateAndAssertRoute("/t-1", "Chat", ["Hello from Native Rust", "saint-rust-demo"]);
+        const hasClaude =
+          fs.existsSync(path.join(os.homedir(), ".local/bin/claude")) ||
+          spawnSync("which", ["claude"]).status === 0;
+        if (hasClaude) {
+          const neg2 = await fetch(
+            `${base}/ws/negotiate?x-saint-client-build=1.5.12&x-saint-protocol-epoch=1&x-saint-protocol-min-revision=3&x-saint-protocol-max-revision=3`,
+          ).then((r) => r.json());
+          const ws2 = await connectRpcWs(
+            `ws://127.0.0.1:${port}/ws?x-saint-client-build=1.5.12&x-saint-protocol-epoch=1&x-saint-protocol-revision=3&x-saint-server-instance=${neg2.serverInstanceId}`,
+          );
+          await ws2.call("orchestration.dispatchCommand", {
+            commandId: "cmd-browser-live-1",
+            type: "thread.turn.start",
+            threadId: "t-1",
+            message: {
+              messageId: "msg-browser-u1",
+              text: "Reply with exactly: BROWSER_RUST_LIVE_OK",
+            },
+            modelSelection: {
+              provider: "claudeAgent",
+              model: "default",
+              options: { effort: "low" },
+            },
+          });
+          const deadline = Date.now() + 60_000;
+          let gotReply = false;
+          while (Date.now() < deadline) {
+            const detail = await ws2.call("orchestration.getThreadDetailSnapshot", {
+              threadId: "t-1",
+            });
+            if (
+              (detail.messages ?? []).some(
+                (m) =>
+                  m.role === "assistant" && String(m.text ?? "").includes("BROWSER_RUST_LIVE_OK"),
+              )
+            ) {
+              gotReply = true;
+              break;
+            }
+            await new Promise((r) => setTimeout(r, 500));
+          }
+          ws2.close();
+          if (!gotReply) throw new Error("Timed out waiting for live reply on /t-1");
+          // Reload /t-1 in browser and confirm the live message renders in DOM
+          await send("Page.navigate", { url: `${base}/t-1` });
+          await new Promise((r) => setTimeout(r, 2000));
+          const ev = await send("Runtime.evaluate", {
+            expression: `JSON.stringify({
+              hasReply: document.body.innerText.includes("BROWSER_RUST_LIVE_OK"),
+              sample: document.body.innerText.slice(0, 400),
+            })`,
+            returnByValue: true,
+          });
+          const dom = JSON.parse(ev.result.value);
+          await snapShot("02-chat-live.png");
+          if (!dom.hasReply) {
+            throw new Error(`Live reply saved in DB did not render in /t-1 DOM: ${dom.sample}`);
+          }
+          return "rendered live reply BROWSER_RUST_LIVE_OK";
+        }
+        await snapShot("02-chat-live.png");
+        return "opened /t-1 (claude CLI absent)";
+      },
+    );
+
+    const routes = [
+      ["/settings", "Settings", ["Settings", "General", "Providers", "Remote"], "03-settings.png"],
+      ["/automations", "Automations", ["Daily Rust Audit"], "04-automations.png"],
+      ["/flows", "Flows", ["Flows", "rust-browser-flow", "Template"], "05-flows.png"],
+      [
+        "/cyber-security",
+        "Cyber Security",
+        ["Cyber", "Security", "saint-rust-demo"],
+        "06-cyber-security.png",
+      ],
+      ["/tasks", "Tasks", ["Tasks", "Verify Rust Frontend"], "07-tasks.png"],
+      ["/kanban", "Kanban", ["Kanban", "saint-rust-demo", "Board"], null],
+      ["/hubs", "Hubs", ["Hub", "Rust Hub Coordinator", "saint-rust-demo"], "08-hubs.png"],
+      [
+        "/pull-requests",
+        "Pull Requests",
+        ["Pull", "Request", "GitHub", "Inbox"],
+        "09-pull-requests.png",
+      ],
+      ["/inbox", "Inbox", ["Inbox", "saint-rust-demo"], null],
+      ["/groups", "Groups", ["Hub", "saint-rust-hub", "Group"], null],
+      ["/studio", "Studio", ["Hub", "saint-rust-hub", "Studio"], null],
+      ["/plugins", "Plugins", ["Plugin", "MCP"], null],
+      ["/host-economy", "Host Economy", ["Economy", "Host", "Cost"], null],
+    ];
+    for (const [routePath, label, mustInclude, shotName] of routes) {
+      await check(`Browser [${label} ${routePath}]: renders cleanly with 0 errors`, () =>
+        navigateAndAssertRoute(routePath, label, mustInclude, shotName),
+      );
+    }
+
     if (SCREENSHOT_PATH) {
+      await send("Page.navigate", { url: `${base}/t-1` });
+      await new Promise((r) => setTimeout(r, 1500));
       const shot = await send("Page.captureScreenshot", { format: "png" });
       fs.mkdirSync(path.dirname(SCREENSHOT_PATH), { recursive: true });
       fs.writeFileSync(SCREENSHOT_PATH, Buffer.from(shot.data, "base64"));
@@ -934,6 +1141,90 @@ async function runFrontendChromeSuite() {
   }
 }
 
+async function runRemoteSshRoundTripSuite() {
+  console.log("\n=== Suite 4: Remote SSH Native Rust Bundle & Lifecycle Round-Trip ===");
+  const remoteHome = path.join(TMP_ROOT, "remote-ssh-host");
+  const installDir = path.join(ROOT, "apps/desktop-rust/resources/remote-install");
+  fs.mkdirSync(remoteHome, { recursive: true });
+
+  await check("stage-remote-install.ts stages native Rust bundle + identity.json", async () => {
+    const r = spawnSync("bun", ["scripts/stage-remote-install.ts"], {
+      cwd: path.join(ROOT, "apps/desktop-rust"),
+      encoding: "utf8",
+    });
+    if (r.status !== 0) throw new Error(r.stderr || r.stdout);
+    const id = JSON.parse(fs.readFileSync(path.join(installDir, "identity.json"), "utf8"));
+    if (id.runtime !== "rust") throw new Error(`Expected runtime=rust, got ${id.runtime}`);
+    if (!fs.existsSync(path.join(installDir, "bundle.tar.gz")))
+      throw new Error("bundle.tar.gz missing");
+    return `version=${id.version}, runtime=${id.runtime}`;
+  });
+
+  await check(
+    "Remote SSH bundle unpacks, boots native saint-server with --home-dir, answers /health & /ws/negotiate, and stops cleanly",
+    async () => {
+      const id = JSON.parse(fs.readFileSync(path.join(installDir, "identity.json"), "utf8"));
+      const versionDir = path.join(remoteHome, ".saint-remote/versions", id.version);
+      const dataHome = path.join(remoteHome, ".saint-remote/home");
+      fs.mkdirSync(versionDir, { recursive: true });
+      fs.mkdirSync(dataHome, { recursive: true });
+
+      const untar = spawnSync(
+        "tar",
+        ["-xzf", path.join(installDir, "bundle.tar.gz"), "-C", versionDir],
+        { encoding: "utf8" },
+      );
+      if (untar.status !== 0) throw new Error(`tar extract failed: ${untar.stderr}`);
+      const remoteBin = path.join(versionDir, "bin/saint-server");
+      fs.chmodSync(remoteBin, 0o755);
+
+      const port = 3989;
+      const token = "remote-ssh-rust-token-0123456789";
+      const proc = spawn(
+        remoteBin,
+        [
+          "--mode",
+          "web",
+          "--host",
+          "127.0.0.1",
+          "--port",
+          String(port),
+          "--home-dir",
+          dataHome,
+          "--no-browser",
+        ],
+        {
+          cwd: remoteHome,
+          env: {
+            ...process.env,
+            SAINT_AUTH_TOKEN: token,
+            RUST_LOG: "saint_server=warn",
+          },
+          stdio: "ignore",
+        },
+      );
+      try {
+        await waitUrl(`http://127.0.0.1:${port}/health`, 15_000);
+        const health = await fetch(`http://127.0.0.1:${port}/health`).then((r) => r.json());
+        if (health.runtime !== "rust" || !health.startupReady) {
+          throw new Error(`Unexpected remote health: ${JSON.stringify(health)}`);
+        }
+        const neg = await fetch(
+          `http://127.0.0.1:${port}/ws/negotiate?x-saint-client-build=1.5.12&x-saint-protocol-epoch=1&x-saint-protocol-min-revision=3&x-saint-protocol-max-revision=3`,
+        ).then((r) => r.json());
+        if (!neg.serverInstanceId) throw new Error(`Unexpected negotiate: ${JSON.stringify(neg)}`);
+        const dbFile = path.join(dataHome, "userdata", "state.sqlite");
+        if (!fs.existsSync(dbFile)) {
+          throw new Error(`Remote --home-dir did not initialize ${dbFile}`);
+        }
+        return `port=${port}, runtime=${health.runtime}, instance=${neg.serverInstanceId.slice(0, 8)}`;
+      } finally {
+        await stopProc(proc);
+      }
+    },
+  );
+}
+
 try {
   if (!SKIP_BUILD) {
     console.log("[BUILD] cargo build -p saint-server");
@@ -943,6 +1234,7 @@ try {
   await runCoreSuite();
   await runAuthSuite();
   await runFrontendChromeSuite();
+  await runRemoteSshRoundTripSuite();
   console.log(
     `\n=== STANDALONE RUST E2E SUMMARY: ${totalPassed} passed, ${totalFailed} failed ===`,
   );

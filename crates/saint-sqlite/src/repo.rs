@@ -732,9 +732,10 @@ impl SqliteStore {
                 Ok(json!({
                     "id": r.get::<_, String>(0)?,
                     "projectId": r.get::<_, String>(1)?,
+                    "sourceThreadId": Value::Null,
                     "name": r.get::<_, String>(2)?,
                     "prompt": r.get::<_, String>(3)?,
-                    "schedule": serde_json::from_str::<Value>(&r.get::<_, String>(4)?).unwrap_or_else(|_| json!({})),
+                    "schedule": serde_json::from_str::<Value>(&r.get::<_, String>(4)?).unwrap_or_else(|_| json!({ "type": "manual" })),
                     "enabled": r.get::<_, i64>(5)? != 0,
                     "modelSelection": serde_json::from_str::<Value>(&r.get::<_, String>(6)?).unwrap_or_else(|_| json!({})),
                     "runtimeMode": r.get::<_, String>(7)?,
@@ -742,9 +743,16 @@ impl SqliteStore {
                     "worktreeMode": r.get::<_, String>(9)?,
                     "mode": r.get::<_, String>(10)?,
                     "targetThreadId": r.get::<_, Option<String>>(11)?,
+                    "maxIterations": Value::Null,
+                    "minimumIntervalSeconds": 60,
+                    "maxRuntimeSeconds": Value::Null,
+                    "retryPolicy": { "type": "none" },
+                    "misfirePolicy": "coalesce",
+                    "acknowledgedRisks": [],
                     "iterationCount": r.get::<_, i64>(12)?,
                     "createdAt": r.get::<_, String>(13)?,
                     "updatedAt": r.get::<_, String>(14)?,
+                    "archivedAt": Value::Null,
                     "nextRunAt": r.get::<_, Option<String>>(15)?,
                 }))
             })?
@@ -957,18 +965,22 @@ impl SqliteStore {
         )?;
         let rows = stmt
             .query_map([], |r| {
+                let enabled = r.get::<_, i64>(4)? != 0;
+                let goal = r.get::<_, Option<String>>(6)?;
+                let paused_at = r.get::<_, Option<String>>(7)?;
+                let archived_at = r.get::<_, Option<String>>(8)?;
                 Ok(json!({
                     "projectId": r.get::<_, String>(0)?,
+                    "configured": true,
                     "coordinatorThreadId": r.get::<_, String>(1)?,
                     "coordinatorName": r.get::<_, String>(2)?,
-                    "coordinatorModelSelection": serde_json::from_str::<Value>(&r.get::<_, String>(3)?).unwrap_or_else(|_| json!({})),
-                    "enabled": r.get::<_, i64>(4)? != 0,
+                    "coordinatorIcon": Value::Null,
+                    "coordinatorColor": Value::Null,
+                    "coordinatorStatus": if !enabled { "stopped" } else if paused_at.is_some() { "paused" } else { "idle" },
+                    "pausedAt": paused_at,
+                    "archivedAt": archived_at,
                     "revision": r.get::<_, i64>(5)?,
-                    "goal": r.get::<_, Option<String>>(6)?,
-                    "pausedAt": r.get::<_, Option<String>>(7)?,
-                    "archivedAt": r.get::<_, Option<String>>(8)?,
-                    "createdAt": r.get::<_, String>(9)?,
-                    "updatedAt": r.get::<_, String>(10)?,
+                    "hasGoal": goal.as_deref().is_some_and(|g| !g.trim().is_empty()),
                 }))
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -1029,17 +1041,36 @@ impl SqliteStore {
                  FROM project_agent_configs WHERE project_id = ?1 AND archived_at IS NULL",
                 params![project_id],
                 |r| {
-                    Ok(json!({
-                        "projectId": r.get::<_, String>(0)?,
-                        "coordinatorThreadId": r.get::<_, String>(1)?,
-                        "coordinatorName": r.get::<_, String>(2)?,
-                        "coordinatorModelSelection": serde_json::from_str::<Value>(&r.get::<_, String>(3)?).unwrap_or_else(|_| json!({})),
-                        "enabled": r.get::<_, i64>(4)? != 0,
-                        "revision": r.get::<_, i64>(5)?,
-                        "goal": r.get::<_, Option<String>>(6)?,
-                        "createdAt": r.get::<_, String>(7)?,
-                        "updatedAt": r.get::<_, String>(8)?,
-                    }))
+                    let goal = r.get::<_, Option<String>>(6)?;
+                    let mut obj = serde_json::Map::new();
+                    obj.insert("projectId".into(), json!(r.get::<_, String>(0)?));
+                    obj.insert("coordinatorThreadId".into(), json!(r.get::<_, String>(1)?));
+                    obj.insert("coordinatorName".into(), json!(r.get::<_, String>(2)?));
+                    obj.insert(
+                        "coordinatorModelSelection".into(),
+                        serde_json::from_str::<Value>(&r.get::<_, String>(3)?).unwrap_or_else(|_| json!({})),
+                    );
+                    obj.insert(
+                        "limits".into(),
+                        json!({
+                            "maxConcurrentWorkers": 4,
+                            "maxNewWorkersPerTurn": 2,
+                            "maxWorkerCreationsPerGoal": 12,
+                            "maxAutomaticContinuationsPerGoal": 5,
+                            "maxRepairRoundsPerTask": 2,
+                        }),
+                    );
+                    obj.insert("captureEnabled".into(), json!(true));
+                    obj.insert("enabled".into(), json!(r.get::<_, i64>(4)? != 0));
+                    obj.insert("automationId".into(), Value::Null);
+                    obj.insert("revision".into(), json!(r.get::<_, i64>(5)?));
+                    obj.insert("createdAt".into(), json!(r.get::<_, String>(7)?));
+                    obj.insert("updatedAt".into(), json!(r.get::<_, String>(8)?));
+                    obj.insert("disabledAt".into(), Value::Null);
+                    if let Some(g) = goal.filter(|s| !s.is_empty()) {
+                        obj.insert("goal".into(), json!(g));
+                    }
+                    Ok(Value::Object(obj))
                 },
             )
             .optional()

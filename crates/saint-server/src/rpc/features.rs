@@ -259,7 +259,7 @@ pub async fn handle(
                 let project_id = req_str(&payload, "projectId")?;
                 let name = req_str(&payload, "name")?;
                 let prompt = req_str(&payload, "prompt")?;
-                let mode = payload.get("mode").and_then(Value::as_str).unwrap_or("standard");
+                let mode = payload.get("mode").and_then(Value::as_str).unwrap_or("standalone");
                 let model_selection = payload
                     .get("modelSelection")
                     .ok_or_else(|| RpcError::new("Automation: Select a model and reasoning effort."))?;
@@ -271,7 +271,7 @@ pub async fn handle(
                 let enabled = payload.get("enabled").and_then(Value::as_bool).unwrap_or(true);
                 let runtime_mode = payload.get("runtimeMode").and_then(Value::as_str).unwrap_or("approval-required");
                 let interaction_mode = payload.get("interactionMode").and_then(Value::as_str).unwrap_or("default");
-                let worktree_mode = payload.get("worktreeMode").and_then(Value::as_str).unwrap_or("project");
+                let worktree_mode = payload.get("worktreeMode").and_then(Value::as_str).unwrap_or("auto");
                 let target_thread_id = payload.get("targetThreadId").and_then(Value::as_str);
                 let db = state.db.as_ref().ok_or_else(|| RpcError::new("DB unavailable"))?;
                 let created = db
@@ -731,13 +731,20 @@ pub async fn handle(
                 .db
                 .as_ref()
                 .and_then(|db| db.lock().ok()?.get_project_agent_config(project_id).ok().flatten());
+            let configured = config.is_some();
+            let coordinator_status = if configured { "idle" } else { "unconfigured" };
             RpcOutcome::Unary(Ok(json!({
                 "projectId": project_id,
+                "configured": configured,
                 "config": config,
-                "tasks": [],
-                "documents": [],
-                "linkedProjects": [],
-                "activity": [],
+                "linkedProjectIds": [],
+                "goal": Value::Null,
+                "digest": Value::Null,
+                "blockers": [],
+                "recentOutcomes": [],
+                "coordinatorStatus": coordinator_status,
+                "workers": [],
+                "hubWorkItems": [],
             })))
         }
         "projectAgent.delete" => {
@@ -749,9 +756,9 @@ pub async fn handle(
                 .unwrap_or(false);
             RpcOutcome::Unary(Ok(json!({ "ok": true, "deleted": deleted })))
         }
-        "projectAgent.listTasks" => RpcOutcome::Unary(Ok(json!({ "tasks": [] }))),
+        "projectAgent.listTasks" => RpcOutcome::Unary(Ok(json!({ "tasks": [], "nextCursor": Value::Null }))),
         "projectAgent.listDocuments" => RpcOutcome::Unary(Ok(json!({ "documents": [] }))),
-        "projectAgent.listActivity" => RpcOutcome::Unary(Ok(json!({ "activity": [] }))),
+        "projectAgent.listActivity" => RpcOutcome::Unary(Ok(json!({ "activity": [], "nextCursor": Value::Null }))),
         "projectAgent.listEvidence" => RpcOutcome::Unary(Ok(json!({ "evidence": [] }))),
         "projectAgent.listThreadIndex" => RpcOutcome::Unary(Ok(json!({ "threads": [] }))),
         "projectAgent.library.list" => RpcOutcome::Unary(Ok(json!({ "entries": [] }))),

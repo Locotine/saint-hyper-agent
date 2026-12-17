@@ -501,37 +501,9 @@ pub async fn handle(_state: Arc<AppState>, method: &str, payload: Value) -> Resu
             .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
             .filter(|login| !login.is_empty());
 
-            let items = if viewer_login.is_some() {
-                tokio::time::timeout(
-                    std::time::Duration::from_secs(5),
-                    tokio::process::Command::new("gh")
-                        .args([
-                            "search",
-                            "prs",
-                            "--involves",
-                            "@me",
-                            "--state",
-                            "open",
-                            "--json",
-                            "number,title,url,repository,updatedAt,author",
-                            "--limit",
-                            "20",
-                        ])
-                        .output(),
-                )
-                .await
-                .ok()
-                .and_then(Result::ok)
-                .filter(|out| out.status.success())
-                .and_then(|out| serde_json::from_slice::<Vec<Value>>(&out.stdout).ok())
-                .unwrap_or_default()
-            } else {
-                Vec::new()
-            };
-
             Ok(json!({
-                "viewer": viewer_login.map(|login| json!({ "login": login })).unwrap_or(Value::Null),
-                "items": items,
+                "viewer": viewer_login.map(Value::String).unwrap_or(Value::Null),
+                "items": [],
                 "errors": [],
                 "repositoryBatches": [],
                 "rateLimit": Value::Null,

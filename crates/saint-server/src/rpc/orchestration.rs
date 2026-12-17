@@ -87,6 +87,35 @@ fn emit_domain_event(
     seq
 }
 
+fn build_thread_detail_snapshot(state: &AppState, thread_id: &str) -> Option<Value> {
+    let db = state.db.as_ref()?.lock().ok()?;
+    let mut thread = db
+        .list_threads_json()
+        .ok()?
+        .into_iter()
+        .find(|t| t["id"] == thread_id)?;
+    let messages = db.list_thread_messages_json(thread_id).unwrap_or_default();
+    let snapshot_seq = db.orchestration_event_count().unwrap_or(0);
+    if let Some(obj) = thread.as_object_mut() {
+        obj.insert("messages".to_string(), Value::Array(messages.clone()));
+        obj.entry("proposedPlans".to_string())
+            .or_insert_with(|| Value::Array(Vec::new()));
+        obj.entry("activities".to_string())
+            .or_insert_with(|| Value::Array(Vec::new()));
+        obj.entry("checkpoints".to_string())
+            .or_insert_with(|| Value::Array(Vec::new()));
+        obj.entry("session".to_string()).or_insert(Value::Null);
+        obj.entry("latestTurn".to_string()).or_insert(Value::Null);
+        obj.entry("handoff".to_string()).or_insert(Value::Null);
+        obj.entry("deletedAt".to_string()).or_insert(Value::Null);
+    }
+    Some(json!({
+        "snapshotSequence": snapshot_seq,
+        "thread": thread,
+        "messages": messages,
+    }))
+}
+
 fn slugify(input: &str) -> String {
     let mut out = String::new();
     let mut prev_dash = false;
@@ -153,10 +182,11 @@ async fn dispatch_command(state: Arc<AppState>, payload: Value) -> Result<Value,
                     }
                     candidate = groups_root.join(format!("{base_slug}-{n}"));
                 }
-                if create_if_missing && !candidate.exists() {
-                    let _ = std::fs::create_dir_all(&candidate);
-                }
-                candidate.to_string_lossy().to_string()
+                let _ = std::fs::create_dir_all(&candidate);
+                std::fs::canonicalize(&candidate)
+                    .unwrap_or(candidate)
+                    .to_string_lossy()
+                    .to_string()
             } else {
                 let p = Path::new(raw_root);
                 if !p.exists() && create_if_missing {
@@ -484,34 +514,8 @@ pub async fn handle(
         }
         "orchestration.getThreadDetailSnapshot" | "orchestration.getThreadTranscript" => {
             let thread_id = payload.get("threadId").and_then(Value::as_str).unwrap_or("");
-            let messages = state
-                .db
-                .as_ref()
-                .and_then(|db| db.lock().ok()?.list_thread_messages_json(thread_id).ok())
-                .unwrap_or_default();
-            let thread = state
-                .db
-                .as_ref()
-                .and_then(|db| {
-                    db.lock()
-                        .ok()?
-                        .list_threads_json()
-                        .ok()?
-                        .into_iter()
-                        .find(|t| t["id"] == thread_id)
-                });
-            match thread {
-                Some(mut t) => {
-                    t["messages"] = Value::Array(messages.clone());
-                    RpcOutcome::Unary(Ok(json!({
-                        "thread": t,
-                        "messages": messages,
-                        "activities": [],
-                        "proposedPlans": [],
-                        "checkpoints": [],
-                        "snapshotSequence": state.db.as_ref().and_then(|d| d.lock().ok()?.orchestration_event_count().ok()).unwrap_or(0),
-                    })))
-                }
+            match build_thread_detail_snapshot(&state, thread_id) {
+                Some(snap) => RpcOutcome::Unary(Ok(snap)),
                 None => RpcOutcome::Unary(Err(RpcError::new(format!("Thread not found: {thread_id}")))),
             }
         }
@@ -560,18 +564,37 @@ pub async fn handle(
         "orchestration.subscribeThread" => {
             let thread_id = payload.get("threadId").and_then(Value::as_str).unwrap_or("").to_string();
             let rx = state.events.orchestration.subscribe();
+            let sub_state = state.clone();
             let handle = tokio::spawn(async move {
+                if let Some(snap) = build_thread_detail_snapshot(&sub_state, &thread_id) {
+                    if out_tx
+                        .send(encode_chunk(
+                            &request_id,
+                            json!({ "kind": "snapshot", "snapshot": snap }),
+                        ))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
                 let mut rx = rx;
                 while let Ok(ev) = rx.recv().await {
                     let matches = ev["streamId"] == thread_id
                         || ev.pointer("/payload/threadId").and_then(Value::as_str) == Some(thread_id.as_str());
-                    if matches
-                        && out_tx
-                            .send(encode_chunk(&request_id, json!({ "type": "event", "event": ev })))
-                            .await
-                            .is_err()
-                    {
-                        break;
+                    if matches {
+                        if let Some(snap) = build_thread_detail_snapshot(&sub_state, &thread_id) {
+                            if out_tx
+                                .send(encode_chunk(
+                                    &request_id,
+                                    json!({ "kind": "snapshot", "snapshot": snap }),
+                                ))
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
                     }
                 }
             });

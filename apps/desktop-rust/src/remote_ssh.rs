@@ -1648,7 +1648,9 @@ impl RemoteSshManager {
             .map_err(ConnectError::from_run_err)?;
         let probe = scripts::parse_probe(&probe_run.stdout)
             .ok_or_else(|| ConnectError::Transient(Self::failure_message("reach the host", &probe_run)))?;
-        if !scripts::is_node_supported(probe.node_version.as_deref()) {
+        if identity.runtime.as_deref() != Some("rust")
+            && !scripts::is_node_supported(probe.node_version.as_deref())
+        {
             return Err(ConnectError::Transient(format!(
                 "{} is required on {host} {}",
                 scripts::NODE_REQUIREMENT,

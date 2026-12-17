@@ -65,6 +65,7 @@ impl ServerConfig {
         let mut upstream_url = std::env::var("SAINT_RUST_UPSTREAM_URL")
             .ok()
             .filter(|s| !s.trim().is_empty());
+        let mut home_dir_override: Option<PathBuf> = None;
 
         let args: Vec<String> = std::env::args().skip(1).collect();
         let mut i = 0;
@@ -106,6 +107,12 @@ impl ServerConfig {
                         i += 1;
                     }
                 }
+                "--home-dir" | "--state-dir" | "--base-dir" => {
+                    if let Some(v) = args.get(i + 1) {
+                        home_dir_override = Some(PathBuf::from(v));
+                        i += 1;
+                    }
+                }
                 "--upstream-url" => {
                     if let Some(v) = args.get(i + 1) {
                         upstream_url = Some(v.clone()).filter(|s| !s.trim().is_empty());
@@ -123,11 +130,21 @@ impl ServerConfig {
             .or_else(|_| std::env::var("USERPROFILE"))
             .map(PathBuf::from)
             .unwrap_or_else(|_| PathBuf::from("."));
-        let base_dir = std::env::var("SAINT_HOME")
-            .or_else(|_| std::env::var("SAINT_BASE_DIR"))
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .map(PathBuf::from)
+        let custom_base = home_dir_override.is_some()
+            || std::env::var("SAINT_HOME")
+                .or_else(|_| std::env::var("SAINT_BASE_DIR"))
+                .or_else(|_| std::env::var("SAINT_STATE_DIR"))
+                .ok()
+                .is_some_and(|s| !s.trim().is_empty());
+        let base_dir = home_dir_override
+            .or_else(|| {
+                std::env::var("SAINT_HOME")
+                    .or_else(|_| std::env::var("SAINT_BASE_DIR"))
+                    .or_else(|_| std::env::var("SAINT_STATE_DIR"))
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(PathBuf::from)
+            })
             .unwrap_or_else(|| user_home.join(".saint"));
         let state_dir = base_dir.join("userdata");
         let db_path = std::env::var("SAINT_RUST_DB_PATH")
@@ -157,9 +174,19 @@ impl ServerConfig {
                 .unwrap_or_else(|| cwd.join("apps/web/dist"))
         });
 
-        let chat_workspace_root = user_home.join("Documents/Saint");
-        let groups_workspace_root = user_home.join("Documents/Saint/Groups");
-        let studio_workspace_root = user_home.join("Documents/Saint/Studio");
+        let (chat_workspace_root, groups_workspace_root, studio_workspace_root) = if custom_base {
+            (
+                base_dir.join("chats"),
+                base_dir.join("groups"),
+                base_dir.join("studio"),
+            )
+        } else {
+            (
+                user_home.join("Documents/Saint"),
+                user_home.join("Documents/Saint/Groups"),
+                user_home.join("Documents/Saint/Studio"),
+            )
+        };
 
         Self {
             host,

@@ -47,6 +47,9 @@ pub struct InstallIdentity {
     /// Version of the security-scanner pack this build ships; absent when it ships none.
     #[serde(default)]
     pub scanners_version: Option<String>,
+    /// Backend runtime kind: `"rust"` for standalone native `saint-server`, or `None`/legacy `"node"`.
+    #[serde(default)]
+    pub runtime: Option<String>,
 }
 
 pub struct Target<'a> {
@@ -343,10 +346,10 @@ const SERVER_ALIVE_FUNCTION: &str = r#"server_alive() {
   [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null || return 1
   if [ -r "/proc/$pid/cmdline" ]; then
     command_line=$(tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null || true)
-    case "$command_line" in *dist/index.mjs*) return 0 ;; esac
+    case "$command_line" in *dist/index.mjs*|*saint-server*) return 0 ;; esac
   fi
   command_line=$(COLUMNS= ps -ww -p "$pid" -o args= 2>/dev/null || ps -p "$pid" -o args= 2>/dev/null) || return 0
-  case "$command_line" in *dist/index.mjs*) return 0 ;; esac
+  case "$command_line" in *dist/index.mjs*|*saint-server*) return 0 ;; esac
   return 1
 }"#;
 
@@ -437,7 +440,52 @@ const START_GUARD_JS: &str = r#"const [raw,myVersion,allowReplaceRaw]=process.ar
 
 /// Reports node/tar availability, whether this version is installed, and any live server
 /// (including loopback reachability and `/ws/negotiate` compatibility).
+pub fn is_rust_runtime(t: &Target) -> bool {
+    t.identity.runtime.as_deref() == Some("rust")
+}
+
 pub fn probe_script(t: &Target) -> Result<String, String> {
+    if is_rust_runtime(t) {
+        return Ok(format!(
+            r#"{}
+{SERVER_ALIVE_FUNCTION}
+{LIFECYCLE_LOCK_FUNCTIONS}
+pick_install_dir
+wait_lifecycle_lock
+tar_ok=false
+if command -v tar >/dev/null 2>&1; then tar_ok=true; fi
+installed=false
+if [ -x "$install_dir/bin/saint-server" ] && [ -f "$install_dir/.installed" ]; then installed=true; fi
+os_name=$(uname -s 2>/dev/null | tr 'A-Z' 'a-z' || echo unknown)
+arch_name=$(uname -m 2>/dev/null || echo unknown)
+case "$arch_name" in x86_64|amd64) arch_name=x64 ;; aarch64|arm64) arch_name=arm64 ;; esac
+host_platform="${{os_name}}-${{arch_name}}"
+server=null
+if server_alive && [ -f "$run_dir/server.json" ] && [ -f "$run_dir/token" ]; then
+  if command -v python3 >/dev/null 2>&1; then
+    server=$(python3 - "$run_dir/server.json" "$run_dir/token" "$run_dir/server.pid" <<'PY' 2>/dev/null || echo null
+import json, sys, urllib.request
+try:
+    info = json.load(open(sys.argv[1]))
+    token = open(sys.argv[2]).read().strip()
+    pid = int(open(sys.argv[3]).read().strip())
+    port = int(info["port"])
+    r = urllib.request.urlopen(f"http://127.0.0.1:{{port}}/health", timeout=3)
+    if r.status == 200:
+        print(json.dumps({{"port": port, "version": info.get("version", ""), "token": token, "pid": pid, "compatible": True}}))
+    else:
+        print("null")
+except Exception:
+    print("null")
+PY
+)
+  fi
+fi
+report "{{\"kind\":\"probe\",\"node\":\"rust\",\"tar\":$tar_ok,\"installed\":$installed,\"deps\":true,\"platform\":\"$host_platform\",\"scanners\":true,\"server\":$server}}"
+"#,
+            preamble(t)?,
+        ));
+    }
     let negotiate_query = ws_negotiate_query(t.identity)?;
     Ok(format!(
         r#"{}
@@ -525,6 +573,26 @@ try {
 /// Unpacks the uploaded dependency pack into `deps/` (once per pack, platform and Node ABI),
 /// links the version's `node_modules` there and publishes the version with one rename.
 pub fn install_script(t: &Target) -> Result<String, String> {
+    if is_rust_runtime(t) {
+        return Ok(format!(
+            r#"{}
+mkdir -p "$store_root/versions"
+if [ ! -f "$staging/bin/saint-server" ]; then
+  echo "Saint did not upload the native Rust saint-server binary." >&2
+  exit 1
+fi
+chmod +x "$staging/bin/saint-server"
+: >"$staging/.installed"
+target_dir="$store_root/versions/$version"
+rm -rf "$target_dir"
+mv "$staging" "$target_dir"
+rm -rf "$root/staging/$version"
+rmdir "$root/staging" 2>/dev/null || true
+report '{{"kind":"installed"}}'
+"#,
+            preamble(t)?,
+        ));
+    }
     Ok(format!(
         r#"{}
 {PUBLISH_FUNCTION}
@@ -667,7 +735,13 @@ if server_alive && [ -f "$run_dir/server.json" ] && [ -f "$run_dir/token" ]; the
   fi
 fi
 {STOP_SERVER_LINES}
-port=$(node -e 'const s=require("net").createServer();s.listen(0,"127.0.0.1",()=>{{process.stdout.write(String(s.address().port));s.close()}})')
+if command -v node >/dev/null 2>&1; then
+  port=$(node -e 'const s=require("net").createServer();s.listen(0,"127.0.0.1",()=>{{process.stdout.write(String(s.address().port));s.close()}})')
+elif command -v python3 >/dev/null 2>&1; then
+  port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')
+else
+  port=38421
+fi
 umask 077
 printf '%s' {token} >"$run_dir/token"
 quote() {{ printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }}
@@ -685,7 +759,11 @@ quote() {{ printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }}
   if [ -n "$auto_shared" ] && [ "$install_dir" = "$auto_shared/versions/$version" ]; then
     echo "if ! node -e {auto_preexec_js} $(quote "$auto_shared") $(quote "$auto_shared/versions/$version") $(quote "$auto_shared/deps/$deps_key"); then echo 'Refusing to launch from tampered shared store.' >&2; exit 1; fi"
   fi
-  echo "exec node {SERVER_NODE_FLAGS} $(quote "$install_dir/dist/index.mjs") --mode web --host 127.0.0.1 --port $port --home-dir $(quote "$root/home") --no-browser{dev_url_flag} >>$(quote "$run_dir/server.log") 2>&1"
+  if [ -x "$install_dir/bin/saint-server" ]; then
+    echo "exec $(quote "$install_dir/bin/saint-server") --mode web --host 127.0.0.1 --port $port --home-dir $(quote "$root/home") --no-browser >>$(quote "$run_dir/server.log") 2>&1"
+  else
+    echo "exec node {SERVER_NODE_FLAGS} $(quote "$install_dir/dist/index.mjs") --mode web --host 127.0.0.1 --port $port --home-dir $(quote "$root/home") --no-browser{dev_url_flag} >>$(quote "$run_dir/server.log") 2>&1"
+  fi
 }} >"$run_dir/server.sh"
 printf '{{"port":%s,"version":"%s"}}' "$port" "$version" >"$run_dir/server.json"
 if command -v tmux >/dev/null 2>&1; then
@@ -693,20 +771,43 @@ if command -v tmux >/dev/null 2>&1; then
 else
   nohup sh "$run_dir/server.sh" </dev/null >/dev/null 2>&1 &
 fi
-if ! node -e '
+ready=0
+if command -v curl >/dev/null 2>&1; then
+  waited=0
+  while [ "$waited" -lt 180 ]; do
+    if curl -fsS "http://127.0.0.1:$port/health" >/dev/null 2>&1; then ready=1; break; fi
+    sleep 0.5
+    waited=$((waited + 1))
+  done
+elif command -v node >/dev/null 2>&1; then
+  if node -e '
 const url = "http://127.0.0.1:" + process.argv[1] + "/health";
 const deadline = Date.now() + 90000;
 const poll = () => fetch(url).then((r) => {{ if (r.ok) process.exit(0); throw 0; }})
   .catch(() => Date.now() > deadline ? process.exit(1) : setTimeout(poll, 500));
 poll();
-' "$port"; then
+' "$port"; then ready=1; fi
+elif command -v python3 >/dev/null 2>&1; then
+  if python3 -c '
+import sys, time, urllib.request
+url = f"http://127.0.0.1:{{sys.argv[1]}}/health"
+end = time.time() + 90
+while time.time() < end:
+    try:
+        if urllib.request.urlopen(url, timeout=2).status == 200: sys.exit(0)
+    except Exception: pass
+    time.sleep(0.5)
+sys.exit(1)
+' "$port"; then ready=1; fi
+fi
+if [ "$ready" -ne 1 ]; then
   echo "The Saint server did not become ready on the remote host:" >&2
   tail -n 40 "$run_dir/server.log" >&2 2>/dev/null || true
   exit 1
 fi
 in_use() {{
   command -v pgrep >/dev/null 2>&1 || return 0
-  pgrep -f -- "$1/dist/index.mjs" >/dev/null 2>&1
+  pgrep -f -- "$1/dist/index.mjs" >/dev/null 2>&1 || pgrep -f -- "$1/bin/saint-server" >/dev/null 2>&1
 }}
 for other in "$store"/*; do
   [ -e "$other" ] || continue
@@ -1036,6 +1137,7 @@ mod tests {
                 ],
             }),
             scanners_version: Some("0123456789ab".into()),
+            runtime: None,
         }
     }
 
@@ -1085,6 +1187,7 @@ mod tests {
             tree_hash_script: Some("process.exit(0)".into()),
             ws_protocol: None,
             scanners_version: Some("0123456789ab".into()),
+            runtime: None,
         };
         let t = Target {
             remote_root: ".saint-remote",
@@ -1374,6 +1477,7 @@ mod tests {
                 required_capabilities: vec!["orchestration.cursor-safe-streams".into()],
             }),
             scanners_version: None,
+            runtime: None,
         };
         let target = Target {
             remote_root: ".saint-remote",
