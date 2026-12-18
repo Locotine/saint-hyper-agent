@@ -636,6 +636,28 @@ fn format_incompatible_server_message(
 /// different versions sharing one remote account never cut active sessions. When a running
 /// server is incompatible (or unreachable), this desktop starts its own compatible server
 /// inside its per-client isolated home rather than blocking remote host connections.
+fn is_isolated_client_root(remote_root: &str) -> bool {
+    remote_root.contains("/clients/") || remote_root.starts_with("clients/")
+}
+
+fn decide_running_server_for_root(
+    host: &str,
+    running: Option<&scripts::ProbeServer>,
+    my_version: &str,
+    allow_incompatible_upgrade: bool,
+    remote_root: &str,
+) -> RunningServerDecision {
+    if is_isolated_client_root(remote_root) {
+        if let Some(server) = running {
+            let order = scripts::compare_install_versions(&server.version, my_version);
+            if order < 0 {
+                return RunningServerDecision::StartMine;
+            }
+        }
+    }
+    decide_running_server(host, running, my_version, allow_incompatible_upgrade)
+}
+
 fn decide_running_server(
     _host: &str,
     running: Option<&scripts::ProbeServer>,
@@ -1764,11 +1786,12 @@ impl RemoteSshManager {
             )));
         }
 
-        let (remote_port, token) = match decide_running_server(
+        let (remote_port, token) = match decide_running_server_for_root(
             host,
             probe.server.as_ref(),
             &identity.version,
             allow_incompatible_upgrade,
+            &remote_root,
         ) {
             RunningServerDecision::Reuse {
                 port,
@@ -5395,6 +5418,20 @@ mod tests {
         );
         assert_eq!(
             decide_running_server("ac-ubuntu-7", Some(&legacy_older), "1.3.9-222222222222", true),
+            RunningServerDecision::StartMine
+        );
+
+        // Per-client isolated root auto-upgrades an older running server (e.g. 1.6.1 -> 1.6.2)
+        // even when `/ws/negotiate` reports compatible=true, because no other client shares it.
+        let older_compat_rust = probe_server("1.6.1", Some(true), Some(true), None, None);
+        assert_eq!(
+            decide_running_server_for_root(
+                "sf-t3-cl-222-u1",
+                Some(&older_compat_rust),
+                "1.6.2",
+                true,
+                ".saint-remote/clients/nambui-3845fb1b",
+            ),
             RunningServerDecision::StartMine
         );
     }

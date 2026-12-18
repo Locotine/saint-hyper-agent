@@ -126,12 +126,30 @@ fn preamble(t: &Target) -> Result<String, String> {
     let mut lines = vec![
         "set -eu".to_string(),
         // Non-interactive login shells on macOS (`zsh -lc`) skip `~/.zshrc`, where Homebrew,
-        // nvm/fnm/volta/mise, and `/usr/sbin` (`lsof`) often live. Add standard tool locations
-        // before probing `node`, and fall back to any installed supported nvm/fnm Node binary.
-        r#"for _p in /opt/homebrew/bin /opt/homebrew/sbin /usr/local/bin /usr/sbin "$HOME/.local/bin" "$HOME/.volta/bin" "$HOME/.asdf/shims" "$HOME/.local/share/mise/shims" "$HOME/.fnm/current/bin" "$HOME/.bun/bin"; do
+        // nvm/fnm/volta/mise, Claude/Cargo/npm-global/pnpm/Go, and `/usr/sbin` (`lsof`) often live.
+        // Add all standard tool locations and any installed nvm/fnm Node bin dir (even when system
+        // `node` already exists so CLIs installed under nvm remain discoverable).
+        r#"for _p in /opt/homebrew/bin /opt/homebrew/sbin /usr/local/bin /usr/sbin "$HOME/.local/bin" "$HOME/.claude/local" "$HOME/.cargo/bin" "$HOME/.bun/bin" "$HOME/.npm-global/bin" "$HOME/.local/share/pnpm" "$HOME/.volta/bin" "$HOME/.asdf/shims" "$HOME/.local/share/mise/shims" "$HOME/.fnm/current/bin" "$HOME/go/bin" "$HOME/bin"; do
   [ -d "$_p" ] || continue
   case ":$PATH:" in *":$_p:"*) ;; *) PATH="$_p:$PATH" ;; esac
 done
+_nvm_pick=""
+for _nvm in "$HOME/.nvm/versions/node"/*/bin "$HOME/.local/share/fnm/node-versions"/*/installation/bin "$HOME/Library/Application Support/fnm/node-versions"/*/installation/bin; do
+  [ -x "$_nvm/node" ] || continue
+  _nvm_pick="$_nvm"
+done
+if [ -n "$_nvm_pick" ]; then
+  case ":$PATH:" in
+    *":$_nvm_pick:"*) ;;
+    *)
+      if command -v node >/dev/null 2>&1; then
+        PATH="$PATH:$_nvm_pick"
+      else
+        PATH="$_nvm_pick:$PATH"
+      fi
+      ;;
+  esac
+fi
 if ! command -v node >/dev/null 2>&1; then
   for _nvm in "$HOME/.nvm/versions/node"/*/bin "$HOME/.local/share/fnm/node-versions"/*/installation/bin "$HOME/Library/Application Support/fnm/node-versions"/*/installation/bin; do
     [ -x "$_nvm/node" ] || continue
@@ -462,9 +480,10 @@ pub fn is_rust_runtime(t: &Target) -> bool {
 }
 
 pub fn probe_script(t: &Target) -> Result<String, String> {
+    let negotiate_query = ws_negotiate_query(t.identity)?;
     if is_rust_runtime(t) {
         return Ok(format!(
-            r#"{}
+            r#"{preamble}
 {SERVER_ALIVE_FUNCTION}
 {LIFECYCLE_LOCK_FUNCTIONS}
 pick_install_dir
@@ -480,30 +499,112 @@ host_platform="${{os_name}}-${{arch_name}}"
 server=null
 if server_alive && [ -f "$run_dir/server.json" ] && [ -f "$run_dir/token" ]; then
   if command -v python3 >/dev/null 2>&1; then
-    server=$(python3 - "$run_dir/server.json" "$run_dir/token" "$run_dir/server.pid" <<'PY' 2>/dev/null || echo null
-import json, sys, urllib.request
+    server=$(python3 - "$run_dir/server.json" "$run_dir/token" "$run_dir/server.pid" {negotiate_query} 5000 <<'PY' 2>/dev/null || echo null
+import json, os, sys, time, urllib.error, urllib.request
+info_path, token_path, pid_path, neg_q, retry_raw = sys.argv[1:6]
+retry_ms = int(retry_raw) if retry_raw.isdigit() else 0
+def pid_alive():
+    try:
+        pid = int(open(pid_path).read().strip())
+        if pid <= 0:
+            return False
+        os.kill(pid, 0)
+        return True
+    except Exception:
+        return False
 try:
-    info = json.load(open(sys.argv[1]))
-    token = open(sys.argv[2]).read().strip()
-    pid = int(open(sys.argv[3]).read().strip())
-    port = int(info["port"])
-    r = urllib.request.urlopen(f"http://127.0.0.1:{{port}}/health", timeout=3)
-    if r.status == 200:
-        print(json.dumps({{"info": {{"port": port, "version": info.get("version", "")}}, "token": token, "pid": pid, "reachable": True, "compatible": True}}))
-    else:
+    info = json.load(open(info_path))
+    token = open(token_path).read().strip()
+    port = int(info.get("port", 0))
+    ver = str(info.get("version", ""))
+    if not (1 <= port <= 65535 and ver and token):
         print("null")
+        sys.exit(0)
 except Exception:
     print("null")
+    sys.exit(0)
+deadline = time.time() + (retry_ms / 1000.0)
+reachable = False
+compatible = None
+compat_action = None
+compat_msg = None
+while True:
+    try:
+        if neg_q:
+            req = urllib.request.Request(f"http://127.0.0.1:{{port}}/ws/negotiate?{{neg_q}}")
+            try:
+                with urllib.request.urlopen(req, timeout=3) as r:
+                    if r.status == 200:
+                        reachable = True
+                        compatible = True
+                        break
+            except urllib.error.HTTPError as e:
+                if e.code == 426:
+                    reachable = True
+                    compatible = False
+                    try:
+                        body = json.loads(e.read().decode("utf-8", "ignore"))
+                        compat_action = body.get("action")
+                        compat_msg = body.get("message")
+                    except Exception:
+                        pass
+                    break
+                if e.code in (404, 501):
+                    with urllib.request.urlopen(f"http://127.0.0.1:{{port}}/health", timeout=3) as h:
+                        if h.status == 200:
+                            reachable = True
+                            compatible = None
+                            break
+        else:
+            with urllib.request.urlopen(f"http://127.0.0.1:{{port}}/health", timeout=3) as h:
+                if h.status == 200:
+                    reachable = True
+                    compatible = None
+                    break
+    except Exception:
+        pass
+    if time.time() >= deadline or not pid_alive():
+        break
+    time.sleep(0.4)
+print(json.dumps({{
+    "info": {{"port": port, "version": ver}},
+    "token": token,
+    "reachable": reachable,
+    "compatible": compatible,
+    "compatibilityAction": compat_action,
+    "compatibilityMessage": compat_msg,
+}}))
 PY
 )
+  elif command -v node >/dev/null 2>&1; then
+    server=$(node -e {probe_js} "$run_dir/server.json" "$run_dir/token" "$run_dir/server.pid" {negotiate_query} 5000 2>/dev/null || echo null)
+  elif command -v curl >/dev/null 2>&1; then
+    _p=$(sed -n 's/.*"port"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$run_dir/server.json" | head -n 1)
+    _v=$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$run_dir/server.json" | head -n 1)
+    _t=$(tr -d '\r\n' <"$run_dir/token" 2>/dev/null || true)
+    if [ -n "$_p" ] && [ -n "$_v" ] && [ -n "$_t" ]; then
+      _code=$(curl -s -o /dev/null -w '%{{http_code}}' --max-time 3 "http://127.0.0.1:$_p/ws/negotiate?{raw_neg}" 2>/dev/null || echo 000)
+      if [ "$_code" = "200" ]; then
+        server="{{\"info\":{{\"port\":$_p,\"version\":\"$_v\"}},\"token\":\"$_t\",\"reachable\":true,\"compatible\":true}}"
+      elif [ "$_code" = "426" ]; then
+        server="{{\"info\":{{\"port\":$_p,\"version\":\"$_v\"}},\"token\":\"$_t\",\"reachable\":true,\"compatible\":false}}"
+      elif curl -fsS --max-time 3 "http://127.0.0.1:$_p/health" >/dev/null 2>&1; then
+        server="{{\"info\":{{\"port\":$_p,\"version\":\"$_v\"}},\"token\":\"$_t\",\"reachable\":true,\"compatible\":null}}"
+      else
+        server="{{\"info\":{{\"port\":$_p,\"version\":\"$_v\"}},\"token\":\"$_t\",\"reachable\":false,\"compatible\":null}}"
+      fi
+    fi
   fi
+  [ -n "$server" ] || server=null
 fi
 report "{{\"kind\":\"probe\",\"node\":\"rust\",\"tar\":$tar_ok,\"installed\":$installed,\"deps\":true,\"platform\":\"$host_platform\",\"scanners\":true,\"server\":$server}}"
 "#,
-            preamble(t)?,
+            preamble = preamble(t)?,
+            probe_js = quote_shell(PROBE_RUNNING_SERVER_JS),
+            negotiate_query = quote_shell(&negotiate_query),
+            raw_neg = negotiate_query,
         ));
     }
-    let negotiate_query = ws_negotiate_query(t.identity)?;
     Ok(format!(
         r#"{}
 {SERVER_ALIVE_FUNCTION}
@@ -688,10 +789,28 @@ if [ ! -f "$staging/bin/saint-server" ]; then
 fi
 chmod +x "$staging/bin/saint-server"
 : >"$staging/.installed"
+install_lock="$store_root/.install-$version.lock"
+waited=0
+while ! mkdir "$install_lock" 2>/dev/null; do
+  if [ -n "$(find "$install_lock" -maxdepth 0 -mmin +3 2>/dev/null)" ]; then
+    rmdir "$install_lock" 2>/dev/null || true
+    continue
+  fi
+  if [ "$waited" -ge 150 ]; then
+    echo "Timed out waiting for concurrent Rust server install." >&2
+    exit 1
+  fi
+  sleep 0.2
+  waited=$((waited + 1))
+done
+trap 'rmdir "$install_lock" 2>/dev/null || true' EXIT
 target_dir="$store_root/versions/$version"
-rm -rf "$target_dir"
-mv "$staging" "$target_dir"
-rm -rf "$root/staging/$version"
+if [ ! -f "$target_dir/.installed" ] || [ ! -x "$target_dir/bin/saint-server" ]; then
+  rm -rf "$target_dir"
+  mv "$staging" "$target_dir"
+else
+  rm -rf "$staging"
+fi
 rmdir "$root/staging" 2>/dev/null || true
 report '{{"kind":"installed"}}'
 "#,
@@ -832,7 +951,43 @@ mkdir -p "$run_dir" "$root/home"
 chmod 700 "$root" "$run_dir"
 acquire_lifecycle_lock
 if server_alive && [ -f "$run_dir/server.json" ] && [ -f "$run_dir/token" ]; then
-  if command -v node >/dev/null 2>&1; then
+  is_isolated_client=false
+  case "$root" in */clients/*) is_isolated_client=true ;; esac
+  if [ -x "$install_dir/bin/saint-server" ] && [ "$is_isolated_client" = true ]; then
+    # Per-client isolated root: reuse ONLY if the exact target version is healthy;
+    # otherwise fall through to stop the stale per-client server and start the upgraded binary.
+    if command -v python3 >/dev/null 2>&1; then
+      guard_report=$(python3 - "$run_dir/server.json" "$run_dir/token" "$version" {negotiate_query} <<'PY' 2>/dev/null || true
+import json, sys, urllib.request
+try:
+    info = json.load(open(sys.argv[1]))
+    token = open(sys.argv[2]).read().strip()
+    target_ver = sys.argv[3]
+    neg_q = sys.argv[4]
+    port = int(info["port"])
+    ver = str(info.get("version", ""))
+    if token and ver == target_ver:
+        url = f"http://127.0.0.1:{{port}}/ws/negotiate?{{neg_q}}" if neg_q else f"http://127.0.0.1:{{port}}/health"
+        with urllib.request.urlopen(url, timeout=3) as r:
+            if r.status == 200:
+                print(json.dumps({{"kind": "started", "port": port, "token": token, "version": ver, "reused": True}}))
+except Exception:
+    pass
+PY
+)
+    elif command -v curl >/dev/null 2>&1; then
+      _p=$(sed -n 's/.*"port"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$run_dir/server.json" | head -n 1)
+      _v=$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$run_dir/server.json" | head -n 1)
+      _t=$(tr -d '\r\n' <"$run_dir/token" 2>/dev/null || true)
+      if [ -n "$_p" ] && [ "$_v" = "$version" ] && [ -n "$_t" ] && curl -fsS --max-time 3 "http://127.0.0.1:$_p/health" >/dev/null 2>&1; then
+        guard_report="{{\"kind\":\"started\",\"port\":$_p,\"token\":\"$_t\",\"version\":\"$_v\",\"reused\":true}}"
+      else
+        guard_report=""
+      fi
+    else
+      guard_report=""
+    fi
+  elif command -v node >/dev/null 2>&1; then
     existing_server=$(node -e {probe_js} "$run_dir/server.json" "$run_dir/token" "$run_dir/server.pid" {negotiate_query} 5000 2>/dev/null || echo null)
     guard_report=$(node -e {guard_js} "$existing_server" "$version" {allow_replace_str} 2>/dev/null || true)
   elif [ -x "$install_dir/bin/saint-server" ] && command -v python3 >/dev/null 2>&1; then
@@ -847,7 +1002,7 @@ try:
     if token and ver == target_ver:
         r = urllib.request.urlopen(f"http://127.0.0.1:{{port}}/health", timeout=3)
         if r.status == 200:
-            print(json.dumps({{"kind": "started", "port": port, "token": token, "version": ver}}))
+            print(json.dumps({{"kind": "started", "port": port, "token": token, "version": ver, "reused": True}}))
 except Exception:
     pass
 PY

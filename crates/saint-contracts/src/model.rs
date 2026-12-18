@@ -10,12 +10,31 @@ pub enum ProviderKind {
     ClaudeAgent,
     Cursor,
     Devin,
+    #[serde(alias = "gemini")]
     Antigravity,
     Grok,
     Droid,
+    #[serde(alias = "kilo")]
     Opencode,
     Pi,
     Omp,
+}
+
+impl ProviderKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ProviderKind::Codex => "codex",
+            ProviderKind::ClaudeAgent => "claudeAgent",
+            ProviderKind::Cursor => "cursor",
+            ProviderKind::Devin => "devin",
+            ProviderKind::Antigravity => "antigravity",
+            ProviderKind::Grok => "grok",
+            ProviderKind::Droid => "droid",
+            ProviderKind::Opencode => "opencode",
+            ProviderKind::Pi => "pi",
+            ProviderKind::Omp => "omp",
+        }
+    }
 }
 
 /// Mirrors `RuntimeMode` in `packages/contracts/src/orchestration.ts`.

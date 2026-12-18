@@ -75,14 +75,29 @@ pub fn resolve_contained_path(root: &Path, relative: &str) -> Result<PathBuf, &'
 }
 
 pub fn attach_dev_cors_headers(resp: &mut Response, req_headers: &HeaderMap) {
+    attach_cors_headers_with_public(resp, req_headers, None);
+}
+
+pub fn attach_cors_headers_with_public(
+    resp: &mut Response,
+    req_headers: &HeaderMap,
+    public_url: Option<&str>,
+) {
     let Some(origin) = req_headers.get(ORIGIN).and_then(|v| v.to_str().ok()) else {
         return;
     };
     let trimmed = origin.trim().trim_end_matches('/');
     let dev_origin = std::env::var("VITE_DEV_SERVER_URL").ok();
+    let env_public = std::env::var("SAINT_PUBLIC_URL").ok();
+    let pub_origin = public_url.or(env_public.as_deref()).and_then(|u| {
+        reqwest::Url::parse(u.trim())
+            .ok()
+            .map(|parsed| parsed.origin().ascii_serialization())
+    });
     let allowed = dev_origin
         .as_deref()
         .is_some_and(|d| d.trim_end_matches('/') == trimmed)
+        || pub_origin.as_deref().is_some_and(|p| p == trimmed)
         || matches!(
             trimmed,
             "http://tauri.localhost"
@@ -106,7 +121,7 @@ pub fn attach_dev_cors_headers(resp: &mut Response, req_headers: &HeaderMap) {
                 .insert(ACCESS_CONTROL_ALLOW_CREDENTIALS, HeaderValue::from_static("true"));
             resp.headers_mut().insert(
                 ACCESS_CONTROL_ALLOW_HEADERS,
-                HeaderValue::from_static("content-type, authorization"),
+                HeaderValue::from_static("content-type, authorization, x-saint-client-id"),
             );
             resp.headers_mut().insert(
                 ACCESS_CONTROL_ALLOW_METHODS,
@@ -127,23 +142,20 @@ pub async fn options_cors_preflight(headers: HeaderMap) -> Response {
 pub async fn get_ws_negotiate(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    Query(params): Query<HashMap<String, String>>,
+    uri: axum::http::Uri,
 ) -> Response {
-    let epoch = params
-        .get("x-saint-protocol-epoch")
-        .and_then(|v| v.parse::<i64>().ok());
-    let min_rev = params
-        .get("x-saint-protocol-min-revision")
-        .and_then(|v| v.parse::<i64>().ok());
-    let max_rev = params
-        .get("x-saint-protocol-max-revision")
-        .and_then(|v| v.parse::<i64>().ok());
+    let pairs = crate::rpc_ws::parse_query_pairs(uri.query());
+    let first = |k: &str| pairs.iter().find(|(pk, _)| pk == k).map(|(_, v)| v.as_str());
+    let epoch = first("x-saint-protocol-epoch").and_then(|v| v.parse::<i64>().ok());
+    let min_rev = first("x-saint-protocol-min-revision").and_then(|v| v.parse::<i64>().ok());
+    let max_rev = first("x-saint-protocol-max-revision").and_then(|v| v.parse::<i64>().ok());
 
     if let (Some(e), Some(lo), Some(hi)) = (epoch, min_rev, max_rev) {
         if e != WS_PROTOCOL_EPOCH || hi < WS_PROTOCOL_MIN_REVISION || lo > WS_PROTOCOL_MAX_REVISION {
-            return (
+            let mut resp = (
                 StatusCode::UPGRADE_REQUIRED,
                 Json(json!({
+                    "_tag": "WsCompatibilityError",
                     "code": "WS_PROTOCOL_INCOMPATIBLE",
                     "message": "Client and server WebSocket protocol versions are incompatible.",
                     "action": if e > WS_PROTOCOL_EPOCH || lo > WS_PROTOCOL_MAX_REVISION { "update-server" } else { "update-client" },
@@ -155,7 +167,36 @@ pub async fn get_ws_negotiate(
                 })),
             )
                 .into_response();
+            attach_cors_headers_with_public(&mut resp, &headers, state.config.public_url.as_deref());
+            return resp;
         }
+    }
+
+    let missing_caps: Vec<String> = pairs
+        .iter()
+        .filter(|(k, _)| k == "x-saint-required-capability")
+        .map(|(_, v)| v.trim().to_string())
+        .filter(|v| !v.is_empty() && !WS_SERVER_CAPABILITIES.contains(&v.as_str()))
+        .collect();
+    if !missing_caps.is_empty() {
+        let mut resp = (
+            StatusCode::UPGRADE_REQUIRED,
+            Json(json!({
+                "_tag": "WsCompatibilityError",
+                "code": "WS_CAPABILITY_MISSING",
+                "message": format!("Server is missing required capabilities: {}", missing_caps.join(", ")),
+                "action": "update-server",
+                "retryable": false,
+                "missingCapabilities": missing_caps,
+                "serverBuild": state.config.server_build,
+                "protocolEpoch": WS_PROTOCOL_EPOCH,
+                "minRevision": WS_PROTOCOL_MIN_REVISION,
+                "maxRevision": WS_PROTOCOL_MAX_REVISION,
+            })),
+        )
+            .into_response();
+        attach_cors_headers_with_public(&mut resp, &headers, state.config.public_url.as_deref());
+        return resp;
     }
 
     let mut resp = Json(json!({
@@ -166,7 +207,7 @@ pub async fn get_ws_negotiate(
         "capabilities": WS_SERVER_CAPABILITIES,
     }))
     .into_response();
-    attach_dev_cors_headers(&mut resp, &headers);
+    attach_cors_headers_with_public(&mut resp, &headers, state.config.public_url.as_deref());
     resp
 }
 
@@ -681,6 +722,378 @@ pub async fn get_remote_ssh_state(headers: HeaderMap) -> Response {
 /// Standalone non-relay session probe response.
 pub async fn get_lan_relay_session(headers: HeaderMap) -> Response {
     let mut resp = (StatusCode::OK, Json(json!({ "authenticated": false }))).into_response();
+    attach_dev_cors_headers(&mut resp, &headers);
+    resp
+}
+
+pub async fn get_html_preview(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    axum::extract::Path(rel): axum::extract::Path<String>,
+) -> Response {
+    let trimmed = rel.trim_start_matches('/');
+    let (grant_id, sub_path) = match trimmed.split_once('/') {
+        Some((g, rest)) => (g, rest),
+        None => (trimmed, ""),
+    };
+    let grant_entry = state
+        .html_preview_grants
+        .lock()
+        .ok()
+        .and_then(|g| g.get(grant_id).cloned());
+    let Some((root_dir, default_file)) = grant_entry else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "HTML preview grant not found or expired." })),
+        )
+            .into_response();
+    };
+    let rel_target = if sub_path.is_empty() {
+        default_file.as_str()
+    } else {
+        sub_path
+    };
+    let target = match resolve_contained_path(&root_dir, rel_target) {
+        Ok(p) => p,
+        Err(msg) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))).into_response(),
+    };
+    match tokio::fs::read(&target).await {
+        Ok(bytes) => {
+            let mime = mime_guess::from_path(&target).first_or_octet_stream();
+            let mut resp = Response::new(Body::from(bytes));
+            *resp.status_mut() = StatusCode::OK;
+            if let Ok(hv) = HeaderValue::from_str(mime.as_ref()) {
+                resp.headers_mut().insert(CONTENT_TYPE, hv);
+            }
+            resp.headers_mut().insert(
+                axum::http::header::CONTENT_SECURITY_POLICY,
+                HeaderValue::from_static("sandbox allow-scripts allow-same-origin"),
+            );
+            attach_dev_cors_headers(&mut resp, &headers);
+            resp
+        }
+        Err(_) => (StatusCode::NOT_FOUND, Json(json!({ "error": "Preview file not found." }))).into_response(),
+    }
+}
+
+pub async fn get_project_favicon(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    if state.config.requires_auth() && auth::authenticate_headers(&state, &headers).is_none() {
+        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "Authentication required." }))).into_response();
+    }
+    let Some(cwd) = params.get("cwd").map(|s| s.trim()).filter(|s| !s.is_empty()) else {
+        return StatusCode::NO_CONTENT.into_response();
+    };
+    let root = Path::new(cwd);
+    let candidates = [
+        "favicon.svg",
+        "favicon.ico",
+        "favicon.png",
+        "public/favicon.svg",
+        "public/favicon.ico",
+        "public/favicon.png",
+        "apps/web/public/favicon.svg",
+        "apps/web/public/favicon.ico",
+        "apps/web/public/favicon.png",
+        "app/favicon.ico",
+        "app/icon.svg",
+        "app/icon.png",
+        "src/app/favicon.ico",
+        "src/app/icon.svg",
+        "static/favicon.png",
+        "static/favicon.ico",
+    ];
+    for rel in candidates {
+        if let Ok(path) = resolve_contained_path(root, rel) {
+            if let Ok(bytes) = tokio::fs::read(&path).await {
+                let mime = mime_guess::from_path(&path).first_or_octet_stream();
+                let mut resp = Response::new(Body::from(bytes));
+                *resp.status_mut() = StatusCode::OK;
+                if let Ok(hv) = HeaderValue::from_str(mime.as_ref()) {
+                    resp.headers_mut().insert(CONTENT_TYPE, hv);
+                }
+                resp.headers_mut()
+                    .insert(CACHE_CONTROL, HeaderValue::from_static("public, max-age=300"));
+                attach_dev_cors_headers(&mut resp, &headers);
+                return resp;
+            }
+        }
+    }
+    let mut resp = StatusCode::NO_CONTENT.into_response();
+    attach_dev_cors_headers(&mut resp, &headers);
+    resp
+}
+
+pub async fn get_site_favicon(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    if state.config.requires_auth() && auth::authenticate_headers(&state, &headers).is_none() {
+        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "Authentication required." }))).into_response();
+    }
+    let Some(raw_url) = params
+        .get("url")
+        .or_else(|| params.get("origin"))
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    else {
+        return StatusCode::NO_CONTENT.into_response();
+    };
+    let Ok(parsed) = reqwest::Url::parse(raw_url) else {
+        return StatusCode::NO_CONTENT.into_response();
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return StatusCode::NO_CONTENT.into_response();
+    }
+    let Some(host) = parsed.host_str() else {
+        return StatusCode::NO_CONTENT.into_response();
+    };
+    // SSRF guard: never fetch loopback or private link-local hosts via site-favicon proxy.
+    if crate::config::is_loopback_host(host)
+        || host.starts_with("10.")
+        || host.starts_with("192.168.")
+        || host.starts_with("169.254.")
+        || host.ends_with(".local")
+        || host.ends_with(".internal")
+    {
+        return StatusCode::NO_CONTENT.into_response();
+    }
+    let favicon_url = format!("{}/favicon.ico", parsed.origin().ascii_serialization());
+    let Ok(fetched) = state
+        .http_client
+        .get(&favicon_url)
+        .timeout(std::time::Duration::from_secs(3))
+        .send()
+        .await
+    else {
+        return StatusCode::NO_CONTENT.into_response();
+    };
+    if !fetched.status().is_success() {
+        return StatusCode::NO_CONTENT.into_response();
+    }
+    let content_type = fetched
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("image/x-icon")
+        .to_string();
+    let Ok(bytes) = fetched.bytes().await else {
+        return StatusCode::NO_CONTENT.into_response();
+    };
+    if bytes.is_empty() || bytes.len() > 512 * 1024 {
+        return StatusCode::NO_CONTENT.into_response();
+    }
+    let mut resp = Response::new(Body::from(bytes));
+    *resp.status_mut() = StatusCode::OK;
+    if let Ok(hv) = HeaderValue::from_str(&content_type) {
+        resp.headers_mut().insert(CONTENT_TYPE, hv);
+    }
+    resp.headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("public, max-age=3600"));
+    attach_dev_cors_headers(&mut resp, &headers);
+    resp
+}
+
+pub async fn post_library_upload(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+    body: axum::body::Bytes,
+) -> Response {
+    if state.config.requires_auth() && auth::authenticate_headers(&state, &headers).is_none() {
+        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "Authentication required." }))).into_response();
+    }
+    let Some(project_id) = params.get("projectId").map(|s| s.trim()).filter(|s| !s.is_empty()) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "Missing projectId query parameter." }))).into_response();
+    };
+    let name = params
+        .get("name")
+        .or_else(|| params.get("relativePath"))
+        .map(String::as_str)
+        .unwrap_or("upload.bin");
+    let sub_dir = params.get("dir").map(String::as_str).unwrap_or("");
+    let relative = if sub_dir.is_empty() {
+        name.to_string()
+    } else {
+        format!("{}/{}", sub_dir.trim_matches('/'), name.trim_start_matches('/'))
+    };
+    let lib_root = match crate::project_agent_library::resolve_library_root(
+        &state.config.state_dir,
+        project_id,
+        None,
+    ) {
+        Ok(root) => root,
+        Err(err) => {
+            return (StatusCode::BAD_REQUEST, Json(json!({ "error": err.message }))).into_response();
+        }
+    };
+    let _ = std::fs::create_dir_all(&lib_root);
+    let target = match resolve_contained_path(&lib_root, &relative) {
+        Ok(p) => p,
+        Err(msg) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))).into_response(),
+    };
+    if let Some(parent) = target.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Err(err) = tokio::fs::write(&target, &body).await {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("Failed to save library file: {err}") })),
+        )
+            .into_response();
+    }
+    let mut resp = (
+        StatusCode::CREATED,
+        Json(json!({
+            "relativePath": relative,
+            "sizeBytes": body.len(),
+        })),
+    )
+        .into_response();
+    attach_dev_cors_headers(&mut resp, &headers);
+    resp
+}
+
+pub async fn get_thread_export(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    if state.config.requires_auth() && auth::authenticate_headers(&state, &headers).is_none() {
+        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "Authentication required." }))).into_response();
+    }
+    let Some(thread_id) = params.get("threadId").map(|s| s.trim()).filter(|s| !s.is_empty()) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "Missing threadId query parameter." }))).into_response();
+    };
+    let format = params.get("format").map(String::as_str).unwrap_or("markdown");
+    let thread_opt = state
+        .db
+        .as_ref()
+        .and_then(|db| db.lock().ok()?.get_thread_json(thread_id).ok().flatten());
+    let Some(thread) = thread_opt else {
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": "Thread not found." }))).into_response();
+    };
+    if format == "json" {
+        let mut resp = Json(thread).into_response();
+        attach_dev_cors_headers(&mut resp, &headers);
+        return resp;
+    }
+    let title = thread["title"].as_str().unwrap_or("Thread");
+    let mut md = format!("# {title}\n\n");
+    if let Some(msgs) = thread["messages"].as_array() {
+        for msg in msgs {
+            let role = msg["role"].as_str().unwrap_or("user");
+            let text = msg["text"].as_str().unwrap_or("");
+            md.push_str(&format!("## {}\n\n{}\n\n", role.to_uppercase(), text));
+        }
+    }
+    let mut resp = Response::new(Body::from(md));
+    *resp.status_mut() = StatusCode::OK;
+    resp.headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static("text/markdown; charset=utf-8"));
+    resp.headers_mut().insert(
+        CONTENT_DISPOSITION,
+        HeaderValue::from_static("attachment; filename=\"thread-export.md\""),
+    );
+    attach_dev_cors_headers(&mut resp, &headers);
+    resp
+}
+
+pub async fn get_editor_icon(
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let editor = params.get("editor").map(String::as_str).unwrap_or("code");
+    let label = editor
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(2)
+        .collect::<String>()
+        .to_uppercase();
+    let badge = if label.is_empty() { "ED".to_string() } else { label };
+    let svg = format!(
+        "<svg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24'><rect width='24' height='24' rx='5' fill='#1f2937'/><text x='12' y='16' text-anchor='middle' font-family='sans-serif' font-size='10' font-weight='700' fill='#f9fafb'>{badge}</text></svg>"
+    );
+    let mut resp = Response::new(Body::from(svg));
+    *resp.status_mut() = StatusCode::OK;
+    resp.headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static("image/svg+xml"));
+    resp.headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("public, max-age=86400"));
+    attach_dev_cors_headers(&mut resp, &headers);
+    resp
+}
+
+pub async fn post_voice_transcribe(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if state.config.requires_auth() && auth::authenticate_headers(&state, &headers).is_none() {
+        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "Authentication required." }))).into_response();
+    }
+    let Some(whisper_bin) = saint_providers::generic_cli::resolve_binary_path("whisper") else {
+        let mut resp = (
+            StatusCode::NOT_IMPLEMENTED,
+            Json(json!({ "error": "Local voice transcription requires `whisper` CLI on PATH." })),
+        )
+            .into_response();
+        attach_dev_cors_headers(&mut resp, &headers);
+        return resp;
+    };
+    let tmp_dir = std::env::temp_dir().join(format!("saint-voice-{}", uuid::Uuid::new_v4()));
+    let _ = tokio::fs::create_dir_all(&tmp_dir).await;
+    let audio_path = tmp_dir.join("input.wav");
+    if tokio::fs::write(&audio_path, &body).await.is_err() {
+        let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "Failed to stage audio." }))).into_response();
+    }
+    let out = tokio::process::Command::new(whisper_bin)
+        .arg(&audio_path)
+        .args(["--output_format", "txt", "--output_dir"])
+        .arg(&tmp_dir)
+        .output()
+        .await;
+    let text = tokio::fs::read_to_string(tmp_dir.join("input.txt"))
+        .await
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
+    match (out, text) {
+        (Ok(o), Some(txt)) if o.status.success() => {
+            let mut resp = Json(json!({ "text": txt })).into_response();
+            attach_dev_cors_headers(&mut resp, &headers);
+            resp
+        }
+        _ => {
+            let mut resp = (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({ "error": "Voice transcription failed." })),
+            )
+                .into_response();
+            attach_dev_cors_headers(&mut resp, &headers);
+            resp
+        }
+    }
+}
+
+pub async fn post_computer_emergency_stop(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response {
+    if state.config.requires_auth() && auth::authenticate_headers(&state, &headers).is_none() {
+        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "Authentication required." }))).into_response();
+    }
+    let _ = state.events.computer.send(json!({
+        "type": "emergencyStop",
+        "stoppedAt": chrono::Utc::now().to_rfc3339(),
+    }));
+    let mut resp = Json(json!({ "stopped": true })).into_response();
     attach_dev_cors_headers(&mut resp, &headers);
     resp
 }

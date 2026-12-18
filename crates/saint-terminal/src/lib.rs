@@ -1,11 +1,18 @@
 //! Native cross-platform PTY terminal manager backed by `portable-pty`.
 //!
-//! Replaces the TypeScript/node-pty `TerminalManager` in `apps/server`.
+//! Replaces the TypeScript/node-pty `TerminalManager` in `apps/server`, with:
+//! - Login-shell spawning (`zsh -l -o nopromptsp`, `bash -l`, fallback chain)
+//! - Sanitized child environments (strips leaked server/host env vars)
+//! - Live GitLab loopback shim shell hooks (`_saint_sync_gitlab_env`)
+//! - UTF-8 boundary-safe streaming decode across PTY read boundaries
+//! - Non-blocking teardown outside locks and reliable `child.wait()` exit status
+//! - `onlyIfIdle` subprocess checks, `restarted` and `activity` events, and
+//!   per-session backpressure with watchdog recovery.
 
 use std::{
     collections::HashMap,
     io::{Read, Write},
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, Condvar, Mutex},
     time::Duration,
 };
@@ -17,7 +24,7 @@ use thiserror::Error;
 use tokio::sync::broadcast;
 
 const MAX_HISTORY_BYTES: usize = 256 * 1024;
-const EVENT_CHANNEL_CAPACITY: usize = 512;
+const EVENT_CHANNEL_CAPACITY: usize = 4096;
 /// Backpressure thresholds matching the legacy TypeScript `TerminalManager`:
 /// pause PTY reads once unacknowledged bytes exceed high watermark, resume
 /// once `ack_output` drains below low watermark (with a watchdog so a silent
@@ -30,6 +37,8 @@ const OUTPUT_ACK_RESUME_TIMEOUT: Duration = Duration::from_secs(5);
 pub enum TerminalError {
     #[error("terminal not found: {0}")]
     NotFound(String),
+    #[error("terminal is busy running a foreground process: {0}")]
+    Busy(String),
     #[error("pty error: {0}")]
     Pty(String),
     #[error("io error: {0}")]
@@ -52,6 +61,8 @@ pub struct TerminalOpenOptions {
     pub env: Option<HashMap<String, String>>,
     #[serde(default)]
     pub initial_command: Option<String>,
+    #[serde(default = "default_stream_output")]
+    pub stream_output: bool,
 }
 
 fn default_cols() -> u16 {
@@ -59,6 +70,9 @@ fn default_cols() -> u16 {
 }
 fn default_rows() -> u16 {
     32
+}
+fn default_stream_output() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -70,6 +84,8 @@ pub struct TerminalSessionSnapshot {
     pub status: String,
     pub pid: Option<u32>,
     pub history: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replay_preamble: Option<String>,
     pub exit_code: Option<i32>,
     pub exit_signal: Option<i32>,
     pub updated_at: String,
@@ -84,6 +100,16 @@ pub struct TerminalSessionSnapshot {
 pub enum TerminalEvent {
     #[serde(rename = "started")]
     Started {
+        #[serde(rename = "threadId")]
+        thread_id: String,
+        #[serde(rename = "terminalId")]
+        terminal_id: String,
+        #[serde(rename = "createdAt")]
+        created_at: String,
+        snapshot: TerminalSessionSnapshot,
+    },
+    #[serde(rename = "restarted")]
+    Restarted {
         #[serde(rename = "threadId")]
         thread_id: String,
         #[serde(rename = "terminalId")]
@@ -126,6 +152,21 @@ pub enum TerminalEvent {
         #[serde(rename = "createdAt")]
         created_at: String,
     },
+    #[serde(rename = "activity")]
+    Activity {
+        #[serde(rename = "threadId")]
+        thread_id: String,
+        #[serde(rename = "terminalId")]
+        terminal_id: String,
+        #[serde(rename = "createdAt")]
+        created_at: String,
+        #[serde(rename = "hasRunningSubprocess")]
+        has_running_subprocess: bool,
+        #[serde(rename = "cliKind")]
+        cli_kind: Option<String>,
+        #[serde(rename = "agentState")]
+        agent_state: Option<String>,
+    },
     #[serde(rename = "error")]
     Error {
         #[serde(rename = "threadId")]
@@ -159,15 +200,13 @@ impl OutputFlowControl {
         }
     }
 
-    /// Blocks the PTY reader thread while backpressure is active, with a
-    /// watchdog timeout so a disconnected or non-acking client cannot deadlock.
     fn wait_until_readable(&self) -> bool {
-        let mut guard = self.state.lock().unwrap();
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         while guard.paused && !guard.closed {
             let (next, timeout) = self
                 .wake
                 .wait_timeout(guard, OUTPUT_ACK_RESUME_TIMEOUT)
-                .unwrap();
+                .unwrap_or_else(|e| e.into_inner());
             guard = next;
             if timeout.timed_out() && guard.paused {
                 guard.paused = false;
@@ -179,7 +218,7 @@ impl OutputFlowControl {
     }
 
     fn note_emitted(&self, bytes: usize) {
-        let mut guard = self.state.lock().unwrap();
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         guard.unacked_bytes = guard.unacked_bytes.saturating_add(bytes);
         if guard.ack_observed && guard.unacked_bytes >= OUTPUT_ACK_HIGH_WATERMARK {
             guard.paused = true;
@@ -187,7 +226,7 @@ impl OutputFlowControl {
     }
 
     fn ack(&self, bytes: usize) {
-        let mut guard = self.state.lock().unwrap();
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         guard.ack_observed = true;
         guard.unacked_bytes = guard.unacked_bytes.saturating_sub(bytes);
         if guard.unacked_bytes <= OUTPUT_ACK_LOW_WATERMARK && guard.paused {
@@ -197,7 +236,7 @@ impl OutputFlowControl {
     }
 
     fn close(&self) {
-        let mut guard = self.state.lock().unwrap();
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         guard.closed = true;
         guard.paused = false;
         self.wake.notify_all();
@@ -205,8 +244,25 @@ impl OutputFlowControl {
 
     #[cfg(test)]
     fn snapshot(&self) -> (bool, usize, bool) {
-        let guard = self.state.lock().unwrap();
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         (guard.ack_observed, guard.unacked_bytes, guard.paused)
+    }
+}
+
+struct SessionTeardown {
+    child: Option<Box<dyn Child + Send + Sync>>,
+    temp_dirs: Vec<PathBuf>,
+}
+
+impl SessionTeardown {
+    fn execute(mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        for dir in self.temp_dirs.drain(..) {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }
 
@@ -214,21 +270,23 @@ struct SessionState {
     snapshot: TerminalSessionSnapshot,
     shell: Option<String>,
     env: Option<HashMap<String, String>>,
+    stream_output: bool,
     writer: Option<Box<dyn Write + Send>>,
     master: Option<Box<dyn MasterPty + Send>>,
     child: Option<Box<dyn Child + Send + Sync>>,
+    temp_dirs: Vec<PathBuf>,
     flow: Arc<OutputFlowControl>,
 }
 
 impl SessionState {
-    fn kill_process(&mut self) {
+    fn detach_for_teardown(&mut self) -> SessionTeardown {
         self.flow.close();
         self.writer = None;
-        if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
         self.master = None;
+        SessionTeardown {
+            child: self.child.take(),
+            temp_dirs: std::mem::take(&mut self.temp_dirs),
+        }
     }
 }
 
@@ -262,32 +320,63 @@ impl TerminalManager {
     }
 
     pub fn open(&self, opts: TerminalOpenOptions) -> Result<TerminalSessionSnapshot, TerminalError> {
+        self.open_internal(opts, false)
+    }
+
+    fn open_internal(
+        &self,
+        opts: TerminalOpenOptions,
+        is_restart: bool,
+    ) -> Result<TerminalSessionSnapshot, TerminalError> {
         let key = Self::key(&opts.thread_id, &opts.terminal_id);
-        {
-            let guard = self.sessions.lock().unwrap();
-            if let Some(existing) = guard.get(&key) {
-                let mut st = existing.lock().unwrap();
+        if !is_restart {
+            let existing = self
+                .sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&key)
+                .cloned();
+            if let Some(existing) = existing {
+                let mut st = existing.lock().unwrap_or_else(|e| e.into_inner());
                 if st.snapshot.status == "running" {
-                    if opts.cols > 0 && opts.rows > 0 && (st.snapshot.cols != opts.cols || st.snapshot.rows != opts.rows) {
+                    if opts.cols > 0
+                        && opts.rows > 0
+                        && (st.snapshot.cols != opts.cols || st.snapshot.rows != opts.rows)
+                    {
                         if let Some(master) = &st.master {
+                            let clamped_cols = opts.cols.clamp(20, 2000);
+                            let clamped_rows = opts.rows.clamp(5, 1000);
                             let _ = master.resize(PtySize {
-                                rows: opts.rows.max(4),
-                                cols: opts.cols.max(20),
+                                rows: clamped_rows,
+                                cols: clamped_cols,
                                 pixel_width: 0,
                                 pixel_height: 0,
                             });
-                            st.snapshot.cols = opts.cols;
-                            st.snapshot.rows = opts.rows;
+                            st.snapshot.cols = clamped_cols;
+                            st.snapshot.rows = clamped_rows;
                         }
                     }
+                    st.snapshot.has_running_subprocesses = st
+                        .snapshot
+                        .pid
+                        .map(pid_has_running_children)
+                        .unwrap_or(false);
                     return Ok(st.snapshot.clone());
                 }
             }
         }
 
+        let cwd_path = Path::new(&opts.cwd);
+        if !cwd_path.is_dir() {
+            return Err(TerminalError::Pty(format!(
+                "Working directory does not exist: {}",
+                opts.cwd
+            )));
+        }
+
         let pty_system = native_pty_system();
-        let cols = opts.cols.max(20);
-        let rows = opts.rows.max(4);
+        let cols = opts.cols.clamp(20, 2000);
+        let rows = opts.rows.clamp(5, 1000);
         let pair = pty_system
             .openpty(PtySize {
                 rows,
@@ -300,18 +389,30 @@ impl TerminalManager {
         let shell_program = opts
             .shell
             .clone()
-            .filter(|s| !s.trim().is_empty())
+            .filter(|s| !s.trim().is_empty() && Path::new(s).exists())
             .unwrap_or_else(default_shell);
+
         let mut cmd = CommandBuilder::new(&shell_program);
-        if Path::new(&opts.cwd).is_dir() {
-            cmd.cwd(&opts.cwd);
-        }
-        cmd.env("TERM", "xterm-256color");
-        cmd.env("COLORTERM", "truecolor");
+        cmd.cwd(&opts.cwd);
+
+        // Build clean, sanitized environment so Saint's server-internal env vars never
+        // pollute user shells.
+        cmd.env_clear();
+        let mut merged_env = sanitized_base_env();
+        merged_env.insert("TERM".to_string(), "xterm-256color".to_string());
+        merged_env.insert("COLORTERM".to_string(), "truecolor".to_string());
+        merged_env.insert("TERM_PROGRAM".to_string(), "saint".to_string());
         if let Some(extra_env) = &opts.env {
             for (k, v) in extra_env {
-                cmd.env(k, v);
+                merged_env.insert(k.clone(), v.clone());
             }
+        }
+
+        let mut temp_dirs: Vec<PathBuf> = Vec::new();
+        configure_shell_args_and_hooks(&shell_program, &mut cmd, &mut merged_env, &mut temp_dirs);
+
+        for (k, v) in &merged_env {
+            cmd.env(k, v);
         }
 
         let child = pair
@@ -338,7 +439,7 @@ impl TerminalManager {
             }
         }
 
-        let now = Utc::now().to_rfc3339();
+        let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         let snapshot = TerminalSessionSnapshot {
             thread_id: opts.thread_id.clone(),
             terminal_id: opts.terminal_id.clone(),
@@ -346,6 +447,7 @@ impl TerminalManager {
             status: "running".to_string(),
             pid,
             history: String::new(),
+            replay_preamble: None,
             exit_code: None,
             exit_signal: None,
             updated_at: now.clone(),
@@ -356,29 +458,46 @@ impl TerminalManager {
         };
 
         let flow = Arc::new(OutputFlowControl::new());
+        let stream_output = opts.stream_output;
         let session = Arc::new(Mutex::new(SessionState {
             snapshot: snapshot.clone(),
             shell: opts.shell,
             env: opts.env,
+            stream_output,
             writer: Some(writer),
             master: Some(pair.master),
             child: Some(child),
+            temp_dirs,
             flow: flow.clone(),
         }));
 
-        {
-            let mut guard = self.sessions.lock().unwrap();
-            if let Some(prev) = guard.insert(key, session.clone()) {
-                prev.lock().unwrap().kill_process();
-            }
+        let replaced_teardown = {
+            let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            guard.insert(key, session.clone()).map(|prev| {
+                prev.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .detach_for_teardown()
+            })
+        };
+        if let Some(td) = replaced_teardown {
+            std::thread::spawn(move || td.execute());
         }
 
-        let _ = self.events.send(TerminalEvent::Started {
-            thread_id: opts.thread_id.clone(),
-            terminal_id: opts.terminal_id.clone(),
-            created_at: now,
-            snapshot: snapshot.clone(),
-        });
+        if is_restart {
+            let _ = self.events.send(TerminalEvent::Restarted {
+                thread_id: opts.thread_id.clone(),
+                terminal_id: opts.terminal_id.clone(),
+                created_at: now,
+                snapshot: snapshot.clone(),
+            });
+        } else {
+            let _ = self.events.send(TerminalEvent::Started {
+                thread_id: opts.thread_id.clone(),
+                terminal_id: opts.terminal_id.clone(),
+                created_at: now,
+                snapshot: snapshot.clone(),
+            });
+        }
 
         let events_tx = self.events.clone();
         let thread_id = opts.thread_id;
@@ -386,18 +505,43 @@ impl TerminalManager {
         let reader_session = Arc::downgrade(&session);
         let (chunk_tx, chunk_rx) = std::sync::mpsc::channel::<String>();
         let reader_flow = flow.clone();
+
+        // PTY reader thread with UTF-8 boundary carry buffer so multi-byte sequences never split.
         std::thread::spawn(move || {
             let mut buf = [0u8; 16_384];
+            let mut carry: Vec<u8> = Vec::with_capacity(8);
             loop {
                 if !reader_flow.wait_until_readable() {
                     break;
                 }
                 match reader.read(&mut buf) {
-                    Ok(0) | Err(_) => break,
+                    Ok(0) | Err(_) => {
+                        if !carry.is_empty() {
+                            let tail = String::from_utf8_lossy(&carry).into_owned();
+                            let _ = chunk_tx.send(tail);
+                        }
+                        break;
+                    }
                     Ok(n) => {
-                        let chunk = String::from_utf8_lossy(&buf[..n]).into_owned();
-                        if chunk_tx.send(chunk).is_err() {
-                            break;
+                        carry.extend_from_slice(&buf[..n]);
+                        let valid_len = match std::str::from_utf8(&carry) {
+                            Ok(_) => carry.len(),
+                            Err(err) => {
+                                let valid = err.valid_up_to();
+                                if err.error_len().is_some() {
+                                    // Invalid byte sequence (not merely truncated at end): flush lossy.
+                                    carry.len()
+                                } else {
+                                    valid
+                                }
+                            }
+                        };
+                        if valid_len > 0 {
+                            let chunk = String::from_utf8_lossy(&carry[..valid_len]).into_owned();
+                            carry.drain(..valid_len);
+                            if chunk_tx.send(chunk).is_err() {
+                                break;
+                            }
                         }
                     }
                 }
@@ -422,9 +566,9 @@ impl TerminalManager {
                 };
                 let chunk = std::mem::take(pending);
                 let byte_length = chunk.len();
-                let now = Utc::now().to_rfc3339();
-                {
-                    let mut st = strong.lock().unwrap();
+                let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+                let should_stream = {
+                    let mut st = strong.lock().unwrap_or_else(|e| e.into_inner());
                     st.snapshot.output_seq += 1;
                     st.snapshot.history.push_str(&chunk);
                     if st.snapshot.history.len() > MAX_HISTORY_BYTES {
@@ -438,15 +582,18 @@ impl TerminalManager {
                         st.snapshot.history.drain(..idx);
                     }
                     st.snapshot.updated_at = now.clone();
+                    st.stream_output
+                };
+                if should_stream {
+                    flow.note_emitted(byte_length);
+                    let _ = events_tx.send(TerminalEvent::Output {
+                        thread_id: thread_id.to_string(),
+                        terminal_id: terminal_id.to_string(),
+                        created_at: now,
+                        data: chunk,
+                        byte_length: Some(byte_length),
+                    });
                 }
-                flow.note_emitted(byte_length);
-                let _ = events_tx.send(TerminalEvent::Output {
-                    thread_id: thread_id.to_string(),
-                    terminal_id: terminal_id.to_string(),
-                    created_at: now,
-                    data: chunk,
-                    byte_length: Some(byte_length),
-                });
                 true
             };
             loop {
@@ -455,7 +602,7 @@ impl TerminalManager {
                         .recv()
                         .map_err(|_| std::sync::mpsc::RecvTimeoutError::Disconnected)
                 } else {
-                    chunk_rx.recv_timeout(std::time::Duration::from_millis(12))
+                    chunk_rx.recv_timeout(Duration::from_millis(12))
                 };
                 match recv {
                     Ok(chunk) => {
@@ -499,24 +646,44 @@ impl TerminalManager {
                 }
             }
             if let Some(strong) = reader_session.upgrade() {
-                let (exit_code, exit_signal) = {
-                    let mut st = strong.lock().unwrap();
-                    let code = st
-                        .child
-                        .as_mut()
-                        .and_then(|c| c.try_wait().ok().flatten())
-                        .map(|status| status.exit_code() as i32);
-                    st.snapshot.status = "exited".to_string();
-                    st.snapshot.exit_code = code;
-                    st.snapshot.exit_signal = None;
-                    st.snapshot.updated_at = Utc::now().to_rfc3339();
+                // Take child out of lock before calling blocking `wait()`.
+                let child_opt = {
+                    let mut st = strong.lock().unwrap_or_else(|e| e.into_inner());
                     st.writer = None;
-                    (code, None)
+                    st.child.take()
                 };
+                let (exit_code, exit_signal) = match child_opt {
+                    Some(mut child) => match child.wait() {
+                        Ok(status) => {
+                            let sig = status.signal().and_then(signal_name_to_number);
+                            let code = if sig.is_some() {
+                                None
+                            } else {
+                                Some(status.exit_code() as i32)
+                            };
+                            (code, sig)
+                        }
+                        Err(_) => (None, None),
+                    },
+                    None => (None, None),
+                };
+                let temp_dirs = {
+                    let mut st = strong.lock().unwrap_or_else(|e| e.into_inner());
+                    st.snapshot.status = "exited".to_string();
+                    st.snapshot.exit_code = exit_code;
+                    st.snapshot.exit_signal = exit_signal;
+                    st.snapshot.has_running_subprocesses = false;
+                    st.snapshot.updated_at =
+                        Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+                    std::mem::take(&mut st.temp_dirs)
+                };
+                for dir in temp_dirs {
+                    let _ = std::fs::remove_dir_all(&dir);
+                }
                 let _ = events_tx.send(TerminalEvent::Exited {
                     thread_id,
                     terminal_id,
-                    created_at: Utc::now().to_rfc3339(),
+                    created_at: Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
                     exit_code,
                     exit_signal,
                 });
@@ -527,15 +694,32 @@ impl TerminalManager {
     }
 
     pub fn write(&self, thread_id: &str, terminal_id: &str, data: &str) -> Result<(), TerminalError> {
+        self.write_with_options(thread_id, terminal_id, data, false)
+    }
+
+    pub fn write_with_options(
+        &self,
+        thread_id: &str,
+        terminal_id: &str,
+        data: &str,
+        only_if_idle: bool,
+    ) -> Result<(), TerminalError> {
         let key = Self::key(thread_id, terminal_id);
         let session = self
             .sessions
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .get(&key)
             .cloned()
             .ok_or_else(|| TerminalError::NotFound(terminal_id.to_string()))?;
-        let mut st = session.lock().unwrap();
+        let mut st = session.lock().unwrap_or_else(|e| e.into_inner());
+        if only_if_idle {
+            if let Some(pid) = st.snapshot.pid {
+                if pid_has_running_children(pid) {
+                    return Err(TerminalError::Busy(terminal_id.to_string()));
+                }
+            }
+        }
         let writer = st
             .writer
             .as_mut()
@@ -545,14 +729,18 @@ impl TerminalManager {
         Ok(())
     }
 
-    /// Acknowledges `bytes` of rendered PTY output, draining the unacked byte
-    /// counter and resuming PTY reads once the backlog falls below the low
-    /// watermark. Unknown sessions return `Ok(())` to match the legacy manager.
-    pub fn ack_output(&self, thread_id: &str, terminal_id: &str, bytes: usize) -> Result<(), TerminalError> {
+    pub fn ack_output(
+        &self,
+        thread_id: &str,
+        terminal_id: &str,
+        bytes: usize,
+    ) -> Result<(), TerminalError> {
         let key = Self::key(thread_id, terminal_id);
         let flow = {
-            let guard = self.sessions.lock().unwrap();
-            guard.get(&key).map(|s| s.lock().unwrap().flow.clone())
+            let guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .get(&key)
+                .map(|s| s.lock().unwrap_or_else(|e| e.into_inner()).flow.clone())
         };
         if let Some(flow) = flow {
             flow.ack(bytes);
@@ -571,37 +759,49 @@ impl TerminalManager {
         let session = self
             .sessions
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .get(&key)
             .cloned()
             .ok_or_else(|| TerminalError::NotFound(terminal_id.to_string()))?;
-        let mut st = session.lock().unwrap();
+        let mut st = session.lock().unwrap_or_else(|e| e.into_inner());
+        let clamped_cols = cols.clamp(20, 2000);
+        let clamped_rows = rows.clamp(5, 1000);
         if let Some(master) = &st.master {
             master
                 .resize(PtySize {
-                    rows: rows.max(4),
-                    cols: cols.max(20),
+                    rows: clamped_rows,
+                    cols: clamped_cols,
                     pixel_width: 0,
                     pixel_height: 0,
                 })
                 .map_err(|e| TerminalError::Pty(e.to_string()))?;
-            st.snapshot.cols = cols.max(20);
-            st.snapshot.rows = rows.max(4);
-            st.snapshot.updated_at = Utc::now().to_rfc3339();
+            st.snapshot.cols = clamped_cols;
+            st.snapshot.rows = clamped_rows;
+            st.snapshot.updated_at =
+                Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         }
         Ok(())
     }
 
     pub fn clear(&self, thread_id: &str, terminal_id: &str) -> Result<(), TerminalError> {
         let key = Self::key(thread_id, terminal_id);
-        if let Some(session) = self.sessions.lock().unwrap().get(&key).cloned() {
-            let mut st = session.lock().unwrap();
-            st.snapshot.history.clear();
-            st.snapshot.updated_at = Utc::now().to_rfc3339();
+        if let Some(session) = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .cloned()
+        {
+            let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+            {
+                let mut st = session.lock().unwrap_or_else(|e| e.into_inner());
+                st.snapshot.history.clear();
+                st.snapshot.updated_at = now.clone();
+            }
             let _ = self.events.send(TerminalEvent::Cleared {
                 thread_id: thread_id.to_string(),
                 terminal_id: terminal_id.to_string(),
-                created_at: Utc::now().to_rfc3339(),
+                created_at: now,
             });
         }
         Ok(())
@@ -615,20 +815,32 @@ impl TerminalManager {
         cols: Option<u16>,
         rows: Option<u16>,
     ) -> Result<TerminalSessionSnapshot, TerminalError> {
+        self.restart_with_env(thread_id, terminal_id, cwd_override, cols, rows, None)
+    }
+
+    pub fn restart_with_env(
+        &self,
+        thread_id: &str,
+        terminal_id: &str,
+        cwd_override: Option<String>,
+        cols: Option<u16>,
+        rows: Option<u16>,
+        env_override: Option<HashMap<String, String>>,
+    ) -> Result<TerminalSessionSnapshot, TerminalError> {
         let key = Self::key(thread_id, terminal_id);
-        let (cwd, shell, env, old_cols, old_rows) = {
-            let mut guard = self.sessions.lock().unwrap();
+        let (cwd, shell, env, old_cols, old_rows, stream_output, teardown) = {
+            let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(prev) = guard.remove(&key) {
-                let mut st = prev.lock().unwrap();
-                let info = (
+                let mut st = prev.lock().unwrap_or_else(|e| e.into_inner());
+                (
                     st.snapshot.cwd.clone(),
                     st.shell.clone(),
                     st.env.clone(),
                     st.snapshot.cols,
                     st.snapshot.rows,
-                );
-                st.kill_process();
-                info
+                    st.stream_output,
+                    Some(st.detach_for_teardown()),
+                )
             } else {
                 (
                     cwd_override.clone().unwrap_or_else(|| ".".to_string()),
@@ -636,58 +848,324 @@ impl TerminalManager {
                     None,
                     default_cols(),
                     default_rows(),
+                    true,
+                    None,
                 )
             }
         };
-        self.open(TerminalOpenOptions {
-            thread_id: thread_id.to_string(),
-            terminal_id: terminal_id.to_string(),
-            cwd: cwd_override.unwrap_or(cwd),
-            shell,
-            cols: cols.unwrap_or(old_cols),
-            rows: rows.unwrap_or(old_rows),
-            env,
-            initial_command: None,
-        })
+        if let Some(td) = teardown {
+            std::thread::spawn(move || td.execute());
+        }
+        let merged_env = match (env, env_override) {
+            (Some(mut base), Some(over)) => {
+                base.extend(over);
+                Some(base)
+            }
+            (None, Some(over)) => Some(over),
+            (base, None) => base,
+        };
+        self.open_internal(
+            TerminalOpenOptions {
+                thread_id: thread_id.to_string(),
+                terminal_id: terminal_id.to_string(),
+                cwd: cwd_override.unwrap_or(cwd),
+                shell,
+                cols: cols.unwrap_or(old_cols),
+                rows: rows.unwrap_or(old_rows),
+                env: merged_env,
+                initial_command: None,
+                stream_output,
+            },
+            true,
+        )
     }
 
     pub fn close(&self, thread_id: &str, terminal_id: Option<&str>) -> Result<(), TerminalError> {
-        let mut guard = self.sessions.lock().unwrap();
-        if let Some(tid) = terminal_id {
-            let key = Self::key(thread_id, tid);
-            if let Some(session) = guard.remove(&key) {
-                session.lock().unwrap().kill_process();
-            }
-        } else {
-            let prefix = format!("{thread_id}\0");
-            let keys: Vec<String> = guard
-                .keys()
-                .filter(|k| k.starts_with(&prefix))
-                .cloned()
-                .collect();
-            for k in keys {
-                if let Some(session) = guard.remove(&k) {
-                    session.lock().unwrap().kill_process();
+        self.close_with_options(thread_id, terminal_id, false)
+    }
+
+    pub fn close_with_options(
+        &self,
+        thread_id: &str,
+        terminal_id: Option<&str>,
+        only_if_idle: bool,
+    ) -> Result<(), TerminalError> {
+        if only_if_idle && terminal_id.is_none() {
+            return Err(TerminalError::Pty(
+                "onlyIfIdle close requires an explicit terminalId".to_string(),
+            ));
+        }
+        let mut teardowns: Vec<SessionTeardown> = Vec::new();
+        {
+            let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(tid) = terminal_id {
+                let key = Self::key(thread_id, tid);
+                if only_if_idle {
+                    if let Some(session) = guard.get(&key) {
+                        let st = session.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(pid) = st.snapshot.pid {
+                            if pid_has_running_children(pid) {
+                                return Err(TerminalError::Busy(tid.to_string()));
+                            }
+                        }
+                    }
+                }
+                if let Some(session) = guard.remove(&key) {
+                    teardowns.push(
+                        session
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .detach_for_teardown(),
+                    );
+                }
+            } else {
+                let prefix = format!("{thread_id}\0");
+                let keys: Vec<String> = guard
+                    .keys()
+                    .filter(|k| k.starts_with(&prefix))
+                    .cloned()
+                    .collect();
+                for k in keys {
+                    if let Some(session) = guard.remove(&k) {
+                        teardowns.push(
+                            session
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .detach_for_teardown(),
+                        );
+                    }
                 }
             }
+        }
+        for td in teardowns {
+            std::thread::spawn(move || td.execute());
         }
         Ok(())
     }
 
     pub fn close_all(&self) {
-        let mut guard = self.sessions.lock().unwrap();
-        for (_, session) in guard.drain() {
-            session.lock().unwrap().kill_process();
+        let teardowns: Vec<SessionTeardown> = {
+            let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .drain()
+                .map(|(_, session)| {
+                    session
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .detach_for_teardown()
+                })
+                .collect()
+        };
+        for td in teardowns {
+            td.execute();
         }
     }
 
     pub fn list_snapshots(&self) -> Vec<TerminalSessionSnapshot> {
-        self.sessions
+        let sessions: Vec<Arc<Mutex<SessionState>>> = self
+            .sessions
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .values()
-            .map(|s| s.lock().unwrap().snapshot.clone())
+            .cloned()
+            .collect();
+        sessions
+            .into_iter()
+            .map(|s| s.lock().unwrap_or_else(|e| e.into_inner()).snapshot.clone())
             .collect()
+    }
+}
+
+fn should_strip_env_key(key: &str) -> bool {
+    if key.starts_with("SAINT_GITLAB_SHIM_") {
+        return false;
+    }
+    if key.starts_with("SAINT_")
+        || key.starts_with("VITE_")
+        || key.starts_with("GHOSTTY_")
+        || key.starts_with("ITERM_")
+        || key.starts_with("KITTY_")
+        || key.starts_with("WEZTERM_")
+        || key.starts_with("TERMINFO")
+    {
+        return true;
+    }
+    matches!(key, "PORT" | "NO_COLOR" | "CLAUDECODE" | "ELECTRON_RUN_AS_NODE")
+}
+
+fn sanitized_base_env() -> HashMap<String, String> {
+    std::env::vars()
+        .filter(|(k, _)| !should_strip_env_key(k))
+        .collect()
+}
+
+fn configure_shell_args_and_hooks(
+    shell_program: &str,
+    cmd: &mut CommandBuilder,
+    env: &mut HashMap<String, String>,
+    temp_dirs: &mut Vec<PathBuf>,
+) {
+    #[cfg(windows)]
+    {
+        let _ = (shell_program, cmd, env, temp_dirs);
+        return;
+    }
+
+    #[cfg(not(windows))]
+    {
+        let shell_name = Path::new(shell_program)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+
+        let has_gitlab_shim = env.contains_key("SAINT_GITLAB_SHIM_URL")
+            && env.contains_key("SAINT_GITLAB_SHIM_TOKEN");
+
+        match shell_name.as_str() {
+            "zsh" => {
+                cmd.args(["-l", "-o", "nopromptsp"]);
+                if has_gitlab_shim {
+                    if let Some(zdotdir) = create_zsh_hook_dir(env.get("ZDOTDIR").cloned()) {
+                        if let Some(orig) = env.get("ZDOTDIR").cloned() {
+                            env.insert("SAINT_ORIG_ZDOTDIR".to_string(), orig);
+                        }
+                        env.insert("ZDOTDIR".to_string(), zdotdir.to_string_lossy().to_string());
+                        temp_dirs.push(zdotdir);
+                    }
+                }
+            }
+            "bash" => {
+                cmd.arg("-l");
+                if has_gitlab_shim {
+                    let sync_fn = bash_gitlab_sync_snippet();
+                    let existing = env.get("PROMPT_COMMAND").cloned().unwrap_or_default();
+                    let next = if existing.trim().is_empty() {
+                        sync_fn
+                    } else {
+                        format!("{sync_fn}; {existing}")
+                    };
+                    env.insert("PROMPT_COMMAND".to_string(), next);
+                }
+            }
+            "fish" => {
+                cmd.arg("-l");
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn bash_gitlab_sync_snippet() -> String {
+    r#"_saint_sync_gitlab_env() { [ -n "$SAINT_GITLAB_SHIM_URL" ] && [ -n "$SAINT_GITLAB_SHIM_TOKEN" ] || return 0; local u="${SAINT_GITLAB_SHIM_URL%/env}/shell-env?since=${_SAINT_GITLAB_ENV_VER:-0}"; local out; if [ -n "$SAINT_GITLAB_SHIM_SCOPE" ]; then out="$(curl -fsS --max-time 1 -H "Authorization: Bearer $SAINT_GITLAB_SHIM_TOKEN" -H "X-Saint-Client-Scope: $SAINT_GITLAB_SHIM_SCOPE" "$u" 2>/dev/null || true)"; else out="$(curl -fsS --max-time 1 -H "Authorization: Bearer $SAINT_GITLAB_SHIM_TOKEN" "$u" 2>/dev/null || true)"; fi; [ -n "$out" ] && eval "$out"; }; _saint_sync_gitlab_env"#.to_string()
+}
+
+#[cfg(not(windows))]
+fn create_zsh_hook_dir(orig_zdotdir: Option<String>) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("saint-zdotdir-{}-{seq}", std::process::id()));
+    std::fs::create_dir_all(&dir).ok()?;
+    let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+
+    let orig_base = orig_zdotdir.unwrap_or_else(|| "$HOME".to_string());
+    for rc in [".zshenv", ".zprofile", ".zlogin"] {
+        let content = format!(
+            "if [ -f \"{orig_base}/{rc}\" ]; then source \"{orig_base}/{rc}\"; fi\n"
+        );
+        let _ = std::fs::write(dir.join(rc), content);
+    }
+    let zshrc = format!(
+        r#"if [ -f "{orig_base}/.zshrc" ]; then
+  ZDOTDIR="{orig_base}" source "{orig_base}/.zshrc"
+fi
+if [ -n "$SAINT_ORIG_ZDOTDIR" ]; then
+  export ZDOTDIR="$SAINT_ORIG_ZDOTDIR"
+else
+  unset ZDOTDIR
+fi
+_saint_sync_gitlab_env() {{
+  [ -n "$SAINT_GITLAB_SHIM_URL" ] && [ -n "$SAINT_GITLAB_SHIM_TOKEN" ] || return 0
+  local u="${{SAINT_GITLAB_SHIM_URL%/env}}/shell-env?since=${{_SAINT_GITLAB_ENV_VER:-0}}"
+  local out=""
+  if command -v curl >/dev/null 2>&1; then
+    if [ -n "$SAINT_GITLAB_SHIM_SCOPE" ]; then
+      out="$(curl -fsS --max-time 1 -H "Authorization: Bearer $SAINT_GITLAB_SHIM_TOKEN" -H "X-Saint-Client-Scope: $SAINT_GITLAB_SHIM_SCOPE" "$u" 2>/dev/null || true)"
+    else
+      out="$(curl -fsS --max-time 1 -H "Authorization: Bearer $SAINT_GITLAB_SHIM_TOKEN" "$u" 2>/dev/null || true)"
+    fi
+  fi
+  [ -n "$out" ] && eval "$out"
+}}
+autoload -Uz add-zsh-hook 2>/dev/null || true
+if typeset -f add-zsh-hook >/dev/null 2>&1; then
+  add-zsh-hook precmd _saint_sync_gitlab_env
+  add-zsh-hook preexec _saint_sync_gitlab_env
+fi
+_saint_sync_gitlab_env
+"#
+    );
+    let _ = std::fs::write(dir.join(".zshrc"), zshrc);
+    Some(dir)
+}
+
+fn pid_has_running_children(pid: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(entries) = std::fs::read_dir("/proc") {
+            let ppid_marker = format!("PPid:\t{pid}");
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let Some(s) = name.to_str() else { continue };
+                if !s.bytes().all(|b| b.is_ascii_digit()) {
+                    continue;
+                }
+                if let Ok(status) = std::fs::read_to_string(entry.path().join("status")) {
+                    if status.lines().any(|l| l.trim() == ppid_marker) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("pgrep")
+            .args(["-P", &pid.to_string()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
+fn signal_name_to_number(name: &str) -> Option<i32> {
+    let upper = name.trim().to_ascii_uppercase();
+    let trimmed = upper.strip_prefix("SIG").unwrap_or(&upper);
+    match trimmed {
+        "HUP" => Some(1),
+        "INT" => Some(2),
+        "QUIT" => Some(3),
+        "ILL" => Some(4),
+        "TRAP" => Some(5),
+        "ABRT" => Some(6),
+        "BUS" => Some(7),
+        "FPE" => Some(8),
+        "KILL" => Some(9),
+        "SEGV" => Some(11),
+        "PIPE" => Some(13),
+        "ALRM" => Some(14),
+        "TERM" => Some(15),
+        _ => trimmed.parse::<i32>().ok(),
     }
 }
 
@@ -698,16 +1176,18 @@ fn default_shell() -> String {
     }
     #[cfg(not(windows))]
     {
-        std::env::var("SHELL")
-            .ok()
-            .filter(|s| !s.trim().is_empty() && Path::new(s).exists())
-            .unwrap_or_else(|| {
-                if Path::new("/bin/bash").exists() {
-                    "/bin/bash".to_string()
-                } else {
-                    "/bin/sh".to_string()
-                }
-            })
+        if let Ok(shell) = std::env::var("SHELL") {
+            let trimmed = shell.trim();
+            if !trimmed.is_empty() && Path::new(trimmed).exists() {
+                return trimmed.to_string();
+            }
+        }
+        for candidate in ["/bin/zsh", "/bin/bash", "/usr/bin/bash", "/bin/sh"] {
+            if Path::new(candidate).exists() {
+                return candidate.to_string();
+            }
+        }
+        "/bin/sh".to_string()
     }
 }
 
@@ -730,6 +1210,7 @@ mod tests {
                 rows: 30,
                 env: None,
                 initial_command: None,
+                stream_output: true,
             })
             .expect("open pty");
         assert_eq!(snap.status, "running");
@@ -743,10 +1224,10 @@ mod tests {
             .expect("write");
 
         let mut saw_output = false;
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         let mut collected = String::new();
         while tokio::time::Instant::now() < deadline {
-            match tokio::time::timeout(std::time::Duration::from_millis(500), rx.recv()).await {
+            match tokio::time::timeout(Duration::from_millis(500), rx.recv()).await {
                 Ok(Ok(TerminalEvent::Output { data, .. })) => {
                     collected.push_str(&data);
                     if collected.contains("SAINT_RUST_PTY_OK") {
@@ -769,22 +1250,33 @@ mod tests {
     #[test]
     fn output_flow_control_pauses_at_high_watermark_and_resumes_on_ack() {
         let flow = OutputFlowControl::new();
-        // Before any ack is observed, high output does not stall headless readers.
         flow.note_emitted(OUTPUT_ACK_HIGH_WATERMARK + 64);
-        assert_eq!(flow.snapshot(), (false, OUTPUT_ACK_HIGH_WATERMARK + 64, false));
+        assert_eq!(
+            flow.snapshot(),
+            (false, OUTPUT_ACK_HIGH_WATERMARK + 64, false)
+        );
 
-        // Observing an ack enables flow control; crossing high watermark pauses.
         flow.ack(OUTPUT_ACK_HIGH_WATERMARK + 64);
         assert_eq!(flow.snapshot(), (true, 0, false));
         flow.note_emitted(OUTPUT_ACK_HIGH_WATERMARK);
         assert_eq!(flow.snapshot(), (true, OUTPUT_ACK_HIGH_WATERMARK, true));
 
-        // Partial ack above low watermark keeps reads paused.
         flow.ack(64 * 1024);
         assert!(flow.snapshot().2);
 
-        // Draining at or below low watermark resumes reads.
         flow.ack(OUTPUT_ACK_HIGH_WATERMARK - 64 * 1024 - OUTPUT_ACK_LOW_WATERMARK);
         assert!(!flow.snapshot().2);
+    }
+
+    #[test]
+    fn strips_leaked_saint_and_host_env_but_preserves_gitlab_shim_env() {
+        assert!(should_strip_env_key("SAINT_AUTH_TOKEN"));
+        assert!(should_strip_env_key("VITE_WS_URL"));
+        assert!(should_strip_env_key("PORT"));
+        assert!(should_strip_env_key("NO_COLOR"));
+        assert!(should_strip_env_key("ITERM_SESSION_ID"));
+        assert!(!should_strip_env_key("SAINT_GITLAB_SHIM_URL"));
+        assert!(!should_strip_env_key("SAINT_GITLAB_SHIM_TOKEN"));
+        assert!(!should_strip_env_key("PATH"));
     }
 }

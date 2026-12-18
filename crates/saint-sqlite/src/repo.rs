@@ -257,6 +257,18 @@ impl SqliteStore {
         Ok(changed)
     }
 
+    pub fn touch_auth_session_connected(
+        &self,
+        session_id: &str,
+        now: &str,
+    ) -> Result<(), SqliteStoreError> {
+        self.conn.execute(
+            "UPDATE auth_sessions SET last_connected_at = ?1 WHERE session_id = ?2 AND revoked_at IS NULL",
+            params![now, session_id],
+        )?;
+        Ok(())
+    }
+
     pub fn list_active_auth_sessions(&self, now: &str) -> Result<Vec<AuthSessionRow>, SqliteStoreError> {
         let mut stmt = self.conn.prepare(
             "SELECT session_id, subject, role, method, client_label, client_ip_address, client_user_agent, client_device_type, client_os, client_browser, issued_at, expires_at, last_connected_at, revoked_at
@@ -418,6 +430,52 @@ impl SqliteStore {
         Ok(changed > 0)
     }
 
+    pub fn update_project_meta(
+        &self,
+        project_id: &str,
+        title: Option<&str>,
+        workspace_root: Option<&str>,
+        kind: Option<&str>,
+        default_model_selection_json: Option<Option<&str>>,
+        scripts_json: Option<&str>,
+        is_pinned: Option<bool>,
+        space_id: Option<Option<&str>>,
+        updated_at: &str,
+    ) -> Result<bool, SqliteStoreError> {
+        let mut changed = self.conn.execute(
+            "UPDATE projection_projects SET
+               title = COALESCE(?1, title),
+               workspace_root = COALESCE(?2, workspace_root),
+               kind = COALESCE(?3, kind),
+               scripts_json = COALESCE(?4, scripts_json),
+               is_pinned = COALESCE(?5, is_pinned),
+               updated_at = ?6
+             WHERE project_id = ?7 AND deleted_at IS NULL",
+            params![
+                title,
+                workspace_root,
+                kind,
+                scripts_json,
+                is_pinned.map(|b| if b { 1 } else { 0 }),
+                updated_at,
+                project_id
+            ],
+        )?;
+        if let Some(dms) = default_model_selection_json {
+            changed += self.conn.execute(
+                "UPDATE projection_projects SET default_model_selection_json = ?1, updated_at = ?2 WHERE project_id = ?3 AND deleted_at IS NULL",
+                params![dms, updated_at, project_id],
+            )?;
+        }
+        if let Some(sid) = space_id {
+            changed += self.conn.execute(
+                "UPDATE projection_projects SET space_id = ?1, updated_at = ?2 WHERE project_id = ?3 AND deleted_at IS NULL",
+                params![sid, updated_at, project_id],
+            )?;
+        }
+        Ok(changed > 0)
+    }
+
     pub fn upsert_thread(
         &self,
         thread_id: &str,
@@ -437,12 +495,13 @@ impl SqliteStore {
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8, ?9, ?10, ?11)
              ON CONFLICT(thread_id) DO UPDATE SET
                title = excluded.title,
-               branch = COALESCE(excluded.branch, projection_threads.branch),
-               worktree_path = COALESCE(excluded.worktree_path, projection_threads.worktree_path),
+               branch = excluded.branch,
+               worktree_path = excluded.worktree_path,
                updated_at = excluded.updated_at,
                runtime_mode = excluded.runtime_mode,
                interaction_mode = excluded.interaction_mode,
                model_selection_json = excluded.model_selection_json,
+               env_mode = excluded.env_mode,
                deleted_at = NULL",
             params![
                 thread_id,
@@ -470,15 +529,166 @@ impl SqliteStore {
         worktree_path: Option<&str>,
         updated_at: &str,
     ) -> Result<bool, SqliteStoreError> {
-        let changed = self.conn.execute(
+        self.update_thread_meta_patch(
+            thread_id,
+            title,
+            model_selection_json,
+            branch.map(Some),
+            worktree_path.map(Some),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            updated_at,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_thread_meta_patch(
+        &self,
+        thread_id: &str,
+        title: Option<&str>,
+        model_selection_json: Option<&str>,
+        branch: Option<Option<&str>>,
+        worktree_path: Option<Option<&str>>,
+        working_directory: Option<Option<&str>>,
+        is_pinned: Option<bool>,
+        snoozed_until: Option<Option<&str>>,
+        settled_at: Option<Option<&str>>,
+        notes: Option<Option<&str>>,
+        goal: Option<Option<&str>>,
+        updated_at: &str,
+    ) -> Result<bool, SqliteStoreError> {
+        let mut changed = self.conn.execute(
             "UPDATE projection_threads SET
                title = COALESCE(?1, title),
                model_selection_json = COALESCE(?2, model_selection_json),
-               branch = COALESCE(?3, branch),
-               worktree_path = COALESCE(?4, worktree_path),
-               updated_at = ?5
-             WHERE thread_id = ?6 AND deleted_at IS NULL",
-            params![title, model_selection_json, branch, worktree_path, updated_at, thread_id],
+               is_pinned = COALESCE(?3, is_pinned),
+               updated_at = ?4
+             WHERE thread_id = ?5 AND deleted_at IS NULL",
+            params![
+                title,
+                model_selection_json,
+                is_pinned.map(|b| if b { 1 } else { 0 }),
+                updated_at,
+                thread_id
+            ],
+        )?;
+        if let Some(b) = branch {
+            changed += self.conn.execute(
+                "UPDATE projection_threads SET branch = ?1, updated_at = ?2 WHERE thread_id = ?3 AND deleted_at IS NULL",
+                params![b, updated_at, thread_id],
+            )?;
+        }
+        if let Some(w) = worktree_path {
+            changed += self.conn.execute(
+                "UPDATE projection_threads SET worktree_path = ?1, updated_at = ?2 WHERE thread_id = ?3 AND deleted_at IS NULL",
+                params![w, updated_at, thread_id],
+            )?;
+        }
+        if let Some(wd) = working_directory {
+            changed += self.conn.execute(
+                "UPDATE projection_threads SET working_directory = ?1, updated_at = ?2 WHERE thread_id = ?3 AND deleted_at IS NULL",
+                params![wd, updated_at, thread_id],
+            )?;
+        }
+        if let Some(su) = snoozed_until {
+            changed += self.conn.execute(
+                "UPDATE projection_threads SET snoozed_until = ?1, updated_at = ?2 WHERE thread_id = ?3 AND deleted_at IS NULL",
+                params![su, updated_at, thread_id],
+            )?;
+        }
+        if let Some(sa) = settled_at {
+            changed += self.conn.execute(
+                "UPDATE projection_threads SET settled_at = ?1, updated_at = ?2 WHERE thread_id = ?3 AND deleted_at IS NULL",
+                params![sa, updated_at, thread_id],
+            )?;
+        }
+        if let Some(n) = notes {
+            changed += self.conn.execute(
+                "UPDATE projection_threads SET notes = ?1, updated_at = ?2 WHERE thread_id = ?3 AND deleted_at IS NULL",
+                params![n, updated_at, thread_id],
+            )?;
+        }
+        if let Some(g) = goal {
+            changed += self.conn.execute(
+                "UPDATE projection_threads SET goal = ?1, updated_at = ?2 WHERE thread_id = ?3 AND deleted_at IS NULL",
+                params![g, updated_at, thread_id],
+            )?;
+        }
+        Ok(changed > 0)
+    }
+
+    pub fn update_thread_runtime_mode(
+        &self,
+        thread_id: &str,
+        runtime_mode: &str,
+        updated_at: &str,
+    ) -> Result<bool, SqliteStoreError> {
+        let changed = self.conn.execute(
+            "UPDATE projection_threads SET runtime_mode = ?1, updated_at = ?2 WHERE thread_id = ?3 AND deleted_at IS NULL",
+            params![runtime_mode, updated_at, thread_id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn update_thread_interaction_mode(
+        &self,
+        thread_id: &str,
+        interaction_mode: &str,
+        updated_at: &str,
+    ) -> Result<bool, SqliteStoreError> {
+        let changed = self.conn.execute(
+            "UPDATE projection_threads SET interaction_mode = ?1, updated_at = ?2 WHERE thread_id = ?3 AND deleted_at IS NULL",
+            params![interaction_mode, updated_at, thread_id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn update_thread_latest_turn(
+        &self,
+        thread_id: &str,
+        latest_turn_id: Option<&str>,
+        updated_at: &str,
+    ) -> Result<(), SqliteStoreError> {
+        self.conn.execute(
+            "UPDATE projection_threads SET latest_turn_id = ?1, updated_at = ?2 WHERE thread_id = ?3",
+            params![latest_turn_id, updated_at, thread_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_thread_last_message_at(
+        &self,
+        thread_id: &str,
+        at: &str,
+        is_human: bool,
+    ) -> Result<(), SqliteStoreError> {
+        if is_human {
+            self.conn.execute(
+                "UPDATE projection_threads SET latest_user_message_at = ?1, latest_human_message_at = ?1, updated_at = ?1 WHERE thread_id = ?2",
+                params![at, thread_id],
+            )?;
+        } else {
+            self.conn.execute(
+                "UPDATE projection_threads SET latest_user_message_at = ?1, updated_at = ?1 WHERE thread_id = ?2",
+                params![at, thread_id],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn update_thread_pinned_messages(
+        &self,
+        thread_id: &str,
+        pinned_messages_json: &str,
+        updated_at: &str,
+    ) -> Result<bool, SqliteStoreError> {
+        let changed = self.conn.execute(
+            "UPDATE projection_threads SET pinned_messages_json = ?1, updated_at = ?2 WHERE thread_id = ?3 AND deleted_at IS NULL",
+            params![pinned_messages_json, updated_at, thread_id],
         )?;
         Ok(changed > 0)
     }
@@ -510,22 +720,419 @@ impl SqliteStore {
         Ok(changed > 0)
     }
 
-    pub fn list_threads_json(&self) -> Result<Vec<Value>, SqliteStoreError> {
+    pub fn upsert_thread_session(
+        &self,
+        thread_id: &str,
+        status: &str,
+        provider_name: Option<&str>,
+        provider_instance_id: Option<&str>,
+        runtime_mode: &str,
+        active_turn_id: Option<&str>,
+        last_error: Option<&str>,
+        updated_at: &str,
+    ) -> Result<(), SqliteStoreError> {
+        self.conn.execute(
+            "INSERT INTO projection_thread_sessions (
+               thread_id, status, provider_name, provider_instance_id, runtime_mode,
+               active_turn_id, last_error, last_activity_at, last_progress_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?8)
+             ON CONFLICT(thread_id) DO UPDATE SET
+               status = excluded.status,
+               provider_name = COALESCE(excluded.provider_name, projection_thread_sessions.provider_name),
+               provider_instance_id = COALESCE(excluded.provider_instance_id, projection_thread_sessions.provider_instance_id),
+               runtime_mode = excluded.runtime_mode,
+               active_turn_id = excluded.active_turn_id,
+               last_error = excluded.last_error,
+               last_activity_at = excluded.updated_at,
+               last_progress_at = excluded.updated_at,
+               updated_at = excluded.updated_at",
+            params![
+                thread_id,
+                status,
+                provider_name,
+                provider_instance_id,
+                runtime_mode,
+                active_turn_id,
+                last_error,
+                updated_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_thread_session_json(&self, thread_id: &str) -> Result<Option<Value>, SqliteStoreError> {
+        self.conn
+            .query_row(
+                "SELECT thread_id, status, provider_name, provider_instance_id, runtime_mode, active_turn_id, last_error, last_activity_at, last_progress_at, updated_at
+                 FROM projection_thread_sessions WHERE thread_id = ?1 LIMIT 1",
+                params![thread_id],
+                |r| {
+                    let mut obj = json!({
+                        "threadId": r.get::<_, String>(0)?,
+                        "status": r.get::<_, String>(1)?,
+                        "providerName": r.get::<_, Option<String>>(2)?,
+                        "runtimeMode": r.get::<_, String>(4)?,
+                        "activeTurnId": r.get::<_, Option<String>>(5)?,
+                        "lastError": r.get::<_, Option<String>>(6)?,
+                        "updatedAt": r.get::<_, String>(9)?,
+                    });
+                    if let Some(inst) = r.get::<_, Option<String>>(3)?.filter(|s| !s.trim().is_empty()) {
+                        obj["providerInstanceId"] = Value::String(inst);
+                    }
+                    if let Some(la) = r.get::<_, Option<String>>(7)? {
+                        obj["lastActivityAt"] = Value::String(la);
+                    }
+                    if let Some(lp) = r.get::<_, Option<String>>(8)? {
+                        obj["lastProgressAt"] = Value::String(lp);
+                    }
+                    Ok(obj)
+                },
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_projection_turn(
+        &self,
+        thread_id: &str,
+        turn_id: &str,
+        pending_message_id: Option<&str>,
+        assistant_message_id: Option<&str>,
+        state: &str,
+        requested_at: &str,
+        started_at: Option<&str>,
+        completed_at: Option<&str>,
+        checkpoint_turn_count: Option<i64>,
+        checkpoint_ref: Option<&str>,
+        checkpoint_status: Option<&str>,
+        checkpoint_files_json: &str,
+    ) -> Result<(), SqliteStoreError> {
+        self.conn.execute(
+            "INSERT INTO projection_turns (
+               thread_id, turn_id, pending_message_id, assistant_message_id, state,
+               requested_at, started_at, completed_at, checkpoint_turn_count,
+               checkpoint_ref, checkpoint_status, checkpoint_files_json
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+             ON CONFLICT(thread_id, turn_id) DO UPDATE SET
+               assistant_message_id = COALESCE(excluded.assistant_message_id, projection_turns.assistant_message_id),
+               state = excluded.state,
+               started_at = COALESCE(projection_turns.started_at, excluded.started_at),
+               completed_at = COALESCE(excluded.completed_at, projection_turns.completed_at),
+               checkpoint_turn_count = COALESCE(excluded.checkpoint_turn_count, projection_turns.checkpoint_turn_count),
+               checkpoint_ref = COALESCE(excluded.checkpoint_ref, projection_turns.checkpoint_ref),
+               checkpoint_status = COALESCE(excluded.checkpoint_status, projection_turns.checkpoint_status),
+               checkpoint_files_json = CASE
+                 WHEN excluded.checkpoint_files_json != '[]' THEN excluded.checkpoint_files_json
+                 ELSE projection_turns.checkpoint_files_json
+               END",
+            params![
+                thread_id,
+                turn_id,
+                pending_message_id,
+                assistant_message_id,
+                state,
+                requested_at,
+                started_at,
+                completed_at,
+                checkpoint_turn_count,
+                checkpoint_ref,
+                checkpoint_status,
+                checkpoint_files_json
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_latest_turn_json(&self, thread_id: &str) -> Result<Option<Value>, SqliteStoreError> {
+        self.conn
+            .query_row(
+                "SELECT turn_id, state, requested_at, started_at, completed_at, assistant_message_id, source_proposed_plan_thread_id, source_proposed_plan_id
+                 FROM projection_turns
+                 WHERE thread_id = ?1 AND turn_id IS NOT NULL
+                 ORDER BY row_id DESC LIMIT 1",
+                params![thread_id],
+                |r| {
+                    let Some(turn_id) = r.get::<_, Option<String>>(0)? else {
+                        return Ok(Value::Null);
+                    };
+                    let state_raw = r.get::<_, String>(1)?;
+                    let state = match state_raw.as_str() {
+                        "running" | "interrupted" | "completed" | "error" => state_raw,
+                        _ => "running".to_string(),
+                    };
+                    let mut obj = json!({
+                        "turnId": turn_id,
+                        "state": state,
+                        "requestedAt": r.get::<_, String>(2)?,
+                        "startedAt": r.get::<_, Option<String>>(3)?,
+                        "completedAt": r.get::<_, Option<String>>(4)?,
+                        "assistantMessageId": r.get::<_, Option<String>>(5)?,
+                    });
+                    if let (Some(pt), Some(pp)) = (
+                        r.get::<_, Option<String>>(6)?,
+                        r.get::<_, Option<String>>(7)?,
+                    ) {
+                        obj["sourceProposedPlan"] = json!({ "threadId": pt, "planId": pp });
+                    }
+                    Ok(obj)
+                },
+            )
+            .optional()
+            .map(|opt| opt.filter(|v| !v.is_null()))
+            .map_err(Into::into)
+    }
+
+    pub fn list_thread_checkpoints_json(&self, thread_id: &str) -> Result<Vec<Value>, SqliteStoreError> {
         let mut stmt = self.conn.prepare(
-            "SELECT thread_id, project_id, title, branch, worktree_path, latest_turn_id, created_at, updated_at, runtime_mode, interaction_mode, model_selection_json, env_mode, archived_at, is_pinned, parent_thread_id, goal
-             FROM projection_threads WHERE deleted_at IS NULL ORDER BY updated_at DESC",
+            "SELECT turn_id, checkpoint_turn_count, checkpoint_ref, checkpoint_status, checkpoint_files_json, assistant_message_id, started_at, completed_at
+             FROM projection_turns
+             WHERE thread_id = ?1 AND turn_id IS NOT NULL AND checkpoint_turn_count IS NOT NULL AND checkpoint_ref IS NOT NULL AND completed_at IS NOT NULL
+             ORDER BY checkpoint_turn_count ASC",
         )?;
         let rows = stmt
-            .query_map([], |r| {
-                let model_selection: Value = r.get::<_, Option<String>>(10)?
-                    .and_then(|s| serde_json::from_str(&s).ok())
-                    .unwrap_or_else(|| json!({ "provider": "codex", "model": "gpt-5.4", "options": { "reasoningEffort": "medium" } }));
+            .query_map(params![thread_id], |r| {
+                let files: Value = serde_json::from_str(&r.get::<_, String>(4)?).unwrap_or_else(|_| json!([]));
+                let status = r
+                    .get::<_, Option<String>>(3)?
+                    .filter(|s| matches!(s.as_str(), "ready" | "missing" | "error"))
+                    .unwrap_or_else(|| "ready".to_string());
+                let mut obj = json!({
+                    "turnId": r.get::<_, String>(0)?,
+                    "checkpointTurnCount": r.get::<_, i64>(1)?.max(0),
+                    "checkpointRef": r.get::<_, String>(2)?,
+                    "status": status,
+                    "files": files,
+                    "assistantMessageId": r.get::<_, Option<String>>(5)?,
+                    "completedAt": r.get::<_, String>(7)?,
+                });
+                if let Some(started_at) = r.get::<_, Option<String>>(6)? {
+                    obj["startedAt"] = Value::String(started_at);
+                }
+                Ok(obj)
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn insert_thread_activity(
+        &self,
+        activity_id: &str,
+        thread_id: &str,
+        turn_id: Option<&str>,
+        tone: &str,
+        kind: &str,
+        summary: &str,
+        payload_json: &str,
+        sequence: Option<i64>,
+        created_at: &str,
+    ) -> Result<(), SqliteStoreError> {
+        self.conn.execute(
+            "INSERT INTO projection_thread_activities (
+               activity_id, thread_id, turn_id, tone, kind, summary, payload_json, created_at, sequence
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(activity_id) DO UPDATE SET
+               tone = excluded.tone,
+               kind = excluded.kind,
+               summary = excluded.summary,
+               payload_json = excluded.payload_json,
+               sequence = COALESCE(excluded.sequence, projection_thread_activities.sequence)",
+            params![activity_id, thread_id, turn_id, tone, kind, summary, payload_json, created_at, sequence],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_thread_activities_json(&self, thread_id: &str) -> Result<Vec<Value>, SqliteStoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT activity_id, tone, kind, summary, payload_json, turn_id, sequence, created_at
+             FROM projection_thread_activities
+             WHERE thread_id = ?1
+             ORDER BY COALESCE(sequence, 0) ASC, rowid ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![thread_id], |r| {
+                let payload: Value = serde_json::from_str(&r.get::<_, String>(4)?).unwrap_or_else(|_| json!({}));
+                let tone_raw = r.get::<_, String>(1)?;
+                let tone = match tone_raw.as_str() {
+                    "info" | "tool" | "approval" | "error" => tone_raw,
+                    _ => "info".to_string(),
+                };
                 let mut obj = json!({
                     "id": r.get::<_, String>(0)?,
+                    "tone": tone,
+                    "kind": r.get::<_, String>(2)?,
+                    "summary": r.get::<_, String>(3)?,
+                    "payload": payload,
+                    "turnId": r.get::<_, Option<String>>(5)?,
+                    "createdAt": r.get::<_, String>(7)?,
+                });
+                if let Some(seq) = r.get::<_, Option<i64>>(6)? {
+                    obj["sequence"] = json!(seq.max(0));
+                }
+                Ok(obj)
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn upsert_thread_proposed_plan(
+        &self,
+        plan_id: &str,
+        thread_id: &str,
+        turn_id: Option<&str>,
+        plan_markdown: &str,
+        implemented_at: Option<&str>,
+        implementation_thread_id: Option<&str>,
+        created_at: &str,
+        updated_at: &str,
+    ) -> Result<(), SqliteStoreError> {
+        self.conn.execute(
+            "INSERT INTO projection_thread_proposed_plans (
+               plan_id, thread_id, turn_id, plan_markdown, created_at, updated_at, implemented_at, implementation_thread_id
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(plan_id) DO UPDATE SET
+               plan_markdown = excluded.plan_markdown,
+               updated_at = excluded.updated_at,
+               implemented_at = COALESCE(excluded.implemented_at, projection_thread_proposed_plans.implemented_at),
+               implementation_thread_id = COALESCE(excluded.implementation_thread_id, projection_thread_proposed_plans.implementation_thread_id)",
+            params![plan_id, thread_id, turn_id, plan_markdown, created_at, updated_at, implemented_at, implementation_thread_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_thread_proposed_plans_json(&self, thread_id: &str) -> Result<Vec<Value>, SqliteStoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT plan_id, turn_id, plan_markdown, implemented_at, implementation_thread_id, created_at, updated_at
+             FROM projection_thread_proposed_plans WHERE thread_id = ?1 ORDER BY created_at ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![thread_id], |r| {
+                Ok(json!({
+                    "id": r.get::<_, String>(0)?,
+                    "turnId": r.get::<_, Option<String>>(1)?,
+                    "planMarkdown": r.get::<_, String>(2)?,
+                    "implementedAt": r.get::<_, Option<String>>(3)?,
+                    "implementationThreadId": r.get::<_, Option<String>>(4)?,
+                    "createdAt": r.get::<_, String>(5)?,
+                    "updatedAt": r.get::<_, String>(6)?,
+                }))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn upsert_provider_session_runtime(
+        &self,
+        thread_id: &str,
+        provider_name: &str,
+        provider_instance_id: Option<&str>,
+        runtime_mode: &str,
+        status: &str,
+        resume_cursor_json: Option<&str>,
+        runtime_payload_json: Option<&str>,
+        last_seen_at: &str,
+    ) -> Result<(), SqliteStoreError> {
+        self.conn.execute(
+            "INSERT INTO provider_session_runtime (
+               thread_id, provider_name, adapter_key, runtime_mode, status, last_seen_at,
+               resume_cursor_json, runtime_payload_json, provider_instance_id
+             ) VALUES (?1, ?2, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(thread_id) DO UPDATE SET
+               provider_name = excluded.provider_name,
+               adapter_key = excluded.adapter_key,
+               runtime_mode = excluded.runtime_mode,
+               status = excluded.status,
+               last_seen_at = excluded.last_seen_at,
+               resume_cursor_json = COALESCE(excluded.resume_cursor_json, provider_session_runtime.resume_cursor_json),
+               runtime_payload_json = COALESCE(excluded.runtime_payload_json, provider_session_runtime.runtime_payload_json),
+               provider_instance_id = COALESCE(excluded.provider_instance_id, provider_session_runtime.provider_instance_id)",
+            params![
+                thread_id,
+                provider_name,
+                runtime_mode,
+                status,
+                last_seen_at,
+                resume_cursor_json,
+                runtime_payload_json,
+                provider_instance_id
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn clear_provider_session_runtime(&self, thread_id: &str) -> Result<(), SqliteStoreError> {
+        self.conn.execute(
+            "DELETE FROM provider_session_runtime WHERE thread_id = ?1",
+            params![thread_id],
+        )?;
+        Ok(())
+    }
+
+    fn normalize_persisted_model_selection(raw: Option<String>) -> Value {
+        let mut ms: Value = raw
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_else(|| json!({ "provider": "codex", "model": "gpt-5.4" }));
+        if let Some(obj) = ms.as_object_mut() {
+            if let Some(p) = obj.get("provider").and_then(Value::as_str) {
+                match p {
+                    "gemini" => {
+                        obj.insert("provider".into(), json!("antigravity"));
+                    }
+                    "kilo" => {
+                        obj.insert("provider".into(), json!("opencode"));
+                    }
+                    _ => {}
+                }
+            }
+            if obj.get("instanceId").and_then(Value::as_str).map(str::trim).unwrap_or("").is_empty() {
+                if let Some(p) = obj.get("provider").and_then(Value::as_str).map(ToString::to_string) {
+                    obj.insert("instanceId".into(), Value::String(p));
+                }
+            }
+        }
+        ms
+    }
+
+    fn build_thread_json_row(&self, thread_id: &str, include_details: bool) -> Result<Option<Value>, SqliteStoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT thread_id, project_id, title, branch, worktree_path, latest_turn_id, created_at, updated_at,
+                    runtime_mode, interaction_mode, model_selection_json, env_mode, archived_at, is_pinned,
+                    parent_thread_id, goal, working_directory, associated_worktree_path, associated_worktree_branch,
+                    associated_worktree_ref, create_branch_flow_completed, creation_source, source_thread_id,
+                    source_turn_id, fork_source_thread_id, fork_source_message_id, sidechat_source_thread_id,
+                    sidechat_context_json, sidechat_last_activity_at, sidechat_expired_at, last_known_pr_json,
+                    latest_user_message_at, latest_human_message_at, pending_approval_count, pending_user_input_count,
+                    has_actionable_proposed_plan, settled_at, snoozed_until, snooze_reminder_at, handoff_json,
+                    pinned_messages_json, notes, goal_started_at, goal_paused_at, goal_achievements_json
+             FROM projection_threads WHERE thread_id = ?1 AND deleted_at IS NULL LIMIT 1",
+        )?;
+        let base_opt = stmt
+            .query_row(params![thread_id], |r| {
+                let id = r.get::<_, String>(0)?;
+                let model_selection = Self::normalize_persisted_model_selection(r.get::<_, Option<String>>(10)?);
+                let handoff: Value = r
+                    .get::<_, Option<String>>(39)?
+                    .and_then(|s| serde_json::from_str(&s).ok())
+                    .unwrap_or(Value::Null);
+                let last_known_pr: Value = r
+                    .get::<_, Option<String>>(30)?
+                    .and_then(|s| serde_json::from_str(&s).ok())
+                    .unwrap_or(Value::Null);
+                let sidechat_ctx: Value = r
+                    .get::<_, Option<String>>(27)?
+                    .and_then(|s| serde_json::from_str(&s).ok())
+                    .unwrap_or(Value::Null);
+                let mut obj = json!({
+                    "id": id,
                     "projectId": r.get::<_, String>(1)?,
                     "title": r.get::<_, String>(2)?,
                     "branch": r.get::<_, Option<String>>(3)?,
                     "worktreePath": r.get::<_, Option<String>>(4)?,
+                    "workingDirectory": r.get::<_, Option<String>>(16)?,
+                    "associatedWorktreePath": r.get::<_, Option<String>>(17)?,
+                    "associatedWorktreeBranch": r.get::<_, Option<String>>(18)?,
+                    "associatedWorktreeRef": r.get::<_, Option<String>>(19)?,
+                    "createBranchFlowCompleted": r.get::<_, i64>(20)? != 0,
                     "latestTurn": Value::Null,
                     "createdAt": r.get::<_, String>(6)?,
                     "updatedAt": r.get::<_, String>(7)?,
@@ -536,27 +1143,118 @@ impl SqliteStore {
                     "archivedAt": r.get::<_, Option<String>>(12)?,
                     "isPinned": r.get::<_, i64>(13)? != 0,
                     "parentThreadId": r.get::<_, Option<String>>(14)?,
-                    // Only live rows are read (`deleted_at IS NULL`).
-                    "deletedAt": Value::Null,
-                    "handoff": Value::Null,
-                    "messages": [],
-                    "activities": [],
-                    "proposedPlans": [],
-                    "checkpoints": [],
+                    "creationSource": r.get::<_, Option<String>>(21)?,
+                    "sourceThreadId": r.get::<_, Option<String>>(22)?,
+                    "sourceTurnId": r.get::<_, Option<String>>(23)?,
+                    "forkSourceThreadId": r.get::<_, Option<String>>(24)?,
+                    "sidechatSourceThreadId": r.get::<_, Option<String>>(26)?,
+                    "sidechatContext": sidechat_ctx,
+                    "sidechatLastActivityAt": r.get::<_, Option<String>>(28)?,
+                    "sidechatExpiredAt": r.get::<_, Option<String>>(29)?,
+                    "lastKnownPr": last_known_pr,
+                    "hasPendingApprovals": r.get::<_, i64>(33)? > 0,
+                    "hasPendingUserInput": r.get::<_, i64>(34)? > 0,
+                    "hasActionableProposedPlan": r.get::<_, i64>(35)? != 0,
+                    "settledAt": r.get::<_, Option<String>>(36)?,
+                    "snoozedUntil": r.get::<_, Option<String>>(37)?,
+                    "snoozeReminderAt": r.get::<_, Option<String>>(38)?,
+                    "handoff": handoff,
                     "session": Value::Null,
-                    "pendingApprovalCount": 0,
-                    "pendingUserInputCount": 0,
-                    "hasActionableProposedPlan": false,
                 });
-                if let Some(goal) = r.get::<_, Option<String>>(15)? {
-                    if !goal.trim().is_empty() {
-                        obj["goal"] = Value::String(goal);
+                if include_details {
+                    obj["deletedAt"] = Value::Null;
+                }
+                if let Some(fm) = r.get::<_, Option<String>>(25)? {
+                    obj["forkSourceMessageId"] = Value::String(fm);
+                }
+                if let Some(lum) = r.get::<_, Option<String>>(31)? {
+                    obj["latestUserMessageAt"] = Value::String(lum);
+                }
+                if let Some(lhm) = r.get::<_, Option<String>>(32)? {
+                    obj["latestHumanMessageAt"] = Value::String(lhm);
+                }
+                if let Some(goal) = r.get::<_, Option<String>>(15)?.filter(|s| !s.trim().is_empty()) {
+                    obj["goal"] = Value::String(goal);
+                }
+                if let Some(gs) = r.get::<_, Option<String>>(42)? {
+                    obj["goalStartedAt"] = Value::String(gs);
+                }
+                if let Some(gp) = r.get::<_, Option<String>>(43)? {
+                    obj["goalPausedAt"] = Value::String(gp);
+                }
+                if include_details {
+                    if let Some(notes) = r.get::<_, Option<String>>(41)? {
+                        obj["notes"] = Value::String(notes);
+                    }
+                    if let Some(pm) = r
+                        .get::<_, Option<String>>(40)?
+                        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                    {
+                        obj["pinnedMessages"] = pm;
+                    }
+                    if let Some(ga) = r
+                        .get::<_, Option<String>>(44)?
+                        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                    {
+                        obj["goalAchievements"] = ga;
                     }
                 }
                 Ok(obj)
-            })?
+            })
+            .optional()?;
+
+        let Some(mut obj) = base_opt else {
+            return Ok(None);
+        };
+        if let Ok(Some(session)) = self.get_thread_session_json(thread_id) {
+            obj["session"] = session;
+        }
+        if let Ok(Some(latest_turn)) = self.get_latest_turn_json(thread_id) {
+            obj["latestTurn"] = latest_turn;
+        }
+        if include_details {
+            obj["messages"] = Value::Array(self.list_thread_messages_json(thread_id).unwrap_or_default());
+            obj["activities"] = Value::Array(self.list_thread_activities_json(thread_id).unwrap_or_default());
+            obj["proposedPlans"] = Value::Array(self.list_thread_proposed_plans_json(thread_id).unwrap_or_default());
+            obj["checkpoints"] = Value::Array(self.list_thread_checkpoints_json(thread_id).unwrap_or_default());
+        }
+        Ok(Some(obj))
+    }
+
+    pub fn list_threads_shell_json(&self) -> Result<Vec<Value>, SqliteStoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT thread_id FROM projection_threads WHERE deleted_at IS NULL ORDER BY updated_at DESC",
+        )?;
+        let ids: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
             .collect::<Result<Vec<_>, _>>()?;
-        Ok(rows)
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some(row) = self.build_thread_json_row(&id, false)? {
+                out.push(row);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn list_threads_json(&self) -> Result<Vec<Value>, SqliteStoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT thread_id FROM projection_threads WHERE deleted_at IS NULL ORDER BY updated_at DESC",
+        )?;
+        let ids: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some(row) = self.build_thread_json_row(&id, true)? {
+                out.push(row);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn get_thread_shell_json(&self, thread_id: &str) -> Result<Option<Value>, SqliteStoreError> {
+        self.build_thread_json_row(thread_id, false)
     }
 
     /// Message-content search over live threads: one row per thread (its best user hit,
@@ -655,6 +1353,48 @@ impl SqliteStore {
         )?)
     }
 
+    pub fn list_pull_request_pins(
+        &self,
+    ) -> Result<std::collections::HashSet<(String, String, i64)>, SqliteStoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT project_id, repository_key, pull_request_number FROM project_pull_request_pins",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            })?
+            .collect::<Result<std::collections::HashSet<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn set_pull_request_pin(
+        &self,
+        project_id: &str,
+        repository_key: &str,
+        pull_request_number: i64,
+        is_pinned: bool,
+    ) -> Result<(), SqliteStoreError> {
+        let repo_key = repository_key.trim().to_ascii_lowercase();
+        if is_pinned {
+            self.conn.execute(
+                "INSERT OR IGNORE INTO project_pull_request_pins (project_id, repository_key, pull_request_number)
+                 VALUES (?1, ?2, ?3)",
+                params![project_id, repo_key, pull_request_number],
+            )?;
+        } else {
+            self.conn.execute(
+                "DELETE FROM project_pull_request_pins
+                 WHERE project_id = ?1 AND LOWER(repository_key) = ?2 AND pull_request_number = ?3",
+                params![project_id, repo_key, pull_request_number],
+            )?;
+        }
+        Ok(())
+    }
+
     /// The provider and resume cursor bound to a thread's provider session, if one started.
     pub fn get_provider_session_binding(
         &self,
@@ -677,56 +1417,7 @@ impl SqliteStore {
     }
 
     pub fn get_thread_json(&self, thread_id: &str) -> Result<Option<Value>, SqliteStoreError> {
-        let mut stmt = self.conn.prepare(
-            "SELECT thread_id, project_id, title, branch, worktree_path, latest_turn_id, created_at, updated_at, runtime_mode, interaction_mode, model_selection_json, env_mode, archived_at, is_pinned, parent_thread_id, goal
-             FROM projection_threads WHERE thread_id = ?1 AND deleted_at IS NULL LIMIT 1",
-        )?;
-        let mut rows = stmt.query_map([thread_id], |r| {
-            let model_selection: Value = r
-                .get::<_, Option<String>>(10)?
-                .and_then(|s| serde_json::from_str(&s).ok())
-                .unwrap_or_else(|| {
-                    json!({ "provider": "codex", "model": "gpt-5.4", "options": { "reasoningEffort": "medium" } })
-                });
-            let mut obj = json!({
-                "id": r.get::<_, String>(0)?,
-                "projectId": r.get::<_, String>(1)?,
-                "title": r.get::<_, String>(2)?,
-                "branch": r.get::<_, Option<String>>(3)?,
-                "worktreePath": r.get::<_, Option<String>>(4)?,
-                "latestTurn": Value::Null,
-                "createdAt": r.get::<_, String>(6)?,
-                "updatedAt": r.get::<_, String>(7)?,
-                "runtimeMode": r.get::<_, String>(8)?,
-                "interactionMode": r.get::<_, String>(9)?,
-                "modelSelection": model_selection,
-                "envMode": r.get::<_, String>(11)?,
-                "archivedAt": r.get::<_, Option<String>>(12)?,
-                "isPinned": r.get::<_, i64>(13)? != 0,
-                "parentThreadId": r.get::<_, Option<String>>(14)?,
-                // Only live rows are read (`deleted_at IS NULL`).
-                "deletedAt": Value::Null,
-                "handoff": Value::Null,
-                "messages": [],
-                "activities": [],
-                "proposedPlans": [],
-                "checkpoints": [],
-                "session": Value::Null,
-                "pendingApprovalCount": 0,
-                "pendingUserInputCount": 0,
-                "hasActionableProposedPlan": false,
-            });
-            if let Some(goal) = r.get::<_, Option<String>>(15)? {
-                if !goal.trim().is_empty() {
-                    obj["goal"] = Value::String(goal);
-                }
-            }
-            Ok(obj)
-        })?;
-        match rows.next() {
-            Some(row) => Ok(Some(row?)),
-            None => Ok(None),
-        }
+        self.build_thread_json_row(thread_id, true)
     }
 
     pub fn insert_thread_message(
@@ -739,35 +1430,143 @@ impl SqliteStore {
         is_streaming: bool,
         created_at: &str,
     ) -> Result<(), SqliteStoreError> {
+        self.upsert_thread_message_full(
+            thread_id,
+            message_id,
+            turn_id,
+            role,
+            text,
+            is_streaming,
+            None,
+            None,
+            None,
+            "native",
+            None,
+            None,
+            created_at,
+            created_at,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_thread_message_full(
+        &self,
+        thread_id: &str,
+        message_id: &str,
+        turn_id: Option<&str>,
+        role: &str,
+        text: &str,
+        is_streaming: bool,
+        attachments_json: Option<&str>,
+        skills_json: Option<&str>,
+        mentions_json: Option<&str>,
+        source: &str,
+        dispatch_mode: Option<&str>,
+        dispatch_origin: Option<&str>,
+        created_at: &str,
+        updated_at: &str,
+    ) -> Result<(), SqliteStoreError> {
         self.conn.execute(
-            "INSERT INTO projection_thread_messages (message_id, thread_id, turn_id, role, text, is_streaming, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)
+            "INSERT INTO projection_thread_messages (
+               message_id, thread_id, turn_id, role, text, is_streaming, created_at, updated_at,
+               attachments_json, source, skills_json, mentions_json, dispatch_mode, dispatch_origin
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
              ON CONFLICT(thread_id, message_id) DO UPDATE SET
+               turn_id = COALESCE(excluded.turn_id, projection_thread_messages.turn_id),
                text = excluded.text,
                is_streaming = excluded.is_streaming,
-               updated_at = excluded.updated_at",
-            params![message_id, thread_id, turn_id, role, text, if is_streaming { 1 } else { 0 }, created_at],
+               updated_at = excluded.updated_at,
+               attachments_json = COALESCE(excluded.attachments_json, projection_thread_messages.attachments_json),
+               skills_json = COALESCE(excluded.skills_json, projection_thread_messages.skills_json),
+               mentions_json = COALESCE(excluded.mentions_json, projection_thread_messages.mentions_json)",
+            params![
+                message_id,
+                thread_id,
+                turn_id,
+                role,
+                text,
+                if is_streaming { 1 } else { 0 },
+                created_at,
+                updated_at,
+                attachments_json,
+                source,
+                skills_json,
+                mentions_json,
+                dispatch_mode,
+                dispatch_origin
+            ],
         )?;
         Ok(())
     }
 
     pub fn list_thread_messages_json(&self, thread_id: &str) -> Result<Vec<Value>, SqliteStoreError> {
         let mut stmt = self.conn.prepare(
-            "SELECT message_id, thread_id, turn_id, role, text, is_streaming, created_at, updated_at
+            "SELECT message_id, thread_id, turn_id, role,
+                    COALESCE(json_extract(text_json, '$'), text) AS body,
+                    is_streaming, created_at, updated_at,
+                    attachments_json, source, skills_json, mentions_json,
+                    dispatch_mode, dispatch_origin, starts_new_turn, async_user_input_json
              FROM projection_thread_messages WHERE thread_id = ?1 ORDER BY rowid ASC",
         )?;
         let rows = stmt
             .query_map(params![thread_id], |r| {
-                Ok(json!({
+                let source = r
+                    .get::<_, Option<String>>(9)?
+                    .filter(|s| matches!(s.as_str(), "native" | "async-user-input" | "handoff-import" | "fork-import"))
+                    .unwrap_or_else(|| "native".to_string());
+                let mut obj = json!({
                     "id": r.get::<_, String>(0)?,
-                    "threadId": r.get::<_, String>(1)?,
-                    "turnId": r.get::<_, Option<String>>(2)?,
                     "role": r.get::<_, String>(3)?,
-                    "text": r.get::<_, String>(4)?,
+                    "text": r.get::<_, Option<String>>(4)?.unwrap_or_default(),
+                    "turnId": r.get::<_, Option<String>>(2)?,
                     "streaming": r.get::<_, i64>(5)? != 0,
+                    "source": source,
                     "createdAt": r.get::<_, String>(6)?,
                     "updatedAt": r.get::<_, String>(7)?,
-                }))
+                });
+                if let Some(att) = r
+                    .get::<_, Option<String>>(8)?
+                    .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                    .filter(|v| v.as_array().is_some_and(|a| !a.is_empty()))
+                {
+                    obj["attachments"] = att;
+                }
+                if let Some(sk) = r
+                    .get::<_, Option<String>>(10)?
+                    .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                    .filter(|v| v.as_array().is_some_and(|a| !a.is_empty()))
+                {
+                    obj["skills"] = sk;
+                }
+                if let Some(mn) = r
+                    .get::<_, Option<String>>(11)?
+                    .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                    .filter(|v| v.as_array().is_some_and(|a| !a.is_empty()))
+                {
+                    obj["mentions"] = mn;
+                }
+                if let Some(dm) = r
+                    .get::<_, Option<String>>(12)?
+                    .filter(|s| matches!(s.as_str(), "queue" | "steer"))
+                {
+                    obj["dispatchMode"] = Value::String(dm);
+                }
+                if let Some(orig) = r
+                    .get::<_, Option<String>>(13)?
+                    .filter(|s| matches!(s.as_str(), "user" | "automation" | "agent"))
+                {
+                    obj["dispatchOrigin"] = Value::String(orig);
+                }
+                if let Some(snt) = r.get::<_, Option<i64>>(14)? {
+                    obj["startsNewTurn"] = Value::Bool(snt != 0);
+                }
+                if let Some(aui) = r
+                    .get::<_, Option<String>>(15)?
+                    .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                {
+                    obj["asyncUserInput"] = aui;
+                }
+                Ok(obj)
             })?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
@@ -775,7 +1574,7 @@ impl SqliteStore {
 
     pub fn list_spaces_json(&self) -> Result<Vec<Value>, SqliteStoreError> {
         let mut stmt = self.conn.prepare(
-            "SELECT space_id, name, icon, sort_order, created_at, updated_at
+            "SELECT space_id, name, icon, sort_order, created_at, updated_at, owner_client_id
              FROM projection_spaces WHERE deleted_at IS NULL ORDER BY sort_order ASC, created_at ASC",
         )?;
         let rows = stmt
@@ -784,13 +1583,131 @@ impl SqliteStore {
                     "id": r.get::<_, String>(0)?,
                     "name": r.get::<_, String>(1)?,
                     "icon": r.get::<_, String>(2)?,
-                    "sortOrder": r.get::<_, i64>(3)?,
+                    "sortOrder": r.get::<_, i64>(3)?.max(0),
+                    "ownerClientId": r.get::<_, Option<String>>(6)?,
                     "createdAt": r.get::<_, String>(4)?,
                     "updatedAt": r.get::<_, String>(5)?,
+                    "deletedAt": Value::Null,
                 }))
             })?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
+    }
+
+    pub fn get_space_json(&self, space_id: &str) -> Result<Option<Value>, SqliteStoreError> {
+        self.conn
+            .query_row(
+                "SELECT space_id, name, icon, sort_order, created_at, updated_at, owner_client_id
+                 FROM projection_spaces WHERE space_id = ?1 AND deleted_at IS NULL LIMIT 1",
+                params![space_id],
+                |r| {
+                    Ok(json!({
+                        "id": r.get::<_, String>(0)?,
+                        "name": r.get::<_, String>(1)?,
+                        "icon": r.get::<_, String>(2)?,
+                        "sortOrder": r.get::<_, i64>(3)?.max(0),
+                        "ownerClientId": r.get::<_, Option<String>>(6)?,
+                        "createdAt": r.get::<_, String>(4)?,
+                        "updatedAt": r.get::<_, String>(5)?,
+                        "deletedAt": Value::Null,
+                    }))
+                },
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn upsert_space(
+        &self,
+        space_id: &str,
+        name: &str,
+        icon: &str,
+        owner_client_id: Option<&str>,
+        created_at: &str,
+        updated_at: &str,
+    ) -> Result<Value, SqliteStoreError> {
+        let next_order: i64 = self.conn.query_row(
+            "SELECT COALESCE(MAX(sort_order) + 1, 0) FROM projection_spaces WHERE deleted_at IS NULL",
+            [],
+            |r| r.get(0),
+        )?;
+        self.conn.execute(
+            "INSERT INTO projection_spaces (space_id, name, icon, sort_order, created_at, updated_at, deleted_at, owner_client_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7)
+             ON CONFLICT(space_id) DO UPDATE SET
+               name = excluded.name,
+               icon = excluded.icon,
+               updated_at = excluded.updated_at,
+               deleted_at = NULL",
+            params![space_id, name, icon, next_order, created_at, updated_at, owner_client_id],
+        )?;
+        Ok(self.get_space_json(space_id)?.unwrap_or_else(|| {
+            json!({
+                "id": space_id,
+                "name": name,
+                "icon": icon,
+                "sortOrder": next_order.max(0),
+                "ownerClientId": owner_client_id,
+                "createdAt": created_at,
+                "updatedAt": updated_at,
+                "deletedAt": Value::Null,
+            })
+        }))
+    }
+
+    pub fn update_space_meta(
+        &self,
+        space_id: &str,
+        name: Option<&str>,
+        icon: Option<&str>,
+        updated_at: &str,
+    ) -> Result<bool, SqliteStoreError> {
+        let changed = self.conn.execute(
+            "UPDATE projection_spaces SET
+               name = COALESCE(?1, name),
+               icon = COALESCE(?2, icon),
+               updated_at = ?3
+             WHERE space_id = ?4 AND deleted_at IS NULL",
+            params![name, icon, updated_at, space_id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn soft_delete_space(&self, space_id: &str, updated_at: &str) -> Result<bool, SqliteStoreError> {
+        let changed = self.conn.execute(
+            "UPDATE projection_spaces SET deleted_at = ?1, updated_at = ?1 WHERE space_id = ?2 AND deleted_at IS NULL",
+            params![updated_at, space_id],
+        )?;
+        let _ = self.conn.execute(
+            "UPDATE projection_projects SET space_id = NULL, updated_at = ?1 WHERE space_id = ?2 AND deleted_at IS NULL",
+            params![updated_at, space_id],
+        );
+        Ok(changed > 0)
+    }
+
+    pub fn reorder_spaces(&self, ordered_ids: &[String], updated_at: &str) -> Result<(), SqliteStoreError> {
+        for (idx, sid) in ordered_ids.iter().enumerate() {
+            self.conn.execute(
+                "UPDATE projection_spaces SET sort_order = ?1, updated_at = ?2 WHERE space_id = ?3 AND deleted_at IS NULL",
+                params![idx as i64, updated_at, sid],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn assign_projects_to_space(
+        &self,
+        space_id: &str,
+        project_ids: &[String],
+        updated_at: &str,
+    ) -> Result<(), SqliteStoreError> {
+        for pid in project_ids {
+            self.conn.execute(
+                "UPDATE projection_projects SET space_id = ?1, updated_at = ?2 WHERE project_id = ?3 AND deleted_at IS NULL",
+                params![space_id, updated_at, pid],
+            )?;
+        }
+        Ok(())
     }
 
     // -----------------------------------------------------------------------
@@ -879,6 +1796,90 @@ impl SqliteStore {
             self.conn.execute(
                 "UPDATE todos SET title = COALESCE(?1, title), notes = COALESCE(?2, notes), priority = COALESCE(?3, priority), updated_at = ?4 WHERE todo_id = ?5",
                 params![title, notes, priority, now, todo_id],
+            )?;
+        }
+        self.conn
+            .query_row(
+                "SELECT todo_id, title, notes, priority, project_id, due_date, thread_id, delegation_base_turn_id, linked_at, completed_at, created_at, updated_at, owner_client_id FROM todos WHERE todo_id = ?1",
+                params![todo_id],
+                |r| {
+                    Ok(json!({
+                        "id": r.get::<_, String>(0)?,
+                        "title": r.get::<_, String>(1)?,
+                        "notes": r.get::<_, String>(2)?,
+                        "priority": r.get::<_, String>(3)?,
+                        "projectId": r.get::<_, Option<String>>(4)?,
+                        "dueDate": r.get::<_, Option<String>>(5)?,
+                        "threadId": r.get::<_, Option<String>>(6)?,
+                        "delegationBaseTurnId": r.get::<_, Option<String>>(7)?,
+                        "linkedAt": r.get::<_, Option<String>>(8)?,
+                        "completedAt": r.get::<_, Option<String>>(9)?,
+                        "createdAt": r.get::<_, String>(10)?,
+                        "updatedAt": r.get::<_, String>(11)?,
+                        "ownerClientId": r.get::<_, Option<String>>(12)?,
+                    }))
+                },
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_todo_full(
+        &self,
+        todo_id: &str,
+        title: Option<&str>,
+        notes: Option<&str>,
+        priority: Option<&str>,
+        completed: Option<bool>,
+        project_id: Option<Option<&str>>,
+        due_date: Option<Option<&str>>,
+        thread_id: Option<Option<&str>>,
+        delegation_base_turn_id: Option<Option<&str>>,
+        expected_thread_id: Option<Option<&str>>,
+    ) -> Result<Option<Value>, SqliteStoreError> {
+        if let Some(expected) = expected_thread_id {
+            let current_thread: Option<String> = self
+                .conn
+                .query_row(
+                    "SELECT thread_id FROM todos WHERE todo_id = ?1",
+                    params![todo_id],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .flatten();
+            if current_thread.as_deref() != expected {
+                return Ok(None);
+            }
+        }
+        let now = now_iso();
+        let updated = self.update_todo(todo_id, title, notes, priority, completed)?;
+        if updated.is_none() {
+            return Ok(None);
+        }
+        if let Some(pid) = project_id {
+            self.conn.execute(
+                "UPDATE todos SET project_id = ?1, updated_at = ?2 WHERE todo_id = ?3",
+                params![pid, now, todo_id],
+            )?;
+        }
+        if let Some(dd) = due_date {
+            self.conn.execute(
+                "UPDATE todos SET due_date = ?1, updated_at = ?2 WHERE todo_id = ?3",
+                params![dd, now, todo_id],
+            )?;
+        }
+        if let Some(tid) = thread_id {
+            let linked_at = tid.map(|_| now.as_str());
+            self.conn.execute(
+                "UPDATE todos SET thread_id = ?1, linked_at = ?2, updated_at = ?3 WHERE todo_id = ?4",
+                params![tid, linked_at, now, todo_id],
+            )?;
+        }
+        if let Some(dbtid) = delegation_base_turn_id {
+            self.conn.execute(
+                "UPDATE todos SET delegation_base_turn_id = ?1, updated_at = ?2 WHERE todo_id = ?3",
+                params![dbtid, now, todo_id],
             )?;
         }
         self.conn
@@ -1610,4 +2611,144 @@ impl SqliteStore {
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
     }
+
+    pub fn query_stats_raw_data(&self) -> Result<StatsRawData, SqliteStoreError> {
+        let mut projects = Vec::new();
+        if let Ok(mut stmt) = self.conn.prepare(
+            "SELECT project_id, kind, title, workspace_root FROM projection_projects",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok(StatsProjectRow {
+                    project_id: r.get(0)?,
+                    kind: r.get(1)?,
+                    title: r.get(2)?,
+                    workspace_root: r.get(3)?,
+                })
+            }) {
+                projects = rows.flatten().collect();
+            }
+        }
+
+        let mut threads = Vec::new();
+        if let Ok(mut stmt) = self.conn.prepare(
+            "SELECT thread_id, project_id, model_selection_json, created_at, updated_at
+             FROM projection_threads",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok(StatsThreadRow {
+                    thread_id: r.get(0)?,
+                    project_id: r.get(1)?,
+                    model_selection_json: r.get(2)?,
+                    created_at: r.get(3)?,
+                    updated_at: r.get(4)?,
+                })
+            }) {
+                threads = rows.flatten().collect();
+            }
+        }
+
+        let mut prompts = Vec::new();
+        if let Ok(mut stmt) = self.conn.prepare(
+            "SELECT thread_id, created_at FROM projection_thread_messages WHERE role = 'user'",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok(StatsPromptRow {
+                    thread_id: r.get(0)?,
+                    created_at: r.get(1)?,
+                })
+            }) {
+                prompts = rows.flatten().collect();
+            }
+        }
+
+        let mut turns = Vec::new();
+        if let Ok(mut stmt) = self.conn.prepare(
+            "SELECT turn_id, thread_id, state, requested_at, completed_at FROM projection_turns",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok(StatsTurnRow {
+                    turn_id: r.get(0)?,
+                    thread_id: r.get(1)?,
+                    state: r.get(2)?,
+                    requested_at: r.get(3)?,
+                    completed_at: r.get(4)?,
+                })
+            }) {
+                turns = rows.flatten().collect();
+            }
+        }
+
+        let mut sessions = Vec::new();
+        if let Ok(mut stmt) = self.conn.prepare(
+            "SELECT thread_id, provider_name, status, updated_at FROM projection_thread_sessions",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok(StatsSessionRow {
+                    thread_id: r.get(0)?,
+                    provider_name: r.get(1)?,
+                    status: r.get(2)?,
+                    updated_at: r.get(3)?,
+                })
+            }) {
+                sessions = rows.flatten().collect();
+            }
+        }
+
+        Ok(StatsRawData {
+            projects,
+            threads,
+            prompts,
+            turns,
+            sessions,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct StatsRawData {
+    pub projects: Vec<StatsProjectRow>,
+    pub threads: Vec<StatsThreadRow>,
+    pub prompts: Vec<StatsPromptRow>,
+    pub turns: Vec<StatsTurnRow>,
+    pub sessions: Vec<StatsSessionRow>,
+}
+
+#[derive(Debug, Clone)]
+pub struct StatsProjectRow {
+    pub project_id: String,
+    pub kind: String,
+    pub title: String,
+    pub workspace_root: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct StatsThreadRow {
+    pub thread_id: String,
+    pub project_id: String,
+    pub model_selection_json: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct StatsPromptRow {
+    pub thread_id: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct StatsTurnRow {
+    pub turn_id: String,
+    pub thread_id: String,
+    pub state: String,
+    pub requested_at: String,
+    pub completed_at: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct StatsSessionRow {
+    pub thread_id: String,
+    pub provider_name: Option<String>,
+    pub status: String,
+    pub updated_at: String,
 }

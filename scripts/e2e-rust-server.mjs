@@ -302,7 +302,7 @@ async function runCoreSuite() {
     );
 
     await check(
-      "WS orchestration project.create + thread.create (enforces effort) + getSnapshot",
+      "WS orchestration project.create + thread.create (validates model, accepts default effort) + getSnapshot",
       async () => {
         await ws.call("orchestration.dispatchCommand", {
           type: "project.create",
@@ -320,12 +320,12 @@ async function runCoreSuite() {
             threadId: "t-bad",
             projectId: "proj-1",
             title: "Bad",
-            modelSelection: { provider: "codex", model: "gpt-5.4", options: {} },
+            modelSelection: { provider: "codex", model: "", options: {} },
           });
         } catch (e) {
-          if (String(e).toLowerCase().includes("effort")) rejected = true;
+          if (String(e).toLowerCase().includes("model")) rejected = true;
         }
-        if (!rejected) throw new Error("Expected thread.create without effort to fail");
+        if (!rejected) throw new Error("Expected thread.create with empty model to fail");
         await ws.call("orchestration.dispatchCommand", {
           type: "thread.create",
           commandId: "cmd-t1",
@@ -335,7 +335,7 @@ async function runCoreSuite() {
           modelSelection: {
             provider: "codex",
             model: "gpt-5.4",
-            options: { reasoningEffort: "medium" },
+            options: {},
           },
         });
         const snap = await ws.call("orchestration.getSnapshot");
@@ -420,7 +420,7 @@ async function runCoreSuite() {
       await ws.call("todo.delete", { id: created.id });
     });
 
-    await check("WS automation.* CRUD + mandatory effort enforcement", async () => {
+    await check("WS automation.* CRUD + model validation", async () => {
       let rejected = false;
       try {
         await ws.call("automation.create", {
@@ -428,12 +428,12 @@ async function runCoreSuite() {
           name: "Bad",
           prompt: "x",
           schedule: { type: "manual" },
-          modelSelection: { provider: "codex", model: "gpt-5.4", options: {} },
+          modelSelection: { provider: "codex", model: "", options: {} },
         });
       } catch (e) {
-        if (String(e).toLowerCase().includes("effort")) rejected = true;
+        if (String(e).toLowerCase().includes("model")) rejected = true;
       }
-      if (!rejected) throw new Error("Expected automation without effort to fail");
+      if (!rejected) throw new Error("Expected automation with empty model to fail");
       const auto = await ws.call("automation.create", {
         projectId: "proj-1",
         name: "Good",
@@ -576,7 +576,8 @@ async function runCoreSuite() {
         const detail = await ws.call("orchestration.getThreadDetailSnapshot", {
           threadId: "thread-1",
         });
-        const found = (detail.messages ?? []).find(
+        const msgs = detail?.thread?.messages ?? detail?.messages ?? [];
+        const found = msgs.find(
           (m) => m.role === "assistant" && typeof m.text === "string" && m.text.length > 0,
         );
         if (found) {
@@ -1064,8 +1065,9 @@ async function runFrontendChromeSuite() {
             const detail = await ws2.call("orchestration.getThreadDetailSnapshot", {
               threadId: "t-1",
             });
+            const msgs = detail?.thread?.messages ?? detail?.messages ?? [];
             if (
-              (detail.messages ?? []).some(
+              msgs.some(
                 (m) =>
                   m.role === "assistant" && String(m.text ?? "").includes("BROWSER_RUST_LIVE_OK"),
               )

@@ -202,7 +202,7 @@ pub async fn stream_turn_handler(
     State(state): State<Arc<AppState>>,
     Json(request): Json<StartTurnRequest>,
 ) -> Response {
-    if let Err(err) = validate_model_selection_effort(&request.model_selection, true, Some("Turn"))
+    if let Err(err) = validate_model_selection_effort(&request.model_selection, false, Some("Turn"))
     {
         return (
             StatusCode::BAD_REQUEST,

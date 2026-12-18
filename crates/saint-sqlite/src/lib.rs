@@ -505,6 +505,25 @@ impl SqliteStore {
         Ok(rows)
     }
 
+    /// Appends one event to `orchestration_events`, automatically allocating the next
+    /// `stream_version` for `(aggregate_kind, stream_id)` so `UNIQUE(aggregate_kind, stream_id, stream_version)`
+    /// never collides on existing databases. Returns `(sequence, stream_version)`.
+    pub fn append_orchestration_event_auto(
+        &self,
+        event: &mut NewOrchestrationEvent,
+    ) -> Result<(i64, i64), SqliteStoreError> {
+        let next_ver: i64 = self.conn.query_row(
+            "SELECT COALESCE(MAX(stream_version), 0) + 1
+             FROM orchestration_events
+             WHERE aggregate_kind = ?1 AND stream_id = ?2",
+            rusqlite::params![event.aggregate_kind, event.stream_id],
+            |row| row.get(0),
+        )?;
+        event.stream_version = next_ver;
+        let seq = self.append_orchestration_event(event)?;
+        Ok((seq, next_ver))
+    }
+
     /// Returns total orchestration event count (useful for replay parity checks).
     pub fn orchestration_event_count(&self) -> Result<i64, SqliteStoreError> {
         let count: i64 =
@@ -513,6 +532,16 @@ impl SqliteStore {
                     row.get(0)
                 })?;
         Ok(count)
+    }
+
+    /// Returns the highest persisted orchestration event sequence (0 when empty).
+    pub fn orchestration_max_sequence(&self) -> Result<i64, SqliteStoreError> {
+        let max_seq: i64 = self.conn.query_row(
+            "SELECT COALESCE(MAX(sequence), 0) FROM orchestration_events",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(max_seq)
     }
 }
 

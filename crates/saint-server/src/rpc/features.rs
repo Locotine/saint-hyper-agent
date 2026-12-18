@@ -190,6 +190,18 @@ pub async fn handle(
     request_id: String,
     out_tx: mpsc::Sender<String>,
 ) -> RpcOutcome {
+    handle_with_scope(state, method, payload, request_id, out_tx, None).await
+}
+
+pub async fn handle_with_scope(
+    state: Arc<AppState>,
+    method: &str,
+    payload: Value,
+    request_id: String,
+    out_tx: mpsc::Sender<String>,
+    client_scope: Option<String>,
+) -> RpcOutcome {
+    let scope_ref = client_scope.as_deref();
     match method {
         // --- Streaming subscriptions ---
         "terminal.subscribeEvents" => {
@@ -273,6 +285,29 @@ pub async fn handle(
                 .get("shell")
                 .and_then(Value::as_str)
                 .map(ToString::to_string);
+            let stream_output = payload
+                .get("streamOutput")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let mut env_map = state.gitlab_auth.child_env_for_scope(scope_ref).await;
+            if let Some(obj) = payload.get("env").and_then(Value::as_object) {
+                for (k, v) in obj {
+                    if let Some(s) = v.as_str() {
+                        env_map.insert(k.clone(), s.to_string());
+                    }
+                }
+            }
+            let initial_command = payload
+                .get("initialCommand")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(ToString::to_string)
+                .or_else(|| {
+                    payload
+                        .get("providerAuthInstanceId")
+                        .and_then(Value::as_str)
+                        .and_then(|inst_id| resolve_provider_auth_command(&state, inst_id))
+                });
             let res = state
                 .terminal
                 .open(TerminalOpenOptions {
@@ -282,8 +317,9 @@ pub async fn handle(
                     shell,
                     cols,
                     rows,
-                    env: None,
-                    initial_command: None,
+                    env: if env_map.is_empty() { None } else { Some(env_map) },
+                    initial_command,
+                    stream_output,
                 })
                 .map(|s| serde_json::to_value(s).unwrap_or_else(|_| json!({})))
                 .map_err(|e| RpcError::new(e.to_string()));
@@ -299,12 +335,21 @@ pub async fn handle(
                 .and_then(Value::as_str)
                 .unwrap_or("default");
             let data = payload.get("data").and_then(Value::as_str).unwrap_or("");
+            let only_if_idle = payload
+                .get("onlyIfIdle")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             RpcOutcome::Unary(
                 state
                     .terminal
-                    .write(thread_id, terminal_id, data)
+                    .write_with_options(thread_id, terminal_id, data, only_if_idle)
                     .map(|_| Value::Null)
-                    .map_err(|e| RpcError::new(e.to_string())),
+                    .map_err(|e| match e {
+                        saint_terminal::TerminalError::Busy(msg) => {
+                            RpcError::with_code(msg, "TERMINAL_BUSY")
+                        }
+                        other => RpcError::new(other.to_string()),
+                    }),
             )
         }
         "terminal.resize" => {
@@ -358,10 +403,25 @@ pub async fn handle(
                 .map(ToString::to_string);
             let cols = payload.get("cols").and_then(Value::as_u64).map(|v| v as u16);
             let rows = payload.get("rows").and_then(Value::as_u64).map(|v| v as u16);
+            let mut env_map = state.gitlab_auth.child_env_for_scope(scope_ref).await;
+            if let Some(obj) = payload.get("env").and_then(Value::as_object) {
+                for (k, v) in obj {
+                    if let Some(s) = v.as_str() {
+                        env_map.insert(k.clone(), s.to_string());
+                    }
+                }
+            }
             RpcOutcome::Unary(
                 state
                     .terminal
-                    .restart(thread_id, terminal_id, cwd, cols, rows)
+                    .restart_with_env(
+                        thread_id,
+                        terminal_id,
+                        cwd,
+                        cols,
+                        rows,
+                        if env_map.is_empty() { None } else { Some(env_map) },
+                    )
                     .map(|s| serde_json::to_value(s).unwrap_or_else(|_| json!({})))
                     .map_err(|e| RpcError::new(e.to_string())),
             )
@@ -372,12 +432,21 @@ pub async fn handle(
                 .and_then(Value::as_str)
                 .unwrap_or("default");
             let terminal_id = payload.get("terminalId").and_then(Value::as_str);
+            let only_if_idle = payload
+                .get("onlyIfIdle")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             RpcOutcome::Unary(
                 state
                     .terminal
-                    .close(thread_id, terminal_id)
+                    .close_with_options(thread_id, terminal_id, only_if_idle)
                     .map(|_| Value::Null)
-                    .map_err(|e| RpcError::new(e.to_string())),
+                    .map_err(|e| match e {
+                        saint_terminal::TerminalError::Busy(msg) => {
+                            RpcError::with_code(msg, "TERMINAL_BUSY")
+                        }
+                        other => RpcError::new(other.to_string()),
+                    }),
             )
         }
         "terminal.ackOutput" => {
@@ -450,13 +519,48 @@ pub async fn handle(
                 let notes = payload.get("notes").and_then(Value::as_str);
                 let priority = payload.get("priority").and_then(Value::as_str);
                 let completed = payload.get("completed").and_then(Value::as_bool);
+                let project_id = payload
+                    .get("projectId")
+                    .map(|v| v.as_str().filter(|s| !s.trim().is_empty()));
+                let due_date = payload
+                    .get("dueDate")
+                    .map(|v| v.as_str().filter(|s| !s.trim().is_empty()));
+                let thread_id = payload
+                    .get("threadId")
+                    .map(|v| v.as_str().filter(|s| !s.trim().is_empty()));
+                let delegation_base_turn_id = payload
+                    .get("delegationBaseTurnId")
+                    .map(|v| v.as_str().filter(|s| !s.trim().is_empty()));
+                let expected_thread_id = payload
+                    .get("expectedThreadId")
+                    .map(|v| v.as_str().filter(|s| !s.trim().is_empty()));
                 let db = state.db.as_ref().ok_or_else(|| RpcError::new("DB unavailable"))?;
                 let updated = db
                     .lock()
                     .unwrap()
-                    .update_todo(id, title, notes, priority, completed)
+                    .update_todo_full(
+                        id,
+                        title,
+                        notes,
+                        priority,
+                        completed,
+                        project_id,
+                        due_date,
+                        thread_id,
+                        delegation_base_turn_id,
+                        expected_thread_id,
+                    )
                     .map_err(|e| RpcError::new(e.to_string()))?
-                    .ok_or_else(|| RpcError::with_code(format!("Todo not found: {id}"), "NOT_FOUND"))?;
+                    .ok_or_else(|| {
+                        if expected_thread_id.is_some() {
+                            RpcError::with_code(
+                                "Todo thread assignment changed concurrently.",
+                                "CONFLICT",
+                            )
+                        } else {
+                            RpcError::with_code(format!("Todo not found: {id}"), "NOT_FOUND")
+                        }
+                    })?;
                 let _ = state
                     .events
                     .todos
@@ -815,6 +919,7 @@ pub async fn handle(
                 }
                 let project_id = def["projectId"].as_str().unwrap_or_default();
                 let run_id = format!("automation-run:{}", Uuid::new_v4());
+                let needs_thread_create = target_thread.is_none();
                 let thread_id = target_thread.unwrap_or_else(|| format!("auto-thread-{}", Uuid::new_v4()));
                 let msg_id = format!("auto-msg-{}", Uuid::new_v4());
                 let create_cmd_id = format!("auto-create-{run_id}");
@@ -866,6 +971,65 @@ pub async fn handle(
                     "type": "run-upserted",
                     "run": run,
                 }));
+
+                // Dispatch the real thread creation + turn start asynchronously.
+                let state_exec = state.clone();
+                let auto_name = def["name"].as_str().unwrap_or("Automation").to_string();
+                let auto_prompt = def["prompt"].as_str().unwrap_or("").to_string();
+                let auto_model = def["modelSelection"].clone();
+                let auto_runtime_mode = runtime_mode.to_string();
+                let auto_interaction_mode = def["interactionMode"]
+                    .as_str()
+                    .unwrap_or("default")
+                    .to_string();
+                let auto_project_id = project_id.to_string();
+                let auto_thread_id = thread_id.clone();
+                let create_cmd_owned = create_cmd_id.clone();
+                let turn_cmd_owned = turn_cmd_id.clone();
+                let msg_id_owned = msg_id.clone();
+                tokio::spawn(async move {
+                    if needs_thread_create {
+                        let create_cmd = json!({
+                            "type": "thread.create",
+                            "commandId": create_cmd_owned,
+                            "threadId": auto_thread_id,
+                            "projectId": auto_project_id,
+                            "title": auto_name,
+                            "modelSelection": auto_model,
+                            "runtimeMode": auto_runtime_mode,
+                            "interactionMode": auto_interaction_mode,
+                            "createdAt": now_iso(),
+                        });
+                        let _ = crate::rpc::orchestration::dispatch_command(
+                            state_exec.clone(),
+                            create_cmd,
+                        )
+                        .await;
+                    }
+                    if !auto_prompt.trim().is_empty() {
+                        let turn_cmd = json!({
+                            "type": "thread.turn.start",
+                            "commandId": turn_cmd_owned,
+                            "threadId": auto_thread_id,
+                            "message": {
+                                "messageId": msg_id_owned,
+                                "role": "user",
+                                "text": auto_prompt,
+                                "attachments": [],
+                            },
+                            "modelSelection": auto_model,
+                            "runtimeMode": auto_runtime_mode,
+                            "interactionMode": auto_interaction_mode,
+                            "createdAt": now_iso(),
+                        });
+                        let _ = crate::rpc::orchestration::dispatch_command(
+                            state_exec,
+                            turn_cmd,
+                        )
+                        .await;
+                    }
+                });
+
                 Ok(json!({ "run": run }))
             })();
             RpcOutcome::Unary(res)
@@ -1074,6 +1238,24 @@ pub async fn handle(
                         &run_record.to_string(),
                     );
                 }
+                let spec_clone = spec.clone();
+                let flow_id_exec = flow_id.clone();
+                let project_id_exec = project_id.to_string();
+                let ms_exec = ms.clone();
+                let runtime_mode_exec = runtime_mode.to_string();
+                let state_exec = state.clone();
+                tokio::spawn(async move {
+                    run_flow_dag_async(
+                        state_exec,
+                        flow_id_exec,
+                        project_id_exec,
+                        spec_clone,
+                        ms_exec,
+                        runtime_mode_exec,
+                    )
+                    .await;
+                });
+
                 Ok(json!({
                     "run": run_record,
                     "nodes": node_records,
@@ -1120,8 +1302,16 @@ pub async fn handle(
                         }
                     })
                     .collect();
-                let rel = format!("flows/{}.yaml", slug.trim_matches('-'));
-                let full = Path::new(root).join(&rel);
+                let clean_slug = slug.trim_matches('-');
+                if clean_slug.is_empty() {
+                    return Err(RpcError::with_code(
+                        "Flow name must contain alphanumeric characters.",
+                        "INVALID_INPUT",
+                    ));
+                }
+                let rel = format!("flows/{clean_slug}.yaml");
+                let full = crate::http_native::resolve_contained_path(Path::new(root), &rel)
+                    .map_err(RpcError::new)?;
                 if let Some(parent) = full.parent() {
                     let _ = std::fs::create_dir_all(parent);
                 }
@@ -1503,6 +1693,115 @@ pub async fn handle(
             format!("Unsupported feature RPC: {other}"),
             "METHOD_NOT_FOUND",
         ))),
+    }
+}
+
+fn resolve_provider_auth_command(state: &AppState, instance_id: &str) -> Option<String> {
+    let settings = state
+        .settings_cache
+        .read()
+        .ok()
+        .and_then(|g| g.clone());
+    let provider_kind = settings
+        .as_ref()
+        .and_then(|s| s.get("providerInstances"))
+        .and_then(Value::as_array)
+        .and_then(|arr| {
+            arr.iter()
+                .find(|inst| inst.get("id").and_then(Value::as_str) == Some(instance_id))
+                .and_then(|inst| inst.get("provider").and_then(Value::as_str))
+                .map(ToString::to_string)
+        })
+        .unwrap_or_else(|| instance_id.to_string());
+
+    let cmd = match provider_kind.as_str() {
+        "claudeAgent" | "claude" => "claude auth login",
+        "codex" => "codex login",
+        "antigravity" | "gemini" => "agy auth login",
+        "cursor" => "cursor-agent login",
+        "opencode" => "opencode auth login",
+        "copilot" => "gh auth login",
+        _ => return None,
+    };
+    Some(cmd.to_string())
+}
+
+async fn run_flow_dag_async(
+    state: Arc<AppState>,
+    flow_id: String,
+    project_id: String,
+    spec: Value,
+    model_selection: Value,
+    runtime_mode: String,
+) {
+    let Some(nodes) = spec.get("nodes").and_then(Value::as_array).cloned() else {
+        return;
+    };
+    if let Some(node) = nodes.into_iter().next() {
+        // Re-check run status before launching the entry node (respects pause/cancel/killAll).
+        let still_running = state
+            .db
+            .as_ref()
+            .and_then(|db| db.lock().ok()?.get_flow_run_view(&flow_id).ok().flatten())
+            .and_then(|v| {
+                v.pointer("/run/status")
+                    .and_then(Value::as_str)
+                    .map(|s| s == "running")
+            })
+            .unwrap_or(false);
+        if !still_running {
+            return;
+        }
+        let node_id = node["id"].as_str().unwrap_or("step").to_string();
+        let role = node["role"].as_str().unwrap_or("Agent").to_string();
+        let prompt = node["prompt"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("Execute flow step")
+            .to_string();
+        let thread_id = format!("flow-{}-{}-{}", &flow_id[..flow_id.len().min(12)], node_id, &Uuid::new_v4().to_string()[..6]);
+        let now = now_iso();
+        if let Some(db) = &state.db {
+            if let Ok(guard) = db.lock() {
+                let _ = guard.update_flow_node_status(&flow_id, &node_id, "running", Some(&thread_id));
+            }
+        }
+        let create_cmd = json!({
+            "type": "thread.create",
+            "commandId": format!("flow-create-{flow_id}-{node_id}"),
+            "threadId": thread_id,
+            "projectId": project_id,
+            "title": format!("[{role}] {node_id}"),
+            "modelSelection": model_selection,
+            "runtimeMode": runtime_mode,
+            "interactionMode": "default",
+            "createdAt": now,
+        });
+        let _ = crate::rpc::orchestration::dispatch_command(state.clone(), create_cmd).await;
+        let turn_cmd = json!({
+            "type": "thread.turn.start",
+            "commandId": format!("flow-turn-{flow_id}-{node_id}"),
+            "threadId": thread_id,
+            "message": {
+                "messageId": format!("flow-msg-{}", Uuid::new_v4()),
+                "role": "user",
+                "text": format!("Role: {role}\n\n{prompt}"),
+                "attachments": [],
+            },
+            "modelSelection": model_selection,
+            "runtimeMode": runtime_mode,
+            "interactionMode": "default",
+            "createdAt": now_iso(),
+        });
+        let dispatched = crate::rpc::orchestration::dispatch_command(state.clone(), turn_cmd).await;
+        if dispatched.is_err() {
+            if let Some(db) = &state.db {
+                if let Ok(guard) = db.lock() {
+                    let _ = guard.update_flow_node_status(&flow_id, &node_id, "failed", Some(&thread_id));
+                    let _ = guard.update_flow_run_status(&flow_id, "failed", &now_iso());
+                }
+            }
+        }
     }
 }
 

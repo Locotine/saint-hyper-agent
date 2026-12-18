@@ -6,6 +6,8 @@ use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
 async fn main() {
+    saint_server::path_env::hydrate_process_path();
+
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .init();
@@ -24,6 +26,7 @@ async fn main() {
     };
     let state = AppState::from_config(config.clone());
     let terminal_for_shutdown = state.terminal.clone();
+    let gitlab_auth_for_shutdown = state.gitlab_auth.clone();
     if config.upstream_url.is_none() {
         state.start_keybindings_runtime();
         saint_server::pr_auto_fix::spawn_pr_auto_fix_watcher(state.clone());
@@ -45,16 +48,18 @@ async fn main() {
         "Saint running (saint-server Rust)"
     );
 
+    let state_for_idle = state.clone();
     let app = build_router(state);
     axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
+        .with_graceful_shutdown(shutdown_signal(state_for_idle))
         .await
         .expect("axum serve");
 
+    gitlab_auth_for_shutdown.dispose_all().await;
     terminal_for_shutdown.close_all();
 }
 
-async fn shutdown_signal() {
+async fn shutdown_signal(state: AppState) {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
     };
@@ -89,9 +94,40 @@ async fn shutdown_signal() {
         }
     };
 
+    let idle_exit = async move {
+        let idle_ms = std::env::var("SAINT_IDLE_EXIT_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&ms| ms > 0);
+        let Some(idle_ms) = idle_ms else {
+            std::future::pending::<()>().await;
+            return;
+        };
+        let idle_dur = std::time::Duration::from_millis(idle_ms);
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(10));
+        loop {
+            interval.tick().await;
+            let active = state
+                .active_ws_connections
+                .load(std::sync::atomic::Ordering::SeqCst);
+            if active > 0 {
+                continue;
+            }
+            let elapsed = state
+                .last_ws_activity_at
+                .lock()
+                .map(|t| t.elapsed())
+                .unwrap_or_default();
+            if elapsed >= idle_dur {
+                break;
+            }
+        }
+    };
+
     tokio::select! {
         _ = ctrl_c => tracing::info!("saint-server received SIGINT"),
         _ = terminate => tracing::info!("saint-server received SIGTERM"),
         _ = parent_stdin_eof => tracing::info!("saint-server parent stdin closed; shutting down"),
+        _ = idle_exit => tracing::info!("saint-server idle timeout reached with 0 active clients; shutting down"),
     }
 }

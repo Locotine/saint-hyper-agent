@@ -1,5 +1,6 @@
 //! Native Git operations for `saint-server` (Phase 1 hot-path offload).
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::process::Command;
 
@@ -42,9 +43,33 @@ pub struct GitBranchInfo {
     pub upstream: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitBranchDetailed {
+    pub name: String,
+    pub is_remote: bool,
+    pub remote_name: Option<String>,
+    pub current: bool,
+    pub is_default: bool,
+    pub worktree_path: Option<String>,
+}
+
 fn run_git(cwd: &Path, args: &[&str]) -> Result<String, GitError> {
+    run_git_with_env(cwd, args, None)
+}
+
+pub fn run_git_with_env(
+    cwd: &Path,
+    args: &[&str],
+    extra_env: Option<&HashMap<String, String>>,
+) -> Result<String, GitError> {
     let mut cmd = Command::new("git");
     cmd.args(args).current_dir(cwd).env("LC_ALL", "C");
+    if let Some(env_map) = extra_env {
+        for (k, v) in env_map {
+            cmd.env(k, v);
+        }
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -58,6 +83,236 @@ fn run_git(cwd: &Path, args: &[&str]) -> Result<String, GitError> {
         });
     }
     Ok(String::from_utf8_lossy(&output.stdout).to_string())
+}
+
+pub fn git_has_origin_remote(cwd: &Path) -> bool {
+    run_git(cwd, &["remote", "get-url", "origin"])
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false)
+}
+
+pub fn git_per_file_numstat(cwd: &Path) -> HashMap<String, (u32, u32)> {
+    let mut map: HashMap<String, (u32, u32)> = HashMap::new();
+    let out = if run_git(cwd, &["rev-parse", "--verify", "HEAD"]).is_ok() {
+        run_git(cwd, &["diff", "HEAD", "--numstat"]).unwrap_or_default()
+    } else {
+        let mut combined = run_git(cwd, &["diff", "--cached", "--numstat"]).unwrap_or_default();
+        let unstaged = run_git(cwd, &["diff", "--numstat"]).unwrap_or_default();
+        if !unstaged.is_empty() {
+            if !combined.is_empty() && !combined.ends_with('\n') {
+                combined.push('\n');
+            }
+            combined.push_str(&unstaged);
+        }
+        combined
+    };
+    for line in out.lines() {
+        let mut parts = line.split('\t');
+        let ins = parts.next().unwrap_or("0").parse::<u32>().unwrap_or(0);
+        let del = parts.next().unwrap_or("0").parse::<u32>().unwrap_or(0);
+        if let Some(path) = parts.next() {
+            let trimmed = path.trim();
+            if !trimmed.is_empty() {
+                let entry = map.entry(trimmed.to_string()).or_insert((0, 0));
+                entry.0 = entry.0.saturating_add(ins);
+                entry.1 = entry.1.saturating_add(del);
+            }
+        }
+    }
+    map
+}
+
+pub fn git_worktree_branches(cwd: &Path) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let Ok(out) = run_git(cwd, &["worktree", "list", "--porcelain"]) else {
+        return map;
+    };
+    let mut cur_path: Option<String> = None;
+    for line in out.lines() {
+        if let Some(p) = line.strip_prefix("worktree ") {
+            cur_path = Some(p.trim().to_string());
+        } else if let Some(b) = line.strip_prefix("branch refs/heads/") {
+            if let Some(ref p) = cur_path {
+                map.insert(b.trim().to_string(), p.clone());
+            }
+        } else if line.trim().is_empty() {
+            cur_path = None;
+        }
+    }
+    map
+}
+
+pub fn git_default_branch_name(cwd: &Path) -> Option<String> {
+    if let Ok(sym) = run_git(cwd, &["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"]) {
+        let trimmed = sym.trim();
+        if let Some(short) = trimmed.strip_prefix("origin/") {
+            if !short.is_empty() {
+                return Some(short.to_string());
+            }
+        }
+    }
+    for candidate in ["main", "master"] {
+        if run_git(cwd, &["show-ref", "--verify", "--quiet", &format!("refs/heads/{candidate}")]).is_ok() {
+            return Some(candidate.to_string());
+        }
+    }
+    None
+}
+
+pub fn git_list_branches_detailed(cwd: &Path) -> Result<Vec<GitBranchDetailed>, GitError> {
+    let wt_map = git_worktree_branches(cwd);
+    let default_name = git_default_branch_name(cwd);
+    let local_out = run_git(
+        cwd,
+        &[
+            "for-each-ref",
+            "--format=%(HEAD)\t%(refname:short)",
+            "refs/heads",
+        ],
+    )?;
+    let mut branches = Vec::new();
+    let mut local_count = 0usize;
+    for line in local_out.lines() {
+        let mut parts = line.split('\t');
+        let head = parts.next().unwrap_or("");
+        let name = parts.next().unwrap_or("").trim();
+        if name.is_empty() {
+            continue;
+        }
+        local_count += 1;
+        let current = head == "*";
+        let is_default = default_name
+            .as_deref()
+            .map(|d| d == name)
+            .unwrap_or_else(|| matches!(name, "main" | "master"));
+        branches.push(GitBranchDetailed {
+            name: name.to_string(),
+            is_remote: false,
+            remote_name: None,
+            current,
+            is_default,
+            worktree_path: wt_map.get(name).cloned(),
+        });
+    }
+    if local_count == 1 {
+        if let Some(only) = branches.first_mut() {
+            if only.current {
+                only.is_default = true;
+            }
+        }
+    }
+
+    if let Ok(remote_out) = run_git(
+        cwd,
+        &["for-each-ref", "--format=%(refname:short)", "refs/remotes"],
+    ) {
+        for line in remote_out.lines() {
+            let full = line.trim();
+            if full.is_empty() || full.ends_with("/HEAD") || !full.contains('/') {
+                continue;
+            }
+            let remote_name = full.split('/').next().map(ToString::to_string);
+            branches.push(GitBranchDetailed {
+                name: full.to_string(),
+                is_remote: true,
+                remote_name,
+                current: false,
+                is_default: false,
+                worktree_path: None,
+            });
+        }
+    }
+
+    Ok(branches)
+}
+
+pub fn git_current_head_sha(cwd: &Path) -> Option<String> {
+    run_git(cwd, &["rev-parse", "HEAD"])
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+pub fn git_publish_branch(
+    cwd: &Path,
+    branch: &str,
+    extra_env: Option<&HashMap<String, String>>,
+) -> Result<String, GitError> {
+    run_git_with_env(cwd, &["push", "-u", "origin", branch], extra_env)
+}
+
+pub fn git_pull_with_env(
+    cwd: &Path,
+    extra_env: Option<&HashMap<String, String>>,
+) -> Result<String, GitError> {
+    run_git_with_env(cwd, &["pull", "--ff-only"], extra_env)
+}
+
+pub fn git_push_with_env(
+    cwd: &Path,
+    remote: Option<&str>,
+    branch: Option<&str>,
+    set_upstream: bool,
+    extra_env: Option<&HashMap<String, String>>,
+) -> Result<String, GitError> {
+    let mut args = vec!["push"];
+    if set_upstream {
+        args.push("-u");
+    }
+    if let Some(r) = remote {
+        args.push(r);
+    }
+    if let Some(b) = branch {
+        args.push(b);
+    }
+    run_git_with_env(cwd, &args, extra_env)
+}
+
+pub fn git_blame_line_at_rev(
+    cwd: &Path,
+    relative_path: &str,
+    line: u32,
+    rev: Option<&str>,
+    base: Option<&str>,
+) -> Result<String, GitError> {
+    let range = format!("{line},{line}");
+    let resolved_rev = if base == Some("branch") {
+        run_git(cwd, &["merge-base", "HEAD", "@{upstream}"])
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    } else {
+        rev.filter(|s| !s.is_empty() && !s.starts_with('-'))
+            .map(ToString::to_string)
+    };
+    let mut args: Vec<&str> = vec!["blame", "-L", &range, "--porcelain"];
+    if let Some(ref r) = resolved_rev {
+        args.push(r.as_str());
+    }
+    args.push("--");
+    args.push(relative_path);
+    run_git(cwd, &args)
+}
+
+pub fn git_create_detached_worktree(
+    cwd: &Path,
+    worktree_path: &str,
+    target_ref: &str,
+    new_branch: Option<&str>,
+    extra_env: Option<&HashMap<String, String>>,
+) -> Result<String, GitError> {
+    let mut args = vec!["worktree", "add"];
+    if let Some(nb) = new_branch.filter(|s| !s.is_empty()) {
+        args.push("-b");
+        args.push(nb);
+        args.push(worktree_path);
+        args.push(target_ref);
+    } else {
+        args.push("--detach");
+        args.push(worktree_path);
+        args.push(target_ref);
+    }
+    run_git_with_env(cwd, &args, extra_env)
 }
 
 pub fn git_status(cwd: &Path) -> Result<GitStatusSummary, GitError> {

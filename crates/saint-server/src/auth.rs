@@ -69,7 +69,7 @@ impl AuthRuntime {
         let mut guard = self.ws_tickets.lock().unwrap();
         let now = Utc::now();
         guard.retain(|_, v| v.expires_at > now);
-        guard.get(token).map(|t| t.session_id.clone())
+        guard.remove(token).map(|t| t.session_id)
     }
 
     pub fn revoke_tickets_for_session(&self, session_id: &str) {
@@ -229,10 +229,55 @@ pub fn should_reject_mutation_origin(
     should_reject_untrusted_origin(headers, config)
 }
 
+fn allows_desktop_bootstrap(config: &ServerConfig) -> bool {
+    config.mode == "desktop" || (config.is_loopback() && config.public_url.is_none())
+}
+
+fn cookie_secure_flag(config: &ServerConfig) -> &'static str {
+    if config
+        .public_url
+        .as_deref()
+        .is_some_and(|u| u.trim().to_ascii_lowercase().starts_with("https://"))
+    {
+        "; Secure"
+    } else {
+        ""
+    }
+}
+
+pub fn percent_decode_query_component(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                let hex_pair = &input[i + 1..i + 3];
+                if let Ok(byte) = u8::from_str_radix(hex_pair, 16) {
+                    out.push(byte);
+                    i += 3;
+                } else {
+                    out.push(bytes[i]);
+                    i += 1;
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 pub fn authenticate_headers(state: &AppState, headers: &HeaderMap) -> Option<AuthenticatedSession> {
     let now = Utc::now().to_rfc3339();
     let (token, source) = if let Some(b) = parse_bearer(headers) {
-        if state.config.is_loopback() && state.config.public_url.is_none() {
+        if allows_desktop_bootstrap(&state.config) {
             if let Some(expected) = &state.config.auth_token {
                 if b == *expected {
                     return Some(AuthenticatedSession {
@@ -278,9 +323,11 @@ pub fn authenticate_ws_upgrade(
     }
     if let Some(q) = query {
         for pair in q.split('&') {
-            if let Some((k, v)) = pair.split_once('=') {
+            if let Some((raw_k, raw_v)) = pair.split_once('=') {
+                let k = percent_decode_query_component(raw_k);
+                let v = percent_decode_query_component(raw_v);
                 if k == "wsToken" {
-                    if let Some(session_id) = state.auth.consume_or_verify_ws_ticket(v) {
+                    if let Some(session_id) = state.auth.consume_or_verify_ws_ticket(&v) {
                         let now = Utc::now().to_rfc3339();
                         if let Some(db) = state.db.as_ref().and_then(|m| m.lock().ok()) {
                             if let Ok(Some(row)) = db.get_active_auth_session(&session_id, &now) {
@@ -294,9 +341,9 @@ pub fn authenticate_ws_upgrade(
                             }
                         }
                     }
-                } else if k == "token" && state.config.is_loopback() && state.config.public_url.is_none() {
+                } else if k == "token" && allows_desktop_bootstrap(&state.config) {
                     if let Some(expected) = &state.config.auth_token {
-                        if v == expected {
+                        if v == *expected {
                             return Ok(Some(AuthenticatedSession {
                                 session_id: "legacy-loopback".to_string(),
                                 role: "owner".to_string(),
@@ -383,7 +430,7 @@ fn consume_bootstrap_grant(
     credential: &str,
     now_str: &str,
 ) -> Result<(String, String, Option<String>), (StatusCode, &'static str)> {
-    if state.config.is_loopback() && state.config.public_url.is_none() {
+    if allows_desktop_bootstrap(&state.config) {
         if let Some(expected) = &state.config.auth_token {
             if credential == expected {
                 return Ok((
@@ -483,7 +530,7 @@ fn post_bootstrap_inner(state: &AppState, credential: &str, bearer: bool) -> Res
         .into_response();
     }
 
-    let secure_flag = if state.config.public_url.is_some() { "; Secure" } else { "" };
+    let secure_flag = cookie_secure_flag(&state.config);
     let cookie = format!(
         "{SESSION_COOKIE_NAME}={session_id}; HttpOnly; Path=/; SameSite=Lax{secure_flag}"
     );
@@ -506,19 +553,29 @@ pub struct PairingTokenInput {
     pub role: Option<String>,
 }
 
+fn error_with_cors(status: StatusCode, msg: &str, headers: &HeaderMap) -> Response {
+    let mut resp = (status, Json(json!({ "error": msg }))).into_response();
+    crate::http_native::attach_dev_cors_headers(&mut resp, headers);
+    resp
+}
+
 pub async fn post_pairing_token(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
     let Some(sess) = authenticate_headers(&state, &headers) else {
-        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "Authentication required." }))).into_response();
+        return error_with_cors(StatusCode::UNAUTHORIZED, "Authentication required.", &headers);
     };
     if should_reject_mutation_origin(&headers, &state.config, &sess.credential_source) {
-        return (StatusCode::FORBIDDEN, Json(json!({ "error": "Trusted request origin required." }))).into_response();
+        return error_with_cors(StatusCode::FORBIDDEN, "Trusted request origin required.", &headers);
     }
     if sess.role != "owner" {
-        return (StatusCode::FORBIDDEN, Json(json!({ "error": "Only owner sessions can create pairing credentials." }))).into_response();
+        return error_with_cors(
+            StatusCode::FORBIDDEN,
+            "Only owner sessions can create pairing credentials.",
+            &headers,
+        );
     }
     let input: PairingTokenInput = serde_json::from_slice(&body).unwrap_or_default();
     let credential = generate_pairing_credential();
@@ -526,13 +583,14 @@ pub async fn post_pairing_token(
     let now = Utc::now();
     let expires = now + Duration::minutes(5);
     let role = input.role.unwrap_or_else(|| "client".to_string());
+    let clean_label = input.label.filter(|s| !s.trim().is_empty());
     let row = AuthPairingLinkRow {
         id: id.clone(),
         credential: credential.clone(),
         method: "one-time-token".to_string(),
         role,
         subject: "one-time-token".to_string(),
-        label: input.label.clone(),
+        label: clean_label.clone(),
         created_at: now.to_rfc3339(),
         expires_at: expires.to_rfc3339(),
         consumed_at: None,
@@ -540,16 +598,22 @@ pub async fn post_pairing_token(
     };
     if let Some(db) = &state.db {
         if db.lock().unwrap().insert_pairing_link(&row).is_err() {
-            return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "Failed to issue pairing credential." }))).into_response();
+            return error_with_cors(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Failed to issue pairing credential.",
+                &headers,
+            );
         }
     }
-    let mut resp = Json(json!({
+    let mut payload = json!({
         "id": id,
         "credential": credential,
-        "label": input.label,
         "expiresAt": expires.to_rfc3339(),
-    }))
-    .into_response();
+    });
+    if let Some(label) = clean_label {
+        payload["label"] = Value::String(label);
+    }
+    let mut resp = Json(payload).into_response();
     crate::http_native::attach_dev_cors_headers(&mut resp, &headers);
     resp
 }
@@ -559,10 +623,10 @@ pub async fn post_ws_token(
     headers: HeaderMap,
 ) -> Response {
     let Some(sess) = authenticate_headers(&state, &headers) else {
-        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "Authentication required." }))).into_response();
+        return error_with_cors(StatusCode::UNAUTHORIZED, "Authentication required.", &headers);
     };
     if should_reject_mutation_origin(&headers, &state.config, &sess.credential_source) {
-        return (StatusCode::FORBIDDEN, Json(json!({ "error": "Trusted request origin required." }))).into_response();
+        return error_with_cors(StatusCode::FORBIDDEN, "Trusted request origin required.", &headers);
     }
     let (token, expires_at) = state.auth.issue_ws_ticket(&sess.session_id);
     let mut resp = Json(json!({
@@ -579,16 +643,16 @@ pub async fn post_logout(
     headers: HeaderMap,
 ) -> Response {
     let Some(sess) = authenticate_headers(&state, &headers) else {
-        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "Authentication required." }))).into_response();
+        return error_with_cors(StatusCode::UNAUTHORIZED, "Authentication required.", &headers);
     };
     if should_reject_mutation_origin(&headers, &state.config, &sess.credential_source) {
-        return (StatusCode::FORBIDDEN, Json(json!({ "error": "Trusted request origin required." }))).into_response();
+        return error_with_cors(StatusCode::FORBIDDEN, "Trusted request origin required.", &headers);
     }
     if let Some(db) = &state.db {
         let _ = db.lock().unwrap().revoke_auth_session(&sess.session_id);
     }
     state.auth.revoke_tickets_for_session(&sess.session_id);
-    let secure_flag = if state.config.public_url.is_some() { "; Secure" } else { "" };
+    let secure_flag = cookie_secure_flag(&state.config);
     let expired = format!(
         "{SESSION_COOKIE_NAME}=; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Max-Age=0; HttpOnly; Path=/; SameSite=Lax{secure_flag}"
     );
@@ -604,8 +668,17 @@ pub async fn get_pairing_links(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Response {
-    if state.config.requires_auth() && authenticate_headers(&state, &headers).is_none() {
-        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "Authentication required." }))).into_response();
+    if state.config.requires_auth() {
+        let Some(sess) = authenticate_headers(&state, &headers) else {
+            return error_with_cors(StatusCode::UNAUTHORIZED, "Authentication required.", &headers);
+        };
+        if sess.role != "owner" {
+            return error_with_cors(
+                StatusCode::FORBIDDEN,
+                "Only owner sessions can view pairing credentials.",
+                &headers,
+            );
+        }
     }
     let now = Utc::now().to_rfc3339();
     let rows = state
@@ -646,10 +719,17 @@ pub async fn post_revoke_pairing_link(
     Json(input): Json<RevokePairingLinkInput>,
 ) -> Response {
     let Some(sess) = authenticate_headers(&state, &headers) else {
-        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "Authentication required." }))).into_response();
+        return error_with_cors(StatusCode::UNAUTHORIZED, "Authentication required.", &headers);
     };
     if should_reject_mutation_origin(&headers, &state.config, &sess.credential_source) {
-        return (StatusCode::FORBIDDEN, Json(json!({ "error": "Trusted request origin required." }))).into_response();
+        return error_with_cors(StatusCode::FORBIDDEN, "Trusted request origin required.", &headers);
+    }
+    if sess.role != "owner" {
+        return error_with_cors(
+            StatusCode::FORBIDDEN,
+            "Only owner sessions can revoke pairing credentials.",
+            &headers,
+        );
     }
     let revoked = state
         .db
@@ -666,8 +746,17 @@ pub async fn get_clients(
     headers: HeaderMap,
 ) -> Response {
     let current_session = authenticate_headers(&state, &headers);
-    if state.config.requires_auth() && current_session.is_none() {
-        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "Authentication required." }))).into_response();
+    if state.config.requires_auth() {
+        let Some(ref sess) = current_session else {
+            return error_with_cors(StatusCode::UNAUTHORIZED, "Authentication required.", &headers);
+        };
+        if sess.role != "owner" {
+            return error_with_cors(
+                StatusCode::FORBIDDEN,
+                "Only owner sessions can view connected clients.",
+                &headers,
+            );
+        }
     }
     let current_id = current_session.as_ref().map(|s| s.session_id.as_str());
     let now = Utc::now().to_rfc3339();
@@ -731,10 +820,17 @@ pub async fn post_revoke_client(
     Json(input): Json<RevokeClientInput>,
 ) -> Response {
     let Some(sess) = authenticate_headers(&state, &headers) else {
-        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "Authentication required." }))).into_response();
+        return error_with_cors(StatusCode::UNAUTHORIZED, "Authentication required.", &headers);
     };
     if should_reject_mutation_origin(&headers, &state.config, &sess.credential_source) {
-        return (StatusCode::FORBIDDEN, Json(json!({ "error": "Trusted request origin required." }))).into_response();
+        return error_with_cors(StatusCode::FORBIDDEN, "Trusted request origin required.", &headers);
+    }
+    if sess.role != "owner" {
+        return error_with_cors(
+            StatusCode::FORBIDDEN,
+            "Only owner sessions can revoke client sessions.",
+            &headers,
+        );
     }
     let revoked = state
         .db
@@ -752,10 +848,17 @@ pub async fn post_revoke_other_clients(
     headers: HeaderMap,
 ) -> Response {
     let Some(sess) = authenticate_headers(&state, &headers) else {
-        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "Authentication required." }))).into_response();
+        return error_with_cors(StatusCode::UNAUTHORIZED, "Authentication required.", &headers);
     };
     if should_reject_mutation_origin(&headers, &state.config, &sess.credential_source) {
-        return (StatusCode::FORBIDDEN, Json(json!({ "error": "Trusted request origin required." }))).into_response();
+        return error_with_cors(StatusCode::FORBIDDEN, "Trusted request origin required.", &headers);
+    }
+    if sess.role != "owner" {
+        return error_with_cors(
+            StatusCode::FORBIDDEN,
+            "Only owner sessions can revoke other client sessions.",
+            &headers,
+        );
     }
     let count = state
         .db

@@ -15,10 +15,12 @@ pub mod gitlab_auth;
 pub mod http_native;
 pub mod keybindings;
 pub mod orchestration_routes;
+pub mod path_env;
 pub mod pr_auto_fix;
 pub mod project_agent;
 pub mod project_agent_library;
 pub mod provider_transcripts;
+pub mod provider_usage;
 pub mod rpc;
 pub mod rpc_ws;
 pub mod workspace;
@@ -45,6 +47,7 @@ use crate::{auth::AuthRuntime, config::ServerConfig};
 #[derive(Clone)]
 pub struct EventBus {
     pub orchestration: broadcast::Sender<serde_json::Value>,
+    pub orchestration_shell: broadcast::Sender<serde_json::Value>,
     pub todos: broadcast::Sender<serde_json::Value>,
     pub automations: broadcast::Sender<serde_json::Value>,
     pub project_agent: broadcast::Sender<serde_json::Value>,
@@ -66,6 +69,7 @@ impl Default for EventBus {
     fn default() -> Self {
         Self {
             orchestration: broadcast::channel(512).0,
+            orchestration_shell: broadcast::channel(512).0,
             todos: broadcast::channel(128).0,
             automations: broadcast::channel(128).0,
             project_agent: broadcast::channel(128).0,
@@ -136,7 +140,13 @@ pub struct AppState {
     pub ui_sync_state: Arc<Mutex<UiSyncState>>,
     pub keybindings: Arc<keybindings::KeybindingsRuntime>,
     pub gitlab_auth: Arc<gitlab_auth::GitLabAuthRuntime>,
+    pub provider_usage: Arc<provider_usage::ProviderUsageRuntime>,
     pub library_locks: Arc<project_agent_library::LibraryLocks>,
+    pub active_ws_connections: Arc<std::sync::atomic::AtomicUsize>,
+    pub last_ws_activity_at: Arc<std::sync::Mutex<std::time::Instant>>,
+    pub active_turn_cancels:
+        Arc<Mutex<std::collections::HashMap<String, tokio::sync::oneshot::Sender<()>>>>,
+    pub html_preview_grants: Arc<std::sync::Mutex<std::collections::HashMap<String, (PathBuf, String)>>>,
 }
 
 pub struct UiSyncState {
@@ -250,8 +260,27 @@ impl AppState {
         };
         let initial_event_seq = db
             .as_ref()
-            .and_then(|d| d.lock().ok()?.orchestration_event_count().ok())
+            .and_then(|d| d.lock().ok()?.orchestration_max_sequence().ok())
             .unwrap_or(0);
+        let initial_ui_sync = {
+            let mut ui = UiSyncState::default();
+            let path = config.state_dir.join("ui-sync-state.json");
+            if let Ok(raw) = std::fs::read_to_string(&path) {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                    if val.is_object() {
+                        ui.revision = val.get("revision").and_then(|v| v.as_u64()).unwrap_or(0);
+                        ui.updated_at = val
+                            .get("updatedAt")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        ui.seeded = val.get("seeded").and_then(|v| v.as_bool()).unwrap_or(true);
+                        ui.state = val;
+                    }
+                }
+            }
+            ui
+        };
         let keybindings = Arc::new(keybindings::KeybindingsRuntime::new(config.keybindings_path.clone()));
         let http_client = Client::builder()
             .redirect(reqwest::redirect::Policy::none())
@@ -277,10 +306,15 @@ impl AppState {
             editor: crate::rpc::editor::EditorIntelligenceRuntime::new(),
             editor_debug: crate::rpc::editor_debug::EditorDebugRuntime::new(),
             dev_servers: Arc::new(Mutex::new(std::collections::HashMap::new())),
-            ui_sync_state: Arc::new(Mutex::new(UiSyncState::default())),
+            ui_sync_state: Arc::new(Mutex::new(initial_ui_sync)),
             keybindings,
             gitlab_auth: Arc::new(gitlab_auth::GitLabAuthRuntime::default()),
+            provider_usage: Arc::new(provider_usage::ProviderUsageRuntime::new()),
             library_locks: Arc::new(project_agent_library::LibraryLocks::default()),
+            active_ws_connections: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            last_ws_activity_at: Arc::new(std::sync::Mutex::new(std::time::Instant::now())),
+            active_turn_cancels: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            html_preview_grants: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         }
     }
 
@@ -416,6 +450,24 @@ pub fn build_router(state: AppState) -> Router {
             .route("/api/attachments/{*path}", get(http_native::get_attachment))
             .route("/attachments/{*path}", get(http_native::get_attachment))
             .route("/api/desktop/shutdown", post(http_native::post_desktop_shutdown))
+            .route(
+                "/api/desktop/computer/emergency-stop",
+                post(http_native::post_computer_emergency_stop)
+                    .options(http_native::options_cors_preflight),
+            )
+            .route("/api/html-preview/{*path}", get(http_native::get_html_preview))
+            .route("/api/project-favicon", get(http_native::get_project_favicon))
+            .route("/api/site-favicon", get(http_native::get_site_favicon))
+            .route(
+                "/api/library/upload",
+                post(http_native::post_library_upload).options(http_native::options_cors_preflight),
+            )
+            .route("/api/thread-export", get(http_native::get_thread_export))
+            .route("/api/editor-icon", get(http_native::get_editor_icon))
+            .route(
+                "/api/voice/transcribe",
+                post(http_native::post_voice_transcribe).options(http_native::options_cors_preflight),
+            )
             .route("/api/remote-ssh/state", get(http_native::get_remote_ssh_state))
             .route("/api/lan-relay/session", get(http_native::get_lan_relay_session));
     }

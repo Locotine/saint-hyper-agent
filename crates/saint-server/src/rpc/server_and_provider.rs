@@ -1,12 +1,15 @@
 //! Native RPC handlers for `server.*`, `provider.*`, `stats.*`, `studio.*`,
 //! `economy.*`, `editor.*`, `uiSync.*`, `device.*`, and `computer.*`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use chrono::Utc;
-use saint_providers::generic_cli::{all_provider_statuses, default_providers_settings_json};
+use chrono::{DateTime, Datelike, Timelike, Utc};
+use saint_providers::generic_cli::{
+    all_provider_statuses_with_instances, default_models_for_provider,
+    default_providers_settings_json,
+};
 use saint_sqlite::repo_features::ExternalMcpIntegrationRecord;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -23,6 +26,88 @@ use crate::{
     rpc_ws::{RpcError, RpcOutcome, encode_chunk},
 };
 
+fn default_server_settings_json() -> Value {
+    json!({
+        "enableAssistantStreaming": true,
+        "enableProviderUpdateChecks": true,
+        "backgroundCompactionEnabled": false,
+        "keepAwakeMode": "off",
+        "lowerProviderProcessPriority": true,
+        "defaultThreadEnvMode": "local",
+        "addProjectBaseDirectory": "",
+        "githubInboxIncludeUpstreams": false,
+        "sidechatExpiry": "1h",
+        "sourceControlWritingStyle": "repository",
+        "sourceControlCustomInstructions": "",
+        "textGenerationModelSelection": {
+            "provider": "codex",
+            "model": "gpt-5.4-mini",
+        },
+        "providers": default_providers_settings_json(),
+        "providerInstances": {},
+        "skills": { "disabled": [] },
+    })
+}
+
+fn normalize_loaded_settings(raw: Value) -> (Value, u64) {
+    let mut base = default_server_settings_json();
+    let mut revision: u64 = 0;
+
+    if let Some(obj) = raw.as_object() {
+        // Canonical v1.5.12 envelope: { "migrationVersion": 3, "revision": N, "settings": { ... } }
+        if let Some(inner) = obj.get("settings").filter(|v| v.is_object()) {
+            revision = obj.get("revision").and_then(Value::as_u64).unwrap_or(0);
+            deep_merge(&mut base, inner.clone());
+            // Reconcile any fields accidentally written at top-level by earlier v1.6.x builds.
+            let mut stray = serde_json::Map::new();
+            for (k, v) in obj {
+                if !matches!(k.as_str(), "migrationVersion" | "revision" | "settings") {
+                    stray.insert(k.clone(), v.clone());
+                }
+            }
+            if !stray.is_empty() {
+                deep_merge(&mut base, Value::Object(stray));
+            }
+        } else {
+            deep_merge(&mut base, raw);
+        }
+    }
+
+    // Ensure opencode serverPasswordConfigured reflects any persisted secret.
+    if let Some(oc) = base
+        .pointer_mut("/providers/opencode")
+        .and_then(Value::as_object_mut)
+    {
+        if oc
+            .get("serverPassword")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            oc.insert("serverPasswordConfigured".into(), json!(true));
+        }
+    }
+
+    (base, revision)
+}
+
+pub fn redact_settings_for_client(mut settings: Value) -> Value {
+    if let Some(oc) = settings
+        .pointer_mut("/providers/opencode")
+        .and_then(Value::as_object_mut)
+    {
+        let has_pw = oc
+            .remove("serverPassword")
+            .and_then(|v| v.as_str().map(|s| !s.trim().is_empty()))
+            .unwrap_or(false);
+        let already = oc
+            .get("serverPasswordConfigured")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        oc.insert("serverPasswordConfigured".into(), json!(has_pw || already));
+    }
+    settings
+}
+
 pub fn load_settings(state: &AppState) -> Value {
     if let Ok(guard) = state.settings_cache.read() {
         if let Some(cached) = guard.as_ref() {
@@ -32,19 +117,8 @@ pub fn load_settings(state: &AppState) -> Value {
     let loaded = std::fs::read_to_string(&state.config.settings_path)
         .ok()
         .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-        .unwrap_or_else(|| {
-            json!({
-                "backgroundCompactionEnabled": true,
-                "enableAssistantStreaming": true,
-                "enableProviderUpdateChecks": false,
-                "keepAwakeMode": "off",
-                "lowerProviderProcessPriority": false,
-                "defaultThreadEnvMode": "local",
-                "githubInboxIncludeUpstreams": false,
-                "sidechatExpiry": "24h",
-                "providers": default_providers_settings_json(),
-            })
-        });
+        .map(|raw| normalize_loaded_settings(raw).0)
+        .unwrap_or_else(default_server_settings_json);
     if let Ok(mut guard) = state.settings_cache.write() {
         *guard = Some(loaded.clone());
     }
@@ -55,8 +129,24 @@ pub fn save_settings(state: &AppState, settings: &Value) -> Result<(), RpcError>
     if let Some(parent) = state.config.settings_path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let body = serde_json::to_string_pretty(settings).map_err(|e| RpcError::new(e.to_string()))?;
-    std::fs::write(&state.config.settings_path, body).map_err(|e| RpcError::new(e.to_string()))?;
+    let prev_rev = std::fs::read_to_string(&state.config.settings_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .map(|raw| normalize_loaded_settings(raw).1)
+        .unwrap_or(0);
+    let envelope = json!({
+        "migrationVersion": 3,
+        "revision": prev_rev.saturating_add(1),
+        "settings": settings,
+    });
+    let body = serde_json::to_string_pretty(&envelope).map_err(|e| RpcError::new(e.to_string()))?;
+    let tmp_path = state.config.settings_path.with_extension("json.tmp");
+    std::fs::write(&tmp_path, &body).map_err(|e| RpcError::new(e.to_string()))?;
+    if std::fs::rename(&tmp_path, &state.config.settings_path).is_err() {
+        std::fs::write(&state.config.settings_path, &body)
+            .map_err(|e| RpcError::new(e.to_string()))?;
+        let _ = std::fs::remove_file(&tmp_path);
+    }
     if let Ok(mut guard) = state.settings_cache.write() {
         *guard = Some(settings.clone());
     }
@@ -66,7 +156,7 @@ pub fn save_settings(state: &AppState, settings: &Value) -> Result<(), RpcError>
     Ok(())
 }
 
-fn cached_provider_statuses(state: &AppState, force_refresh: bool) -> Value {
+pub fn cached_provider_statuses(state: &AppState, force_refresh: bool) -> Value {
     const TTL: std::time::Duration = std::time::Duration::from_secs(60);
     if !force_refresh {
         if let Ok(guard) = state.provider_statuses_cache.read() {
@@ -79,8 +169,9 @@ fn cached_provider_statuses(state: &AppState, force_refresh: bool) -> Value {
     }
     let settings = load_settings(state);
     let now = Utc::now().to_rfc3339();
-    let providers = serde_json::to_value(all_provider_statuses(
+    let providers = serde_json::to_value(all_provider_statuses_with_instances(
         settings.get("providers").and_then(Value::as_object),
+        settings.get("providerInstances").and_then(Value::as_object),
         &now,
     ))
     .unwrap_or_else(|_| Value::Array(Vec::new()));
@@ -200,7 +291,7 @@ pub async fn handle(
         }
         "server.subscribeSettings" => {
             let rx = state.events.settings.subscribe();
-            let initial = json!({ "settings": load_settings(&state) });
+            let initial = json!({ "settings": redact_settings_for_client(load_settings(&state)) });
             spawn_snapshot_broadcast_stream(initial, rx, request_id, out_tx)
         }
         "server.subscribeLifecycle" => {
@@ -275,19 +366,31 @@ pub async fn handle(
 
         // --- Unary Server RPCs ---
         "server.getConfig" => RpcOutcome::Unary(Ok(build_config_payload(&state))),
-        "server.getSettings" => RpcOutcome::Unary(Ok(load_settings(&state))),
+        "server.getSettings" => {
+            RpcOutcome::Unary(Ok(redact_settings_for_client(load_settings(&state))))
+        }
         "server.updateSettings" => {
             let mut current = load_settings(&state);
             let providers_changed = payload.get("providers").is_some()
                 || payload.get("providerInstances").is_some();
             let keep_awake_changed = payload.get("keepAwakeMode").is_some();
             deep_merge(&mut current, payload);
+            // Keep `serverPasswordConfigured` synchronized if opencode password was patched.
+            if let Some(oc) = current
+                .pointer_mut("/providers/opencode")
+                .and_then(Value::as_object_mut)
+            {
+                if let Some(pw) = oc.get("serverPassword").and_then(Value::as_str) {
+                    oc.insert("serverPasswordConfigured".into(), json!(!pw.trim().is_empty()));
+                }
+            }
             match save_settings(&state, &current) {
                 Ok(()) => {
-                    let _ = state.events.settings.send(json!({ "settings": current }));
+                    let view = redact_settings_for_client(current.clone());
+                    let _ = state.events.settings.send(json!({ "settings": view }));
                     let _ = state.events.config.send(json!({
                         "type": "settingsUpdated",
-                        "payload": { "settings": current },
+                        "payload": { "settings": view },
                     }));
                     if providers_changed {
                         let providers = cached_provider_statuses(&state, true);
@@ -299,7 +402,7 @@ pub async fn handle(
                             .keep_awake
                             .send(json!({ "keepAwake": build_keep_awake_state(&current) }));
                     }
-                    RpcOutcome::Unary(Ok(current))
+                    RpcOutcome::Unary(Ok(view))
                 }
                 Err(e) => RpcOutcome::Unary(Err(e)),
             }
@@ -617,8 +720,42 @@ pub async fn handle(
                 })))
             }
         }
-        "server.getProviderUsageSnapshot" => RpcOutcome::Unary(Ok(Value::Null)),
-        "server.listProviderUsage" => RpcOutcome::Unary(Ok(Value::Array(Vec::new()))),
+        "server.getProviderUsageSnapshot" => {
+            let provider = payload
+                .get("provider")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let home_path = payload
+                .get("homePath")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let snap = crate::provider_usage::get_provider_usage_snapshot(
+                state.clone(),
+                provider,
+                home_path,
+            )
+            .await;
+            RpcOutcome::Unary(Ok(snap.unwrap_or(Value::Null)))
+        }
+        "server.listProviderUsage" => {
+            let force_refresh = payload
+                .get("forceRefresh")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let provider = payload
+                .get("provider")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let list =
+                crate::provider_usage::list_provider_usage(state.clone(), force_refresh, provider)
+                    .await;
+            RpcOutcome::Unary(Ok(Value::Array(list)))
+        }
         "server.readThreadDiagnostics" => {
             let res = (|| {
                 let source = payload
@@ -694,11 +831,33 @@ pub async fn handle(
             RpcOutcome::Unary(Ok(json!({ "ready": has_whisper })))
         }
         "server.consumeCodexResetCredit" => {
-            // Redeeming Codex reset credits requires an authenticated Codex backend token flow.
-            RpcOutcome::Unary(Err(RpcError::with_code(
-                "Codex reset credits are not available on this standalone server.",
-                "METHOD_NOT_FOUND",
-            )))
+            let account_id = payload
+                .get("accountId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let idempotency_key = payload
+                .get("idempotencyKey")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let credit_id = payload
+                .get("creditId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            match (account_id, idempotency_key) {
+                (Some(aid), Some(ikey)) => RpcOutcome::Unary(
+                    crate::provider_usage::consume_codex_reset_credit(
+                        &state, aid, ikey, credit_id,
+                    )
+                    .await,
+                ),
+                _ => RpcOutcome::Unary(Err(RpcError::with_code(
+                    "accountId and idempotencyKey are required",
+                    "INVALID_INPUT",
+                ))),
+            }
         }
         "server.transcribeVoice" => RpcOutcome::Unary(Err(RpcError::new(
             "Voice transcription is not configured on this server.",
@@ -763,14 +922,46 @@ pub async fn handle(
         // --- Provider RPCs ---
         "provider.listModels" => {
             let requested = payload.get("provider").and_then(Value::as_str).unwrap_or("");
-            let force = payload.get("refresh").and_then(Value::as_bool).unwrap_or(false);
-            let statuses = cached_provider_statuses(&state, force);
-            let found = statuses
-                .as_array()
-                .and_then(|arr| arr.iter().find(|s| s["provider"].as_str() == Some(requested)));
+            let requested_instance = payload
+                .get("instanceId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let force = payload
+                .get("refresh")
+                .map(|v| v.as_str() == Some("now") || v.as_bool() == Some(true))
+                .unwrap_or(false);
+            let state_c = state.clone();
+            let statuses = tokio::task::spawn_blocking(move || cached_provider_statuses(&state_c, force))
+                .await
+                .unwrap_or_else(|_| Value::Array(Vec::new()));
+            let found = statuses.as_array().and_then(|arr| {
+                if let Some(inst) = requested_instance {
+                    if let Some(m) = arr.iter().find(|s| s["instanceId"].as_str() == Some(inst)) {
+                        return Some(m);
+                    }
+                }
+                arr.iter().find(|s| s["provider"].as_str() == Some(requested))
+            });
             match found {
-                Some(st) => RpcOutcome::Unary(Ok(json!({ "models": st["models"] }))),
-                None => RpcOutcome::Unary(Err(RpcError::new(format!("Unknown provider: {requested}")))),
+                Some(st) => RpcOutcome::Unary(Ok(json!({
+                    "models": st["models"],
+                    "source": if force { "live" } else { "cache" },
+                    "cached": !force,
+                }))),
+                None => {
+                    if let Ok(kind) = serde_json::from_value::<saint_contracts::ProviderKind>(json!(requested)) {
+                        let models = serde_json::to_value(default_models_for_provider(kind))
+                            .unwrap_or_else(|_| json!([]));
+                        RpcOutcome::Unary(Ok(json!({
+                            "models": models,
+                            "source": "static",
+                            "cached": true,
+                        })))
+                    } else {
+                        RpcOutcome::Unary(Err(RpcError::new(format!("Unknown provider: {requested}"))))
+                    }
+                }
             }
         }
         "provider.listSkills" | "provider.listSkillsCatalog" => {
@@ -930,121 +1121,33 @@ pub async fn handle(
                 .get("utcOffsetMinutes")
                 .and_then(Value::as_i64)
                 .unwrap_or(0);
-            let now = Utc::now();
-            let local_now = now + chrono::Duration::minutes(utc_offset_minutes);
-            let today = local_now.format("%Y-%m-%d").to_string();
-            let home_basename = state
-                .config
-                .home_dir
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("user")
-                .to_string();
-            let initials: String = home_basename
-                .chars()
-                .filter(|c| c.is_ascii_alphanumeric())
-                .take(2)
-                .collect::<String>()
-                .to_uppercase();
-            let (threads, events) = state
-                .db
-                .as_ref()
-                .and_then(|db| db.lock().ok())
-                .map(|db| {
-                    (
-                        db.list_threads(None).map(|v| v.len()).unwrap_or(0),
-                        db.orchestration_event_count().unwrap_or(0).max(0) as usize,
-                    )
-                })
-                .unwrap_or((0, 0));
-            RpcOutcome::Unary(Ok(json!({
-                "generatedAt": now.to_rfc3339(),
-                "timezone": {
-                    "utcOffsetMinutes": utc_offset_minutes,
-                    "today": today,
-                },
-                "identity": {
-                    "homeDirBasename": home_basename,
-                    "initials": if initials.is_empty() { "U".to_string() } else { initials },
-                    "defaultHandle": format!("@{home_basename}"),
-                },
-                "activity": {
-                    "currentStreakDays": if events > 0 { 1 } else { 0 },
-                    "longestStreakDays": if events > 0 { 1 } else { 0 },
-                    "totalPromptsSent": events,
-                    "totalThreads": threads,
-                    "promptsToday": 0,
-                    "heatmapMetric": "prompts",
-                    "heatmap": [],
-                },
-                "activeHours": {
-                    "startHour": Value::Null,
-                    "endHour": Value::Null,
-                    "turnCount": 0,
-                    "label": Value::Null,
-                },
-                "insights": {
-                    "topProvider": Value::Null,
-                    "topProviderPercent": Value::Null,
-                    "topReasoning": Value::Null,
-                    "topReasoningPercent": Value::Null,
-                    "skillsExplored": 0,
-                    "totalSkillsUsed": 0,
-                },
-                "providerModels": [],
-                "skills": [],
-                "mostUsedSkill": Value::Null,
-                "mostWorkedProject": Value::Null,
-                "quota": {
-                    "status": "unavailable",
-                    "provider": Value::Null,
-                    "window": Value::Null,
-                    "usedPercent": Value::Null,
-                    "resetsAt": Value::Null,
-                    "planName": Value::Null,
-                },
-            })))
+            RpcOutcome::Unary(Ok(build_profile_stats(&state, utc_offset_minutes).await))
         }
         "stats.getProfileTokenStats" => {
-            RpcOutcome::Unary(Ok(json!({
-                "available": false,
-                "lifetimeTotalTokens": Value::Null,
-                "peakDayTokens": Value::Null,
-                "peakDay": Value::Null,
-                "providers": [],
-                "unavailableProviders": [],
-                "topProvider": Value::Null,
-                "topProviderPercent": Value::Null,
-                "models": [],
-                "heatmapMetric": "tokens",
-                "heatmap": [],
-            })))
+            let utc_offset_minutes = payload
+                .get("utcOffsetMinutes")
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            RpcOutcome::Unary(Ok(build_profile_token_stats(&state, utc_offset_minutes).await))
         }
         "stats.getProviderContributions" => {
             let provider = payload
                 .get("provider")
                 .and_then(Value::as_str)
-                .unwrap_or("codex");
-            let empty_window = |window: &str| {
-                json!({
-                    "window": window,
-                    "turnCount": 0,
-                    "sessionCount": 0,
-                    "longSessionPercent": 0,
-                    "highContextPercent": 0,
-                    "peakConcurrentSessions": 0,
-                    "topProjects": [],
-                    "topModels": [],
-                })
-            };
-            RpcOutcome::Unary(Ok(json!({
-                "generatedAt": Utc::now().to_rfc3339(),
-                "provider": provider,
-                "windows": [empty_window("24h"), empty_window("7d")],
-            })))
+                .unwrap_or("codex")
+                .to_string();
+            let utc_offset_minutes = payload
+                .get("utcOffsetMinutes")
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            RpcOutcome::Unary(Ok(build_provider_contributions(
+                &state,
+                &provider,
+                utc_offset_minutes,
+            )))
         }
         "stats.getRecap" => {
-            let now = Utc::now().to_rfc3339();
+            let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
             let from = payload
                 .get("from")
                 .and_then(Value::as_str)
@@ -1065,34 +1168,7 @@ pub async fn handle(
                         .collect()
                 })
                 .unwrap_or_default();
-            let make_slot = |slot_from: &str, slot_to: &str| {
-                json!({
-                    "from": slot_from,
-                    "to": slot_to,
-                    "prompts": 0,
-                    "chats": 0,
-                    "turns": 0,
-                    "failedTurns": 0,
-                    "agentWorkMs": 0,
-                    "tokens": { "user": 0, "automation": 0, "agent": 0 },
-                })
-            };
-            let mut edges = Vec::with_capacity(boundaries.len() + 2);
-            edges.push(from.clone());
-            edges.extend(boundaries);
-            edges.push(to.clone());
-            let slots: Vec<Value> = edges
-                .windows(2)
-                .map(|w| make_slot(&w[0], &w[1]))
-                .collect();
-            RpcOutcome::Unary(Ok(json!({
-                "generatedAt": now,
-                "totals": make_slot(&from, &to),
-                "slots": slots,
-                "projects": [],
-                "models": [],
-                "unavailableProviders": [],
-            })))
+            RpcOutcome::Unary(Ok(build_recap(&state, &from, &to, &boundaries)))
         }
         "studio.listThreadOutputs" => {
             let thread_id = payload.get("threadId").and_then(Value::as_str).unwrap_or("");
@@ -1184,6 +1260,7 @@ pub async fn handle(
                         }
                     }
                 }
+                persist_ui_sync_state(&state, &guard.state);
                 let presences: Vec<Value> = guard.presence.values().cloned().collect();
                 let snapshot_event = json!({
                     "type": "snapshot",
@@ -1211,18 +1288,24 @@ pub async fn handle(
                 .cloned()
                 .unwrap_or_default();
             let mut guard = state.ui_sync_state.lock().await;
+            for op in &ops {
+                apply_ui_sync_op(&mut guard.state, op, &client_id);
+            }
             guard.ops.extend(ops.iter().cloned());
             if guard.ops.len() > 500 {
                 let drain = guard.ops.len() - 500;
                 guard.ops.drain(..drain);
             }
+            guard.seeded = true;
             guard.revision += 1;
             let revision = guard.revision;
             guard.updated_at = now.clone();
             if let Some(obj) = guard.state.as_object_mut() {
+                obj.insert("seeded".into(), json!(true));
                 obj.insert("revision".into(), json!(revision));
                 obj.insert("updatedAt".into(), json!(now));
             }
+            persist_ui_sync_state(&state, &guard.state);
             drop(guard);
             let _ = state.events.ui_sync.send(json!({
                 "type": "opsApplied",
@@ -1388,17 +1471,391 @@ pub fn build_config_payload(state: &AppState) -> Value {
 }
 
 fn detect_editors() -> Vec<String> {
-    let candidates = [
-        ("vscode", "code"),
-        ("cursor", "cursor"),
-        ("zed", "zed"),
-        ("windsurf", "windsurf"),
+    let candidates: &[(&str, &[&str], &[&str])] = &[
+        ("cursor", &["cursor"], &["Cursor"]),
+        ("trae", &["trae"], &["Trae"]),
+        ("vscode", &["code"], &["Visual Studio Code"]),
+        ("vscode-insiders", &["code-insiders"], &["Visual Studio Code - Insiders"]),
+        ("vscodium", &["codium"], &["VSCodium"]),
+        ("zed", &["zed", "zeditor"], &["Zed"]),
+        ("windsurf", &["windsurf"], &["Windsurf"]),
+        ("sublime", &["subl"], &["Sublime Text"]),
+        ("antigravity", &["agy"], &["Antigravity"]),
+        ("ghostty", &["ghostty"], &["Ghostty"]),
+        ("muxy", &["muxy"], &["Muxy"]),
+        (
+            "terminal",
+            &[
+                "wt",
+                "gnome-terminal",
+                "kgx",
+                "konsole",
+                "xfce4-terminal",
+                "tilix",
+                "terminator",
+                "x-terminal-emulator",
+                "kitty",
+                "alacritty",
+                "wezterm",
+                "pwsh",
+            ],
+            &["Terminal"],
+        ),
+        ("iterm", &["iterm2"], &["iTerm"]),
+        ("warp", &["warp"], &["Warp"]),
+        ("xcode", &["xed"], &["Xcode"]),
+        (
+            "idea",
+            &["idea", "idea64", "idea.sh", "intellij-idea"],
+            &[
+                "IntelliJ IDEA",
+                "IntelliJ IDEA Ultimate",
+                "IntelliJ IDEA Community Edition",
+                "IntelliJ IDEA CE",
+            ],
+        ),
+        ("webstorm", &["webstorm", "wstorm", "webstorm64", "webstorm.sh"], &["WebStorm"]),
+        (
+            "pycharm",
+            &["pycharm", "charm", "pycharm64", "pycharm.sh", "pycharm-professional"],
+            &["PyCharm", "PyCharm Professional", "PyCharm CE"],
+        ),
+        ("phpstorm", &["phpstorm", "pstorm", "phpstorm64", "phpstorm.sh"], &["PhpStorm"]),
+        ("goland", &["goland", "goland64", "goland.sh"], &["GoLand"]),
+        ("clion", &["clion", "clion64", "clion.sh"], &["CLion"]),
+        ("rider", &["rider", "rider64", "rider.sh"], &["Rider"]),
+        ("rubymine", &["rubymine", "mine", "rubymine64", "rubymine.sh"], &["RubyMine"]),
+        ("datagrip", &["datagrip", "datagrip64", "datagrip.sh"], &["DataGrip"]),
+        ("rustrover", &["rustrover", "rustrover64", "rustrover.sh"], &["RustRover"]),
+        ("android-studio", &["studio", "android-studio", "studio.sh"], &["Android Studio"]),
     ];
-    candidates
+
+    let mut found: Vec<String> = candidates
         .iter()
-        .filter(|(_, bin)| saint_providers::generic_cli::find_binary_on_path(bin))
-        .map(|(id, _)| (*id).to_string())
-        .collect()
+        .filter(|(_, cmds, mac_apps)| {
+            let cli_ok = cmds
+                .iter()
+                .any(|bin| saint_providers::generic_cli::find_binary_on_path(bin));
+            if cli_ok {
+                return true;
+            }
+            #[cfg(target_os = "macos")]
+            {
+                let home = std::env::var("HOME").ok();
+                return mac_apps.iter().any(|app| {
+                    Path::new("/Applications").join(format!("{app}.app")).exists()
+                        || home.as_deref().is_some_and(|h| {
+                            Path::new(h)
+                                .join("Applications")
+                                .join(format!("{app}.app"))
+                                .exists()
+                        })
+                });
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = mac_apps;
+                false
+            }
+        })
+        .map(|(id, _, _)| (*id).to_string())
+        .collect();
+    found.push("file-manager".to_string());
+    found
+}
+
+fn persist_ui_sync_state(state: &AppState, ui_state: &Value) {
+    let path = state.config.state_dir.join("ui-sync-state.json");
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(body) = serde_json::to_string_pretty(ui_state) {
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, &body).is_ok() && std::fs::rename(&tmp, &path).is_err() {
+            let _ = std::fs::write(&path, &body);
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+}
+
+fn toggle_string_in_array(arr: &mut Vec<Value>, value: &str, present: bool) {
+    let exists = arr.iter().any(|v| v.as_str() == Some(value));
+    if present && !exists {
+        arr.push(Value::String(value.to_string()));
+    } else if !present && exists {
+        arr.retain(|v| v.as_str() != Some(value));
+    }
+}
+
+fn apply_ui_sync_op(state: &mut Value, op: &Value, client_id: &str) {
+    let kind = op.get("kind").and_then(Value::as_str).unwrap_or("");
+    match kind {
+        "projects.setExpanded" => {
+            if let (Some(cwd), Some(expanded)) = (
+                op.get("cwd").and_then(Value::as_str),
+                op.get("expanded").and_then(Value::as_bool),
+            ) {
+                if let Some(arr) = state
+                    .pointer_mut("/projects/expandedProjectCwds")
+                    .and_then(Value::as_array_mut)
+                {
+                    toggle_string_in_array(arr, cwd, expanded);
+                }
+            }
+        }
+        "projects.setAllExpanded" => {
+            if let Some(v) = op.get("expandedProjectCwds").filter(|v| v.is_array()) {
+                if let Some(obj) = state.pointer_mut("/projects").and_then(Value::as_object_mut) {
+                    obj.insert("expandedProjectCwds".into(), v.clone());
+                }
+            }
+        }
+        "projects.setOrder" => {
+            if let Some(v) = op.get("projectOrderCwds").filter(|v| v.is_array()) {
+                if let Some(obj) = state.pointer_mut("/projects").and_then(Value::as_object_mut) {
+                    obj.insert("projectOrderCwds".into(), v.clone());
+                }
+            }
+        }
+        "projects.setName" => {
+            if let Some(cwd) = op.get("cwd").and_then(Value::as_str) {
+                if let Some(map) = state
+                    .pointer_mut("/projects/projectNamesByCwd")
+                    .and_then(Value::as_object_mut)
+                {
+                    match op.get("name").and_then(Value::as_str) {
+                        Some(name) => {
+                            map.insert(cwd.to_string(), Value::String(name.to_string()));
+                        }
+                        None => {
+                            map.remove(cwd);
+                        }
+                    }
+                }
+            }
+        }
+        "projects.setAppearance" => {
+            if let Some(cwd) = op.get("cwd").and_then(Value::as_str) {
+                if let Some(map) = state
+                    .pointer_mut("/projects/projectAppearanceByCwd")
+                    .and_then(Value::as_object_mut)
+                {
+                    match op.get("appearance") {
+                        Some(v) if !v.is_null() => {
+                            map.insert(cwd.to_string(), v.clone());
+                        }
+                        _ => {
+                            map.remove(cwd);
+                        }
+                    }
+                }
+            }
+        }
+        "projects.setRemoteCollapsed" => {
+            if let (Some(key), Some(collapsed)) = (
+                op.get("key").and_then(Value::as_str),
+                op.get("collapsed").and_then(Value::as_bool),
+            ) {
+                if let Some(arr) = state
+                    .pointer_mut("/projects/remoteCollapsedKeys")
+                    .and_then(Value::as_array_mut)
+                {
+                    toggle_string_in_array(arr, key, collapsed);
+                }
+            }
+        }
+        "projects.setRemoteCollapsedAll" => {
+            if let Some(v) = op.get("remoteCollapsedKeys").filter(|v| v.is_array()) {
+                if let Some(obj) = state.pointer_mut("/projects").and_then(Value::as_object_mut) {
+                    obj.insert("remoteCollapsedKeys".into(), v.clone());
+                }
+            }
+        }
+        "threads.setNestedOpen" => {
+            if let (Some(tid), Some(open)) = (
+                op.get("scopedThreadId").and_then(Value::as_str),
+                op.get("open").and_then(Value::as_bool),
+            ) {
+                if let Some(arr) = state
+                    .pointer_mut("/threads/nestedOpenThreadIds")
+                    .and_then(Value::as_array_mut)
+                {
+                    toggle_string_in_array(arr, tid, open);
+                }
+            }
+        }
+        "threads.setNestedOpenAll" => {
+            if let Some(v) = op.get("nestedOpenThreadIds").filter(|v| v.is_array()) {
+                if let Some(obj) = state.pointer_mut("/threads").and_then(Value::as_object_mut) {
+                    obj.insert("nestedOpenThreadIds".into(), v.clone());
+                }
+            }
+        }
+        "threads.setPinnedProjects" => {
+            if let Some(v) = op.get("pinnedProjectIds").filter(|v| v.is_array()) {
+                if let Some(obj) = state.pointer_mut("/threads").and_then(Value::as_object_mut) {
+                    obj.insert("pinnedProjectIds".into(), v.clone());
+                }
+            }
+        }
+        "threads.setPinnedThreads" => {
+            if let Some(v) = op.get("pinnedThreadIds").filter(|v| v.is_array()) {
+                if let Some(obj) = state.pointer_mut("/threads").and_then(Value::as_object_mut) {
+                    obj.insert("pinnedThreadIds".into(), v.clone());
+                }
+            }
+        }
+        "threads.setPinnedProjectAgents" => {
+            if let Some(v) = op.get("pinnedProjectAgentIds").filter(|v| v.is_array()) {
+                if let Some(obj) = state.pointer_mut("/threads").and_then(Value::as_object_mut) {
+                    obj.insert("pinnedProjectAgentIds".into(), v.clone());
+                }
+            }
+        }
+        "threads.markVisited" | "threads.markUnread" => {
+            if let (Some(tid), Some(at)) = (
+                op.get("threadId").and_then(Value::as_str),
+                op.get("visitedAt").and_then(Value::as_str),
+            ) {
+                if let Some(map) = state
+                    .pointer_mut("/threads/lastVisitedAtByThreadId")
+                    .and_then(Value::as_object_mut)
+                {
+                    map.insert(tid.to_string(), Value::String(at.to_string()));
+                }
+            }
+        }
+        "threads.setDismissedStatus" => {
+            if let Some(tid) = op.get("threadId").and_then(Value::as_str) {
+                if let Some(map) = state
+                    .pointer_mut("/threads/dismissedThreadStatusKeyByThreadId")
+                    .and_then(Value::as_object_mut)
+                {
+                    match op.get("statusKey").and_then(Value::as_str) {
+                        Some(k) => {
+                            map.insert(tid.to_string(), Value::String(k.to_string()));
+                        }
+                        None => {
+                            map.remove(tid);
+                        }
+                    }
+                }
+            }
+        }
+        "threads.setDismissedStatusAll" => {
+            if let Some(v) = op
+                .get("dismissedThreadStatusKeyByThreadId")
+                .filter(|v| v.is_object())
+            {
+                if let Some(obj) = state.pointer_mut("/threads").and_then(Value::as_object_mut) {
+                    obj.insert("dismissedThreadStatusKeyByThreadId".into(), v.clone());
+                }
+            }
+        }
+        "threads.setProjectExtraPages" => {
+            if let (Some(cwd), Some(pages)) = (
+                op.get("cwd").and_then(Value::as_str),
+                op.get("extraPages").and_then(Value::as_f64),
+            ) {
+                if let Some(map) = state
+                    .pointer_mut("/threads/projectThreadListExtraPagesByCwd")
+                    .and_then(Value::as_object_mut)
+                {
+                    map.insert(cwd.to_string(), json!(pages));
+                }
+            }
+        }
+        "threads.setChatSection" => {
+            if let Some(obj) = state.pointer_mut("/threads").and_then(Value::as_object_mut) {
+                if let Some(expanded) = op.get("expanded").and_then(Value::as_bool) {
+                    obj.insert("chatSectionExpanded".into(), json!(expanded));
+                }
+                if let Some(extra) = op.get("extraPages").and_then(Value::as_f64) {
+                    obj.insert("chatThreadListExtraPages".into(), json!(extra));
+                }
+            }
+        }
+        "sidebar.patch" => {
+            if let (Some(target), Some(patch)) = (
+                state.pointer_mut("/sidebar").and_then(Value::as_object_mut),
+                op.get("patch").and_then(Value::as_object),
+            ) {
+                for (k, v) in patch {
+                    target.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        "appearance.patch" => {
+            if let (Some(target), Some(patch)) = (
+                state.pointer_mut("/appearance").and_then(Value::as_object_mut),
+                op.get("patch").and_then(Value::as_object),
+            ) {
+                for (k, v) in patch {
+                    target.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        "drafts.setPrompt" => {
+            if let (Some(tid), Some(text), Some(updated_at)) = (
+                op.get("scopedThreadId").and_then(Value::as_str),
+                op.get("text").and_then(Value::as_str),
+                op.get("updatedAt").and_then(Value::as_str),
+            ) {
+                if let Some(map) = state
+                    .pointer_mut("/drafts/draftPromptByThreadId")
+                    .and_then(Value::as_object_mut)
+                {
+                    if text.is_empty() {
+                        map.remove(tid);
+                    } else {
+                        map.insert(
+                            tid.to_string(),
+                            json!({
+                                "text": text,
+                                "updatedAt": updated_at,
+                                "editorClientId": client_id,
+                            }),
+                        );
+                    }
+                }
+            }
+        }
+        "drafts.upsertDraftThread" => {
+            if let Some(tid) = op.get("scopedThreadId").and_then(Value::as_str) {
+                if let Some(map) = state
+                    .pointer_mut("/drafts/draftThreadsByThreadId")
+                    .and_then(Value::as_object_mut)
+                {
+                    match op.get("draftThread") {
+                        Some(v) if !v.is_null() => {
+                            map.insert(tid.to_string(), v.clone());
+                        }
+                        _ => {
+                            map.remove(tid);
+                        }
+                    }
+                }
+            }
+        }
+        "drafts.setQueuedTurns" => {
+            if let (Some(tid), Some(turns)) = (
+                op.get("scopedThreadId").and_then(Value::as_str),
+                op.get("turns").filter(|v| v.is_array()),
+            ) {
+                if let Some(map) = state
+                    .pointer_mut("/drafts/queuedTurnsByThreadId")
+                    .and_then(Value::as_object_mut)
+                {
+                    if turns.as_array().is_some_and(|a| a.is_empty()) {
+                        map.remove(tid);
+                    } else {
+                        map.insert(tid.to_string(), turns.clone());
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 fn discover_mcp_servers(home_dir: &std::path::Path, cwd: &std::path::Path) -> Vec<Value> {
@@ -1526,12 +1983,16 @@ fn discover_markdown_entries(
             let raw = std::fs::read_to_string(&path).unwrap_or_default();
             let description = parse_frontmatter_field(&raw, "description")
                 .or_else(|| raw.lines().find(|l| !l.trim().is_empty()).map(ToString::to_string))
-                .unwrap_or_default();
-            out.push(json!({
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let mut item = json!({
                 "name": stem,
-                "description": description,
                 "path": path.to_string_lossy(),
-            }));
+            });
+            if let Some(desc) = description {
+                item["description"] = Value::String(desc);
+            }
+            out.push(item);
         }
     }
     out
@@ -1599,42 +2060,1052 @@ fn default_economy_settings() -> Value {
     })
 }
 
-async fn build_economy_status(state: &AppState) -> Value {
+async fn build_economy_status(state: &Arc<AppState>) -> Value {
     let settings_val = load_settings(state);
     let eco = settings_val
         .get("economy")
         .cloned()
         .unwrap_or_else(default_economy_settings);
-    let active_sessions = state
-        .claude_sessions
-        .lock()
-        .map(|m| m.len())
-        .unwrap_or(0);
-    let processes: Vec<Value> = state
-        .dev_servers
-        .lock()
-        .await
-        .values()
-        .filter_map(|p| {
-            let pid = p.child.id()?;
-            Some(json!({
+    let warn_pct = eco["warnUsedPct"].as_f64().unwrap_or(80.0);
+    let crit_pct = eco["criticalUsedPct"].as_f64().unwrap_or(92.0);
+    let seat_cap = eco["seatCap"].as_u64();
+
+    let (total_mb, used_mb, stall_pct) = read_host_memory_metrics();
+    let self_pid = std::process::id();
+    let self_rss_mb = read_pid_rss_mb(self_pid);
+
+    let mut processes: Vec<Value> = Vec::new();
+    let mut total_agent_rss_mb = self_rss_mb;
+    processes.push(json!({
+        "pid": self_pid,
+        "threadId": Value::Null,
+        "label": "saint-server",
+        "rssMb": self_rss_mb,
+        "cpuPct": 0.0,
+    }));
+
+    for p in state.dev_servers.lock().await.values() {
+        if let Some(pid) = p.child.id() {
+            let rss = read_pid_rss_mb(pid);
+            total_agent_rss_mb = total_agent_rss_mb.saturating_add(rss);
+            processes.push(json!({
                 "pid": pid,
                 "threadId": Value::Null,
                 "label": p.name,
-                "rssMb": 0,
+                "rssMb": rss,
                 "cpuPct": 0.0,
-            }))
-        })
+            }));
+        }
+    }
+    for term in state.terminal.list_snapshots() {
+        if term.status == "running" {
+            if let Some(pid) = term.pid {
+                let rss = read_pid_rss_mb(pid);
+                total_agent_rss_mb = total_agent_rss_mb.saturating_add(rss);
+                processes.push(json!({
+                    "pid": pid,
+                    "threadId": term.thread_id,
+                    "label": format!("terminal:{}", term.terminal_id),
+                    "rssMb": rss,
+                    "cpuPct": 0.0,
+                }));
+            }
+        }
+    }
+
+    let running_turn_ids: HashSet<String> = state
+        .active_turn_cancels
+        .lock()
+        .await
+        .keys()
+        .cloned()
         .collect();
+    let resumable_ids: HashSet<String> = state
+        .claude_sessions
+        .lock()
+        .map(|m| m.keys().cloned().collect())
+        .unwrap_or_default();
+
+    let mut agents: Vec<Value> = Vec::new();
+    let mut active_seats: usize = running_turn_ids.len();
+    if let Some(db_mutex) = &state.db {
+        if let Ok(db) = db_mutex.lock() {
+            if let Ok(raw) = db.query_stats_raw_data() {
+                let mut seen = HashSet::new();
+                for s in raw.sessions {
+                    seen.insert(s.thread_id.clone());
+                    let is_active = running_turn_ids.contains(&s.thread_id) || s.status == "running";
+                    if is_active && !running_turn_ids.contains(&s.thread_id) {
+                        active_seats += 1;
+                    }
+                    let agent_state = if is_active {
+                        "active"
+                    } else if s.status == "closed" || s.status == "hibernated" {
+                        "hibernated"
+                    } else {
+                        "idle"
+                    };
+                    agents.push(json!({
+                        "threadId": s.thread_id,
+                        "provider": s.provider_name.unwrap_or_else(|| "claudeAgent".to_string()),
+                        "state": agent_state,
+                        "lastSeenAt": s.updated_at,
+                        "hibernatedAt": if agent_state == "hibernated" { json!(s.updated_at) } else { Value::Null },
+                        "resumable": resumable_ids.contains(&s.thread_id) || true,
+                        "rssMb": Value::Null,
+                        "cpuPct": Value::Null,
+                    }));
+                }
+                for tid in &running_turn_ids {
+                    if !seen.contains(tid) {
+                        agents.push(json!({
+                            "threadId": tid,
+                            "provider": "claudeAgent",
+                            "state": "active",
+                            "lastSeenAt": Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                            "hibernatedAt": Value::Null,
+                            "resumable": true,
+                            "rssMb": Value::Null,
+                            "cpuPct": Value::Null,
+                        }));
+                    }
+                }
+            }
+        }
+    }
+
+    let used_pct = if total_mb > 0 {
+        (used_mb as f64 / total_mb as f64) * 100.0
+    } else {
+        0.0
+    };
+    let level = if used_pct >= crit_pct {
+        "critical"
+    } else if used_pct >= warn_pct {
+        "warn"
+    } else {
+        "ok"
+    };
+    let admission = if level == "critical" {
+        Some(format!("Host memory usage is critical ({used_pct:.0}%)."))
+    } else if let Some(cap) = seat_cap {
+        if active_seats as u64 >= cap {
+            Some(format!("All {cap} active agent seats are in use."))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let sample = json!({
+        "at": Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        "totalMb": total_mb,
+        "usedMb": used_mb,
+        "stallPct": stall_pct,
+        "agentRssMb": total_agent_rss_mb,
+        "level": level,
+    });
+
     json!({
         "settings": eco,
-        "latest": Value::Null,
-        "samples": [],
-        "seatsUsed": active_sessions,
-        "admission": Value::Null,
-        "agents": [],
+        "latest": sample,
+        "samples": [sample],
+        "seatsUsed": active_seats,
+        "admission": admission,
+        "agents": agents,
         "processes": processes,
         "hub": [],
+    })
+}
+
+fn read_host_memory_metrics() -> (u64, u64, Option<f64>) {
+    #[cfg(target_os = "linux")]
+    {
+        let mut total_kb = 0u64;
+        let mut avail_kb = 0u64;
+        if let Ok(content) = std::fs::read_to_string("/proc/meminfo") {
+            for line in content.lines() {
+                if let Some(rest) = line.strip_prefix("MemTotal:") {
+                    total_kb = rest
+                        .split_whitespace()
+                        .next()
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(0);
+                } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
+                    avail_kb = rest
+                        .split_whitespace()
+                        .next()
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(0);
+                }
+            }
+        }
+        let total_mb = total_kb / 1024;
+        let used_mb = total_kb.saturating_sub(avail_kb) / 1024;
+        let stall_pct = std::fs::read_to_string("/proc/pressure/memory")
+            .ok()
+            .and_then(|raw| {
+                raw.lines()
+                    .find(|l| l.starts_with("some "))
+                    .and_then(|l| {
+                        l.split_whitespace()
+                            .find_map(|tok| tok.strip_prefix("avg10="))
+                            .and_then(|v| v.parse::<f64>().ok())
+                    })
+            });
+        (total_mb, used_mb, stall_pct)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let total_bytes = std::process::Command::new("sysctl")
+            .args(["-n", "hw.memsize"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        let total_mb = total_bytes / (1024 * 1024);
+        let mut used_mb = 0u64;
+        if let Ok(out) = std::process::Command::new("vm_stat").output() {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                let page_size: u64 = text
+                    .lines()
+                    .next()
+                    .and_then(|l| {
+                        l.split("page size of ")
+                            .nth(1)?
+                            .split_whitespace()
+                            .next()?
+                            .parse()
+                            .ok()
+                    })
+                    .unwrap_or(16384);
+                let mut active_pages = 0u64;
+                let mut wired_pages = 0u64;
+                let mut compressed_pages = 0u64;
+                for line in text.lines() {
+                    let parse_val = |l: &str| -> u64 {
+                        l.split(':')
+                            .nth(1)
+                            .map(|v| v.trim().trim_end_matches('.').parse().unwrap_or(0))
+                            .unwrap_or(0)
+                    };
+                    if line.starts_with("Pages active:") {
+                        active_pages = parse_val(line);
+                    } else if line.starts_with("Pages wired down:") {
+                        wired_pages = parse_val(line);
+                    } else if line.starts_with("Pages occupied by compressor:") {
+                        compressed_pages = parse_val(line);
+                    }
+                }
+                used_mb = (active_pages + wired_pages + compressed_pages)
+                    .saturating_mul(page_size)
+                    / (1024 * 1024);
+            }
+        }
+        return (total_mb, used_mb.min(total_mb), None);
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        (0, 0, None)
+    }
+}
+
+fn read_pid_rss_mb(pid: u32) -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(content) = std::fs::read_to_string(format!("/proc/{pid}/status")) {
+            for line in content.lines() {
+                if let Some(rest) = line.strip_prefix("VmRSS:") {
+                    if let Some(kb) = rest
+                        .split_whitespace()
+                        .next()
+                        .and_then(|s| s.parse::<u64>().ok())
+                    {
+                        return kb / 1024;
+                    }
+                }
+            }
+        }
+        0
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("ps")
+            .args(["-o", "rss=", "-p", &pid.to_string()])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<u64>().ok())
+            .map(|kb| kb / 1024)
+            .unwrap_or(0)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = pid;
+        0
+    }
+}
+
+fn parse_provider_model_effort(model_json: Option<&str>) -> (String, String, Option<String>) {
+    let Some(raw) = model_json else {
+        return ("unknown".to_string(), "unknown".to_string(), None);
+    };
+    let Ok(val) = serde_json::from_str::<Value>(raw) else {
+        return ("unknown".to_string(), "unknown".to_string(), None);
+    };
+    let raw_provider = val["provider"].as_str().unwrap_or("unknown");
+    let provider = match raw_provider {
+        "gemini" => "antigravity",
+        "kilo" => "opencode",
+        other => other,
+    }
+    .to_string();
+    let model = val["model"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("unknown")
+        .to_string();
+    let effort = val
+        .pointer("/options/effort")
+        .or_else(|| val.pointer("/options/reasoningEffort"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(ToString::to_string);
+    (provider, model, effort)
+}
+
+fn is_valid_provider_kind(p: &str) -> bool {
+    matches!(
+        p,
+        "codex" | "claudeAgent" | "antigravity" | "cursor" | "grok" | "droid" | "opencode" | "devin"
+    )
+}
+
+fn heatmap_intensity(count: u64, max_count: u64) -> u64 {
+    if count == 0 || max_count == 0 {
+        return 0;
+    }
+    let ratio = count as f64 / max_count as f64;
+    if ratio >= 0.75 {
+        4
+    } else if ratio >= 0.5 {
+        3
+    } else if ratio >= 0.25 {
+        2
+    } else {
+        1
+    }
+}
+
+async fn build_profile_stats(state: &Arc<AppState>, utc_offset_minutes: i64) -> Value {
+    let now = Utc::now();
+    let offset = chrono::Duration::minutes(utc_offset_minutes);
+    let local_now = now + offset;
+    let today_date = local_now.date_naive();
+    let today = today_date.format("%Y-%m-%d").to_string();
+
+    let home_basename = state
+        .config
+        .home_dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("user")
+        .to_string();
+    let initials: String = home_basename
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(2)
+        .collect::<String>()
+        .to_uppercase();
+
+    let raw = state
+        .db
+        .as_ref()
+        .and_then(|db| db.lock().ok()?.query_stats_raw_data().ok())
+        .unwrap_or_default();
+
+    let project_map: HashMap<&str, &saint_sqlite::repo::StatsProjectRow> = raw
+        .projects
+        .iter()
+        .map(|p| (p.project_id.as_str(), p))
+        .collect();
+    let thread_map: HashMap<&str, &saint_sqlite::repo::StatsThreadRow> = raw
+        .threads
+        .iter()
+        .map(|t| (t.thread_id.as_str(), t))
+        .collect();
+
+    let mut day_counts: BTreeMap<chrono::NaiveDate, u64> = BTreeMap::new();
+    let mut hour_counts = [0u64; 24];
+    let mut prompts_today = 0u64;
+    let mut provider_counts: HashMap<String, u64> = HashMap::new();
+    let mut model_counts: HashMap<(String, String), u64> = HashMap::new();
+    let mut effort_counts: HashMap<String, u64> = HashMap::new();
+    let mut proj_prompts: HashMap<String, (u64, HashSet<String>, HashSet<String>, String)> =
+        HashMap::new();
+
+    for prompt in &raw.prompts {
+        if let Ok(dt) = DateTime::parse_from_rfc3339(&prompt.created_at) {
+            let local_dt = dt.with_timezone(&Utc) + offset;
+            let date = local_dt.date_naive();
+            *day_counts.entry(date).or_insert(0) += 1;
+            hour_counts[local_dt.hour() as usize] += 1;
+            if date == today_date {
+                prompts_today += 1;
+            }
+            if let Some(thread) = thread_map.get(prompt.thread_id.as_str()) {
+                let (prov, model, effort) =
+                    parse_provider_model_effort(thread.model_selection_json.as_deref());
+                *provider_counts.entry(prov.clone()).or_insert(0) += 1;
+                *model_counts.entry((prov, model)).or_insert(0) += 1;
+                if let Some(eff) = effort {
+                    *effort_counts.entry(eff).or_insert(0) += 1;
+                }
+                if let Some(proj) = project_map.get(thread.project_id.as_str()) {
+                    if proj.kind == "project" {
+                        let entry = proj_prompts
+                            .entry(proj.project_id.clone())
+                            .or_insert_with(|| {
+                                (0, HashSet::new(), HashSet::new(), prompt.created_at.clone())
+                            });
+                        entry.0 += 1;
+                        entry.1.insert(thread.thread_id.clone());
+                        entry.2.insert(date.format("%Y-%m-%d").to_string());
+                        if prompt.created_at > entry.3 {
+                            entry.3 = prompt.created_at.clone();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Build streaks from day_counts.
+    let mut longest_streak = 0u64;
+    let mut run = 0u64;
+    let mut prev_day: Option<chrono::NaiveDate> = None;
+    for (&day, &cnt) in &day_counts {
+        if cnt == 0 {
+            continue;
+        }
+        if prev_day.is_some_and(|p| p.succ_opt() == Some(day)) {
+            run += 1;
+        } else {
+            run = 1;
+        }
+        longest_streak = longest_streak.max(run);
+        prev_day = Some(day);
+    }
+    let mut current_streak = 0u64;
+    let mut cursor = if day_counts.get(&today_date).copied().unwrap_or(0) > 0 {
+        Some(today_date)
+    } else {
+        today_date.pred_opt()
+    };
+    while let Some(d) = cursor {
+        if day_counts.get(&d).copied().unwrap_or(0) > 0 {
+            current_streak += 1;
+            cursor = d.pred_opt();
+        } else {
+            break;
+        }
+    }
+
+    // Build 180-day heatmap ending today.
+    let max_day_count = day_counts.values().copied().max().unwrap_or(0);
+    let mut heatmap = Vec::with_capacity(180);
+    for days_ago in (0..180i64).rev() {
+        let d = today_date - chrono::Duration::days(days_ago);
+        let cnt = day_counts.get(&d).copied().unwrap_or(0);
+        let weekday = d.weekday().num_days_from_sunday() as i64;
+        heatmap.push(json!({
+            "day": d.format("%Y-%m-%d").to_string(),
+            "count": cnt,
+            "weekday": weekday,
+            "intensity": heatmap_intensity(cnt, max_day_count),
+        }));
+    }
+
+    // Peak 4-hour active window.
+    let total_prompts = raw.prompts.len() as u64;
+    let (active_start, active_end, active_turns, active_label) = if total_prompts > 0 {
+        let mut best_start = 0usize;
+        let mut best_sum = 0u64;
+        for h in 0..24 {
+            let sum: u64 = (0..4).map(|d| hour_counts[(h + d) % 24]).sum();
+            if sum > best_sum {
+                best_sum = sum;
+                best_start = h;
+            }
+        }
+        let end_h = (best_start + 4) % 24;
+        (
+            Value::from(best_start as i64),
+            Value::from(end_h as i64),
+            best_sum,
+            Value::String(format!("{best_start:02}:00–{end_h:02}:00")),
+        )
+    } else {
+        (Value::Null, Value::Null, 0, Value::Null)
+    };
+
+    // Provider/model shares.
+    let mut model_rows: Vec<(String, String, u64)> = model_counts
+        .into_iter()
+        .map(|((p, m), c)| (p, m, c))
+        .collect();
+    model_rows.sort_by_key(|a| std::cmp::Reverse(a.2));
+    let provider_models: Vec<Value> = model_rows
+        .into_iter()
+        .take(10)
+        .map(|(p, m, c)| {
+            let prov = if is_valid_provider_kind(&p) {
+                p.clone()
+            } else {
+                "unknown".to_string()
+            };
+            let pct = if total_prompts > 0 {
+                ((c as f64 / total_prompts as f64) * 1000.0).round() / 10.0
+            } else {
+                0.0
+            };
+            json!({
+                "provider": prov,
+                "instanceId": prov,
+                "model": m,
+                "turnCount": c,
+                "percent": pct,
+            })
+        })
+        .collect();
+
+    let (top_provider, top_provider_pct) = provider_counts
+        .into_iter()
+        .filter(|(p, _)| is_valid_provider_kind(p))
+        .max_by_key(|(_, c)| *c)
+        .map(|(p, c)| {
+            let pct = if total_prompts > 0 {
+                ((c as f64 / total_prompts as f64) * 1000.0).round() / 10.0
+            } else {
+                0.0
+            };
+            (Value::String(p), Value::from(pct))
+        })
+        .unwrap_or((Value::Null, Value::Null));
+
+    let total_effort: u64 = effort_counts.values().sum();
+    let (top_reasoning, top_reasoning_pct) = effort_counts
+        .into_iter()
+        .max_by_key(|(_, c)| *c)
+        .map(|(e, c)| {
+            let pct = if total_effort > 0 {
+                ((c as f64 / total_effort as f64) * 1000.0).round() / 10.0
+            } else {
+                0.0
+            };
+            (Value::String(e), Value::from(pct))
+        })
+        .unwrap_or((Value::Null, Value::Null));
+
+    let most_worked_project = proj_prompts
+        .into_iter()
+        .max_by_key(|(_, (cnt, _, _, _))| *cnt)
+        .and_then(|(pid, (cnt, tids, days, last_at))| {
+            let proj = project_map.get(pid.as_str())?;
+            Some(json!({
+                "projectId": proj.project_id,
+                "title": proj.title,
+                "workspaceRoot": proj.workspace_root,
+                "promptCount": cnt,
+                "threadCount": tids.len(),
+                "activeDays": days.len(),
+                "lastWorkedAt": last_at,
+            }))
+        })
+        .unwrap_or(Value::Null);
+
+    // Pull primary live quota snapshot (if any provider has an active window).
+    let mut quota = json!({
+        "status": "unavailable",
+        "provider": Value::Null,
+        "window": Value::Null,
+        "usedPercent": Value::Null,
+        "resetsAt": Value::Null,
+        "planName": Value::Null,
+    });
+    let snapshots = crate::provider_usage::list_provider_usage(state.clone(), false, None).await;
+    for snap in &snapshots {
+        if snap["status"].as_str() == Some("ok") {
+            if let Some(lim) = snap["limits"].as_array().and_then(|a| a.first()) {
+                quota = json!({
+                    "status": "available",
+                    "provider": snap["provider"],
+                    "window": lim["window"],
+                    "usedPercent": lim["usedPercent"],
+                    "resetsAt": lim["resetsAt"],
+                    "planName": snap["planName"],
+                });
+                break;
+            }
+        }
+    }
+
+    json!({
+        "generatedAt": now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        "timezone": {
+            "utcOffsetMinutes": utc_offset_minutes,
+            "today": today,
+        },
+        "identity": {
+            "homeDirBasename": home_basename,
+            "initials": if initials.is_empty() { "U".to_string() } else { initials },
+            "defaultHandle": format!("@{home_basename}"),
+        },
+        "activity": {
+            "currentStreakDays": current_streak,
+            "longestStreakDays": longest_streak,
+            "totalPromptsSent": total_prompts,
+            "totalThreads": raw.threads.len(),
+            "promptsToday": prompts_today,
+            "heatmapMetric": "prompts",
+            "heatmap": heatmap,
+        },
+        "activeHours": {
+            "startHour": active_start,
+            "endHour": active_end,
+            "turnCount": active_turns,
+            "label": active_label,
+        },
+        "insights": {
+            "topProvider": top_provider,
+            "topProviderPercent": top_provider_pct,
+            "topReasoning": top_reasoning,
+            "topReasoningPercent": top_reasoning_pct,
+            "skillsExplored": 0,
+            "totalSkillsUsed": 0,
+        },
+        "providerModels": provider_models,
+        "skills": [],
+        "mostUsedSkill": Value::Null,
+        "mostWorkedProject": most_worked_project,
+        "quota": quota,
+    })
+}
+
+fn parse_formatted_tokens(raw: &str) -> Option<u64> {
+    let token = raw.split_whitespace().next()?.trim();
+    if token.is_empty() {
+        return None;
+    }
+    let upper = token.to_ascii_uppercase();
+    let (num_str, mult) = if let Some(s) = upper.strip_suffix('B') {
+        (s, 1_000_000_000.0)
+    } else if let Some(s) = upper.strip_suffix('M') {
+        (s, 1_000_000.0)
+    } else if let Some(s) = upper.strip_suffix('K') {
+        (s, 1_000.0)
+    } else {
+        (upper.as_str(), 1.0)
+    };
+    let val: f64 = num_str.replace(',', "").parse().ok()?;
+    if !val.is_finite() || val < 0.0 {
+        return None;
+    }
+    Some((val * mult).round() as u64)
+}
+
+async fn build_profile_token_stats(state: &Arc<AppState>, utc_offset_minutes: i64) -> Value {
+    let snapshots = crate::provider_usage::list_provider_usage(state.clone(), false, None).await;
+    let mut total_tokens: u64 = 0;
+    let mut providers_with_tokens: Vec<String> = Vec::new();
+    let mut provider_totals: HashMap<String, u64> = HashMap::new();
+
+    for snap in &snapshots {
+        let Some(prov) = snap["provider"].as_str() else {
+            continue;
+        };
+        if !is_valid_provider_kind(prov) {
+            continue;
+        }
+        let Some(lines) = snap["usageLines"].as_array() else {
+            continue;
+        };
+        // Prefer the 30d window total as best local archive estimate.
+        let best = lines
+            .iter()
+            .filter_map(|l| {
+                l.get("totalTokens")
+                    .and_then(Value::as_u64)
+                    .or_else(|| l.get("value").and_then(Value::as_str).and_then(parse_formatted_tokens))
+            })
+            .max()
+            .unwrap_or(0);
+        if best > 0 {
+            total_tokens = total_tokens.saturating_add(best);
+            *provider_totals.entry(prov.to_string()).or_insert(0) += best;
+            if !providers_with_tokens.iter().any(|p| p == prov) {
+                providers_with_tokens.push(prov.to_string());
+            }
+        }
+    }
+
+    if total_tokens == 0 {
+        return json!({
+            "available": false,
+            "lifetimeTotalTokens": Value::Null,
+            "peakDayTokens": Value::Null,
+            "peakDay": Value::Null,
+            "providers": [],
+            "unavailableProviders": [],
+            "topProvider": Value::Null,
+            "topProviderPercent": Value::Null,
+            "models": [],
+            "heatmapMetric": "tokens",
+            "heatmap": [],
+        });
+    }
+
+    let now = Utc::now();
+    let today_date = (now + chrono::Duration::minutes(utc_offset_minutes)).date_naive();
+    let today_str = today_date.format("%Y-%m-%d").to_string();
+    let (top_prov, top_pct) = provider_totals
+        .iter()
+        .max_by_key(|(_, v)| *v)
+        .map(|(p, v)| {
+            let pct = ((*v as f64 / total_tokens as f64) * 1000.0).round() / 10.0;
+            (Value::String(p.clone()), Value::from(pct))
+        })
+        .unwrap_or((Value::Null, Value::Null));
+
+    let models: Vec<Value> = provider_totals
+        .into_iter()
+        .map(|(p, tok)| {
+            let pct = ((tok as f64 / total_tokens as f64) * 1000.0).round() / 10.0;
+            json!({
+                "provider": p,
+                "instanceId": p,
+                "model": p,
+                "tokens": tok,
+                "percent": pct,
+            })
+        })
+        .collect();
+
+    json!({
+        "available": true,
+        "lifetimeTotalTokens": total_tokens,
+        "peakDayTokens": total_tokens,
+        "peakDay": today_str,
+        "providers": providers_with_tokens,
+        "unavailableProviders": [],
+        "topProvider": top_prov,
+        "topProviderPercent": top_pct,
+        "models": models,
+        "heatmapMetric": "tokens",
+        "heatmap": [{
+            "day": today_date.format("%Y-%m-%d").to_string(),
+            "count": total_tokens,
+            "weekday": today_date.weekday().num_days_from_sunday() as i64,
+            "intensity": 4,
+        }],
+    })
+}
+
+fn build_provider_contributions(
+    state: &Arc<AppState>,
+    provider: &str,
+    utc_offset_minutes: i64,
+) -> Value {
+    let now = Utc::now();
+    let offset = chrono::Duration::minutes(utc_offset_minutes);
+    let raw = state
+        .db
+        .as_ref()
+        .and_then(|db| db.lock().ok()?.query_stats_raw_data().ok())
+        .unwrap_or_default();
+    let project_map: HashMap<&str, &str> = raw
+        .projects
+        .iter()
+        .map(|p| (p.project_id.as_str(), p.title.as_str()))
+        .collect();
+    let thread_map: HashMap<&str, &saint_sqlite::repo::StatsThreadRow> = raw
+        .threads
+        .iter()
+        .map(|t| (t.thread_id.as_str(), t))
+        .collect();
+
+    let compute_window = |label: &str, hours: i64| -> Value {
+        let cutoff = now - chrono::Duration::hours(hours);
+        let mut turn_count = 0u64;
+        let mut sessions: HashSet<String> = HashSet::new();
+        let mut thread_hours: HashMap<String, HashSet<u32>> = HashMap::new();
+        let mut bucket_threads: HashMap<i64, HashSet<String>> = HashMap::new();
+        let mut proj_counts: HashMap<String, u64> = HashMap::new();
+        let mut model_counts: HashMap<String, u64> = HashMap::new();
+
+        for prompt in &raw.prompts {
+            let Ok(dt) = DateTime::parse_from_rfc3339(&prompt.created_at) else {
+                continue;
+            };
+            let utc_dt = dt.with_timezone(&Utc);
+            if utc_dt < cutoff {
+                continue;
+            }
+            let Some(thread) = thread_map.get(prompt.thread_id.as_str()) else {
+                continue;
+            };
+            let (prov, model, _) =
+                parse_provider_model_effort(thread.model_selection_json.as_deref());
+            if prov != provider {
+                continue;
+            }
+            turn_count += 1;
+            sessions.insert(thread.thread_id.clone());
+            let local_dt = utc_dt + offset;
+            thread_hours
+                .entry(thread.thread_id.clone())
+                .or_default()
+                .insert(local_dt.hour());
+            let bucket = utc_dt.timestamp() / 600;
+            bucket_threads
+                .entry(bucket)
+                .or_default()
+                .insert(thread.thread_id.clone());
+            let pname = project_map
+                .get(thread.project_id.as_str())
+                .copied()
+                .unwrap_or("Project");
+            *proj_counts.entry(pname.to_string()).or_insert(0) += 1;
+            *model_counts.entry(model).or_insert(0) += 1;
+        }
+
+        let long_threads: HashSet<&String> = thread_hours
+            .iter()
+            .filter(|(_, hrs)| hrs.len() >= 8)
+            .map(|(tid, _)| tid)
+            .collect();
+        let long_turns = raw
+            .prompts
+            .iter()
+            .filter(|p| {
+                DateTime::parse_from_rfc3339(&p.created_at)
+                    .ok()
+                    .is_some_and(|dt| dt.with_timezone(&Utc) >= cutoff)
+                    && long_threads.contains(&p.thread_id)
+            })
+            .count() as u64;
+        let long_pct = if turn_count > 0 {
+            ((long_turns as f64 / turn_count as f64) * 1000.0).round() / 10.0
+        } else {
+            0.0
+        };
+        let peak_concurrent = bucket_threads
+            .values()
+            .map(|s| s.len() as u64)
+            .max()
+            .unwrap_or(0);
+
+        let top_shares = |counts: HashMap<String, u64>| -> Vec<Value> {
+            let mut items: Vec<(String, u64)> = counts.into_iter().collect();
+            items.sort_by_key(|a| std::cmp::Reverse(a.1));
+            items
+                .into_iter()
+                .take(5)
+                .map(|(name, cnt)| {
+                    let pct = if turn_count > 0 {
+                        ((cnt as f64 / turn_count as f64) * 1000.0).round() / 10.0
+                    } else {
+                        0.0
+                    };
+                    json!({ "name": name, "percent": pct, "count": cnt })
+                })
+                .collect()
+        };
+
+        json!({
+            "window": label,
+            "turnCount": turn_count,
+            "sessionCount": sessions.len(),
+            "longSessionPercent": long_pct,
+            "highContextPercent": 0.0,
+            "peakConcurrentSessions": peak_concurrent,
+            "topProjects": top_shares(proj_counts),
+            "topModels": top_shares(model_counts),
+        })
+    };
+
+    json!({
+        "generatedAt": now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        "provider": provider,
+        "windows": [compute_window("24h", 24), compute_window("7d", 24 * 7)],
+    })
+}
+
+fn build_recap(state: &Arc<AppState>, from: &str, to: &str, boundaries: &[String]) -> Value {
+    let now_str = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let raw = state
+        .db
+        .as_ref()
+        .and_then(|db| db.lock().ok()?.query_stats_raw_data().ok())
+        .unwrap_or_default();
+
+    let project_map: HashMap<&str, &saint_sqlite::repo::StatsProjectRow> = raw
+        .projects
+        .iter()
+        .map(|p| (p.project_id.as_str(), p))
+        .collect();
+    let thread_map: HashMap<&str, &saint_sqlite::repo::StatsThreadRow> = raw
+        .threads
+        .iter()
+        .map(|t| (t.thread_id.as_str(), t))
+        .collect();
+
+    let compute_slot = |slot_from: &str, slot_to: &str| -> Value {
+        let from_dt = DateTime::parse_from_rfc3339(slot_from)
+            .ok()
+            .map(|d| d.with_timezone(&Utc));
+        let to_dt = DateTime::parse_from_rfc3339(slot_to)
+            .ok()
+            .map(|d| d.with_timezone(&Utc));
+        let in_range = |ts: &str| -> bool {
+            let Ok(dt) = DateTime::parse_from_rfc3339(ts) else {
+                return false;
+            };
+            let u = dt.with_timezone(&Utc);
+            from_dt.map_or(true, |f| u >= f) && to_dt.map_or(true, |t| u < t)
+        };
+
+        let mut prompts = 0u64;
+        let mut chats: HashSet<&str> = HashSet::new();
+        for p in &raw.prompts {
+            if in_range(&p.created_at) {
+                prompts += 1;
+                chats.insert(&p.thread_id);
+            }
+        }
+        let mut turns = 0u64;
+        let mut failed_turns = 0u64;
+        let mut agent_work_ms = 0u64;
+        for t in &raw.turns {
+            if in_range(&t.requested_at) {
+                turns += 1;
+                if t.state == "error" {
+                    failed_turns += 1;
+                }
+                if let (Ok(s), Some(Ok(e))) = (
+                    DateTime::parse_from_rfc3339(&t.requested_at),
+                    t.completed_at.as_deref().map(DateTime::parse_from_rfc3339),
+                ) {
+                    let ms = (e.with_timezone(&Utc) - s.with_timezone(&Utc))
+                        .num_milliseconds()
+                        .max(0) as u64;
+                    agent_work_ms = agent_work_ms.saturating_add(ms);
+                }
+            }
+        }
+        json!({
+            "from": slot_from,
+            "to": slot_to,
+            "prompts": prompts,
+            "chats": chats.len(),
+            "turns": turns.max(prompts),
+            "failedTurns": failed_turns,
+            "agentWorkMs": agent_work_ms,
+            "tokens": { "user": 0, "automation": 0, "agent": 0 },
+        })
+    };
+
+    let mut edges = Vec::with_capacity(boundaries.len() + 2);
+    edges.push(from.to_string());
+    edges.extend(boundaries.iter().cloned());
+    edges.push(to.to_string());
+    let slots: Vec<Value> = edges
+        .windows(2)
+        .map(|w| compute_slot(&w[0], &w[1]))
+        .collect();
+
+    let from_dt = DateTime::parse_from_rfc3339(from)
+        .ok()
+        .map(|d| d.with_timezone(&Utc));
+    let to_dt = DateTime::parse_from_rfc3339(to)
+        .ok()
+        .map(|d| d.with_timezone(&Utc));
+    let mut proj_agg: HashMap<String, (String, u64, HashSet<String>)> = HashMap::new();
+    let mut model_agg: HashMap<(String, String), u64> = HashMap::new();
+    for p in &raw.prompts {
+        let Ok(dt) = DateTime::parse_from_rfc3339(&p.created_at) else {
+            continue;
+        };
+        let u = dt.with_timezone(&Utc);
+        if from_dt.is_some_and(|f| u < f) || to_dt.is_some_and(|t| u >= t) {
+            continue;
+        }
+        if let Some(thread) = thread_map.get(p.thread_id.as_str()) {
+            let (prov, model, _) =
+                parse_provider_model_effort(thread.model_selection_json.as_deref());
+            *model_agg.entry((prov, model)).or_insert(0) += 1;
+            if let Some(proj) = project_map.get(thread.project_id.as_str()) {
+                if proj.kind == "project" {
+                    let e = proj_agg
+                        .entry(proj.project_id.clone())
+                        .or_insert_with(|| (proj.title.clone(), 0, HashSet::new()));
+                    e.1 += 1;
+                    e.2.insert(thread.thread_id.clone());
+                }
+            }
+        }
+    }
+
+    let mut proj_vec: Vec<(String, String, u64, usize)> = proj_agg
+        .into_iter()
+        .map(|(id, (title, cnt, chats))| (id, title, cnt, chats.len()))
+        .collect();
+    proj_vec.sort_by_key(|a| std::cmp::Reverse(a.2));
+    let projects: Vec<Value> = proj_vec
+        .into_iter()
+        .take(5)
+        .map(|(id, title, cnt, chats)| {
+            json!({
+                "projectId": id,
+                "title": title,
+                "prompts": cnt,
+                "chats": chats,
+                "tokens": 0,
+            })
+        })
+        .collect();
+
+    let mut model_vec: Vec<(String, String, u64)> =
+        model_agg.into_iter().map(|((p, m), c)| (p, m, c)).collect();
+    model_vec.sort_by_key(|a| std::cmp::Reverse(a.2));
+    let models: Vec<Value> = model_vec
+        .into_iter()
+        .take(5)
+        .map(|(p, m, c)| {
+            let prov = if is_valid_provider_kind(&p) {
+                p
+            } else {
+                "unknown".to_string()
+            };
+            json!({
+                "provider": prov,
+                "model": m,
+                "turns": c,
+                "tokens": 0,
+            })
+        })
+        .collect();
+
+    json!({
+        "generatedAt": now_str,
+        "totals": compute_slot(from, to),
+        "slots": slots,
+        "projects": projects,
+        "models": models,
+        "unavailableProviders": [],
     })
 }
 
