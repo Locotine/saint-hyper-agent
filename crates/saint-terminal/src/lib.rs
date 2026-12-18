@@ -6,7 +6,8 @@ use std::{
     collections::HashMap,
     io::{Read, Write},
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{Arc, Condvar, Mutex},
+    time::Duration,
 };
 
 use chrono::Utc;
@@ -17,6 +18,13 @@ use tokio::sync::broadcast;
 
 const MAX_HISTORY_BYTES: usize = 256 * 1024;
 const EVENT_CHANNEL_CAPACITY: usize = 512;
+/// Backpressure thresholds matching the legacy TypeScript `TerminalManager`:
+/// pause PTY reads once unacknowledged bytes exceed high watermark, resume
+/// once `ack_output` drains below low watermark (with a watchdog so a silent
+/// client can never wedge a PTY indefinitely).
+const OUTPUT_ACK_HIGH_WATERMARK: usize = 512 * 1024;
+const OUTPUT_ACK_LOW_WATERMARK: usize = 128 * 1024;
+const OUTPUT_ACK_RESUME_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Error)]
 pub enum TerminalError {
@@ -63,7 +71,7 @@ pub struct TerminalSessionSnapshot {
     pub pid: Option<u32>,
     pub history: String,
     pub exit_code: Option<i32>,
-    pub exit_signal: Option<String>,
+    pub exit_signal: Option<i32>,
     pub updated_at: String,
     pub cols: u16,
     pub rows: u16,
@@ -93,7 +101,8 @@ pub enum TerminalEvent {
         #[serde(rename = "createdAt")]
         created_at: String,
         data: String,
-        seq: u64,
+        #[serde(rename = "byteLength", skip_serializing_if = "Option::is_none")]
+        byte_length: Option<usize>,
     },
     #[serde(rename = "exited")]
     Exited {
@@ -106,7 +115,7 @@ pub enum TerminalEvent {
         #[serde(rename = "exitCode")]
         exit_code: Option<i32>,
         #[serde(rename = "exitSignal")]
-        exit_signal: Option<String>,
+        exit_signal: Option<i32>,
     },
     #[serde(rename = "cleared")]
     Cleared {
@@ -129,6 +138,78 @@ pub enum TerminalEvent {
     },
 }
 
+#[derive(Default)]
+struct OutputFlowState {
+    ack_observed: bool,
+    unacked_bytes: usize,
+    paused: bool,
+    closed: bool,
+}
+
+struct OutputFlowControl {
+    state: Mutex<OutputFlowState>,
+    wake: Condvar,
+}
+
+impl OutputFlowControl {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(OutputFlowState::default()),
+            wake: Condvar::new(),
+        }
+    }
+
+    /// Blocks the PTY reader thread while backpressure is active, with a
+    /// watchdog timeout so a disconnected or non-acking client cannot deadlock.
+    fn wait_until_readable(&self) -> bool {
+        let mut guard = self.state.lock().unwrap();
+        while guard.paused && !guard.closed {
+            let (next, timeout) = self
+                .wake
+                .wait_timeout(guard, OUTPUT_ACK_RESUME_TIMEOUT)
+                .unwrap();
+            guard = next;
+            if timeout.timed_out() && guard.paused {
+                guard.paused = false;
+                guard.ack_observed = false;
+                guard.unacked_bytes = 0;
+            }
+        }
+        !guard.closed
+    }
+
+    fn note_emitted(&self, bytes: usize) {
+        let mut guard = self.state.lock().unwrap();
+        guard.unacked_bytes = guard.unacked_bytes.saturating_add(bytes);
+        if guard.ack_observed && guard.unacked_bytes >= OUTPUT_ACK_HIGH_WATERMARK {
+            guard.paused = true;
+        }
+    }
+
+    fn ack(&self, bytes: usize) {
+        let mut guard = self.state.lock().unwrap();
+        guard.ack_observed = true;
+        guard.unacked_bytes = guard.unacked_bytes.saturating_sub(bytes);
+        if guard.unacked_bytes <= OUTPUT_ACK_LOW_WATERMARK && guard.paused {
+            guard.paused = false;
+            self.wake.notify_all();
+        }
+    }
+
+    fn close(&self) {
+        let mut guard = self.state.lock().unwrap();
+        guard.closed = true;
+        guard.paused = false;
+        self.wake.notify_all();
+    }
+
+    #[cfg(test)]
+    fn snapshot(&self) -> (bool, usize, bool) {
+        let guard = self.state.lock().unwrap();
+        (guard.ack_observed, guard.unacked_bytes, guard.paused)
+    }
+}
+
 struct SessionState {
     snapshot: TerminalSessionSnapshot,
     shell: Option<String>,
@@ -136,10 +217,12 @@ struct SessionState {
     writer: Option<Box<dyn Write + Send>>,
     master: Option<Box<dyn MasterPty + Send>>,
     child: Option<Box<dyn Child + Send + Sync>>,
+    flow: Arc<OutputFlowControl>,
 }
 
 impl SessionState {
     fn kill_process(&mut self) {
+        self.flow.close();
         self.writer = None;
         if let Some(mut child) = self.child.take() {
             let _ = child.kill();
@@ -272,6 +355,7 @@ impl TerminalManager {
             output_seq: 0,
         };
 
+        let flow = Arc::new(OutputFlowControl::new());
         let session = Arc::new(Mutex::new(SessionState {
             snapshot: snapshot.clone(),
             shell: opts.shell,
@@ -279,6 +363,7 @@ impl TerminalManager {
             writer: Some(writer),
             master: Some(pair.master),
             child: Some(child),
+            flow: flow.clone(),
         }));
 
         {
@@ -300,9 +385,13 @@ impl TerminalManager {
         let terminal_id = opts.terminal_id;
         let reader_session = Arc::downgrade(&session);
         let (chunk_tx, chunk_rx) = std::sync::mpsc::channel::<String>();
+        let reader_flow = flow.clone();
         std::thread::spawn(move || {
             let mut buf = [0u8; 16_384];
             loop {
+                if !reader_flow.wait_until_readable() {
+                    break;
+                }
                 match reader.read(&mut buf) {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
@@ -315,11 +404,13 @@ impl TerminalManager {
             }
         });
 
+        let flush_flow = flow;
         std::thread::spawn(move || {
             let mut pending = String::new();
             let flush = |pending: &mut String,
                          reader_session: &std::sync::Weak<Mutex<SessionState>>,
                          events_tx: &broadcast::Sender<TerminalEvent>,
+                         flow: &OutputFlowControl,
                          thread_id: &str,
                          terminal_id: &str|
              -> bool {
@@ -330,8 +421,9 @@ impl TerminalManager {
                     return false;
                 };
                 let chunk = std::mem::take(pending);
+                let byte_length = chunk.len();
                 let now = Utc::now().to_rfc3339();
-                let seq = {
+                {
                     let mut st = strong.lock().unwrap();
                     st.snapshot.output_seq += 1;
                     st.snapshot.history.push_str(&chunk);
@@ -346,14 +438,14 @@ impl TerminalManager {
                         st.snapshot.history.drain(..idx);
                     }
                     st.snapshot.updated_at = now.clone();
-                    st.snapshot.output_seq
-                };
+                }
+                flow.note_emitted(byte_length);
                 let _ = events_tx.send(TerminalEvent::Output {
                     thread_id: thread_id.to_string(),
                     terminal_id: terminal_id.to_string(),
                     created_at: now,
                     data: chunk,
-                    seq,
+                    byte_length: Some(byte_length),
                 });
                 true
             };
@@ -373,6 +465,7 @@ impl TerminalManager {
                                 &mut pending,
                                 &reader_session,
                                 &events_tx,
+                                &flush_flow,
                                 &thread_id,
                                 &terminal_id,
                             )
@@ -385,6 +478,7 @@ impl TerminalManager {
                             &mut pending,
                             &reader_session,
                             &events_tx,
+                            &flush_flow,
                             &thread_id,
                             &terminal_id,
                         ) {
@@ -396,6 +490,7 @@ impl TerminalManager {
                             &mut pending,
                             &reader_session,
                             &events_tx,
+                            &flush_flow,
                             &thread_id,
                             &terminal_id,
                         );
@@ -447,6 +542,21 @@ impl TerminalManager {
             .ok_or_else(|| TerminalError::Pty("terminal stdin is closed".to_string()))?;
         writer.write_all(data.as_bytes())?;
         writer.flush()?;
+        Ok(())
+    }
+
+    /// Acknowledges `bytes` of rendered PTY output, draining the unacked byte
+    /// counter and resuming PTY reads once the backlog falls below the low
+    /// watermark. Unknown sessions return `Ok(())` to match the legacy manager.
+    pub fn ack_output(&self, thread_id: &str, terminal_id: &str, bytes: usize) -> Result<(), TerminalError> {
+        let key = Self::key(thread_id, terminal_id);
+        let flow = {
+            let guard = self.sessions.lock().unwrap();
+            guard.get(&key).map(|s| s.lock().unwrap().flow.clone())
+        };
+        if let Some(flow) = flow {
+            flow.ack(bytes);
+        }
         Ok(())
     }
 
@@ -651,7 +761,30 @@ mod tests {
         }
         assert!(saw_output, "expected PTY output, got: {collected:?}");
         mgr.resize("t-pty", "default", 140, 40).expect("resize");
+        mgr.ack_output("t-pty", "default", 128).expect("ack output");
         mgr.clear("t-pty", "default").expect("clear");
         mgr.close("t-pty", Some("default")).expect("close");
+    }
+
+    #[test]
+    fn output_flow_control_pauses_at_high_watermark_and_resumes_on_ack() {
+        let flow = OutputFlowControl::new();
+        // Before any ack is observed, high output does not stall headless readers.
+        flow.note_emitted(OUTPUT_ACK_HIGH_WATERMARK + 64);
+        assert_eq!(flow.snapshot(), (false, OUTPUT_ACK_HIGH_WATERMARK + 64, false));
+
+        // Observing an ack enables flow control; crossing high watermark pauses.
+        flow.ack(OUTPUT_ACK_HIGH_WATERMARK + 64);
+        assert_eq!(flow.snapshot(), (true, 0, false));
+        flow.note_emitted(OUTPUT_ACK_HIGH_WATERMARK);
+        assert_eq!(flow.snapshot(), (true, OUTPUT_ACK_HIGH_WATERMARK, true));
+
+        // Partial ack above low watermark keeps reads paused.
+        flow.ack(64 * 1024);
+        assert!(flow.snapshot().2);
+
+        // Draining at or below low watermark resumes reads.
+        flow.ack(OUTPUT_ACK_HIGH_WATERMARK - 64 * 1024 - OUTPUT_ACK_LOW_WATERMARK);
+        assert!(!flow.snapshot().2);
     }
 }

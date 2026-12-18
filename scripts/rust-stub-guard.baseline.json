@@ -1,0 +1,4 @@
+{
+  "description": "Stubs that predate scripts/rust-stub-guard.ts. Only remove entries: fix the handler (real behavior or METHOD_NOT_FOUND) and delete its line. Never add one.",
+  "known": {}
+}

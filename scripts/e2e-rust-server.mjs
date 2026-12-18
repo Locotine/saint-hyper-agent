@@ -471,9 +471,9 @@ async function runCoreSuite() {
             options: { effort: "auto" },
           },
         });
-        if (!started.id) throw new Error("Flow did not start");
+        if (!started.run?.id) throw new Error("Flow did not start");
         const ledger = await ws.call("ledger.verify");
-        if (!ledger.intact || ledger.checkedEvents < 1) throw new Error(JSON.stringify(ledger));
+        if (!ledger.intact || ledger.count < 1) throw new Error(JSON.stringify(ledger));
       },
     );
 
@@ -513,11 +513,15 @@ async function runCoreSuite() {
           options: { effort: "auto" },
         },
       });
-      if (cfg.revision !== 1) throw new Error(JSON.stringify(cfg));
+      if (cfg.config?.revision !== 1) throw new Error(JSON.stringify(cfg));
       const ov = await ws.call("projectAgent.getOverview", { projectId: "hub-1" });
       if (!ov.config || ov.config.coordinatorName !== "Lead")
         throw new Error("Hub config not persisted");
-      await ws.call("projectAgent.delete", { projectId: "hub-1" });
+      await ws.call("projectAgent.delete", {
+        requestId: "r-hub-del-1",
+        projectId: "hub-1",
+        confirmName: "E2E Hub",
+      });
     });
 
     await check("WS terminal.* real native PTY open/write/read/resize/clear/close", async () => {
@@ -854,6 +858,7 @@ async function runFrontendChromeSuite() {
       kind: "group",
     });
     await ws.call("projectAgent.configure", {
+      requestId: "fe-hub-cfg-1",
       projectId: "hub-1",
       coordinatorName: "Rust Hub Coordinator",
       coordinatorModelSelection: {

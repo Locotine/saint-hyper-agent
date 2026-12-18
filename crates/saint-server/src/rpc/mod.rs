@@ -86,12 +86,44 @@ pub async fn dispatch(
     if method.starts_with("orchestration.") {
         return orchestration::handle(state, &method, payload, request_id, out_tx).await;
     }
-    if method.starts_with("projects.subscribe")
-        || method == "gitLabAuth.subscribeEvents"
-        || method == "device.subscribeEvents"
-        || method == "computer.subscribeEvents"
-    {
-        return spawn_broadcast_stream(state.events.lifecycle.subscribe(), request_id, out_tx);
+    match method.as_str() {
+        "projects.subscribeDevServerEvents" => {
+            let servers = projects_and_git::list_dev_servers_values(&state, None).await;
+            let initial = serde_json::json!({
+                "type": "snapshot",
+                "servers": servers,
+            });
+            return spawn_snapshot_broadcast_stream(
+                initial,
+                state.events.dev_servers.subscribe(),
+                request_id,
+                out_tx,
+            );
+        }
+        "projects.subscribeFileChange" => {
+            return spawn_broadcast_stream(
+                state.events.file_changes.subscribe(),
+                request_id,
+                out_tx,
+            );
+        }
+        "projects.subscribeWorkspaceChange" => {
+            return spawn_broadcast_stream(
+                state.events.workspace_changes.subscribe(),
+                request_id,
+                out_tx,
+            );
+        }
+        "gitLabAuth.subscribeEvents" => {
+            return spawn_broadcast_stream(state.events.gitlab_auth.subscribe(), request_id, out_tx);
+        }
+        "device.subscribeEvents" => {
+            return spawn_broadcast_stream(state.events.device.subscribe(), request_id, out_tx);
+        }
+        "computer.subscribeEvents" => {
+            return spawn_broadcast_stream(state.events.computer.subscribe(), request_id, out_tx);
+        }
+        _ => {}
     }
     if method.starts_with("projects.")
         || method.starts_with("project.")

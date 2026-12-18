@@ -1,0 +1,1983 @@
+#!/usr/bin/env bun
+/**
+ * Contract conformance for the native Rust `saint-server`.
+ *
+ * The web client decodes every RPC response with the schemas in `packages/contracts`.
+ * The Rust server builds its responses by hand, so a field it leaves out or shapes
+ * differently only shows up in the client, where a bad stream chunk used to take down
+ * the whole connection. This script starts the real binary against an isolated home,
+ * calls every read-only RPC, runs scripted mutation and subscription stream flows,
+ * and decodes each reply and push frame with the client's own schemas.
+ *
+ * Usage: bun scripts/rust-contract-conformance.ts [--skip-build] [--bin path] [--json]
+ * Exits 1 when any reply does not match its contract.
+ */
+
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
+
+import * as Contracts from "@saint/contracts";
+import { Exit, Schema } from "effect";
+import { Rpc, RpcSchema } from "effect/unstable/rpc";
+
+const ROOT = path.resolve(import.meta.dir, "..");
+const args = process.argv.slice(2);
+const SKIP_BUILD = args.includes("--skip-build");
+const AS_JSON = args.includes("--json");
+const binIndex = args.indexOf("--bin");
+const BIN =
+  binIndex >= 0
+    ? path.resolve(args[binIndex + 1]!)
+    : path.join(
+        ROOT,
+        "target",
+        "debug",
+        process.platform === "win32" ? "saint-server.exe" : "saint-server",
+      );
+
+/** Methods whose name says they only read, and so are safe to call in the read-only sweep. */
+const READ_ONLY_METHOD = /\.(get|list|subscribe|status|read|search|describe)[A-Z.]?|\.status$/;
+/** Read-only by name but slow, networked, or host-mutating in practice. */
+const SKIPPED_METHODS = new Set<string>([]);
+const UNARY_TIMEOUT_MS = 15_000;
+const STREAM_WINDOW_MS = 1_500;
+
+type AnyRpc = Rpc.AnyWithProps;
+
+type Outcome =
+  | { readonly kind: "ok"; readonly detail?: string }
+  | { readonly kind: "not-implemented"; readonly detail: string }
+  | { readonly kind: "rpc-error"; readonly detail: string }
+  | { readonly kind: "mismatch"; readonly detail: string }
+  | { readonly kind: "timeout"; readonly detail: string };
+
+interface CaseResult {
+  readonly name: string;
+  readonly method: string;
+  readonly outcome: Outcome;
+}
+
+function collectRpcs(): Map<string, AnyRpc> {
+  const rpcs = new Map<string, AnyRpc>();
+  for (const value of Object.values(Contracts) as unknown[]) {
+    if (
+      (typeof value === "function" || (typeof value === "object" && value !== null)) &&
+      "successSchema" in value &&
+      "payloadSchema" in value &&
+      typeof (value as { _tag?: unknown })._tag === "string"
+    ) {
+      const rpc = value as unknown as AnyRpc;
+      rpcs.set(rpc._tag, rpc);
+    }
+  }
+  return rpcs;
+}
+
+/** Contract schemas decode without services; the RPC client relies on the same. */
+type ServiceFreeCodec = Schema.Codec<unknown, unknown, never, never>;
+
+/** Decodes JSON wire values the way the web client's `RpcSerialization.layerJson` does. */
+function jsonDecoder(schema: Schema.Top) {
+  const decode = Schema.decodeUnknownExit(
+    Schema.toCodecJson(schema) as unknown as ServiceFreeCodec,
+  );
+  return (input: unknown) => decode(input, { errors: "all" });
+}
+
+function acceptsPayload(rpc: AnyRpc, payload: unknown): boolean {
+  return Exit.isSuccess(jsonDecoder(rpc.payloadSchema as Schema.Top)(payload));
+}
+
+interface SeedContext {
+  readonly home: string;
+  readonly cwd: string;
+  readonly projectId: string;
+  readonly groupProjectId: string;
+  readonly threadId: string;
+  readonly automationId: string;
+  readonly flowId: string;
+  readonly goalId: string;
+  readonly taskId: string;
+  readonly docLogicalPath: string;
+  readonly visualId: string;
+  readonly claudeHome: string;
+  readonly marketplacePath: string;
+  readonly pluginName: string;
+}
+
+/** Payloads to try in order; the first the method's payload schema accepts is sent. */
+function candidatePayloads(seed: SeedContext): unknown[] {
+  const {
+    cwd,
+    projectId,
+    groupProjectId,
+    threadId,
+    automationId,
+    flowId,
+    taskId,
+    docLogicalPath,
+    visualId,
+    claudeHome,
+    marketplacePath,
+    pluginName,
+  } = seed;
+  const now = new Date();
+  const oneHourAgo = new Date(now.getTime() - 60 * 60 * 1000);
+  return [
+    {},
+    { cwd },
+    { projectId },
+    { threadId },
+    { threadId, projectId },
+    { projectId, cwd },
+    { cwd, relativePath: "README.md" },
+    { cwd, path: "README.md" },
+    { cwd, filePath: "README.md", rev: "HEAD" },
+    { cwd, query: "readme" },
+    { cwd, query: "readme", limit: 10 },
+    { rootPath: cwd, query: "README", limit: 10 },
+    { query: "readme" },
+    { query: "readme", limit: 10 },
+    { threadId, limit: 10 },
+    { projectId, limit: 10 },
+    { cwd, limit: 10 },
+    { provider: "claudeAgent" },
+    { provider: "claudeAgent", cwd },
+    { provider: "claudeAgent", threadId },
+    { provider: "claudeAgent", marketplacePath, pluginName, homePath: claudeHome },
+    { instanceId: "claudeAgent" },
+    { automationId },
+    { flowId },
+    { state: "open" },
+    { providers: ["claudeAgent", "codex"] },
+    { udid: "00000000-0000-0000-0000-000000000001" },
+    { threadId, fromTurnCount: 0, toTurnCount: 0 },
+    { threadId, toTurnCount: 0 },
+    { threadId, visualId },
+    { projectId: groupProjectId, taskId },
+    { projectId: groupProjectId, logicalPath: docLogicalPath },
+    { source: "events", threadId, limit: 10 },
+    { utcOffsetMinutes: 0 },
+    { provider: "claudeAgent", utcOffsetMinutes: 0 },
+    { from: oneHourAgo.toISOString(), to: now.toISOString(), slotBoundaries: [] },
+  ];
+}
+
+function describeCause(cause: unknown): string {
+  const text = String(cause);
+  return text.length > 4_000 ? `${text.slice(0, 4_000)}…` : text;
+}
+
+function decoders(rpc: AnyRpc) {
+  const success = rpc.successSchema as Schema.Top;
+  const stream = RpcSchema.isStreamSchema(success) ? success : undefined;
+  return {
+    isStream: stream !== undefined,
+    chunk: stream ? jsonDecoder(Schema.NonEmptyArray(stream.success)) : undefined,
+    exit: jsonDecoder(Rpc.exitSchema(rpc as never) as unknown as Schema.Top),
+  };
+}
+
+function failureCode(exit: unknown): { code?: string; message?: string } {
+  const cause = (exit as { cause?: ReadonlyArray<{ _tag?: string; error?: unknown }> }).cause;
+  const error = cause?.find((reason) => reason._tag === "Fail")?.error as
+    | { code?: unknown; message?: unknown }
+    | undefined;
+  return {
+    ...(typeof error?.code === "string" ? { code: error.code } : {}),
+    ...(typeof error?.message === "string" ? { message: error.message } : {}),
+  };
+}
+
+interface StreamHandle {
+  readonly items: unknown[];
+  readonly chunks: unknown[][];
+  readonly getExit: () => unknown | undefined;
+  waitFor(predicate: (items: unknown[]) => boolean, timeoutMs?: number): Promise<boolean>;
+  close(): void;
+}
+
+class RpcSocket {
+  private nextId = 0;
+  private readonly handlers = new Map<string, (frame: Record<string, unknown>) => void>();
+  private constructor(private readonly socket: WebSocket) {
+    socket.addEventListener("message", (event) => {
+      const frames = JSON.parse(String(event.data)) as unknown;
+      for (const frame of Array.isArray(frames) ? frames : [frames]) {
+        const record = frame as Record<string, unknown>;
+        const handler = this.handlers.get(String(record.requestId));
+        handler?.(record);
+      }
+    });
+  }
+
+  static async open(url: string, origin: string): Promise<RpcSocket> {
+    const socket = new WebSocket(url, { headers: { Origin: origin } } as never);
+    await new Promise<void>((resolve, reject) => {
+      socket.addEventListener("open", () => resolve(), { once: true });
+      socket.addEventListener("error", () => reject(new Error(`WebSocket failed: ${url}`)), {
+        once: true,
+      });
+    });
+    return new RpcSocket(socket);
+  }
+
+  /** Sends one request; resolves with every chunk and the exit (if one arrived in time). */
+  request(
+    method: string,
+    payload: unknown,
+    waitMs: number,
+    stream: boolean,
+  ): Promise<{ chunks: unknown[][]; exit: unknown | undefined }> {
+    const id = String(this.nextId++);
+    const chunks: unknown[][] = [];
+    return new Promise((resolve) => {
+      const finish = (exit: unknown | undefined) => {
+        clearTimeout(timer);
+        this.handlers.delete(id);
+        if (exit === undefined && stream) {
+          this.socket.send(JSON.stringify({ _tag: "Interrupt", requestId: id }));
+        }
+        resolve({ chunks, exit });
+      };
+      const timer = setTimeout(() => finish(undefined), waitMs);
+      this.handlers.set(id, (frame) => {
+        if (frame._tag === "Chunk") {
+          chunks.push(frame.values as unknown[]);
+          this.socket.send(JSON.stringify({ _tag: "Ack", requestId: id }));
+        } else if (frame._tag === "Exit") {
+          finish(frame.exit);
+        }
+      });
+      this.socket.send(JSON.stringify({ _tag: "Request", id, tag: method, payload, headers: [] }));
+    });
+  }
+
+  /** Keeps a stream subscription open while caller triggers mutations and inspects pushed items. */
+  openStream(method: string, payload: unknown): StreamHandle {
+    const id = String(this.nextId++);
+    const chunks: unknown[][] = [];
+    const items: unknown[] = [];
+    let exitFrame: unknown | undefined;
+    const waiters = new Set<() => void>();
+    const notify = () => {
+      for (const wake of waiters) wake();
+    };
+    this.handlers.set(id, (frame) => {
+      if (frame._tag === "Chunk") {
+        const vals = frame.values as unknown[];
+        chunks.push(vals);
+        items.push(...vals);
+        this.socket.send(JSON.stringify({ _tag: "Ack", requestId: id }));
+        notify();
+      } else if (frame._tag === "Exit") {
+        exitFrame = frame.exit;
+        this.handlers.delete(id);
+        notify();
+      }
+    });
+    this.socket.send(JSON.stringify({ _tag: "Request", id, tag: method, payload, headers: [] }));
+    return {
+      items,
+      chunks,
+      getExit: () => exitFrame,
+      waitFor: (predicate, timeoutMs = 4_000) => {
+        if (predicate(items)) return Promise.resolve(true);
+        return new Promise((resolve) => {
+          const onEvent = () => {
+            if (predicate(items)) {
+              clearTimeout(timer);
+              waiters.delete(onEvent);
+              resolve(true);
+            }
+          };
+          const timer = setTimeout(() => {
+            waiters.delete(onEvent);
+            resolve(predicate(items));
+          }, timeoutMs);
+          waiters.add(onEvent);
+        });
+      },
+      close: () => {
+        if (this.handlers.delete(id)) {
+          this.socket.send(JSON.stringify({ _tag: "Interrupt", requestId: id }));
+        }
+      },
+    };
+  }
+
+  close(): void {
+    this.socket.close();
+  }
+}
+
+async function freePort(): Promise<number> {
+  return await new Promise((resolve, reject) => {
+    const server = net.createServer();
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      const address = server.address();
+      server.close(() =>
+        typeof address === "object" && address
+          ? resolve(address.port)
+          : reject(new Error("no port")),
+      );
+    });
+  });
+}
+
+async function waitForHealth(base: string, child: ChildProcess): Promise<void> {
+  const deadline = Date.now() + 30_000;
+  while (Date.now() < deadline) {
+    if (child.exitCode !== null) throw new Error(`saint-server exited with ${child.exitCode}`);
+    try {
+      if ((await fetch(`${base}/health`)).ok) return;
+    } catch {}
+    await new Promise((resolve) => setTimeout(resolve, 150));
+  }
+  throw new Error("saint-server did not become healthy");
+}
+
+/** A config shaped like a long-lived real one: legacy names, an invalid entry, a custom rule. */
+const SEEDED_KEYBINDINGS = [
+  { key: "mod+b", command: "sidebar.toggle", when: "!terminalFocus" },
+  { key: "mod+k", command: "sidebar.search" },
+  { key: "mod+e", command: "commandPalette.toggle" },
+  { key: "mod+g", command: "chat.newGemini" },
+  { key: "a+b", command: "diff.toggle" },
+  { key: "mod+shift+9", command: "script.build-app.run" },
+];
+
+const MODEL_SELECTION = {
+  provider: "claudeAgent",
+  model: "claude-sonnet-5-5",
+  options: { effort: "medium" },
+} as const;
+
+/** Seeds an isolated Claude plugin marketplace inside the temporary conformance home. */
+function seedClaudeMarketplace(home: string): {
+  claudeHome: string;
+  marketplacePath: string;
+  pluginName: string;
+} {
+  const claudeHome = path.join(home, "claude-home");
+  const marketplacePath = path.join(claudeHome, "plugins", "marketplaces", "conformance-mkt");
+  const pluginDir = path.join(marketplacePath, "plugins", "conformance-plugin");
+  const skillDir = path.join(pluginDir, "skills", "demo");
+  fs.mkdirSync(path.join(marketplacePath, ".claude-plugin"), { recursive: true });
+  fs.mkdirSync(skillDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(skillDir, "SKILL.md"),
+    "---\nname: demo\ndescription: Conformance skill\n---\n# Demo\n",
+  );
+  fs.writeFileSync(
+    path.join(marketplacePath, ".claude-plugin", "marketplace.json"),
+    JSON.stringify(
+      {
+        name: "conformance-mkt",
+        displayName: "Conformance Marketplace",
+        plugins: [
+          {
+            name: "conformance-plugin",
+            description: "Conformance plugin",
+            source: "./plugins/conformance-plugin",
+            category: "tools",
+          },
+        ],
+      },
+      null,
+      2,
+    ),
+  );
+  fs.writeFileSync(
+    path.join(claudeHome, "plugins", "known_marketplaces.json"),
+    JSON.stringify(
+      {
+        "conformance-mkt": {
+          installLocation: marketplacePath,
+          source: { source: "directory", path: marketplacePath },
+        },
+      },
+      null,
+      2,
+    ),
+  );
+  fs.writeFileSync(
+    path.join(claudeHome, "settings.json"),
+    JSON.stringify({ enabledPlugins: { "conformance-plugin@conformance-mkt": true } }, null, 2),
+  );
+  return { claudeHome, marketplacePath, pluginName: "conformance-plugin" };
+}
+
+/** Seeds an inline visual file on disk for the seeded thread. */
+function seedInlineVisual(home: string, threadId: string): string {
+  const visualId = "vis_0123456789abcdef0123456789abcdef";
+  const threadHash = crypto.createHash("sha256").update(threadId).digest("hex");
+  const dir = path.join(home, "userdata", "attachments", "visuals", threadHash);
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, `${visualId}.html`), "<h1>Conformance Visual</h1>");
+  return visualId;
+}
+
+type CallFn = (
+  name: string,
+  method: string,
+  payload: unknown,
+  expect?: (value: unknown) => string | null,
+  mustSucceed?: boolean,
+) => Promise<{ result: CaseResult; value: unknown }>;
+
+/** Creates a committed git repo, registers a project, group hub, thread, automation, flow, and hub fixtures. */
+async function seedFixtures(
+  home: string,
+  callWithValue: CallFn,
+  results: CaseResult[],
+): Promise<SeedContext | null> {
+  const cwd = path.join(home, "project");
+  const groupCwd = path.join(home, "group-hub");
+  fs.mkdirSync(cwd, { recursive: true });
+  fs.mkdirSync(groupCwd, { recursive: true });
+  fs.writeFileSync(path.join(cwd, "README.md"), "# conformance\n");
+  const git = (...gitArgs: string[]) =>
+    spawnSync("git", gitArgs, {
+      cwd,
+      env: {
+        ...process.env,
+        GIT_AUTHOR_NAME: "t",
+        GIT_AUTHOR_EMAIL: "t@example.invalid",
+        GIT_COMMITTER_NAME: "t",
+        GIT_COMMITTER_EMAIL: "t@example.invalid",
+      },
+    });
+  git("init", "-q", "-b", "main");
+  git("add", "-A");
+  git("commit", "-q", "-m", "init");
+
+  const projectId = crypto.randomUUID();
+  const groupProjectId = crypto.randomUUID();
+  const threadId = crypto.randomUUID();
+  const createdAt = new Date().toISOString();
+
+  const dispatchSeed = async (command: Record<string, unknown> & { type: string }) => {
+    const { result } = await callWithValue(
+      `seed ${command.type}`,
+      "orchestration.dispatchCommand",
+      command,
+      undefined,
+      true,
+    );
+    results.push(result);
+    return result.outcome.kind === "ok";
+  };
+
+  const projectOk = await dispatchSeed({
+    type: "project.create",
+    commandId: crypto.randomUUID(),
+    projectId,
+    title: "Conformance",
+    workspaceRoot: cwd,
+    createdAt,
+  });
+  const groupOk = await dispatchSeed({
+    type: "project.create",
+    commandId: crypto.randomUUID(),
+    projectId: groupProjectId,
+    title: "Conformance Hub",
+    workspaceRoot: groupCwd,
+    kind: "group",
+    createdAt,
+  });
+  const threadOk = await dispatchSeed({
+    type: "thread.create",
+    commandId: crypto.randomUUID(),
+    threadId,
+    projectId,
+    title: "Conformance thread",
+    modelSelection: MODEL_SELECTION,
+    runtimeMode: "full-access",
+    branch: null,
+    worktreePath: null,
+    createdAt,
+  });
+  if (!projectOk || !groupOk || !threadOk) return null;
+
+  const autoRes = await callWithValue(
+    "seed automation.create",
+    "automation.create",
+    {
+      projectId,
+      name: "Conformance Auto",
+      prompt: "Check repo status",
+      schedule: { type: "manual" },
+      modelSelection: MODEL_SELECTION,
+    },
+    undefined,
+    true,
+  );
+  results.push(autoRes.result);
+  const automationId =
+    ((autoRes.value as { id?: string })?.id as string | undefined) ?? crypto.randomUUID();
+
+  const flowRes = await callWithValue(
+    "seed flow.start",
+    "flow.start",
+    {
+      projectId,
+      template: "implement",
+      goal: "Conformance flow smoke check",
+      modelSelection: MODEL_SELECTION,
+      runtimeMode: "full-access",
+    },
+    undefined,
+    true,
+  );
+  results.push(flowRes.result);
+  const flowId =
+    ((flowRes.value as { run?: { flowId?: string } })?.run?.flowId as string | undefined) ??
+    "flow_seed";
+
+  const cfgRes = await callWithValue(
+    "seed projectAgent.configure",
+    "projectAgent.configure",
+    {
+      requestId: crypto.randomUUID(),
+      projectId: groupProjectId,
+      coordinatorName: "Conformance Coordinator",
+      coordinatorModelSelection: MODEL_SELECTION,
+    },
+    undefined,
+    true,
+  );
+  results.push(cfgRes.result);
+
+  const goalRes = await callWithValue(
+    "seed projectAgent.startGoal",
+    "projectAgent.startGoal",
+    {
+      requestId: crypto.randomUUID(),
+      projectId: groupProjectId,
+      objective: "Verify conformance read-only and mutation RPCs",
+    },
+    undefined,
+    true,
+  );
+  results.push(goalRes.result);
+  const goalId = ((goalRes.value as { id?: string })?.id as string | undefined) ?? "goal_seed";
+
+  const taskRes = await callWithValue(
+    "seed projectAgent.createTask",
+    "projectAgent.createTask",
+    {
+      requestId: crypto.randomUUID(),
+      projectId: groupProjectId,
+      goalId,
+      title: "Seeded conformance task",
+    },
+    undefined,
+    true,
+  );
+  results.push(taskRes.result);
+  const taskId = ((taskRes.value as { id?: string })?.id as string | undefined) ?? "task_seed";
+
+  const docLogicalPath = "notes.md";
+  const docRes = await callWithValue(
+    "seed projectAgent.writeDocument",
+    "projectAgent.writeDocument",
+    {
+      requestId: crypto.randomUUID(),
+      projectId: groupProjectId,
+      logicalPath: docLogicalPath,
+      content: "# Hub Notes\nSeeded for conformance.\n",
+    },
+    undefined,
+    true,
+  );
+  results.push(docRes.result);
+
+  const visualId = seedInlineVisual(home, threadId);
+  const { claudeHome, marketplacePath, pluginName } = seedClaudeMarketplace(home);
+
+  return {
+    home,
+    cwd,
+    projectId,
+    groupProjectId,
+    threadId,
+    automationId,
+    flowId,
+    goalId,
+    taskId,
+    docLogicalPath,
+    visualId,
+    claudeHome,
+    marketplacePath,
+    pluginName,
+  };
+}
+
+function validateStreamChunks(
+  name: string,
+  method: string,
+  rpc: AnyRpc,
+  stream: StreamHandle,
+  expect: (items: unknown[]) => string | null,
+): CaseResult {
+  const decode = decoders(rpc);
+  for (const chunk of stream.chunks) {
+    const decoded = decode.chunk!(chunk);
+    if (Exit.isFailure(decoded)) {
+      return {
+        name,
+        method,
+        outcome: { kind: "mismatch", detail: describeCause(decoded.cause) },
+      };
+    }
+  }
+  const exitFrame = stream.getExit();
+  if (exitFrame !== undefined) {
+    const decoded = decode.exit(exitFrame);
+    if (Exit.isFailure(decoded)) {
+      return {
+        name,
+        method,
+        outcome: { kind: "mismatch", detail: describeCause(decoded.cause) },
+      };
+    }
+  }
+  const problem = expect(stream.items);
+  return problem
+    ? { name, method, outcome: { kind: "mismatch", detail: problem } }
+    : { name, method, outcome: { kind: "ok", detail: `${stream.items.length} event(s)` } };
+}
+
+async function run(): Promise<CaseResult[]> {
+  if (!SKIP_BUILD) {
+    const build = spawnSync("cargo", ["build", "-p", "saint-server"], {
+      cwd: ROOT,
+      stdio: "inherit",
+    });
+    if (build.status !== 0) throw new Error("cargo build -p saint-server failed");
+  }
+  if (!fs.existsSync(BIN)) throw new Error(`saint-server binary not found at ${BIN}`);
+
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "saint-contract-"));
+  fs.mkdirSync(path.join(home, "userdata"), { recursive: true });
+  fs.writeFileSync(
+    path.join(home, "userdata", "keybindings.json"),
+    `${JSON.stringify(SEEDED_KEYBINDINGS, null, 2)}\n`,
+  );
+  const port = await freePort();
+  const base = `http://127.0.0.1:${port}`;
+  const env: NodeJS.ProcessEnv = { ...process.env, RUST_LOG: "warn" };
+  delete env.SAINT_AUTH_TOKEN;
+  const child = spawn(BIN, ["--port", String(port), "--home-dir", home, "--no-browser"], {
+    cwd: home,
+    env,
+    stdio: ["ignore", "ignore", "pipe"],
+  });
+  let stderr = "";
+  child.stderr?.on("data", (chunk) => {
+    stderr += String(chunk);
+  });
+
+  const results: CaseResult[] = [];
+  try {
+    await waitForHealth(base, child);
+    const negotiation = (await (
+      await fetch(
+        `${base}/ws/negotiate?x-saint-client-build=conformance&x-saint-protocol-epoch=1&x-saint-protocol-min-revision=3&x-saint-protocol-max-revision=3`,
+      )
+    ).json()) as { serverInstanceId: string; negotiatedRevision: number };
+    const socket = await RpcSocket.open(
+      `ws://127.0.0.1:${port}/ws?x-saint-protocol-epoch=1&x-saint-protocol-revision=${negotiation.negotiatedRevision}&x-saint-server-instance=${negotiation.serverInstanceId}`,
+      base,
+    );
+    const rpcs = collectRpcs();
+
+    const callWithValue: CallFn = async (name, method, payload, expect, mustSucceed = false) => {
+      const rpc = rpcs.get(method);
+      if (!rpc) {
+        return {
+          result: { name, method, outcome: { kind: "mismatch", detail: "no contract" } },
+          value: undefined,
+        };
+      }
+      const decode = decoders(rpc);
+      const { chunks, exit } = await socket.request(
+        method,
+        payload,
+        decode.isStream ? STREAM_WINDOW_MS : UNARY_TIMEOUT_MS,
+        decode.isStream,
+      );
+      for (const chunk of chunks) {
+        const decoded = decode.chunk!(chunk);
+        if (Exit.isFailure(decoded)) {
+          return {
+            result: {
+              name,
+              method,
+              outcome: { kind: "mismatch", detail: describeCause(decoded.cause) },
+            },
+            value: undefined,
+          };
+        }
+      }
+      if (exit === undefined) {
+        return {
+          result: decode.isStream
+            ? { name, method, outcome: { kind: "ok", detail: `${chunks.length} chunk(s)` } }
+            : {
+                name,
+                method,
+                outcome: { kind: "timeout", detail: `no reply in ${UNARY_TIMEOUT_MS}ms` },
+              },
+          value: undefined,
+        };
+      }
+      const decoded = decode.exit(exit);
+      if (Exit.isFailure(decoded)) {
+        return {
+          result: {
+            name,
+            method,
+            outcome: { kind: "mismatch", detail: describeCause(decoded.cause) },
+          },
+          value: undefined,
+        };
+      }
+      const value = decoded.value as Exit.Exit<unknown, unknown>;
+      if (Exit.isFailure(value)) {
+        const { code, message } = failureCode(exit);
+        const detail = `${code ?? "error"}: ${message ?? ""}`.trim();
+        if (mustSucceed) {
+          return {
+            result: { name, method, outcome: { kind: "mismatch", detail } },
+            value: undefined,
+          };
+        }
+        return {
+          result: {
+            name,
+            method,
+            outcome:
+              code === "METHOD_NOT_FOUND"
+                ? { kind: "not-implemented", detail }
+                : { kind: "rpc-error", detail },
+          },
+          value: undefined,
+        };
+      }
+      const rawValue = (exit as { value?: unknown }).value;
+      const problem = expect?.(rawValue);
+      return {
+        result: problem
+          ? { name, method, outcome: { kind: "mismatch", detail: problem } }
+          : { name, method, outcome: { kind: "ok" } },
+        value: rawValue,
+      };
+    };
+
+    const call = async (
+      name: string,
+      method: string,
+      payload: unknown,
+      expect?: (value: unknown) => string | null,
+      mustSucceed = false,
+    ): Promise<CaseResult> =>
+      (await callWithValue(name, method, payload, expect, mustSucceed)).result;
+
+    const seed = await seedFixtures(home, callWithValue, results);
+
+    const methods = [...rpcs.keys()].toSorted();
+    const unreached: string[] = [];
+    for (const method of methods) {
+      const rpc = rpcs.get(method)!;
+      if (!READ_ONLY_METHOD.test(method) || SKIPPED_METHODS.has(method)) continue;
+      const payload = seed
+        ? candidatePayloads(seed).find((candidate) => acceptsPayload(rpc, candidate))
+        : acceptsPayload(rpc, {})
+          ? {}
+          : undefined;
+      if (payload === undefined) {
+        unreached.push(method);
+        continue;
+      }
+      results.push(await call(method, method, payload));
+    }
+    if (!AS_JSON && unreached.length > 0) {
+      console.log(
+        `Read-only methods without a synthesizable payload (${unreached.length}): ${unreached.join(", ")}\n`,
+      );
+    }
+
+    // ── Scripted flows: keybindings + unknown thread checks ──────────
+    const unknownThread = crypto.randomUUID();
+    results.push(
+      await call(
+        "thread detail for an unknown thread is null",
+        "orchestration.getThreadDetailSnapshot",
+        { threadId: unknownThread },
+        (value) => (value === null ? null : "expected null"),
+        true,
+      ),
+      await call(
+        "transcript for an unknown thread",
+        "orchestration.getThreadTranscript",
+        { threadId: unknownThread },
+        undefined,
+        true,
+      ),
+      await call(
+        "seeded keybindings resolve with issues",
+        "server.getConfig",
+        {},
+        (value) => {
+          const config = value as { issues?: unknown[]; keybindings?: { command: string }[] };
+          if (config.issues?.length !== 1) return `expected 1 issue, got ${config.issues?.length}`;
+          if (!config.keybindings?.some((rule) => rule.command === "chat.new")) {
+            return "shipped defaults were not merged";
+          }
+          return null;
+        },
+        true,
+      ),
+      await call(
+        "upsert a keybinding",
+        "server.upsertKeybinding",
+        { rule: { key: "mod+shift+y", command: "terminal.toggle" } },
+        undefined,
+        true,
+      ),
+      await call(
+        "edit keybindings",
+        "server.editKeybindings",
+        { edits: [{ type: "reset", command: "terminal.toggle" }] },
+        undefined,
+        true,
+      ),
+      await call(
+        "stale keybinding edit is a typed error",
+        "server.editKeybindings",
+        {
+          edits: [{ type: "remove", rule: { key: "mod+alt+shift+0", command: "terminal.toggle" } }],
+        },
+        () => "expected a stale-edit error",
+      ),
+    );
+
+    if (seed) {
+      // ── Live push & stream payload checks (Scope C.5) ──────────────
+      const configStream = socket.openStream("server.subscribeConfig", {});
+      const settingsStream = socket.openStream("server.subscribeSettings", {});
+      const keepAwakeStream = socket.openStream("server.subscribeKeepAwake", {});
+      await configStream.waitFor((items) =>
+        items.some((e) => (e as { type?: string }).type === "snapshot"),
+      );
+      await settingsStream.waitFor((items) => items.length >= 1);
+      await keepAwakeStream.waitFor((items) => items.length >= 1);
+
+      results.push(
+        await call(
+          "server.updateSettings triggers settingsUpdated & keepAwake push",
+          "server.updateSettings",
+          { keepAwakeMode: "off" },
+          undefined,
+          true,
+        ),
+        await call(
+          "server.upsertKeybinding triggers configUpdated push",
+          "server.upsertKeybinding",
+          { rule: { key: "mod+shift+u", command: "terminal.toggle" } },
+          undefined,
+          true,
+        ),
+      );
+      await configStream.waitFor(
+        (items) =>
+          items.some((e) => (e as { type?: string }).type === "settingsUpdated") &&
+          items.some((e) => (e as { type?: string }).type === "configUpdated"),
+      );
+      await settingsStream.waitFor((items) => items.length >= 2);
+      await keepAwakeStream.waitFor((items) => items.length >= 2);
+      configStream.close();
+      settingsStream.close();
+      keepAwakeStream.close();
+
+      results.push(
+        validateStreamChunks(
+          "server.subscribeConfig emits valid snapshot, settingsUpdated, configUpdated",
+          "server.subscribeConfig",
+          rpcs.get("server.subscribeConfig")!,
+          configStream,
+          (items) => {
+            const types = items.map((e) => (e as { type?: string }).type);
+            if (!types.includes("snapshot")) return "missing snapshot event";
+            if (!types.includes("settingsUpdated")) return "missing settingsUpdated event";
+            if (!types.includes("configUpdated")) return "missing configUpdated event";
+            return null;
+          },
+        ),
+        validateStreamChunks(
+          "server.subscribeSettings emits valid initial + updated settings",
+          "server.subscribeSettings",
+          rpcs.get("server.subscribeSettings")!,
+          settingsStream,
+          (items) => (items.length >= 2 ? null : `expected >= 2 events, got ${items.length}`),
+        ),
+        validateStreamChunks(
+          "server.subscribeKeepAwake emits valid initial + updated keepAwake",
+          "server.subscribeKeepAwake",
+          rpcs.get("server.subscribeKeepAwake")!,
+          keepAwakeStream,
+          (items) => (items.length >= 2 ? null : `expected >= 2 events, got ${items.length}`),
+        ),
+      );
+
+      // Todo stream + CRUD
+      const todoStream = socket.openStream("todo.subscribe", {});
+      await todoStream.waitFor((items) =>
+        items.some((e) => (e as { type?: string }).type === "snapshot"),
+      );
+      const todoCreate = await callWithValue(
+        "todo.create",
+        "todo.create",
+        { title: "Conformance todo", projectId: seed.projectId },
+        undefined,
+        true,
+      );
+      results.push(todoCreate.result);
+      const todoId = (todoCreate.value as { id?: string })?.id;
+      if (todoId) {
+        results.push(
+          await call("todo.update", "todo.update", { id: todoId, status: "done" }, undefined, true),
+          await call("todo.delete", "todo.delete", { id: todoId }, undefined, true),
+        );
+      }
+      await todoStream.waitFor(
+        (items) =>
+          items.some((e) => (e as { type?: string }).type === "todo-upserted") &&
+          items.some((e) => (e as { type?: string }).type === "todo-deleted"),
+      );
+      todoStream.close();
+      results.push(
+        validateStreamChunks(
+          "todo.subscribe emits valid snapshot, todo-upserted, todo-deleted",
+          "todo.subscribe",
+          rpcs.get("todo.subscribe")!,
+          todoStream,
+          (items) => {
+            const types = items.map((e) => (e as { type?: string }).type);
+            if (!types.includes("snapshot")) return "missing snapshot";
+            if (!types.includes("todo-upserted")) return "missing todo-upserted";
+            if (!types.includes("todo-deleted")) return "missing todo-deleted";
+            return null;
+          },
+        ),
+      );
+
+      // ── Scope A: terminal.ackOutput + real PTY flow + terminal.subscribeEvents ──
+      const termStream = socket.openStream("terminal.subscribeEvents", {});
+      results.push(
+        await call(
+          "terminal.open",
+          "terminal.open",
+          { threadId: seed.threadId, terminalId: "conf-term", cwd: seed.cwd, cols: 80, rows: 24 },
+          undefined,
+          true,
+        ),
+        await call(
+          "terminal.write",
+          "terminal.write",
+          { threadId: seed.threadId, terminalId: "conf-term", data: "echo ok\n" },
+          undefined,
+          true,
+        ),
+        await call(
+          "terminal.ackOutput",
+          "terminal.ackOutput",
+          { threadId: seed.threadId, terminalId: "conf-term", bytes: 128 },
+          undefined,
+          true,
+        ),
+        await call(
+          "terminal.resize",
+          "terminal.resize",
+          { threadId: seed.threadId, terminalId: "conf-term", cols: 100, rows: 30 },
+          undefined,
+          true,
+        ),
+        await call(
+          "terminal.clear",
+          "terminal.clear",
+          { threadId: seed.threadId, terminalId: "conf-term" },
+          undefined,
+          true,
+        ),
+        await call(
+          "terminal.close",
+          "terminal.close",
+          { threadId: seed.threadId, terminalId: "conf-term" },
+          undefined,
+          true,
+        ),
+      );
+      await termStream.waitFor((items) =>
+        items.some((e) => (e as { type?: string }).type === "cleared"),
+      );
+      termStream.close();
+      results.push(
+        validateStreamChunks(
+          "terminal.subscribeEvents emits valid PTY events",
+          "terminal.subscribeEvents",
+          rpcs.get("terminal.subscribeEvents")!,
+          termStream,
+          (items) =>
+            items.some((e) => (e as { type?: string }).type === "cleared")
+              ? null
+              : "missing cleared terminal event",
+        ),
+      );
+
+      // ── Scope A: automation.* + automation.subscribe ───────────────
+      const autoStream = socket.openStream("automation.subscribe", {});
+      await autoStream.waitFor((items) =>
+        items.some((e) => (e as { type?: string }).type === "snapshot"),
+      );
+      results.push(
+        await call(
+          "automation.update",
+          "automation.update",
+          { id: seed.automationId, name: "Conformance Auto Updated" },
+          undefined,
+          true,
+        ),
+      );
+      const runNowRes = await callWithValue(
+        "automation.runNow",
+        "automation.runNow",
+        { automationId: seed.automationId },
+        undefined,
+        true,
+      );
+      results.push(runNowRes.result);
+      const runId = (runNowRes.value as { run?: { id?: string } })?.run?.id;
+      if (runId) {
+        results.push(
+          await call(
+            "automation.markRunRead",
+            "automation.markRunRead",
+            { runId, unread: false },
+            undefined,
+            true,
+          ),
+          await call(
+            "automation.archiveRun",
+            "automation.archiveRun",
+            { runId, archived: true },
+            undefined,
+            true,
+          ),
+          await call("automation.cancelRun", "automation.cancelRun", { runId }, undefined, true),
+        );
+      }
+      const proposedAuto = await callWithValue(
+        "automation.create pending proposal",
+        "automation.create",
+        {
+          projectId: seed.projectId,
+          name: "Proposed Auto",
+          prompt: "Summarize PRs",
+          schedule: { type: "manual" },
+          modelSelection: MODEL_SELECTION,
+          proposalState: "pending",
+          enabled: false,
+        },
+        undefined,
+        true,
+      );
+      results.push(proposedAuto.result);
+      const proposedId = (proposedAuto.value as { id?: string })?.id;
+      if (proposedId) {
+        results.push(
+          await call(
+            "automation.resolveProposal",
+            "automation.resolveProposal",
+            { automationId: proposedId, resolution: "accepted" },
+            (value) => {
+              const def = (value as { definition?: { proposalState?: string; enabled?: boolean } })
+                ?.definition;
+              if (def?.proposalState !== "accepted") {
+                return `expected proposalState=accepted, got ${def?.proposalState}`;
+              }
+              if (def?.enabled !== true) return "expected enabled=true after acceptance";
+              return null;
+            },
+            true,
+          ),
+          await call("automation.delete", "automation.delete", { id: proposedId }, undefined, true),
+        );
+      }
+      await autoStream.waitFor(
+        (items) =>
+          items.some((e) => (e as { type?: string }).type === "definition-upserted") &&
+          items.some((e) => (e as { type?: string }).type === "run-upserted") &&
+          items.some((e) => (e as { type?: string }).type === "definition-deleted"),
+      );
+      autoStream.close();
+      results.push(
+        validateStreamChunks(
+          "automation.subscribe emits valid snapshot, definition-upserted, run-upserted, definition-deleted",
+          "automation.subscribe",
+          rpcs.get("automation.subscribe")!,
+          autoStream,
+          (items) => {
+            const types = items.map((e) => (e as { type?: string }).type);
+            if (!types.includes("snapshot")) return "missing snapshot";
+            if (!types.includes("definition-upserted")) return "missing definition-upserted";
+            if (!types.includes("run-upserted")) return "missing run-upserted";
+            if (!types.includes("definition-deleted")) return "missing definition-deleted";
+            return null;
+          },
+        ),
+      );
+
+      // ── Scope A: ledger.export, ledger.handle, ledger.verify + flow.action/killAll ──
+      results.push(
+        await call(
+          "ledger.verify",
+          "ledger.verify",
+          {},
+          (value) =>
+            (value as { intact?: boolean })?.intact === true ? null : "expected intact=true",
+          true,
+        ),
+        await call(
+          "ledger.export",
+          "ledger.export",
+          {},
+          (value) =>
+            typeof (value as { jsonl?: unknown })?.jsonl === "string" &&
+            (value as { jsonl: string }).jsonl.length > 0
+              ? null
+              : "expected non-empty jsonl export",
+          true,
+        ),
+        await call(
+          "ledger.handle missing returns null handle",
+          "ledger.handle",
+          { handle: "h_000000000000" },
+          (value) =>
+            (value as { handle?: unknown })?.handle === null ? null : "expected handle=null",
+          true,
+        ),
+        await call(
+          "flow.action pause",
+          "flow.action",
+          { flowId: seed.flowId, action: "pause" },
+          undefined,
+          true,
+        ),
+        await call(
+          "flow.action resume",
+          "flow.action",
+          { flowId: seed.flowId, action: "resume" },
+          undefined,
+          true,
+        ),
+        await call(
+          "flow.action cancel",
+          "flow.action",
+          { flowId: seed.flowId, action: "cancel" },
+          undefined,
+          true,
+        ),
+        await call("flow.killAll", "flow.killAll", {}, undefined, true),
+      );
+
+      // ── Scope A: orchestration.settleTurnDispatch + regenerateThreadTitle ──
+      results.push(
+        await call(
+          "orchestration.settleTurnDispatch rejects unrecorded command without spawning",
+          "orchestration.settleTurnDispatch",
+          {
+            command: {
+              type: "thread.turn.start",
+              commandId: crypto.randomUUID(),
+              threadId: seed.threadId,
+              message: {
+                messageId: crypto.randomUUID(),
+                role: "user",
+                text: "probe",
+                attachments: [],
+              },
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              createdAt: new Date().toISOString(),
+            },
+          },
+          (value) =>
+            (value as { status?: string })?.status === "rejected"
+              ? null
+              : `expected rejected, got ${JSON.stringify(value)}`,
+          true,
+        ),
+        await call(
+          "orchestration.regenerateThreadTitle returns no-context on empty thread",
+          "orchestration.regenerateThreadTitle",
+          { threadId: seed.threadId },
+          (value) =>
+            (value as { status?: string })?.status === "no-context"
+              ? null
+              : `expected no-context, got ${JSON.stringify(value)}`,
+          true,
+        ),
+        await call(
+          "orchestration.replayEvents returns event array",
+          "orchestration.replayEvents",
+          { fromSequenceExclusive: 0, limit: 10 },
+          (value) => (Array.isArray(value) ? null : "expected array"),
+          true,
+        ),
+        await call(
+          "orchestration.getInlineVisual reads seeded HTML",
+          "orchestration.getInlineVisual",
+          { threadId: seed.threadId, visualId: seed.visualId },
+          (value) =>
+            (value as { html?: string })?.html?.includes("Conformance Visual")
+              ? null
+              : "missing seeded visual HTML",
+          true,
+        ),
+      );
+
+      // Orchestration domain events live stream
+      const domainStream = socket.openStream("orchestration.subscribeDomainEvents", {});
+      results.push(
+        await call(
+          "orchestration.dispatchCommand thread.meta.update",
+          "orchestration.dispatchCommand",
+          {
+            type: "thread.meta.update",
+            commandId: crypto.randomUUID(),
+            threadId: seed.threadId,
+            title: "Conformance thread updated",
+          },
+          undefined,
+          true,
+        ),
+      );
+      await domainStream.waitFor((items) =>
+        items.some((e) => (e as { type?: string }).type === "thread.meta-updated"),
+      );
+      domainStream.close();
+      results.push(
+        validateStreamChunks(
+          "orchestration.subscribeDomainEvents emits valid thread.meta-updated",
+          "orchestration.subscribeDomainEvents",
+          rpcs.get("orchestration.subscribeDomainEvents")!,
+          domainStream,
+          (items) =>
+            items.some((e) => (e as { type?: string }).type === "thread.meta-updated")
+              ? null
+              : "missing thread.meta-updated event",
+        ),
+      );
+
+      // ── Scope A: gitLabAuth.* + gitLabAuth.subscribeEvents ─────────
+      const gitlabStream = socket.openStream("gitLabAuth.subscribeEvents", {});
+      results.push(
+        await call(
+          "gitLabAuth.startLogin invalid URL returns status with error",
+          "gitLabAuth.startLogin",
+          { gitlabUrl: "ftp://invalid.example" },
+          (value) =>
+            typeof (value as { lastError?: unknown })?.lastError === "string"
+              ? null
+              : "expected lastError on invalid URL",
+          true,
+        ),
+        await call("gitLabAuth.cancelLogin", "gitLabAuth.cancelLogin", {}, undefined, true),
+        await call("gitLabAuth.logout", "gitLabAuth.logout", {}, undefined, true),
+      );
+      await gitlabStream.waitFor((items) => items.length >= 1);
+      gitlabStream.close();
+      results.push(
+        validateStreamChunks(
+          "gitLabAuth.subscribeEvents emits valid GitLabAuthEvent",
+          "gitLabAuth.subscribeEvents",
+          rpcs.get("gitLabAuth.subscribeEvents")!,
+          gitlabStream,
+          (items) => (items.length >= 1 ? null : "expected at least 1 event"),
+        ),
+      );
+
+      // ── Scope A: provider.listPlugins, provider.readPlugin ─────────
+      results.push(
+        await call(
+          "provider.listPlugins discovers seeded Claude marketplace",
+          "provider.listPlugins",
+          { provider: "claudeAgent", cwd: seed.cwd, homePath: seed.claudeHome },
+          (value) => {
+            const marketplaces = (value as { marketplaces?: { name?: string }[] })?.marketplaces;
+            return marketplaces?.some((m) => m.name === "conformance-mkt")
+              ? null
+              : `seeded marketplace missing: ${JSON.stringify(value)}`;
+          },
+          true,
+        ),
+        await call(
+          "provider.readPlugin reads seeded plugin skills",
+          "provider.readPlugin",
+          {
+            provider: "claudeAgent",
+            marketplacePath: seed.marketplacePath,
+            pluginName: seed.pluginName,
+            homePath: seed.claudeHome,
+          },
+          (value) => {
+            const skills = (value as { plugin?: { skills?: { name?: string }[] } })?.plugin?.skills;
+            return skills?.some((s) => s.name === "demo")
+              ? null
+              : `expected demo skill, got ${JSON.stringify(value)}`;
+          },
+          true,
+        ),
+      );
+
+      // ── Scope A: External MCP lifecycle ────────────────────────────
+      const mcpCreate = await callWithValue(
+        "server.createExternalMcpIntegration",
+        "server.createExternalMcpIntegration",
+        {
+          name: "Conformance Client",
+          projectScope: "selected",
+          projectIds: [seed.projectId],
+          capabilities: ["projects:read", "tasks:read"],
+          clientKind: "claudeCode",
+        },
+        undefined,
+        true,
+      );
+      results.push(mcpCreate.result);
+      const integrationId = (mcpCreate.value as { integration?: { integrationId?: string } })
+        ?.integration?.integrationId;
+      const firstCode = (mcpCreate.value as { pairingCode?: string })?.pairingCode;
+      if (integrationId) {
+        results.push(
+          await call(
+            "server.listExternalMcpIntegrations includes created integration",
+            "server.listExternalMcpIntegrations",
+            {},
+            (value) => {
+              const items = value as { integrationId?: string }[];
+              return Array.isArray(items) && items.some((i) => i.integrationId === integrationId)
+                ? null
+                : "created integration not listed";
+            },
+            true,
+          ),
+          await call(
+            "server.refreshExternalMcpPairing rotates pairingCode",
+            "server.refreshExternalMcpPairing",
+            { integrationId },
+            (value) => {
+              const nextCode = (value as { pairingCode?: string })?.pairingCode;
+              return nextCode && nextCode !== firstCode ? null : "pairingCode was not rotated";
+            },
+            true,
+          ),
+          await call(
+            "server.revokeExternalMcpIntegration sets revoked=true",
+            "server.revokeExternalMcpIntegration",
+            { integrationId },
+            (value) =>
+              (value as { revoked?: boolean })?.revoked === true ? null : "expected revoked=true",
+            true,
+          ),
+        );
+      }
+
+      // ── Dev server stream + run/stop ───────────────────────────────
+      const devStream = socket.openStream("projects.subscribeDevServerEvents", {});
+      await devStream.waitFor((items) =>
+        items.some((e) => (e as { type?: string }).type === "snapshot"),
+      );
+      results.push(
+        await call(
+          "projects.runDevServer",
+          "projects.runDevServer",
+          { projectId: seed.projectId, cwd: seed.cwd, command: "sleep 30" },
+          undefined,
+          true,
+        ),
+        await call(
+          "projects.stopDevServer",
+          "projects.stopDevServer",
+          { projectId: seed.projectId },
+          (value) =>
+            (value as { stopped?: boolean })?.stopped === true ? null : "expected stopped=true",
+          true,
+        ),
+      );
+      await devStream.waitFor(
+        (items) =>
+          items.some((e) => (e as { type?: string }).type === "upserted") &&
+          items.some((e) => (e as { type?: string }).type === "removed"),
+      );
+      devStream.close();
+      results.push(
+        validateStreamChunks(
+          "projects.subscribeDevServerEvents emits valid snapshot, upserted, removed",
+          "projects.subscribeDevServerEvents",
+          rpcs.get("projects.subscribeDevServerEvents")!,
+          devStream,
+          (items) => {
+            const types = items.map((e) => (e as { type?: string }).type);
+            if (!types.includes("snapshot")) return "missing snapshot";
+            if (!types.includes("upserted")) return "missing upserted";
+            if (!types.includes("removed")) return "missing removed";
+            return null;
+          },
+        ),
+      );
+
+      // ── Scope A + B: projectAgent.* & projectAgent.library.* ───────
+      const paStream = socket.openStream("projectAgent.subscribe", {
+        projectId: seed.groupProjectId,
+      });
+      await paStream.waitFor((items) =>
+        items.some((e) => (e as { type?: string }).type === "snapshot"),
+      );
+
+      results.push(
+        await call(
+          "projectAgent.linkProject",
+          "projectAgent.linkProject",
+          {
+            requestId: crypto.randomUUID(),
+            projectId: seed.groupProjectId,
+            linkedProjectId: seed.projectId,
+          },
+          undefined,
+          true,
+        ),
+        await call(
+          "projectAgent.unlinkProject",
+          "projectAgent.unlinkProject",
+          {
+            requestId: crypto.randomUUID(),
+            projectId: seed.groupProjectId,
+            linkedProjectId: seed.projectId,
+          },
+          undefined,
+          true,
+        ),
+        await call(
+          "projectAgent.linkProject re-link",
+          "projectAgent.linkProject",
+          {
+            requestId: crypto.randomUUID(),
+            projectId: seed.groupProjectId,
+            linkedProjectId: seed.projectId,
+          },
+          undefined,
+          true,
+        ),
+        await call(
+          "projectAgent.listTasks returns seeded task",
+          "projectAgent.listTasks",
+          { projectId: seed.groupProjectId },
+          (value) => {
+            const tasks = (value as { tasks?: { id?: string }[] })?.tasks;
+            return tasks?.some((t) => t.id === seed.taskId) ? null : "seeded task missing";
+          },
+          true,
+        ),
+        await call(
+          "projectAgent.updateTask",
+          "projectAgent.updateTask",
+          {
+            requestId: crypto.randomUUID(),
+            projectId: seed.groupProjectId,
+            taskId: seed.taskId,
+            expectedRevision: 1,
+            title: "Updated conformance task",
+          },
+          undefined,
+          true,
+        ),
+        await call(
+          "projectAgent.listDocuments returns seeded notes.md",
+          "projectAgent.listDocuments",
+          { projectId: seed.groupProjectId },
+          (value) => {
+            const docs = (value as { documents?: { logicalPath?: string }[] })?.documents;
+            return docs?.some((d) => d.logicalPath === seed.docLogicalPath)
+              ? null
+              : "seeded document missing";
+          },
+          true,
+        ),
+        await call(
+          "projectAgent.writeDocument revision 2",
+          "projectAgent.writeDocument",
+          {
+            requestId: crypto.randomUUID(),
+            projectId: seed.groupProjectId,
+            logicalPath: seed.docLogicalPath,
+            expectedRevision: 1,
+            content: "# Hub Notes\nUpdated revision 2.\n",
+          },
+          undefined,
+          true,
+        ),
+        await call(
+          "projectAgent.readDocument returns revision 2",
+          "projectAgent.readDocument",
+          { projectId: seed.groupProjectId, logicalPath: seed.docLogicalPath },
+          (value) =>
+            (value as { document?: { revision?: number } })?.document?.revision === 2
+              ? null
+              : "expected revision 2",
+          true,
+        ),
+        await call(
+          "projectAgent.exportDocuments",
+          "projectAgent.exportDocuments",
+          {
+            requestId: crypto.randomUUID(),
+            projectId: seed.groupProjectId,
+            logicalPaths: [seed.docLogicalPath],
+            destinationDirectory: path.join(seed.home, "exported-docs"),
+          },
+          (value) =>
+            ((value as { exportedPaths?: string[] })?.exportedPaths?.length ?? 0) === 1
+              ? null
+              : "expected 1 exported path",
+          true,
+        ),
+        await call(
+          "projectAgent.listActivity returns activity entries",
+          "projectAgent.listActivity",
+          { projectId: seed.groupProjectId },
+          (value) =>
+            ((value as { activity?: unknown[] })?.activity?.length ?? 0) > 0
+              ? null
+              : "expected non-empty activity",
+          true,
+        ),
+        await call(
+          "projectAgent.listEvidence",
+          "projectAgent.listEvidence",
+          { projectId: seed.groupProjectId, taskId: seed.taskId },
+          undefined,
+          true,
+        ),
+        await call(
+          "projectAgent.listThreadIndex",
+          "projectAgent.listThreadIndex",
+          { projectId: seed.groupProjectId },
+          undefined,
+          true,
+        ),
+        await call(
+          "projectAgent.excludeThread",
+          "projectAgent.excludeThread",
+          {
+            requestId: crypto.randomUUID(),
+            projectId: seed.groupProjectId,
+            threadId: seed.threadId,
+            excluded: true,
+          },
+          undefined,
+          true,
+        ),
+        await call(
+          "projectAgent.backfillSummaries",
+          "projectAgent.backfillSummaries",
+          { requestId: crypto.randomUUID(), projectId: seed.groupProjectId },
+          undefined,
+          true,
+        ),
+        await call(
+          "projectAgent.refreshDigest",
+          "projectAgent.refreshDigest",
+          { requestId: crypto.randomUUID(), projectId: seed.groupProjectId },
+          undefined,
+          true,
+        ),
+        await call(
+          "projectAgent.pause",
+          "projectAgent.pause",
+          { requestId: crypto.randomUUID(), projectId: seed.groupProjectId },
+          undefined,
+          true,
+        ),
+        await call(
+          "projectAgent.resume",
+          "projectAgent.resume",
+          { requestId: crypto.randomUUID(), projectId: seed.groupProjectId },
+          undefined,
+          true,
+        ),
+        await call(
+          "projectAgent.archive",
+          "projectAgent.archive",
+          { requestId: crypto.randomUUID(), projectId: seed.groupProjectId },
+          undefined,
+          true,
+        ),
+        await call(
+          "projectAgent.unarchive",
+          "projectAgent.unarchive",
+          { requestId: crypto.randomUUID(), projectId: seed.groupProjectId },
+          undefined,
+          true,
+        ),
+        await call(
+          "projectAgent.restartCoordinator",
+          "projectAgent.restartCoordinator",
+          { requestId: crypto.randomUUID(), projectId: seed.groupProjectId },
+          undefined,
+          true,
+        ),
+        await call(
+          "projectAgent.resolveWorker",
+          "projectAgent.resolveWorker",
+          {
+            requestId: crypto.randomUUID(),
+            projectId: seed.groupProjectId,
+            threadId: seed.threadId,
+            action: "stop",
+          },
+          undefined,
+          true,
+        ),
+      );
+
+      // Goal control lifecycle on the seeded goal, then start a second goal after stopping it
+      results.push(
+        await call(
+          "projectAgent.updateGoal",
+          "projectAgent.updateGoal",
+          {
+            requestId: crypto.randomUUID(),
+            projectId: seed.groupProjectId,
+            goalId: seed.goalId,
+            expectedRevision: 1,
+            objective: "Lifecycle goal v2",
+          },
+          undefined,
+          true,
+        ),
+        await call(
+          "projectAgent.pauseGoal",
+          "projectAgent.pauseGoal",
+          {
+            requestId: crypto.randomUUID(),
+            projectId: seed.groupProjectId,
+            goalId: seed.goalId,
+            expectedRevision: 2,
+          },
+          undefined,
+          true,
+        ),
+        await call(
+          "projectAgent.resumeGoal",
+          "projectAgent.resumeGoal",
+          {
+            requestId: crypto.randomUUID(),
+            projectId: seed.groupProjectId,
+            goalId: seed.goalId,
+            expectedRevision: 3,
+          },
+          undefined,
+          true,
+        ),
+        await call(
+          "projectAgent.stopGoal",
+          "projectAgent.stopGoal",
+          {
+            requestId: crypto.randomUUID(),
+            projectId: seed.groupProjectId,
+            goalId: seed.goalId,
+            expectedRevision: 4,
+          },
+          undefined,
+          true,
+        ),
+        await call(
+          "projectAgent.startGoal after stopping previous goal",
+          "projectAgent.startGoal",
+          {
+            requestId: crypto.randomUUID(),
+            projectId: seed.groupProjectId,
+            objective: "Follow-up goal",
+          },
+          undefined,
+          true,
+        ),
+      );
+
+      await paStream.waitFor(
+        (items) =>
+          items.some((e) => (e as { type?: string }).type === "document-head-updated") &&
+          items.some((e) => (e as { type?: string }).type === "activity-appended"),
+      );
+      paStream.close();
+      results.push(
+        validateStreamChunks(
+          "projectAgent.subscribe emits valid snapshot, document-head-updated, activity-appended",
+          "projectAgent.subscribe",
+          rpcs.get("projectAgent.subscribe")!,
+          paStream,
+          (items) => {
+            const types = items.map((e) => (e as { type?: string }).type);
+            if (!types.includes("snapshot")) return "missing snapshot";
+            if (!types.includes("document-head-updated")) return "missing document-head-updated";
+            if (!types.includes("activity-appended")) return "missing activity-appended";
+            return null;
+          },
+        ),
+      );
+
+      // Git-versioned Library lifecycle (Scope B top priority)
+      const libListRes = await callWithValue(
+        "projectAgent.library.list",
+        "projectAgent.library.list",
+        { projectId: seed.groupProjectId },
+        undefined,
+        true,
+      );
+      results.push(libListRes.result);
+      const libRoot = (libListRes.value as { root?: string })?.root;
+      const libMkdirRes = await callWithValue(
+        "projectAgent.library.mkdir",
+        "projectAgent.library.mkdir",
+        { projectId: seed.groupProjectId, relativePath: "Specs" },
+        undefined,
+        true,
+      );
+      results.push(libMkdirRes.result);
+      if (libRoot) {
+        fs.writeFileSync(path.join(libRoot, "Specs", "brief.md"), "# Conformance Brief\n");
+      }
+      const libRenameRes = await callWithValue(
+        "projectAgent.library.rename",
+        "projectAgent.library.rename",
+        { projectId: seed.groupProjectId, from: "Specs", to: "Design/Specs" },
+        undefined,
+        true,
+      );
+      results.push(libRenameRes.result);
+      const renameSha = (libRenameRes.value as { commitSha?: string })?.commitSha;
+      results.push(
+        await call(
+          "projectAgent.library.history",
+          "projectAgent.library.history",
+          { projectId: seed.groupProjectId },
+          (value) =>
+            ((value as { commits?: unknown[] })?.commits?.length ?? 0) >= 2
+              ? null
+              : "expected >= 2 git commits in library history",
+          true,
+        ),
+        await call(
+          "projectAgent.library.delete",
+          "projectAgent.library.delete",
+          { projectId: seed.groupProjectId, relativePath: "Design/Specs/brief.md" },
+          undefined,
+          true,
+        ),
+      );
+      if (renameSha && /^[0-9a-f]{40}$/.test(renameSha)) {
+        results.push(
+          await call(
+            "projectAgent.library.restore",
+            "projectAgent.library.restore",
+            {
+              projectId: seed.groupProjectId,
+              relativePath: "Design/Specs/brief.md",
+              sha: renameSha,
+            },
+            undefined,
+            true,
+          ),
+        );
+      }
+      results.push(
+        await call(
+          "projectAgent.library.status",
+          "projectAgent.library.status",
+          { projectId: seed.groupProjectId },
+          undefined,
+          true,
+        ),
+      );
+
+      // Delete a throwaway hub group
+      const disposableGroupId = crypto.randomUUID();
+      const disposableCwd = path.join(seed.home, "disposable-hub");
+      fs.mkdirSync(disposableCwd, { recursive: true });
+      results.push(
+        await call(
+          "seed disposable group for projectAgent.delete",
+          "orchestration.dispatchCommand",
+          {
+            type: "project.create",
+            commandId: crypto.randomUUID(),
+            projectId: disposableGroupId,
+            title: "Disposable Hub",
+            workspaceRoot: disposableCwd,
+            kind: "group",
+            createdAt: new Date().toISOString(),
+          },
+          undefined,
+          true,
+        ),
+        await call(
+          "projectAgent.delete",
+          "projectAgent.delete",
+          {
+            requestId: crypto.randomUUID(),
+            projectId: disposableGroupId,
+            confirmName: "Disposable Hub",
+          },
+          (value) =>
+            (value as { deletedProjectId?: string })?.deletedProjectId === disposableGroupId
+              ? null
+              : "deletedProjectId mismatch",
+          true,
+        ),
+      );
+
+      // ── Scope B: pullRequests.setAutoFix (enabled: false & true) ───
+      results.push(
+        await call(
+          "pullRequests.setAutoFix disable returns null state",
+          "pullRequests.setAutoFix",
+          {
+            threadId: seed.threadId,
+            pullRequestUrl: "https://github.com/octocat/hello-world/pull/1",
+            enabled: false,
+          },
+          (value) =>
+            (value as { state?: unknown })?.state === null ? null : "expected state=null",
+          true,
+        ),
+        await call(
+          "pullRequests.setAutoFix enable rejects invalid URL with domain error (not METHOD_NOT_FOUND)",
+          "pullRequests.setAutoFix",
+          {
+            threadId: seed.threadId,
+            pullRequestUrl: "not-a-github-pr-url",
+            enabled: true,
+          },
+          () => "expected typed domain error for invalid PR URL",
+        ),
+      );
+
+      // ── Scope B: computer.getThreadState + device.getThreadState ───
+      results.push(
+        await call(
+          "computer.getThreadState returns typed snapshot",
+          "computer.getThreadState",
+          { threadId: seed.threadId },
+          undefined,
+          true,
+        ),
+        await call(
+          "device.getThreadState returns typed snapshot",
+          "device.getThreadState",
+          { threadId: seed.threadId },
+          undefined,
+          true,
+        ),
+      );
+
+      // ── UI Sync stream + presence push ─────────────────────────────
+      const uiStream = socket.openStream("uiSync.subscribe", {});
+      await uiStream.waitFor((items) =>
+        items.some((e) => (e as { type?: string }).type === "snapshot"),
+      );
+      results.push(
+        await call(
+          "uiSync.updatePresence",
+          "uiSync.updatePresence",
+          {
+            clientId: "conformance-client",
+            deviceLabel: "Conformance",
+            deviceType: "desktop",
+            isPwa: false,
+            activeThreadId: seed.threadId,
+            activeRoute: "/",
+            typingInThreadId: null,
+          },
+          undefined,
+          true,
+        ),
+      );
+      await uiStream.waitFor((items) =>
+        items.some((e) => (e as { type?: string }).type === "presenceUpdated"),
+      );
+      uiStream.close();
+      results.push(
+        validateStreamChunks(
+          "uiSync.subscribe emits valid snapshot + presenceUpdated",
+          "uiSync.subscribe",
+          rpcs.get("uiSync.subscribe")!,
+          uiStream,
+          (items) => {
+            const types = items.map((e) => (e as { type?: string }).type);
+            if (!types.includes("snapshot")) return "missing snapshot";
+            if (!types.includes("presenceUpdated")) return "missing presenceUpdated";
+            return null;
+          },
+        ),
+      );
+    }
+
+    socket.close();
+  } finally {
+    child.kill("SIGTERM");
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    fs.rmSync(home, { recursive: true, force: true });
+    if (stderr.includes("panicked")) {
+      results.push({
+        name: "server did not panic",
+        method: "-",
+        outcome: { kind: "mismatch", detail: stderr.slice(-2_000) },
+      });
+    }
+  }
+  return results;
+}
+
+const results = await run();
+const counts = new Map<string, number>();
+for (const result of results)
+  counts.set(result.outcome.kind, (counts.get(result.outcome.kind) ?? 0) + 1);
+
+if (AS_JSON) {
+  console.log(JSON.stringify(results, null, 2));
+} else {
+  for (const result of results) {
+    if (result.outcome.kind === "ok") continue;
+    const label =
+      result.name === result.method ? result.method : `${result.name} (${result.method})`;
+    console.log(
+      `[${result.outcome.kind.toUpperCase()}] ${label}\n    ${result.outcome.detail.replace(/\n/g, "\n    ")}`,
+    );
+  }
+  console.log(
+    `\n${results.length} checks: ${[...counts].map(([kind, count]) => `${count} ${kind}`).join(", ")}`,
+  );
+}
+const failed = results.some(
+  (result) => result.outcome.kind === "mismatch" || result.outcome.kind === "timeout",
+);
+process.exit(failed ? 1 : 0);

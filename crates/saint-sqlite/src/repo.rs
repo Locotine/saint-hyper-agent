@@ -10,14 +10,46 @@ use sha2::{Digest, Sha256};
 
 use crate::{SqliteStore, SqliteStoreError};
 
-fn now_iso() -> String {
+pub(crate) fn now_iso() -> String {
     Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
-fn sha256_hex(input: &str) -> String {
+pub(crate) fn sha256_hex(input: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(input.as_bytes());
     hex::encode(hasher.finalize())
+}
+
+fn canonical_json(value: &Value) -> String {
+    match value {
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let mut out = String::from("{");
+            for (i, k) in keys.into_iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(&serde_json::to_string(k).unwrap_or_else(|_| "\"\"".into()));
+                out.push(':');
+                out.push_str(&canonical_json(&map[k]));
+            }
+            out.push('}');
+            out
+        }
+        Value::Array(arr) => {
+            let mut out = String::from("[");
+            for (i, v) in arr.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(&canonical_json(v));
+            }
+            out.push(']');
+            out
+        }
+        _ => serde_json::to_string(value).unwrap_or_else(|_| "null".into()),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -336,6 +368,8 @@ impl SqliteStore {
                         "isPinned": r.get::<_, i64>(8)? != 0,
                         "spaceId": r.get::<_, Option<String>>(9)?,
                         "additionalFolders": additional_folders,
+                        // Only live rows are read (`deleted_at IS NULL`).
+                        "deletedAt": Value::Null,
                     }))
                 },
             )
@@ -367,6 +401,8 @@ impl SqliteStore {
                     "isPinned": r.get::<_, i64>(8)? != 0,
                     "spaceId": r.get::<_, Option<String>>(9)?,
                     "additionalFolders": additional_folders,
+                    // Only live rows are read (`deleted_at IS NULL`).
+                    "deletedAt": Value::Null,
                 }))
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -500,6 +536,8 @@ impl SqliteStore {
                     "archivedAt": r.get::<_, Option<String>>(12)?,
                     "isPinned": r.get::<_, i64>(13)? != 0,
                     "parentThreadId": r.get::<_, Option<String>>(14)?,
+                    // Only live rows are read (`deleted_at IS NULL`).
+                    "deletedAt": Value::Null,
                     "handoff": Value::Null,
                     "messages": [],
                     "activities": [],
@@ -519,6 +557,123 @@ impl SqliteStore {
             })?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
+    }
+
+    /// Message-content search over live threads: one row per thread (its best user hit,
+    /// else assistant), newest thread first. Every token must appear in the message.
+    /// Returns `(thread_id, body, match_count)`.
+    pub fn search_thread_messages(
+        &self,
+        tokens: &[String],
+        limit: usize,
+    ) -> Result<Vec<(String, String, i64)>, SqliteStoreError> {
+        if tokens.is_empty() {
+            return Ok(Vec::new());
+        }
+        // Settled bodies live in `text`, or JSON-encoded in `text_json` when they carry NULs
+        // or lone surrogates. `instr` avoids LIKE wildcards; SQLite `lower` is ASCII-only.
+        let predicates = (0..tokens.len())
+            .map(|i| format!("instr(lower(COALESCE(json_extract(messages.text_json, '$'), messages.text)), ?{}) > 0", i + 1))
+            .collect::<Vec<_>>()
+            .join(" AND ");
+        let sql = format!(
+            "WITH hits AS (
+               SELECT messages.thread_id, messages.message_id, messages.role, messages.created_at,
+                      COALESCE(json_extract(messages.text_json, '$'), messages.text) AS body,
+                      threads.updated_at AS thread_updated_at
+               FROM projection_thread_messages AS messages
+               INNER JOIN projection_threads AS threads ON threads.thread_id = messages.thread_id
+               INNER JOIN projection_projects AS projects ON projects.project_id = threads.project_id
+               WHERE threads.deleted_at IS NULL
+                 AND threads.archived_at IS NULL
+                 AND threads.parent_thread_id IS NULL
+                 AND projects.deleted_at IS NULL
+                 AND messages.is_streaming = 0
+                 AND messages.role IN ('user', 'assistant')
+                 AND {predicates}
+             ),
+             ranked AS (
+               SELECT thread_id, body, thread_updated_at,
+                      COUNT(*) OVER (PARTITION BY thread_id) AS match_count,
+                      ROW_NUMBER() OVER (
+                        PARTITION BY thread_id
+                        ORDER BY CASE role WHEN 'user' THEN 0 ELSE 1 END, created_at DESC, message_id
+                      ) AS thread_rank
+               FROM hits
+             )
+             SELECT thread_id, body, match_count FROM ranked
+             WHERE thread_rank = 1
+             ORDER BY thread_updated_at DESC, thread_id
+             LIMIT ?{}",
+            tokens.len() + 1
+        );
+        let mut values: Vec<rusqlite::types::Value> =
+            tokens.iter().map(|t| rusqlite::types::Value::Text(t.clone())).collect();
+        values.push(rusqlite::types::Value::Integer(i64::try_from(limit).unwrap_or(i64::MAX)));
+        let mut statement = self.conn.prepare(&sql)?;
+        let rows = statement
+            .query_map(rusqlite::params_from_iter(values), |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?.unwrap_or_default(), r.get::<_, i64>(2)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Every pull request a thread watches for "Auto-fix CI", as contract JSON.
+    pub fn list_pull_request_auto_fix_json(&self, thread_id: &str) -> Result<Vec<Value>, SqliteStoreError> {
+        let mut statement = self.conn.prepare(
+            "SELECT thread_id, pull_request_url, requested_pull_request_url, status, pause_reason,
+                    attempts, last_handled_head_sha, updated_at
+             FROM pull_request_auto_fix WHERE thread_id = ?1 ORDER BY pull_request_url",
+        )?;
+        let rows = statement
+            .query_map(params![thread_id], |r| {
+                let mut state = json!({
+                    "threadId": r.get::<_, String>(0)?,
+                    "pullRequestUrl": r.get::<_, String>(1)?,
+                    "status": r.get::<_, String>(3)?,
+                    "pauseReason": r.get::<_, Option<String>>(4)?,
+                    "attempts": r.get::<_, i64>(5)?.max(0),
+                    "lastHandledHeadSha": r.get::<_, Option<String>>(6)?,
+                    "updatedAt": r.get::<_, String>(7)?,
+                });
+                if let Some(requested) = r.get::<_, Option<String>>(2)? {
+                    state["requestedPullRequestUrl"] = Value::String(requested);
+                }
+                Ok(state)
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Turns "Auto-fix CI" off for one pull request of a thread (matching either URL form).
+    pub fn delete_pull_request_auto_fix(&self, thread_id: &str, pull_request_url: &str) -> Result<usize, SqliteStoreError> {
+        Ok(self.conn.execute(
+            "DELETE FROM pull_request_auto_fix
+             WHERE thread_id = ?1 AND (pull_request_url = ?2 OR requested_pull_request_url = ?2)",
+            params![thread_id, pull_request_url],
+        )?)
+    }
+
+    /// The provider and resume cursor bound to a thread's provider session, if one started.
+    pub fn get_provider_session_binding(
+        &self,
+        thread_id: &str,
+    ) -> Result<Option<(String, Value)>, SqliteStoreError> {
+        self.conn
+            .query_row(
+                "SELECT provider_name, resume_cursor_json FROM provider_session_runtime WHERE thread_id = ?1",
+                params![thread_id],
+                |r| {
+                    let cursor = r
+                        .get::<_, Option<String>>(1)?
+                        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                        .unwrap_or(Value::Null);
+                    Ok((r.get::<_, String>(0)?, cursor))
+                },
+            )
+            .optional()
+            .map_err(Into::into)
     }
 
     pub fn get_thread_json(&self, thread_id: &str) -> Result<Option<Value>, SqliteStoreError> {
@@ -549,6 +704,8 @@ impl SqliteStore {
                 "archivedAt": r.get::<_, Option<String>>(12)?,
                 "isPinned": r.get::<_, i64>(13)? != 0,
                 "parentThreadId": r.get::<_, Option<String>>(14)?,
+                // Only live rows are read (`deleted_at IS NULL`).
+                "deletedAt": Value::Null,
                 "handoff": Value::Null,
                 "messages": [],
                 "activities": [],
@@ -674,7 +831,7 @@ impl SqliteStore {
 
     pub fn list_todos_json(&self) -> Result<Vec<Value>, SqliteStoreError> {
         let mut stmt = self.conn.prepare(
-            "SELECT todo_id, title, notes, priority, project_id, due_date, thread_id, completed_at, created_at, updated_at
+            "SELECT todo_id, title, notes, priority, project_id, due_date, thread_id, delegation_base_turn_id, linked_at, completed_at, created_at, updated_at, owner_client_id
              FROM todos ORDER BY created_at DESC",
         )?;
         let rows = stmt
@@ -687,12 +844,12 @@ impl SqliteStore {
                     "projectId": r.get::<_, Option<String>>(4)?,
                     "dueDate": r.get::<_, Option<String>>(5)?,
                     "threadId": r.get::<_, Option<String>>(6)?,
-                    "delegationBaseTurnId": Value::Null,
-                    "linkedAt": Value::Null,
-                    "completedAt": r.get::<_, Option<String>>(7)?,
-                    "createdAt": r.get::<_, String>(8)?,
-                    "updatedAt": r.get::<_, String>(9)?,
-                    "ownerClientId": Value::Null,
+                    "delegationBaseTurnId": r.get::<_, Option<String>>(7)?,
+                    "linkedAt": r.get::<_, Option<String>>(8)?,
+                    "completedAt": r.get::<_, Option<String>>(9)?,
+                    "createdAt": r.get::<_, String>(10)?,
+                    "updatedAt": r.get::<_, String>(11)?,
+                    "ownerClientId": r.get::<_, Option<String>>(12)?,
                 }))
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -726,7 +883,7 @@ impl SqliteStore {
         }
         self.conn
             .query_row(
-                "SELECT todo_id, title, notes, priority, project_id, due_date, thread_id, completed_at, created_at, updated_at FROM todos WHERE todo_id = ?1",
+                "SELECT todo_id, title, notes, priority, project_id, due_date, thread_id, delegation_base_turn_id, linked_at, completed_at, created_at, updated_at, owner_client_id FROM todos WHERE todo_id = ?1",
                 params![todo_id],
                 |r| {
                     Ok(json!({
@@ -737,12 +894,12 @@ impl SqliteStore {
                         "projectId": r.get::<_, Option<String>>(4)?,
                         "dueDate": r.get::<_, Option<String>>(5)?,
                         "threadId": r.get::<_, Option<String>>(6)?,
-                        "delegationBaseTurnId": Value::Null,
-                        "linkedAt": Value::Null,
-                        "completedAt": r.get::<_, Option<String>>(7)?,
-                        "createdAt": r.get::<_, String>(8)?,
-                        "updatedAt": r.get::<_, String>(9)?,
-                        "ownerClientId": Value::Null,
+                        "delegationBaseTurnId": r.get::<_, Option<String>>(7)?,
+                        "linkedAt": r.get::<_, Option<String>>(8)?,
+                        "completedAt": r.get::<_, Option<String>>(9)?,
+                        "createdAt": r.get::<_, String>(10)?,
+                        "updatedAt": r.get::<_, String>(11)?,
+                        "ownerClientId": r.get::<_, Option<String>>(12)?,
                     }))
                 },
             )
@@ -906,35 +1063,59 @@ impl SqliteStore {
         Ok(self.conn.last_insert_rowid())
     }
 
-    pub fn verify_ledger(&self) -> Result<(bool, usize), SqliteStoreError> {
+    pub fn verify_ledger(&self) -> Result<(bool, usize, Option<i64>), SqliteStoreError> {
+        let total: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM ledger_events", [], |r| r.get(0))?;
         let mut stmt = self.conn.prepare(
-            "SELECT ts, kind, actor, payload_json, prev_hash, hash FROM ledger_events ORDER BY seq ASC",
+            "SELECT seq, ts, kind, actor, flow_id, node_id, payload_json, prev_hash, hash
+             FROM ledger_events ORDER BY seq ASC",
         )?;
         let mut expected_prev = "0".repeat(64);
         let mut count = 0usize;
         let rows = stmt.query_map([], |r| {
             Ok((
-                r.get::<_, String>(0)?,
+                r.get::<_, i64>(0)?,
                 r.get::<_, String>(1)?,
                 r.get::<_, String>(2)?,
                 r.get::<_, String>(3)?,
-                r.get::<_, String>(4)?,
-                r.get::<_, String>(5)?,
+                r.get::<_, Option<String>>(4)?,
+                r.get::<_, Option<String>>(5)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, String>(7)?,
+                r.get::<_, String>(8)?,
             ))
         })?;
         for row in rows {
-            let (ts, kind, actor, payload_json, prev_hash, hash) = row?;
+            let (seq, ts, kind, actor, flow_id, node_id, payload_json, prev_hash, hash) = row?;
             if prev_hash != expected_prev {
-                return Ok((false, count));
+                return Ok((false, usize::try_from(total).unwrap_or(count), Some(seq)));
             }
-            let recomputed = sha256_hex(&format!("{prev_hash}|{ts}|{kind}|{actor}|{payload_json}"));
-            if recomputed != hash {
-                return Ok((false, count));
+            let recomputed_rust =
+                sha256_hex(&format!("{prev_hash}|{ts}|{kind}|{actor}|{payload_json}"));
+            let matches_rust = recomputed_rust == hash;
+            let matches_ts = if matches_rust {
+                true
+            } else {
+                let payload_val =
+                    serde_json::from_str::<Value>(&payload_json).unwrap_or(Value::Null);
+                let body = canonical_json(&json!({
+                    "ts": ts,
+                    "kind": kind,
+                    "actor": actor,
+                    "flowId": flow_id,
+                    "nodeId": node_id,
+                    "payload": payload_val,
+                }));
+                sha256_hex(&format!("{prev_hash}\n{body}")) == hash
+            };
+            if !matches_ts {
+                return Ok((false, usize::try_from(total).unwrap_or(count), Some(seq)));
             }
             expected_prev = hash;
             count += 1;
         }
-        Ok((true, count))
+        Ok((true, count, None))
     }
 
     pub fn list_ledger_events(&self, flow_id: &str, after_seq: i64) -> Result<Vec<Value>, SqliteStoreError> {
@@ -1002,43 +1183,97 @@ impl SqliteStore {
     }
 
     pub fn latest_cyber_assessment(&self, project_id: &str) -> Result<Option<Value>, SqliteStoreError> {
-        self.conn
+        let row = self
+            .conn
             .query_row(
-                "SELECT assessment_id, project_id, flow_id, verdict, threshold, inventory_json, categories_json, error, started_at, finished_at
+                "SELECT assessment_id, project_id, flow_id, verdict, threshold, inventory_json, categories_json, error, started_at, finished_at, steps_json
                  FROM cyber_security_assessments WHERE project_id = ?1 ORDER BY started_at DESC LIMIT 1",
                 params![project_id],
                 |r| {
-                    let assessment_id = r.get::<_, String>(0)?;
-                    let raw_inv: Value = serde_json::from_str(&r.get::<_, String>(5)?).unwrap_or_else(|_| json!({}));
-                    let inventory = json!({
-                        "languages": raw_inv.get("languages").cloned().unwrap_or_else(|| json!([])),
-                        "frameworks": raw_inv.get("frameworks").cloned().unwrap_or_else(|| json!([])),
-                        "surfaces": raw_inv.get("surfaces").cloned().unwrap_or_else(|| json!([])),
-                        "manifests": raw_inv.get("manifests").cloned().unwrap_or_else(|| json!([])),
-                    });
-                    Ok(json!({
-                        "id": assessment_id,
-                        "projectId": r.get::<_, String>(1)?,
-                        "flowId": r.get::<_, Option<String>>(2)?,
-                        "verdict": r.get::<_, String>(3)?,
-                        "threshold": r.get::<_, String>(4)?,
-                        "inventory": inventory,
-                        "categories": serde_json::from_str::<Value>(&r.get::<_, String>(6)?).unwrap_or_else(|_| json!([])),
-                        "steps": Value::Null,
-                        "counts": { "critical": 0, "high": 0, "medium": 0, "low": 0 },
-                        "error": r.get::<_, Option<String>>(7)?,
-                        "startedAt": r.get::<_, String>(8)?,
-                        "finishedAt": r.get::<_, Option<String>>(9)?,
-                    }))
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, String>(6)?,
+                        r.get::<_, Option<String>>(7)?,
+                        r.get::<_, String>(8)?,
+                        r.get::<_, Option<String>>(9)?,
+                        r.get::<_, Option<String>>(10)?,
+                    ))
                 },
             )
-            .optional()
-            .map_err(Into::into)
+            .optional()?;
+        let Some((
+            assessment_id,
+            pid,
+            flow_id,
+            verdict,
+            threshold,
+            inventory_json,
+            categories_json,
+            error,
+            started_at,
+            finished_at,
+            steps_json,
+        )) = row
+        else {
+            return Ok(None);
+        };
+        let mut critical = 0i64;
+        let mut high = 0i64;
+        let mut medium = 0i64;
+        let mut low = 0i64;
+        let mut stmt = self.conn.prepare(
+            "SELECT severity, COUNT(*) FROM cyber_security_findings
+             WHERE assessment_id = ?1 AND status != 'resolved'
+             GROUP BY severity",
+        )?;
+        let count_rows = stmt.query_map(params![assessment_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+        })?;
+        for pair in count_rows {
+            let (sev, n) = pair?;
+            match sev.as_str() {
+                "critical" => critical = n,
+                "high" => high = n,
+                "medium" => medium = n,
+                "low" => low = n,
+                _ => {}
+            }
+        }
+        let raw_inv: Value = serde_json::from_str(&inventory_json).unwrap_or_else(|_| json!({}));
+        let inventory = json!({
+            "languages": raw_inv.get("languages").cloned().unwrap_or_else(|| json!([])),
+            "frameworks": raw_inv.get("frameworks").cloned().unwrap_or_else(|| json!([])),
+            "surfaces": raw_inv.get("surfaces").cloned().unwrap_or_else(|| json!([])),
+            "manifests": raw_inv.get("manifests").cloned().unwrap_or_else(|| json!([])),
+        });
+        let steps = steps_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+            .unwrap_or(Value::Null);
+        Ok(Some(json!({
+            "id": assessment_id,
+            "projectId": pid,
+            "flowId": flow_id,
+            "verdict": verdict,
+            "threshold": threshold,
+            "inventory": inventory,
+            "categories": serde_json::from_str::<Value>(&categories_json).unwrap_or_else(|_| json!([])),
+            "steps": steps,
+            "counts": { "critical": critical, "high": high, "medium": medium, "low": low },
+            "error": error,
+            "startedAt": started_at,
+            "finishedAt": finished_at,
+        })))
     }
 
     pub fn list_cyber_findings(&self, project_id: &str) -> Result<Vec<Value>, SqliteStoreError> {
         let mut stmt = self.conn.prepare(
-            "SELECT finding_id, project_id, assessment_id, title, severity, category, file, line, detail, fix, status, source, created_at, updated_at
+            "SELECT finding_id, project_id, assessment_id, title, severity, category, file, line, detail, fix, status, source, fix_thread_id, created_at, updated_at
              FROM cyber_security_findings WHERE project_id = ?1 ORDER BY created_at DESC",
         )?;
         let rows = stmt
@@ -1056,9 +1291,9 @@ impl SqliteStore {
                     "fix": r.get::<_, String>(9)?,
                     "status": r.get::<_, String>(10)?,
                     "source": r.get::<_, String>(11)?,
-                    "fixThreadId": Value::Null,
-                    "createdAt": r.get::<_, String>(12)?,
-                    "updatedAt": r.get::<_, String>(13)?,
+                    "fixThreadId": r.get::<_, Option<String>>(12)?,
+                    "createdAt": r.get::<_, String>(13)?,
+                    "updatedAt": r.get::<_, String>(14)?,
                 }))
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -1198,31 +1433,92 @@ impl SqliteStore {
         status: &str,
         now: &str,
     ) -> Result<bool, SqliteStoreError> {
+        let existing: Option<(i64, String)> = self
+            .conn
+            .query_row(
+                "SELECT revision, record_json FROM flow_runs WHERE flow_id = ?1",
+                params![flow_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((revision, raw_json)) = existing else {
+            return Ok(false);
+        };
+        let next_revision = revision + 1;
+        let mut record: Value = serde_json::from_str(&raw_json).unwrap_or_else(|_| json!({}));
+        if let Some(obj) = record.as_object_mut() {
+            obj.insert("status".into(), Value::String(status.to_string()));
+            obj.insert("revision".into(), json!(next_revision));
+            obj.insert("updatedAt".into(), Value::String(now.to_string()));
+        }
+        let updated_json = serde_json::to_string(&record).unwrap_or(raw_json);
         let changed = self.conn.execute(
-            "UPDATE flow_runs SET status = ?1, updated_at = ?2 WHERE id = ?3",
-            params![status, now, flow_id],
+            "UPDATE flow_runs SET status = ?1, revision = ?2, record_json = ?3, updated_at = ?4 WHERE flow_id = ?5",
+            params![status, next_revision, updated_json, now, flow_id],
         )?;
         Ok(changed > 0)
     }
 
     pub fn kill_all_flow_runs(&self, now: &str) -> Result<usize, SqliteStoreError> {
-        let changed = self.conn.execute(
-            "UPDATE flow_runs SET status = 'cancelled', updated_at = ?1 WHERE status IN ('running', 'queued', 'paused')",
-            params![now],
+        let mut stmt = self.conn.prepare(
+            "SELECT flow_id FROM flow_runs WHERE status IN ('running', 'paused')",
         )?;
-        Ok(changed)
+        let ids = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut count = 0usize;
+        for id in ids {
+            if self.update_flow_run_status(&id, "cancelled", now)? {
+                count += 1;
+            }
+        }
+        Ok(count)
     }
 
     pub fn update_cyber_security_finding_status(
         &self,
+        project_id: &str,
         finding_id: &str,
         status: &str,
-    ) -> Result<bool, SqliteStoreError> {
+        fix_thread_id: Option<&str>,
+    ) -> Result<Option<Value>, SqliteStoreError> {
+        let now = now_iso();
         let changed = self.conn.execute(
-            "UPDATE cyber_security_findings SET status = ?1 WHERE id = ?2",
-            params![status, finding_id],
+            "UPDATE cyber_security_findings
+             SET status = ?1, fix_thread_id = COALESCE(?2, fix_thread_id), updated_at = ?3
+             WHERE finding_id = ?4 AND project_id = ?5",
+            params![status, fix_thread_id, now, finding_id, project_id],
         )?;
-        Ok(changed > 0)
+        if changed == 0 {
+            return Ok(None);
+        }
+        self.conn
+            .query_row(
+                "SELECT finding_id, project_id, assessment_id, title, severity, category, file, line, detail, fix, status, source, fix_thread_id, created_at, updated_at
+                 FROM cyber_security_findings WHERE finding_id = ?1 AND project_id = ?2",
+                params![finding_id, project_id],
+                |r| {
+                    Ok(json!({
+                        "id": r.get::<_, String>(0)?,
+                        "projectId": r.get::<_, String>(1)?,
+                        "assessmentId": r.get::<_, String>(2)?,
+                        "title": r.get::<_, String>(3)?,
+                        "severity": r.get::<_, String>(4)?,
+                        "category": r.get::<_, String>(5)?,
+                        "file": r.get::<_, Option<String>>(6)?,
+                        "line": r.get::<_, Option<i64>>(7)?,
+                        "detail": r.get::<_, String>(8)?,
+                        "fix": r.get::<_, String>(9)?,
+                        "status": r.get::<_, String>(10)?,
+                        "source": r.get::<_, String>(11)?,
+                        "fixThreadId": r.get::<_, Option<String>>(12)?,
+                        "createdAt": r.get::<_, String>(13)?,
+                        "updatedAt": r.get::<_, String>(14)?,
+                    }))
+                },
+            )
+            .optional()
+            .map_err(Into::into)
     }
 
     pub fn update_automation_fields(

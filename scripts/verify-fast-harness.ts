@@ -326,6 +326,15 @@ async function main() {
     runCommand("cargo", ["clippy", "--workspace", "--all-targets", "--", "-D", "warnings"]);
   });
 
+  // Blocks stubbed Rust RPC handlers (AGENTS.md "No stubs") and any Rust result the TS
+  // client would fail to decode — the class of bug that killed the WebSocket at startup.
+  await runStep("Rust stub guard (no hardcoded-empty / wildcard-success handlers)", () =>
+    runCommand(BUN_BIN, ["scripts/rust-stub-guard.ts"]),
+  );
+  await runStep("Rust ↔ @saint/contracts conformance (live saint-server)", () =>
+    runCommand(BUN_BIN, ["scripts/rust-contract-conformance.ts"]),
+  );
+
   await runStep("Web composer Auto-effort & model registry unit tests", () =>
     runCommand(BUN_BIN, [
       "run",

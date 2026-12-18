@@ -24,6 +24,10 @@ async fn main() {
     };
     let state = AppState::from_config(config.clone());
     let terminal_for_shutdown = state.terminal.clone();
+    if config.upstream_url.is_none() {
+        state.start_keybindings_runtime();
+        saint_server::pr_auto_fix::spawn_pr_auto_fix_watcher(state.clone());
+    }
 
     if config.upstream_url.is_none() {
         if let Some(pairing_url) = auth::issue_startup_pairing_url(&state) {

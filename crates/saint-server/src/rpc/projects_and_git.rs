@@ -29,29 +29,67 @@ pub async fn handle(state: Arc<AppState>, method: &str, payload: Value) -> Resul
     match method {
         // --- Filesystem & Workspace ---
         "filesystem.browse" => {
-            let dir_str = payload
-                .get("path")
+            let partial = payload
+                .get("partialPath")
+                .or_else(|| payload.get("path"))
                 .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
+                .map(str::trim)
                 .unwrap_or(".");
-            let dir = Path::new(dir_str);
+            let base_cwd = payload
+                .get("cwd")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let expanded = if partial == "~" {
+                state.config.home_dir.to_string_lossy().into_owned()
+            } else if let Some(rest) = partial.strip_prefix("~/").or_else(|| partial.strip_prefix("~\\")) {
+                state.config.home_dir.join(rest).to_string_lossy().into_owned()
+            } else if Path::new(partial).is_absolute() {
+                partial.to_string()
+            } else if let Some(cwd) = base_cwd {
+                Path::new(cwd).join(partial).to_string_lossy().into_owned()
+            } else {
+                state.config.cwd.join(partial).to_string_lossy().into_owned()
+            };
+            let ends_with_sep = partial.ends_with('/') || partial.ends_with('\\');
+            let target_path = Path::new(&expanded);
+            let (parent_dir, prefix) = if ends_with_sep || target_path.is_dir() {
+                (target_path.to_path_buf(), String::new())
+            } else {
+                (
+                    target_path.parent().unwrap_or_else(|| Path::new("/")).to_path_buf(),
+                    target_path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_lowercase())
+                        .unwrap_or_default(),
+                )
+            };
             let mut entries = Vec::new();
-            if let Ok(rd) = std::fs::read_dir(dir) {
+            if let Ok(rd) = std::fs::read_dir(&parent_dir) {
                 for entry in rd.flatten().take(500) {
-                    let meta = entry.metadata().ok();
+                    let Ok(meta) = entry.metadata() else {
+                        continue;
+                    };
+                    if !meta.is_dir() {
+                        continue;
+                    }
                     let name = entry.file_name().to_string_lossy().to_string();
+                    if !prefix.is_empty() && !name.to_lowercase().starts_with(&prefix) {
+                        continue;
+                    }
+                    let full_path = entry.path();
+                    let is_git_repo = full_path.join(".git").exists();
                     entries.push(json!({
                         "name": name,
-                        "path": entry.path().to_string_lossy(),
-                        "isDirectory": meta.as_ref().map(|m| m.is_dir()).unwrap_or(false),
-                        "size": meta.as_ref().map(|m| m.len()).unwrap_or(0),
+                        "fullPath": full_path.to_string_lossy(),
+                        "isGitRepository": is_git_repo,
                     }));
                 }
             }
             entries.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+            let parent_str = parent_dir.to_string_lossy().into_owned();
             Ok(json!({
-                "path": dir_str,
-                "parentPath": dir.parent().map(|p| p.to_string_lossy().to_string()),
+                "parentPath": if parent_str.is_empty() { "/".to_string() } else { parent_str },
                 "entries": entries,
             }))
         }
@@ -143,12 +181,22 @@ pub async fn handle(state: Arc<AppState>, method: &str, payload: Value) -> Resul
             });
             Ok(json!({ "entries": entries }))
         }
-        "projects.searchEntries" | "projects.searchLocalEntries" => {
+        "projects.searchEntries" => {
             let cwd = req_str(&payload, "cwd")?;
-            let query = payload.get("query").and_then(Value::as_str).unwrap_or("").to_lowercase();
-            let limit = payload.get("limit").and_then(Value::as_u64).unwrap_or(200).min(2000) as usize;
+            let query = payload
+                .get("query")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_lowercase();
+            let limit = payload
+                .get("limit")
+                .and_then(Value::as_u64)
+                .unwrap_or(200)
+                .clamp(1, 200) as usize;
+            let kind_filter = payload.get("kind").and_then(Value::as_str);
             let root = Path::new(cwd);
             let mut entries = Vec::new();
+            let mut truncated = false;
             for entry in WalkDir::new(root)
                 .max_depth(8)
                 .into_iter()
@@ -162,29 +210,126 @@ pub async fn handle(state: Arc<AppState>, method: &str, payload: Value) -> Resul
                 if entry.depth() == 0 {
                     continue;
                 }
+                let kind = if entry.file_type().is_dir() {
+                    "directory"
+                } else {
+                    "file"
+                };
+                if kind_filter.is_some_and(|k| k != kind) {
+                    continue;
+                }
                 let rel = entry
                     .path()
                     .strip_prefix(root)
                     .unwrap_or(entry.path())
                     .to_string_lossy()
                     .replace('\\', "/");
+                if rel.is_empty() {
+                    continue;
+                }
                 if query.is_empty() || rel.to_lowercase().contains(&query) {
-                    entries.push(json!({
-                        "path": rel,
-                        "kind": if entry.file_type().is_dir() { "directory" } else { "file" },
-                        "score": 1.0,
-                    }));
                     if entries.len() >= limit {
+                        truncated = true;
                         break;
                     }
+                    let mut obj = json!({
+                        "path": rel,
+                        "kind": kind,
+                    });
+                    if let Some(pp) = Path::new(&rel)
+                        .parent()
+                        .map(|p| p.to_string_lossy().replace('\\', "/"))
+                        .filter(|s| !s.is_empty())
+                    {
+                        obj["parentPath"] = Value::String(pp);
+                    }
+                    entries.push(obj);
                 }
             }
-            Ok(json!({ "entries": entries, "truncated": entries.len() >= limit }))
+            Ok(json!({ "entries": entries, "truncated": truncated }))
+        }
+        "projects.searchLocalEntries" => {
+            let root_path = payload
+                .get("rootPath")
+                .or_else(|| payload.get("cwd"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| RpcError::with_code("Missing required field: rootPath", "INVALID_INPUT"))?;
+            let query = payload
+                .get("query")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_lowercase();
+            let limit = payload
+                .get("limit")
+                .and_then(Value::as_u64)
+                .unwrap_or(50)
+                .clamp(1, 100) as usize;
+            let include_files = payload
+                .get("includeFiles")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let root = Path::new(root_path);
+            let mut entries = Vec::new();
+            let mut truncated = false;
+            for entry in WalkDir::new(root)
+                .max_depth(8)
+                .into_iter()
+                .filter_entry(|e| {
+                    e.depth() == 0
+                        || !e.file_type().is_dir()
+                        || !is_ignored_dir(&e.file_name().to_string_lossy())
+                })
+                .flatten()
+            {
+                if entry.depth() == 0 {
+                    continue;
+                }
+                let is_dir = entry.file_type().is_dir();
+                if !is_dir && !include_files {
+                    continue;
+                }
+                let name = entry.file_name().to_string_lossy().to_string();
+                let rel = entry
+                    .path()
+                    .strip_prefix(root)
+                    .unwrap_or(entry.path())
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                if rel.is_empty() || name.is_empty() {
+                    continue;
+                }
+                if query.is_empty() || rel.to_lowercase().contains(&query) {
+                    if entries.len() >= limit {
+                        truncated = true;
+                        break;
+                    }
+                    let mut obj = json!({
+                        "path": rel,
+                        "name": name,
+                        "kind": if is_dir { "directory" } else { "file" },
+                    });
+                    if let Some(pp) = Path::new(&rel)
+                        .parent()
+                        .map(|p| p.to_string_lossy().replace('\\', "/"))
+                        .filter(|s| !s.is_empty())
+                    {
+                        obj["parentPath"] = Value::String(pp);
+                    }
+                    entries.push(obj);
+                }
+            }
+            Ok(json!({ "entries": entries, "truncated": truncated }))
         }
         "projects.searchContent" => {
             let cwd = req_str(&payload, "cwd")?.to_string();
             let query = req_str(&payload, "query")?.to_lowercase();
-            let limit = payload.get("limit").and_then(Value::as_u64).unwrap_or(100).min(1000) as usize;
+            let limit = payload
+                .get("limit")
+                .and_then(Value::as_u64)
+                .unwrap_or(100)
+                .clamp(1, 100) as usize;
             let (matches, truncated) = tokio::task::spawn_blocking(move || {
                 use std::io::{BufRead, BufReader};
                 let root = Path::new(&cwd);
@@ -221,8 +366,8 @@ pub async fn handle(state: Arc<AppState>, method: &str, payload: Value) -> Resul
                         if line.to_lowercase().contains(&query) {
                             matches.push(json!({
                                 "path": rel,
-                                "line": idx + 1,
-                                "text": line.chars().take(300).collect::<String>(),
+                                "lineNumber": idx + 1,
+                                "lineText": line.chars().take(1024).collect::<String>(),
                             }));
                             if matches.len() >= limit {
                                 return (matches, true);
@@ -230,8 +375,7 @@ pub async fn handle(state: Arc<AppState>, method: &str, payload: Value) -> Resul
                         }
                     }
                 }
-                let truncated = matches.len() >= limit;
-                (matches, truncated)
+                (matches, false)
             })
             .await
             .unwrap_or_default();
@@ -348,37 +492,82 @@ pub async fn handle(state: Arc<AppState>, method: &str, payload: Value) -> Resul
             }
             let root = Path::new(cwd);
             let src = resolve_contained_path(root, rel).map_err(RpcError::new)?;
+            let kind = if std::fs::symlink_metadata(&src)
+                .map(|m| m.is_dir())
+                .unwrap_or(false)
+            {
+                "directory"
+            } else {
+                "file"
+            };
             let dst = src.parent().unwrap_or(root).join(new_name);
+            if dst.exists() {
+                return Err(RpcError::with_code("Destination already exists.", "CONFLICT"));
+            }
             std::fs::rename(&src, &dst).map_err(|e| RpcError::new(e.to_string()))?;
             let new_rel = dst
                 .strip_prefix(std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf()))
                 .unwrap_or(&dst)
                 .to_string_lossy()
                 .replace('\\', "/");
-            Ok(json!({ "relativePath": new_rel }))
+            Ok(json!({ "relativePath": new_rel, "kind": kind }))
         }
         "projects.moveEntry" => {
             let cwd = req_str(&payload, "cwd")?;
-            let src_rel = req_str(&payload, "sourcePath")
-                .or_else(|_| req_str(&payload, "relativePath"))?;
-            let dst_rel = req_str(&payload, "destinationPath")
-                .or_else(|_| req_str(&payload, "targetPath"))?;
+            let src_rel = req_str(&payload, "relativePath")
+                .or_else(|_| req_str(&payload, "sourcePath"))?;
             let root = Path::new(cwd);
             let src = resolve_contained_path(root, src_rel).map_err(RpcError::new)?;
-            let dst = resolve_contained_path(root, dst_rel).map_err(RpcError::new)?;
+            let kind = if std::fs::symlink_metadata(&src)
+                .map(|m| m.is_dir())
+                .unwrap_or(false)
+            {
+                "directory"
+            } else {
+                "file"
+            };
+            let dst_rel = if let Some(dest_dir) =
+                payload.get("destinationDirectory").and_then(Value::as_str)
+            {
+                let file_name = src
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .ok_or_else(|| RpcError::new("Invalid source entry."))?;
+                let trimmed = dest_dir.trim().trim_matches('/');
+                if trimmed.is_empty() {
+                    file_name
+                } else {
+                    format!("{trimmed}/{file_name}")
+                }
+            } else {
+                req_str(&payload, "destinationPath")
+                    .or_else(|_| req_str(&payload, "targetPath"))?
+                    .to_string()
+            };
+            let dst = resolve_contained_path(root, &dst_rel).map_err(RpcError::new)?;
+            if dst.exists() {
+                return Err(RpcError::with_code("Destination already exists.", "CONFLICT"));
+            }
+            if let Some(parent) = dst.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
             std::fs::rename(&src, &dst).map_err(|e| RpcError::new(e.to_string()))?;
-            Ok(json!({ "relativePath": dst_rel }))
+            Ok(json!({ "relativePath": dst_rel, "kind": kind }))
         }
         "projects.deleteEntry" => {
             let cwd = req_str(&payload, "cwd")?;
             let rel = req_str(&payload, "relativePath")?;
             let target = resolve_contained_path(Path::new(cwd), rel).map_err(RpcError::new)?;
-            if target.is_dir() {
+            let meta = std::fs::symlink_metadata(&target)
+                .map_err(|_| RpcError::with_code(format!("Entry not found: {rel}"), "NOT_FOUND"))?;
+            let is_dir = meta.is_dir() && !meta.file_type().is_symlink();
+            let kind = if is_dir { "directory" } else { "file" };
+            if is_dir {
                 std::fs::remove_dir_all(&target).map_err(|e| RpcError::new(e.to_string()))?;
-            } else if target.exists() {
+            } else {
                 std::fs::remove_file(&target).map_err(|e| RpcError::new(e.to_string()))?;
             }
-            Ok(json!({ "deleted": true }))
+            Ok(json!({ "relativePath": rel, "kind": kind }))
         }
         "projects.discoverScripts" => {
             let cwd = req_str(&payload, "cwd")?;
@@ -430,32 +619,18 @@ pub async fn handle(state: Arc<AppState>, method: &str, payload: Value) -> Resul
         }
         "projects.listDevServers" => {
             let cwd_filter = payload.get("cwd").and_then(Value::as_str);
-            let mut guard = state.dev_servers.lock().await;
-            let mut dead = Vec::new();
-            let mut servers = Vec::new();
-            for (id, proc_entry) in guard.iter_mut() {
-                if let Ok(Some(_)) = proc_entry.child.try_wait() {
-                    dead.push(id.clone());
-                    continue;
-                }
-                if cwd_filter.is_none() || cwd_filter == Some(proc_entry.cwd.as_str()) {
-                    servers.push(json!({
-                        "id": proc_entry.id,
-                        "name": proc_entry.name,
-                        "command": proc_entry.command,
-                        "cwd": proc_entry.cwd,
-                        "pid": proc_entry.child.id(),
-                        "startedAt": proc_entry.started_at,
-                        "status": "running",
-                    }));
-                }
-            }
-            for id in dead {
-                guard.remove(&id);
-            }
+            let servers = list_dev_servers_values(&state, cwd_filter).await;
             Ok(json!({ "servers": servers }))
         }
         "projects.runDevServer" => {
+            let project_id = payload
+                .get("projectId")
+                .or_else(|| payload.get("id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| RpcError::with_code("Missing required field: projectId", "INVALID_INPUT"))?
+                .to_string();
             let cwd = req_str(&payload, "cwd")?.to_string();
             let command = req_str(&payload, "command")?.to_string();
             let name = payload
@@ -464,12 +639,6 @@ pub async fn handle(state: Arc<AppState>, method: &str, payload: Value) -> Resul
                 .filter(|s| !s.is_empty())
                 .unwrap_or("dev-server")
                 .to_string();
-            let id = payload
-                .get("id")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string)
-                .unwrap_or_else(|| format!("dev-{}", uuid::Uuid::new_v4()));
             let mut cmd = if cfg!(windows) {
                 let mut c = tokio::process::Command::new("cmd");
                 c.args(["/C", &command]);
@@ -484,99 +653,156 @@ pub async fn handle(state: Arc<AppState>, method: &str, payload: Value) -> Resul
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .kill_on_drop(true);
+            if let Some(env_map) = payload.get("env").and_then(Value::as_object) {
+                for (k, v) in env_map {
+                    if let Some(val) = v.as_str() {
+                        cmd.env(k, val);
+                    }
+                }
+            }
             #[cfg(windows)]
             cmd.creation_flags(0x0800_0000);
             let child = cmd
                 .spawn()
                 .map_err(|e| RpcError::new(format!("Failed to start dev server: {e}")))?;
             let pid = child.id();
-            let started_at = chrono::Utc::now().to_rfc3339();
-            state.dev_servers.lock().await.insert(
-                id.clone(),
+            let started_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+            if let Some(mut prev) = state.dev_servers.lock().await.insert(
+                project_id.clone(),
                 crate::DevServerProcess {
-                    id: id.clone(),
-                    name: name.clone(),
+                    id: project_id.clone(),
+                    name,
                     command: command.clone(),
                     cwd: cwd.clone(),
                     started_at: started_at.clone(),
                     child,
                 },
-            );
-            Ok(json!({
-                "id": id,
-                "name": name,
+            ) {
+                let _ = prev.child.kill().await;
+            }
+            let server = json!({
+                "projectId": project_id,
                 "command": command,
                 "cwd": cwd,
                 "pid": pid,
                 "startedAt": started_at,
                 "status": "running",
-            }))
+            });
+            let _ = state
+                .events
+                .dev_servers
+                .send(json!({ "type": "upserted", "server": server }));
+            Ok(json!({ "server": server }))
         }
         "projects.stopDevServer" => {
-            let id = req_str(&payload, "id")?;
+            let project_id = payload
+                .get("projectId")
+                .or_else(|| payload.get("id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| RpcError::with_code("Missing required field: projectId", "INVALID_INPUT"))?;
             let mut guard = state.dev_servers.lock().await;
-            if let Some(mut entry) = guard.remove(id) {
+            if let Some(mut entry) = guard.remove(project_id) {
                 let _ = entry.child.kill().await;
-                Ok(json!({ "stopped": true, "id": id }))
+                let _ = state.events.dev_servers.send(json!({
+                    "type": "removed",
+                    "projectId": project_id,
+                    "reason": "stopped",
+                }));
+                Ok(json!({ "stopped": true }))
             } else {
-                Err(RpcError::new(format!("Dev server not found: {id}")))
+                Ok(json!({ "stopped": false }))
             }
         }
         "projects.prewarmSearchIndex" => {
             let cwd = req_str(&payload, "cwd")?.to_string();
-            let count = tokio::task::spawn_blocking(move || {
-                WalkDir::new(&cwd)
+            tokio::task::spawn_blocking(move || {
+                let _ = WalkDir::new(&cwd)
                     .max_depth(6)
                     .into_iter()
                     .filter_entry(|e| !is_ignored_dir(&e.file_name().to_string_lossy()))
                     .flatten()
                     .filter(|e| e.file_type().is_file())
                     .take(2000)
-                    .count()
-            })
-            .await
-            .unwrap_or(0);
-            Ok(json!({ "indexedFiles": count }))
+                    .count();
+            });
+            Ok(json!({ "started": true }))
         }
-        "projects.resolveWorkspaceFileReferences" | "projects.resolveOutOfRootFileReference" => {
-            let cwd = payload.get("cwd").and_then(Value::as_str).unwrap_or(".");
+        "projects.resolveWorkspaceFileReferences" => {
+            let cwd = req_str(&payload, "cwd")?;
             let root = Path::new(cwd);
             let refs: Vec<String> = payload
-                .get("references")
+                .get("relativePaths")
+                .or_else(|| payload.get("references"))
                 .or_else(|| payload.get("paths"))
                 .and_then(Value::as_array)
                 .map(|a| a.iter().filter_map(Value::as_str).map(ToString::to_string).collect())
-                .or_else(|| {
-                    payload
-                        .get("path")
-                        .and_then(Value::as_str)
-                        .map(|s| vec![s.to_string()])
-                })
                 .unwrap_or_default();
-            let mut resolved = Vec::new();
+            let mut resolved = Vec::with_capacity(refs.len());
             for r in refs {
-                let candidate = if method == "projects.resolveOutOfRootFileReference" {
-                    Path::new(&r).to_path_buf()
-                } else {
-                    match resolve_contained_path(root, &r) {
-                        Ok(p) => p,
-                        Err(_) => continue,
-                    }
-                };
-                if let Ok(meta) = std::fs::metadata(&candidate) {
-                    resolved.push(json!({
-                        "path": r,
-                        "absolutePath": candidate.to_string_lossy(),
-                        "exists": true,
-                        "kind": if meta.is_dir() { "directory" } else { "file" },
-                        "sizeBytes": meta.len(),
-                    }));
-                }
+                let matched = resolve_contained_path(root, &r)
+                    .ok()
+                    .filter(|p| p.exists())
+                    .map(|p| {
+                        let canon_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+                        p.strip_prefix(&canon_root)
+                            .unwrap_or(&p)
+                            .to_string_lossy()
+                            .replace('\\', "/")
+                    });
+                resolved.push(matched.map(Value::String).unwrap_or(Value::Null));
             }
-            Ok(json!({ "resolved": resolved }))
+            Ok(json!({ "relativePaths": resolved }))
         }
-        "projects.createHtmlPreviewGrant" | "projects.createLocalFilePreviewGrant" => {
-            Ok(json!({ "grant": uuid::Uuid::new_v4().to_string() }))
+        "projects.resolveOutOfRootFileReference" => {
+            let cwd = req_str(&payload, "cwd")?;
+            let rel = req_str(&payload, "relativePath")?;
+            let home_canon = std::fs::canonicalize(&state.config.home_dir)
+                .unwrap_or_else(|_| state.config.home_dir.clone());
+            let mut full_path: Option<String> = None;
+            let mut cursor = std::fs::canonicalize(cwd)
+                .unwrap_or_else(|_| Path::new(cwd).to_path_buf());
+            while let Some(parent) = cursor.parent() {
+                if !parent.starts_with(&home_canon) && parent != home_canon {
+                    break;
+                }
+                let candidate = parent.join(rel);
+                if candidate.is_file() {
+                    if let Ok(canon) = std::fs::canonicalize(&candidate) {
+                        if canon.starts_with(&home_canon) {
+                            full_path = Some(canon.to_string_lossy().into_owned());
+                            break;
+                        }
+                    }
+                }
+                if parent == home_canon {
+                    break;
+                }
+                cursor = parent.to_path_buf();
+            }
+            Ok(json!({ "fullPath": full_path }))
+        }
+        "projects.createLocalFilePreviewGrant" => {
+            let _path = req_str(&payload, "path")?;
+            let expires_at = (chrono::Utc::now() + chrono::Duration::minutes(10))
+                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+            Ok(json!({
+                "grant": uuid::Uuid::new_v4().to_string(),
+                "expiresAt": expires_at,
+            }))
+        }
+        "projects.createHtmlPreviewGrant" => {
+            let path = req_str(&payload, "path")?;
+            let entry_name = Path::new(path)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "index.html".to_string());
+            Ok(json!({
+                "grant": uuid::Uuid::new_v4().to_string(),
+                "entryName": entry_name,
+            }))
         }
         "shell.openInEditor" => {
             let target = payload
@@ -612,7 +838,7 @@ pub async fn handle(state: Arc<AppState>, method: &str, payload: Value) -> Resul
             #[cfg(windows)]
             cmd.creation_flags(0x0800_0000);
             let _ = cmd.spawn();
-            Ok(json!({ "ok": true, "editor": bin, "path": target }))
+            Ok(Value::Null)
         }
 
         // --- Git ---
@@ -713,25 +939,40 @@ pub async fn handle(state: Arc<AppState>, method: &str, payload: Value) -> Resul
         "git.init" => {
             let cwd = Path::new(req_str(&payload, "cwd")?);
             saint_git::git_init(cwd).map_err(|e| RpcError::new(e.to_string()))?;
-            Ok(json!({ "ok": true }))
+            Ok(Value::Null)
         }
         "git.createBranch" => {
             let cwd = Path::new(req_str(&payload, "cwd")?);
             let branch = req_str(&payload, "branch")?;
             let start = payload.get("startPoint").and_then(Value::as_str);
             saint_git::git_create_branch(cwd, branch, start).map_err(|e| RpcError::new(e.to_string()))?;
-            Ok(json!({ "branch": branch }))
+            Ok(Value::Null)
         }
         "git.checkout" => {
             let cwd = Path::new(req_str(&payload, "cwd")?);
             let branch = req_str(&payload, "branch")?;
             saint_git::git_checkout(cwd, branch).map_err(|e| RpcError::new(e.to_string()))?;
-            Ok(json!({ "branch": branch }))
+            Ok(Value::Null)
         }
         "git.pull" => {
             let cwd = Path::new(req_str(&payload, "cwd")?);
+            let status_before = saint_git::git_status(cwd).ok();
             let out = saint_git::git_pull(cwd).map_err(|e| RpcError::new(e.to_string()))?;
-            Ok(json!({ "status": "ok", "output": out }))
+            let branch = status_before
+                .as_ref()
+                .and_then(|s| s.branch.clone())
+                .unwrap_or_else(|| "HEAD".to_string());
+            let upstream = status_before.and_then(|s| s.upstream);
+            let pull_status = if out.to_lowercase().contains("already up to date") {
+                "skipped_up_to_date"
+            } else {
+                "pulled"
+            };
+            Ok(json!({
+                "status": pull_status,
+                "branch": branch,
+                "upstreamBranch": upstream,
+            }))
         }
         "git.stageFiles" => {
             let cwd = Path::new(req_str(&payload, "cwd")?);
@@ -880,28 +1121,77 @@ pub async fn handle(state: Arc<AppState>, method: &str, payload: Value) -> Resul
         }
         "git.blameLine" => {
             let cwd = Path::new(req_str(&payload, "cwd")?);
-            let rel = req_str(&payload, "relativePath")?;
+            let rel = payload
+                .get("filePath")
+                .or_else(|| payload.get("relativePath"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| RpcError::with_code("Missing required field: filePath", "INVALID_INPUT"))?;
             let line = payload.get("line").and_then(Value::as_u64).unwrap_or(1) as u32;
-            let out = saint_git::git_blame_line(cwd, rel, line).map_err(|e| RpcError::new(e.to_string()))?;
-            Ok(json!({ "raw": out }))
+            let raw = saint_git::git_blame_line(cwd, rel, line).map_err(|e| RpcError::new(e.to_string()))?;
+            Ok(parse_git_blame_porcelain(&raw))
         }
         "git.stashInfo" => {
-            let cwd = Path::new(req_str(&payload, "cwd")?);
-            let entries = saint_git::git_stash_list(cwd).map_err(|e| RpcError::new(e.to_string()))?;
-            Ok(json!({ "entries": entries, "count": entries.len() }))
+            let cwd = req_str(&payload, "cwd")?;
+            let list_out = tokio::process::Command::new("git")
+                .args(["-C", cwd, "stash", "list", "-n", "1", "--format=%gd%x09%gs"])
+                .output()
+                .await
+                .map_err(|e| RpcError::new(format!("Failed to execute git: {e}")))?;
+            if !list_out.status.success() {
+                return Err(RpcError::new("Failed to read stash."));
+            }
+            let stash_line = String::from_utf8_lossy(&list_out.stdout).trim().to_string();
+            let (stash_ref, message) = match stash_line.split_once('\t') {
+                Some((r, m)) => (r.trim().to_string(), m.trim().to_string()),
+                None => (stash_line.clone(), stash_line),
+            };
+            if stash_ref.is_empty() || message.is_empty() {
+                return Err(RpcError::with_code("No stash entry is available.", "NOT_FOUND"));
+            }
+            let branch = tokio::process::Command::new("git")
+                .args(["-C", cwd, "branch", "--show-current"])
+                .output()
+                .await
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .filter(|s| !s.is_empty());
+            let files: Vec<String> = tokio::process::Command::new("git")
+                .args(["-C", cwd, "stash", "show", "--include-untracked", "--name-only", &stash_ref])
+                .output()
+                .await
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| {
+                    String::from_utf8_lossy(&o.stdout)
+                        .lines()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            Ok(json!({
+                "cwd": cwd,
+                "branch": branch,
+                "stashRef": stash_ref,
+                "message": message,
+                "files": files,
+            }))
         }
         "git.stashDrop" => {
             let cwd = Path::new(req_str(&payload, "cwd")?);
             let stash_ref = payload.get("stashRef").and_then(Value::as_str);
             saint_git::git_stash_drop(cwd, stash_ref).map_err(|e| RpcError::new(e.to_string()))?;
-            Ok(json!({ "ok": true }))
+            Ok(Value::Null)
         }
         "git.stashAndCheckout" => {
             let cwd = Path::new(req_str(&payload, "cwd")?);
             let branch = req_str(&payload, "branch")?;
             let _ = saint_git::git_stash_push(cwd, Some("saint-auto-stash"));
             saint_git::git_checkout(cwd, branch).map_err(|e| RpcError::new(e.to_string()))?;
-            Ok(json!({ "branch": branch }))
+            Ok(Value::Null)
         }
         "git.createWorktree" => {
             let cwd = Path::new(req_str(&payload, "cwd")?);
@@ -921,12 +1211,12 @@ pub async fn handle(state: Arc<AppState>, method: &str, payload: Value) -> Resul
             let wt_path = req_str(&payload, "path")?;
             let force = payload.get("force").and_then(Value::as_bool).unwrap_or(false);
             saint_git::git_remove_worktree(cwd, wt_path, force).map_err(|e| RpcError::new(e.to_string()))?;
-            Ok(json!({ "ok": true }))
+            Ok(Value::Null)
         }
         "git.removeIndexLock" => {
             let cwd = Path::new(req_str(&payload, "cwd")?);
-            let removed = saint_git::git_remove_index_lock(cwd).map_err(|e| RpcError::new(e.to_string()))?;
-            Ok(json!({ "removed": removed }))
+            let _ = saint_git::git_remove_index_lock(cwd).map_err(|e| RpcError::new(e.to_string()))?;
+            Ok(Value::Null)
         }
         "git.runStackedAction" => {
             let cwd = Path::new(req_str(&payload, "cwd")?);
@@ -1092,72 +1382,21 @@ pub async fn handle(state: Arc<AppState>, method: &str, payload: Value) -> Resul
         }
 
         // --- GitLab Auth / GitHub Inbox / Pull Requests ---
-        "gitLabAuth.status" => {
-            let has_gitlab_login =
-                saint_providers::generic_cli::find_binary_on_path("gitlab-login");
-            let has_glab = saint_providers::generic_cli::find_binary_on_path("glab");
-            let available = has_gitlab_login || has_glab;
-            let out = if has_glab {
-                tokio::time::timeout(
-                    std::time::Duration::from_secs(2),
-                    tokio::process::Command::new("glab")
-                        .args(["auth", "status"])
-                        .output(),
-                )
-                .await
-                .ok()
-                .and_then(Result::ok)
-            } else {
-                None
-            };
-            let authenticated = out.as_ref().is_some_and(|o| o.status.success());
-            let status_text = out.as_ref().and_then(|o| {
-                let s = String::from_utf8_lossy(&o.stdout);
-                let trimmed = s.trim();
-                if trimmed.is_empty() {
-                    let e = String::from_utf8_lossy(&o.stderr);
-                    let et = e.trim();
-                    if et.is_empty() { None } else { Some(et.to_string()) }
-                } else {
-                    Some(trimmed.to_string())
-                }
-            });
-            Ok(json!({
-                "available": available,
-                "authenticated": authenticated,
-                "expired": false,
-                "expiresAt": Value::Null,
-                "gitlabUrl": Value::Null,
-                "statusText": status_text,
-                "pendingFlow": Value::Null,
-                "lastError": Value::Null,
-            }))
-        }
-        "gitLabAuth.logout" => {
-            let out = tokio::process::Command::new("glab")
-                .args(["auth", "logout"])
-                .output()
-                .await
-                .map_err(|e| RpcError::new(format!("Failed to execute glab: {e}")))?;
-            Ok(json!({ "loggedOut": out.status.success() }))
-        }
+        "gitLabAuth.status" => Ok(state.gitlab_auth.status().await),
         "gitLabAuth.startLogin" => {
-            let hostname = payload
-                .get("hostname")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("gitlab.com");
-            let status = tokio::process::Command::new("glab")
-                .args(["auth", "status", "--hostname", hostname])
-                .output()
-                .await
-                .map_err(|e| RpcError::new(format!("glab CLI not available: {e}")))?;
-            Ok(json!({
-                "authenticated": status.status.success(),
-                "hostname": hostname,
-            }))
+            let gitlab_url = payload
+                .get("gitlabUrl")
+                .or_else(|| payload.get("hostname"))
+                .and_then(Value::as_str);
+            Ok(state
+                .gitlab_auth
+                .start_login(gitlab_url, &state.events.gitlab_auth)
+                .await)
         }
-        "gitLabAuth.cancelLogin" => Ok(json!({ "cancelled": true })),
+        "gitLabAuth.cancelLogin" => {
+            Ok(state.gitlab_auth.cancel_login(&state.events.gitlab_auth).await)
+        }
+        "gitLabAuth.logout" => Ok(state.gitlab_auth.logout(&state.events.gitlab_auth).await),
         "githubInbox.list" => {
             let viewer_login = tokio::time::timeout(
                 std::time::Duration::from_secs(3),
@@ -1208,48 +1447,66 @@ pub async fn handle(state: Arc<AppState>, method: &str, payload: Value) -> Resul
             }))
         }
         "pullRequests.getAutoFix" => {
-            let key = payload
-                .get("key")
-                .or_else(|| payload.get("url"))
-                .and_then(Value::as_str)
-                .unwrap_or("default");
-            let settings: Value = std::fs::read_to_string(&state.config.settings_path)
-                .ok()
-                .and_then(|s| serde_json::from_str(&s).ok())
-                .unwrap_or_else(|| json!({}));
-            let enabled = settings
-                .pointer(&format!("/prAutoFix/{key}"))
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            Ok(json!({ "enabled": enabled }))
+            let thread_id = payload.get("threadId").and_then(Value::as_str).unwrap_or("");
+            let Some(db_mutex) = &state.db else {
+                return Err(RpcError::new("Auto-fix state needs the Saint database."));
+            };
+            let db = db_mutex.lock().map_err(|_| RpcError::new("Saint database is unavailable."))?;
+            let states = db
+                .list_pull_request_auto_fix_json(thread_id)
+                .map_err(|error| RpcError::new(format!("Failed to read auto-fix state: {error}")))?;
+            Ok(json!({ "states": states }))
         }
-        "pullRequests.setAutoFix" => {
-            let key = payload
-                .get("key")
-                .or_else(|| payload.get("url"))
-                .and_then(Value::as_str)
-                .unwrap_or("default");
-            let enabled = payload.get("enabled").and_then(Value::as_bool).unwrap_or(false);
-            let mut settings: Value = std::fs::read_to_string(&state.config.settings_path)
-                .ok()
-                .and_then(|s| serde_json::from_str(&s).ok())
-                .unwrap_or_else(|| json!({}));
-            if let Some(obj) = settings.as_object_mut() {
-                let entry = obj.entry("prAutoFix").or_insert_with(|| json!({}));
-                if let Some(map) = entry.as_object_mut() {
-                    map.insert(key.to_string(), json!(enabled));
-                }
-            }
-            if let Ok(raw) = serde_json::to_string_pretty(&settings) {
-                let _ = std::fs::write(&state.config.settings_path, raw);
-            }
-            Ok(json!({ "enabled": enabled }))
-        }
+        "pullRequests.setAutoFix" => crate::pr_auto_fix::set_auto_fix(&state, payload).await,
         other => Err(RpcError::with_code(
             format!("Unsupported project/git RPC: {other}"),
             "METHOD_NOT_FOUND",
         )),
     }
+}
+
+fn parse_git_blame_porcelain(raw: &str) -> Value {
+    let mut sha = String::new();
+    let mut author = String::new();
+    let mut author_email = String::new();
+    let mut author_time = String::new();
+    let mut summary = String::new();
+    for (idx, line) in raw.lines().enumerate() {
+        if idx == 0 {
+            if let Some(first) = line.split_whitespace().next() {
+                sha = first.to_string();
+            }
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("author ") {
+            author = rest.trim().to_string();
+        } else if let Some(rest) = line.strip_prefix("author-mail ") {
+            author_email = rest.trim().trim_matches(['<', '>']).to_string();
+        } else if let Some(rest) = line.strip_prefix("author-time ") {
+            if let Ok(secs) = rest.trim().parse::<i64>() {
+                if let Some(dt) = chrono::DateTime::<chrono::Utc>::from_timestamp(secs, 0) {
+                    author_time = dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+                }
+            }
+        } else if let Some(rest) = line.strip_prefix("summary ") {
+            summary = rest.trim().to_string();
+        }
+    }
+    let uncommitted = sha.is_empty() || sha.bytes().all(|b| b == b'0');
+    let short_sha = if sha.len() >= 7 {
+        sha[..7].to_string()
+    } else {
+        sha.clone()
+    };
+    json!({
+        "sha": sha,
+        "shortSha": short_sha,
+        "author": author,
+        "authorEmail": author_email,
+        "authorTime": author_time,
+        "summary": summary,
+        "uncommitted": uncommitted,
+    })
 }
 
 fn parse_github_remote(remote: &str) -> Option<Value> {
@@ -1271,4 +1528,30 @@ fn parse_github_remote(remote: &str) -> Option<Value> {
         "nameWithOwner": slug,
         "url": format!("https://github.com/{slug}"),
     }))
+}
+
+pub async fn list_dev_servers_values(state: &AppState, cwd_filter: Option<&str>) -> Vec<Value> {
+    let mut guard = state.dev_servers.lock().await;
+    let mut dead = Vec::new();
+    let mut servers = Vec::new();
+    for (id, proc_entry) in guard.iter_mut() {
+        if let Ok(Some(_)) = proc_entry.child.try_wait() {
+            dead.push(id.clone());
+            continue;
+        }
+        if cwd_filter.is_none() || cwd_filter == Some(proc_entry.cwd.as_str()) {
+            servers.push(json!({
+                "projectId": proc_entry.id,
+                "command": proc_entry.command,
+                "cwd": proc_entry.cwd,
+                "pid": proc_entry.child.id(),
+                "startedAt": proc_entry.started_at,
+                "status": "running",
+            }));
+        }
+    }
+    for id in dead {
+        guard.remove(&id);
+    }
+    servers
 }

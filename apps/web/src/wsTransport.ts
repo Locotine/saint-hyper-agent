@@ -542,6 +542,24 @@ function makeProtocolLayer(url: string, hooks?: ProtocolLayerHooks) {
           return writeResponse({ _tag: "ClientProtocolError", error });
         };
 
+        // One response the client cannot decode (a server/contract mismatch) must
+        // fail only its own request. The RPC client already ended that request
+        // with a failure Exit before the defect escapes `writeResponse`; letting it
+        // propagate would fail `runRaw` and tear down every call on this socket.
+        type ServerResponse = Parameters<Parameters<RpcClient.Protocol["Service"]["run"]>[0]>[0];
+        const writeIsolatedResponse = (response: ServerResponse) =>
+          writeResponse(response).pipe(
+            Effect.catchCause((cause) => {
+              if (Cause.hasInterruptsOnly(cause)) return Effect.failCause(cause);
+              console.warn("[ws-transport] dropped an RPC response the client could not decode", {
+                tag: response._tag,
+                requestId: "requestId" in response ? String(response.requestId) : undefined,
+                cause: Cause.pretty(cause),
+              });
+              return Effect.void;
+            }),
+          );
+
         // Reuse Effect's socket, serialization and RPC buffering/acknowledgement
         // machinery. Its default protocol pinger replaces an open connection
         // after one missed 5s pong; a blocked server cannot answer that pong.
@@ -555,10 +573,8 @@ function makeProtocolLayer(url: string, hooks?: ProtocolLayerHooks) {
               lastServerFrameAt = now;
               hooks?.onServerFrame?.(now);
               try {
-                const responses = parser.decode(message) as Array<
-                  Parameters<Parameters<RpcClient.Protocol["Service"]["run"]>[0]>[0]
-                >;
-                return Effect.forEach(responses, writeResponse, { discard: true });
+                const responses = parser.decode(message) as Array<ServerResponse>;
+                return Effect.forEach(responses, writeIsolatedResponse, { discard: true });
               } catch (cause) {
                 return reportFailure(
                   new RpcClientError.RpcClientError({
@@ -749,7 +765,19 @@ export function getTerminalCompatibilityError(error: unknown): WsCompatibilityEr
   return Schema.is(WsCompatibilityError)(error) && error.retryable === false ? error : null;
 }
 
+/**
+ * A server value the client's schema rejects. The RPC client turns it into a die
+ * on that one request; reconnecting cannot fix it because the same server sends
+ * the same value again, so it must fail only that call or stream.
+ */
+export function isRpcSchemaDecodeDefect(cause: Cause.Cause<unknown>): boolean {
+  return cause.reasons.some(
+    (reason) => Cause.isDieReason(reason) && Schema.isSchemaError(reason.defect),
+  );
+}
+
 export function shouldReconnectAfterStreamFailure(cause: Cause.Cause<unknown>): boolean {
+  if (isRpcSchemaDecodeDefect(cause)) return false;
   return !cause.reasons.some((reason) => {
     if (!Cause.isFailReason(reason)) return false;
     const error = reason.error;
@@ -2774,7 +2802,13 @@ export class WsTransport {
     const settled = new Promise<void>((resolve) => {
       resolveSettled = resolve;
     });
-    const cancel = this.getClientRuntime(client).runCallback(
+    // A stream can exit synchronously inside `runCallback` (e.g. a socket that
+    // already failed refuses the request). `onExit` then runs before `cancel` is
+    // assigned, so it must not read it from the temporal dead zone, and the dead
+    // stream must not be registered afterwards as live.
+    let exited = false;
+    let cancel: (() => void) | undefined;
+    cancel = this.getClientRuntime(client).runCallback(
       Stream.runForEach(runnableStream, (event) =>
         Effect.sync(() => {
           if (this.streamCapacityRetries.has(key)) {
@@ -2794,6 +2828,7 @@ export class WsTransport {
       ),
       {
         onExit: (exit) => {
+          exited = true;
           if (this.streamSettled.get(key) === settled) {
             this.streamSettled.delete(key);
           }
@@ -3024,6 +3059,7 @@ export class WsTransport {
         },
       },
     );
+    if (exited) return;
     this.streamCleanups.set(key, cancel);
     this.streamSettled.set(key, settled);
   }

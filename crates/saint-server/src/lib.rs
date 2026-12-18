@@ -11,8 +11,14 @@ pub mod auth;
 pub mod config;
 pub mod db_routes;
 pub mod git_routes;
+pub mod gitlab_auth;
 pub mod http_native;
+pub mod keybindings;
 pub mod orchestration_routes;
+pub mod pr_auto_fix;
+pub mod project_agent;
+pub mod project_agent_library;
+pub mod provider_transcripts;
 pub mod rpc;
 pub mod rpc_ws;
 pub mod workspace;
@@ -41,6 +47,13 @@ pub struct EventBus {
     pub orchestration: broadcast::Sender<serde_json::Value>,
     pub todos: broadcast::Sender<serde_json::Value>,
     pub automations: broadcast::Sender<serde_json::Value>,
+    pub project_agent: broadcast::Sender<serde_json::Value>,
+    pub gitlab_auth: broadcast::Sender<serde_json::Value>,
+    pub dev_servers: broadcast::Sender<serde_json::Value>,
+    pub file_changes: broadcast::Sender<serde_json::Value>,
+    pub workspace_changes: broadcast::Sender<serde_json::Value>,
+    pub computer: broadcast::Sender<serde_json::Value>,
+    pub device: broadcast::Sender<serde_json::Value>,
     pub config: broadcast::Sender<serde_json::Value>,
     pub provider_statuses: broadcast::Sender<serde_json::Value>,
     pub settings: broadcast::Sender<serde_json::Value>,
@@ -55,6 +68,13 @@ impl Default for EventBus {
             orchestration: broadcast::channel(512).0,
             todos: broadcast::channel(128).0,
             automations: broadcast::channel(128).0,
+            project_agent: broadcast::channel(128).0,
+            gitlab_auth: broadcast::channel(32).0,
+            dev_servers: broadcast::channel(64).0,
+            file_changes: broadcast::channel(64).0,
+            workspace_changes: broadcast::channel(64).0,
+            computer: broadcast::channel(64).0,
+            device: broadcast::channel(64).0,
             config: broadcast::channel(64).0,
             provider_statuses: broadcast::channel(64).0,
             settings: broadcast::channel(64).0,
@@ -114,6 +134,9 @@ pub struct AppState {
     pub editor_debug: crate::rpc::editor_debug::EditorDebugRuntime,
     pub dev_servers: Arc<Mutex<std::collections::HashMap<String, DevServerProcess>>>,
     pub ui_sync_state: Arc<Mutex<UiSyncState>>,
+    pub keybindings: Arc<keybindings::KeybindingsRuntime>,
+    pub gitlab_auth: Arc<gitlab_auth::GitLabAuthRuntime>,
+    pub library_locks: Arc<project_agent_library::LibraryLocks>,
 }
 
 pub struct UiSyncState {
@@ -229,6 +252,7 @@ impl AppState {
             .as_ref()
             .and_then(|d| d.lock().ok()?.orchestration_event_count().ok())
             .unwrap_or(0);
+        let keybindings = Arc::new(keybindings::KeybindingsRuntime::new(config.keybindings_path.clone()));
         let http_client = Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .build()
@@ -254,7 +278,34 @@ impl AppState {
             editor_debug: crate::rpc::editor_debug::EditorDebugRuntime::new(),
             dev_servers: Arc::new(Mutex::new(std::collections::HashMap::new())),
             ui_sync_state: Arc::new(Mutex::new(UiSyncState::default())),
+            keybindings,
+            gitlab_auth: Arc::new(gitlab_auth::GitLabAuthRuntime::default()),
+            library_locks: Arc::new(project_agent_library::LibraryLocks::default()),
         }
+    }
+
+    /// Backfills shipped keybindings into the user's file and publishes `configUpdated`
+    /// whenever the file changes outside the server (another editor, a synced copy).
+    pub fn start_keybindings_runtime(&self) {
+        if let Err(error) = self.keybindings.sync_defaults_on_startup() {
+            tracing::warn!(error = %error.message(), "keybindings startup sync failed");
+        }
+        let state = self.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                interval.tick().await;
+                let runtime = state.keybindings.clone();
+                let changed = tokio::task::spawn_blocking(move || runtime.poll_external_change())
+                    .await
+                    .ok()
+                    .flatten();
+                if let Some(snapshot) = changed {
+                    crate::rpc::server_and_provider::publish_keybindings_changed(&state, &snapshot);
+                }
+            }
+        });
     }
 }
 

@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub mod repo;
+pub mod repo_features;
+pub mod repo_project_agent;
 
 pub const CANONICAL_SCHEMA_SQL: &str = include_str!("schema.sql");
 
@@ -622,9 +624,10 @@ mod tests {
         store
             .append_ledger_event("node.done", "coder", Some("f-1"), Some("n-1"), "{}")
             .expect("ledger 2");
-        let (intact, count) = store.verify_ledger().expect("verify");
+        let (intact, count, broken_at) = store.verify_ledger().expect("verify");
         assert!(intact);
         assert_eq!(count, 2);
+        assert_eq!(broken_at, None);
 
         // Auth pairing link + session
         store

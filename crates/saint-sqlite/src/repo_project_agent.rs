@@ -1,0 +1,2234 @@
+//! SQLite repository for Project Agent / Group Coordinator state:
+//! configs, linked projects, goals, tasks (+ dependencies), evidence,
+//! documents (+ revisions/heads), activity log, thread index, digests,
+//! managed workers, hub work items, and idempotency receipts.
+
+#![allow(clippy::too_many_arguments)]
+
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+
+use base64::Engine as _;
+use rusqlite::{OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use crate::repo::{now_iso, sha256_hex};
+use crate::{SqliteStore, SqliteStoreError};
+
+pub fn default_project_agent_limits_json() -> Value {
+    json!({
+        "maxConcurrentWorkers": 8,
+        "maxNewWorkersPerTurn": 8,
+        "maxWorkerCreationsPerGoal": 40,
+        "maxAutomaticContinuationsPerGoal": 20,
+        "maxRepairRoundsPerTask": 2,
+    })
+}
+
+fn encode_cursor<T: Serialize>(value: &T) -> Option<String> {
+    let raw = serde_json::to_vec(value).ok()?;
+    Some(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw))
+}
+
+fn decode_cursor<T: for<'de> Deserialize<'de>>(cursor: &str) -> Option<T> {
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(cursor)
+        .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(cursor))
+        .ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TaskCursor {
+    created_at: String,
+    id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ActivityCursor {
+    sequence: Option<i64>,
+    created_at: Option<String>,
+    id: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ProjectAgentConfigFullParams {
+    pub project_id: String,
+    pub coordinator_thread_id: String,
+    pub coordinator_name: String,
+    pub coordinator_model_selection_json: String,
+    pub coordinator_provider_options_json: Option<String>,
+    pub worker_routing_json: Option<String>,
+    pub limits_json: String,
+    pub capture_enabled: bool,
+    pub enabled: bool,
+    pub automation_id: Option<String>,
+    pub goal: Option<String>,
+    pub icon: Option<String>,
+    pub coordinator_icon: Option<String>,
+    pub coordinator_color: Option<String>,
+    pub auto_memory_enabled: bool,
+    pub library_path: Option<String>,
+    pub library_remote_url: Option<String>,
+    pub library_push_on_change: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ProjectAgentConfigRow {
+    pub project_id: String,
+    pub coordinator_thread_id: String,
+    pub coordinator_name: String,
+    pub coordinator_model_selection: Value,
+    pub coordinator_provider_options: Option<Value>,
+    pub worker_routing: Option<Value>,
+    pub limits: Value,
+    pub capture_enabled: bool,
+    pub enabled: bool,
+    pub automation_id: Option<String>,
+    pub revision: i64,
+    pub created_at: String,
+    pub updated_at: String,
+    pub disabled_at: Option<String>,
+    pub goal: Option<String>,
+    pub icon: Option<String>,
+    pub coordinator_icon: Option<String>,
+    pub coordinator_color: Option<String>,
+    pub auto_memory_enabled: bool,
+    pub library_path: Option<String>,
+    pub library_remote_url: Option<String>,
+    pub library_push_on_change: bool,
+    pub paused_at: Option<String>,
+    pub archived_at: Option<String>,
+    pub paused_automation_ids: Option<Vec<String>>,
+    pub linked_project_ids: Vec<String>,
+}
+
+impl ProjectAgentConfigRow {
+    pub fn coordinator_status(&self) -> &'static str {
+        if !self.enabled || self.archived_at.is_some() {
+            "stopped"
+        } else if self.paused_at.is_some() {
+            "paused"
+        } else {
+            "idle"
+        }
+    }
+
+    pub fn to_contract_json(&self) -> Value {
+        let mut obj = serde_json::Map::new();
+        obj.insert("projectId".into(), json!(self.project_id));
+        obj.insert(
+            "coordinatorThreadId".into(),
+            json!(self.coordinator_thread_id),
+        );
+        obj.insert("coordinatorName".into(), json!(self.coordinator_name));
+        obj.insert(
+            "coordinatorModelSelection".into(),
+            self.coordinator_model_selection.clone(),
+        );
+        if let Some(opts) = &self.coordinator_provider_options {
+            if opts.is_object() {
+                obj.insert("coordinatorProviderOptions".into(), opts.clone());
+            }
+        }
+        if let Some(wr) = &self.worker_routing {
+            if wr.is_object() {
+                obj.insert("workerRouting".into(), wr.clone());
+            }
+        }
+        obj.insert("limits".into(), self.limits.clone());
+        obj.insert("captureEnabled".into(), json!(self.capture_enabled));
+        obj.insert("enabled".into(), json!(self.enabled));
+        obj.insert("automationId".into(), json!(self.automation_id));
+        obj.insert("revision".into(), json!(self.revision.max(0)));
+        obj.insert("createdAt".into(), json!(self.created_at));
+        obj.insert("updatedAt".into(), json!(self.updated_at));
+        obj.insert("disabledAt".into(), json!(self.disabled_at));
+        if let Some(goal) = &self.goal {
+            obj.insert("goal".into(), json!(goal));
+        }
+        if let Some(icon) = self.icon.as_deref().filter(|s| !s.trim().is_empty()) {
+            obj.insert("icon".into(), json!(icon));
+        }
+        if let Some(icon) = self
+            .coordinator_icon
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            obj.insert("coordinatorIcon".into(), json!(icon));
+        }
+        if let Some(color) = self
+            .coordinator_color
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            obj.insert("coordinatorColor".into(), json!(color));
+        }
+        obj.insert("autoMemoryEnabled".into(), json!(self.auto_memory_enabled));
+        obj.insert("linkedProjectIds".into(), json!(self.linked_project_ids));
+        if let Some(lp) = self
+            .library_path
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            obj.insert("libraryPath".into(), json!(lp));
+        }
+        if let Some(url) = self
+            .library_remote_url
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            obj.insert("libraryRemoteUrl".into(), json!(url));
+        }
+        obj.insert(
+            "libraryPushOnChange".into(),
+            json!(self.library_push_on_change),
+        );
+        obj.insert("pausedAt".into(), json!(self.paused_at));
+        obj.insert("archivedAt".into(), json!(self.archived_at));
+        if let Some(paused) = &self.paused_automation_ids {
+            obj.insert("pausedAutomationIds".into(), json!(paused));
+        }
+        Value::Object(obj)
+    }
+}
+
+const CONFIG_SELECT: &str = "SELECT
+    project_id, coordinator_thread_id, coordinator_name, coordinator_model_selection_json,
+    coordinator_provider_options_json, worker_routing_json, limits_json, capture_enabled,
+    enabled, automation_id, revision, created_at, updated_at, disabled_at,
+    goal, icon, auto_memory_enabled, library_path, library_remote_url, library_push_on_change,
+    coordinator_icon, coordinator_color, paused_at, archived_at, paused_automation_ids
+ FROM project_agent_configs";
+
+fn normalize_limits(raw: &str) -> Value {
+    let parsed = serde_json::from_str::<Value>(raw).unwrap_or_else(|_| json!({}));
+    let defaults = default_project_agent_limits_json();
+    let pick = |key: &str| {
+        parsed
+            .get(key)
+            .and_then(Value::as_i64)
+            .filter(|v| *v >= 1)
+            .unwrap_or_else(|| defaults[key].as_i64().unwrap_or(1))
+    };
+    json!({
+        "maxConcurrentWorkers": pick("maxConcurrentWorkers"),
+        "maxNewWorkersPerTurn": pick("maxNewWorkersPerTurn"),
+        "maxWorkerCreationsPerGoal": pick("maxWorkerCreationsPerGoal"),
+        "maxAutomaticContinuationsPerGoal": pick("maxAutomaticContinuationsPerGoal"),
+        "maxRepairRoundsPerTask": pick("maxRepairRoundsPerTask"),
+    })
+}
+
+fn decode_config_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ProjectAgentConfigRow> {
+    let model_raw: String = r.get(3)?;
+    let opts_raw: Option<String> = r.get(4)?;
+    let routing_raw: Option<String> = r.get(5)?;
+    let limits_raw: String = r.get(6)?;
+    let paused_auto_raw: Option<String> = r.get(24)?;
+    Ok(ProjectAgentConfigRow {
+        project_id: r.get(0)?,
+        coordinator_thread_id: r.get(1)?,
+        coordinator_name: r.get(2)?,
+        coordinator_model_selection: serde_json::from_str(&model_raw)
+            .unwrap_or_else(|_| json!({ "provider": "codex", "model": "gpt-5.4" })),
+        coordinator_provider_options: opts_raw
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<Value>(s).ok()),
+        worker_routing: routing_raw
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<Value>(s).ok()),
+        limits: normalize_limits(&limits_raw),
+        capture_enabled: r.get::<_, i64>(7)? != 0,
+        enabled: r.get::<_, i64>(8)? != 0,
+        automation_id: r.get(9)?,
+        revision: r.get(10)?,
+        created_at: r.get(11)?,
+        updated_at: r.get(12)?,
+        disabled_at: r.get(13)?,
+        goal: r.get(14)?,
+        icon: r.get(15)?,
+        auto_memory_enabled: r.get::<_, i64>(16)? != 0,
+        library_path: r.get(17)?,
+        library_remote_url: r.get(18)?,
+        library_push_on_change: r.get::<_, i64>(19)? != 0,
+        coordinator_icon: r.get(20)?,
+        coordinator_color: r.get(21)?,
+        paused_at: r.get(22)?,
+        archived_at: r.get(23)?,
+        paused_automation_ids: paused_auto_raw
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok()),
+        linked_project_ids: Vec::new(),
+    })
+}
+
+fn decode_goal_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
+    let limits_raw: String = r.get(6)?;
+    Ok(json!({
+        "id": r.get::<_, String>(0)?,
+        "projectId": r.get::<_, String>(1)?,
+        "objective": r.get::<_, String>(2)?,
+        "authorizationSource": r.get::<_, String>(3)?,
+        "scopeVersion": r.get::<_, i64>(4)?.max(1),
+        "acceptanceCriteria": r.get::<_, Option<String>>(5)?,
+        "limits": normalize_limits(&limits_raw),
+        "status": r.get::<_, String>(7)?,
+        "continuationCount": r.get::<_, i64>(8)?.max(0),
+        "workerCreationCount": r.get::<_, i64>(9)?.max(0),
+        "authorizedAt": r.get::<_, String>(10)?,
+        "revision": r.get::<_, i64>(11)?.max(0),
+        "createdAt": r.get::<_, String>(12)?,
+        "updatedAt": r.get::<_, String>(13)?,
+    }))
+}
+
+impl SqliteStore {
+    // -----------------------------------------------------------------------
+    // Receipts (idempotency)
+    // -----------------------------------------------------------------------
+
+    pub fn get_project_agent_receipt(
+        &self,
+        request_id: &str,
+    ) -> Result<Option<(String, Value)>, SqliteStoreError> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT operation, result_json FROM project_agent_receipts WHERE request_id = ?1",
+                params![request_id],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
+            .optional()?;
+        Ok(row.map(|(op, raw)| {
+            (
+                op,
+                serde_json::from_str::<Value>(&raw).unwrap_or(Value::Null),
+            )
+        }))
+    }
+
+    pub fn put_project_agent_receipt(
+        &self,
+        request_id: &str,
+        project_id: &str,
+        operation: &str,
+        result: &Value,
+    ) -> Result<(), SqliteStoreError> {
+        let now = now_iso();
+        let raw = serde_json::to_string(result).unwrap_or_else(|_| "null".to_string());
+        self.conn.execute(
+            "INSERT INTO project_agent_receipts (request_id, project_id, operation, result_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(request_id) DO NOTHING",
+            params![request_id, project_id, operation, raw, now],
+        )?;
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // Linked projects
+    // -----------------------------------------------------------------------
+
+    pub fn list_project_agent_linked_projects(
+        &self,
+        project_id: &str,
+    ) -> Result<Vec<String>, SqliteStoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT linked_project_id FROM project_agent_linked_projects
+             WHERE project_id = ?1 ORDER BY created_at ASC, linked_project_id ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![project_id], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn link_project_agent_project(
+        &self,
+        project_id: &str,
+        linked_project_id: &str,
+    ) -> Result<(), SqliteStoreError> {
+        let now = now_iso();
+        self.conn.execute(
+            "INSERT OR IGNORE INTO project_agent_linked_projects (project_id, linked_project_id, created_at)
+             VALUES (?1, ?2, ?3)",
+            params![project_id, linked_project_id, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn unlink_project_agent_project(
+        &self,
+        project_id: &str,
+        linked_project_id: &str,
+    ) -> Result<bool, SqliteStoreError> {
+        let changed = self.conn.execute(
+            "DELETE FROM project_agent_linked_projects WHERE project_id = ?1 AND linked_project_id = ?2",
+            params![project_id, linked_project_id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    // -----------------------------------------------------------------------
+    // Configs & lifecycle
+    // -----------------------------------------------------------------------
+
+    pub fn get_project_agent_config_row(
+        &self,
+        project_id: &str,
+    ) -> Result<Option<ProjectAgentConfigRow>, SqliteStoreError> {
+        let sql = format!("{CONFIG_SELECT} WHERE project_id = ?1");
+        let Some(mut row) = self
+            .conn
+            .query_row(&sql, params![project_id], decode_config_row)
+            .optional()?
+        else {
+            return Ok(None);
+        };
+        row.linked_project_ids = self.list_project_agent_linked_projects(project_id)?;
+        Ok(Some(row))
+    }
+
+    pub fn upsert_project_agent_config_full(
+        &self,
+        p: &ProjectAgentConfigFullParams,
+        expected_revision: Option<i64>,
+    ) -> Result<Result<ProjectAgentConfigRow, String>, SqliteStoreError> {
+        let existing = self.get_project_agent_config_row(&p.project_id)?;
+        if let Some(exp) = expected_revision {
+            let current_rev = existing.as_ref().map(|c| c.revision).unwrap_or(0);
+            if current_rev != exp {
+                return Ok(Err(format!(
+                    "Project agent revision mismatch: expected {exp}, current is {current_rev}."
+                )));
+            }
+        }
+        let now = now_iso();
+        let next_rev = existing.as_ref().map(|c| c.revision + 1).unwrap_or(1);
+        let coordinator_thread_id = existing
+            .as_ref()
+            .map(|c| c.coordinator_thread_id.as_str())
+            .unwrap_or(&p.coordinator_thread_id);
+        self.conn.execute(
+            "INSERT INTO project_agent_configs (
+               project_id, coordinator_thread_id, coordinator_name, coordinator_model_selection_json,
+               coordinator_provider_options_json, worker_routing_json, limits_json,
+               capture_enabled, enabled, automation_id, revision, created_at, updated_at, disabled_at,
+               goal, icon, auto_memory_enabled, library_path, library_remote_url, library_push_on_change,
+               coordinator_icon, coordinator_color, paused_at, archived_at, paused_automation_ids
+             ) VALUES (
+               ?1, ?2, ?3, ?4,
+               ?5, ?6, ?7,
+               ?8, ?9, ?10, ?11, ?12, ?12, NULL,
+               ?13, ?14, ?15, ?16, ?17, ?18,
+               ?19, ?20, NULL, NULL, NULL
+             )
+             ON CONFLICT(project_id) DO UPDATE SET
+               coordinator_name = excluded.coordinator_name,
+               coordinator_model_selection_json = excluded.coordinator_model_selection_json,
+               coordinator_provider_options_json = excluded.coordinator_provider_options_json,
+               worker_routing_json = excluded.worker_routing_json,
+               limits_json = excluded.limits_json,
+               capture_enabled = excluded.capture_enabled,
+               enabled = excluded.enabled,
+               automation_id = COALESCE(excluded.automation_id, project_agent_configs.automation_id),
+               revision = excluded.revision,
+               updated_at = excluded.updated_at,
+               goal = excluded.goal,
+               icon = excluded.icon,
+               auto_memory_enabled = excluded.auto_memory_enabled,
+               library_path = excluded.library_path,
+               library_remote_url = excluded.library_remote_url,
+               library_push_on_change = excluded.library_push_on_change,
+               coordinator_icon = excluded.coordinator_icon,
+               coordinator_color = excluded.coordinator_color",
+            params![
+                p.project_id,
+                coordinator_thread_id,
+                p.coordinator_name,
+                p.coordinator_model_selection_json,
+                p.coordinator_provider_options_json,
+                p.worker_routing_json,
+                p.limits_json,
+                i64::from(p.capture_enabled),
+                i64::from(p.enabled),
+                p.automation_id,
+                next_rev,
+                now,
+                p.goal,
+                p.icon,
+                i64::from(p.auto_memory_enabled),
+                p.library_path,
+                p.library_remote_url,
+                i64::from(p.library_push_on_change),
+                p.coordinator_icon,
+                p.coordinator_color,
+            ],
+        )?;
+        let row = self
+            .get_project_agent_config_row(&p.project_id)?
+            .ok_or_else(|| SqliteStoreError::Sqlite(rusqlite::Error::QueryReturnedNoRows))?;
+        Ok(Ok(row))
+    }
+
+    pub fn set_project_agent_paused(
+        &self,
+        project_id: &str,
+        paused: bool,
+    ) -> Result<Option<ProjectAgentConfigRow>, SqliteStoreError> {
+        let Some(current) = self.get_project_agent_config_row(project_id)? else {
+            return Ok(None);
+        };
+        let now = now_iso();
+        let next_rev = current.revision + 1;
+        let paused_at: Option<&str> = if paused { Some(now.as_str()) } else { None };
+        let paused_ids_json: Option<String> = if paused {
+            let mut stmt = self.conn.prepare(
+                "SELECT automation_id FROM automation_definitions
+                 WHERE project_id = ?1 AND enabled = 1 AND archived_at IS NULL",
+            )?;
+            let ids = stmt
+                .query_map(params![project_id], |r| r.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            for id in &ids {
+                self.conn.execute(
+                    "UPDATE automation_definitions SET enabled = 0, updated_at = ?1 WHERE automation_id = ?2",
+                    params![now, id],
+                )?;
+            }
+            Some(serde_json::to_string(&ids).unwrap_or_else(|_| "[]".to_string()))
+        } else {
+            if let Some(ids) = &current.paused_automation_ids {
+                for id in ids {
+                    self.conn.execute(
+                        "UPDATE automation_definitions SET enabled = 1, updated_at = ?1
+                         WHERE automation_id = ?2 AND archived_at IS NULL",
+                        params![now, id],
+                    )?;
+                }
+            }
+            None
+        };
+        self.conn.execute(
+            "UPDATE project_agent_configs
+             SET paused_at = ?1, paused_automation_ids = ?2, revision = ?3, updated_at = ?4
+             WHERE project_id = ?5",
+            params![paused_at, paused_ids_json, next_rev, now, project_id],
+        )?;
+        self.get_project_agent_config_row(project_id)
+    }
+
+    pub fn set_project_agent_archived(
+        &self,
+        project_id: &str,
+        archived: bool,
+    ) -> Result<Option<ProjectAgentConfigRow>, SqliteStoreError> {
+        let Some(current) = self.get_project_agent_config_row(project_id)? else {
+            return Ok(None);
+        };
+        let now = now_iso();
+        let next_rev = current.revision + 1;
+        let archived_at: Option<&str> = if archived { Some(now.as_str()) } else { None };
+        let enabled = !archived;
+        let disabled_at: Option<&str> = if archived { Some(now.as_str()) } else { None };
+        self.conn.execute(
+            "UPDATE project_agent_configs
+             SET archived_at = ?1, enabled = ?2, disabled_at = ?3, revision = ?4, updated_at = ?5
+             WHERE project_id = ?6",
+            params![
+                archived_at,
+                i64::from(enabled),
+                disabled_at,
+                next_rev,
+                now,
+                project_id,
+            ],
+        )?;
+        self.get_project_agent_config_row(project_id)
+    }
+
+    pub fn replace_project_agent_coordinator_thread(
+        &self,
+        project_id: &str,
+        new_thread_id: &str,
+    ) -> Result<Option<ProjectAgentConfigRow>, SqliteStoreError> {
+        let Some(current) = self.get_project_agent_config_row(project_id)? else {
+            return Ok(None);
+        };
+        let now = now_iso();
+        let next_rev = current.revision + 1;
+        self.conn.execute(
+            "UPDATE project_agent_configs
+             SET coordinator_thread_id = ?1, revision = ?2, updated_at = ?3
+             WHERE project_id = ?4",
+            params![new_thread_id, next_rev, now, project_id],
+        )?;
+        self.get_project_agent_config_row(project_id)
+    }
+
+    pub fn purge_project_agent_rows(&self, project_id: &str) -> Result<(), SqliteStoreError> {
+        const TABLES: &[&str] = &[
+            "project_agent_task_attempts",
+            "project_agent_task_dependencies",
+            "project_agent_evidence",
+            "project_agent_tasks",
+            "project_agent_goals",
+            "project_agent_documents",
+            "project_agent_document_heads",
+            "project_agent_activity",
+            "project_agent_digests",
+            "project_agent_event_inbox",
+            "project_agent_managed_workers",
+            "project_agent_work_items",
+            "project_agent_work_requests",
+            "project_agent_cursors",
+            "project_agent_thread_index",
+            "project_agent_linked_projects",
+            "project_agent_receipts",
+            "project_agent_configs",
+        ];
+        for table in TABLES {
+            let sql = format!("DELETE FROM {table} WHERE project_id = ?1");
+            self.conn.execute(&sql, params![project_id])?;
+        }
+        Ok(())
+    }
+
+    pub fn list_project_agent_summaries_full(&self) -> Result<Vec<Value>, SqliteStoreError> {
+        let sql = format!("{CONFIG_SELECT} ORDER BY created_at DESC");
+        let mut stmt = self.conn.prepare(&sql)?;
+        let configs = stmt
+            .query_map([], decode_config_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut out = Vec::with_capacity(configs.len());
+        for mut cfg in configs {
+            cfg.linked_project_ids = self.list_project_agent_linked_projects(&cfg.project_id)?;
+            let mut member_threads = BTreeSet::new();
+            member_threads.insert(cfg.coordinator_thread_id.clone());
+            for entry in self.list_project_agent_thread_index(&cfg.project_id)? {
+                if let Some(tid) = entry["threadId"].as_str() {
+                    if !entry["excluded"].as_bool().unwrap_or(false) {
+                        member_threads.insert(tid.to_string());
+                    }
+                }
+            }
+            {
+                let mut t_stmt = self.conn.prepare(
+                    "SELECT assigned_thread_id FROM project_agent_tasks
+                     WHERE project_id = ?1 AND assigned_thread_id IS NOT NULL",
+                )?;
+                let assigned = t_stmt
+                    .query_map(params![cfg.project_id], |r| r.get::<_, String>(0))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                for tid in assigned {
+                    member_threads.insert(tid);
+                }
+            }
+            let mut needs_you_stmt = self.conn.prepare(
+                "SELECT thread_id FROM project_agent_managed_workers
+                 WHERE project_id = ?1 AND needs_you != 0",
+            )?;
+            let needs_you: Vec<String> = needs_you_stmt
+                .query_map(params![cfg.project_id], |r| r.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+
+            let has_open_goal: bool = self
+                .conn
+                .query_row(
+                    "SELECT 1 FROM project_agent_goals
+                     WHERE project_id = ?1 AND status IN ('active', 'paused') LIMIT 1",
+                    params![cfg.project_id],
+                    |_| Ok(true),
+                )
+                .optional()?
+                .unwrap_or(false);
+            let instructions_configured: bool = self
+                .conn
+                .query_row(
+                    "SELECT revision FROM project_agent_document_heads
+                     WHERE project_id = ?1 AND logical_path = 'instructions.md'",
+                    params![cfg.project_id],
+                    |r| r.get::<_, i64>(0),
+                )
+                .optional()?
+                .is_some_and(|rev| rev > 1);
+
+            out.push(json!({
+                "projectId": cfg.project_id,
+                "configured": true,
+                "coordinatorName": cfg.coordinator_name,
+                "coordinatorThreadId": cfg.coordinator_thread_id,
+                "coordinatorIcon": cfg.coordinator_icon,
+                "coordinatorColor": cfg.coordinator_color,
+                "coordinatorStatus": cfg.coordinator_status(),
+                "pausedAt": cfg.paused_at,
+                "archivedAt": cfg.archived_at,
+                "revision": cfg.revision.max(0),
+                "memberThreadIds": member_threads.into_iter().collect::<Vec<_>>(),
+                "needsYouThreadIds": needs_you,
+                "linkedProjectIds": cfg.linked_project_ids,
+                "hasGoal": has_open_goal,
+                "instructionsConfigured": instructions_configured,
+            }));
+        }
+        Ok(out)
+    }
+
+    // -----------------------------------------------------------------------
+    // Goals
+    // -----------------------------------------------------------------------
+
+    pub fn get_active_project_agent_goal(
+        &self,
+        project_id: &str,
+    ) -> Result<Option<Value>, SqliteStoreError> {
+        self.conn
+            .query_row(
+                "SELECT goal_id, project_id, objective, authorization_source, scope_version,
+                        acceptance_criteria, limits_json, status, continuation_count,
+                        worker_creation_count, authorized_at, revision, created_at, updated_at
+                 FROM project_agent_goals
+                 WHERE project_id = ?1 AND status IN ('active', 'paused')
+                 ORDER BY updated_at DESC, goal_id DESC LIMIT 1",
+                params![project_id],
+                decode_goal_row,
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn get_project_agent_goal(
+        &self,
+        project_id: &str,
+        goal_id: &str,
+    ) -> Result<Option<Value>, SqliteStoreError> {
+        self.conn
+            .query_row(
+                "SELECT goal_id, project_id, objective, authorization_source, scope_version,
+                        acceptance_criteria, limits_json, status, continuation_count,
+                        worker_creation_count, authorized_at, revision, created_at, updated_at
+                 FROM project_agent_goals
+                 WHERE project_id = ?1 AND goal_id = ?2",
+                params![project_id, goal_id],
+                decode_goal_row,
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn create_project_agent_goal(
+        &self,
+        project_id: &str,
+        objective: &str,
+        acceptance_criteria: Option<&str>,
+        limits_json: &str,
+    ) -> Result<Result<Value, String>, SqliteStoreError> {
+        if self.get_active_project_agent_goal(project_id)?.is_some() {
+            return Ok(Err(
+                "Project already has an active or paused goal. Stop it before starting a new one."
+                    .to_string(),
+            ));
+        }
+        let goal_id = format!("goal-{}", Uuid::new_v4());
+        let now = now_iso();
+        self.conn.execute(
+            "INSERT INTO project_agent_goals (
+               goal_id, project_id, objective, authorization_source, scope_version,
+               acceptance_criteria, limits_json, status, continuation_count,
+               worker_creation_count, authorized_at, revision, created_at, updated_at
+             ) VALUES (
+               ?1, ?2, ?3, 'user', 1,
+               ?4, ?5, 'active', 0,
+               0, ?6, 1, ?6, ?6
+             )",
+            params![goal_id, project_id, objective, acceptance_criteria, limits_json, now],
+        )?;
+        let goal = self
+            .get_project_agent_goal(project_id, &goal_id)?
+            .ok_or_else(|| SqliteStoreError::Sqlite(rusqlite::Error::QueryReturnedNoRows))?;
+        Ok(Ok(goal))
+    }
+
+    pub fn update_project_agent_goal(
+        &self,
+        project_id: &str,
+        goal_id: &str,
+        expected_revision: i64,
+        objective: Option<&str>,
+        acceptance_criteria: Option<Option<&str>>,
+        scope_version: Option<i64>,
+        status: Option<&str>,
+    ) -> Result<Result<Value, String>, SqliteStoreError> {
+        let Some(current) = self.get_project_agent_goal(project_id, goal_id)? else {
+            return Ok(Err("Project goal was not found.".to_string()));
+        };
+        let current_rev = current["revision"].as_i64().unwrap_or(0);
+        if current_rev != expected_revision {
+            return Ok(Err(format!(
+                "Project goal revision mismatch: expected {expected_revision}, current is {current_rev}."
+            )));
+        }
+        let now = now_iso();
+        let next_rev = current_rev + 1;
+        let next_objective = objective.unwrap_or_else(|| current["objective"].as_str().unwrap_or_default());
+        let next_ac = match acceptance_criteria {
+            Some(v) => v.map(ToString::to_string),
+            None => current["acceptanceCriteria"].as_str().map(ToString::to_string),
+        };
+        let next_scope = scope_version
+            .unwrap_or_else(|| current["scopeVersion"].as_i64().unwrap_or(1))
+            .max(1);
+        let next_status = status.unwrap_or_else(|| current["status"].as_str().unwrap_or("active"));
+        self.conn.execute(
+            "UPDATE project_agent_goals
+             SET objective = ?1, acceptance_criteria = ?2, scope_version = ?3,
+                 status = ?4, revision = ?5, updated_at = ?6
+             WHERE project_id = ?7 AND goal_id = ?8 AND revision = ?9",
+            params![
+                next_objective,
+                next_ac,
+                next_scope,
+                next_status,
+                next_rev,
+                now,
+                project_id,
+                goal_id,
+                expected_revision,
+            ],
+        )?;
+        let updated = self
+            .get_project_agent_goal(project_id, goal_id)?
+            .ok_or_else(|| SqliteStoreError::Sqlite(rusqlite::Error::QueryReturnedNoRows))?;
+        Ok(Ok(updated))
+    }
+
+    // -----------------------------------------------------------------------
+    // Tasks (+ dependencies & cycle guard)
+    // -----------------------------------------------------------------------
+
+    fn load_task_dependencies(&self, task_id: &str) -> Result<Vec<String>, SqliteStoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT depends_on_task_id FROM project_agent_task_dependencies
+             WHERE task_id = ?1 ORDER BY depends_on_task_id ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![task_id], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    fn has_dependency_cycle(
+        &self,
+        project_id: &str,
+        task_id: &str,
+        proposed_deps: &[String],
+    ) -> Result<bool, SqliteStoreError> {
+        if proposed_deps.iter().any(|d| d == task_id) {
+            return Ok(true);
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT task_id, depends_on_task_id FROM project_agent_task_dependencies WHERE project_id = ?1",
+        )?;
+        let mut graph: HashMap<String, Vec<String>> = HashMap::new();
+        let rows = stmt.query_map(params![project_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (from, to) = row?;
+            if from != task_id {
+                graph.entry(from).or_default().push(to);
+            }
+        }
+        graph.insert(task_id.to_string(), proposed_deps.to_vec());
+
+        // Check whether `task_id` is reachable from any of its proposed dependencies.
+        let mut visited: HashSet<String> = HashSet::new();
+        let mut queue: VecDeque<String> = proposed_deps.iter().cloned().collect();
+        while let Some(node) = queue.pop_front() {
+            if node == task_id {
+                return Ok(true);
+            }
+            if !visited.insert(node.clone()) {
+                continue;
+            }
+            if let Some(nexts) = graph.get(&node) {
+                for n in nexts {
+                    queue.push_back(n.clone());
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    pub fn get_project_agent_task(
+        &self,
+        project_id: &str,
+        task_id: &str,
+    ) -> Result<Option<Value>, SqliteStoreError> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT task_id, project_id, goal_id, title, description, acceptance_criteria,
+                        status, assigned_thread_id, repair_count, archived_at, revision,
+                        created_at, updated_at
+                 FROM project_agent_tasks
+                 WHERE project_id = ?1 AND task_id = ?2",
+                params![project_id, task_id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                        r.get::<_, Option<String>>(5)?,
+                        r.get::<_, String>(6)?,
+                        r.get::<_, Option<String>>(7)?,
+                        r.get::<_, i64>(8)?,
+                        r.get::<_, Option<String>>(9)?,
+                        r.get::<_, i64>(10)?,
+                        r.get::<_, String>(11)?,
+                        r.get::<_, String>(12)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((
+            id,
+            pid,
+            gid,
+            title,
+            description,
+            acceptance_criteria,
+            status,
+            assigned_thread_id,
+            repair_count,
+            archived_at,
+            revision,
+            created_at,
+            updated_at,
+        )) = row
+        else {
+            return Ok(None);
+        };
+        let deps = self.load_task_dependencies(&id)?;
+        Ok(Some(json!({
+            "id": id,
+            "projectId": pid,
+            "goalId": gid,
+            "title": title,
+            "description": description,
+            "acceptanceCriteria": acceptance_criteria,
+            "status": status,
+            "dependsOnTaskIds": deps,
+            "assignedThreadId": assigned_thread_id,
+            "repairCount": repair_count.max(0),
+            "archivedAt": archived_at,
+            "revision": revision.max(0),
+            "createdAt": created_at,
+            "updatedAt": updated_at,
+        })))
+    }
+
+    pub fn list_project_agent_tasks(
+        &self,
+        project_id: &str,
+        goal_id: Option<&str>,
+        cursor: Option<&str>,
+        limit: usize,
+        include_archived: bool,
+    ) -> Result<(Vec<Value>, Option<String>), SqliteStoreError> {
+        let clamped_limit = limit.clamp(1, 100);
+        let parsed_cursor = cursor.and_then(decode_cursor::<TaskCursor>);
+        let cursor_created_at = parsed_cursor.as_ref().map(|c| c.created_at.clone());
+        let cursor_id = parsed_cursor.as_ref().map(|c| c.id.clone());
+        let fetch_limit = i64::try_from(clamped_limit + 1).unwrap_or(101);
+
+        let mut stmt = self.conn.prepare(
+            "SELECT task_id, project_id, goal_id, title, description, acceptance_criteria,
+                    status, assigned_thread_id, repair_count, archived_at, revision,
+                    created_at, updated_at
+             FROM project_agent_tasks
+             WHERE project_id = ?1
+               AND (?2 IS NULL OR goal_id = ?2)
+               AND (?3 != 0 OR archived_at IS NULL)
+               AND (
+                 ?4 IS NULL
+                 OR created_at < ?4
+                 OR (created_at = ?4 AND task_id < ?5)
+               )
+             ORDER BY created_at DESC, task_id DESC
+             LIMIT ?6",
+        )?;
+        let rows = stmt
+            .query_map(
+                params![
+                    project_id,
+                    goal_id,
+                    i64::from(include_archived),
+                    cursor_created_at,
+                    cursor_id.unwrap_or_default(),
+                    fetch_limit,
+                ],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                        r.get::<_, Option<String>>(5)?,
+                        r.get::<_, String>(6)?,
+                        r.get::<_, Option<String>>(7)?,
+                        r.get::<_, i64>(8)?,
+                        r.get::<_, Option<String>>(9)?,
+                        r.get::<_, i64>(10)?,
+                        r.get::<_, String>(11)?,
+                        r.get::<_, String>(12)?,
+                    ))
+                },
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let has_more = rows.len() > clamped_limit;
+        let mut tasks = Vec::with_capacity(rows.len().min(clamped_limit));
+        for (
+            id,
+            pid,
+            gid,
+            title,
+            description,
+            acceptance_criteria,
+            status,
+            assigned_thread_id,
+            repair_count,
+            archived_at,
+            revision,
+            created_at,
+            updated_at,
+        ) in rows.into_iter().take(clamped_limit)
+        {
+            let deps = self.load_task_dependencies(&id)?;
+            tasks.push(json!({
+                "id": id,
+                "projectId": pid,
+                "goalId": gid,
+                "title": title,
+                "description": description,
+                "acceptanceCriteria": acceptance_criteria,
+                "status": status,
+                "dependsOnTaskIds": deps,
+                "assignedThreadId": assigned_thread_id,
+                "repairCount": repair_count.max(0),
+                "archivedAt": archived_at,
+                "revision": revision.max(0),
+                "createdAt": created_at,
+                "updatedAt": updated_at,
+            }));
+        }
+        let next_cursor = if has_more {
+            tasks.last().and_then(|t| {
+                encode_cursor(&TaskCursor {
+                    created_at: t["createdAt"].as_str()?.to_string(),
+                    id: t["id"].as_str()?.to_string(),
+                })
+            })
+        } else {
+            None
+        };
+        Ok((tasks, next_cursor))
+    }
+
+    pub fn create_project_agent_task(
+        &self,
+        project_id: &str,
+        goal_id: &str,
+        title: &str,
+        description: Option<&str>,
+        acceptance_criteria: Option<&str>,
+        depends_on_task_ids: &[String],
+    ) -> Result<Result<Value, String>, SqliteStoreError> {
+        if self.get_project_agent_goal(project_id, goal_id)?.is_none() {
+            return Ok(Err("Project goal was not found.".to_string()));
+        }
+        let task_id = format!("task-{}", Uuid::new_v4());
+        for dep in depends_on_task_ids {
+            if self.get_project_agent_task(project_id, dep)?.is_none() {
+                return Ok(Err(format!("Dependency task '{dep}' was not found.")));
+            }
+        }
+        if self.has_dependency_cycle(project_id, &task_id, depends_on_task_ids)? {
+            return Ok(Err("Task dependencies cannot form a cycle.".to_string()));
+        }
+        let now = now_iso();
+        let status = if depends_on_task_ids.is_empty() {
+            "ready"
+        } else {
+            "planned"
+        };
+        self.conn.execute(
+            "INSERT INTO project_agent_tasks (
+               task_id, project_id, goal_id, title, description, acceptance_criteria,
+               status, assigned_thread_id, repair_count, archived_at, revision, created_at, updated_at
+             ) VALUES (
+               ?1, ?2, ?3, ?4, ?5, ?6,
+               ?7, NULL, 0, NULL, 1, ?8, ?8
+             )",
+            params![
+                task_id,
+                project_id,
+                goal_id,
+                title,
+                description,
+                acceptance_criteria,
+                status,
+                now,
+            ],
+        )?;
+        for dep in depends_on_task_ids {
+            self.conn.execute(
+                "INSERT OR IGNORE INTO project_agent_task_dependencies (task_id, depends_on_task_id, project_id)
+                 VALUES (?1, ?2, ?3)",
+                params![task_id, dep, project_id],
+            )?;
+        }
+        let created = self
+            .get_project_agent_task(project_id, &task_id)?
+            .ok_or_else(|| SqliteStoreError::Sqlite(rusqlite::Error::QueryReturnedNoRows))?;
+        Ok(Ok(created))
+    }
+
+    pub fn update_project_agent_task(
+        &self,
+        project_id: &str,
+        task_id: &str,
+        expected_revision: i64,
+        title: Option<&str>,
+        description: Option<Option<&str>>,
+        acceptance_criteria: Option<Option<&str>>,
+        status: Option<&str>,
+        depends_on_task_ids: Option<&[String]>,
+        archived: Option<bool>,
+        accept: Option<bool>,
+    ) -> Result<Result<Value, String>, SqliteStoreError> {
+        let Some(current) = self.get_project_agent_task(project_id, task_id)? else {
+            return Ok(Err("Project task was not found.".to_string()));
+        };
+        let current_rev = current["revision"].as_i64().unwrap_or(0);
+        if current_rev != expected_revision {
+            return Ok(Err(format!(
+                "Project task revision mismatch: expected {expected_revision}, current is {current_rev}."
+            )));
+        }
+        if let Some(deps) = depends_on_task_ids {
+            for dep in deps {
+                if self.get_project_agent_task(project_id, dep)?.is_none() {
+                    return Ok(Err(format!("Dependency task '{dep}' was not found.")));
+                }
+            }
+            if self.has_dependency_cycle(project_id, task_id, deps)? {
+                return Ok(Err("Task dependencies cannot form a cycle.".to_string()));
+            }
+        }
+        let now = now_iso();
+        let next_rev = current_rev + 1;
+        let next_title = title.unwrap_or_else(|| current["title"].as_str().unwrap_or_default());
+        let next_desc = match description {
+            Some(v) => v.map(ToString::to_string),
+            None => current["description"].as_str().map(ToString::to_string),
+        };
+        let next_ac = match acceptance_criteria {
+            Some(v) => v.map(ToString::to_string),
+            None => current["acceptanceCriteria"]
+                .as_str()
+                .map(ToString::to_string),
+        };
+        let next_status = if accept == Some(true) {
+            "done"
+        } else {
+            status.unwrap_or_else(|| current["status"].as_str().unwrap_or("planned"))
+        };
+        let next_archived_at = match archived {
+            Some(true) => Some(now.clone()),
+            Some(false) => None,
+            None => current["archivedAt"].as_str().map(ToString::to_string),
+        };
+        self.conn.execute(
+            "UPDATE project_agent_tasks
+             SET title = ?1, description = ?2, acceptance_criteria = ?3, status = ?4,
+                 archived_at = ?5, revision = ?6, updated_at = ?7
+             WHERE project_id = ?8 AND task_id = ?9 AND revision = ?10",
+            params![
+                next_title,
+                next_desc,
+                next_ac,
+                next_status,
+                next_archived_at,
+                next_rev,
+                now,
+                project_id,
+                task_id,
+                expected_revision,
+            ],
+        )?;
+        if let Some(deps) = depends_on_task_ids {
+            self.conn.execute(
+                "DELETE FROM project_agent_task_dependencies WHERE task_id = ?1",
+                params![task_id],
+            )?;
+            for dep in deps {
+                self.conn.execute(
+                    "INSERT OR IGNORE INTO project_agent_task_dependencies (task_id, depends_on_task_id, project_id)
+                     VALUES (?1, ?2, ?3)",
+                    params![task_id, dep, project_id],
+                )?;
+            }
+        }
+        let updated = self
+            .get_project_agent_task(project_id, task_id)?
+            .ok_or_else(|| SqliteStoreError::Sqlite(rusqlite::Error::QueryReturnedNoRows))?;
+        Ok(Ok(updated))
+    }
+
+    pub fn list_project_agent_blockers(&self, project_id: &str) -> Result<Vec<Value>, SqliteStoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT task_id, title, description FROM project_agent_tasks
+             WHERE project_id = ?1 AND status = 'blocked' AND archived_at IS NULL
+             ORDER BY updated_at DESC LIMIT 25",
+        )?;
+        let rows = stmt
+            .query_map(params![project_id], |r| {
+                let task_id: String = r.get(0)?;
+                let title: String = r.get(1)?;
+                let desc: Option<String> = r.get(2)?;
+                let reason = desc
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Task is blocked.")
+                    .to_string();
+                Ok(json!({
+                    "taskId": task_id,
+                    "title": title,
+                    "reason": reason,
+                }))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    // -----------------------------------------------------------------------
+    // Evidence
+    // -----------------------------------------------------------------------
+
+    pub fn list_project_agent_evidence(
+        &self,
+        project_id: &str,
+        task_id: &str,
+    ) -> Result<Vec<Value>, SqliteStoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT evidence_id, project_id, task_id, attempt_id, kind, classification,
+                    author_kind, author_thread_id, source_thread_id, source_message_id,
+                    source_turn_id, summary, created_at
+             FROM project_agent_evidence
+             WHERE project_id = ?1 AND task_id = ?2
+             ORDER BY created_at DESC, evidence_id DESC",
+        )?;
+        let rows = stmt
+            .query_map(params![project_id, task_id], |r| {
+                Ok(json!({
+                    "id": r.get::<_, String>(0)?,
+                    "projectId": r.get::<_, String>(1)?,
+                    "taskId": r.get::<_, Option<String>>(2)?,
+                    "attemptId": r.get::<_, Option<String>>(3)?,
+                    "kind": r.get::<_, String>(4)?,
+                    "classification": r.get::<_, String>(5)?,
+                    "authorKind": r.get::<_, String>(6)?,
+                    "authorThreadId": r.get::<_, Option<String>>(7)?,
+                    "sourceThreadId": r.get::<_, Option<String>>(8)?,
+                    "sourceMessageId": r.get::<_, Option<String>>(9)?,
+                    "sourceTurnId": r.get::<_, Option<String>>(10)?,
+                    "summary": r.get::<_, String>(11)?,
+                    "createdAt": r.get::<_, String>(12)?,
+                }))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn insert_project_agent_evidence(
+        &self,
+        project_id: &str,
+        task_id: Option<&str>,
+        attempt_id: Option<&str>,
+        kind: &str,
+        classification: &str,
+        author_kind: &str,
+        author_thread_id: Option<&str>,
+        summary: &str,
+    ) -> Result<Value, SqliteStoreError> {
+        let evidence_id = format!("ev-{}", Uuid::new_v4());
+        let now = now_iso();
+        self.conn.execute(
+            "INSERT INTO project_agent_evidence (
+               evidence_id, project_id, task_id, attempt_id, kind, classification,
+               author_kind, author_thread_id, source_thread_id, source_message_id,
+               source_turn_id, summary, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, NULL, NULL, ?9, ?10)",
+            params![
+                evidence_id,
+                project_id,
+                task_id,
+                attempt_id,
+                kind,
+                classification,
+                author_kind,
+                author_thread_id,
+                summary,
+                now,
+            ],
+        )?;
+        Ok(json!({
+            "id": evidence_id,
+            "projectId": project_id,
+            "taskId": task_id,
+            "attemptId": attempt_id,
+            "kind": kind,
+            "classification": classification,
+            "authorKind": author_kind,
+            "authorThreadId": author_thread_id,
+            "sourceThreadId": Value::Null,
+            "sourceMessageId": Value::Null,
+            "sourceTurnId": Value::Null,
+            "summary": summary,
+            "createdAt": now,
+        }))
+    }
+
+    // -----------------------------------------------------------------------
+    // Documents (heads + revisions + history)
+    // -----------------------------------------------------------------------
+
+    pub fn list_project_agent_documents(
+        &self,
+        project_id: &str,
+        prefix: Option<&str>,
+    ) -> Result<Vec<Value>, SqliteStoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT project_id, logical_path, revision, content_hash, disk_hash, conflict_pending, updated_at
+             FROM project_agent_document_heads
+             WHERE project_id = ?1
+             ORDER BY logical_path ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![project_id], |r| {
+                Ok(json!({
+                    "projectId": r.get::<_, String>(0)?,
+                    "logicalPath": r.get::<_, String>(1)?,
+                    "revision": r.get::<_, i64>(2)?.max(1),
+                    "contentHash": r.get::<_, String>(3)?,
+                    "diskHash": r.get::<_, Option<String>>(4)?,
+                    "conflictPending": r.get::<_, i64>(5)? != 0,
+                    "updatedAt": r.get::<_, String>(6)?,
+                }))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        if let Some(p) = prefix.map(str::trim).filter(|s| !s.is_empty()) {
+            Ok(rows
+                .into_iter()
+                .filter(|v| {
+                    v["logicalPath"]
+                        .as_str()
+                        .is_some_and(|lp| lp.starts_with(p))
+                })
+                .collect())
+        } else {
+            Ok(rows)
+        }
+    }
+
+    pub fn get_project_agent_document_head(
+        &self,
+        project_id: &str,
+        logical_path: &str,
+    ) -> Result<Option<Value>, SqliteStoreError> {
+        self.conn
+            .query_row(
+                "SELECT project_id, logical_path, revision, content_hash, disk_hash, conflict_pending, updated_at
+                 FROM project_agent_document_heads
+                 WHERE project_id = ?1 AND logical_path = ?2",
+                params![project_id, logical_path],
+                |r| {
+                    Ok(json!({
+                        "projectId": r.get::<_, String>(0)?,
+                        "logicalPath": r.get::<_, String>(1)?,
+                        "revision": r.get::<_, i64>(2)?.max(1),
+                        "contentHash": r.get::<_, String>(3)?,
+                        "diskHash": r.get::<_, Option<String>>(4)?,
+                        "conflictPending": r.get::<_, i64>(5)? != 0,
+                        "updatedAt": r.get::<_, String>(6)?,
+                    }))
+                },
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn read_project_agent_document(
+        &self,
+        project_id: &str,
+        logical_path: &str,
+        revision: Option<i64>,
+    ) -> Result<Option<Value>, SqliteStoreError> {
+        let Some(head) = self.get_project_agent_document_head(project_id, logical_path)? else {
+            return Ok(None);
+        };
+        let target_rev = revision.unwrap_or_else(|| head["revision"].as_i64().unwrap_or(1));
+        let doc = self
+            .conn
+            .query_row(
+                "SELECT revision_id, project_id, logical_path, revision, content, content_hash,
+                        author_kind, author_thread_id, sources_json, created_at
+                 FROM project_agent_documents
+                 WHERE project_id = ?1 AND logical_path = ?2 AND revision = ?3",
+                params![project_id, logical_path, target_rev],
+                |r| {
+                    let sources_raw: String = r.get(8)?;
+                    Ok(json!({
+                        "id": r.get::<_, String>(0)?,
+                        "projectId": r.get::<_, String>(1)?,
+                        "logicalPath": r.get::<_, String>(2)?,
+                        "revision": r.get::<_, i64>(3)?.max(1),
+                        "content": r.get::<_, String>(4)?,
+                        "contentHash": r.get::<_, String>(5)?,
+                        "authorKind": r.get::<_, String>(6)?,
+                        "authorThreadId": r.get::<_, Option<String>>(7)?,
+                        "sources": serde_json::from_str::<Value>(&sources_raw).unwrap_or_else(|_| json!([])),
+                        "createdAt": r.get::<_, String>(9)?,
+                    }))
+                },
+            )
+            .optional()?;
+        let Some(document) = doc else {
+            return Ok(None);
+        };
+        let mut hist_stmt = self.conn.prepare(
+            "SELECT revision, content_hash, author_kind, created_at
+             FROM project_agent_documents
+             WHERE project_id = ?1 AND logical_path = ?2
+             ORDER BY revision DESC LIMIT 50",
+        )?;
+        let history = hist_stmt
+            .query_map(params![project_id, logical_path], |r| {
+                Ok(json!({
+                    "revision": r.get::<_, i64>(0)?.max(1),
+                    "contentHash": r.get::<_, String>(1)?,
+                    "authorKind": r.get::<_, String>(2)?,
+                    "createdAt": r.get::<_, String>(3)?,
+                }))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Some(json!({
+            "head": head,
+            "document": document,
+            "history": history,
+        })))
+    }
+
+    pub fn write_project_agent_document(
+        &self,
+        project_id: &str,
+        logical_path: &str,
+        expected_revision: Option<i64>,
+        content: &str,
+        author_kind: &str,
+        author_thread_id: Option<&str>,
+        sources: &Value,
+        disk_hash: Option<&str>,
+    ) -> Result<Result<(Value, Value), String>, SqliteStoreError> {
+        let existing_head = self.get_project_agent_document_head(project_id, logical_path)?;
+        let current_rev = existing_head
+            .as_ref()
+            .and_then(|h| h["revision"].as_i64())
+            .unwrap_or(0);
+        if let Some(exp) = expected_revision {
+            if exp != current_rev {
+                return Ok(Err(format!(
+                    "Document '{logical_path}' revision mismatch: expected {exp}, current is {current_rev}."
+                )));
+            }
+        }
+        let next_rev = current_rev + 1;
+        let revision_id = format!("docrev-{}", Uuid::new_v4());
+        let content_hash = sha256_hex(content);
+        let sources_json = if sources.is_array() {
+            serde_json::to_string(sources).unwrap_or_else(|_| "[]".to_string())
+        } else {
+            "[]".to_string()
+        };
+        let now = now_iso();
+        self.conn.execute(
+            "INSERT INTO project_agent_documents (
+               revision_id, project_id, logical_path, revision, content, content_hash,
+               author_kind, author_thread_id, sources_json, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                revision_id,
+                project_id,
+                logical_path,
+                next_rev,
+                content,
+                content_hash,
+                author_kind,
+                author_thread_id,
+                sources_json,
+                now,
+            ],
+        )?;
+        let effective_disk_hash = disk_hash.unwrap_or(&content_hash);
+        self.conn.execute(
+            "INSERT INTO project_agent_document_heads (
+               project_id, logical_path, revision, content_hash, disk_hash, conflict_pending, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6)
+             ON CONFLICT(project_id, logical_path) DO UPDATE SET
+               revision = excluded.revision,
+               content_hash = excluded.content_hash,
+               disk_hash = excluded.disk_hash,
+               conflict_pending = 0,
+               updated_at = excluded.updated_at",
+            params![
+                project_id,
+                logical_path,
+                next_rev,
+                content_hash,
+                effective_disk_hash,
+                now,
+            ],
+        )?;
+        let head = self
+            .get_project_agent_document_head(project_id, logical_path)?
+            .ok_or_else(|| SqliteStoreError::Sqlite(rusqlite::Error::QueryReturnedNoRows))?;
+        let doc = json!({
+            "id": revision_id,
+            "projectId": project_id,
+            "logicalPath": logical_path,
+            "revision": next_rev,
+            "content": content,
+            "contentHash": content_hash,
+            "authorKind": author_kind,
+            "authorThreadId": author_thread_id,
+            "sources": serde_json::from_str::<Value>(&sources_json).unwrap_or_else(|_| json!([])),
+            "createdAt": now,
+        });
+        Ok(Ok((doc, head)))
+    }
+
+    // -----------------------------------------------------------------------
+    // Activity log
+    // -----------------------------------------------------------------------
+
+    pub fn append_project_agent_activity(
+        &self,
+        project_id: &str,
+        kind: &str,
+        actor_kind: &str,
+        actor_thread_id: Option<&str>,
+        goal_id: Option<&str>,
+        task_id: Option<&str>,
+        source: Option<&Value>,
+        summary: &str,
+    ) -> Result<Value, SqliteStoreError> {
+        let next_seq: i64 = self
+            .conn
+            .query_row(
+                "SELECT COALESCE(MAX(sequence), 0) + 1 FROM project_agent_activity WHERE project_id = ?1",
+                params![project_id],
+                |r| r.get(0),
+            )?;
+        let activity_id = format!("pact-{}", Uuid::new_v4());
+        let now = now_iso();
+        let source_json = source.and_then(|v| serde_json::to_string(v).ok());
+        self.conn.execute(
+            "INSERT INTO project_agent_activity (
+               activity_id, project_id, sequence, kind, actor_kind, actor_thread_id,
+               goal_id, task_id, source_json, summary, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                activity_id,
+                project_id,
+                next_seq,
+                kind,
+                actor_kind,
+                actor_thread_id,
+                goal_id,
+                task_id,
+                source_json,
+                summary,
+                now,
+            ],
+        )?;
+        Ok(json!({
+            "id": activity_id,
+            "projectId": project_id,
+            "sequence": next_seq,
+            "kind": kind,
+            "actorKind": actor_kind,
+            "actorThreadId": actor_thread_id,
+            "goalId": goal_id,
+            "taskId": task_id,
+            "source": source.cloned().unwrap_or(Value::Null),
+            "summary": summary,
+            "createdAt": now,
+        }))
+    }
+
+    pub fn list_project_agent_activity(
+        &self,
+        project_id: &str,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<(Vec<Value>, Option<String>), SqliteStoreError> {
+        let clamped_limit = limit.clamp(1, 100);
+        let parsed_cursor = cursor.and_then(decode_cursor::<ActivityCursor>);
+        let cursor_seq = parsed_cursor.as_ref().and_then(|c| c.sequence);
+        let cursor_created = parsed_cursor.as_ref().and_then(|c| c.created_at.clone());
+        let cursor_id = parsed_cursor.as_ref().and_then(|c| c.id.clone());
+        let fetch_limit = i64::try_from(clamped_limit + 1).unwrap_or(101);
+
+        let mut stmt = self.conn.prepare(
+            "SELECT activity_id, project_id, sequence, kind, actor_kind, actor_thread_id,
+                    goal_id, task_id, source_json, summary, created_at
+             FROM project_agent_activity
+             WHERE project_id = ?1
+               AND (
+                 (?2 IS NOT NULL AND sequence < ?2)
+                 OR (
+                   ?2 IS NULL
+                   AND (
+                     ?3 IS NULL
+                     OR created_at < ?3
+                     OR (created_at = ?3 AND activity_id < ?4)
+                   )
+                 )
+               )
+             ORDER BY sequence DESC
+             LIMIT ?5",
+        )?;
+        let rows = stmt
+            .query_map(
+                params![
+                    project_id,
+                    cursor_seq,
+                    cursor_created,
+                    cursor_id.unwrap_or_default(),
+                    fetch_limit,
+                ],
+                |r| {
+                    let src_raw: Option<String> = r.get(8)?;
+                    let src = src_raw
+                        .as_deref()
+                        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                        .unwrap_or(Value::Null);
+                    Ok(json!({
+                        "id": r.get::<_, String>(0)?,
+                        "projectId": r.get::<_, String>(1)?,
+                        "sequence": r.get::<_, i64>(2)?.max(1),
+                        "kind": r.get::<_, String>(3)?,
+                        "actorKind": r.get::<_, String>(4)?,
+                        "actorThreadId": r.get::<_, Option<String>>(5)?,
+                        "goalId": r.get::<_, Option<String>>(6)?,
+                        "taskId": r.get::<_, Option<String>>(7)?,
+                        "source": src,
+                        "summary": r.get::<_, String>(9)?,
+                        "createdAt": r.get::<_, String>(10)?,
+                    }))
+                },
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let has_more = rows.len() > clamped_limit;
+        let items: Vec<Value> = rows.into_iter().take(clamped_limit).collect();
+        let next_cursor = if has_more {
+            items.last().and_then(|a| {
+                encode_cursor(&ActivityCursor {
+                    sequence: a["sequence"].as_i64(),
+                    created_at: a["createdAt"].as_str().map(ToString::to_string),
+                    id: a["id"].as_str().map(ToString::to_string),
+                })
+            })
+        } else {
+            None
+        };
+        Ok((items, next_cursor))
+    }
+
+    // -----------------------------------------------------------------------
+    // Thread index
+    // -----------------------------------------------------------------------
+
+    pub fn list_project_agent_thread_index(
+        &self,
+        project_id: &str,
+    ) -> Result<Vec<Value>, SqliteStoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT project_id, thread_id, excluded, archived, summary_status, last_updated_at, last_summarized_at
+             FROM project_agent_thread_index
+             WHERE project_id = ?1
+             ORDER BY COALESCE(last_updated_at, '') DESC, thread_id ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![project_id], |r| {
+                Ok(json!({
+                    "projectId": r.get::<_, String>(0)?,
+                    "threadId": r.get::<_, String>(1)?,
+                    "excluded": r.get::<_, i64>(2)? != 0,
+                    "archived": r.get::<_, i64>(3)? != 0,
+                    "summaryStatus": r.get::<_, String>(4)?,
+                    "lastUpdatedAt": r.get::<_, Option<String>>(5)?,
+                    "lastSummarizedAt": r.get::<_, Option<String>>(6)?,
+                }))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn upsert_project_agent_thread_index(
+        &self,
+        project_id: &str,
+        thread_id: &str,
+        excluded: bool,
+        archived: bool,
+        summary_status: &str,
+        last_updated_at: Option<&str>,
+        last_summarized_at: Option<&str>,
+    ) -> Result<Value, SqliteStoreError> {
+        self.conn.execute(
+            "INSERT INTO project_agent_thread_index (
+               project_id, thread_id, excluded, archived, summary_status, last_updated_at, last_summarized_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(project_id, thread_id) DO UPDATE SET
+               excluded = excluded.excluded,
+               archived = excluded.archived,
+               summary_status = excluded.summary_status,
+               last_updated_at = COALESCE(excluded.last_updated_at, project_agent_thread_index.last_updated_at),
+               last_summarized_at = COALESCE(excluded.last_summarized_at, project_agent_thread_index.last_summarized_at)",
+            params![
+                project_id,
+                thread_id,
+                i64::from(excluded),
+                i64::from(archived),
+                summary_status,
+                last_updated_at,
+                last_summarized_at,
+            ],
+        )?;
+        self.conn
+            .query_row(
+                "SELECT project_id, thread_id, excluded, archived, summary_status, last_updated_at, last_summarized_at
+                 FROM project_agent_thread_index WHERE project_id = ?1 AND thread_id = ?2",
+                params![project_id, thread_id],
+                |r| {
+                    Ok(json!({
+                        "projectId": r.get::<_, String>(0)?,
+                        "threadId": r.get::<_, String>(1)?,
+                        "excluded": r.get::<_, i64>(2)? != 0,
+                        "archived": r.get::<_, i64>(3)? != 0,
+                        "summaryStatus": r.get::<_, String>(4)?,
+                        "lastUpdatedAt": r.get::<_, Option<String>>(5)?,
+                        "lastSummarizedAt": r.get::<_, Option<String>>(6)?,
+                    }))
+                },
+            )
+            .map_err(Into::into)
+    }
+
+    pub fn backfill_project_agent_thread_index(
+        &self,
+        project_id: &str,
+        coordinator_thread_id: Option<&str>,
+    ) -> Result<Vec<Value>, SqliteStoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT thread_id, archived_at, updated_at
+             FROM projection_threads
+             WHERE project_id = ?1 AND deleted_at IS NULL
+             ORDER BY updated_at DESC",
+        )?;
+        let threads = stmt
+            .query_map(params![project_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut upserted = Vec::new();
+        for (tid, archived_at, updated_at) in threads {
+            if coordinator_thread_id.is_some_and(|cid| cid == tid) {
+                continue;
+            }
+            let existing_excluded: Option<(i64, String, Option<String>)> = self
+                .conn
+                .query_row(
+                    "SELECT excluded, summary_status, last_summarized_at
+                     FROM project_agent_thread_index WHERE project_id = ?1 AND thread_id = ?2",
+                    params![project_id, tid],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            let (excluded, status, last_sum) = match existing_excluded {
+                Some((ex, st, ls)) => (ex != 0, st, ls),
+                None => (false, "pending".to_string(), None),
+            };
+            let entry = self.upsert_project_agent_thread_index(
+                project_id,
+                &tid,
+                excluded,
+                archived_at.is_some(),
+                &status,
+                Some(&updated_at),
+                last_sum.as_deref(),
+            )?;
+            upserted.push(entry);
+        }
+        Ok(upserted)
+    }
+
+    // -----------------------------------------------------------------------
+    // Digests
+    // -----------------------------------------------------------------------
+
+    pub fn get_project_agent_digest(
+        &self,
+        project_id: &str,
+    ) -> Result<Option<Value>, SqliteStoreError> {
+        self.conn
+            .query_row(
+                "SELECT project_id, summary, focus_items_json, coverage_from_sequence,
+                        coverage_to_sequence, historical_coverage, summarized_thread_count,
+                        pending_thread_count, generation_state, generated_at, last_good_at, last_error
+                 FROM project_agent_digests WHERE project_id = ?1",
+                params![project_id],
+                |r| {
+                    let focus_raw: String = r.get(2)?;
+                    Ok(json!({
+                        "projectId": r.get::<_, String>(0)?,
+                        "summary": r.get::<_, String>(1)?,
+                        "focusItems": serde_json::from_str::<Value>(&focus_raw).unwrap_or_else(|_| json!([])),
+                        "coverageFromSequence": r.get::<_, i64>(3)?.max(0),
+                        "coverageToSequence": r.get::<_, i64>(4)?.max(0),
+                        "historicalCoverage": r.get::<_, String>(5)?,
+                        "summarizedThreadCount": r.get::<_, i64>(6)?.max(0),
+                        "pendingThreadCount": r.get::<_, i64>(7)?.max(0),
+                        "generationState": r.get::<_, String>(8)?,
+                        "generatedAt": r.get::<_, Option<String>>(9)?,
+                        "lastGoodAt": r.get::<_, Option<String>>(10)?,
+                        "lastError": r.get::<_, Option<String>>(11)?,
+                    }))
+                },
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn refresh_project_agent_digest(&self, project_id: &str) -> Result<Value, SqliteStoreError> {
+        let now = now_iso();
+        let thread_entries = self.list_project_agent_thread_index(project_id)?;
+        let summarized_count = thread_entries
+            .iter()
+            .filter(|e| e["summaryStatus"].as_str() == Some("covered"))
+            .count() as i64;
+        let pending_count = thread_entries
+            .iter()
+            .filter(|e| {
+                !e["excluded"].as_bool().unwrap_or(false)
+                    && e["summaryStatus"].as_str() == Some("pending")
+            })
+            .count() as i64;
+        let historical_coverage = if summarized_count == 0 && pending_count == 0 {
+            "none"
+        } else if pending_count == 0 {
+            "complete"
+        } else {
+            "partial"
+        };
+        let (tasks, _) = self.list_project_agent_tasks(project_id, None, None, 20, false)?;
+        let mut focus_items = Vec::new();
+        for task in tasks.iter().take(5) {
+            if let (Some(tid), Some(title), Some(status)) = (
+                task["id"].as_str(),
+                task["title"].as_str(),
+                task["status"].as_str(),
+            ) {
+                if status != "done" && status != "cancelled" {
+                    let kind = if status == "blocked" { "blocker" } else { "task" };
+                    focus_items.push(json!({
+                        "id": format!("focus-{tid}"),
+                        "title": title,
+                        "kind": kind,
+                        "pinned": false,
+                        "taskId": tid,
+                    }));
+                }
+            }
+        }
+        let latest_seq: i64 = self
+            .conn
+            .query_row(
+                "SELECT COALESCE(MAX(sequence), 0) FROM project_agent_activity WHERE project_id = ?1",
+                params![project_id],
+                |r| r.get(0),
+            )?;
+        let summary = if focus_items.is_empty() {
+            format!(
+                "Project state refreshed ({summarized_count} covered, {pending_count} pending threads)."
+            )
+        } else {
+            format!(
+                "{} active focus item(s); {summarized_count} covered and {pending_count} pending thread(s).",
+                focus_items.len()
+            )
+        };
+        let focus_json = serde_json::to_string(&focus_items).unwrap_or_else(|_| "[]".to_string());
+        self.conn.execute(
+            "INSERT INTO project_agent_digests (
+               project_id, summary, focus_items_json, coverage_from_sequence, coverage_to_sequence,
+               historical_coverage, summarized_thread_count, pending_thread_count, generation_state,
+               generated_at, last_good_at, last_error, pinned_focus_json
+             ) VALUES (?1, ?2, ?3, 0, ?4, ?5, ?6, ?7, 'idle', ?8, ?8, NULL, '[]')
+             ON CONFLICT(project_id) DO UPDATE SET
+               summary = excluded.summary,
+               focus_items_json = excluded.focus_items_json,
+               coverage_to_sequence = excluded.coverage_to_sequence,
+               historical_coverage = excluded.historical_coverage,
+               summarized_thread_count = excluded.summarized_thread_count,
+               pending_thread_count = excluded.pending_thread_count,
+               generation_state = 'idle',
+               generated_at = excluded.generated_at,
+               last_good_at = excluded.last_good_at,
+               last_error = NULL",
+            params![
+                project_id,
+                summary,
+                focus_json,
+                latest_seq.max(0),
+                historical_coverage,
+                summarized_count,
+                pending_count,
+                now,
+            ],
+        )?;
+        self.get_project_agent_digest(project_id)?
+            .ok_or_else(|| SqliteStoreError::Sqlite(rusqlite::Error::QueryReturnedNoRows))
+    }
+
+    // -----------------------------------------------------------------------
+    // Managed workers & Hub work items
+    // -----------------------------------------------------------------------
+
+    pub fn list_project_agent_managed_workers(
+        &self,
+        project_id: &str,
+    ) -> Result<Vec<Value>, SqliteStoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT project_id, thread_id, batch_id, request_id, title, task_id,
+                    settled_at, settle_outcome, waiting_since, stuck_kind, stuck_since,
+                    task_prompt, recovery_episode, recovery_step, nudge_at, recoveries_used,
+                    needs_you, needs_you_at, active_turn_origin, active_turn_command_id,
+                    result_summary, result_at, created_at, updated_at
+             FROM project_agent_managed_workers
+             WHERE project_id = ?1
+             ORDER BY created_at DESC",
+        )?;
+        let rows = stmt
+            .query_map(params![project_id], |r| {
+                Ok(json!({
+                    "projectId": r.get::<_, String>(0)?,
+                    "threadId": r.get::<_, String>(1)?,
+                    "batchId": r.get::<_, String>(2)?,
+                    "requestId": r.get::<_, String>(3)?,
+                    "title": r.get::<_, String>(4)?,
+                    "taskId": r.get::<_, Option<String>>(5)?,
+                    "settledAt": r.get::<_, Option<String>>(6)?,
+                    "settleOutcome": r.get::<_, Option<String>>(7)?,
+                    "waitingSince": r.get::<_, Option<String>>(8)?,
+                    "stuckKind": r.get::<_, Option<String>>(9)?,
+                    "stuckSince": r.get::<_, Option<String>>(10)?,
+                    "taskPrompt": r.get::<_, Option<String>>(11)?,
+                    "recoveryEpisode": r.get::<_, Option<String>>(12)?,
+                    "recoveryStep": r.get::<_, i64>(13)?,
+                    "nudgeAt": r.get::<_, Option<String>>(14)?,
+                    "recoveriesUsed": r.get::<_, i64>(15)?,
+                    "needsYou": r.get::<_, i64>(16)? != 0,
+                    "needsYouAt": r.get::<_, Option<String>>(17)?,
+                    "activeTurnOrigin": r.get::<_, Option<String>>(18)?,
+                    "activeTurnCommandId": r.get::<_, Option<String>>(19)?,
+                    "resultSummary": r.get::<_, Option<String>>(20)?,
+                    "resultAt": r.get::<_, Option<String>>(21)?,
+                    "createdAt": r.get::<_, String>(22)?,
+                    "updatedAt": r.get::<_, String>(23)?,
+                }))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn resolve_project_agent_managed_worker(
+        &self,
+        project_id: &str,
+        thread_id: &str,
+        action: &str,
+    ) -> Result<bool, SqliteStoreError> {
+        let now = now_iso();
+        let changed = if action == "stop" {
+            self.conn.execute(
+                "UPDATE project_agent_managed_workers
+                 SET settled_at = COALESCE(settled_at, ?1),
+                     settle_outcome = COALESCE(settle_outcome, 'stopped'),
+                     needs_you = 0,
+                     needs_you_at = NULL,
+                     updated_at = ?1
+                 WHERE project_id = ?2 AND thread_id = ?3",
+                params![now, project_id, thread_id],
+            )?
+        } else {
+            self.conn.execute(
+                "UPDATE project_agent_managed_workers
+                 SET settled_at = NULL,
+                     settle_outcome = NULL,
+                     stuck_kind = NULL,
+                     stuck_since = NULL,
+                     needs_you = 0,
+                     needs_you_at = NULL,
+                     recoveries_used = recoveries_used + 1,
+                     active_turn_origin = 'ladder',
+                     updated_at = ?1
+                 WHERE project_id = ?2 AND thread_id = ?3",
+                params![now, project_id, thread_id],
+            )?
+        };
+        Ok(changed > 0)
+    }
+
+    pub fn list_project_agent_work_items(&self, project_id: &str) -> Result<Vec<Value>, SqliteStoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT record_json FROM project_agent_work_items
+             WHERE project_id = ?1 ORDER BY sequence ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![project_id], |r| {
+                let raw: String = r.get(0)?;
+                Ok(serde_json::from_str::<Value>(&raw).unwrap_or_else(|_| json!({})))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn open_migrated() -> SqliteStore {
+        let store = SqliteStore::open_in_memory().expect("open");
+        store.run_migrations().expect("migrate");
+        store
+    }
+
+    #[test]
+    fn config_goals_tasks_evidence_documents_activity_and_thread_index() {
+        let store = open_migrated();
+        let cfg = store
+            .upsert_project_agent_config_full(
+                &ProjectAgentConfigFullParams {
+                    project_id: "grp-1".into(),
+                    coordinator_thread_id: "coord-1".into(),
+                    coordinator_name: "Lead".into(),
+                    coordinator_model_selection_json: r#"{"provider":"codex","model":"gpt-5.4"}"#
+                        .into(),
+                    coordinator_provider_options_json: None,
+                    worker_routing_json: None,
+                    limits_json: default_project_agent_limits_json().to_string(),
+                    capture_enabled: true,
+                    enabled: true,
+                    automation_id: None,
+                    goal: Some("Ship v2".into()),
+                    icon: None,
+                    coordinator_icon: None,
+                    coordinator_color: None,
+                    auto_memory_enabled: false,
+                    library_path: None,
+                    library_remote_url: None,
+                    library_push_on_change: false,
+                },
+                None,
+            )
+            .expect("sql")
+            .expect("ok");
+        assert_eq!(cfg.revision, 1);
+
+        store
+            .link_project_agent_project("grp-1", "repo-1")
+            .expect("link");
+        assert_eq!(
+            store
+                .list_project_agent_linked_projects("grp-1")
+                .expect("linked"),
+            vec!["repo-1".to_string()]
+        );
+
+        let goal = store
+            .create_project_agent_goal(
+                "grp-1",
+                "Finish migration",
+                Some("All tests pass"),
+                &default_project_agent_limits_json().to_string(),
+            )
+            .expect("sql")
+            .expect("goal");
+        let goal_id = goal["id"].as_str().unwrap().to_string();
+
+        // Duplicate open goal rejected.
+        assert!(
+            store
+                .create_project_agent_goal(
+                    "grp-1",
+                    "Second goal",
+                    None,
+                    &default_project_agent_limits_json().to_string(),
+                )
+                .expect("sql")
+                .is_err()
+        );
+
+        let t1 = store
+            .create_project_agent_task("grp-1", &goal_id, "Task 1", None, None, &[])
+            .expect("sql")
+            .expect("t1");
+        let t1_id = t1["id"].as_str().unwrap().to_string();
+        let t2 = store
+            .create_project_agent_task(
+                "grp-1",
+                &goal_id,
+                "Task 2",
+                Some("Depends on 1"),
+                None,
+                std::slice::from_ref(&t1_id),
+            )
+            .expect("sql")
+            .expect("t2");
+        let t2_id = t2["id"].as_str().unwrap().to_string();
+        assert_eq!(t2["dependsOnTaskIds"][0], t1_id);
+
+        // Cycle detection rejects t1 -> t2 when t2 -> t1.
+        assert!(
+            store
+                .update_project_agent_task(
+                    "grp-1",
+                    &t1_id,
+                    1,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(std::slice::from_ref(&t2_id)),
+                    None,
+                    None,
+                )
+                .expect("sql")
+                .is_err()
+        );
+
+        // Pagination cursor works cleanly.
+        let (page1, cursor1) = store
+            .list_project_agent_tasks("grp-1", Some(&goal_id), None, 1, false)
+            .expect("page1");
+        assert_eq!(page1.len(), 1);
+        assert!(cursor1.is_some());
+        let (page2, cursor2) = store
+            .list_project_agent_tasks("grp-1", Some(&goal_id), cursor1.as_deref(), 1, false)
+            .expect("page2");
+        assert_eq!(page2.len(), 1);
+        assert!(cursor2.is_none());
+        assert_ne!(page1[0]["id"], page2[0]["id"]);
+
+        // Evidence
+        store
+            .insert_project_agent_evidence(
+                "grp-1",
+                Some(&t1_id),
+                None,
+                "test",
+                "observed",
+                "user",
+                None,
+                "Unit tests green",
+            )
+            .expect("evidence");
+        let evs = store
+            .list_project_agent_evidence("grp-1", &t1_id)
+            .expect("list evidence");
+        assert_eq!(evs.len(), 1);
+
+        // Documents + revisions
+        let (doc1, _head1) = store
+            .write_project_agent_document(
+                "grp-1",
+                "instructions.md",
+                Some(0),
+                "# Instructions v1",
+                "user",
+                None,
+                &json!([]),
+                None,
+            )
+            .expect("sql")
+            .expect("write1");
+        assert_eq!(doc1["revision"], 1);
+        let read = store
+            .read_project_agent_document("grp-1", "instructions.md", None)
+            .expect("read")
+            .expect("some");
+        assert_eq!(read["document"]["content"], "# Instructions v1");
+        assert_eq!(read["history"].as_array().unwrap().len(), 1);
+
+        // Activity
+        let a1 = store
+            .append_project_agent_activity(
+                "grp-1",
+                "goal-started",
+                "user",
+                None,
+                Some(&goal_id),
+                None,
+                None,
+                "Started goal",
+            )
+            .expect("act1");
+        assert_eq!(a1["sequence"], 1);
+        let (acts, _) = store
+            .list_project_agent_activity("grp-1", None, 10)
+            .expect("list act");
+        assert_eq!(acts.len(), 1);
+
+        // Thread index & digest
+        store
+            .upsert_project_agent_thread_index("grp-1", "t-1", false, false, "pending", None, None)
+            .expect("idx");
+        assert_eq!(
+            store
+                .list_project_agent_thread_index("grp-1")
+                .expect("list idx")
+                .len(),
+            1
+        );
+        let digest = store
+            .refresh_project_agent_digest("grp-1")
+            .expect("digest");
+        assert_eq!(digest["pendingThreadCount"], 1);
+    }
+}

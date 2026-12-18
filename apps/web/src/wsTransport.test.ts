@@ -3,7 +3,7 @@
 // Layer: Web transport tests
 // Depends on: the global WebSocket constructor shim and desktop bridge URL contract.
 
-import { Cause, Effect, Exit, Stream } from "effect";
+import { Cause, Effect, Exit, Schema, Stream } from "effect";
 import { RpcClientError } from "effect/unstable/rpc";
 import { Socket } from "effect/unstable/socket";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -56,6 +56,7 @@ import {
   MAX_STREAM_DUPLICATE_RETRY_ATTEMPTS,
   MAX_THREAD_SNAPSHOT_BOOTSTRAP_RETRY_ATTEMPTS,
   resolveStreamAdmissionRetry,
+  isRpcSchemaDecodeDefect,
   shouldReconnectAfterStreamFailure,
   threadStreamInputsEqual,
   projectFileChangeStreamKey,
@@ -708,6 +709,74 @@ it.each(["orchestration.shell", "orchestration.thread:capped-overflow"])(
     }
   },
 );
+
+function schemaDecodeDefect(): Cause.Cause<never> {
+  const exit = Schema.decodeUnknownExit(Schema.String)(1);
+  if (Exit.isSuccess(exit)) throw new Error("expected a decode failure");
+  return Cause.die(Cause.squash(exit.cause));
+}
+
+it("does not reconnect the socket for a stream value the client schema rejects", () => {
+  expect(isRpcSchemaDecodeDefect(schemaDecodeDefect())).toBe(true);
+  expect(shouldReconnectAfterStreamFailure(schemaDecodeDefect())).toBe(false);
+  expect(isRpcSchemaDecodeDefect(Cause.die(new Error("socket reset")))).toBe(false);
+  expect(shouldReconnectAfterStreamFailure(Cause.die(new Error("socket reset")))).toBe(true);
+});
+
+it("fails only the request whose response does not decode and keeps the socket open", async () => {
+  vi.useFakeTimers({
+    toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date", "performance"],
+  });
+  bindWindowTimersToCurrentGlobals();
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(() => Promise.resolve(jsonResponse(200, NEGOTIATION_RESULT))),
+  );
+  const warnings = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+  const transport = new WsTransport("ws://remote.saint.test:3020");
+  try {
+    await vi.waitFor(() => expect(sockets).toHaveLength(1));
+    const socket = sockets[0]!;
+    socket.serveVoidRpc();
+    await vi.waitFor(() => expect(transport.getState()).toBe("open"));
+    const serveVoid = socket.onSend!;
+    let configRequests = 0;
+    socket.onSend = (data) => {
+      const frame = JSON.parse(data) as Record<string, unknown>;
+      if (frame._tag === "Request" && frame.tag === WS_METHODS.subscribeServerConfig) {
+        configRequests += 1;
+        // A server/contract mismatch: a keybinding rule without its resolved shortcut.
+        socket.receive(
+          JSON.stringify({
+            _tag: "Chunk",
+            requestId: frame.id,
+            values: [{ type: "snapshot", config: { keybindings: [{ key: "mod+k" }] } }],
+          }),
+        );
+        return;
+      }
+      serveVoid(data);
+    };
+    const unsubscribe = transport.subscribe(WS_CHANNELS.serverConfigUpdated, () => undefined);
+    await vi.waitFor(() => expect(configRequests).toBe(1));
+    await vi.advanceTimersByTimeAsync(5_000);
+    // One socket, still open, and no reconnect loop resubscribing the bad stream.
+    expect(sockets).toHaveLength(1);
+    expect(socket.readyState).toBe(MockWebSocket.OPEN);
+    expect(transport.getState()).toBe("open");
+    expect(configRequests).toBe(1);
+    expect(
+      warnings.mock.calls.some((call) =>
+        String(call[0]).includes("dropped an RPC response the client could not decode"),
+      ),
+    ).toBe(true);
+    unsubscribe();
+  } finally {
+    await transport.dispose();
+    warnings.mockRestore();
+    vi.useRealTimers();
+  }
+});
 
 it("bounds the feature probe even when server pongs keep arriving without its RPC reply", async () => {
   vi.useFakeTimers();
