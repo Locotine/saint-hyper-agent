@@ -22,6 +22,30 @@ import type { WhatsNewEntry } from "./logic";
 
 export const WHATS_NEW_ENTRIES: readonly WhatsNewEntry[] = [
   {
+    version: "1.6.3",
+    date: "Dec 18",
+    features: [
+      {
+        id: "native-provider-usage-rings-and-path-hydration",
+        title: "Native Provider Usage Rings & Login-Shell PATH Hydration",
+        description:
+          "Ported live Claude Code, Antigravity, and Codex usage and quota fetchers to the native Rust server with OS keyring/OAuth refresh and 5-minute TTL caching, plus startup login-shell PATH hydration on macOS and Linux so CLIs resolve reliably under SSH and packaged launches.",
+      },
+      {
+        id: "full-rust-parity-chat-gitlab-pty-git",
+        title: "Full Rust Server Parity for Chat, GitLab Auth, PTY & Git",
+        description:
+          "Closed remaining parity gaps across live turn streaming and orchestration, GitLab authentication, pairing and origin checks, PTY terminal handling, Git branch/worktree workflows, and SQLite persistence.",
+      },
+      {
+        id: "remote-ssh-isolated-upgrade-and-windows-library-git",
+        title: "Isolated Remote Auto-Upgrade & Windows Library Git Fixes",
+        description:
+          "Automatically upgrades older remote servers inside per-client isolated roots even when marked wire-compatible, expanded remote probe PATH discovery (including nvm/fnm), and preserved exact LF bytes and long paths in Windows Hub Library git commands.",
+      },
+    ],
+  },
+  {
     version: "1.6.2",
     date: "Dec 18",
     features: [

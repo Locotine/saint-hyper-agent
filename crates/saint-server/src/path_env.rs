@@ -5,20 +5,22 @@
 //! `/usr/local/bin`, nvm/fnm/mise shims, etc. Hydrating once at startup guarantees that
 //! `claude`, `agy`, `codex`, `gitlab-login`, `gh`, `git`, and editor binaries resolve reliably.
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use std::path::Path;
+use std::path::PathBuf;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::process::{Command, Stdio};
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::time::{Duration, Instant};
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 const START_MARKER: &str = "__SAINT_PATH_START__";
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 const END_MARKER: &str = "__SAINT_PATH_END__";
 
 pub fn hydrate_process_path() {
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    {
-        return;
-    }
-
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         let already_hydrated = std::env::var("SAINT_SHELL_ENV_HYDRATED")
@@ -200,6 +202,7 @@ pub fn well_known_tool_dirs() -> Vec<PathBuf> {
     dirs
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn merge_paths(shell_path: Option<&str>, current_path: &str, fallbacks: &[PathBuf]) -> String {
     let mut ordered: Vec<PathBuf> = Vec::new();
     let mut seen: HashSet<PathBuf> = HashSet::new();

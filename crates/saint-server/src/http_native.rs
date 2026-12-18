@@ -345,7 +345,7 @@ pub async fn get_workspace_download(
             let file_name = target
                 .file_name()
                 .and_then(|s| s.to_str())
-                .map(&sanitize_filename)
+                .map(sanitize_filename)
                 .unwrap_or_else(|| "download".to_string());
             let mut resp = Response::new(Body::from(bytes));
             *resp.status_mut() = StatusCode::OK;

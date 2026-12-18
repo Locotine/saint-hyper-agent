@@ -1008,7 +1008,6 @@ fn configure_shell_args_and_hooks(
     #[cfg(windows)]
     {
         let _ = (shell_program, cmd, env, temp_dirs);
-        return;
     }
 
     #[cfg(not(windows))]

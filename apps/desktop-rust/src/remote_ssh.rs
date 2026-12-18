@@ -5426,11 +5426,11 @@ mod tests {
         let older_compat_rust = probe_server("1.6.1", Some(true), Some(true), None, None);
         assert_eq!(
             decide_running_server_for_root(
-                "sf-t3-cl-222-u1",
+                "ac-ubuntu-7",
                 Some(&older_compat_rust),
                 "1.6.2",
                 true,
-                ".saint-remote/clients/nambui-3845fb1b",
+                ".saint-remote/clients/dev-client-1",
             ),
             RunningServerDecision::StartMine
         );

@@ -1717,6 +1717,7 @@ mod tests {
         assert_eq!(ev2["status"]["pendingFlow"], Value::Null);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn login_captures_env_delta_without_leaking_secrets_into_raw_output() {
         let dir = std::env::temp_dir().join(format!("saint-gitlab-test-{}", random_hex(4)));

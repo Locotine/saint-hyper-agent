@@ -1943,9 +1943,34 @@ async function run(): Promise<CaseResult[]> {
 
     socket.close();
   } finally {
-    child.kill("SIGTERM");
-    await new Promise((resolve) => setTimeout(resolve, 300));
-    fs.rmSync(home, { recursive: true, force: true });
+    const exited =
+      child.exitCode !== null
+        ? Promise.resolve()
+        : new Promise<void>((resolve) => {
+            const timer = setTimeout(() => {
+              try {
+                child.kill("SIGKILL");
+              } catch {
+                // Already exited.
+              }
+              resolve();
+            }, 3_000);
+            child.once("exit", () => {
+              clearTimeout(timer);
+              resolve();
+            });
+          });
+    try {
+      child.kill("SIGTERM");
+    } catch {
+      // Already exited.
+    }
+    await exited;
+    try {
+      fs.rmSync(home, { recursive: true, force: true, maxRetries: 15, retryDelay: 150 });
+    } catch (error) {
+      console.warn(`Warning: failed to remove temp dir ${home}: ${String(error)}`);
+    }
     if (stderr.includes("panicked")) {
       results.push({
         name: "server did not panic",

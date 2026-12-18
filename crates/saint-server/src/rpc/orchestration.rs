@@ -885,6 +885,32 @@ pub(crate) async fn dispatch_command(state: Arc<AppState>, payload: Value) -> Re
                     }
                 }
             }
+            let handoff_meta = if cmd_type == "thread.handoff.create" {
+                payload
+                    .get("sourceThreadId")
+                    .and_then(Value::as_str)
+                    .map(|src_id| {
+                        let src_provider = state
+                            .db
+                            .as_ref()
+                            .and_then(|m| m.lock().ok())
+                            .and_then(|db| db.get_thread_json(src_id).ok().flatten())
+                            .and_then(|t| {
+                                t.get("modelSelection")
+                                    .and_then(|ms| ms.get("provider"))
+                                    .and_then(Value::as_str)
+                                    .map(ToString::to_string)
+                            })
+                            .unwrap_or_else(|| "claudeAgent".to_string());
+                        json!({
+                            "sourceThreadId": src_id,
+                            "sourceProvider": src_provider,
+                        })
+                    })
+                    .unwrap_or(Value::Null)
+            } else {
+                Value::Null
+            };
             let seq = emit_domain_event(
                 &state,
                 "thread",
@@ -909,7 +935,7 @@ pub(crate) async fn dispatch_command(state: Arc<AppState>, payload: Value) -> Re
                     } else {
                         None
                     },
-                    "handoff": Value::Null,
+                    "handoff": handoff_meta,
                     "createdAt": now,
                     "updatedAt": now,
                 }),
@@ -936,9 +962,23 @@ pub(crate) async fn dispatch_command(state: Arc<AppState>, payload: Value) -> Re
             if let Some(ms) = payload.get("modelSelection") {
                 validate_effort_value(ms, "Thread")?;
             }
+            let is_provider_handoff = payload
+                .get("providerHandoff")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let prior_model_selection = if is_provider_handoff {
+                state
+                    .db
+                    .as_ref()
+                    .and_then(|m| m.lock().ok())
+                    .and_then(|db| db.get_thread_json(thread_id).ok().flatten())
+                    .and_then(|t| t.get("modelSelection").cloned())
+            } else {
+                None
+            };
             if let Some(db) = &state.db {
-                db.lock()
-                    .unwrap()
+                let guard = db.lock().unwrap();
+                guard
                     .update_thread_meta_patch(
                         thread_id,
                         title,
@@ -954,6 +994,9 @@ pub(crate) async fn dispatch_command(state: Arc<AppState>, payload: Value) -> Re
                         &now,
                     )
                     .map_err(|e| RpcError::new(e.to_string()))?;
+                if is_provider_handoff {
+                    let _ = guard.clear_provider_session_runtime(thread_id);
+                }
             }
             let mut meta_payload = json!({
                 "threadId": thread_id,
@@ -980,7 +1023,7 @@ pub(crate) async fn dispatch_command(state: Arc<AppState>, payload: Value) -> Re
                     }
                 }
             }
-            let seq = emit_domain_event(
+            let mut seq = emit_domain_event(
                 &state,
                 "thread",
                 thread_id,
@@ -988,6 +1031,76 @@ pub(crate) async fn dispatch_command(state: Arc<AppState>, payload: Value) -> Re
                 command_id,
                 meta_payload,
             );
+            if is_provider_handoff {
+                if let Some(target_ms) = payload.get("modelSelection") {
+                    let source_ms = prior_model_selection
+                        .unwrap_or_else(|| json!({ "provider": "claudeAgent", "model": "claude-sonnet-4-6" }));
+                    let source_provider = source_ms
+                        .get("provider")
+                        .and_then(Value::as_str)
+                        .unwrap_or("claudeAgent");
+                    let source_model = source_ms
+                        .get("model")
+                        .and_then(Value::as_str)
+                        .unwrap_or("claude-sonnet-4-6");
+                    let target_provider = target_ms
+                        .get("provider")
+                        .and_then(Value::as_str)
+                        .unwrap_or("claudeAgent");
+                    let target_model = target_ms
+                        .get("model")
+                        .and_then(Value::as_str)
+                        .unwrap_or("claude-sonnet-4-6");
+                    let act_id = command_id
+                        .filter(|id| !id.trim().is_empty())
+                        .map(|id| format!("provider-handoff:{id}"))
+                        .unwrap_or_else(|| format!("provider-handoff:{}", Uuid::new_v4()));
+                    let summary = format!("Handed off from {source_provider} to {target_provider}");
+                    let handoff_payload = json!({
+                        "sourceProvider": source_provider,
+                        "sourceModel": source_model,
+                        "targetProvider": target_provider,
+                        "targetModel": target_model,
+                        "sourceModelSelection": source_ms,
+                        "targetModelSelection": target_ms,
+                        "contextText": Value::Null,
+                    });
+                    if let Some(db) = &state.db {
+                        if let Ok(guard) = db.lock() {
+                            let _ = guard.insert_thread_activity(
+                                &act_id,
+                                thread_id,
+                                None,
+                                "info",
+                                "provider.handoff",
+                                &summary,
+                                &handoff_payload.to_string(),
+                                None,
+                                &now,
+                            );
+                        }
+                    }
+                    seq = emit_domain_event(
+                        &state,
+                        "thread",
+                        thread_id,
+                        "thread.activity-appended",
+                        command_id,
+                        json!({
+                            "threadId": thread_id,
+                            "activity": {
+                                "id": act_id,
+                                "tone": "info",
+                                "kind": "provider.handoff",
+                                "summary": summary,
+                                "payload": handoff_payload,
+                                "turnId": Value::Null,
+                                "createdAt": now,
+                            }
+                        }),
+                    );
+                }
+            }
             emit_shell_thread_upserted(&state, thread_id, seq);
             record_command_receipt(&state, command_id, "thread", thread_id, seq);
             Ok(json!({ "sequence": seq }))
