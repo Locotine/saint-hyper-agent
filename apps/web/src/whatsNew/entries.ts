@@ -22,6 +22,30 @@ import type { WhatsNewEntry } from "./logic";
 
 export const WHATS_NEW_ENTRIES: readonly WhatsNewEntry[] = [
   {
+    version: "1.6.2",
+    date: "Dec 18",
+    features: [
+      {
+        id: "zero-stubs-and-full-rust-rpc-parity",
+        title: "Zero RPC Stubs & Full Native Rust Server Parity",
+        description:
+          "Replaced every remaining stub in the native Rust server with real SQLite, filesystem, git, and PTY implementations across Automations, Ledger export/handles, PTY backpressure flow control, Turn dispatch/title regeneration, GitLab device auth, Claude/Factory plugin marketplaces, and External MCP pairing/revocation.",
+      },
+      {
+        id: "hub-library-git-store-and-pr-auto-fix",
+        title: "Git-Versioned Hub Library, Coordinator RPCs & PR Auto-Fix Watcher",
+        description:
+          "Ported the full git-backed Project Hub Library (browse, mkdir, rename, delete, history, rename-tracking restore, push status), all hub/goal/task/document coordinator workflows, and the 60-second PR Auto-Fix CI watcher directly to native Rust.",
+      },
+      {
+        id: "keybindings-transcripts-and-contract-gates",
+        title: "Native Keybindings, Transcript Discovery & Resilient WS Transport",
+        description:
+          "Added native Rust keybinding management and Claude/Codex transcript discovery, isolated WebSocket decode defects so a single bad payload never drops the connection, and enforced zero-stub and live contract conformance gates in CI and release checks.",
+      },
+    ],
+  },
+  {
     version: "1.6.1",
     date: "Dec 18",
     features: [

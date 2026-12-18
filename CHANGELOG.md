@@ -1,5 +1,22 @@
 # Changelog
 
+## 1.6.2 — 2026-12-18
+
+**Eliminated every remaining RPC stub and contract mismatch in the native Rust server, ported the full git-versioned Project Hub Library, coordinator workflows, PR Auto-Fix CI watcher, native keybindings runtime, and provider transcript discovery, hardened WebSocket decode-defect isolation, and added automated Rust stub-guard and live contract conformance gates.**
+
+### Added
+
+- **Git-versioned Project Hub Library & full `projectAgent.*` coordinator RPCs (`crates/saint-server/src/project_agent_library.rs`, `crates/saint-server/src/project_agent.rs`, `crates/saint-sqlite/src/repo_project_agent.rs`)**: implemented `projectAgent.library.{list,mkdir,rename,delete,history,restore,status}` with per-root locks, path/symlink/reserved-name guards, git commit history, and `--follow -M` rename-tracking restore alongside the full hub/goal/task/document/evidence/activity/thread-index/digest/worker lifecycle and live `projectAgent.subscribe` broadcasts.
+- **PR Auto-Fix CI watcher (`crates/saint-server/src/pr_auto_fix.rs`, `crates/saint-server/src/main.rs`)**: implemented `pullRequests.setAutoFix` (`enabled: true` and `false`) backed by `pull_request_auto_fix` with GitHub PR URL normalization, per-poll auto-fix state decisions, and a 60-second background CI watcher.
+- **Native Rust keybindings runtime & provider transcript locator (`crates/saint-server/src/keybindings.rs`, `crates/saint-server/src/provider_transcripts.rs`)**: added shortcut parsing, legacy rule migration, stale-edit detection (`KEYBINDINGS_EDIT_STALE`), external file watching with live `configUpdated` pushes, and native Claude/Codex transcript discovery for `orchestration.getThreadTranscript`.
+- **Automated Rust stub guard & live contract conformance gates (`scripts/rust-stub-guard.ts`, `scripts/rust-contract-conformance.ts`, `package.json`, `scripts/verify-fast-harness.ts`, `.claude/skills/verify/SKILL.md`)**: added `bun run check:rust-stubs` (0 stubs, empty baseline) and `bun run check:rust-contracts` (208 live checks across read-only RPCs, mutations, and every push/stream channel) to both `/verify` and `verify:release`.
+
+### Fixed
+
+- **Replaced all 19 native Rust server RPC stubs with real implementations (`crates/saint-server/src/rpc/features.rs`, `crates/saint-server/src/rpc/orchestration.rs`, `crates/saint-server/src/rpc/projects_and_git.rs`, `crates/saint-server/src/rpc/server_and_provider.rs`, `crates/saint-server/src/gitlab_auth.rs`, `crates/saint-terminal/src/lib.rs`, `crates/saint-sqlite/src/repo_features.rs`)**: wired `automation.{runNow,cancelRun,archiveRun,markRunRead,resolveProposal}`, `ledger.{export,handle,verify}` (gzipped handles, line slicing, dual Rust/TS hash-chain verification), `terminal.ackOutput` (512 KiB/128 KiB PTY `OutputFlowControl` backpressure), `orchestration.{settleTurnDispatch,regenerateThreadTitle,replayEvents,getInlineVisual}`, `gitLabAuth.{status,startLogin,cancelLogin,logout}`, `provider.{listPlugins,readPlugin}` (Claude & Factory marketplaces), and `server.{list,create,refresh,revoke}ExternalMcpIntegration*`.
+- **Unary & streaming contract alignment (`crates/saint-server/src/rpc/mod.rs`, `crates/saint-server/src/rpc/orchestration.rs`, `crates/saint-server/src/rpc/features.rs`, `crates/saint-server/src/rpc/projects_and_git.rs`, `crates/saint-server/src/rpc/server_and_provider.rs`)**: fixed `projects.subscribeDevServerEvents` routing and initial snapshot, `OrchestrationEvent` `aggregateId` and payload fields (`project.created`, `thread.created`, `thread.meta-updated`), `UiSyncClientPresence` normalization, `Schema.Void` `null` responses, `git.blameLine` porcelain parsing, `computer.getThreadState` / `device.getThreadState` snapshots, and explicit `METHOD_NOT_FOUND` for desktop-only (`cua_host`) and macOS-only (`device-helper`) calls.
+- **Per-request WebSocket schema-decode defect isolation (`apps/web/src/wsTransport.ts`, `apps/web/src/wsTransport.test.ts`)**: isolated RPC decode defects to the failing call/stream instead of tearing down the WebSocket or reconnecting in a loop, and guarded synchronous stream exits against registering dead streams.
+
 ## 1.6.1 — 2026-12-18
 
 **Fixed perpetual "Checking setup…" provider status and desktop/dev connectivity on the native Rust server, resolved Remote SSH exit-255 cached-passphrase loops with an inline passphrase override in Edit Remote Host, repaired `dev-runner` for the Rust backend, and closed post-migration RPC and HTTP contract gaps.**
