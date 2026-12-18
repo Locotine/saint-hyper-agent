@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.6.1 — 2026-12-18
+
+**Fixed perpetual "Checking setup…" provider status and desktop/dev connectivity on the native Rust server, resolved Remote SSH exit-255 cached-passphrase loops with an inline passphrase override in Edit Remote Host, repaired `dev-runner` for the Rust backend, and closed post-migration RPC and HTTP contract gaps.**
+
+### Added
+
+- **Key passphrase override in Edit Remote Host (`apps/desktop-rust/src/remote_ssh.rs`, `apps/desktop-rust/src/remote_ssh_askpass.rs`, `packages/contracts/src/ipc.ts`, `apps/web/src/components/settings/RemoteHostsSettingsPanel.tsx`)**: added an optional **Key passphrase** input and **Clear** action in the Remote SSH host editor so users can overwrite or remove a saved passphrase directly via `hasSavedPassphrase`, `passphrase`, and `clearPassphrase`.
+
+### Fixed
+
+- **Provider setup status & live Rust server streams (`crates/saint-server/src/rpc/server_and_provider.rs`, `crates/saint-server/src/rpc/mod.rs`, `crates/saint-server/src/lib.rs`, `crates/saint-providers/src/generic_cli.rs`, `crates/saint-providers/src/lib.rs`)**: emitted initial snapshots and live `EventBus` broadcasts for `server.subscribeProviderStatuses`, `server.subscribeConfig`, `server.subscribeSettings`, `server.subscribeKeepAwake`, `server.subscribeLifecycle`, and `uiSync.subscribe` with `RecvError::Lagged` recovery; fixed Antigravity CLI discovery (`agy`), configured `binaryPath` overrides, and user CLI fallback directories.
+- **Desktop & dev-server auth, CORS, and HTTP endpoints (`crates/saint-server/src/auth.rs`, `crates/saint-server/src/http_native.rs`, `crates/saint-server/src/lib.rs`, `crates/saint-sqlite/src/repo.rs`)**: accepted `SAINT_AUTH_TOKEN` on bootstrap and authenticated requests, allowed Tauri and loopback dev origins with `OPTIONS` CORS preflight, aligned `/api/auth/descriptor` and `/api/auth/clients` schemas, and implemented `/api/auth/bootstrap/bearer`, `/api/auth/pairing-links*`, `/api/auth/clients/revoke*`, `/api/local-image` (with `Range` support and path containment), and `/api/attachments/upload|cancel`.
+- **Remote SSH exit-255 cached-passphrase loop (`apps/desktop-rust/src/remote_ssh.rs`, `apps/desktop-rust/src/remote_ssh_askpass.rs`)**: raised `NumberOfPasswordPrompts` from 1 to 3 so a wrong cached passphrase re-prompts cleanly instead of failing immediately with exit 255, wired `AskpassSession` into `test_host()`, and evicted invalid cached passphrases on auth failure across `ensure_control_master`, `run_ssh_once`, and `test_host`.
+- **Post-migration RPC contract alignment (`crates/saint-server/src/rpc/server_and_provider.rs`, `crates/saint-server/src/rpc/projects_and_git.rs`, `crates/saint-server/src/rpc/orchestration.rs`)**: implemented `orchestration.listProjectImports`, `orchestration.listProviderDeliveryBlockers`, and `orchestration.prepareQuitResume`, and aligned response schemas for runtime status, diagnostics, MCP integrations/connectors, skills/plugins, profile stats/recap, studio outputs, `uiSync.*`, `projects.discoverScripts`, `gitLabAuth.status`, `device.list`, `computer.*`, and `orchestration.repairState`.
+- **Dev runner Rust server startup (`scripts/dev-runner.ts`, `scripts/dev-runner.test.ts`, `package.json`)**: removed deleted `@saint/cli` Turbo filters, updated `dev` and `dev:server` to run `cargo run -p saint-server` alongside `@saint/contracts` and `@saint/web`, and prepended `~/.cargo/bin` to `PATH`.
+
 ## 1.6.0 — 2026-12-17
 
 **Full migration to the standalone 100% native Rust server (`crates/saint-server`) removing legacy `apps/server` (TypeScript/Bun), multi-arch Remote SSH packaging with deterministic checksums and GitHub Release fallback, full Local ↔ Remote host UI & feature parity, zero raw form controls, end-to-end P0–P3 performance & token optimizations, and unified Rust verify/release gates.**

@@ -22,6 +22,30 @@ import type { WhatsNewEntry } from "./logic";
 
 export const WHATS_NEW_ENTRIES: readonly WhatsNewEntry[] = [
   {
+    version: "1.6.1",
+    date: "Dec 18",
+    features: [
+      {
+        id: "provider-setup-streams-and-auth-fixes",
+        title: "Instant Provider Setup & Reliable Desktop Connectivity",
+        description:
+          "Fixed Providers getting stuck on 'Checking setup…' by emitting live initial snapshots and updates across server streams, fixing Antigravity CLI (agy) and user-PATH discovery, and hardening desktop/dev auth, CORS, pairing links, local image serving, and attachment uploads on the native Rust server.",
+      },
+      {
+        id: "remote-ssh-passphrase-override-and-recovery",
+        title: "Remote SSH Key Passphrase Override & Exit-255 Recovery",
+        description:
+          "Added an optional Key passphrase field (with Clear) inside Edit Remote Host to overwrite or remove saved SSH key passphrases, and fixed stale cached passphrases causing 'Could not reach the host (ssh exit 255)' loops during connect and Test Host.",
+      },
+      {
+        id: "post-migration-rpc-parity-and-dev-runner",
+        title: "Full Post-Migration RPC Parity & Rust Dev Runner",
+        description:
+          "Aligned all native Rust server RPC schemas across orchestration, GitLab auth, project script discovery, MCP connectors, skills/plugins, profile stats, and UI sync, and updated dev-runner to launch the native Rust server directly.",
+      },
+    ],
+  },
+  {
     version: "1.6.0",
     date: "Dec 17",
     features: [

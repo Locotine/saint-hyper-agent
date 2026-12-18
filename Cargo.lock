@@ -1218,7 +1218,7 @@ checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 
 [[package]]
 name = "saint-contracts"
-version = "1.6.0"
+version = "1.6.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -1227,7 +1227,7 @@ dependencies = [
 
 [[package]]
 name = "saint-core"
-version = "1.6.0"
+version = "1.6.1"
 dependencies = [
  "saint-contracts",
  "serde",
@@ -1237,7 +1237,7 @@ dependencies = [
 
 [[package]]
 name = "saint-git"
-version = "1.6.0"
+version = "1.6.1"
 dependencies = [
  "serde",
  "thiserror 2.0.21",
@@ -1245,7 +1245,7 @@ dependencies = [
 
 [[package]]
 name = "saint-providers"
-version = "1.6.0"
+version = "1.6.1"
 dependencies = [
  "saint-contracts",
  "serde",
@@ -1256,7 +1256,7 @@ dependencies = [
 
 [[package]]
 name = "saint-server"
-version = "1.6.0"
+version = "1.6.1"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -1287,7 +1287,7 @@ dependencies = [
 
 [[package]]
 name = "saint-sqlite"
-version = "1.6.0"
+version = "1.6.1"
 dependencies = [
  "chrono",
  "hex",
@@ -1300,7 +1300,7 @@ dependencies = [
 
 [[package]]
 name = "saint-terminal"
-version = "1.6.0"
+version = "1.6.1"
 dependencies = [
  "chrono",
  "portable-pty",
