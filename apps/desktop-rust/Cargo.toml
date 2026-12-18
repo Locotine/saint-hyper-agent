@@ -51,7 +51,8 @@ dirs = "6.0"
 time = { version = "0.3", features = ["formatting", "parsing"] }
 rusty-leveldb = "4"
 
-# Native Fast Tools host (in-place code read/search/patch/structured/syntax)
+# Native Fast Tools host (shared pure-Rust crate with crates/saint-server)
+saint-fast-tools = { path = "../../crates/saint-fast-tools" }
 xxhash-rust = { version = "0.8", features = ["xxh32"] }
 memchr = "2"
 ignore = "0.4"

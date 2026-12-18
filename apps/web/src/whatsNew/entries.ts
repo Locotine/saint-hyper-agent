@@ -26,6 +26,12 @@ export const WHATS_NEW_ENTRIES: readonly WhatsNewEntry[] = [
     date: "Dec 18",
     features: [
       {
+        id: "in-process-native-rust-fast-tools-mcp",
+        title: "In-Process Native Rust Fast Tools (Local & Remote SSH)",
+        description:
+          "Extracted the pure-Rust Fast Tools engine into a shared crate and exposed it directly via an authenticated MCP endpoint inside saint-server, auto-injected into Claude and Codex turns so fast repo mapping, search, reading, batching, and atomic patching work on both local and remote SSH hosts.",
+      },
+      {
         id: "native-provider-usage-rings-and-path-hydration",
         title: "Native Provider Usage Rings & Login-Shell PATH Hydration",
         description:

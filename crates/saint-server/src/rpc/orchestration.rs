@@ -2691,6 +2691,61 @@ fn resolve_antigravity_cli_model_label(model: &str, effort: Option<&str>) -> Str
     saint_providers::generic_cli::resolve_antigravity_cli_model_label(model, effort)
 }
 
+struct FastToolsMcpTurnConfig {
+    url: String,
+    token: String,
+    temp_config_path: Option<PathBuf>,
+}
+
+impl Drop for FastToolsMcpTurnConfig {
+    fn drop(&mut self) {
+        if let Some(path) = self.temp_config_path.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+fn prepare_fast_tools_mcp_config(
+    provider: &str,
+    port: u16,
+    token: &str,
+    cwd: Option<&str>,
+) -> Option<FastToolsMcpTurnConfig> {
+    if port == 0 || token.is_empty() {
+        return None;
+    }
+    let base = format!("http://127.0.0.1:{port}/api/mcp/fast-tools");
+    let url = match cwd.filter(|s| !s.trim().is_empty()) {
+        Some(dir) => reqwest::Url::parse_with_params(&base, &[("cwd", dir)])
+            .map(|u| u.to_string())
+            .unwrap_or(base),
+        None => base,
+    };
+    let temp_config_path = if provider == "claudeAgent" {
+        let path = std::env::temp_dir()
+            .join(format!("saint-fast-tools-mcp-{}.json", Uuid::new_v4()));
+        let cfg = json!({
+            "mcpServers": {
+                "saint-fast-tools": {
+                    "type": "http",
+                    "url": url,
+                    "headers": {
+                        "Authorization": format!("Bearer {token}")
+                    }
+                }
+            }
+        });
+        std::fs::write(&path, cfg.to_string()).ok().map(|_| path)
+    } else {
+        None
+    };
+    Some(FastToolsMcpTurnConfig {
+        url,
+        token: token.to_string(),
+        temp_config_path,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_provider_command(
     bin_path: &Path,
@@ -2703,6 +2758,7 @@ fn build_provider_command(
     prompt: &str,
     settings: &Value,
     home_dir: &Path,
+    fast_tools_mcp: Option<&FastToolsMcpTurnConfig>,
 ) -> Command {
     let mut cmd = {
         #[cfg(windows)]
@@ -2777,6 +2833,11 @@ fn build_provider_command(
             } else if runtime_mode == "auto" {
                 cmd.args(["--permission-mode", "acceptEdits"]);
             }
+            if let Some(mcp) = fast_tools_mcp {
+                if let Some(cfg_path) = &mcp.temp_config_path {
+                    cmd.args(["--mcp-config", &cfg_path.to_string_lossy()]);
+                }
+            }
             if let Some(extra_args) = settings
                 .pointer("/providers/claudeAgent/launchArgs")
                 .and_then(Value::as_str)
@@ -2829,6 +2890,18 @@ fn build_provider_command(
             }
             if let Some(eff) = effort.filter(|e| !e.is_empty() && *e != "auto") {
                 cmd.args(["-c", &format!("model_reasoning_effort={eff}")]);
+            }
+            if let Some(mcp) = fast_tools_mcp {
+                cmd.args([
+                    "-c",
+                    &format!(
+                        "mcp_servers.saint_fast_tools.url={}",
+                        serde_json::to_string(&mcp.url).unwrap_or_default()
+                    ),
+                    "-c",
+                    "mcp_servers.saint_fast_tools.bearer_token_env_var=\"SAINT_FAST_TOOLS_MCP_TOKEN\"",
+                ]);
+                cmd.env("SAINT_FAST_TOOLS_MCP_TOKEN", &mcp.token);
             }
             if runtime_mode == "full-access" {
                 cmd.arg("--dangerously-bypass-approvals-and-sandbox");
@@ -3003,6 +3076,12 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
         observed_resume_id = None;
         emitted_streaming_delta = false;
 
+        let fast_tools_mcp = prepare_fast_tools_mcp_config(
+            &provider,
+            req.state.config.port,
+            &req.state.fast_tools_mcp_token,
+            req.cwd.as_deref(),
+        );
         let mut cmd = build_provider_command(
             &bin_path,
             &provider,
@@ -3014,7 +3093,12 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
             &req.prompt,
             &settings,
             &req.state.config.home_dir,
+            fast_tools_mcp.as_ref(),
         );
+        if let Some(mcp) = &fast_tools_mcp {
+            cmd.env("SAINT_FAST_TOOLS_MCP_URL", &mcp.url)
+                .env("SAINT_FAST_TOOLS_MCP_TOKEN", &mcp.token);
+        }
         if let Some(ref cwd) = req.cwd {
             if Path::new(cwd).is_dir() {
                 cmd.current_dir(cwd);

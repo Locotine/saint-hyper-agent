@@ -279,7 +279,6 @@ fn apply_single_jsonc_op(
         allow_comments,
         allow_trailing_commas: allow_comments,
         allow_loose_object_property_names: false,
-        ..Default::default()
     };
     let ast = parse_to_ast(text, &CollectOptions::default(), &parse_opts)
     .map_err(|err| FastToolsError::new("parse_error", format!("Invalid JSON: {err}")))?;

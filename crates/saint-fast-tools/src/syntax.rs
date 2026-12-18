@@ -352,7 +352,6 @@ pub fn check_syntax_text(file_path: &str, text: &str) -> FastToolsSyntaxResult {
             allow_comments,
             allow_trailing_commas: allow_comments,
             allow_loose_object_property_names: false,
-            ..Default::default()
         };
         return match jsonc_parser::parse_to_value(clean_text, &parse_options) {
             Ok(_) => FastToolsSyntaxResult {

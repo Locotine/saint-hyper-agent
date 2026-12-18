@@ -3675,6 +3675,7 @@ dependencies = [
  "regex",
  "reqwest 0.12.28",
  "rusty-leveldb",
+ "saint-fast-tools",
  "serde",
  "serde_json",
  "tauri",
@@ -3691,6 +3692,24 @@ dependencies = [
  "webview2-com",
  "window-vibrancy 0.6.0",
  "windows",
+ "xxhash-rust",
+]
+
+[[package]]
+name = "saint-fast-tools"
+version = "1.6.3"
+dependencies = [
+ "globset",
+ "grep-matcher",
+ "grep-regex",
+ "ignore",
+ "jsonc-parser",
+ "memchr",
+ "regex",
+ "serde",
+ "serde_json",
+ "toml_edit 0.22.27",
+ "uuid",
  "xxhash-rust",
 ]
 

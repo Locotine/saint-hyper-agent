@@ -22,6 +22,7 @@ rand = { workspace = true }
 reqwest = { workspace = true }
 saint-contracts = { path = "../saint-contracts" }
 saint-core = { path = "../saint-core" }
+saint-fast-tools = { path = "../saint-fast-tools" }
 saint-git = { path = "../saint-git" }
 saint-providers = { path = "../saint-providers" }
 saint-sqlite = { path = "../saint-sqlite" }

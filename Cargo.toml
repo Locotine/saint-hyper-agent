@@ -3,6 +3,7 @@ resolver = "2"
 members = [
   "crates/saint-contracts",
   "crates/saint-core",
+  "crates/saint-fast-tools",
   "crates/saint-git",
   "crates/saint-providers",
   "crates/saint-sqlite",

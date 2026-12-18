@@ -10,7 +10,7 @@ const BASE36_CHARS: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
 
 /// Trim trailing ASCII horizontal whitespace (' ', '\t', '\r') matching the TS engine.
 pub fn trim_trailing_line_whitespace(line: &str) -> &str {
-    line.trim_end_matches(|c| c == ' ' || c == '\t' || c == '\r')
+    line.trim_end_matches([' ', '\t', '\r'])
 }
 
 /// Two-character lowercase base36 hash (`00`..`zz`) of a line ignoring trailing whitespace.
@@ -52,7 +52,7 @@ pub fn parse_anchor(anchor: &str) -> Option<ParsedAnchor> {
     if hash_part.len() != 2
         || !hash_part
             .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'z').contains(&b))
+            .all(|b| b.is_ascii_digit() || b.is_ascii_lowercase())
     {
         return None;
     }

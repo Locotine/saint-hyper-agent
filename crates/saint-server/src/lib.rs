@@ -10,6 +10,7 @@ use std::sync::Arc;
 pub mod auth;
 pub mod config;
 pub mod db_routes;
+pub mod fast_tools_mcp;
 pub mod git_routes;
 pub mod gitlab_auth;
 pub mod http_native;
@@ -147,6 +148,7 @@ pub struct AppState {
     pub active_turn_cancels:
         Arc<Mutex<std::collections::HashMap<String, tokio::sync::oneshot::Sender<()>>>>,
     pub html_preview_grants: Arc<std::sync::Mutex<std::collections::HashMap<String, (PathBuf, String)>>>,
+    pub fast_tools_mcp_token: String,
 }
 
 pub struct UiSyncState {
@@ -315,6 +317,7 @@ impl AppState {
             last_ws_activity_at: Arc::new(std::sync::Mutex::new(std::time::Instant::now())),
             active_turn_cancels: Arc::new(Mutex::new(std::collections::HashMap::new())),
             html_preview_grants: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            fast_tools_mcp_token: format!("ft-{}", uuid::Uuid::new_v4()),
         }
     }
 
@@ -469,7 +472,11 @@ pub fn build_router(state: AppState) -> Router {
                 post(http_native::post_voice_transcribe).options(http_native::options_cors_preflight),
             )
             .route("/api/remote-ssh/state", get(http_native::get_remote_ssh_state))
-            .route("/api/lan-relay/session", get(http_native::get_lan_relay_session));
+            .route("/api/lan-relay/session", get(http_native::get_lan_relay_session))
+            .route(
+                "/api/mcp/fast-tools",
+                post(fast_tools_mcp::post_mcp_fast_tools),
+            );
     }
 
     router.fallback(proxy_fallback).with_state(Arc::new(state))

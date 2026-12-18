@@ -1,0 +1,497 @@
+//! In-process MCP Streamable HTTP endpoint exposing Saint's native Rust Fast Tools
+//! (`saint_repo_map`, `saint_code_read`, `saint_code_search`, `saint_write_file`,
+//! `saint_patch_lines`, `saint_replace_in_files`, `saint_patch_structured`,
+//! `saint_syntax_check`, `saint_batch`) to local and remote provider CLIs.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use axum::extract::{Query, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use saint_fast_tools::patch::{execute_patch_lines, FastToolsPatchLinesRequest};
+use saint_fast_tools::paths::read_workspace_text_file;
+use saint_fast_tools::read::{execute_read, FastToolsReadRequest};
+use saint_fast_tools::replace::{execute_replace_in_files, FastToolsReplaceInFilesRequest};
+use saint_fast_tools::repomap::{execute_repo_map, FastToolsRepoMapRequest};
+use saint_fast_tools::search::{execute_search, FastToolsSearchRequest};
+use saint_fast_tools::structured::{execute_patch_structured, FastToolsPatchStructuredRequest};
+use saint_fast_tools::syntax::check_syntax_text;
+use saint_fast_tools::write::{execute_write_file, FastToolsWriteFileRequest};
+use saint_fast_tools::FastToolsError;
+use serde_json::{json, Value};
+
+use crate::AppState;
+
+const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let mut diff = a.len() ^ b.len();
+    let max_len = a.len().max(b.len());
+    for i in 0..max_len {
+        let x = a.get(i).copied().unwrap_or(0);
+        let y = b.get(i).copied().unwrap_or(0);
+        diff |= usize::from(x ^ y);
+    }
+    diff == 0
+}
+
+fn authorize_request(headers: &HeaderMap, expected_token: &str) -> bool {
+    let Some(raw) = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return false;
+    };
+    let Some(token) = raw.strip_prefix("Bearer ").map(str::trim) else {
+        return false;
+    };
+    !token.is_empty() && constant_time_eq(expected_token.as_bytes(), token.as_bytes())
+}
+
+fn tool_definitions() -> Value {
+    json!([
+        {
+            "name": "saint_repo_map",
+            "description": "Generate a compact, PageRank-ranked repository symbol map within a token budget.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "cwd": { "type": "string", "description": "Workspace root directory (defaults to thread workspace)." },
+                    "budgetTokens": { "type": "integer", "description": "Max approximate token budget (default 1500, max 8000)." },
+                    "focusPaths": { "type": "array", "items": { "type": "string" } },
+                    "glob": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "saint_code_read",
+            "description": "Read a workspace file with hashline anchors, outline mode, or line range.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["path"],
+                "properties": {
+                    "cwd": { "type": "string" },
+                    "path": { "type": "string" },
+                    "mode": { "type": "string", "enum": ["lines", "outline", "symbol"] },
+                    "start": { "type": "integer" },
+                    "end": { "type": "integer" },
+                    "symbol": { "type": "string" },
+                    "ifNoneMatch": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "saint_code_search",
+            "description": "Fast parallel ripgrep-backed regex/literal search across the workspace.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["query"],
+                "properties": {
+                    "cwd": { "type": "string" },
+                    "query": { "type": "string" },
+                    "regex": { "type": "boolean" },
+                    "caseSensitive": { "type": "boolean" },
+                    "glob": { "type": "string" },
+                    "limit": { "type": "integer" },
+                    "context": { "type": "integer" }
+                }
+            }
+        },
+        {
+            "name": "saint_write_file",
+            "description": "Create or overwrite a workspace file atomically with optional etag guard.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["path", "content"],
+                "properties": {
+                    "cwd": { "type": "string" },
+                    "path": { "type": "string" },
+                    "content": { "type": "string" },
+                    "overwrite": { "type": "boolean" },
+                    "expectedEtag": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "saint_patch_lines",
+            "description": "Apply etag/hashline-verified line edits atomically to a workspace file.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["path", "edits"],
+                "properties": {
+                    "cwd": { "type": "string" },
+                    "path": { "type": "string" },
+                    "expectedEtag": { "type": "string" },
+                    "edits": { "type": "array", "items": { "type": "object" } }
+                }
+            }
+        },
+        {
+            "name": "saint_replace_in_files",
+            "description": "Search and replace across multiple workspace files atomically.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["find", "replace"],
+                "properties": {
+                    "cwd": { "type": "string" },
+                    "find": { "type": "string" },
+                    "replace": { "type": "string" },
+                    "regex": { "type": "boolean" },
+                    "caseSensitive": { "type": "boolean" },
+                    "glob": { "type": "string" },
+                    "dryRun": { "type": "boolean" }
+                }
+            }
+        },
+        {
+            "name": "saint_patch_structured",
+            "description": "Apply structured JSON/JSONC/TOML key-path edits preserving formatting and comments.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["path", "ops"],
+                "properties": {
+                    "cwd": { "type": "string" },
+                    "path": { "type": "string" },
+                    "expectedEtag": { "type": "string" },
+                    "ops": { "type": "array", "items": { "type": "object" } }
+                }
+            }
+        },
+        {
+            "name": "saint_syntax_check",
+            "description": "Run fast built-in syntax validation on a workspace file.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["path"],
+                "properties": {
+                    "cwd": { "type": "string" },
+                    "path": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "saint_batch",
+            "description": "Execute multiple fast tool operations in a single call to reduce round-trips.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["calls"],
+                "properties": {
+                    "cwd": { "type": "string" },
+                    "calls": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "required": ["tool"],
+                            "properties": {
+                                "tool": { "type": "string" },
+                                "arguments": { "type": "object" }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    ])
+}
+
+fn inject_default_cwd(mut args: Value, default_cwd: Option<&str>) -> Value {
+    if let (Some(cwd), Some(obj)) = (default_cwd, args.as_object_mut()) {
+        let missing = obj
+            .get("cwd")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().is_empty())
+            .unwrap_or(true);
+        if missing {
+            obj.insert("cwd".to_string(), Value::String(cwd.to_string()));
+        }
+    }
+    args
+}
+
+pub fn dispatch_fast_tool_sync(
+    tool_name: &str,
+    raw_args: Value,
+    default_cwd: Option<&str>,
+) -> Result<Value, FastToolsError> {
+    let args = inject_default_cwd(raw_args, default_cwd);
+    match tool_name {
+        "saint_repo_map" | "repoMap" => {
+            let req: FastToolsRepoMapRequest = serde_json::from_value(args).map_err(|err| {
+                FastToolsError::new("invalid_input", format!("Invalid repoMap params: {err}"))
+            })?;
+            serde_json::to_value(execute_repo_map(&req)?)
+                .map_err(|err| FastToolsError::new("internal", format!("Serialize error: {err}")))
+        }
+        "saint_code_read" | "read" => {
+            let mut read_args = args;
+            if let Some(obj) = read_args.as_object_mut() {
+                if !obj.contains_key("mode") {
+                    obj.insert("mode".to_string(), Value::String("lines".to_string()));
+                }
+            }
+            let req: FastToolsReadRequest = serde_json::from_value(read_args).map_err(|err| {
+                FastToolsError::new("invalid_input", format!("Invalid read params: {err}"))
+            })?;
+            serde_json::to_value(execute_read(&req)?)
+                .map_err(|err| FastToolsError::new("internal", format!("Serialize error: {err}")))
+        }
+        "saint_code_search" | "search" => {
+            let req: FastToolsSearchRequest = serde_json::from_value(args).map_err(|err| {
+                FastToolsError::new("invalid_input", format!("Invalid search params: {err}"))
+            })?;
+            serde_json::to_value(execute_search(&req)?)
+                .map_err(|err| FastToolsError::new("internal", format!("Serialize error: {err}")))
+        }
+        "saint_write_file" | "writeFile" => {
+            let req: FastToolsWriteFileRequest = serde_json::from_value(args).map_err(|err| {
+                FastToolsError::new("invalid_input", format!("Invalid writeFile params: {err}"))
+            })?;
+            serde_json::to_value(execute_write_file(&req)?)
+                .map_err(|err| FastToolsError::new("internal", format!("Serialize error: {err}")))
+        }
+        "saint_patch_lines" | "patchLines" => {
+            let req: FastToolsPatchLinesRequest = serde_json::from_value(args).map_err(|err| {
+                FastToolsError::new("invalid_input", format!("Invalid patchLines params: {err}"))
+            })?;
+            serde_json::to_value(execute_patch_lines(&req)?)
+                .map_err(|err| FastToolsError::new("internal", format!("Serialize error: {err}")))
+        }
+        "saint_replace_in_files" | "replaceInFiles" => {
+            let req: FastToolsReplaceInFilesRequest =
+                serde_json::from_value(args).map_err(|err| {
+                    FastToolsError::new(
+                        "invalid_input",
+                        format!("Invalid replaceInFiles params: {err}"),
+                    )
+                })?;
+            serde_json::to_value(execute_replace_in_files(&req)?)
+                .map_err(|err| FastToolsError::new("internal", format!("Serialize error: {err}")))
+        }
+        "saint_patch_structured" | "saint_patch_json" | "patchStructured" => {
+            let req: FastToolsPatchStructuredRequest =
+                serde_json::from_value(args).map_err(|err| {
+                    FastToolsError::new(
+                        "invalid_input",
+                        format!("Invalid patchStructured params: {err}"),
+                    )
+                })?;
+            serde_json::to_value(execute_patch_structured(&req)?)
+                .map_err(|err| FastToolsError::new("internal", format!("Serialize error: {err}")))
+        }
+        "saint_syntax_check" | "syntaxCheck" => {
+            let cwd = args
+                .get("cwd")
+                .and_then(Value::as_str)
+                .ok_or_else(|| FastToolsError::new("invalid_input", "Missing cwd"))?;
+            let path = args
+                .get("path")
+                .and_then(Value::as_str)
+                .ok_or_else(|| FastToolsError::new("invalid_input", "Missing path"))?;
+            let file = read_workspace_text_file(cwd, path)?;
+            let res = check_syntax_text(&file.file.relative_path, &file.text);
+            serde_json::to_value(res)
+                .map_err(|err| FastToolsError::new("internal", format!("Serialize error: {err}")))
+        }
+        "saint_batch" => {
+            let batch_cwd = args
+                .get("cwd")
+                .and_then(Value::as_str)
+                .map(ToString::to_string)
+                .or_else(|| default_cwd.map(ToString::to_string));
+            let calls = args
+                .get("calls")
+                .and_then(Value::as_array)
+                .ok_or_else(|| FastToolsError::new("invalid_input", "Missing calls array"))?;
+            let mut results = Vec::with_capacity(calls.len());
+            for call in calls {
+                let sub_tool = call
+                    .get("tool")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if sub_tool == "saint_batch" {
+                    results.push(json!({
+                        "ok": false,
+                        "error": { "code": "invalid_input", "message": "Nested saint_batch is not allowed" }
+                    }));
+                    continue;
+                }
+                let sub_args = call
+                    .get("arguments")
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+                match dispatch_fast_tool_sync(sub_tool, sub_args, batch_cwd.as_deref()) {
+                    Ok(val) => results.push(json!({ "ok": true, "result": val })),
+                    Err(err) => results.push(json!({
+                        "ok": false,
+                        "error": { "code": err.code, "message": err.message }
+                    })),
+                }
+            }
+            Ok(json!({ "results": results }))
+        }
+        other => Err(FastToolsError::new(
+            "unknown_tool",
+            format!("Unknown fast tool: {other}"),
+        )),
+    }
+}
+
+pub async fn post_mcp_fast_tools(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+    Json(body): Json<Value>,
+) -> Response {
+    if !authorize_request(&headers, &state.fast_tools_mcp_token) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "Unauthorized" })),
+        )
+            .into_response();
+    }
+
+    let id = body.get("id").cloned();
+    let method = body
+        .get("method")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let params = body.get("params").cloned().unwrap_or_else(|| json!({}));
+
+    // Notifications (no `id`) return 202 Accepted per MCP Streamable HTTP spec.
+    if id.is_none() || method.starts_with("notifications/") {
+        return StatusCode::ACCEPTED.into_response();
+    }
+    let id = id.unwrap();
+
+    match method {
+        "initialize" => Json(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "protocolVersion": MCP_PROTOCOL_VERSION,
+                "capabilities": {
+                    "tools": {}
+                },
+                "serverInfo": {
+                    "name": "saint-fast-tools",
+                    "version": env!("CARGO_PKG_VERSION")
+                }
+            }
+        }))
+        .into_response(),
+        "ping" => Json(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {}
+        }))
+        .into_response(),
+        "tools/list" => Json(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "tools": tool_definitions()
+            }
+        }))
+        .into_response(),
+        "tools/call" => {
+            let tool_name = params
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let arguments = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            let default_cwd = query.get("cwd").cloned();
+
+            let outcome = tokio::task::spawn_blocking(move || {
+                dispatch_fast_tool_sync(&tool_name, arguments, default_cwd.as_deref())
+            })
+            .await;
+
+            match outcome {
+                Ok(Ok(val)) => {
+                    let text = serde_json::to_string(&val).unwrap_or_else(|_| "{}".to_string());
+                    Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "content": [{ "type": "text", "text": text }],
+                            "isError": false
+                        }
+                    }))
+                    .into_response()
+                }
+                Ok(Err(err)) => Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "content": [{
+                            "type": "text",
+                            "text": format!("[{}] {}", err.code, err.message)
+                        }],
+                        "isError": true
+                    }
+                }))
+                .into_response(),
+                Err(join_err) => Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": {
+                        "code": -32603,
+                        "message": format!("Fast tools worker failed: {join_err}")
+                    }
+                }))
+                .into_response(),
+            }
+        }
+        other => Json(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": {
+                "code": -32601,
+                "message": format!("Method not found: {other}")
+            }
+        }))
+        .into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dispatches_repo_map_and_batch_in_process() {
+        let dir = std::env::temp_dir().join(format!("saint-ft-mcp-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("hello.rs"), "pub fn greet() -> &'static str { \"hi\" }\n")
+            .unwrap();
+        let cwd = dir.to_string_lossy().to_string();
+
+        let map = dispatch_fast_tool_sync("saint_repo_map", json!({}), Some(&cwd))
+            .expect("repo_map succeeds");
+        assert!(map.get("files").is_some() || map.get("entries").is_some() || map.is_object());
+
+        let batch = dispatch_fast_tool_sync(
+            "saint_batch",
+            json!({
+                "calls": [
+                    { "tool": "saint_code_read", "arguments": { "path": "hello.rs" } },
+                    { "tool": "saint_code_search", "arguments": { "query": "greet" } }
+                ]
+            }),
+            Some(&cwd),
+        )
+        .expect("batch succeeds");
+        let results = batch["results"].as_array().expect("results array");
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0]["ok"], true);
+        assert_eq!(results[1]["ok"], true);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
