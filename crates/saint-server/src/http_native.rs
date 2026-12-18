@@ -19,9 +19,9 @@ use axum::{
     http::{
         HeaderMap, HeaderValue, StatusCode,
         header::{
-            ACCEPT_ENCODING, ACCESS_CONTROL_ALLOW_CREDENTIALS, ACCESS_CONTROL_ALLOW_ORIGIN,
-            CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_ENCODING, CONTENT_TYPE, ETAG,
-            IF_NONE_MATCH, ORIGIN, VARY,
+            ACCEPT_ENCODING, ACCESS_CONTROL_ALLOW_CREDENTIALS, ACCESS_CONTROL_ALLOW_HEADERS,
+            ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_ALLOW_ORIGIN, CACHE_CONTROL,
+            CONTENT_DISPOSITION, CONTENT_ENCODING, CONTENT_TYPE, ETAG, IF_NONE_MATCH, ORIGIN, VARY,
         },
     },
     response::{IntoResponse, Response},
@@ -78,21 +78,50 @@ pub fn attach_dev_cors_headers(resp: &mut Response, req_headers: &HeaderMap) {
     let Some(origin) = req_headers.get(ORIGIN).and_then(|v| v.to_str().ok()) else {
         return;
     };
+    let trimmed = origin.trim().trim_end_matches('/');
     let dev_origin = std::env::var("VITE_DEV_SERVER_URL").ok();
     let allowed = dev_origin
         .as_deref()
-        .is_some_and(|d| d.trim_end_matches('/') == origin.trim_end_matches('/'))
-        || origin.starts_with("http://127.0.0.1:")
-        || origin.starts_with("http://localhost:");
+        .is_some_and(|d| d.trim_end_matches('/') == trimmed)
+        || matches!(
+            trimmed,
+            "http://tauri.localhost"
+                | "https://tauri.localhost"
+                | "tauri://localhost"
+                | "saint://app"
+                | "saint-beta://app"
+                | "saint-canary://app"
+                | "saint-cua://app"
+        )
+        || trimmed.starts_with("http://127.0.0.1:")
+        || trimmed == "http://127.0.0.1"
+        || trimmed.starts_with("http://localhost:")
+        || trimmed == "http://localhost"
+        || trimmed.starts_with("http://[::1]:")
+        || trimmed == "http://[::1]";
     if allowed {
         if let Ok(hv) = HeaderValue::from_str(origin) {
             resp.headers_mut().insert(ACCESS_CONTROL_ALLOW_ORIGIN, hv);
             resp.headers_mut()
                 .insert(ACCESS_CONTROL_ALLOW_CREDENTIALS, HeaderValue::from_static("true"));
+            resp.headers_mut().insert(
+                ACCESS_CONTROL_ALLOW_HEADERS,
+                HeaderValue::from_static("content-type, authorization"),
+            );
+            resp.headers_mut().insert(
+                ACCESS_CONTROL_ALLOW_METHODS,
+                HeaderValue::from_static("GET, POST, OPTIONS"),
+            );
             resp.headers_mut()
                 .insert(VARY, HeaderValue::from_static("Origin"));
         }
     }
+}
+
+pub async fn options_cors_preflight(headers: HeaderMap) -> Response {
+    let mut resp = StatusCode::NO_CONTENT.into_response();
+    attach_dev_cors_headers(&mut resp, &headers);
+    resp
 }
 
 pub async fn get_ws_negotiate(
@@ -315,6 +344,209 @@ pub async fn get_attachment(
         }
         Err(_) => (StatusCode::NOT_FOUND, Json(json!({ "error": "Attachment not found." }))).into_response(),
     }
+}
+
+pub async fn get_local_image(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    if state.config.requires_auth() && auth::authenticate_headers(&state, &headers).is_none() {
+        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "Authentication required." }))).into_response();
+    }
+    let Some(raw_path) = params.get("path").map(|s| s.trim()).filter(|s| !s.is_empty()) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "Missing path query parameter." }))).into_response();
+    };
+    let target = if let Some(cwd) = params.get("cwd").map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        if Path::new(raw_path).is_absolute() {
+            let Ok(canon_root) = std::fs::canonicalize(cwd) else {
+                return (StatusCode::BAD_REQUEST, Json(json!({ "error": "Workspace root does not exist." }))).into_response();
+            };
+            let Ok(canon_file) = std::fs::canonicalize(raw_path) else {
+                return (StatusCode::NOT_FOUND, Json(json!({ "error": "File not found." }))).into_response();
+            };
+            if !canon_file.starts_with(&canon_root) {
+                return (StatusCode::FORBIDDEN, Json(json!({ "error": "Path escapes workspace root." }))).into_response();
+            }
+            canon_file
+        } else {
+            match resolve_contained_path(Path::new(cwd), raw_path) {
+                Ok(p) => p,
+                Err(msg) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))).into_response(),
+            }
+        }
+    } else {
+        let Ok(canon_file) = std::fs::canonicalize(raw_path) else {
+            return (StatusCode::NOT_FOUND, Json(json!({ "error": "File not found." }))).into_response();
+        };
+        let allowed_roots = [
+            std::fs::canonicalize(&state.config.base_dir).ok(),
+            std::fs::canonicalize(&state.config.attachments_dir).ok(),
+            std::fs::canonicalize(std::env::temp_dir()).ok(),
+        ];
+        if !allowed_roots
+            .iter()
+            .flatten()
+            .any(|root| canon_file.starts_with(root))
+        {
+            return (StatusCode::FORBIDDEN, Json(json!({ "error": "Path is outside allowed preview roots." }))).into_response();
+        }
+        canon_file
+    };
+    match tokio::fs::read(&target).await {
+        Ok(bytes) => {
+            let mime = mime_guess::from_path(&target).first_or_octet_stream();
+            let total = bytes.len();
+            if let Some(range_hdr) = headers.get("range").and_then(|v| v.to_str().ok()) {
+                if let Some(spec) = range_hdr.strip_prefix("bytes=") {
+                    if let Some((start_s, end_s)) = spec.split_once('-') {
+                        if let Ok(start) = start_s.trim().parse::<usize>() {
+                            let end = end_s
+                                .trim()
+                                .parse::<usize>()
+                                .ok()
+                                .map(|e| e.min(total.saturating_sub(1)))
+                                .unwrap_or_else(|| total.saturating_sub(1));
+                            if start <= end && start < total {
+                                let slice = bytes[start..=end].to_vec();
+                                let mut resp = Response::new(Body::from(slice));
+                                *resp.status_mut() = StatusCode::PARTIAL_CONTENT;
+                                if let Ok(hv) = HeaderValue::from_str(mime.as_ref()) {
+                                    resp.headers_mut().insert(CONTENT_TYPE, hv);
+                                }
+                                resp.headers_mut().insert(
+                                    axum::http::header::ACCEPT_RANGES,
+                                    HeaderValue::from_static("bytes"),
+                                );
+                                if let Ok(cr) = HeaderValue::from_str(&format!("bytes {start}-{end}/{total}")) {
+                                    resp.headers_mut().insert(axum::http::header::CONTENT_RANGE, cr);
+                                }
+                                attach_dev_cors_headers(&mut resp, &headers);
+                                return resp;
+                            }
+                        }
+                    }
+                }
+            }
+            let mut resp = Response::new(Body::from(bytes));
+            *resp.status_mut() = StatusCode::OK;
+            if let Ok(hv) = HeaderValue::from_str(mime.as_ref()) {
+                resp.headers_mut().insert(CONTENT_TYPE, hv);
+            }
+            resp.headers_mut().insert(
+                axum::http::header::ACCEPT_RANGES,
+                HeaderValue::from_static("bytes"),
+            );
+            attach_dev_cors_headers(&mut resp, &headers);
+            resp
+        }
+        Err(_) => (StatusCode::NOT_FOUND, Json(json!({ "error": "File not found." }))).into_response(),
+    }
+}
+
+pub async fn post_attachment_upload(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+    body: axum::body::Bytes,
+) -> Response {
+    if state.config.requires_auth() && auth::authenticate_headers(&state, &headers).is_none() {
+        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "Authentication required." }))).into_response();
+    }
+    let thread_id = params
+        .get("threadId")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("thread");
+    let raw_name = params
+        .get("name")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("attachment.bin");
+    let mime_type = params
+        .get("mimeType")
+        .map(String::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| {
+            headers
+                .get(CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.split(';').next().unwrap_or(s).trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| mime_guess::from_path(raw_name).first_or_octet_stream().to_string())
+        });
+    let kind = params
+        .get("type")
+        .map(|s| s.trim())
+        .filter(|s| matches!(*s, "image" | "file"))
+        .unwrap_or_else(|| if mime_type.starts_with("image/") { "image" } else { "file" });
+    let safe_thread: String = thread_id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .collect();
+    let id = format!("{safe_thread}-{}", uuid::Uuid::new_v4());
+    let ext = Path::new(raw_name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .filter(|e| e.len() <= 16 && e.chars().all(|c| c.is_ascii_alphanumeric()))
+        .map(|e| format!(".{e}"))
+        .unwrap_or_default();
+    let file_name = format!("{id}{ext}");
+    let _ = std::fs::create_dir_all(&state.config.attachments_dir);
+    let target = state.config.attachments_dir.join(&file_name);
+    if let Err(err) = tokio::fs::write(&target, &body).await {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("Failed to save attachment: {err}") })),
+        )
+            .into_response();
+    }
+    let mut resp = (
+        StatusCode::CREATED,
+        Json(json!({
+            "type": kind,
+            "id": id,
+            "name": raw_name,
+            "mimeType": mime_type,
+            "sizeBytes": body.len(),
+        })),
+    )
+        .into_response();
+    attach_dev_cors_headers(&mut resp, &headers);
+    resp
+}
+
+pub async fn post_attachment_cancel(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if state.config.requires_auth() && auth::authenticate_headers(&state, &headers).is_none() {
+        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "Authentication required." }))).into_response();
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
+    let id = parsed
+        .get("id")
+        .or_else(|| parsed.get("attachmentId"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    let mut cancelled = false;
+    if !id.is_empty() && !id.contains('/') && !id.contains('\\') && !id.contains("..") {
+        if let Ok(rd) = std::fs::read_dir(&state.config.attachments_dir) {
+            for entry in rd.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if (name == id || name.starts_with(&format!("{id}.")))
+                    && std::fs::remove_file(entry.path()).is_ok()
+                {
+                    cancelled = true;
+                }
+            }
+        }
+    }
+    let mut resp = Json(json!({ "cancelled": cancelled })).into_response();
+    attach_dev_cors_headers(&mut resp, &headers);
+    resp
 }
 
 pub async fn post_desktop_shutdown(headers: HeaderMap) -> Response {

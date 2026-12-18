@@ -32,11 +32,44 @@ pub fn spawn_broadcast_stream<T: serde::Serialize + Clone + Send + 'static>(
     out_tx: mpsc::Sender<String>,
 ) -> RpcOutcome {
     let handle = tokio::spawn(async move {
-        while let Ok(item) = rx.recv().await {
-            if let Ok(val) = serde_json::to_value(item) {
-                if out_tx.send(encode_chunk(&request_id, val)).await.is_err() {
-                    break;
+        loop {
+            match rx.recv().await {
+                Ok(item) => {
+                    if let Ok(val) = serde_json::to_value(item) {
+                        if out_tx.send(encode_chunk(&request_id, val)).await.is_err() {
+                            break;
+                        }
+                    }
                 }
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    });
+    RpcOutcome::Stream(handle)
+}
+
+pub fn spawn_snapshot_broadcast_stream<T: serde::Serialize + Clone + Send + 'static>(
+    initial: Value,
+    mut rx: broadcast::Receiver<T>,
+    request_id: String,
+    out_tx: mpsc::Sender<String>,
+) -> RpcOutcome {
+    let handle = tokio::spawn(async move {
+        if out_tx.send(encode_chunk(&request_id, initial)).await.is_err() {
+            return;
+        }
+        loop {
+            match rx.recv().await {
+                Ok(item) => {
+                    if let Ok(val) = serde_json::to_value(item) {
+                        if out_tx.send(encode_chunk(&request_id, val)).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => break,
             }
         }
     });

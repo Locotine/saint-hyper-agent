@@ -180,6 +180,13 @@ impl SshPassphraseCoordinator {
             .unwrap_or(false)
     }
 
+    pub fn has_remembered_passphrase(&self, host: &str) -> bool {
+        self.remembered
+            .lock()
+            .ok()
+            .is_some_and(|rem| rem.contains_key(host))
+    }
+
     pub fn get_cached_passphrase(&self, host: &str) -> Option<String> {
         if let Ok(cache) = self.session_cache.lock() {
             if let Some(p) = cache.get(host) {
@@ -296,8 +303,12 @@ impl SshPassphraseCoordinator {
         listener.set_nonblocking(true).ok()?;
         let token = Uuid::new_v4().simple().to_string();
         let stop = Arc::new(AtomicBool::new(false));
+        let used_cached = Arc::new(AtomicBool::new(false));
+        let prompted_user = Arc::new(AtomicBool::new(false));
 
         let stop_thread = Arc::clone(&stop);
+        let used_cached_thread = Arc::clone(&used_cached);
+        let prompted_user_thread = Arc::clone(&prompted_user);
         let coordinator = Arc::clone(self);
         let host_owned = host.to_string();
         let token_thread = token.clone();
@@ -312,6 +323,8 @@ impl SshPassphraseCoordinator {
                             &host_owned,
                             &token_thread,
                             &mut tried_cached,
+                            &used_cached_thread,
+                            &prompted_user_thread,
                             &on_state_change,
                         );
                     }
@@ -327,16 +340,21 @@ impl SshPassphraseCoordinator {
             port,
             token,
             stop,
+            used_cached,
+            prompted_user,
             handle: Some(handle),
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn handle_client(
         mut stream: TcpStream,
         coordinator: &Arc<Self>,
         host: &str,
         expected_token: &str,
         tried_cached: &mut bool,
+        used_cached: &AtomicBool,
+        prompted_user: &AtomicBool,
         on_state_change: &Arc<dyn Fn() + Send + Sync>,
     ) {
         let _ = stream.set_nonblocking(false);
@@ -368,6 +386,7 @@ impl SshPassphraseCoordinator {
         if !*tried_cached {
             if let Some(cached) = coordinator.get_cached_passphrase(host) {
                 *tried_cached = true;
+                used_cached.store(true, Ordering::SeqCst);
                 let _ = write!(stream, "OK\n{cached}");
                 let _ = stream.flush();
                 return;
@@ -378,6 +397,7 @@ impl SshPassphraseCoordinator {
         }
 
         // 2. Ask the user via popup dialog.
+        prompted_user.store(true, Ordering::SeqCst);
         let (tx, rx) = mpsc::channel();
         let request_id = Uuid::new_v4().to_string();
         let error = if *tried_cached {
@@ -440,10 +460,18 @@ pub struct AskpassSession {
     port: u16,
     token: String,
     stop: Arc<AtomicBool>,
+    used_cached: Arc<AtomicBool>,
+    prompted_user: Arc<AtomicBool>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
 impl AskpassSession {
+    /// True when this session served a cached/remembered passphrase and OpenSSH never
+    /// reached the interactive re-prompt (e.g. an auth failure with a single attempt).
+    pub fn used_cached_without_prompt(&self) -> bool {
+        self.used_cached.load(Ordering::SeqCst) && !self.prompted_user.load(Ordering::SeqCst)
+    }
+
     #[cfg(test)]
     pub fn port(&self) -> u16 {
         self.port
@@ -457,6 +485,10 @@ impl AskpassSession {
     /// Configures `cmd` to invoke this desktop executable as `SSH_ASKPASS` for key passphrases.
     /// Must be called BEFORE `SSH_BASE_OPTIONS` are pushed so `BatchMode=no` wins (OpenSSH
     /// uses first-match-wins for `-o` options).
+    ///
+    /// `NumberOfPasswordPrompts=3` is critical so when a cached/remembered passphrase is wrong,
+    /// OpenSSH re-invokes `SSH_ASKPASS` instead of immediately exiting 255 — letting the
+    /// coordinator clear the stale passphrase and open the popup dialog on the second attempt.
     pub fn apply_to_command(&self, cmd: &mut Command) {
         let Ok(exe) = std::env::current_exe() else {
             return;
@@ -469,7 +501,7 @@ impl AskpassSession {
             "-o",
             "KbdInteractiveAuthentication=no",
             "-o",
-            "NumberOfPasswordPrompts=1",
+            "NumberOfPasswordPrompts=3",
         ]);
         cmd.env("SSH_ASKPASS", exe);
         cmd.env("SSH_ASKPASS_REQUIRE", "force");
@@ -477,6 +509,17 @@ impl AskpassSession {
         cmd.env(ASKPASS_PORT_ENV, self.port.to_string());
         cmd.env(ASKPASS_TOKEN_ENV, &self.token);
     }
+}
+
+pub(crate) fn is_ssh_auth_or_passphrase_failure(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("permission denied")
+        || lower.contains("publickey")
+        || lower.contains("authentication failed")
+        || lower.contains("incorrect passphrase")
+        || lower.contains("bad passphrase")
+        || lower.contains("load key")
+        || lower.contains("passphrase")
 }
 
 impl Drop for AskpassSession {
@@ -566,6 +609,26 @@ mod tests {
         )
         .expect("non-passphrase");
         assert_eq!(non_pass, None);
+        assert!(session2.used_cached_without_prompt());
+
+        // 4. Overwriting a saved passphrase updates both session cache and persisted disk store.
+        coord2.store_passphrase("prod-box", "n3w-p@ss!".to_string(), true);
+        let coord3 = Arc::new(SshPassphraseCoordinator::new(&dir));
+        assert!(coord3.has_remembered_passphrase("prod-box"));
+        assert_eq!(
+            coord3.get_cached_passphrase("prod-box").as_deref(),
+            Some("n3w-p@ss!")
+        );
+
+        // 5. apply_to_command configures NumberOfPasswordPrompts=3 so OpenSSH re-prompts on wrong cached passphrase.
+        let mut cmd = Command::new("ssh");
+        session2.apply_to_command(&mut cmd);
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(args.contains(&"BatchMode=no".to_string()));
+        assert!(args.contains(&"NumberOfPasswordPrompts=3".to_string()));
 
         drop(session2);
         let _ = std::fs::remove_dir_all(&dir);

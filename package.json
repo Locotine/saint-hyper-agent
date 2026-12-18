@@ -26,7 +26,7 @@
   "type": "module",
   "scripts": {
     "dev": "node scripts/dev-runner.ts dev",
-    "dev:server": "cargo run -p saint-server",
+    "dev:server": "node scripts/dev-runner.ts dev:server",
     "dev:web": "node scripts/dev-runner.ts dev:web",
     "dev:desktop": "node scripts/dev-runner.ts dev:desktop",
     "start": "cargo run --release -p saint-server",

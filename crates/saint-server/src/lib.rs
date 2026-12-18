@@ -42,7 +42,9 @@ pub struct EventBus {
     pub todos: broadcast::Sender<serde_json::Value>,
     pub automations: broadcast::Sender<serde_json::Value>,
     pub config: broadcast::Sender<serde_json::Value>,
+    pub provider_statuses: broadcast::Sender<serde_json::Value>,
     pub settings: broadcast::Sender<serde_json::Value>,
+    pub keep_awake: broadcast::Sender<serde_json::Value>,
     pub lifecycle: broadcast::Sender<serde_json::Value>,
     pub ui_sync: broadcast::Sender<serde_json::Value>,
 }
@@ -54,7 +56,9 @@ impl Default for EventBus {
             todos: broadcast::channel(128).0,
             automations: broadcast::channel(128).0,
             config: broadcast::channel(64).0,
+            provider_statuses: broadcast::channel(64).0,
             settings: broadcast::channel(64).0,
+            keep_awake: broadcast::channel(64).0,
             lifecycle: broadcast::channel(64).0,
             ui_sync: broadcast::channel(128).0,
         }
@@ -112,11 +116,73 @@ pub struct AppState {
     pub ui_sync_state: Arc<Mutex<UiSyncState>>,
 }
 
-#[derive(Default)]
 pub struct UiSyncState {
-    pub version: u64,
+    pub state: serde_json::Value,
+    pub revision: u64,
+    pub updated_at: String,
+    pub seeded: bool,
     pub ops: Vec<serde_json::Value>,
     pub presence: std::collections::HashMap<String, serde_json::Value>,
+}
+
+impl Default for UiSyncState {
+    fn default() -> Self {
+        Self {
+            state: serde_json::json!({
+                "version": 1,
+                "seeded": false,
+                "revision": 0,
+                "updatedAt": "",
+                "projects": {
+                    "expandedProjectCwds": [],
+                    "projectOrderCwds": [],
+                    "projectNamesByCwd": {},
+                    "projectAppearanceByCwd": {},
+                    "remoteCollapsedKeys": [],
+                },
+                "threads": {
+                    "nestedOpenThreadIds": [],
+                    "pinnedProjectIds": [],
+                    "pinnedThreadIds": [],
+                    "pinnedProjectAgentIds": [],
+                    "lastVisitedAtByThreadId": {},
+                    "dismissedThreadStatusKeyByThreadId": {},
+                    "projectThreadListExtraPagesByCwd": {},
+                    "chatSectionExpanded": false,
+                    "chatThreadListExtraPages": 0,
+                },
+                "sidebar": {
+                    "showAutomationRunThreads": false,
+                    "showChatsSection": true,
+                    "showGroupsSection": true,
+                    "sidebarProjectSortOrder": "manual",
+                    "sidebarThreadSortOrder": "created_at",
+                    "sidebarThreadAttentionFirst": false,
+                    "activityViewEnabled": false,
+                    "activityScope": null,
+                    "activityGroupMode": "time",
+                    "activeSpaceId": null,
+                    "railItemOrder": [],
+                    "hiddenRailItems": [],
+                    "railShortcuts": [],
+                },
+                "appearance": {
+                    "themeMode": null,
+                    "themePackId": null,
+                },
+                "drafts": {
+                    "draftPromptByThreadId": {},
+                    "draftThreadsByThreadId": {},
+                    "queuedTurnsByThreadId": {},
+                },
+            }),
+            revision: 0,
+            updated_at: String::new(),
+            seeded: false,
+            ops: Vec::new(),
+            presence: std::collections::HashMap::new(),
+        }
+    }
 }
 
 impl AppState {
@@ -237,15 +303,65 @@ pub fn build_router(state: AppState) -> Router {
 
     if standalone {
         router = router
-            .route("/ws/negotiate", get(http_native::get_ws_negotiate))
-            .route("/api/auth/session", get(auth::get_session))
-            .route("/api/auth/bootstrap", post(auth::post_bootstrap))
-            .route("/api/auth/pairing-token", post(auth::post_pairing_token))
-            .route("/api/auth/ws-token", post(auth::post_ws_token))
-            .route("/api/auth/logout", post(auth::post_logout))
-            .route("/api/auth/clients", get(auth::get_clients))
+            .route(
+                "/ws/negotiate",
+                get(http_native::get_ws_negotiate).options(http_native::options_cors_preflight),
+            )
+            .route(
+                "/api/auth/session",
+                get(auth::get_session).options(http_native::options_cors_preflight),
+            )
+            .route(
+                "/api/auth/bootstrap",
+                post(auth::post_bootstrap).options(http_native::options_cors_preflight),
+            )
+            .route(
+                "/api/auth/bootstrap/bearer",
+                post(auth::post_bootstrap_bearer).options(http_native::options_cors_preflight),
+            )
+            .route(
+                "/api/auth/pairing-token",
+                post(auth::post_pairing_token).options(http_native::options_cors_preflight),
+            )
+            .route(
+                "/api/auth/ws-token",
+                post(auth::post_ws_token).options(http_native::options_cors_preflight),
+            )
+            .route(
+                "/api/auth/logout",
+                post(auth::post_logout).options(http_native::options_cors_preflight),
+            )
+            .route(
+                "/api/auth/pairing-links",
+                get(auth::get_pairing_links).options(http_native::options_cors_preflight),
+            )
+            .route(
+                "/api/auth/pairing-links/revoke",
+                post(auth::post_revoke_pairing_link).options(http_native::options_cors_preflight),
+            )
+            .route(
+                "/api/auth/clients",
+                get(auth::get_clients).options(http_native::options_cors_preflight),
+            )
+            .route(
+                "/api/auth/clients/revoke",
+                post(auth::post_revoke_client).options(http_native::options_cors_preflight),
+            )
+            .route(
+                "/api/auth/clients/revoke-others",
+                post(auth::post_revoke_other_clients).options(http_native::options_cors_preflight),
+            )
             .route("/api/workspace/upload", post(http_native::post_workspace_upload))
             .route("/api/workspace/download", get(http_native::get_workspace_download))
+            .route("/api/local-image", get(http_native::get_local_image))
+            .route(
+                "/api/attachments/upload",
+                post(http_native::post_attachment_upload).options(http_native::options_cors_preflight),
+            )
+            .route(
+                "/api/attachments/cancel",
+                post(http_native::post_attachment_cancel).options(http_native::options_cors_preflight),
+            )
             .route("/api/attachments/{*path}", get(http_native::get_attachment))
             .route("/attachments/{*path}", get(http_native::get_attachment))
             .route("/api/desktop/shutdown", post(http_native::post_desktop_shutdown))

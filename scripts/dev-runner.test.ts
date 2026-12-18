@@ -10,6 +10,7 @@ import {
   findFirstAvailableOffset,
   readDevRunnerBooleanEnvironment,
   resolveDevRunnerBooleanOverrides,
+  resolveModePlan,
   resolveModePortOffsets,
   resolveOffset,
 } from "./dev-runner.ts";
@@ -37,6 +38,29 @@ it.layer(NodeServices.layer)("dev-runner", (it) => {
     ]) {
       assert.ok(globalEnv.has(name), `${name} must be declared in turbo.json globalEnv`);
     }
+    assert.deepStrictEqual(resolveModePlan("dev"), {
+      runRustServer: true,
+      turboArgs: [
+        "run",
+        "dev",
+        "--ui=tui",
+        "--filter=@saint/contracts",
+        "--filter=@saint/web",
+        "--parallel",
+      ],
+    });
+    assert.deepStrictEqual(resolveModePlan("dev:server"), {
+      runRustServer: true,
+      turboArgs: null,
+    });
+    assert.deepStrictEqual(resolveModePlan("dev:web"), {
+      runRustServer: false,
+      turboArgs: ["run", "dev", "--filter=@saint/web"],
+    });
+    assert.deepStrictEqual(resolveModePlan("dev:desktop"), {
+      runRustServer: false,
+      turboArgs: ["run", "dev", "--filter=@saint/desktop-rust"],
+    });
   });
 
   describe("resolveOffset", () => {

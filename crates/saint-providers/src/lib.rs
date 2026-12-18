@@ -97,7 +97,7 @@ impl ProviderRegistry {
         )));
         reg.register(Arc::new(generic_cli::GenericCliAdapter::new(
             ProviderKind::Antigravity,
-            "antigravity",
+            "agy",
             "Antigravity",
         )));
         reg.register(Arc::new(generic_cli::GenericCliAdapter::new(

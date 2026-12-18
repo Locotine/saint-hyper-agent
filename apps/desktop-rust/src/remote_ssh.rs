@@ -13,7 +13,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
-use crate::remote_ssh_askpass::{AskpassSession, SshPassphraseCoordinator};
+use crate::remote_ssh_askpass::{
+    AskpassSession, SshPassphraseCoordinator, is_ssh_auth_or_passphrase_failure,
+};
 pub use crate::remote_ssh_askpass::{
     DesktopRemoteSshPassphrasePrompt, DesktopRemoteSshPassphraseSubmission,
 };
@@ -40,6 +42,9 @@ pub struct DesktopRemoteSshSavedHost {
     pub port: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity_file: Option<String>,
+    /// Populated dynamically in `get_state()` from `SshPassphraseCoordinator`; never persisted in saved_hosts.json.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_saved_passphrase: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,6 +63,10 @@ pub struct DesktopRemoteSshUpdateHostInput {
     #[serde(default)]
     pub previous_host: Option<String>,
     pub target: DesktopRemoteSshSavedHost,
+    #[serde(default)]
+    pub passphrase: Option<String>,
+    #[serde(default)]
+    pub clear_passphrase: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1060,11 +1069,21 @@ impl RemoteSshManager {
 
     pub fn get_state(&self) -> DesktopRemoteSshState {
         self.reconcile_tunnels();
-        let saved = self
+        let saved: Vec<DesktopRemoteSshSavedHost> = self
             .saved_hosts
             .lock()
             .map(|g| g.clone())
-            .unwrap_or_default();
+            .unwrap_or_default()
+            .into_iter()
+            .map(|mut h| {
+                h.has_saved_passphrase = if self.passphrases.has_remembered_passphrase(&h.host) {
+                    Some(true)
+                } else {
+                    None
+                };
+                h
+            })
+            .collect();
         let hosts = self
             .live_hosts
             .lock()
@@ -1230,6 +1249,7 @@ impl RemoteSshManager {
                 .or_else(|| existing.as_ref().and_then(|h| h.port)),
             identity_file: Self::sanitize_optional_field(input.identity_file.as_deref())
                 .or_else(|| existing.as_ref().and_then(|h| h.identity_file.clone())),
+            has_saved_passphrase: None,
         };
 
         if promote_to_front {
@@ -1299,6 +1319,7 @@ impl RemoteSshManager {
                 user: Self::sanitize_ssh_user(input.target.user.as_deref()),
                 port: input.target.port.filter(|p| *p > 0),
                 identity_file: Self::sanitize_optional_field(input.target.identity_file.as_deref()),
+                has_saved_passphrase: None,
             };
 
             if let Some(pos) = saved_guard
@@ -1351,6 +1372,16 @@ impl RemoteSshManager {
             self.passphrases.rename_host(prev, &host);
         }
 
+        if input.clear_passphrase {
+            self.passphrases.cancel_for_host(&host);
+            self.passphrases.clear_passphrase(&host);
+        } else if let Some(passphrase) = input.passphrase {
+            if !passphrase.is_empty() {
+                self.passphrases.cancel_for_host(&host);
+                self.passphrases.store_passphrase(&host, passphrase, true);
+            }
+        }
+
         self.notify_state_change();
         Ok(self.get_state())
     }
@@ -1398,13 +1429,18 @@ impl RemoteSshManager {
             identity_file: input
                 .identity_file
                 .or_else(|| saved_entry.as_ref().and_then(|s| s.identity_file.clone())),
+            has_saved_passphrase: None,
         };
         let extra_args = Self::ssh_connection_option_args(&merged);
         let probe_cmd = Self::test_host_probe_command(&remote_root);
+        let askpass = self.start_askpass_session(&host);
         let mut ssh_cmd = Self::ssh_program();
+        if let Some(ref session) = askpass {
+            session.apply_to_command(&mut ssh_cmd);
+        } else {
+            ssh_cmd.args(["-o", "BatchMode=yes"]);
+        }
         ssh_cmd.args([
-            "-o",
-            "BatchMode=yes",
             "-o",
             "ConnectTimeout=8",
             "-o",
@@ -1417,25 +1453,80 @@ impl RemoteSshManager {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
-        match ssh_cmd.output() {
-            Ok(output) => {
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                Ok(Self::parse_test_host_output(
-                    &host,
-                    output.status.success(),
-                    &stdout,
-                    &stderr,
-                ))
+        let mut child = match ssh_cmd.spawn() {
+            Ok(child) => child,
+            Err(err) => {
+                return Ok(DesktopRemoteSshTestResult {
+                    host,
+                    reachable: false,
+                    authenticated: false,
+                    server_running: false,
+                    message: format!("Failed to invoke ssh: {err}"),
+                });
             }
-            Err(err) => Ok(DesktopRemoteSshTestResult {
+        };
+        let read_pipe = |pipe: Option<Box<dyn std::io::Read + Send>>| {
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                if let Some(mut p) = pipe {
+                    let _ = p.read_to_end(&mut buf);
+                }
+                String::from_utf8_lossy(&buf).into_owned()
+            })
+        };
+        let stdout_thread = read_pipe(
+            child
+                .stdout
+                .take()
+                .map(|p| Box::new(p) as Box<dyn std::io::Read + Send>),
+        );
+        let stderr_thread = read_pipe(
+            child
+                .stderr
+                .take()
+                .map(|p| Box::new(p) as Box<dyn std::io::Read + Send>),
+        );
+        let mut deadline = Instant::now() + Duration::from_secs(15);
+        let status = loop {
+            if self.passphrases.has_pending_prompt_for(&host) {
+                deadline = Instant::now() + Duration::from_secs(15);
+            }
+            match child.try_wait() {
+                Ok(Some(status)) => break Some(status),
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                _ => {
+                    Self::kill_and_reap(child);
+                    break None;
+                }
+            }
+        };
+        let stdout = stdout_thread.join().unwrap_or_default();
+        let stderr = stderr_thread.join().unwrap_or_default();
+        let Some(status) = status else {
+            return Ok(DesktopRemoteSshTestResult {
                 host,
                 reachable: false,
                 authenticated: false,
                 server_running: false,
-                message: format!("Failed to invoke ssh: {err}"),
-            }),
+                message: "Timed out while testing SSH connection.".to_string(),
+            });
+        };
+        if !status.success()
+            && askpass
+                .as_ref()
+                .is_some_and(AskpassSession::used_cached_without_prompt)
+            && is_ssh_auth_or_passphrase_failure(&stderr)
+        {
+            self.passphrases.clear_passphrase(&host);
         }
+        Ok(Self::parse_test_host_output(
+            &host,
+            status.success(),
+            &stdout,
+            &stderr,
+        ))
     }
 
     /// Installs this build's server on the host when needed, starts it (or reuses any live
@@ -2627,6 +2718,14 @@ impl RemoteSshManager {
                 if let Some(mut pipe) = child.stderr.take() {
                     let _ = std::io::Read::read_to_string(&mut pipe, &mut stderr);
                 }
+                if !status.success()
+                    && askpass
+                        .as_ref()
+                        .is_some_and(AskpassSession::used_cached_without_prompt)
+                    && is_ssh_auth_or_passphrase_failure(&stderr)
+                {
+                    self.passphrases.clear_passphrase(host);
+                }
                 eprintln!(
                     "[remote-ssh] no shared connection to {host} (exit {:?}): {}",
                     status.code(),
@@ -2905,6 +3004,14 @@ impl RemoteSshManager {
                 entry.host,
                 Self::tail(&run.stderr)
             ));
+        }
+        if run.code != Some(0)
+            && _askpass
+                .as_ref()
+                .is_some_and(AskpassSession::used_cached_without_prompt)
+            && is_ssh_auth_or_passphrase_failure(&run.stderr)
+        {
+            self.passphrases.clear_passphrase(&entry.host);
         }
         Ok(run)
     }
@@ -3195,6 +3302,7 @@ impl RemoteSshManager {
             identity_file: input
                 .identity_file
                 .or_else(|| saved_entry.as_ref().and_then(|s| s.identity_file.clone())),
+            has_saved_passphrase: None,
         };
         let host_key = merged.host_key.clone().unwrap_or_default();
         let initial_root = input
@@ -4269,6 +4377,7 @@ mod tests {
             user: Some("ubuntu".to_string()),
             port: Some(2222),
             identity_file: Some("~/.ssh/id_ed25519".to_string()),
+            has_saved_passphrase: None,
         };
         assert_eq!(
             RemoteSshManager::ssh_connection_option_args(&entry),
@@ -4315,10 +4424,18 @@ mod tests {
                     user: Some("alice".to_string()),
                     port: Some(2200),
                     identity_file: Some("~/.ssh/dev_key".to_string()),
+                    has_saved_passphrase: None,
                 },
+                passphrase: Some("initial-pass".to_string()),
+                clear_passphrase: false,
             })
             .unwrap();
         assert_eq!(state.saved_hosts.len(), 1);
+        assert_eq!(state.saved_hosts[0].has_saved_passphrase, Some(true));
+        assert_eq!(
+            manager.passphrases.get_cached_passphrase("devbox").as_deref(),
+            Some("initial-pass")
+        );
         let original_key = state.saved_hosts[0].host_key.clone();
         assert!(original_key.is_some());
 
@@ -4334,7 +4451,10 @@ mod tests {
                     user: Some("bob".to_string()),
                     port: Some(22),
                     identity_file: Some("~/.ssh/id_ed25519".to_string()),
+                    has_saved_passphrase: None,
                 },
+                passphrase: Some("overwritten-pass".to_string()),
+                clear_passphrase: false,
             })
             .unwrap();
         assert_eq!(renamed.saved_hosts.len(), 1);
@@ -4342,6 +4462,32 @@ mod tests {
         assert_eq!(renamed.saved_hosts[0].host_key, original_key);
         assert_eq!(renamed.saved_hosts[0].label.as_deref(), Some("Dev Box 2"));
         assert_eq!(renamed.saved_hosts[0].user.as_deref(), Some("bob"));
+        assert_eq!(renamed.saved_hosts[0].has_saved_passphrase, Some(true));
+        assert_eq!(
+            manager.passphrases.get_cached_passphrase("devbox-2").as_deref(),
+            Some("overwritten-pass")
+        );
+
+        let cleared = manager
+            .update_host(DesktopRemoteSshUpdateHostInput {
+                previous_host: Some("devbox-2".to_string()),
+                target: DesktopRemoteSshSavedHost {
+                    host: "devbox-2".to_string(),
+                    remote_root: Some("custom/saint".to_string()),
+                    host_key: None,
+                    auto_connect: None,
+                    label: Some("Dev Box 2".to_string()),
+                    user: Some("bob".to_string()),
+                    port: Some(22),
+                    identity_file: Some("~/.ssh/id_ed25519".to_string()),
+                    has_saved_passphrase: None,
+                },
+                passphrase: None,
+                clear_passphrase: true,
+            })
+            .unwrap();
+        assert_eq!(cleared.saved_hosts[0].has_saved_passphrase, None);
+        assert_eq!(manager.passphrases.get_cached_passphrase("devbox-2"), None);
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
 
@@ -4477,6 +4623,7 @@ mod tests {
             user: None,
             port: None,
             identity_file: None,
+            has_saved_passphrase: None,
         };
         // A forward of "devbox" starts before the rename and finishes after it.
         let generation = manager.generation("devbox");
@@ -4492,7 +4639,10 @@ mod tests {
                     user: None,
                     port: None,
                     identity_file: None,
+                    has_saved_passphrase: None,
                 },
+                passphrase: None,
+                clear_passphrase: false,
             })
             .unwrap();
         assert_eq!(
@@ -4562,7 +4712,10 @@ mod tests {
                     user: None,
                     port: None,
                     identity_file: None,
+                    has_saved_passphrase: None,
                 },
+                passphrase: None,
+                clear_passphrase: false,
             })
             .unwrap();
 
@@ -4820,7 +4973,10 @@ mod tests {
                     user: None,
                     port: None,
                     identity_file: None,
+                    has_saved_passphrase: None,
                 },
+                passphrase: None,
+                clear_passphrase: false,
             })
             .unwrap();
         assert!(!manager.connect_locks.lock().unwrap().contains_key("host-beta"));
@@ -4839,6 +4995,7 @@ mod tests {
             user: Some("alice".to_string()),
             port: Some(2200),
             identity_file: Some("~/.ssh/id_devbox".to_string()),
+            has_saved_passphrase: None,
         }
     }
 

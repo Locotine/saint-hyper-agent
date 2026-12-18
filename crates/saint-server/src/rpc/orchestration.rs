@@ -678,13 +678,67 @@ pub async fn handle(
         "orchestration.unsubscribeShell" | "orchestration.unsubscribeThread" => {
             RpcOutcome::Unary(Ok(Value::Null))
         }
+        "orchestration.listProjectImports" => {
+            let providers: Vec<String> = payload
+                .get("providers")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(ToString::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let sources: Vec<Value> = providers
+                .into_iter()
+                .map(|provider| {
+                    json!({
+                        "provider": provider,
+                        "error": Value::Null,
+                    })
+                })
+                .collect();
+            RpcOutcome::Unary(Ok(json!({
+                "projects": [],
+                "sources": sources,
+            })))
+        }
+        "orchestration.listProviderDeliveryBlockers" => {
+            RpcOutcome::Unary(Ok(Value::Array(Vec::new())))
+        }
+        "orchestration.prepareQuitResume" => {
+            let requested: Vec<String> = payload
+                .get("threadIds")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(ToString::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let existing: std::collections::HashSet<String> = state
+                .db
+                .as_ref()
+                .and_then(|db| db.lock().ok()?.list_threads(None).ok())
+                .map(|threads| threads.into_iter().map(|t| t.thread_id).collect())
+                .unwrap_or_default();
+            let recorded: Vec<String> = requested
+                .into_iter()
+                .filter(|id| existing.contains(id))
+                .collect();
+            RpcOutcome::Unary(Ok(json!({
+                "recordedThreadIds": recorded,
+                "recordedAt": Utc::now().to_rfc3339(),
+            })))
+        }
         "orchestration.repairState" => {
             if let Some(ref db_path) = state.db_path {
                 let replayed = crate::orchestration_routes::replay_snapshot_from_sqlite(db_path);
                 let mut guard = state.orchestration.lock().await;
                 *guard = replayed;
             }
-            RpcOutcome::Unary(Ok(json!({ "ok": true, "repaired": true })))
+            RpcOutcome::Unary(Ok(build_snapshot(&state)))
         }
         "orchestration.settleTurnDispatch" | "orchestration.regenerateThreadTitle" => {
             RpcOutcome::Unary(Ok(json!({ "ok": true })))

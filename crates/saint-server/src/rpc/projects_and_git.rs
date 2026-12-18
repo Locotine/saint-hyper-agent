@@ -384,37 +384,47 @@ pub async fn handle(state: Arc<AppState>, method: &str, payload: Value) -> Resul
             let cwd = req_str(&payload, "cwd")?;
             let root = Path::new(cwd);
             let mut targets = Vec::new();
-            if let Ok(raw) = std::fs::read_to_string(root.join("package.json")) {
+            let pkg_path = root.join("package.json");
+            if let Ok(raw) = std::fs::read_to_string(&pkg_path) {
                 if let Ok(val) = serde_json::from_str::<Value>(&raw) {
-                    if let Some(obj) = val.get("scripts").and_then(Value::as_object) {
-                        for (name, cmd) in obj {
-                            let cmd_str = cmd.as_str().unwrap_or("");
-                            targets.push(json!({
-                                "id": format!("pkg:{name}"),
-                                "name": name,
-                                "command": cmd_str,
-                                "cwd": cwd,
-                                "source": "package.json",
-                            }));
+                    let pkg_name = val
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string);
+                    let scripts: Vec<Value> = val
+                        .get("scripts")
+                        .and_then(Value::as_object)
+                        .map(|obj| {
+                            obj.iter()
+                                .filter_map(|(name, cmd)| {
+                                    let name_trimmed = name.trim();
+                                    let cmd_trimmed = cmd.as_str()?.trim();
+                                    if name_trimmed.is_empty() || cmd_trimmed.is_empty() {
+                                        return None;
+                                    }
+                                    Some(json!({
+                                        "name": name_trimmed,
+                                        "command": cmd_trimmed,
+                                    }))
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    if !scripts.is_empty() {
+                        let mut target = json!({
+                            "cwd": cwd,
+                            "relativePath": "",
+                            "packageJsonPath": pkg_path.to_string_lossy(),
+                            "scripts": scripts,
+                        });
+                        if let Some(name) = pkg_name {
+                            target["packageName"] = Value::String(name);
                         }
+                        targets.push(target);
                     }
                 }
-            }
-            if root.join("Cargo.toml").exists() {
-                targets.push(json!({
-                    "id": "cargo:test",
-                    "name": "cargo test",
-                    "command": "cargo test",
-                    "cwd": cwd,
-                    "source": "Cargo.toml",
-                }));
-                targets.push(json!({
-                    "id": "cargo:check",
-                    "name": "cargo check",
-                    "command": "cargo check",
-                    "cwd": cwd,
-                    "source": "Cargo.toml",
-                }));
             }
             Ok(json!({ "targets": targets }))
         }
@@ -1083,20 +1093,44 @@ pub async fn handle(state: Arc<AppState>, method: &str, payload: Value) -> Resul
 
         // --- GitLab Auth / GitHub Inbox / Pull Requests ---
         "gitLabAuth.status" => {
-            let out = tokio::time::timeout(
-                std::time::Duration::from_secs(2),
-                tokio::process::Command::new("glab")
-                    .args(["auth", "status"])
-                    .output(),
-            )
-            .await
-            .ok()
-            .and_then(Result::ok);
+            let has_gitlab_login =
+                saint_providers::generic_cli::find_binary_on_path("gitlab-login");
+            let has_glab = saint_providers::generic_cli::find_binary_on_path("glab");
+            let available = has_gitlab_login || has_glab;
+            let out = if has_glab {
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    tokio::process::Command::new("glab")
+                        .args(["auth", "status"])
+                        .output(),
+                )
+                .await
+                .ok()
+                .and_then(Result::ok)
+            } else {
+                None
+            };
             let authenticated = out.as_ref().is_some_and(|o| o.status.success());
+            let status_text = out.as_ref().and_then(|o| {
+                let s = String::from_utf8_lossy(&o.stdout);
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    let e = String::from_utf8_lossy(&o.stderr);
+                    let et = e.trim();
+                    if et.is_empty() { None } else { Some(et.to_string()) }
+                } else {
+                    Some(trimmed.to_string())
+                }
+            });
             Ok(json!({
+                "available": available,
                 "authenticated": authenticated,
-                "status": if authenticated { "signed-in" } else { "signed-out" },
-                "accounts": [],
+                "expired": false,
+                "expiresAt": Value::Null,
+                "gitlabUrl": Value::Null,
+                "statusText": status_text,
+                "pendingFlow": Value::Null,
+                "lastError": Value::Null,
             }))
         }
         "gitLabAuth.logout" => {

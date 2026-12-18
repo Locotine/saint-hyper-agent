@@ -172,12 +172,57 @@ impl SqliteStore {
         .map_err(Into::into)
     }
 
+    pub fn list_active_pairing_links(
+        &self,
+        now: &str,
+    ) -> Result<Vec<AuthPairingLinkRow>, SqliteStoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, credential, method, role, subject, label, created_at, expires_at, consumed_at, revoked_at
+             FROM auth_pairing_links
+             WHERE consumed_at IS NULL AND revoked_at IS NULL AND expires_at > ?1
+             ORDER BY created_at DESC",
+        )?;
+        let rows = stmt
+            .query_map(params![now], |r| {
+                Ok(AuthPairingLinkRow {
+                    id: r.get(0)?,
+                    credential: r.get(1)?,
+                    method: r.get(2)?,
+                    role: r.get(3)?,
+                    subject: r.get(4)?,
+                    label: r.get(5)?,
+                    created_at: r.get(6)?,
+                    expires_at: r.get(7)?,
+                    consumed_at: r.get(8)?,
+                    revoked_at: r.get(9)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn revoke_pairing_link(&self, id: &str) -> Result<bool, SqliteStoreError> {
+        let changed = self.conn.execute(
+            "UPDATE auth_pairing_links SET revoked_at = ?1 WHERE id = ?2 AND revoked_at IS NULL",
+            params![now_iso(), id],
+        )?;
+        Ok(changed > 0)
+    }
+
     pub fn revoke_auth_session(&self, session_id: &str) -> Result<bool, SqliteStoreError> {
         let changed = self.conn.execute(
             "UPDATE auth_sessions SET revoked_at = ?1 WHERE session_id = ?2 AND revoked_at IS NULL",
             params![now_iso(), session_id],
         )?;
         Ok(changed > 0)
+    }
+
+    pub fn revoke_other_auth_sessions(&self, keep_session_id: &str) -> Result<usize, SqliteStoreError> {
+        let changed = self.conn.execute(
+            "UPDATE auth_sessions SET revoked_at = ?1 WHERE session_id != ?2 AND revoked_at IS NULL",
+            params![now_iso(), keep_session_id],
+        )?;
+        Ok(changed)
     }
 
     pub fn list_active_auth_sessions(&self, now: &str) -> Result<Vec<AuthSessionRow>, SqliteStoreError> {

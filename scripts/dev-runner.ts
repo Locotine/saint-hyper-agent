@@ -28,25 +28,27 @@ export const DEFAULT_SAINT_HOME = Effect.map(Effect.service(Path.Path), (path) =
   path.join(homedir(), ".saint"),
 );
 const MODE_ARGS = {
-  dev: [
-    "run",
-    "dev",
-    "--ui=tui",
-    "--filter=@saint/contracts",
-    "--filter=@saint/web",
-    "--filter=@saint/cli",
-    "--parallel",
-  ],
-  "dev:server": ["run", "dev", "--filter=@saint/cli"],
+  dev: ["run", "dev", "--ui=tui", "--filter=@saint/contracts", "--filter=@saint/web", "--parallel"],
+  "dev:server": null,
   "dev:web": ["run", "dev", "--filter=@saint/web"],
   // Tauri starts the web dev server itself (beforeDevCommand).
   "dev:desktop": ["run", "dev", "--filter=@saint/desktop-rust"],
-} as const satisfies Record<string, ReadonlyArray<string>>;
+} as const satisfies Record<string, ReadonlyArray<string> | null>;
 
 type DevMode = keyof typeof MODE_ARGS;
 type PortAvailabilityCheck<R = never> = (port: number) => Effect.Effect<boolean, never, R>;
 
 const DEV_RUNNER_MODES = Object.keys(MODE_ARGS) as Array<DevMode>;
+
+export function resolveModePlan(mode: DevMode): {
+  readonly runRustServer: boolean;
+  readonly turboArgs: ReadonlyArray<string> | null;
+} {
+  return {
+    runRustServer: mode === "dev" || mode === "dev:server",
+    turboArgs: MODE_ARGS[mode],
+  };
+}
 
 class DevRunnerError extends Data.TaggedError("DevRunnerError")<{
   readonly message: string;
@@ -210,15 +212,21 @@ export function createDevRunnerEnv({
     };
 
     const pathKey = process.platform === "win32" ? "Path" : "PATH";
-    const existingPath = output[pathKey] ?? output.PATH ?? "";
-    const inheritedPathIsUsable = existingPath.trim().length > 0;
-    const localBin = pathJoin(homedir(), ".local", "bin");
-    if (localBin.length > 0 && !existingPath.split(pathDelimiter).includes(localBin)) {
-      const augmentedPath =
-        existingPath.length > 0 ? `${localBin}${pathDelimiter}${existingPath}` : localBin;
-      output[pathKey] = augmentedPath;
+    let currentPath = output[pathKey] ?? output.PATH ?? "";
+    const inheritedPathIsUsable = currentPath.trim().length > 0;
+    for (const extraDir of [
+      pathJoin(homedir(), ".cargo", "bin"),
+      pathJoin(homedir(), ".local", "bin"),
+    ]) {
+      if (extraDir.length > 0 && !currentPath.split(pathDelimiter).includes(extraDir)) {
+        currentPath =
+          currentPath.length > 0 ? `${extraDir}${pathDelimiter}${currentPath}` : extraDir;
+      }
+    }
+    if (currentPath !== (output[pathKey] ?? output.PATH ?? "")) {
+      output[pathKey] = currentPath;
       if (pathKey === "Path") {
-        output.PATH = augmentedPath;
+        output.PATH = currentPath;
       }
     }
     // The dev runner itself is launched from the user's terminal environment.
@@ -486,37 +494,62 @@ export function runDevRunnerWithInput(input: DevRunnerCliInput) {
         ? ` selectedOffset(server=${serverOffset},web=${webOffset})`
         : "";
 
+    const plan = resolveModePlan(input.mode);
+
     yield* Effect.logInfo(
-      `[dev-runner] mode=${input.mode} source=${source}${selectionSuffix} serverPort=${String(env.SAINT_PORT)} webPort=${String(env.PORT)} baseDir=${String(env.SAINT_HOME)}`,
+      `[dev-runner] mode=${input.mode} source=${source}${selectionSuffix} serverPort=${String(env.SAINT_PORT)} webPort=${String(env.PORT)} baseDir=${String(env.SAINT_HOME)} rustServer=${String(plan.runRustServer)}`,
     );
 
     if (input.dryRun) {
       return;
     }
 
-    const child = yield* ChildProcess.make(
-      "turbo",
-      [...MODE_ARGS[input.mode], ...input.turboArgs],
-      {
-        stdin: "inherit",
-        stdout: "inherit",
-        stderr: "inherit",
-        env,
-        extendEnv: false,
-        // Windows needs shell mode to resolve .cmd shims (e.g. bun.cmd).
-        shell: process.platform === "win32",
-        // Keep turbo in the same process group so terminal signals (Ctrl+C)
-        // reach it directly. Effect defaults to detached: true on non-Windows,
-        // which would put turbo in a new group and require manual forwarding.
-        detached: false,
-        forceKillAfter: "1500 millis",
-      },
+    const commonChildOptions = {
+      stdin: "inherit" as const,
+      stdout: "inherit" as const,
+      stderr: "inherit" as const,
+      env,
+      extendEnv: false,
+      // Windows needs shell mode to resolve .cmd shims (e.g. bun.cmd).
+      shell: process.platform === "win32",
+      // Keep child processes in the same process group so terminal signals (Ctrl+C)
+      // reach them directly.
+      detached: false,
+      forceKillAfter: "1500 millis" as const,
+    };
+
+    const runRustServer = Effect.gen(function* () {
+      const serverChild = yield* ChildProcess.make(
+        "cargo",
+        ["run", "-p", "saint-server"],
+        commonChildOptions,
+      );
+      const code = yield* serverChild.exitCode;
+      return { label: "saint-server", code };
+    });
+
+    const runTurbo = (args: ReadonlyArray<string>) =>
+      Effect.gen(function* () {
+        const turboChild = yield* ChildProcess.make(
+          "turbo",
+          [...args, ...input.turboArgs],
+          commonChildOptions,
+        );
+        const code = yield* turboChild.exitCode;
+        return { label: "turbo", code };
+      });
+
+    const result = yield* Effect.scoped(
+      plan.runRustServer && plan.turboArgs !== null
+        ? Effect.raceFirst(runRustServer, runTurbo(plan.turboArgs))
+        : plan.runRustServer
+          ? runRustServer
+          : runTurbo(plan.turboArgs ?? []),
     );
 
-    const exitCode = yield* child.exitCode;
-    if (exitCode !== 0) {
+    if (result.code !== 0) {
       return yield* new DevRunnerError({
-        message: `turbo exited with code ${exitCode}`,
+        message: `${result.label} exited with code ${result.code}`,
       });
     }
   }).pipe(

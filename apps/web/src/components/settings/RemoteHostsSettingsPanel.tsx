@@ -89,6 +89,9 @@ export function RemoteHostsSettingsPanel(props: { active: boolean }) {
   const [user, setUser] = useState("");
   const [port, setPort] = useState("");
   const [identityFile, setIdentityFile] = useState("");
+  const [passphrase, setPassphrase] = useState("");
+  const [editingHasSavedPassphrase, setEditingHasSavedPassphrase] = useState(false);
+  const [clearSavedPassphrase, setClearSavedPassphrase] = useState(false);
   const [remoteRoot, setRemoteRoot] = useState("");
 
   const [importOpen, setImportOpen] = useState(false);
@@ -116,6 +119,9 @@ export function RemoteHostsSettingsPanel(props: { active: boolean }) {
     setUser("");
     setPort("");
     setIdentityFile("");
+    setPassphrase("");
+    setEditingHasSavedPassphrase(false);
+    setClearSavedPassphrase(false);
     setRemoteRoot("");
   };
 
@@ -132,6 +138,9 @@ export function RemoteHostsSettingsPanel(props: { active: boolean }) {
     setUser(row.user ?? "");
     setPort(row.port ? String(row.port) : "");
     setIdentityFile(row.identityFile ?? "");
+    setPassphrase("");
+    setEditingHasSavedPassphrase(row.hasSavedPassphrase);
+    setClearSavedPassphrase(false);
     setRemoteRoot(row.savedRemoteRoot ?? "");
     setImportOpen(false);
     setFormOpen(true);
@@ -198,7 +207,17 @@ export function RemoteHostsSettingsPanel(props: { active: boolean }) {
     const target = buildSavedHostInput(trimmed);
     setSubmittingFormAction(andConnect ? "connect" : "save");
     const savePromise = bridge.updateHost
-      ? bridge.updateHost({ previousHost: editingHost, target }).then(() => undefined)
+      ? bridge
+          .updateHost({
+            previousHost: editingHost,
+            target,
+            ...(passphrase.length > 0
+              ? { passphrase }
+              : clearSavedPassphrase
+                ? { clearPassphrase: true }
+                : {}),
+          })
+          .then(() => undefined)
       : Promise.resolve();
     void savePromise
       .then(() => {
@@ -503,6 +522,52 @@ export function RemoteHostsSettingsPanel(props: { active: boolean }) {
                       autoCapitalize="off"
                       onChange={(event) => setIdentityFile(event.target.value)}
                     />
+                  }
+                />
+                <SettingsRow
+                  title="Key passphrase"
+                  description={
+                    editingHasSavedPassphrase && !clearSavedPassphrase
+                      ? "A passphrase is saved for this host. Enter a new passphrase to overwrite it, or leave blank to keep the existing one."
+                      : clearSavedPassphrase
+                        ? "The saved passphrase will be removed when you save."
+                        : "Optional passphrase for an encrypted SSH private key. Saved for this host so connections unlock automatically."
+                  }
+                  control={
+                    <div className="flex w-full items-center gap-2 sm:w-64">
+                      <Input
+                        className="min-w-0 flex-1"
+                        type="password"
+                        autoComplete="off"
+                        aria-label="Key passphrase"
+                        value={passphrase}
+                        placeholder={
+                          editingHasSavedPassphrase && !clearSavedPassphrase
+                            ? "New passphrase to replace saved"
+                            : "Optional key passphrase"
+                        }
+                        spellCheck={false}
+                        autoCapitalize="off"
+                        onChange={(event) => {
+                          setPassphrase(event.target.value);
+                          if (event.target.value.length > 0 && clearSavedPassphrase) {
+                            setClearSavedPassphrase(false);
+                          }
+                        }}
+                      />
+                      {editingHasSavedPassphrase &&
+                      !clearSavedPassphrase &&
+                      passphrase.length === 0 ? (
+                        <Button
+                          type="button"
+                          size="xs"
+                          variant="ghost"
+                          onClick={() => setClearSavedPassphrase(true)}
+                        >
+                          Clear
+                        </Button>
+                      ) : null}
+                    </div>
                   }
                 />
                 <SettingsRow

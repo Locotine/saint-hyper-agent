@@ -124,16 +124,34 @@ pub fn parse_bearer(headers: &HeaderMap) -> Option<String> {
 }
 
 pub fn auth_descriptor(config: &ServerConfig) -> Value {
-    let methods: Vec<&str> = if config.public_url.is_some() || !config.is_loopback() {
-        vec!["one-time-token"]
-    } else if config.auth_token.is_some() {
+    let remote_reachable =
+        is_wildcard_host(&config.host) || !config.is_loopback() || config.public_url.is_some();
+    let policy = if config.mode == "desktop" {
+        if remote_reachable {
+            "remote-reachable"
+        } else {
+            "desktop-managed-local"
+        }
+    } else if remote_reachable {
+        "remote-reachable"
+    } else {
+        "loopback-browser"
+    };
+    let methods: Vec<&str> = if policy == "desktop-managed-local" {
+        vec!["desktop-bootstrap"]
+    } else if (config.mode == "desktop" && remote_reachable)
+        || (config.auth_token.is_some() && !remote_reachable)
+    {
         vec!["desktop-bootstrap", "one-time-token"]
     } else {
-        vec![]
+        vec!["one-time-token"]
     };
     json!({
+        "policy": policy,
         "required": config.requires_auth(),
         "bootstrapMethods": methods,
+        "sessionMethods": ["browser-session-cookie", "bearer-session-token"],
+        "sessionCookieName": SESSION_COOKIE_NAME,
         "cookieName": SESSION_COOKIE_NAME,
     })
 }
@@ -165,6 +183,15 @@ pub fn is_trusted_origin(origin: &str, headers: &HeaderMap, config: &ServerConfi
     if let Ok(dev_url) = std::env::var("VITE_DEV_SERVER_URL") {
         if let Ok(parsed) = reqwest::Url::parse(dev_url.trim()) {
             if parsed.origin().ascii_serialization() == trimmed {
+                return true;
+            }
+        }
+    }
+    if config.is_loopback() && config.public_url.is_none() {
+        if let Ok(parsed) = reqwest::Url::parse(trimmed) {
+            if matches!(parsed.scheme(), "http" | "https")
+                && parsed.host_str().is_some_and(is_loopback_host)
+            {
                 return true;
             }
         }
@@ -205,6 +232,19 @@ pub fn should_reject_mutation_origin(
 pub fn authenticate_headers(state: &AppState, headers: &HeaderMap) -> Option<AuthenticatedSession> {
     let now = Utc::now().to_rfc3339();
     let (token, source) = if let Some(b) = parse_bearer(headers) {
+        if state.config.is_loopback() && state.config.public_url.is_none() {
+            if let Some(expected) = &state.config.auth_token {
+                if b == *expected {
+                    return Some(AuthenticatedSession {
+                        session_id: "desktop-bootstrap".to_string(),
+                        role: "owner".to_string(),
+                        subject: "desktop-bootstrap".to_string(),
+                        method: "bearer-session-token".to_string(),
+                        credential_source: "bearer".to_string(),
+                    });
+                }
+            }
+        }
         (b, "bearer")
     } else {
         let c = parse_cookie(headers, SESSION_COOKIE_NAME)?;
@@ -338,10 +378,57 @@ pub struct BootstrapInput {
     pub credential: String,
 }
 
+fn consume_bootstrap_grant(
+    state: &AppState,
+    credential: &str,
+    now_str: &str,
+) -> Result<(String, String, Option<String>), (StatusCode, &'static str)> {
+    if state.config.is_loopback() && state.config.public_url.is_none() {
+        if let Some(expected) = &state.config.auth_token {
+            if credential == expected {
+                return Ok((
+                    "owner".to_string(),
+                    "desktop-bootstrap".to_string(),
+                    Some("Desktop app".to_string()),
+                ));
+            }
+        }
+    }
+    let Some(db_mutex) = &state.db else {
+        return Err((StatusCode::INTERNAL_SERVER_ERROR, "Database unavailable."));
+    };
+    let db = db_mutex.lock().unwrap();
+    match db.consume_pairing_link(credential, now_str) {
+        Ok(Some(link)) => Ok((link.role, link.subject, link.label)),
+        Ok(None) => Err((StatusCode::UNAUTHORIZED, "Invalid bootstrap credential.")),
+        Err(_) => Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Failed to validate bootstrap credential.",
+        )),
+    }
+}
+
 pub async fn post_bootstrap(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Json(input): Json<BootstrapInput>,
 ) -> Response {
+    let mut resp = post_bootstrap_inner(&state, &input.credential, false);
+    crate::http_native::attach_dev_cors_headers(&mut resp, &headers);
+    resp
+}
+
+pub async fn post_bootstrap_bearer(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(input): Json<BootstrapInput>,
+) -> Response {
+    let mut resp = post_bootstrap_inner(&state, &input.credential, true);
+    crate::http_native::attach_dev_cors_headers(&mut resp, &headers);
+    resp
+}
+
+fn post_bootstrap_inner(state: &AppState, credential: &str, bearer: bool) -> Response {
     let Some(db_mutex) = &state.db else {
         return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "Database unavailable." }))).into_response();
     };
@@ -350,33 +437,22 @@ pub async fn post_bootstrap(
     let expires = now + Duration::days(30);
     let expires_str = expires.to_rfc3339();
 
-    let (role, subject, label) = {
-        let db = db_mutex.lock().unwrap();
-        match db.consume_pairing_link(&input.credential, &now_str) {
-            Ok(Some(link)) => (link.role, link.subject, link.label),
-            Ok(None) => {
-                return (
-                    StatusCode::UNAUTHORIZED,
-                    Json(json!({ "error": "Invalid bootstrap credential." })),
-                )
-                    .into_response();
-            }
-            Err(_) => {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({ "error": "Failed to validate bootstrap credential." })),
-                )
-                    .into_response();
-            }
-        }
+    let (role, subject, label) = match consume_bootstrap_grant(state, credential, &now_str) {
+        Ok(grant) => grant,
+        Err((status, msg)) => return (status, Json(json!({ "error": msg }))).into_response(),
     };
 
+    let session_method = if bearer {
+        "bearer-session-token"
+    } else {
+        "browser-session-cookie"
+    };
     let session_id = generate_session_id();
     let session_row = AuthSessionRow {
         session_id: session_id.clone(),
         subject,
         role: role.clone(),
-        method: "browser-session-cookie".to_string(),
+        method: session_method.to_string(),
         client_label: label,
         client_ip_address: None,
         client_user_agent: None,
@@ -396,6 +472,17 @@ pub async fn post_bootstrap(
             .into_response();
     }
 
+    if bearer {
+        return Json(json!({
+            "authenticated": true,
+            "role": role,
+            "sessionMethod": session_method,
+            "expiresAt": expires_str,
+            "sessionToken": session_id,
+        }))
+        .into_response();
+    }
+
     let secure_flag = if state.config.public_url.is_some() { "; Secure" } else { "" };
     let cookie = format!(
         "{SESSION_COOKIE_NAME}={session_id}; HttpOnly; Path=/; SameSite=Lax{secure_flag}"
@@ -403,7 +490,7 @@ pub async fn post_bootstrap(
     let mut resp = Json(json!({
         "authenticated": true,
         "role": role,
-        "sessionMethod": "browser-session-cookie",
+        "sessionMethod": session_method,
         "expiresAt": expires_str,
     }))
     .into_response();
@@ -456,13 +543,15 @@ pub async fn post_pairing_token(
             return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "Failed to issue pairing credential." }))).into_response();
         }
     }
-    Json(json!({
+    let mut resp = Json(json!({
         "id": id,
         "credential": credential,
         "label": input.label,
         "expiresAt": expires.to_rfc3339(),
     }))
-    .into_response()
+    .into_response();
+    crate::http_native::attach_dev_cors_headers(&mut resp, &headers);
+    resp
 }
 
 pub async fn post_ws_token(
@@ -476,11 +565,13 @@ pub async fn post_ws_token(
         return (StatusCode::FORBIDDEN, Json(json!({ "error": "Trusted request origin required." }))).into_response();
     }
     let (token, expires_at) = state.auth.issue_ws_ticket(&sess.session_id);
-    Json(json!({
+    let mut resp = Json(json!({
         "token": token,
         "expiresAt": expires_at,
     }))
-    .into_response()
+    .into_response();
+    crate::http_native::attach_dev_cors_headers(&mut resp, &headers);
+    resp
 }
 
 pub async fn post_logout(
@@ -501,14 +592,15 @@ pub async fn post_logout(
     let expired = format!(
         "{SESSION_COOKIE_NAME}=; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Max-Age=0; HttpOnly; Path=/; SameSite=Lax{secure_flag}"
     );
-    let mut resp = Json(json!({ "ok": true })).into_response();
+    let mut resp = Json(json!({ "ok": true, "revoked": true })).into_response();
     if let Ok(hv) = HeaderValue::from_str(&expired) {
         resp.headers_mut().insert(SET_COOKIE, hv);
     }
+    crate::http_native::attach_dev_cors_headers(&mut resp, &headers);
     resp
 }
 
-pub async fn get_clients(
+pub async fn get_pairing_links(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Response {
@@ -516,10 +608,161 @@ pub async fn get_clients(
         return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "Authentication required." }))).into_response();
     }
     let now = Utc::now().to_rfc3339();
-    let clients = state
+    let rows = state
+        .db
+        .as_ref()
+        .and_then(|db| db.lock().ok()?.list_active_pairing_links(&now).ok())
+        .unwrap_or_default();
+    let links: Vec<Value> = rows
+        .into_iter()
+        .map(|row| {
+            let mut obj = json!({
+                "id": row.id,
+                "credential": row.credential,
+                "role": row.role,
+                "subject": row.subject,
+                "createdAt": row.created_at,
+                "expiresAt": row.expires_at,
+            });
+            if let Some(label) = row.label.filter(|s| !s.trim().is_empty()) {
+                obj["label"] = Value::String(label);
+            }
+            obj
+        })
+        .collect();
+    let mut resp = Json(Value::Array(links)).into_response();
+    crate::http_native::attach_dev_cors_headers(&mut resp, &headers);
+    resp
+}
+
+#[derive(Deserialize)]
+pub struct RevokePairingLinkInput {
+    pub id: String,
+}
+
+pub async fn post_revoke_pairing_link(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(input): Json<RevokePairingLinkInput>,
+) -> Response {
+    let Some(sess) = authenticate_headers(&state, &headers) else {
+        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "Authentication required." }))).into_response();
+    };
+    if should_reject_mutation_origin(&headers, &state.config, &sess.credential_source) {
+        return (StatusCode::FORBIDDEN, Json(json!({ "error": "Trusted request origin required." }))).into_response();
+    }
+    let revoked = state
+        .db
+        .as_ref()
+        .and_then(|db| db.lock().ok()?.revoke_pairing_link(&input.id).ok())
+        .unwrap_or(false);
+    let mut resp = Json(json!({ "revoked": revoked })).into_response();
+    crate::http_native::attach_dev_cors_headers(&mut resp, &headers);
+    resp
+}
+
+pub async fn get_clients(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response {
+    let current_session = authenticate_headers(&state, &headers);
+    if state.config.requires_auth() && current_session.is_none() {
+        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "Authentication required." }))).into_response();
+    }
+    let current_id = current_session.as_ref().map(|s| s.session_id.as_str());
+    let now = Utc::now().to_rfc3339();
+    let rows = state
         .db
         .as_ref()
         .and_then(|db| db.lock().ok()?.list_active_auth_sessions(&now).ok())
         .unwrap_or_default();
-    Json(json!({ "clients": clients })).into_response()
+    let clients: Vec<Value> = rows
+        .into_iter()
+        .map(|row| {
+            let mut meta = json!({
+                "deviceType": match row.client_device_type.as_str() {
+                    "desktop" | "mobile" | "tablet" | "bot" => row.client_device_type.as_str(),
+                    _ => "unknown",
+                }
+            });
+            if let Some(label) = row.client_label.filter(|s| !s.trim().is_empty()) {
+                meta["label"] = Value::String(label);
+            }
+            if let Some(ip) = row.client_ip_address.filter(|s| !s.trim().is_empty()) {
+                meta["ipAddress"] = Value::String(ip);
+            }
+            if let Some(ua) = row.client_user_agent.filter(|s| !s.trim().is_empty()) {
+                meta["userAgent"] = Value::String(ua);
+            }
+            if let Some(os) = row.client_os.filter(|s| !s.trim().is_empty()) {
+                meta["os"] = Value::String(os);
+            }
+            if let Some(browser) = row.client_browser.filter(|s| !s.trim().is_empty()) {
+                meta["browser"] = Value::String(browser);
+            }
+            json!({
+                "sessionId": row.session_id,
+                "subject": row.subject,
+                "role": row.role,
+                "method": row.method,
+                "client": meta,
+                "issuedAt": row.issued_at,
+                "expiresAt": row.expires_at,
+                "lastConnectedAt": row.last_connected_at,
+                "connected": current_id == Some(row.session_id.as_str()),
+                "current": current_id == Some(row.session_id.as_str()),
+            })
+        })
+        .collect();
+    let mut resp = Json(Value::Array(clients)).into_response();
+    crate::http_native::attach_dev_cors_headers(&mut resp, &headers);
+    resp
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RevokeClientInput {
+    pub session_id: String,
+}
+
+pub async fn post_revoke_client(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(input): Json<RevokeClientInput>,
+) -> Response {
+    let Some(sess) = authenticate_headers(&state, &headers) else {
+        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "Authentication required." }))).into_response();
+    };
+    if should_reject_mutation_origin(&headers, &state.config, &sess.credential_source) {
+        return (StatusCode::FORBIDDEN, Json(json!({ "error": "Trusted request origin required." }))).into_response();
+    }
+    let revoked = state
+        .db
+        .as_ref()
+        .and_then(|db| db.lock().ok()?.revoke_auth_session(&input.session_id).ok())
+        .unwrap_or(false);
+    state.auth.revoke_tickets_for_session(&input.session_id);
+    let mut resp = Json(json!({ "revoked": revoked })).into_response();
+    crate::http_native::attach_dev_cors_headers(&mut resp, &headers);
+    resp
+}
+
+pub async fn post_revoke_other_clients(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(sess) = authenticate_headers(&state, &headers) else {
+        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "Authentication required." }))).into_response();
+    };
+    if should_reject_mutation_origin(&headers, &state.config, &sess.credential_source) {
+        return (StatusCode::FORBIDDEN, Json(json!({ "error": "Trusted request origin required." }))).into_response();
+    }
+    let count = state
+        .db
+        .as_ref()
+        .and_then(|db| db.lock().ok()?.revoke_other_auth_sessions(&sess.session_id).ok())
+        .unwrap_or(0);
+    let mut resp = Json(json!({ "revokedCount": count })).into_response();
+    crate::http_native::attach_dev_cors_headers(&mut resp, &headers);
+    resp
 }

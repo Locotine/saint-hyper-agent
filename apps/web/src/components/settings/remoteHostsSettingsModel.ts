@@ -28,6 +28,7 @@ export interface RemoteHostRow {
   readonly user: string | null;
   readonly port: number | null;
   readonly identityFile: string | null;
+  readonly hasSavedPassphrase: boolean;
   readonly connectionDetails: string;
   readonly statusTone: RemoteHostStatusTone;
   readonly statusBadge: RemoteHostBadgeLabel;
@@ -236,6 +237,7 @@ export function remoteHostRows(state: DesktopRemoteSshState): RemoteHostRow[] {
       user,
       port,
       identityFile,
+      hasSavedPassphrase: saved.hasSavedPassphrase === true,
       connectionDetails: formatRemoteHostConnectionDetails({
         host: saved.host,
         user,
@@ -259,6 +261,7 @@ export function remoteHostRows(state: DesktopRemoteSshState): RemoteHostRow[] {
       user: null,
       port: null,
       identityFile: null,
+      hasSavedPassphrase: false,
       connectionDetails: formatRemoteHostConnectionDetails({ host: host.host }),
       statusTone: remoteHostStatusTone(host),
       statusBadge: remoteHostBadgeLabel(host),

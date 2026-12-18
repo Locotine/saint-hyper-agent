@@ -80,6 +80,20 @@ describe("RemoteHostsSettingsPanel", () => {
     expect(markup).toContain("Delete");
   });
 
+  it("carries hasSavedPassphrase onto remote host rows without exposing any secret", () => {
+    const rows = remoteHostRows({
+      configHosts: [],
+      defaultRemoteRoot: ".saint-remote",
+      savedHosts: [
+        { host: "with-pass", remoteRoot: null, hasSavedPassphrase: true },
+        { host: "no-pass", remoteRoot: null },
+      ],
+      hosts: [],
+    });
+    expect(rows.find((row) => row.host === "with-pass")?.hasSavedPassphrase).toBe(true);
+    expect(rows.find((row) => row.host === "no-pass")?.hasSavedPassphrase).toBe(false);
+  });
+
   it("shows Connecting spinner, disables destructive actions, and renders progress line under the card while connecting", () => {
     mockStateRef.current = {
       configHosts: [],

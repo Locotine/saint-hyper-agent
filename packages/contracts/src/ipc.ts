@@ -1053,6 +1053,8 @@ export interface DesktopRemoteSshSavedHost {
   readonly port?: number | null;
   /** Optional SSH identity key file path (`-i <path>`). */
   readonly identityFile?: string | null;
+  /** True when this desktop has a remembered passphrase stored for this host. Never carries the secret itself. */
+  readonly hasSavedPassphrase?: boolean;
 }
 
 export interface DesktopRemoteSshTestResult {
@@ -1067,6 +1069,10 @@ export interface DesktopRemoteSshUpdateHostInput {
   /** Existing host alias when renaming or updating an existing saved target. */
   readonly previousHost?: string | null;
   readonly target: DesktopRemoteSshSavedHost;
+  /** Optional new SSH key passphrase; when non-empty, overwrites any saved passphrase for this host. */
+  readonly passphrase?: string | null;
+  /** When true, removes any saved/cached passphrase for this host. */
+  readonly clearPassphrase?: boolean;
 }
 
 export interface DesktopRemoteSshHostState {
