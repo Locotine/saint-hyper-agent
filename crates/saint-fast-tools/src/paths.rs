@@ -7,6 +7,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 #[cfg(windows)]
+#[cfg(windows)]
 use std::time::Duration;
 use uuid::Uuid;
 
@@ -183,13 +184,25 @@ pub fn write_workspace_file_atomic(
         ));
     }
 
-    let mut last_err = None;
-    for attempt in 0..6u64 {
-        match fs::rename(&temp_path, target) {
-            Ok(()) => return Ok(()),
-            Err(err) => {
-                #[cfg(windows)]
-                {
+    #[cfg(not(windows))]
+    {
+        if let Err(err) = fs::rename(&temp_path, target) {
+            let _ = fs::remove_file(&temp_path);
+            return Err(FastToolsError::new(
+                "write_failed",
+                format!("Failed to replace {}: {err}", target.display()),
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    {
+        let mut last_err = None;
+        for attempt in 0..6u64 {
+            match fs::rename(&temp_path, target) {
+                Ok(()) => return Ok(()),
+                Err(err) => {
                     let retryable = matches!(
                         err.kind(),
                         std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::WouldBlock
@@ -199,23 +212,22 @@ pub fn write_workspace_file_atomic(
                         std::thread::sleep(Duration::from_millis(15 * (attempt + 1)));
                         continue;
                     }
+                    last_err = Some(err);
+                    break;
                 }
-                let _ = attempt;
-                last_err = Some(err);
-                break;
             }
         }
-    }
 
-    let _ = fs::remove_file(&temp_path);
-    Err(FastToolsError::new(
-        "write_failed",
-        format!(
-            "Failed to replace {}: {}",
-            target.display(),
-            last_err
-                .map(|e| e.to_string())
-                .unwrap_or_else(|| "unknown rename error".to_string())
-        ),
-    ))
+        let _ = fs::remove_file(&temp_path);
+        Err(FastToolsError::new(
+            "write_failed",
+            format!(
+                "Failed to replace {}: {}",
+                target.display(),
+                last_err
+                    .map(|e| e.to_string())
+                    .unwrap_or_else(|| "unknown rename error".to_string())
+            ),
+        ))
+    }
 }
