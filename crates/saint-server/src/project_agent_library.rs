@@ -447,7 +447,10 @@ async fn run_library_git(
     extra_push_env: bool,
 ) -> Result<(i32, String, String), RpcError> {
     let mut cmd = Command::new("git");
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
     cmd.current_dir(root)
+        .args(["-c", "core.autocrlf=false", "-c", "core.longpaths=true"])
         .args(args)
         .env("GIT_AUTHOR_NAME", "Saint Library")
         .env("GIT_AUTHOR_EMAIL", "library@saint.local")
@@ -492,8 +495,12 @@ async fn run_library_git_bytes(
     args: &[&str],
     allow_non_zero: bool,
 ) -> Result<(i32, Vec<u8>, String), RpcError> {
-    let output = Command::new("git")
+    let mut cmd = Command::new("git");
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
+    let output = cmd
         .current_dir(root)
+        .args(["-c", "core.autocrlf=false", "-c", "core.longpaths=true"])
         .args(args)
         .env("GIT_AUTHOR_NAME", "Saint Library")
         .env("GIT_AUTHOR_EMAIL", "library@saint.local")
