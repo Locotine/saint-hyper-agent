@@ -472,7 +472,9 @@ async fn projects_write_file_and_git_diff_match_contracts() {
     assert_eq!(branches["isRepo"].as_bool(), Some(true));
     let first_branch = &branches["branches"].as_array().expect("branches")[0];
     assert_eq!(first_branch["name"].as_str(), Some("main"));
-    assert_eq!(first_branch["isDefault"].as_bool(), Some(true));
+    // No origin/HEAD in this repo, so no branch is the default (matches the TS server).
+    assert_eq!(first_branch["isDefault"].as_bool(), Some(false));
+    assert_eq!(first_branch["isRemote"].as_bool(), Some(false));
     assert!(first_branch.get("worktreePath").is_some());
 
     let at_rev = projects_and_git::handle(
@@ -483,7 +485,9 @@ async fn projects_write_file_and_git_diff_match_contracts() {
     .await
     .expect("readFileAtRev");
     assert!(at_rev["contents"].as_str().unwrap().contains("\"Ada\""));
-    assert_eq!(at_rev["resolvedRev"].as_str(), Some("HEAD"));
+    let head_sha = StdCommand::new("git").args(["rev-parse", "HEAD"]).current_dir(&dir).output().unwrap();
+    let head_sha = String::from_utf8_lossy(&head_sha.stdout).trim().to_string();
+    assert_eq!(at_rev["resolvedRev"].as_str(), Some(head_sha.as_str()));
     assert_eq!(at_rev["missing"].as_bool(), Some(false));
     assert_eq!(at_rev["truncated"].as_bool(), Some(false));
 

@@ -12,11 +12,11 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use tokio::process::Command;
 
-use crate::AppState;
 use crate::rpc_ws::RpcError;
+use crate::AppState;
 
 pub const PULL_REQUEST_AUTO_FIX_MAX_ATTEMPTS: i64 = 3;
 const POLL_INTERVAL: Duration = Duration::from_secs(60);
@@ -316,10 +316,17 @@ pub fn build_pull_request_auto_fix_prompt(
     }
 }
 
+fn no_window_tokio_cmd(program: &str) -> Command {
+    let mut cmd = Command::new(program);
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
+    cmd
+}
+
 async fn fetch_pr_observation(cwd: &str, pr_url: &str) -> Result<PullRequestObservation, String> {
     let output = tokio::time::timeout(
         Duration::from_secs(20),
-        Command::new("gh")
+        no_window_tokio_cmd("gh")
             .current_dir(cwd)
             .args([
                 "pr",
@@ -404,7 +411,7 @@ async fn fetch_pr_observation(cwd: &str, pr_url: &str) -> Result<PullRequestObse
     })
 }
 
-fn resolve_thread_cwd(state: &AppState, thread_id: &str) -> Result<(Value, String), RpcError> {
+pub(crate) fn resolve_thread_cwd(state: &AppState, thread_id: &str) -> Result<(Value, String), RpcError> {
     let db = state
         .db
         .as_ref()
@@ -433,16 +440,12 @@ fn resolve_thread_cwd(state: &AppState, thread_id: &str) -> Result<(Value, Strin
     let project = guard
         .get_project_json(project_id)
         .map_err(|e| RpcError::new(e.to_string()))?
-        .ok_or_else(|| {
-            RpcError::new("This thread has no workspace to fix the pull request in.")
-        })?;
+        .ok_or_else(|| RpcError::new("This thread has no workspace to fix the pull request in."))?;
     let root = project["workspaceRoot"]
         .as_str()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            RpcError::new("This thread has no workspace to fix the pull request in.")
-        })?;
+        .ok_or_else(|| RpcError::new("This thread has no workspace to fix the pull request in."))?;
     Ok((thread, root.to_string()))
 }
 
@@ -460,7 +463,10 @@ pub async fn set_auto_fix(state: &AppState, params: Value) -> Result<Value, RpcE
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| {
-            RpcError::with_code("A valid GitHub pull request URL is required.", "INVALID_INPUT")
+            RpcError::with_code(
+                "A valid GitHub pull request URL is required.",
+                "INVALID_INPUT",
+            )
         })?;
     let enabled = params
         .get("enabled")
@@ -528,7 +534,7 @@ pub async fn set_auto_fix(state: &AppState, params: Value) -> Result<Value, RpcE
 }
 
 async fn inspect_checkout(cwd: &str) -> Option<(CheckoutSnapshot, String)> {
-    let branch_out = Command::new("git")
+    let branch_out = no_window_tokio_cmd("git")
         .current_dir(cwd)
         .args(["symbolic-ref", "--quiet", "--short", "HEAD"])
         .stdin(Stdio::null())
@@ -538,12 +544,14 @@ async fn inspect_checkout(cwd: &str) -> Option<(CheckoutSnapshot, String)> {
         .await
         .ok()?;
     let branch = if branch_out.status.success() {
-        let b = String::from_utf8_lossy(&branch_out.stdout).trim().to_string();
+        let b = String::from_utf8_lossy(&branch_out.stdout)
+            .trim()
+            .to_string();
         (!b.is_empty()).then_some(b)
     } else {
         None
     };
-    let head_out = Command::new("git")
+    let head_out = no_window_tokio_cmd("git")
         .current_dir(cwd)
         .args(["rev-parse", "HEAD"])
         .stdin(Stdio::null())
@@ -553,7 +561,7 @@ async fn inspect_checkout(cwd: &str) -> Option<(CheckoutSnapshot, String)> {
         .await
         .ok()?;
     let head_sha = String::from_utf8_lossy(&head_out.stdout).trim().to_string();
-    let status_out = Command::new("git")
+    let status_out = no_window_tokio_cmd("git")
         .current_dir(cwd)
         .args(["status", "--porcelain"])
         .stdin(Stdio::null())
@@ -584,7 +592,8 @@ pub async fn poll_watched_pull_requests_once(state: &AppState) {
         let Ok((thread_json, cwd)) = resolved else {
             if let Some(db) = state.db.as_ref() {
                 if let Ok(guard) = db.lock() {
-                    let _ = guard.delete_pull_request_auto_fix(&row.thread_id, &row.pull_request_url);
+                    let _ =
+                        guard.delete_pull_request_auto_fix(&row.thread_id, &row.pull_request_url);
                 }
             }
             continue;
@@ -627,8 +636,8 @@ pub async fn poll_watched_pull_requests_once(state: &AppState) {
             AutoFixDecision::Disable { .. } => {
                 if let Some(db) = state.db.as_ref() {
                     if let Ok(guard) = db.lock() {
-                        let _ =
-                            guard.delete_pull_request_auto_fix(&row.thread_id, &row.pull_request_url);
+                        let _ = guard
+                            .delete_pull_request_auto_fix(&row.thread_id, &row.pull_request_url);
                     }
                 }
             }
@@ -712,9 +721,11 @@ pub async fn poll_watched_pull_requests_once(state: &AppState) {
                     "modelSelection": thread_json["modelSelection"],
                     "createdAt": Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
                 });
-                if let Err(err) =
-                    crate::rpc::orchestration::dispatch_command(std::sync::Arc::new(state.clone()), cmd)
-                        .await
+                if let Err(err) = crate::rpc::orchestration::dispatch_command(
+                    std::sync::Arc::new(state.clone()),
+                    cmd,
+                )
+                .await
                 {
                     tracing::warn!(
                         thread_id = %row.thread_id,

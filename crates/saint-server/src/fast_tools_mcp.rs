@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use axum::extract::{Query, State};
+use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -50,6 +50,25 @@ fn authorize_request(headers: &HeaderMap, expected_token: &str) -> bool {
     !token.is_empty() && constant_time_eq(expected_token.as_bytes(), token.as_bytes())
 }
 
+pub(crate) type Grants = Arc<std::sync::Mutex<HashMap<String, Grant>>>;
+#[derive(Clone)]
+pub(crate) struct Grant {
+    pub cwd: String,
+    pub writable: bool,
+}
+impl Grant {
+    fn allows(&self, name: &str) -> bool {
+        self.writable
+            || matches!(
+                name,
+                "saint_repo_map"
+                    | "saint_code_read"
+                    | "saint_code_search"
+                    | "saint_syntax_check"
+                    | "saint_batch"
+            )
+    }
+}
 fn tool_definitions() -> Value {
     json!([
         {
@@ -58,7 +77,6 @@ fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "cwd": { "type": "string", "description": "Workspace root directory (defaults to thread workspace)." },
                     "budgetTokens": { "type": "integer", "description": "Max approximate token budget (default 1500, max 8000)." },
                     "focusPaths": { "type": "array", "items": { "type": "string" } },
                     "glob": { "type": "string" }
@@ -72,7 +90,6 @@ fn tool_definitions() -> Value {
                 "type": "object",
                 "required": ["path"],
                 "properties": {
-                    "cwd": { "type": "string" },
                     "path": { "type": "string" },
                     "mode": { "type": "string", "enum": ["lines", "outline", "symbol"] },
                     "start": { "type": "integer" },
@@ -89,7 +106,6 @@ fn tool_definitions() -> Value {
                 "type": "object",
                 "required": ["query"],
                 "properties": {
-                    "cwd": { "type": "string" },
                     "query": { "type": "string" },
                     "regex": { "type": "boolean" },
                     "caseSensitive": { "type": "boolean" },
@@ -106,7 +122,6 @@ fn tool_definitions() -> Value {
                 "type": "object",
                 "required": ["path", "content"],
                 "properties": {
-                    "cwd": { "type": "string" },
                     "path": { "type": "string" },
                     "content": { "type": "string" },
                     "overwrite": { "type": "boolean" },
@@ -121,7 +136,6 @@ fn tool_definitions() -> Value {
                 "type": "object",
                 "required": ["path", "edits"],
                 "properties": {
-                    "cwd": { "type": "string" },
                     "path": { "type": "string" },
                     "expectedEtag": { "type": "string" },
                     "edits": { "type": "array", "items": { "type": "object" } }
@@ -135,7 +149,6 @@ fn tool_definitions() -> Value {
                 "type": "object",
                 "required": ["find", "replace"],
                 "properties": {
-                    "cwd": { "type": "string" },
                     "find": { "type": "string" },
                     "replace": { "type": "string" },
                     "regex": { "type": "boolean" },
@@ -152,7 +165,6 @@ fn tool_definitions() -> Value {
                 "type": "object",
                 "required": ["path", "ops"],
                 "properties": {
-                    "cwd": { "type": "string" },
                     "path": { "type": "string" },
                     "expectedEtag": { "type": "string" },
                     "ops": { "type": "array", "items": { "type": "object" } }
@@ -166,7 +178,6 @@ fn tool_definitions() -> Value {
                 "type": "object",
                 "required": ["path"],
                 "properties": {
-                    "cwd": { "type": "string" },
                     "path": { "type": "string" }
                 }
             }
@@ -178,7 +189,6 @@ fn tool_definitions() -> Value {
                 "type": "object",
                 "required": ["calls"],
                 "properties": {
-                    "cwd": { "type": "string" },
                     "calls": {
                         "type": "array",
                         "items": {
@@ -196,26 +206,25 @@ fn tool_definitions() -> Value {
     ])
 }
 
-fn inject_default_cwd(mut args: Value, default_cwd: Option<&str>) -> Value {
-    if let (Some(cwd), Some(obj)) = (default_cwd, args.as_object_mut()) {
-        let missing = obj
-            .get("cwd")
-            .and_then(Value::as_str)
-            .map(|s| s.trim().is_empty())
-            .unwrap_or(true);
-        if missing {
-            obj.insert("cwd".to_string(), Value::String(cwd.to_string()));
-        }
+fn bind_workspace(mut args: Value, cwd: &str) -> Value {
+    if let Some(obj) = args.as_object_mut() {
+        obj.insert("cwd".into(), Value::String(cwd.into()));
     }
     args
 }
 
-pub fn dispatch_fast_tool_sync(
+fn dispatch_fast_tool_sync(
     tool_name: &str,
     raw_args: Value,
-    default_cwd: Option<&str>,
+    grant: &Grant,
 ) -> Result<Value, FastToolsError> {
-    let args = inject_default_cwd(raw_args, default_cwd);
+    if !grant.allows(tool_name) {
+        return Err(FastToolsError::new(
+            "permission_denied",
+            "Tool requires write access",
+        ));
+    }
+    let args = bind_workspace(raw_args, &grant.cwd);
     match tool_name {
         "saint_repo_map" | "repoMap" => {
             let req: FastToolsRepoMapRequest = serde_json::from_value(args).map_err(|err| {
@@ -295,33 +304,25 @@ pub fn dispatch_fast_tool_sync(
                 .map_err(|err| FastToolsError::new("internal", format!("Serialize error: {err}")))
         }
         "saint_batch" => {
-            let batch_cwd = args
-                .get("cwd")
-                .and_then(Value::as_str)
-                .map(ToString::to_string)
-                .or_else(|| default_cwd.map(ToString::to_string));
             let calls = args
                 .get("calls")
                 .and_then(Value::as_array)
                 .ok_or_else(|| FastToolsError::new("invalid_input", "Missing calls array"))?;
+            if calls.len() > 32 {
+                return Err(FastToolsError::new("invalid_input", "Maximum 32 calls"));
+            }
             let mut results = Vec::with_capacity(calls.len());
             for call in calls {
-                let sub_tool = call
-                    .get("tool")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                if sub_tool == "saint_batch" {
+                let sub_tool = call.get("tool").and_then(Value::as_str).unwrap_or_default();
+                if matches!(sub_tool, "saint_batch" | "batch") {
                     results.push(json!({
                         "ok": false,
                         "error": { "code": "invalid_input", "message": "Nested saint_batch is not allowed" }
                     }));
                     continue;
                 }
-                let sub_args = call
-                    .get("arguments")
-                    .cloned()
-                    .unwrap_or_else(|| json!({}));
-                match dispatch_fast_tool_sync(sub_tool, sub_args, batch_cwd.as_deref()) {
+                let sub_args = call.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                match dispatch_fast_tool_sync(sub_tool, sub_args, grant) {
                     Ok(val) => results.push(json!({ "ok": true, "result": val })),
                     Err(err) => results.push(json!({
                         "ok": false,
@@ -341,16 +342,19 @@ pub fn dispatch_fast_tool_sync(
 pub async fn post_mcp_fast_tools(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    Query(query): Query<HashMap<String, String>>,
     Json(body): Json<Value>,
 ) -> Response {
-    if !authorize_request(&headers, &state.fast_tools_mcp_token) {
+    let Some(grant) = state.fast_tools_grants.lock().ok().and_then(|g| {
+        g.iter()
+            .find(|(key, _)| authorize_request(&headers, key))
+            .map(|(_, v)| v.clone())
+    }) else {
         return (
             StatusCode::UNAUTHORIZED,
             Json(json!({ "error": "Unauthorized" })),
         )
             .into_response();
-    }
+    };
 
     let id = body.get("id").cloned();
     let method = body
@@ -391,7 +395,7 @@ pub async fn post_mcp_fast_tools(
             "jsonrpc": "2.0",
             "id": id,
             "result": {
-                "tools": tool_definitions()
+                "tools": tool_definitions().as_array().unwrap().iter().filter(|v|grant.allows(v["name"].as_str().unwrap_or_default())).collect::<Vec<_>>()
             }
         }))
         .into_response(),
@@ -405,10 +409,12 @@ pub async fn post_mcp_fast_tools(
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
-            let default_cwd = query.get("cwd").cloned();
+
 
             let outcome = tokio::task::spawn_blocking(move || {
-                dispatch_fast_tool_sync(&tool_name, arguments, default_cwd.as_deref())
+                let result = dispatch_fast_tool_sync(&tool_name, arguments, &grant);
+if result.is_ok() { tracing::debug!(tool = %tool_name, "Fast Tools success"); }
+result
             })
             .await;
 
@@ -465,15 +471,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn read_only_batch_cannot_write() {
+        let grant = Grant {
+            cwd: ".".into(),
+            writable: false,
+        };
+        let result = dispatch_fast_tool_sync(
+            "saint_batch",
+            json!({"calls":[{"tool":"saint_write_file"},{"tool":"patchLines"}]}),
+            &grant,
+        )
+        .unwrap();
+        for item in result["results"].as_array().unwrap() {
+            assert_eq!(item["error"]["code"], "permission_denied");
+        }
+        assert_eq!(bind_workspace(json!({"cwd":"elsewhere"}), ".")["cwd"], ".");
+    }
+    #[test]
     fn dispatches_repo_map_and_batch_in_process() {
         let dir = std::env::temp_dir().join(format!("saint-ft-mcp-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("hello.rs"), "pub fn greet() -> &'static str { \"hi\" }\n")
-            .unwrap();
+        std::fs::write(
+            dir.join("hello.rs"),
+            "pub fn greet() -> &'static str { \"hi\" }\n",
+        )
+        .unwrap();
         let cwd = dir.to_string_lossy().to_string();
 
-        let map = dispatch_fast_tool_sync("saint_repo_map", json!({}), Some(&cwd))
-            .expect("repo_map succeeds");
+        let map = dispatch_fast_tool_sync(
+            "saint_repo_map",
+            json!({}),
+            &Grant {
+                cwd: cwd.clone(),
+                writable: false,
+            },
+        )
+        .expect("repo_map succeeds");
         assert!(map.get("files").is_some() || map.get("entries").is_some() || map.is_object());
 
         let batch = dispatch_fast_tool_sync(
@@ -484,7 +517,10 @@ mod tests {
                     { "tool": "saint_code_search", "arguments": { "query": "greet" } }
                 ]
             }),
-            Some(&cwd),
+            &Grant {
+                cwd: cwd.clone(),
+                writable: false,
+            },
         )
         .expect("batch succeeds");
         let results = batch["results"].as_array().expect("results array");

@@ -45,9 +45,23 @@ function fail(name, err) {
   console.error(`[FAIL] ${name} — ${err instanceof Error ? err.message : String(err)}`);
 }
 
+function claudeSkipReason() {
+  if (process.argv.includes("--skip-live-claude")) return "skipped (--skip-live-claude)";
+  const windows = process.platform === "win32";
+  const binary = windows ? "claude.exe" : "claude";
+  if (fs.existsSync(path.join(os.homedir(), ".local/bin", binary))) return null;
+  return spawnSync(windows ? "where.exe" : "which", ["claude"]).status === 0
+    ? null
+    : "skipped (claude CLI not installed)";
+}
+
 async function check(name, fn) {
   try {
     const detail = await fn();
+    if (typeof detail === "string" && detail.startsWith("skipped (")) {
+      console.log(`[SKIP] ${name} - ${detail}`);
+      return;
+    }
     pass(name, typeof detail === "string" ? detail : "");
   } catch (err) {
     fail(name, err);
@@ -165,7 +179,12 @@ function cleanEnv(homeDir) {
   const env = { ...process.env };
   delete env.SAINT_AUTH_TOKEN;
   delete env.SAINT_RUST_UPSTREAM_URL;
+  delete env.SAINT_RUST_DB_PATH;
   delete env.SAINT_PUBLIC_URL;
+  // Keep a parent pipe open and close it for graceful shutdown, including on Windows.
+  env.SAINT_DESKTOP_PARENT_STDIN = "1";
+  delete env.SAINT_IDLE_EXIT_MS;
+  delete env.SAINT_CLIENT_SCOPED;
   env.SAINT_HOME = homeDir;
   env.SAINT_STATE_DIR = homeDir;
   env.SAINT_NO_BROWSER = "1";
@@ -174,10 +193,22 @@ function cleanEnv(homeDir) {
 }
 
 async function stopProc(proc) {
-  if (!proc || proc.killed) return;
-  proc.kill("SIGTERM");
-  await new Promise((r) => setTimeout(r, 250));
-  if (!proc.killed) proc.kill("SIGKILL");
+  if (!proc?.pid || proc.exitCode !== null || proc.signalCode !== null) return;
+  // ChildProcess.killed only means the signal was sent. Wait for the actual exit.
+  await new Promise((resolve, reject) => {
+    const force = setTimeout(() => proc.kill("SIGKILL"), 6000);
+    const deadline = setTimeout(
+      () => reject(new Error("Test process did not exit: " + proc.pid)),
+      8000,
+    );
+    proc.once("exit", () => {
+      clearTimeout(force);
+      clearTimeout(deadline);
+      resolve();
+    });
+    if (proc.stdin?.writable) proc.stdin.end();
+    else proc.kill("SIGTERM");
+  });
 }
 
 function initTempGitRepo(dir) {
@@ -207,7 +238,7 @@ async function runCoreSuite() {
     {
       cwd: ROOT,
       env: cleanEnv(home),
-      stdio: "ignore",
+      stdio: ["pipe", "ignore", "ignore"],
     },
   );
 
@@ -412,7 +443,11 @@ async function runCoreSuite() {
     );
 
     await check("WS todo.* CRUD persisted in SQLite", async () => {
-      const created = await ws.call("todo.create", { title: "Ship Rust", priority: "high" });
+      const created = await ws.call("todo.create", {
+        id: "e2e-ship",
+        title: "Ship Rust",
+        priority: "high",
+      });
       const list = await ws.call("todo.list");
       if (!list.todos.some((t) => t.id === created.id)) throw new Error("Todo missing");
       const upd = await ws.call("todo.update", { id: created.id, completed: true });
@@ -464,6 +499,8 @@ async function runCoreSuite() {
         const specs = await ws.call("flow.specs", { projectId: "proj-1" });
         if (specs.specs.length !== 1) throw new Error("Flow spec missing");
         const started = await ws.call("flow.start", {
+          template: "bugfix",
+          goal: "Check the isolated test project",
           projectId: "proj-1",
           defaultModelSelection: {
             provider: "claudeAgent",
@@ -513,9 +550,16 @@ async function runCoreSuite() {
           options: { effort: "auto" },
         },
       });
-      if (cfg.config?.revision !== 1) throw new Error(JSON.stringify(cfg));
+      // Creating the coordinator automation advances the initial config revision.
+      if (cfg.config?.revision !== 2 || !cfg.config.automationId)
+        throw new Error("Hub automation was not linked at revision 2");
       const ov = await ws.call("projectAgent.getOverview", { projectId: "hub-1" });
-      if (!ov.config || ov.config.coordinatorName !== "Lead")
+      if (
+        ov.config?.revision !== cfg.config.revision ||
+        ov.config.automationId !== cfg.config.automationId ||
+        ov.config.coordinatorName !== "Lead" ||
+        ov.config.coordinatorModelSelection?.options?.effort !== "auto"
+      )
         throw new Error("Hub config not persisted");
       await ws.call("projectAgent.delete", {
         requestId: "r-hub-del-1",
@@ -552,10 +596,8 @@ async function runCoreSuite() {
     });
 
     await check("WS live provider turn (claudeAgent) produces real assistant reply", async () => {
-      const hasClaude =
-        fs.existsSync(path.join(os.homedir(), ".local/bin/claude")) ||
-        spawnSync("which", ["claude"]).status === 0;
-      if (!hasClaude) return "skipped (claude CLI not installed)";
+      const skipReason = claudeSkipReason();
+      if (skipReason) return skipReason;
       await ws.call("orchestration.dispatchCommand", {
         commandId: "cmd-live-turn-1",
         type: "thread.turn.start",
@@ -619,7 +661,7 @@ async function runCoreSuite() {
     {
       cwd: ROOT,
       env: cleanEnv(home),
-      stdio: "ignore",
+      stdio: ["pipe", "ignore", "ignore"],
     },
   );
   try {
@@ -671,7 +713,7 @@ async function runAuthSuite() {
       "--auth-token",
       "e2e-secret-token",
     ],
-    { cwd: ROOT, env, stdio: ["ignore", "pipe", "pipe"] },
+    { cwd: ROOT, env, stdio: ["pipe", "pipe", "pipe"] },
   );
   const grab = (d) => {
     const m = d.toString().match(/\/pair#token=([A-Za-z0-9_-]+)/);
@@ -762,10 +804,16 @@ async function runAuthSuite() {
 
 async function runFrontendChromeSuite() {
   console.log("\n=== Suite 3: Real Frontend (apps/web/dist) + Standalone Rust via Chrome CDP ===");
+  const programFiles = [process.env.PROGRAMFILES, process.env["PROGRAMFILES(X86)"]].filter(Boolean);
   const chromeBin = [
     "/usr/bin/google-chrome",
     "/usr/bin/chromium",
     "/usr/bin/chromium-browser",
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    ...programFiles.flatMap((dir) => [
+      path.join(dir, "Google", "Chrome", "Application", "chrome.exe"),
+      path.join(dir, "Microsoft", "Edge", "Application", "msedge.exe"),
+    ]),
   ].find((p) => fs.existsSync(p));
   if (!chromeBin) {
     console.log("[SKIP] No Chrome/Chromium binary found; skipping CDP suite.");
@@ -791,7 +839,7 @@ async function runFrontendChromeSuite() {
     {
       cwd: ROOT,
       env: cleanEnv(home),
-      stdio: "ignore",
+      stdio: ["pipe", "ignore", "ignore"],
     },
   );
   let chrome = null;
@@ -823,7 +871,11 @@ async function runFrontendChromeSuite() {
         options: { effort: "low" },
       },
     });
-    await ws.call("todo.create", { title: "Verify Rust Frontend", priority: "high" });
+    await ws.call("todo.create", {
+      id: "e2e-verify",
+      title: "Verify Rust Frontend",
+      priority: "high",
+    });
     await ws.call("automation.create", {
       projectId: "p-1",
       name: "Daily Rust Audit",
@@ -1035,10 +1087,8 @@ async function runFrontendChromeSuite() {
       "Browser [Chat /t-1]: opens thread & receives real live claudeAgent reply in UI",
       async () => {
         await navigateAndAssertRoute("/t-1", "Chat", ["Hello from Native Rust", "saint-rust-demo"]);
-        const hasClaude =
-          fs.existsSync(path.join(os.homedir(), ".local/bin/claude")) ||
-          spawnSync("which", ["claude"]).status === 0;
-        if (hasClaude) {
+        const skipReason = claudeSkipReason();
+        if (!skipReason) {
           const neg2 = await fetch(
             `${base}/ws/negotiate?x-saint-client-build=1.5.12&x-saint-protocol-epoch=1&x-saint-protocol-min-revision=3&x-saint-protocol-max-revision=3`,
           ).then((r) => r.json());
@@ -1097,7 +1147,7 @@ async function runFrontendChromeSuite() {
           return "rendered live reply BROWSER_RUST_LIVE_OK";
         }
         await snapShot("02-chat-live.png");
-        return "opened /t-1 (claude CLI absent)";
+        return skipReason;
       },
     );
 
@@ -1148,11 +1198,139 @@ async function runFrontendChromeSuite() {
   }
 }
 
+// Remote SSH hosts are POSIX only (see stage-remote-install.ts). On Windows the
+// remote host is emulated with WSL: the linux bundle is unpacked here and run there.
+function wslAvailable() {
+  if (process.platform !== "win32") return false;
+  const r = spawnSync("wsl.exe", ["-e", "true"], { stdio: "ignore", timeout: 60_000 });
+  return r.status === 0;
+}
+
+function toWslPath(winPath) {
+  const m = /^([A-Za-z]):[\\/](.*)$/.exec(winPath);
+  if (!m) throw new Error(`Cannot map ${winPath} into WSL`);
+  return `/mnt/${m[1].toLowerCase()}/${m[2].replace(/\\/g, "/")}`;
+}
+
+function remoteHostKey(useWsl) {
+  if (process.platform === "linux" || process.platform === "darwin") {
+    return `${process.platform}-${process.arch}`;
+  }
+  return useWsl ? `linux-${process.arch}` : null;
+}
+
+function processAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err.code === "EPERM";
+  }
+}
+
+async function runHardKillContainmentSuite() {
+  console.log("\n=== Suite 4: Hard-killed server takes its process tree with it ===");
+  const name =
+    "Force-killed server stops a grandchild holding the workspace, so the folder deletes (no EPERM)";
+  if (process.platform !== "win32") {
+    await check(name, async () => "skipped (open handles do not block deletes off Windows)");
+    return;
+  }
+  const home = path.join(TMP_ROOT, "hardkill-home");
+  const work = path.join(TMP_ROOT, "hardkill-work");
+  const port = 3984;
+  const base = `http://127.0.0.1:${port}`;
+  fs.mkdirSync(home, { recursive: true });
+  fs.mkdirSync(work, { recursive: true });
+
+  const server = spawn(BIN, ["--no-browser", "--host", "127.0.0.1", "--port", String(port)], {
+    cwd: ROOT,
+    env: cleanEnv(home),
+    stdio: ["pipe", "ignore", "ignore"],
+  });
+  try {
+    await check(name, async () => {
+      await waitUrl(`${base}/health`);
+      const neg = await fetch(
+        `${base}/ws/negotiate?x-saint-client-build=1.5.12&x-saint-protocol-epoch=1&x-saint-protocol-min-revision=3&x-saint-protocol-max-revision=3`,
+      ).then((r) => r.json());
+      const ws = await connectRpcWs(
+        `ws://127.0.0.1:${port}/ws?x-saint-client-build=1.5.12&x-saint-protocol-epoch=1&x-saint-protocol-revision=3&x-saint-server-instance=${neg.serverInstanceId}`,
+      );
+      const pidFile = path.join(work, "grandchild.pid");
+      try {
+        const snap = await ws.call("terminal.open", {
+          threadId: "hardkill-thread",
+          terminalId: "default",
+          cwd: work,
+          cols: 100,
+          rows: 24,
+        });
+        if (snap.status !== "running" || !snap.pid) throw new Error(JSON.stringify(snap));
+        // ConPTY asks for the cursor position (ESC[6n) and waits for the reply before the
+        // shell runs; xterm.js answers in the app, so answer it here.
+        await ws.call("terminal.write", {
+          threadId: "hardkill-thread",
+          terminalId: "default",
+          data: "\x1b[1;1R",
+        });
+        // A grandchild of the server (server -> shell -> powershell) that keeps `work` as its cwd.
+        await ws.call("terminal.write", {
+          threadId: "hardkill-thread",
+          terminalId: "default",
+          data: `powershell -NoProfile -Command "Set-Content -LiteralPath grandchild.pid -Value $PID; Start-Sleep 600"\r`,
+        });
+        const deadline = Date.now() + 30_000;
+        while (!fs.existsSync(pidFile) || !fs.readFileSync(pidFile, "utf8").trim()) {
+          if (Date.now() > deadline) {
+            const again = await ws.call("terminal.open", {
+              threadId: "hardkill-thread",
+              terminalId: "default",
+              cwd: work,
+              cols: 100,
+              rows: 24,
+            });
+            throw new Error(
+              `grandchild never started; terminal: ${String(again.history).slice(-600)}`,
+            );
+          }
+          await new Promise((r) => setTimeout(r, 200));
+        }
+      } finally {
+        ws.close();
+      }
+      const grandchild = Number(fs.readFileSync(pidFile, "utf8").trim());
+      if (!processAlive(grandchild)) throw new Error(`grandchild ${grandchild} not running`);
+
+      // Kill only the server, without /T and without a graceful shutdown.
+      const exited = new Promise((resolve) => server.once("exit", resolve));
+      execFileSync("taskkill", ["/F", "/PID", String(server.pid)], { stdio: "ignore" });
+      await exited;
+
+      const gone = Date.now() + 10_000;
+      while (processAlive(grandchild)) {
+        if (Date.now() > gone) {
+          execFileSync("taskkill", ["/F", "/T", "/PID", String(grandchild)], { stdio: "ignore" });
+          throw new Error(`grandchild ${grandchild} outlived the killed server`);
+        }
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      // No retries: a surviving handle would fail this with EPERM/EBUSY.
+      fs.rmSync(work, { recursive: true });
+      return `server ${server.pid} killed, grandchild ${grandchild} stopped, workspace deleted`;
+    });
+  } finally {
+    await stopProc(server);
+  }
+}
+
 async function runRemoteSshRoundTripSuite() {
-  console.log("\n=== Suite 4: Remote SSH Native Rust Bundle & Lifecycle Round-Trip ===");
+  console.log("\n=== Suite 5: Remote SSH Native Rust Bundle & Lifecycle Round-Trip ===");
   const remoteHome = path.join(TMP_ROOT, "remote-ssh-host");
   const installDir = path.join(ROOT, "apps/desktop-rust/resources/remote-install");
   fs.mkdirSync(remoteHome, { recursive: true });
+  const useWsl = wslAvailable();
+  const hostKey = remoteHostKey(useWsl);
 
   await check("stage-remote-install.ts stages native Rust bundle + identity.json", async () => {
     const r = spawnSync("bun", ["scripts/stage-remote-install.ts"], {
@@ -1163,82 +1341,117 @@ async function runRemoteSshRoundTripSuite() {
     const id = JSON.parse(fs.readFileSync(path.join(installDir, "identity.json"), "utf8"));
     if (id.runtime !== "rust") throw new Error(`Expected runtime=rust, got ${id.runtime}`);
     if (!id.releaseBaseUrl) throw new Error("releaseBaseUrl missing");
-    const hostKey = `${process.platform}-${process.arch}`;
-    const target = id.targets?.[hostKey];
-    if (!target) throw new Error(`targets.${hostKey} missing in identity.json`);
-    if (!target.sha256 || !target.binSha256) throw new Error(`checksums missing for ${hostKey}`);
-    if (!fs.existsSync(path.join(installDir, target.file)))
-      throw new Error(`${target.file} missing`);
     if (fs.existsSync(path.join(installDir, "bundle.tar.gz")))
       throw new Error("duplicate bundle.tar.gz should not be emitted when targets exist");
-    return `version=${id.version}, runtime=${id.runtime}, target=${hostKey}`;
+    const targets = id.targets ?? {};
+    for (const [key, target] of Object.entries(targets)) {
+      if (!/^(linux|darwin)-(x64|arm64)$/.test(key)) throw new Error(`non-POSIX target ${key}`);
+      if (!target.sha256 || !target.binSha256) throw new Error(`checksums missing for ${key}`);
+      if (!fs.existsSync(path.join(installDir, target.file)))
+        throw new Error(`${target.file} missing`);
+    }
+    if (process.platform !== "win32" && !targets[hostKey]) {
+      throw new Error(`targets.${hostKey} missing in identity.json`);
+    }
+    const staged = Object.keys(targets).join(",") || "none (release-download-only)";
+    return `version=${id.version}, runtime=${id.runtime}, targets=${staged}`;
   });
 
-  await check(
-    "Remote SSH bundle unpacks, boots native saint-server with --home-dir, answers /health & /ws/negotiate, and stops cleanly",
-    async () => {
-      const id = JSON.parse(fs.readFileSync(path.join(installDir, "identity.json"), "utf8"));
-      const versionDir = path.join(remoteHome, ".saint-remote/versions", id.version);
-      const dataHome = path.join(remoteHome, ".saint-remote/home");
-      fs.mkdirSync(versionDir, { recursive: true });
-      fs.mkdirSync(dataHome, { recursive: true });
+  const id = JSON.parse(fs.readFileSync(path.join(installDir, "identity.json"), "utf8"));
+  const target = hostKey ? id.targets?.[hostKey] : undefined;
+  const bootName =
+    "Remote SSH bundle unpacks, boots native saint-server with --home-dir, answers /health & /ws/negotiate, and stops cleanly";
+  if (!target) {
+    const why = !hostKey
+      ? "no POSIX host and no WSL to run a remote bundle"
+      : `no ${hostKey} bundle staged (build one and point SAINT_REMOTE_BINARIES_DIR at it)`;
+    console.log(`[SKIP] ${bootName} — ${why}`);
+    return;
+  }
 
-      const hostKey = `${process.platform}-${process.arch}`;
-      const bundleFile = id.targets?.[hostKey]?.file ?? "bundle.tar.gz";
-      const untar = spawnSync(
-        "tar",
-        ["-xzf", path.join(installDir, bundleFile), "-C", versionDir],
-        { encoding: "utf8" },
-      );
-      if (untar.status !== 0) throw new Error(`tar extract failed: ${untar.stderr}`);
-      const remoteBin = path.join(versionDir, "bin/saint-server");
-      fs.chmodSync(remoteBin, 0o755);
+  await check(bootName, async () => {
+    const versionDir = path.join(remoteHome, ".saint-remote/versions", id.version);
+    const dataHome = path.join(remoteHome, ".saint-remote/home");
+    fs.mkdirSync(versionDir, { recursive: true });
+    fs.mkdirSync(dataHome, { recursive: true });
 
-      const port = 3989;
-      const token = "remote-ssh-rust-token-0123456789";
-      const proc = spawn(
-        remoteBin,
-        [
-          "--mode",
-          "web",
-          "--host",
-          "127.0.0.1",
-          "--port",
-          String(port),
-          "--home-dir",
-          dataHome,
-          "--no-browser",
-        ],
-        {
+    // Only relative paths: GNU tar (Git for Windows) reads "C:\..." as host:path.
+    const archiveCopy = path.join(versionDir, target.file);
+    fs.copyFileSync(path.join(installDir, target.file), archiveCopy);
+    const untar = spawnSync("tar", ["-xzf", target.file], { cwd: versionDir, encoding: "utf8" });
+    fs.rmSync(archiveCopy, { force: true });
+    if (untar.status !== 0) throw new Error(`tar extract failed: ${untar.stderr}`);
+    const remoteBin = path.join(versionDir, "bin/saint-server");
+    fs.chmodSync(remoteBin, 0o755);
+
+    const port = 3989;
+    const token = "remote-ssh-rust-token-0123456789";
+    const serverArgs = [
+      "--mode",
+      "web",
+      "--host",
+      "127.0.0.1",
+      "--port",
+      String(port),
+      "--no-browser",
+    ];
+    const stdio = ["pipe", "ignore", "ignore"];
+    const proc = useWsl
+      ? spawn(
+          "wsl.exe",
+          [
+            "--cd",
+            toWslPath(remoteHome),
+            "-e",
+            "env",
+            `SAINT_AUTH_TOKEN=${token}`,
+            "SAINT_DESKTOP_PARENT_STDIN=1",
+            "RUST_LOG=saint_server=warn",
+            toWslPath(remoteBin),
+            ...serverArgs,
+            "--home-dir",
+            toWslPath(dataHome),
+          ],
+          { stdio },
+        )
+      : spawn(remoteBin, [...serverArgs, "--home-dir", dataHome], {
           cwd: remoteHome,
-          env: {
-            ...process.env,
-            SAINT_AUTH_TOKEN: token,
-            RUST_LOG: "saint_server=warn",
-          },
-          stdio: "ignore",
-        },
-      );
-      try {
-        await waitUrl(`http://127.0.0.1:${port}/health`, 15_000);
-        const health = await fetch(`http://127.0.0.1:${port}/health`).then((r) => r.json());
-        if (health.runtime !== "rust" || !health.startupReady) {
-          throw new Error(`Unexpected remote health: ${JSON.stringify(health)}`);
-        }
-        const neg = await fetch(
-          `http://127.0.0.1:${port}/ws/negotiate?x-saint-client-build=1.5.12&x-saint-protocol-epoch=1&x-saint-protocol-min-revision=3&x-saint-protocol-max-revision=3`,
-        ).then((r) => r.json());
-        if (!neg.serverInstanceId) throw new Error(`Unexpected negotiate: ${JSON.stringify(neg)}`);
-        const dbFile = path.join(dataHome, "userdata", "state.sqlite");
-        if (!fs.existsSync(dbFile)) {
-          throw new Error(`Remote --home-dir did not initialize ${dbFile}`);
-        }
-        return `port=${port}, runtime=${health.runtime}, instance=${neg.serverInstanceId.slice(0, 8)}`;
-      } finally {
-        await stopProc(proc);
+          env: { ...cleanEnv(dataHome), SAINT_AUTH_TOKEN: token, SAINT_DESKTOP_PARENT_STDIN: "1" },
+          stdio,
+        });
+    try {
+      await waitUrl(`http://127.0.0.1:${port}/health`, 30_000);
+      const health = await fetch(`http://127.0.0.1:${port}/health`).then((r) => r.json());
+      if (health.runtime !== "rust" || !health.startupReady) {
+        throw new Error(`Unexpected remote health: ${JSON.stringify(health)}`);
       }
-    },
-  );
+      const neg = await fetch(
+        `http://127.0.0.1:${port}/ws/negotiate?x-saint-client-build=1.5.12&x-saint-protocol-epoch=1&x-saint-protocol-min-revision=3&x-saint-protocol-max-revision=3`,
+      ).then((r) => r.json());
+      if (!neg.serverInstanceId) throw new Error(`Unexpected negotiate: ${JSON.stringify(neg)}`);
+      const dbFile = path.join(dataHome, "userdata", "state.sqlite");
+      if (!fs.existsSync(dbFile)) {
+        throw new Error(`Remote --home-dir did not initialize ${dbFile}`);
+      }
+      const via = useWsl ? " via WSL" : "";
+      return `${hostKey}${via}, port=${port}, runtime=${health.runtime}, instance=${neg.serverInstanceId.slice(0, 8)}`;
+    } finally {
+      // Close the server's lifetime pipe so WSL waits for the actual Linux process.
+      const exited = new Promise((resolve) => {
+        if (proc.exitCode !== null || proc.signalCode !== null) return resolve(proc.exitCode);
+        const timer = setTimeout(() => resolve(null), 10_000);
+        proc.once("exit", (code) => {
+          clearTimeout(timer);
+          resolve(code);
+        });
+      });
+      proc.stdin.end();
+      if ((await exited) !== 0) {
+        await stopProc(proc);
+        throw new Error("Remote server did not exit cleanly after stdin closed");
+      }
+    }
+  });
 }
 
 try {
@@ -1250,11 +1463,17 @@ try {
   await runCoreSuite();
   await runAuthSuite();
   await runFrontendChromeSuite();
+  await runHardKillContainmentSuite();
   await runRemoteSshRoundTripSuite();
   console.log(
     `\n=== STANDALONE RUST E2E SUMMARY: ${totalPassed} passed, ${totalFailed} failed ===`,
   );
-  if (totalFailed > 0) process.exit(1);
+  if (totalFailed > 0) process.exitCode = 1;
 } finally {
-  fs.rmSync(TMP_ROOT, { recursive: true, force: true });
+  await fs.promises.rm(TMP_ROOT, {
+    recursive: true,
+    force: true,
+    maxRetries: process.platform === "win32" ? 20 : 0,
+    retryDelay: 150,
+  });
 }

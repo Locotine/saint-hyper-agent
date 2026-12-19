@@ -6,17 +6,17 @@ use std::{
     path::{Path, PathBuf},
     process::Stdio,
     sync::{
-        Arc,
         atomic::{AtomicU64, Ordering},
+        Arc,
     },
 };
 
 use futures_util::{SinkExt, StreamExt};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
     process::{Child, Command},
-    sync::{Mutex, mpsc, oneshot},
+    sync::{mpsc, oneshot, Mutex},
 };
 use tokio_tungstenite::tungstenite::Message as WsMsg;
 use uuid::Uuid;
@@ -60,7 +60,13 @@ struct SessionInner {
 }
 
 impl SessionInner {
-    fn push_event(&mut self, event: &str, text: &str, thread_id: Option<u64>, exit_code: Option<i32>) {
+    fn push_event(
+        &mut self,
+        event: &str,
+        text: &str,
+        thread_id: Option<u64>,
+        exit_code: Option<i32>,
+    ) {
         self.sequence += 1;
         let mut obj = json!({
             "id": self.sequence,
@@ -109,7 +115,10 @@ impl SessionInner {
             format!("{norm_cwd}/")
         };
         #[cfg(windows)]
-        let rel = if norm_p.to_ascii_lowercase().starts_with(&prefix.to_ascii_lowercase()) {
+        let rel = if norm_p
+            .to_ascii_lowercase()
+            .starts_with(&prefix.to_ascii_lowercase())
+        {
             Some(norm_p[prefix.len()..].to_string())
         } else {
             None
@@ -126,7 +135,11 @@ impl SessionInner {
 
     fn is_initial_bp_match(&self, top: &StoredCallFrame) -> bool {
         let line1 = top.line_zero_based + 1;
-        let url = self.scripts.get(&top.script_id).cloned().unwrap_or_default();
+        let url = self
+            .scripts
+            .get(&top.script_id)
+            .cloned()
+            .unwrap_or_default();
         let (rel, _) = self.url_to_relative_and_name(&url);
         let Some(r) = rel else {
             return false;
@@ -146,8 +159,7 @@ impl SessionInner {
     }
 
     fn file_url_for_rel(&self, rel: &str) -> String {
-        let abs = resolve_contained_path(&self.cwd, rel)
-            .unwrap_or_else(|_| self.cwd.join(rel));
+        let abs = resolve_contained_path(&self.cwd, rel).unwrap_or_else(|_| self.cwd.join(rel));
         let s = Self::normalize_path_str(&abs).replace(' ', "%20");
         if s.starts_with('/') {
             format!("file://{s}")
@@ -184,7 +196,9 @@ impl EditorDebugRuntime {
             Ok(Ok(Ok(val))) => Ok(val),
             Ok(Ok(Err(msg))) => Err(RpcError::new(msg)),
             Ok(Err(_)) => Err(RpcError::new("Debugger closed before replying.")),
-            Err(_) => Err(RpcError::new(format!("Debugger request timed out: {method}"))),
+            Err(_) => Err(RpcError::new(format!(
+                "Debugger request timed out: {method}"
+            ))),
         }
     }
 
@@ -206,7 +220,12 @@ impl EditorDebugRuntime {
         let args: Vec<String> = payload
             .get("args")
             .and_then(Value::as_array)
-            .map(|a| a.iter().filter_map(Value::as_str).map(ToString::to_string).collect())
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(ToString::to_string)
+                    .collect()
+            })
             .unwrap_or_default();
         let breakpoints: Vec<(String, u64, Option<String>)> = payload
             .get("breakpoints")
@@ -216,7 +235,10 @@ impl EditorDebugRuntime {
                     .filter_map(|bp| {
                         let rel = bp.get("relativePath")?.as_str()?.to_string();
                         let line = bp.get("line")?.as_u64()?;
-                        let cond = bp.get("condition").and_then(Value::as_str).map(ToString::to_string);
+                        let cond = bp
+                            .get("condition")
+                            .and_then(Value::as_str)
+                            .map(ToString::to_string);
                         Some((rel, line, cond))
                     })
                     .collect()
@@ -233,6 +255,10 @@ impl EditorDebugRuntime {
 
         let target_arg = SessionInner::normalize_path_str(&target_path);
         let mut cmd = Command::new("node");
+        #[cfg(windows)]
+        cmd.creation_flags(0x0800_0000);
+        // The debuggee is user code; it must not see the server's tokens.
+        crate::provider_runtime::strip_inherited_saint_env(&mut cmd);
         cmd.arg("--inspect-brk=127.0.0.1:0")
             .arg(&target_arg)
             .args(&args)
@@ -260,7 +286,9 @@ impl EditorDebugRuntime {
                     return Ok(line[pos..].trim().to_string());
                 }
             }
-            Err(RpcError::new("Node inspector did not report a WebSocket URL."))
+            Err(RpcError::new(
+                "Node inspector did not report a WebSocket URL.",
+            ))
         })
         .await
         .map_err(|_| RpcError::new("Timed out waiting for Node inspector URL."))??;
@@ -319,7 +347,9 @@ impl EditorDebugRuntime {
             let err_sess = session.clone();
             tokio::spawn(async move {
                 while let Ok(Some(line)) = stderr_reader.next_line().await {
-                    if !line.contains("Debugger attached.") && !line.contains("Waiting for the debugger") {
+                    if !line.contains("Debugger attached.")
+                        && !line.contains("Waiting for the debugger")
+                    {
                         let mut s = err_sess.lock().await;
                         s.push_event("output", &format!("{line}\n"), None, None);
                     }
@@ -554,7 +584,9 @@ impl EditorDebugRuntime {
                     bp_params["condition"] = json!(c);
                 }
             }
-            if let Ok(res) = Self::send_cdp(&session, "Debugger.setBreakpointByUrl", bp_params).await {
+            if let Ok(res) =
+                Self::send_cdp(&session, "Debugger.setBreakpointByUrl", bp_params).await
+            {
                 if let Some(bp_id) = res.get("breakpointId").and_then(Value::as_str) {
                     let mut s = session.lock().await;
                     s.breakpoint_ids_by_file
@@ -570,7 +602,10 @@ impl EditorDebugRuntime {
             s.ready_for_auto_resume = true;
             if s.pending_entry_pause {
                 s.pending_entry_pause = false;
-                let hit_user_bp = s.call_frames.first().is_some_and(|top| s.is_initial_bp_match(top));
+                let hit_user_bp = s
+                    .call_frames
+                    .first()
+                    .is_some_and(|top| s.is_initial_bp_match(top));
                 if hit_user_bp {
                     s.push_event("stopped", "breakpoint", Some(1), None);
                     false
@@ -587,7 +622,10 @@ impl EditorDebugRuntime {
             let _ = Self::send_cdp(&session, "Debugger.resume", json!({})).await;
         }
 
-        self.sessions.lock().await.insert(session_id.clone(), session);
+        self.sessions
+            .lock()
+            .await
+            .insert(session_id.clone(), session);
         Ok(json!({ "sessionId": session_id }))
     }
 
@@ -678,7 +716,10 @@ impl EditorDebugRuntime {
                 Ok(json!({ "scopes": scopes }))
             }
             "variables" => {
-                let vref = payload.get("variablesReference").and_then(Value::as_u64).unwrap_or(0);
+                let vref = payload
+                    .get("variablesReference")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
                 let object_id = { session.lock().await.var_refs.get(&vref).cloned() };
                 let Some(oid) = object_id else {
                     return Ok(json!({ "variables": [] }));
@@ -727,7 +768,10 @@ impl EditorDebugRuntime {
                 Ok(json!({ "variables": vars }))
             }
             "evaluate" => {
-                let expr = payload.get("expression").and_then(Value::as_str).unwrap_or("");
+                let expr = payload
+                    .get("expression")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
                 let frame_id = payload.get("frameId").and_then(Value::as_u64).unwrap_or(0) as usize;
                 let call_frame_id = {
                     session
@@ -790,7 +834,12 @@ impl EditorDebugRuntime {
                         .unwrap_or_default()
                 };
                 for bid in old_ids {
-                    let _ = Self::send_cdp(&session, "Debugger.removeBreakpoint", json!({ "breakpointId": bid })).await;
+                    let _ = Self::send_cdp(
+                        &session,
+                        "Debugger.removeBreakpoint",
+                        json!({ "breakpointId": bid }),
+                    )
+                    .await;
                 }
                 let file_url = { session.lock().await.file_url_for_rel(&rel) };
                 let mut out_bps = Vec::new();
@@ -807,12 +856,14 @@ impl EditorDebugRuntime {
                                 params["condition"] = json!(cond);
                             }
                         }
-                        match Self::send_cdp(&session, "Debugger.setBreakpointByUrl", params).await {
+                        match Self::send_cdp(&session, "Debugger.setBreakpointByUrl", params).await
+                        {
                             Ok(res) => {
                                 if let Some(bid) = res.get("breakpointId").and_then(Value::as_str) {
                                     new_ids.push(bid.to_string());
                                 }
-                                out_bps.push(json!({ "verified": true, "line": line, "message": "" }));
+                                out_bps
+                                    .push(json!({ "verified": true, "line": line, "message": "" }));
                             }
                             Err(e) => {
                                 out_bps.push(json!({ "verified": false, "line": line, "message": e.message }));
@@ -821,7 +872,11 @@ impl EditorDebugRuntime {
                     }
                 }
                 if !new_ids.is_empty() {
-                    session.lock().await.breakpoint_ids_by_file.insert(rel, new_ids);
+                    session
+                        .lock()
+                        .await
+                        .breakpoint_ids_by_file
+                        .insert(rel, new_ids);
                 }
                 Ok(json!({ "breakpoints": out_bps }))
             }

@@ -63,9 +63,17 @@ pub struct ProviderStatusInfo {
     pub status: String,
     pub auth_status: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub auth_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auth_label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub supports_auto_runtime_mode: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_runtime_mode_binary_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub voice_transcription_available: Option<bool>,
     pub checked_at: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
@@ -83,15 +91,9 @@ pub fn resolve_antigravity_cli_model_label(model: &str, effort: Option<&str>) ->
     let normalized_eff = effort
         .map(|e| e.trim().to_ascii_lowercase())
         .filter(|e| !e.is_empty() && e != "auto");
-    let chosen = normalized_eff.unwrap_or_else(|| {
-        if trimmed.to_ascii_lowercase().contains("carbon")
-            || trimmed.to_ascii_lowercase().contains("flash")
-        {
-            "medium".to_string()
-        } else {
-            "high".to_string()
-        }
-    });
+    let Some(chosen) = normalized_eff else {
+        return trimmed.to_string();
+    };
     let label = match chosen.as_str() {
         "none" => "None",
         "minimal" => "Minimal",
@@ -100,7 +102,7 @@ pub fn resolve_antigravity_cli_model_label(model: &str, effort: Option<&str>) ->
         "high" => "High",
         "xhigh" => "XHigh",
         "max" => "Max",
-        _ => "High",
+        _ => return trimmed.to_string(),
     };
     format!("{trimmed} ({label})")
 }
@@ -151,11 +153,14 @@ impl ProviderAdapter for GenericCliAdapter {
                 .as_ref()
                 .and_then(|m| m.get(effort_key))
                 .and_then(Value::as_str)
+                .filter(|e| !e.is_empty() && *e != "auto")
                 .map(ToString::to_string);
 
             let executable = resolve_binary_path(&self.binary)
                 .unwrap_or_else(|| PathBuf::from(&self.binary));
             let mut cmd = Command::new(&executable);
+            #[cfg(windows)]
+            cmd.creation_flags(0x0800_0000);
             cmd.current_dir(&request.cwd)
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
@@ -201,7 +206,8 @@ impl ProviderAdapter for GenericCliAdapter {
                 }
             }
 
-            let mut child = cmd.spawn().map_err(|err| {
+            // Stop the whole tree (npm shim -> node) with the child, not just the shim.
+            let (mut child, _tree) = crate::process_tree::spawn(&mut cmd).map_err(|err| {
                 ProviderError::Process(format!(
                     "{} ({}) is not installed or not executable: {err}",
                     self.display_name, self.binary
@@ -266,19 +272,34 @@ impl ProviderAdapter for GenericCliAdapter {
     }
 }
 
+pub fn resolve_user_home() -> PathBuf {
+    #[cfg(windows)]
+    let candidates = ["USERPROFILE", "HOME"];
+    #[cfg(not(windows))]
+    let candidates = ["HOME", "USERPROFILE"];
+    for key in candidates {
+        if let Ok(val) = std::env::var(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed);
+            }
+        }
+    }
+    PathBuf::from(".")
+}
+
 pub fn expand_tilde(raw: &str) -> PathBuf {
     if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
-        if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
-            return PathBuf::from(home).join(rest);
-        }
+        return resolve_user_home().join(rest);
     }
     PathBuf::from(raw)
 }
 
 fn fallback_bin_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
-    if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
-        let home_path = PathBuf::from(home);
+    let home_path = resolve_user_home();
+    if home_path != Path::new(".") {
+        dirs.push(home_path.join(".gemini/antigravity-cli/bin"));
         dirs.push(home_path.join(".local/bin"));
         dirs.push(home_path.join(".claude/local"));
         dirs.push(home_path.join(".cargo/bin"));
@@ -305,6 +326,24 @@ fn fallback_bin_dirs() -> Vec<PathBuf> {
             }
         }
     }
+    #[cfg(windows)]
+    {
+        if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+            let base = PathBuf::from(local_app_data.trim());
+            if !base.as_os_str().is_empty() {
+                dirs.push(base.join("Programs").join("antigravity-cli"));
+                dirs.push(base.join("antigravity-cli").join("bin"));
+                dirs.push(base.join("Programs").join("cursor-agent"));
+                dirs.push(base.join("Programs").join("devin"));
+            }
+        }
+        if let Ok(app_data) = std::env::var("APPDATA") {
+            let base = PathBuf::from(app_data.trim());
+            if !base.as_os_str().is_empty() {
+                dirs.push(base.join("npm"));
+            }
+        }
+    }
     #[cfg(unix)]
     {
         dirs.push(PathBuf::from("/opt/homebrew/bin"));
@@ -321,8 +360,10 @@ pub fn resolve_binary_path(binary: &str) -> Option<PathBuf> {
     if trimmed.is_empty() {
         return None;
     }
+    // Windows tries real launchers first: npm installs an extensionless POSIX shell shim
+    // (`codex`) next to `codex.cmd`, and spawning the shim fails with os error 193.
     #[cfg(windows)]
-    let exts = ["", ".exe", ".cmd", ".bat"];
+    let exts = [".exe", ".cmd", ".bat", ""];
     #[cfg(not(windows))]
     let exts = [""];
 
@@ -379,7 +420,14 @@ fn is_executable(path: &Path) -> bool {
     }
     #[cfg(not(unix))]
     {
-        path.exists()
+        // An extensionless file only launches when it is a PE image; script shims do not.
+        if path.extension().is_some() {
+            return path.exists();
+        }
+        let mut magic = [0u8; 2];
+        std::fs::File::open(path)
+            .and_then(|mut file| std::io::Read::read_exact(&mut file, &mut magic))
+            .is_ok_and(|()| magic == *b"MZ")
     }
 }
 
@@ -573,118 +621,179 @@ pub fn parse_antigravity_model_lines(output: &str) -> Vec<ProviderModelInfo> {
         .collect()
 }
 
+struct CliProbeOutput {
+    success: bool,
+    stdout: String,
+    stderr: String,
+}
+
+fn run_cli_probe_sync(
+    binary: &Path,
+    args: &[&str],
+    extra_env: &[(&str, &str)],
+    timeout: Duration,
+) -> Option<CliProbeOutput> {
+    use std::io::Read;
+
+    let mut cmd = std::process::Command::new(binary);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+
+    let mut child = cmd.spawn().ok()?;
+    let stdout_handle = child.stdout.take().map(|mut s| {
+        std::thread::spawn(move || {
+            let mut buf = String::new();
+            let _ = s.read_to_string(&mut buf);
+            buf
+        })
+    });
+    let stderr_handle = child.stderr.take().map(|mut s| {
+        std::thread::spawn(move || {
+            let mut buf = String::new();
+            let _ = s.read_to_string(&mut buf);
+            buf
+        })
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => break None,
+        }
+    };
+
+    let stdout = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stderr = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let status = status?;
+    Some(CliProbeOutput {
+        success: status.success(),
+        stdout,
+        stderr,
+    })
+}
+
+fn probe_antigravity_models_and_auth_sync(binary: &Path) -> (Vec<ProviderModelInfo>, Option<bool>) {
+    let Some(out) = run_cli_probe_sync(
+        binary,
+        &["models"],
+        &[("NO_BROWSER", "true"), ("AGY_CLI_DISABLE_AUTO_UPDATE", "true")],
+        Duration::from_secs(10),
+    ) else {
+        return (Vec::new(), None);
+    };
+    let combined = format!("{}\n{}", out.stdout, out.stderr).to_ascii_lowercase();
+    if combined.contains("not logged into antigravity")
+        || combined.contains("not logged in")
+        || combined.contains("please run `agy login`")
+        || combined.contains("authentication required")
+    {
+        return (Vec::new(), Some(false));
+    }
+    if out.success {
+        let models = parse_antigravity_model_lines(&out.stdout);
+        let auth = if !models.is_empty() || !out.stdout.trim().is_empty() {
+            Some(true)
+        } else {
+            None
+        };
+        return (models, auth);
+    }
+    (Vec::new(), None)
+}
+
 pub fn discover_antigravity_models_sync(binary: &Path) -> Vec<ProviderModelInfo> {
-    let Ok(mut child) = std::process::Command::new(binary)
-        .arg("models")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-    else {
-        return Vec::new();
-    };
-
-    let deadline = Instant::now() + Duration::from_secs(6);
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                if !status.success() {
-                    return Vec::new();
-                }
-                let mut stdout = String::new();
-                if let Some(mut out) = child.stdout.take() {
-                    use std::io::Read;
-                    let _ = out.read_to_string(&mut stdout);
-                }
-                return parse_antigravity_model_lines(&stdout);
-            }
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Vec::new();
-                }
-                std::thread::sleep(Duration::from_millis(25));
-            }
-            Err(_) => return Vec::new(),
-        }
-    }
+    probe_antigravity_models_and_auth_sync(binary).0
 }
 
-fn probe_cli_version_sync(binary: &Path) -> Option<String> {
-    let Ok(mut child) = std::process::Command::new(binary)
-        .arg("--version")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-    else {
+fn probe_cli_version_sync(kind: ProviderKind, binary: &Path) -> Option<String> {
+    let extra_env: &[(&str, &str)] = if kind == ProviderKind::Antigravity {
+        &[("NO_BROWSER", "true"), ("AGY_CLI_DISABLE_AUTO_UPDATE", "true")]
+    } else {
+        &[]
+    };
+    let out = run_cli_probe_sync(binary, &["--version"], extra_env, Duration::from_secs(4))?;
+    if !out.success {
         return None;
+    }
+    let text = if out.stdout.trim().is_empty() {
+        out.stderr
+    } else {
+        out.stdout
     };
-
-    let deadline = Instant::now() + Duration::from_millis(1200);
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                if !status.success() {
-                    return None;
-                }
-                let mut out = String::new();
-                if let Some(mut s) = child.stdout.take() {
-                    use std::io::Read;
-                    let _ = s.read_to_string(&mut out);
-                }
-                if out.trim().is_empty() {
-                    if let Some(mut s) = child.stderr.take() {
-                        use std::io::Read;
-                        let _ = s.read_to_string(&mut out);
-                    }
-                }
-                let line = strip_ansi(&out).lines().next()?.trim().to_string();
-                if line.is_empty() {
-                    return None;
-                }
-                // Extract semver-like token if present, otherwise first line truncated.
-                for tok in line.split_whitespace() {
-                    let cleaned = tok.trim_start_matches('v').trim_matches(|c: char| {
-                        !c.is_ascii_alphanumeric() && c != '.' && c != '-'
-                    });
-                    if cleaned.chars().next().is_some_and(|c| c.is_ascii_digit())
-                        && cleaned.contains('.')
-                    {
-                        return Some(cleaned.to_string());
-                    }
-                }
-                return Some(line.chars().take(48).collect());
-            }
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return None;
-                }
-                std::thread::sleep(Duration::from_millis(15));
-            }
-            Err(_) => return None,
+    let line = strip_ansi(&text).lines().next()?.trim().to_string();
+    if line.is_empty() {
+        return None;
+    }
+    for tok in line.split_whitespace() {
+        let cleaned = tok.trim_start_matches('v').trim_matches(|c: char| {
+            !c.is_ascii_alphanumeric() && c != '.' && c != '-'
+        });
+        if cleaned.chars().next().is_some_and(|c| c.is_ascii_digit()) && cleaned.contains('.') {
+            return Some(cleaned.to_string());
         }
     }
+    Some(line.chars().take(48).collect())
 }
 
-fn probe_auth_status_fast(kind: ProviderKind, home_override: Option<&str>) -> String {
-    let home = std::env::var("HOME")
-        .or_else(|_| std::env::var("USERPROFILE"))
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("."));
+fn parse_semver_tuple(raw: &str) -> Option<(u32, u32, u32)> {
+    let core = raw.split('-').next().unwrap_or(raw);
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts.next().unwrap_or("0").parse().ok()?;
+    Some((major, minor, patch))
+}
+
+fn probe_auth_status_fast(
+    kind: ProviderKind,
+    binary: Option<&Path>,
+    home_override: Option<&str>,
+) -> (String, Option<String>, Option<String>) {
+    let home = resolve_user_home();
     match kind {
         ProviderKind::ClaudeAgent => {
             if std::env::var("ANTHROPIC_API_KEY")
                 .ok()
                 .is_some_and(|v| !v.trim().is_empty())
-                || std::env::var("CLAUDE_CODE_OAUTH_TOKEN")
-                    .ok()
-                    .is_some_and(|v| !v.trim().is_empty())
             {
-                return "authenticated".to_string();
+                return (
+                    "authenticated".to_string(),
+                    Some("api-key".to_string()),
+                    Some("Anthropic API key".to_string()),
+                );
+            }
+            if std::env::var("CLAUDE_CODE_OAUTH_TOKEN")
+                .ok()
+                .is_some_and(|v| !v.trim().is_empty())
+            {
+                return (
+                    "authenticated".to_string(),
+                    Some("oauth".to_string()),
+                    Some("Claude OAuth token".to_string()),
+                );
             }
             let base = home_override
                 .map(str::trim)
@@ -697,56 +806,153 @@ fn probe_auth_status_fast(kind: ProviderKind, home_override: Option<&str>) -> St
                         .map(|s| expand_tilde(&s))
                 })
                 .unwrap_or_else(|| home.join(".claude"));
-            if base.join(".credentials.json").is_file()
-                || base.join("credentials.json").is_file()
-                || home.join(".claude.json").is_file()
-            {
-                return "authenticated".to_string();
+            for fname in [".credentials.json", "credentials.json"] {
+                let p = base.join(fname);
+                if let Ok(raw) = std::fs::read_to_string(&p) {
+                    if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+                        let has_token = val
+                            .pointer("/claudeAiOauth/accessToken")
+                            .or_else(|| val.get("accessToken"))
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| !s.trim().is_empty());
+                        if has_token {
+                            return (
+                                "authenticated".to_string(),
+                                Some("oauth".to_string()),
+                                Some("Claude subscription".to_string()),
+                            );
+                        }
+                    }
+                }
             }
             #[cfg(target_os = "macos")]
             {
-                // On macOS Claude Code stores OAuth credentials in Keychain (`Claude Code-credentials`),
-                // so report authenticated rather than falsely flagging as unauthenticated.
-                return "authenticated".to_string();
+                return (
+                    "authenticated".to_string(),
+                    Some("oauth".to_string()),
+                    Some("macOS Keychain".to_string()),
+                );
             }
             #[cfg(not(target_os = "macos"))]
-            "unknown".to_string()
+            ("unknown".to_string(), None, None)
         }
         ProviderKind::Codex => {
             if std::env::var("OPENAI_API_KEY")
                 .ok()
                 .is_some_and(|v| !v.trim().is_empty())
             {
-                return "authenticated".to_string();
+                return (
+                    "authenticated".to_string(),
+                    Some("api-key".to_string()),
+                    Some("OpenAI API key".to_string()),
+                );
             }
-            let base = home_override
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(expand_tilde)
-                .or_else(|| {
-                    std::env::var("CODEX_HOME")
-                        .ok()
-                        .filter(|s| !s.trim().is_empty())
-                        .map(|s| expand_tilde(&s))
-                })
-                .unwrap_or_else(|| home.join(".codex"));
-            if base.join("auth.json").is_file() {
-                "authenticated".to_string()
-            } else {
-                #[cfg(target_os = "macos")]
-                {
-                    "authenticated".to_string()
+            let mut candidate_dirs: Vec<PathBuf> = Vec::new();
+            if let Some(h) = home_override.map(str::trim).filter(|s| !s.is_empty()) {
+                candidate_dirs.push(expand_tilde(h));
+            } else if let Ok(h) = std::env::var("CODEX_HOME") {
+                if !h.trim().is_empty() {
+                    candidate_dirs.push(expand_tilde(h.trim()));
                 }
-                #[cfg(not(target_os = "macos"))]
-                "unknown".to_string()
+            }
+            candidate_dirs.push(home.join(".codex"));
+            if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+                if !xdg.trim().is_empty() {
+                    candidate_dirs.push(PathBuf::from(xdg.trim()).join("codex"));
+                }
+            }
+            candidate_dirs.push(home.join(".config").join("codex"));
+            for dir in &candidate_dirs {
+                let auth_file = dir.join("auth.json");
+                if let Ok(raw) = std::fs::read_to_string(&auth_file) {
+                    if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+                        let has_oauth = val
+                            .pointer("/tokens/access_token")
+                            .or_else(|| val.get("access_token"))
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| !s.trim().is_empty());
+                        let has_api_key = val
+                            .get("OPENAI_API_KEY")
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| !s.trim().is_empty());
+                        if has_oauth {
+                            return (
+                                "authenticated".to_string(),
+                                Some("oauth".to_string()),
+                                Some("ChatGPT OAuth".to_string()),
+                            );
+                        }
+                        if has_api_key {
+                            return (
+                                "authenticated".to_string(),
+                                Some("api-key".to_string()),
+                                Some("OpenAI API key".to_string()),
+                            );
+                        }
+                    }
+                }
+            }
+            if let Some(bin) = binary {
+                let mut extra_env: Vec<(&str, &str)> = Vec::new();
+                let owned_home = home_override
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|h| expand_tilde(h).to_string_lossy().to_string());
+                if let Some(ref h) = owned_home {
+                    extra_env.push(("CODEX_HOME", h.as_str()));
+                }
+                if let Some(out) = run_cli_probe_sync(
+                    bin,
+                    &["-c", "mcp_servers={}", "login", "status"],
+                    &extra_env,
+                    Duration::from_secs(4),
+                ) {
+                    let combined = format!("{}\n{}", out.stdout, out.stderr).to_ascii_lowercase();
+                    if out.success && combined.contains("logged in") && !combined.contains("not logged in") {
+                        return ("authenticated".to_string(), Some("oauth".to_string()), None);
+                    }
+                    if combined.contains("not logged in") || !out.success {
+                        return ("unauthenticated".to_string(), None, None);
+                    }
+                }
+            }
+            ("unknown".to_string(), None, None)
+        }
+        ProviderKind::Antigravity => ("unknown".to_string(), None, None),
+        ProviderKind::Grok => {
+            if std::env::var("XAI_API_KEY")
+                .ok()
+                .is_some_and(|v| !v.trim().is_empty())
+            {
+                ("authenticated".to_string(), Some("api-key".to_string()), None)
+            } else {
+                ("unknown".to_string(), None, None)
             }
         }
-        ProviderKind::Antigravity => {
-            // `agy` may store credentials inside OS keyring or local `~/.gemini/antigravity-cli`;
-            // when installed, mark authenticated so the user is never blocked from chatting.
-            "authenticated".to_string()
+        ProviderKind::Droid => {
+            if std::env::var("FACTORY_API_KEY")
+                .ok()
+                .is_some_and(|v| !v.trim().is_empty())
+            {
+                ("authenticated".to_string(), Some("api-key".to_string()), None)
+            } else {
+                ("unknown".to_string(), None, None)
+            }
         }
-        _ => "authenticated".to_string(),
+        ProviderKind::Devin => {
+            if std::env::var("WINDSURF_API_KEY")
+                .or_else(|_| std::env::var("DEVIN_API_KEY"))
+                .ok()
+                .is_some_and(|v| !v.trim().is_empty())
+            {
+                ("authenticated".to_string(), Some("api-key".to_string()), None)
+            } else {
+                ("unknown".to_string(), None, None)
+            }
+        }
+        ProviderKind::Cursor | ProviderKind::Opencode | ProviderKind::Pi | ProviderKind::Omp => {
+            ("unknown".to_string(), None, None)
+        }
     }
 }
 
@@ -768,18 +974,8 @@ pub fn default_models_for_provider(kind: ProviderKind) -> Vec<ProviderModelInfo>
     };
 
     match kind {
-        ProviderKind::Codex => vec![
-            m("gpt-6-astra", "GPT-6 Astra", &["low", "medium", "high", "xhigh", "max", "ultra"], Some("medium"), Some(true), None, None),
-            m("gpt-6-sol", "GPT-6 Sol", &["low", "medium", "high", "xhigh", "max", "ultra"], Some("medium"), Some(true), None, None),
-            m("gpt-6-luna", "GPT-6 Luna", &["low", "medium", "high", "xhigh", "max"], Some("medium"), Some(true), None, None),
-            m("gpt-5.5", "GPT-5.5", &["low", "medium", "high", "xhigh"], Some("medium"), Some(true), None, None),
-            m("gpt-5.4", "GPT-5.4", &["low", "medium", "high", "xhigh"], Some("high"), Some(true), None, None),
-            m("gpt-5.4-mini", "GPT-5.4 Mini", &["low", "medium", "high", "xhigh"], Some("high"), Some(true), None, None),
-            m("gpt-5.3-codex", "GPT-5.3 Codex", &["low", "medium", "high", "xhigh"], Some("high"), Some(true), None, None),
-            m("gpt-5.3-codex-spark", "GPT-5.3 Codex Spark", &["low", "medium", "high", "xhigh"], Some("high"), Some(true), None, None),
-            m("gpt-5.2-codex", "GPT-5.2 Codex", &["low", "medium", "high", "xhigh"], Some("high"), Some(true), None, None),
-            m("gpt-5.2", "GPT-5.2", &["low", "medium", "high", "xhigh"], Some("high"), Some(true), None, None),
-        ],
+        // Discovered lazily via app-server model/list.
+        ProviderKind::Codex => Vec::new(),
         ProviderKind::ClaudeAgent => vec![
             m("claude-opus-4-6", "Claude Opus 4.6", &["low", "medium", "high", "max", "ultrathink"], Some("high"), Some(false), None, Some(true)),
             m("claude-sonnet-4-6", "Claude Sonnet 4.6", &["low", "medium", "high", "max", "ultrathink"], Some("high"), Some(false), None, Some(true)),
@@ -941,7 +1137,10 @@ pub fn all_provider_statuses_with_instances(
         ProviderKind::Omp,
     ];
 
-    let mut statuses = Vec::new();
+    // Probes spawn each provider CLI (`--version`, auth, models), so they are
+    // collected first and run concurrently below; sequential probing made a
+    // cold `server.getConfig` take several seconds.
+    let mut jobs: Vec<StatusJob<'_>> = Vec::new();
     let mut seen_instances = HashSet::new();
 
     for kind in ordered_kinds {
@@ -960,14 +1159,13 @@ pub fn all_provider_statuses_with_instances(
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| display_name_for_provider(kind));
 
-        statuses.push(build_provider_status(
+        jobs.push(StatusJob {
             kind,
-            key,
+            instance_id: key,
             display_name,
             provider_cfg,
-            instance_override,
-            checked_at,
-        ));
+            instance_cfg: instance_override,
+        });
         seen_instances.insert(key.to_string());
     }
 
@@ -999,18 +1197,46 @@ pub fn all_provider_statuses_with_instances(
                 .unwrap_or(instance_id.as_str());
             let base_cfg = enabled_map.and_then(|m| m.get(kind.as_str()));
             let nested_cfg = inst_val.get("config");
-            statuses.push(build_provider_status(
+            jobs.push(StatusJob {
                 kind,
                 instance_id,
                 display_name,
-                nested_cfg.or(base_cfg),
-                Some(inst_val),
-                checked_at,
-            ));
+                provider_cfg: nested_cfg.or(base_cfg),
+                instance_cfg: Some(inst_val),
+            });
         }
     }
 
-    statuses
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = jobs
+            .iter()
+            .map(|job| {
+                scope.spawn(move || {
+                    build_provider_status(
+                        job.kind,
+                        job.instance_id,
+                        job.display_name,
+                        job.provider_cfg,
+                        job.instance_cfg,
+                        checked_at,
+                    )
+                })
+            })
+            .collect();
+        // Same panic behavior as the former sequential loop.
+        handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
+            .collect()
+    })
+}
+
+struct StatusJob<'a> {
+    kind: ProviderKind,
+    instance_id: &'a str,
+    display_name: &'a str,
+    provider_cfg: Option<&'a Value>,
+    instance_cfg: Option<&'a Value>,
 }
 
 fn build_provider_status(
@@ -1053,41 +1279,32 @@ fn build_provider_status(
         });
 
     let effective_bin = configured_bin.unwrap_or(default_bin);
-    let resolved_path = resolve_binary_path(effective_bin).or_else(|| {
-        if configured_bin.is_none() && kind == ProviderKind::Antigravity {
-            resolve_binary_path("antigravity")
-        } else {
-            None
-        }
-    });
+    let resolved_path = resolve_binary_path(effective_bin);
     let installed = resolved_path.is_some();
     let available = enabled && installed;
-    let status = if available { "ready" } else { "warning" }.to_string();
-    let auth_status = if available {
-        probe_auth_status_fast(kind, home_override)
+    // `agy models` is the slowest probe (seconds); overlap it with `--version`.
+    let probe_bin = resolved_path.as_deref().filter(|_| available);
+    let (version, agy_probe) = std::thread::scope(|scope| {
+        let agy = probe_bin
+            .filter(|_| kind == ProviderKind::Antigravity)
+            .map(|p| scope.spawn(move || probe_antigravity_models_and_auth_sync(p)));
+        let version = probe_bin.and_then(|p| probe_cli_version_sync(kind, p));
+        let agy = agy.map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)));
+        (version, agy)
+    });
+
+    let (mut auth_status, auth_type, auth_label) = if available {
+        probe_auth_status_fast(kind, resolved_path.as_deref(), home_override)
     } else {
-        "unknown".to_string()
-    };
-    let version = if available {
-        resolved_path.as_deref().and_then(probe_cli_version_sync)
-    } else {
-        None
-    };
-    let message = if !enabled {
-        None
-    } else if !installed {
-        Some(format!(
-            "{display_name} CLI ({effective_bin}) is not installed or not executable."
-        ))
-    } else {
-        None
+        ("unknown".to_string(), None, None)
     };
 
-    let mut models = if kind == ProviderKind::Antigravity && available {
-        let discovered = resolved_path
-            .as_deref()
-            .map(discover_antigravity_models_sync)
-            .unwrap_or_default();
+    let mut models = if let Some((discovered, agy_auth)) = agy_probe {
+        match agy_auth {
+            Some(true) => auth_status = "authenticated".to_string(),
+            Some(false) => auth_status = "unauthenticated".to_string(),
+            None => {}
+        }
         if discovered.is_empty() {
             default_models_for_provider(kind)
         } else {
@@ -1097,13 +1314,60 @@ fn build_provider_status(
         default_models_for_provider(kind)
     };
     append_custom_models(&mut models, provider_cfg);
+    if let Some(inst_inner) = instance_cfg.and_then(|v| v.get("config")) {
+        append_custom_models(&mut models, Some(inst_inner));
+    }
 
-    let unavailable_reason = if available {
+    let status = if !enabled {
+        "warning".to_string()
+    } else if !installed || auth_status == "unauthenticated" {
+        "error".to_string()
+    } else if kind == ProviderKind::Antigravity && auth_status == "unknown" {
+        "warning".to_string()
+    } else {
+        "ready".to_string()
+    };
+
+    let message = if !enabled {
+        None
+    } else if !installed {
+        Some(format!(
+            "{display_name} CLI ({effective_bin}) is not installed or not executable."
+        ))
+    } else if auth_status == "unauthenticated" {
+        Some(format!(
+            "{display_name} CLI is not signed in. Sign in via `{effective_bin}`."
+        ))
+    } else {
+        None
+    };
+
+    let unavailable_reason = if available && auth_status != "unauthenticated" {
         None
     } else if !enabled {
         Some(format!("{display_name} is disabled in Settings."))
     } else {
         message.clone()
+    };
+
+    let supports_auto_runtime_mode = if !available {
+        None
+    } else {
+        match kind {
+            ProviderKind::ClaudeAgent | ProviderKind::Codex => Some(true),
+            ProviderKind::Antigravity => version
+                .as_deref()
+                .and_then(parse_semver_tuple)
+                .map(|v| v >= (1, 5, 4)),
+            _ => None,
+        }
+    };
+    let auto_runtime_mode_binary_path = if supports_auto_runtime_mode == Some(true) {
+        resolved_path
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned())
+    } else {
+        None
     };
 
     ProviderStatusInfo {
@@ -1124,8 +1388,12 @@ fn build_provider_status(
         unavailable_reason,
         status,
         auth_status,
+        auth_type,
+        auth_label,
         version,
-        supports_auto_runtime_mode: if kind == ProviderKind::ClaudeAgent && available {
+        supports_auto_runtime_mode,
+        auto_runtime_mode_binary_path,
+        voice_transcription_available: if kind == ProviderKind::Codex && available {
             Some(true)
         } else {
             None
@@ -1155,6 +1423,28 @@ pub fn default_providers_settings_json() -> Value {
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
+    #[test]
+    fn windows_prefers_cmd_launcher_over_npm_shell_shim() {
+        let dir = std::env::temp_dir().join(format!("saint-resolve-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // npm writes both an extensionless sh script and a .cmd launcher.
+        std::fs::write(dir.join("fakecli"), "#!/bin/sh\nexec node \"$@\"\n").unwrap();
+        std::fs::write(dir.join("fakecli.cmd"), "@echo off\r\n").unwrap();
+        let resolved = resolve_binary_path(&dir.join("fakecli").to_string_lossy()).unwrap();
+        assert_eq!(resolved, dir.join("fakecli.cmd"));
+
+        // A shim alone is not launchable; a real PE image without an extension is.
+        std::fs::remove_file(dir.join("fakecli.cmd")).unwrap();
+        assert_eq!(resolve_binary_path(&dir.join("fakecli").to_string_lossy()), None);
+        std::fs::write(dir.join("fakecli"), b"MZ\x90\x00").unwrap();
+        assert_eq!(
+            resolve_binary_path(&dir.join("fakecli").to_string_lossy()),
+            Some(dir.join("fakecli"))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn antigravity_defaults_to_agy_binary() {
         let statuses = all_provider_statuses(None, "2026-01-01T00:00:00Z");
@@ -1163,6 +1453,14 @@ mod tests {
             .find(|s| s.provider == ProviderKind::Antigravity)
             .expect("antigravity status");
         assert_eq!(agy.binary, "agy");
+    }
+
+    #[test]
+    fn agy_auto_leaves_effort_to_the_cli() {
+        for effort in [None, Some("auto")] {
+            assert_eq!(resolve_antigravity_cli_model_label("Gemini Flash", effort), "Gemini Flash");
+        }
+        assert_eq!(resolve_antigravity_cli_model_label("Gemini Flash", Some("low")), "Gemini Flash (Low)");
     }
 
     #[test]

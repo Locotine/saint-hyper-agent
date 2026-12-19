@@ -610,23 +610,27 @@ export function getProviderOptionDescriptors(input: {
         ...(currentValue && currentValue !== "default" ? { currentValue } : {}),
       };
     }
+    const injected =
+      resolvedDescriptor.type === "select" ? resolvedDescriptor.promptInjectedValues : undefined;
     if (
       resolvedDescriptor.type === "select" &&
-      ((input.provider === "codex" && resolvedDescriptor.id === "reasoningEffort") ||
-        (input.provider === "claudeAgent" && resolvedDescriptor.id === "effort") ||
-        (input.provider === "antigravity" && resolvedDescriptor.id === "reasoningEffort")) &&
-      supportsAutoEffortRouting(input.provider, input.caps) &&
-      !resolvedDescriptor.options.some((option) => option.id === AUTO_EFFORT_VALUE)
+      resolvedDescriptor.id === reasoningDescriptorId(input.provider) &&
+      input.provider !== "opencode" &&
+      resolvedDescriptor.options.filter(
+        (option) =>
+          !injected?.includes(option.id) &&
+          !input.caps.promptInjectedEffortLevels.includes(option.id) &&
+          option.id !== AUTO_EFFORT_VALUE,
+      ).length >= 2
     ) {
       resolvedDescriptor = {
         ...resolvedDescriptor,
+        currentValue: AUTO_EFFORT_VALUE,
         options: [
-          {
-            id: AUTO_EFFORT_VALUE,
-            label: "Auto",
-            description: "Matches effort to task complexity and escalates after errors",
-          },
-          ...resolvedDescriptor.options,
+          { id: AUTO_EFFORT_VALUE, label: "Auto", isDefault: true },
+          ...resolvedDescriptor.options
+            .filter((option) => option.id !== AUTO_EFFORT_VALUE)
+            .map(({ isDefault: _isDefault, ...option }) => option),
         ],
       };
     }
@@ -1053,16 +1057,9 @@ export function normalizeCursorModelOptions(
   modelOptions: CursorModelOptions | null | undefined,
   capabilities: ModelCapabilities = getModelCapabilities("cursor", model),
 ): CursorModelOptions | undefined {
-  const defaultReasoningEffort = getDefaultEffort(capabilities);
   const rawEffort = trimOrNull(modelOptions?.reasoningEffort);
-  // Cursor's fast variants use a different implicit default (Grok fast → low).
-  // Always send the UI-selected effort, including the composer default.
   const reasoningEffort =
-    rawEffort && hasEffortLevel(capabilities, rawEffort)
-      ? rawEffort
-      : defaultReasoningEffort && hasEffortLevel(capabilities, defaultReasoningEffort)
-        ? defaultReasoningEffort
-        : undefined;
+    rawEffort && hasEffortLevel(capabilities, rawEffort) ? rawEffort : undefined;
   const rawContextWindow = trimOrNull(modelOptions?.contextWindow);
   const defaultContextWindow = getDefaultContextWindow(capabilities);
   const contextWindow =
@@ -1239,11 +1236,7 @@ export function getModelSelectionEffortValue(
   return null;
 }
 
-/**
- * Validates that a `ModelSelection` specifies both a non-empty model and, whenever
- * the model exposes effort/thinking/variant options, an explicit effort choice
- * (including `"auto"`). Models with no effort options pass without one.
- */
+/** An omitted effort means Auto, including for non-chat features. */
 export function validateModelSelectionEffort(input: {
   readonly selection: ModelSelection | null | undefined;
   readonly capabilities?: ModelCapabilities | null | undefined;
@@ -1260,52 +1253,11 @@ export function validateModelSelectionEffort(input: {
       message: `${prefix}Select a model before continuing.`,
     };
   }
-  const caps = input.capabilities ?? getModelCapabilities(selection.provider, selection.model);
-  const primaryKey = getPrimaryEffortOptionKey(selection.provider);
-  // OpenCode uses `variant` rather than a reasoning-effort ladder; do not force it as effort.
-  if (selection.provider === "opencode") {
-    return {
-      ok: true,
-      reason: null,
-      optionKey: primaryKey,
-      requiresEffort: false,
-      message: null,
-    };
-  }
-  const descriptors = getProviderOptionDescriptors({
-    provider: selection.provider,
-    caps,
-  });
-  const primaryDescriptor = descriptors.find(
-    (descriptor) =>
-      descriptor.type === "select" && descriptor.options.length > 0 && descriptor.id === primaryKey,
-  );
-  if (!primaryDescriptor) {
-    return {
-      ok: true,
-      reason: null,
-      optionKey: primaryKey,
-      requiresEffort: false,
-      message: null,
-    };
-  }
-  const value =
-    trimOrNull(getModelSelectionStringOptionValue(selection, primaryDescriptor.id)) ??
-    getModelSelectionEffortValue(selection);
-  if (value === null) {
-    return {
-      ok: false,
-      reason: "missing-effort",
-      optionKey: primaryDescriptor.id,
-      requiresEffort: true,
-      message: `${prefix}Select a reasoning effort (${primaryDescriptor.id}) for ${selection.provider}/${selection.model}.`,
-    };
-  }
   return {
     ok: true,
     reason: null,
-    optionKey: primaryDescriptor.id,
-    requiresEffort: true,
+    optionKey: getPrimaryEffortOptionKey(selection.provider),
+    requiresEffort: false,
     message: null,
   };
 }

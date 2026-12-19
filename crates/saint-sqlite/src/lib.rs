@@ -7,7 +7,10 @@ use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+mod legacy;
+pub mod token_stats;
 pub mod repo;
+pub mod repo_client_ownership;
 pub mod repo_features;
 pub mod repo_project_agent;
 
@@ -15,6 +18,10 @@ pub const CANONICAL_SCHEMA_SQL: &str = include_str!("schema.sql");
 
 #[derive(Debug, Error)]
 pub enum SqliteStoreError {
+    #[error("Unrecognized SQLite migration history at version {0}")]
+    Lineage(i64),
+    #[error("Invalid model selection JSON during SQLite migration 35")]
+    InvalidModel,
     #[error("sqlite error: {0}")]
     Sqlite(#[from] rusqlite::Error),
 }
@@ -138,9 +145,7 @@ impl SqliteStore {
         Ok(Self { conn })
     }
 
-    /// Opens (creating parent directories if needed) and applies Saint's
-    /// canonical idempotent schema (all 88 tables, 105 indexes, 2 views,
-    /// 6 triggers — matching all 192 legacy TypeScript migrations).
+    /// Opens the store and upgrades tracked TypeScript schemas before installing the current schema.
     pub fn open_and_migrate(path: &Path) -> Result<Self, SqliteStoreError> {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -154,7 +159,54 @@ impl SqliteStore {
 
     /// Runs the idempotent canonical schema SQL against this connection.
     pub fn run_migrations(&self) -> Result<(), SqliteStoreError> {
-        self.conn.execute_batch(CANONICAL_SCHEMA_SQL)?;
+        let tx = self.conn.unchecked_transaction()?;
+        legacy::upgrade(&tx)?;
+        tx.execute_batch(CANONICAL_SCHEMA_SQL)?;
+        tx.execute_batch("INSERT OR IGNORE INTO orchestration_consumer_state(consumer_name,last_acked_sequence,created_at,updated_at)
+        SELECT 'provider-command-reactor.v1',COALESCE(MAX(sequence),0),strftime('%Y-%m-%dT%H:%M:%fZ','now'),strftime('%Y-%m-%dT%H:%M:%fZ','now') FROM orchestration_events;
+        INSERT OR IGNORE INTO provider_runtime_event_consumers(consumer_name,last_acked_sequence,created_at,updated_at)
+        VALUES('provider-runtime-ingestion.v1',0,strftime('%Y-%m-%dT%H:%M:%fZ','now'),strftime('%Y-%m-%dT%H:%M:%fZ','now'));")?;
+        // CREATE TABLE IF NOT EXISTS leaves existing TypeScript tables untouched (130?144).
+        for (table, column, definition) in [
+            (
+                "pull_request_auto_fix",
+                "requested_pull_request_url",
+                "TEXT",
+            ),
+            (
+                "projection_projects",
+                "additional_folders_json",
+                "TEXT NOT NULL DEFAULT '[]'",
+            ),
+            (
+                "projection_turns",
+                "started_without_git_workspace",
+                "INTEGER NOT NULL DEFAULT 0",
+            ),
+            ("projection_threads", "fork_source_message_id", "TEXT"),
+            (
+                "cyber_security_findings",
+                "source",
+                "TEXT NOT NULL DEFAULT 'review'",
+            ),
+            ("cyber_security_scanner_runs", "attention", "TEXT"),
+            ("cyber_security_assessments", "steps_json", "TEXT"),
+            ("projection_projects", "owner_client_id", "TEXT"),
+            ("projection_spaces", "owner_client_id", "TEXT"),
+            ("todos", "owner_client_id", "TEXT"),
+        ] {
+            let exists: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
+                [table, column],
+                |row| row.get(0),
+            )?;
+            if !exists {
+                tx.execute_batch(&format!(
+                    "ALTER TABLE {table} ADD COLUMN {column} {definition}"
+                ))?;
+            }
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -213,7 +265,10 @@ impl SqliteStore {
     }
 
     /// Lists active (non-deleted) threads from `projection_threads`.
-    pub fn list_threads(&self, project_id: Option<&str>) -> Result<Vec<ThreadRow>, SqliteStoreError> {
+    pub fn list_threads(
+        &self,
+        project_id: Option<&str>,
+    ) -> Result<Vec<ThreadRow>, SqliteStoreError> {
         let (sql, params): (&str, Vec<&str>) = match project_id {
             Some(pid) => (
                 "SELECT thread_id, project_id, title, model_selection_json, runtime_mode, interaction_mode, branch, worktree_path, latest_turn_id, created_at, updated_at, deleted_at
@@ -505,6 +560,46 @@ impl SqliteStore {
         Ok(rows)
     }
 
+    pub fn list_thread_orchestration_events_after(
+        &self,
+        stream_id: &str,
+        from_sequence_exclusive: i64,
+        limit: i64,
+    ) -> Result<Vec<OrchestrationEventRow>, SqliteStoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT sequence, event_id, aggregate_kind, stream_id, stream_version, event_type,
+                    occurred_at, command_id, causation_event_id, correlation_id,
+                    actor_kind, payload_json, metadata_json
+             FROM orchestration_events
+             WHERE stream_id = ?1 AND sequence > ?2
+             ORDER BY sequence ASC
+             LIMIT ?3",
+        )?;
+        let rows = stmt
+            .query_map(
+                rusqlite::params![stream_id, from_sequence_exclusive, limit],
+                |row| {
+                    Ok(OrchestrationEventRow {
+                        sequence: row.get(0)?,
+                        event_id: row.get(1)?,
+                        aggregate_kind: row.get(2)?,
+                        stream_id: row.get(3)?,
+                        stream_version: row.get(4)?,
+                        event_type: row.get(5)?,
+                        occurred_at: row.get(6)?,
+                        command_id: row.get(7)?,
+                        causation_event_id: row.get(8)?,
+                        correlation_id: row.get(9)?,
+                        actor_kind: row.get(10)?,
+                        payload_json: row.get(11)?,
+                        metadata_json: row.get(12)?,
+                    })
+                },
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
     /// Appends one event to `orchestration_events`, automatically allocating the next
     /// `stream_version` for `(aggregate_kind, stream_id)` so `UNIQUE(aggregate_kind, stream_id, stream_version)`
     /// never collides on existing databases. Returns `(sequence, stream_version)`.
@@ -560,6 +655,45 @@ fn configure_connection(conn: &Connection) -> Result<(), rusqlite::Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn provider_delivery_reconciliation_is_atomic_and_state_checked() {
+        let db = SqliteStore::open_in_memory().unwrap();
+        db.run_migrations().unwrap();
+        db.connection().execute_batch("
+            INSERT INTO orchestration_events
+              (sequence,event_id,aggregate_kind,stream_id,stream_version,event_type,occurred_at,actor_kind,payload_json,metadata_json)
+              VALUES (1,'event','thread','t',1,'thread.turn-start-requested','now','user','{}','{}');
+            INSERT INTO orchestration_event_deliveries
+              (consumer_name,event_sequence,thread_id,state,updated_at)
+              VALUES ('provider-command-reactor.v1',1,'t','uncertain','now');
+        ").unwrap();
+        let reconcile = |id, expected, outcome| {
+            db.record_provider_delivery_reconciliation(
+                id, 1, "t", expected, outcome, "operator", None,
+            )
+        };
+        assert!(db
+            .provider_delivery_blockers(Some("other"), 1)
+            .unwrap()
+            .is_empty());
+        assert!(reconcile("a", "dead", "accepted").unwrap().is_none());
+        assert_eq!(
+            reconcile("a", "uncertain", "safe_retry").unwrap().unwrap()["state"],
+            "retry"
+        );
+        db.connection()
+            .execute("UPDATE orchestration_event_deliveries SET state='dead'", [])
+            .unwrap();
+        assert!(reconcile("a", "dead", "abandon").is_err());
+        let rows = db.provider_delivery_blockers(None, 1).unwrap();
+        assert_eq!(rows[0]["lastReconciliationOutcome"], "safe_retry");
+        assert_eq!(
+            reconcile("b", "dead", "abandon").unwrap().unwrap()["state"],
+            "succeeded"
+        );
+        assert!(db.provider_delivery_blockers(None, 50).unwrap().is_empty());
+    }
 
     #[test]
     fn reads_projects_and_threads_from_saint_schema() {
@@ -618,6 +752,37 @@ mod tests {
     }
 
     #[test]
+    fn upgrades_legacy_columns_without_losing_rows() {
+        let db = SqliteStore::open_in_memory().unwrap();
+        db.run_migrations().unwrap();
+        db.connection()
+            .execute_batch(
+                "ALTER TABLE projection_projects DROP COLUMN owner_client_id;
+            ALTER TABLE projection_projects DROP COLUMN additional_folders_json;
+            ALTER TABLE projection_threads DROP COLUMN fork_source_message_id;
+            ALTER TABLE projection_turns DROP COLUMN started_without_git_workspace;
+            ALTER TABLE pull_request_auto_fix DROP COLUMN requested_pull_request_url;
+            ALTER TABLE cyber_security_findings DROP COLUMN source;
+            ALTER TABLE cyber_security_assessments DROP COLUMN steps_json;
+            ALTER TABLE cyber_security_scanner_runs DROP COLUMN attention;
+            ALTER TABLE projection_spaces DROP COLUMN owner_client_id;
+            ALTER TABLE todos DROP COLUMN owner_client_id;
+            INSERT INTO projection_projects(project_id,title,workspace_root,scripts_json,created_at,updated_at) VALUES ('p','Legacy','/project','[]','2026','2026');",
+            )
+            .unwrap();
+        db.run_migrations().unwrap();
+        db.run_migrations().unwrap();
+        db.connection().prepare("SELECT (SELECT fork_source_message_id FROM projection_threads), (SELECT started_without_git_workspace FROM projection_turns), (SELECT requested_pull_request_url FROM pull_request_auto_fix), p.owner_client_id, s.owner_client_id, t.owner_client_id, f.source, a.steps_json, r.attention
+            FROM projection_projects p, projection_spaces s, todos t, cyber_security_findings f, cyber_security_assessments a, cyber_security_scanner_runs r").unwrap();
+        assert_eq!(
+            db.connection()
+                .query_row("SELECT count(*) FROM projection_projects WHERE title='Legacy' AND owner_client_id IS NULL AND additional_folders_json='[]'", [], |row| row.get::<_, i64>(0))
+                .unwrap(),
+             1
+        );
+    }
+
+    #[test]
     fn canonical_schema_migrates_idempotently_and_supports_repo_crud() {
         let store = SqliteStore::open_in_memory().expect("open mem");
         store.run_migrations().expect("migrate 1");
@@ -631,7 +796,10 @@ mod tests {
                 |r| r.get(0),
             )
             .expect("count tables");
-        assert!(table_count >= 85, "expected >= 85 tables, got {table_count}");
+        assert!(
+            table_count >= 85,
+            "expected >= 85 tables, got {table_count}"
+        );
 
         // Todo CRUD
         store

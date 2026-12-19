@@ -183,6 +183,18 @@ Temporarily disabled accounts keep their saved selection and reappear when re-en
 Usage checks follow each account's configured credentials; unassigned thread telemetry and
 provider-wide local totals are not used as a fallback for an individual account.
 
+## Fast Tools in the Rust server
+
+Codex, Claude Agent and Antigravity (agy) receive workspace tools through MCP.
+Each turn attempt gets a separate token bound to its workspace. The server
+revokes it when the attempt ends. Claude receives a temporary MCP configuration
+file that the server removes on teardown.
+
+Plan mode and sessions without full access expose repository mapping, code
+search, targeted reads, syntax checks and batches of up to 32 calls. Each
+batch entry follows the same permission checks. Full access outside plan mode
+also enables writes, patches and replacements. Provider approvals still apply.
+
 ## Keep Saint responsive
 
 Settings → Agent providers → **Keep Saint responsive** is enabled by default in Stable and Beta.
@@ -260,6 +272,8 @@ provider picker. Enabling a provider does not install its CLI or sign it in.
 
 ## Models and effort options
 
+New selections default to **Auto** across chat, automation, flows, and agent tasks. When no effort is selected, Saint leaves it to the provider. Models with multiple reasoning levels offer Auto alongside their specific levels. OpenCode variants remain separate from effort.
+
 Providers expose different selection models:
 
 - A fixed catalog
@@ -284,8 +298,7 @@ advertised alias.
 
 Claude effort levels, adaptive-thinking support and fast-mode availability come from the installed
 CLI when it supplies that metadata, including for models newer than Saint’s fallback catalog.
-When effort is unset, Claude Code keeps its own default; Saint offers only the native effort
-levels and validates explicit selections against the session’s catalog. Older CLIs retain fallback behavior for metadata
+When effort is unset, Claude Code keeps its own default. Saint validates explicit effort levels against the session catalog. Older CLIs retain fallback behavior for metadata
 fields they omit.
 
 Claude model discovery caches catalogs by the detected CLI version as well as the executable

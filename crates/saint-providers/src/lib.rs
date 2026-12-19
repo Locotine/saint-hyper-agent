@@ -1,8 +1,12 @@
 //! Provider adapter trait and native Rust provider implementations (Phase 5).
 
 pub mod claude;
+pub mod claude_discovery;
+pub mod host_memory;
 pub mod codex;
 pub mod generic_cli;
+pub mod process_tree;
+pub mod skills_catalog;
 
 use std::collections::HashMap;
 use std::sync::Arc;

@@ -343,7 +343,7 @@ const ModelSelectionByProvider = Schema.Union([
 
 // Keep persisted inputs loose so malformed or mixed legacy drafts reach the
 // transform; the discriminated target union remains the canonical contract.
-const ModelSelectionJsonValue: Schema.Codec<unknown, unknown> = Schema.Json.pipe(
+export const ModelSelectionJsonValue: Schema.Codec<unknown, unknown> = Schema.Json.pipe(
   Schema.decodeTo(
     Schema.Unknown,
     SchemaTransformation.transform({

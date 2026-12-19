@@ -85,6 +85,15 @@ pub fn run_git_with_env(
     Ok(String::from_utf8_lossy(&output.stdout).to_string())
 }
 
+/// PR base branch recorded for `branch` by `gh` (`branch.<name>.gh-merge-base`), if set.
+pub fn git_configured_pr_base_branch(cwd: &Path, branch: &str) -> Option<String> {
+    let key = format!("branch.{branch}.gh-merge-base");
+    run_git(cwd, &["config", "--get", &key])
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
 pub fn git_has_origin_remote(cwd: &Path) -> bool {
     run_git(cwd, &["remote", "get-url", "origin"])
         .map(|s| !s.trim().is_empty())
@@ -93,29 +102,56 @@ pub fn git_has_origin_remote(cwd: &Path) -> bool {
 
 pub fn git_per_file_numstat(cwd: &Path) -> HashMap<String, (u32, u32)> {
     let mut map: HashMap<String, (u32, u32)> = HashMap::new();
-    let out = if run_git(cwd, &["rev-parse", "--verify", "HEAD"]).is_ok() {
-        run_git(cwd, &["diff", "HEAD", "--numstat"]).unwrap_or_default()
-    } else {
-        let mut combined = run_git(cwd, &["diff", "--cached", "--numstat"]).unwrap_or_default();
-        let unstaged = run_git(cwd, &["diff", "--numstat"]).unwrap_or_default();
-        if !unstaged.is_empty() {
-            if !combined.is_empty() && !combined.ends_with('\n') {
-                combined.push('\n');
+    let parse_z_numstat = |raw: &str, out: &mut HashMap<String, (u32, u32)>| {
+        let mut iter = raw.split('\0');
+        while let Some(part) = iter.next() {
+            if part.is_empty() {
+                continue;
             }
-            combined.push_str(&unstaged);
-        }
-        combined
-    };
-    for line in out.lines() {
-        let mut parts = line.split('\t');
-        let ins = parts.next().unwrap_or("0").parse::<u32>().unwrap_or(0);
-        let del = parts.next().unwrap_or("0").parse::<u32>().unwrap_or(0);
-        if let Some(path) = parts.next() {
-            let trimmed = path.trim();
-            if !trimmed.is_empty() {
-                let entry = map.entry(trimmed.to_string()).or_insert((0, 0));
+            let mut cols = part.splitn(3, '\t');
+            let ins = cols.next().unwrap_or("0").parse::<u32>().unwrap_or(0);
+            let del = cols.next().unwrap_or("0").parse::<u32>().unwrap_or(0);
+            let Some(path_field) = cols.next() else {
+                continue;
+            };
+            // In `-z --numstat`, renames emit empty path_field followed by NUL-separated old + new paths.
+            let target_path = if path_field.is_empty() {
+                let _old = iter.next();
+                iter.next().unwrap_or("")
+            } else {
+                path_field
+            };
+            if !target_path.is_empty() {
+                let entry = out.entry(target_path.to_string()).or_insert((0, 0));
                 entry.0 = entry.0.saturating_add(ins);
                 entry.1 = entry.1.saturating_add(del);
+            }
+        }
+    };
+    if run_git(cwd, &["rev-parse", "--verify", "HEAD"]).is_ok() {
+        let out = run_git(cwd, &["diff", "HEAD", "--numstat", "-z"]).unwrap_or_default();
+        parse_z_numstat(&out, &mut map);
+    } else {
+        let staged = run_git(cwd, &["diff", "--cached", "--numstat", "-z"]).unwrap_or_default();
+        let unstaged = run_git(cwd, &["diff", "--numstat", "-z"]).unwrap_or_default();
+        parse_z_numstat(&staged, &mut map);
+        parse_z_numstat(&unstaged, &mut map);
+    }
+    // Include untracked files line counts as insertions so workingTree stats match TS.
+    if let Ok(untracked_raw) = run_git(cwd, &["ls-files", "--others", "--exclude-standard", "-z"]) {
+        for rel in untracked_raw.split('\0').filter(|s| !s.is_empty()) {
+            let full = cwd.join(rel);
+            if let Ok(meta) = std::fs::metadata(&full) {
+                if meta.is_file() && meta.len() <= 2 * 1024 * 1024 {
+                    if let Ok(bytes) = std::fs::read(&full) {
+                        if !bytes.contains(&0) {
+                            let lines = bytes.iter().filter(|&&b| b == b'\n').count() as u32
+                                + u32::from(!bytes.is_empty() && *bytes.last().unwrap_or(&b'\n') != b'\n');
+                            let entry = map.entry(rel.to_string()).or_insert((0, 0));
+                            entry.0 = entry.0.saturating_add(lines);
+                        }
+                    }
+                }
             }
         }
     }
@@ -159,9 +195,55 @@ pub fn git_default_branch_name(cwd: &Path) -> Option<String> {
     None
 }
 
+/// Default branch of `remote`, read from its `refs/remotes/<remote>/HEAD` symbolic ref.
+/// Unlike [`git_default_branch_name`] there is no local `main`/`master` guess: a repo
+/// without that remote HEAD has no default branch.
+pub fn git_remote_default_branch(cwd: &Path, remote: &str) -> Option<String> {
+    let head_ref = format!("refs/remotes/{remote}/HEAD");
+    let out = run_git(cwd, &["symbolic-ref", &head_ref]).ok()?;
+    let prefix = format!("refs/remotes/{remote}/");
+    out.trim()
+        .strip_prefix(&prefix)
+        .filter(|name| !name.is_empty())
+        .map(ToString::to_string)
+}
+
+/// Committer time (unix seconds) of every local and remote-tracking branch tip.
+fn git_branch_recency(cwd: &Path) -> HashMap<String, i64> {
+    let mut map = HashMap::new();
+    let Ok(out) = run_git(
+        cwd,
+        &[
+            "for-each-ref",
+            "--format=%(refname:short)%09%(committerdate:unix)",
+            "refs/heads",
+            "refs/remotes",
+        ],
+    ) else {
+        return map;
+    };
+    for line in out.lines() {
+        let mut parts = line.split('\t');
+        let name = parts.next().unwrap_or("").trim();
+        if name.is_empty() {
+            continue;
+        }
+        let ts = parts
+            .next()
+            .and_then(|raw| raw.trim().parse::<i64>().ok())
+            .unwrap_or(0);
+        map.insert(name.to_string(), ts);
+    }
+    map
+}
+
+/// Lists local branches, then remote-tracking branches.
+///
+/// `is_default` is true only for the local branch that `origin/HEAD` points at. Local
+/// branches are ordered current first, then the default branch, then by most recent
+/// commit and name; remote branches by most recent commit and name. Worktree paths that
+/// no longer exist on disk are dropped.
 pub fn git_list_branches_detailed(cwd: &Path) -> Result<Vec<GitBranchDetailed>, GitError> {
-    let wt_map = git_worktree_branches(cwd);
-    let default_name = git_default_branch_name(cwd);
     let local_out = run_git(
         cwd,
         &[
@@ -170,8 +252,12 @@ pub fn git_list_branches_detailed(cwd: &Path) -> Result<Vec<GitBranchDetailed>, 
             "refs/heads",
         ],
     )?;
-    let mut branches = Vec::new();
-    let mut local_count = 0usize;
+    let wt_map = git_worktree_branches(cwd);
+    let default_name = git_remote_default_branch(cwd, "origin");
+    let recency = git_branch_recency(cwd);
+    let last_commit = |name: &str| recency.get(name).copied().unwrap_or(0);
+
+    let mut local = Vec::new();
     for line in local_out.lines() {
         let mut parts = line.split('\t');
         let head = parts.next().unwrap_or("");
@@ -179,40 +265,64 @@ pub fn git_list_branches_detailed(cwd: &Path) -> Result<Vec<GitBranchDetailed>, 
         if name.is_empty() {
             continue;
         }
-        local_count += 1;
-        let current = head == "*";
-        let is_default = default_name
-            .as_deref()
-            .map(|d| d == name)
-            .unwrap_or_else(|| matches!(name, "main" | "master"));
-        branches.push(GitBranchDetailed {
+        let worktree_path = wt_map
+            .get(name)
+            .filter(|path| Path::new(path.as_str()).exists())
+            .cloned();
+        local.push(GitBranchDetailed {
             name: name.to_string(),
             is_remote: false,
             remote_name: None,
-            current,
-            is_default,
-            worktree_path: wt_map.get(name).cloned(),
+            current: head == "*",
+            is_default: default_name.as_deref() == Some(name),
+            worktree_path,
         });
     }
-    if local_count == 1 {
-        if let Some(only) = branches.first_mut() {
-            if only.current {
-                only.is_default = true;
-            }
+    let priority = |b: &GitBranchDetailed| {
+        if b.current {
+            0
+        } else if b.is_default {
+            1
+        } else {
+            2
         }
-    }
+    };
+    local.sort_by(|a, b| {
+        priority(a)
+            .cmp(&priority(b))
+            .then_with(|| last_commit(&b.name).cmp(&last_commit(&a.name)))
+            .then_with(|| a.name.cmp(&b.name))
+    });
 
+    let mut remote = Vec::new();
     if let Ok(remote_out) = run_git(
         cwd,
         &["for-each-ref", "--format=%(refname:short)", "refs/remotes"],
     ) {
+        let remote_names: Vec<String> = run_git(cwd, &["remote"])
+            .map(|out| {
+                out.lines()
+                    .map(str::trim)
+                    .filter(|r| !r.is_empty())
+                    .map(ToString::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
         for line in remote_out.lines() {
             let full = line.trim();
             if full.is_empty() || full.ends_with("/HEAD") || !full.contains('/') {
                 continue;
             }
-            let remote_name = full.split('/').next().map(ToString::to_string);
-            branches.push(GitBranchDetailed {
+            // Remote names may contain `/`; the longest configured remote prefix wins.
+            let remote_name = remote_names
+                .iter()
+                .filter(|r| {
+                    full.strip_prefix(r.as_str())
+                        .is_some_and(|rest| rest.len() > 1 && rest.starts_with('/'))
+                })
+                .max_by_key(|r| r.len())
+                .cloned();
+            remote.push(GitBranchDetailed {
                 name: full.to_string(),
                 is_remote: true,
                 remote_name,
@@ -222,8 +332,14 @@ pub fn git_list_branches_detailed(cwd: &Path) -> Result<Vec<GitBranchDetailed>, 
             });
         }
     }
+    remote.sort_by(|a, b| {
+        last_commit(&b.name)
+            .cmp(&last_commit(&a.name))
+            .then_with(|| a.name.cmp(&b.name))
+    });
 
-    Ok(branches)
+    local.extend(remote);
+    Ok(local)
 }
 
 pub fn git_current_head_sha(cwd: &Path) -> Option<String> {
@@ -316,7 +432,7 @@ pub fn git_create_detached_worktree(
 }
 
 pub fn git_status(cwd: &Path) -> Result<GitStatusSummary, GitError> {
-    let stdout = run_git(cwd, &["status", "--porcelain=v2", "--branch"])?;
+    let stdout = run_git(cwd, &["status", "--porcelain=v2", "--branch", "-z"])?;
     let mut branch = None;
     let mut upstream = None;
     let mut ahead = 0u32;
@@ -326,14 +442,18 @@ pub fn git_status(cwd: &Path) -> Result<GitStatusSummary, GitError> {
     let mut untracked = 0u32;
     let mut entries = Vec::new();
 
-    for line in stdout.lines() {
-        if let Some(rest) = line.strip_prefix("# branch.head ") {
+    let mut records = stdout.split('\0').peekable();
+    while let Some(rec) = records.next() {
+        if rec.is_empty() {
+            continue;
+        }
+        if let Some(rest) = rec.strip_prefix("# branch.head ") {
             if rest != "(detached)" {
                 branch = Some(rest.to_string());
             }
-        } else if let Some(rest) = line.strip_prefix("# branch.upstream ") {
+        } else if let Some(rest) = rec.strip_prefix("# branch.upstream ") {
             upstream = Some(rest.to_string());
-        } else if let Some(rest) = line.strip_prefix("# branch.ab ") {
+        } else if let Some(rest) = rec.strip_prefix("# branch.ab ") {
             for token in rest.split_whitespace() {
                 if let Some(a) = token.strip_prefix('+') {
                     ahead = a.parse().unwrap_or(0);
@@ -341,14 +461,14 @@ pub fn git_status(cwd: &Path) -> Result<GitStatusSummary, GitError> {
                     behind = b.parse().unwrap_or(0);
                 }
             }
-        } else if let Some(path) = line.strip_prefix("? ") {
+        } else if let Some(path) = rec.strip_prefix("? ") {
             untracked += 1;
             entries.push(GitStatusEntry {
                 path: path.to_string(),
                 status: "untracked".to_string(),
             });
-        } else if line.starts_with("1 ") || line.starts_with("2 ") {
-            let mut parts = line.splitn(9, ' ');
+        } else if rec.starts_with("1 ") {
+            let mut parts = rec.splitn(9, ' ');
             let _tag = parts.next();
             let xy = parts.next().unwrap_or("..");
             let bytes = xy.as_bytes();
@@ -358,8 +478,40 @@ pub fn git_status(cwd: &Path) -> Result<GitStatusSummary, GitError> {
             if bytes.get(1).copied().unwrap_or(b'.') != b'.' {
                 unstaged += 1;
             }
-            if let Some(path_part) = parts.last() {
-                let path = path_part.split('\t').next().unwrap_or(path_part);
+            if let Some(path) = parts.last() {
+                entries.push(GitStatusEntry {
+                    path: path.to_string(),
+                    status: xy.to_string(),
+                });
+            }
+        } else if rec.starts_with("2 ") {
+            // Rename/copy: 9 header fields + new path, followed by an extra NUL-terminated origPath record.
+            let mut parts = rec.splitn(10, ' ');
+            let _tag = parts.next();
+            let xy = parts.next().unwrap_or("..");
+            let bytes = xy.as_bytes();
+            if bytes.first().copied().unwrap_or(b'.') != b'.' {
+                staged += 1;
+            }
+            if bytes.get(1).copied().unwrap_or(b'.') != b'.' {
+                unstaged += 1;
+            }
+            if let Some(path) = parts.last() {
+                entries.push(GitStatusEntry {
+                    path: path.to_string(),
+                    status: xy.to_string(),
+                });
+            }
+            // Skip NUL-terminated origPath.
+            let _ = records.next();
+        } else if rec.starts_with("u ") {
+            // Unmerged (conflict): 10 header fields + path.
+            let mut parts = rec.splitn(11, ' ');
+            let _tag = parts.next();
+            let xy = parts.next().unwrap_or("UU");
+            staged += 1;
+            unstaged += 1;
+            if let Some(path) = parts.last() {
                 entries.push(GitStatusEntry {
                     path: path.to_string(),
                     status: xy.to_string(),
@@ -488,7 +640,15 @@ pub fn git_read_working_tree_diff_scoped(
             }
         }
         "branch" => {
-            if let Ok(base) = run_git(cwd, &["merge-base", "HEAD", "@{upstream}"]) {
+            let base_opt = run_git(cwd, &["merge-base", "HEAD", "@{upstream}"])
+                .ok()
+                .or_else(|| {
+                    let def = git_default_branch_name(cwd)?;
+                    run_git(cwd, &["merge-base", "HEAD", &format!("origin/{def}")])
+                        .ok()
+                        .or_else(|| run_git(cwd, &["merge-base", "HEAD", &def]).ok())
+                });
+            if let Some(base) = base_opt {
                 let base_trimmed = base.trim().to_string();
                 let mut owned_args: Vec<String> = vec![
                     "diff".into(),
@@ -609,46 +769,116 @@ pub fn git_read_file_at_rev(cwd: &Path, rev: &str, relative_path: &str) -> Resul
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitFileAtRev {
     pub contents: String,
+    /// Commit object id the file was read from, or `"index"` for the staged blob.
     pub resolved_rev: String,
     pub missing: bool,
 }
 
+fn file_at_rev_error(message: impl Into<String>) -> GitError {
+    GitError::CommandFailed {
+        code: None,
+        stderr: message.into(),
+    }
+}
+
+/// Resolves `rev` to a full commit object id (`git rev-parse --verify <rev>^{commit}`).
+pub fn git_resolve_commit(cwd: &Path, rev: &str) -> Result<String, GitError> {
+    if rev.is_empty() || rev.starts_with('-') {
+        return Err(file_at_rev_error(format!(
+            "\"{rev}\" is not a valid revision."
+        )));
+    }
+    let spec = format!("{rev}^{{commit}}");
+    run_git(
+        cwd,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "--end-of-options",
+            &spec,
+        ],
+    )
+    .ok()
+    .map(|s| s.trim().to_string())
+    .filter(|s| !s.is_empty())
+    .ok_or_else(|| {
+        file_at_rev_error(format!(
+            "Cannot resolve \"{rev}\" to a commit in this repository."
+        ))
+    })
+}
+
+/// Merge base of `HEAD` with its upstream, or with the default branch when there is no
+/// upstream. Same base as the `branch` scope of the working-tree diff.
+fn git_branch_merge_base(cwd: &Path) -> Option<String> {
+    run_git(cwd, &["merge-base", "HEAD", "@{upstream}"])
+        .ok()
+        .or_else(|| {
+            let def = git_default_branch_name(cwd)?;
+            run_git(cwd, &["merge-base", "HEAD", &format!("origin/{def}")])
+                .ok()
+                .or_else(|| run_git(cwd, &["merge-base", "HEAD", &def]).ok())
+        })
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// Reads `file_path` (workspace-relative) at a revision, the merge base (`base = "branch"`)
+/// or the index (`base = "index"`).
+///
+/// `missing` means the revision resolved but has no blob at that path. A revision that
+/// does not resolve, a path outside the workspace, or binary contents are errors.
 pub fn git_read_file_at_rev_detailed(
     cwd: &Path,
     rev: Option<&str>,
     base: Option<&str>,
     file_path: &str,
-) -> GitFileAtRev {
-    let normalized = file_path.replace('\\', "/");
-    let resolved_rev = match base {
-        Some("index") => ":0".to_string(),
-        Some("branch") => run_git(cwd, &["merge-base", "HEAD", "@{upstream}"])
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "HEAD".to_string()),
-        _ => rev
-            .filter(|s| !s.is_empty() && !s.starts_with('-'))
-            .unwrap_or("HEAD")
-            .to_string(),
-    };
-    let spec = if resolved_rev == ":0" {
-        format!(":{normalized}")
+) -> Result<GitFileAtRev, GitError> {
+    let normalized = file_path.trim().replace('\\', "/");
+    let escapes_workspace = normalized.is_empty()
+        || normalized.starts_with('/')
+        || Path::new(&normalized).is_absolute()
+        || normalized.split('/').any(|seg| seg == "..");
+    if escapes_workspace {
+        return Err(file_at_rev_error(
+            "File path must be a workspace-relative path.",
+        ));
+    }
+    let (resolved_rev, blob_ref) = if base == Some("index") {
+        ("index".to_string(), format!(":0:{normalized}"))
     } else {
-        format!("{resolved_rev}:{normalized}")
+        let base_rev = if base == Some("branch") {
+            git_branch_merge_base(cwd).ok_or_else(|| {
+                file_at_rev_error("Cannot resolve a base branch for the current branch diff.")
+            })?
+        } else {
+            rev.map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("HEAD")
+                .to_string()
+        };
+        let sha = git_resolve_commit(cwd, &base_rev)?;
+        let blob_ref = format!("{sha}:{normalized}");
+        (sha, blob_ref)
     };
-    match run_git(cwd, &["show", &spec]) {
-        Ok(contents) => GitFileAtRev {
-            contents,
-            resolved_rev,
-            missing: false,
-        },
-        Err(_) => GitFileAtRev {
+    let Ok(contents) = run_git(cwd, &["cat-file", "blob", &blob_ref]) else {
+        return Ok(GitFileAtRev {
             contents: String::new(),
             resolved_rev,
             missing: true,
-        },
+        });
+    };
+    if contents.contains('\0') {
+        return Err(file_at_rev_error(
+            "File at this revision appears to be binary.",
+        ));
     }
+    Ok(GitFileAtRev {
+        contents,
+        resolved_rev,
+        missing: false,
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -976,7 +976,9 @@ impl TerminalManager {
     }
 }
 
-fn should_strip_env_key(key: &str) -> bool {
+/// Environment the server inherits from its launcher (desktop sidecar vars, auth and shutdown
+/// tokens, dev-server ports) that must not reach terminals or agent-run processes.
+pub fn should_strip_env_key(key: &str) -> bool {
     if key.starts_with("SAINT_GITLAB_SHIM_") {
         return false;
     }

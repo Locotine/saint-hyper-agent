@@ -83,14 +83,15 @@ impl ProviderAdapter for ClaudeCliAdapter {
             .unwrap_or_else(|| Self::build_cli_args(&request));
 
         Box::pin(async move {
-            let mut child = Command::new(&binary)
-                .args(&args)
+            let mut cmd = Command::new(&binary);
+            cmd.args(&args)
                 .current_dir(&request.cwd)
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
-                .kill_on_drop(true)
-                .spawn()
+                .kill_on_drop(true);
+            // Stop the whole tree (npm shim -> node) with the child, not just the shim.
+            let (mut child, _tree) = crate::process_tree::spawn(&mut cmd)
                 .map_err(|err| ProviderError::Process(format!("Failed to spawn {binary}: {err}")))?;
 
             let stdout = child

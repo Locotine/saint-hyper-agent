@@ -17,8 +17,11 @@ base64 = { workspace = true }
 chrono = { workspace = true }
 futures-util = { workspace = true }
 hex = { workspace = true }
+# IANA timezones for automation schedules (daily/weekly/cron in a named zone).
+jiff = "0.2"
 mime_guess = { workspace = true }
 rand = { workspace = true }
+regex = "1"
 reqwest = { workspace = true }
 saint-contracts = { path = "../saint-contracts" }
 saint-core = { path = "../saint-core" }
@@ -30,6 +33,7 @@ saint-terminal = { path = "../saint-terminal" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 serde_yaml = { workspace = true }
+sha1 = "0.10"
 sha2 = { workspace = true }
 tokio = { workspace = true }
 tokio-stream = { workspace = true }

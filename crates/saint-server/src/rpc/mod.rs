@@ -3,19 +3,21 @@
 pub mod editor;
 pub mod editor_debug;
 pub mod features;
+mod schedule;
+mod observation;
 pub mod orchestration;
 pub mod projects_and_git;
 pub mod server_and_provider;
 
 use std::sync::Arc;
 
-use saint_contracts::{ModelSelection, validate_model_selection_effort};
+use saint_contracts::{validate_model_selection_effort, ModelSelection};
 use serde_json::Value;
 use tokio::sync::{broadcast, mpsc};
 
 use crate::{
+    rpc_ws::{encode_chunk, RpcError, RpcOutcome},
     AppState,
-    rpc_ws::{RpcError, RpcOutcome, encode_chunk},
 };
 
 pub fn validate_effort_value(val: &Value, context: &str) -> Result<(), RpcError> {
@@ -58,7 +60,11 @@ pub fn spawn_snapshot_broadcast_stream<T: serde::Serialize + Clone + Send + 'sta
     out_tx: mpsc::Sender<String>,
 ) -> RpcOutcome {
     let handle = tokio::spawn(async move {
-        if out_tx.send(encode_chunk(&request_id, initial)).await.is_err() {
+        if out_tx
+            .send(encode_chunk(&request_id, initial))
+            .await
+            .is_err()
+        {
             return;
         }
         loop {
@@ -91,13 +97,50 @@ pub async fn dispatch(
 pub async fn dispatch_with_scope(
     state: Arc<AppState>,
     method: String,
-    payload: Value,
+    mut payload: Value,
     request_id: String,
     out_tx: mpsc::Sender<String>,
     client_scope: Option<String>,
 ) -> RpcOutcome {
+    // On a client-scoped server every request acts for one desktop; an unscoped server
+    // (`None`) skips all of the checks below.
+    let owner_scope = crate::client_access::ownership_scope(&state, client_scope.as_deref());
+    if let Some(scope) = owner_scope.as_deref() {
+        if let Err(err) = guard_scoped_request(&state, scope, &method, &payload).await {
+            return RpcOutcome::Unary(Err(err));
+        }
+    }
+    if method.starts_with("automation.")
+        || method.starts_with("flow.")
+        || method.starts_with("projectAgent.")
+    {
+        for field in [
+            "modelSelection",
+            "defaultModelSelection",
+            "coordinatorModelSelection",
+        ] {
+            if let Some(selection) = payload.get_mut(field) {
+                saint_sqlite::SqliteStore::normalize_model_selection(selection);
+            }
+        }
+    }
     if method.starts_with("orchestration.") {
-        return orchestration::handle(state, &method, payload, request_id, out_tx).await;
+        return orchestration::handle_with_scope(
+            state,
+            &method,
+            payload,
+            request_id,
+            out_tx,
+            owner_scope,
+        )
+        .await;
+    }
+    if let Some(scope) = owner_scope.as_deref() {
+        if let Some(outcome) =
+            dispatch_scoped_extras(&state, scope, &method, &payload, &request_id, &out_tx).await
+        {
+            return outcome;
+        }
     }
     match method.as_str() {
         "projects.subscribeDevServerEvents" => {
@@ -128,9 +171,8 @@ pub async fn dispatch_with_scope(
             );
         }
         "gitLabAuth.subscribeEvents" => {
-            let target_key = crate::gitlab_auth::GitLabAuthRuntime::scope_key_for(
-                client_scope.as_deref(),
-            );
+            let target_key =
+                crate::gitlab_auth::GitLabAuthRuntime::scope_key_for(client_scope.as_deref());
             let mut rx = state.gitlab_auth.subscribe();
             let handle = tokio::spawn(async move {
                 loop {
@@ -167,9 +209,24 @@ pub async fn dispatch_with_scope(
         || method == "filesystem.browse"
         || method == "shell.openInEditor"
     {
-        return RpcOutcome::Unary(
-            projects_and_git::handle_with_scope(state, &method, payload, client_scope).await,
-        );
+        let result =
+            projects_and_git::handle_with_scope(state.clone(), &method, payload, client_scope)
+                .await;
+        if let (Some(scope), Ok(value)) = (owner_scope.as_deref(), result.as_ref()) {
+            if method == "git.createWorktree" {
+                crate::client_access::reserve_created_worktree(value, scope);
+            }
+        }
+        return RpcOutcome::Unary(result);
+    }
+    if let Some(scope) = owner_scope.as_deref() {
+        if matches!(method.as_str(), "terminal.open" | "terminal.restart") {
+            if let Some(thread_id) = payload.get("threadId").and_then(Value::as_str) {
+                // Remembered before the open so the opener's own output is never filtered
+                // away; the item check above already refused another client's thread.
+                crate::client_access::remember_terminal_opener(&state, scope, thread_id);
+            }
+        }
     }
     if method.starts_with("terminal.")
         || method.starts_with("todo.")
@@ -191,4 +248,109 @@ pub async fn dispatch_with_scope(
         .await;
     }
     server_and_provider::handle(state, &method, payload, request_id, out_tx).await
+}
+
+/// Refuses a scoped request that names a folder or an item another client owns (the path
+/// guard and the `requireClient*` checks of the TypeScript `wsRpc.ts`). The checks touch the
+/// filesystem (symlink resolution), so they run off the async runtime.
+async fn guard_scoped_request(
+    state: &Arc<AppState>,
+    scope: &str,
+    method: &str,
+    payload: &Value,
+) -> Result<(), RpcError> {
+    if crate::client_access::client_path_fields(method).is_empty()
+        && !crate::client_access::has_item_checks(method)
+    {
+        return Ok(());
+    }
+    let state = state.clone();
+    let scope = scope.to_string();
+    let method = method.to_string();
+    let payload = payload.clone();
+    tokio::task::spawn_blocking(move || {
+        crate::client_access::guard_client_paths(&state, &scope, &method, &payload)?;
+        crate::client_access::require_client_items(&state, &scope, &method, &payload)
+    })
+    .await
+    .map_err(|_| RpcError::new("Access check failed."))?
+}
+
+/// Scoped replacements for streams that would otherwise show every client's data.
+async fn dispatch_scoped_extras(
+    state: &Arc<AppState>,
+    scope: &str,
+    method: &str,
+    _payload: &Value,
+    request_id: &str,
+    out_tx: &mpsc::Sender<String>,
+) -> Option<RpcOutcome> {
+    match method {
+        "terminal.subscribeEvents" => {
+            let mut rx = state.terminal.subscribe();
+            let state = state.clone();
+            let scope = scope.to_string();
+            let request_id = request_id.to_string();
+            let out_tx = out_tx.clone();
+            Some(RpcOutcome::Stream(tokio::spawn(async move {
+                // Terminal output is high-frequency: a thread's visibility is cached (a
+                // thread never changes project); a hidden one is re-read at most every 2 s,
+                // so a draft thread created by this client shows up promptly.
+                let mut visibility: std::collections::HashMap<String, (bool, std::time::Instant)> =
+                    std::collections::HashMap::new();
+                loop {
+                    match rx.recv().await {
+                        Ok(event) => {
+                            let Ok(value) = serde_json::to_value(event) else {
+                                continue;
+                            };
+                            let Some(thread_id) = value
+                                .get("threadId")
+                                .and_then(Value::as_str)
+                                .map(ToString::to_string)
+                            else {
+                                continue;
+                            };
+                            let cached =
+                                visibility.get(&thread_id).copied().filter(|(visible, at)| {
+                                    *visible || at.elapsed() < std::time::Duration::from_secs(2)
+                                });
+                            let visible = match cached {
+                                Some((visible, _)) => visible,
+                                None => {
+                                    let visible_state = state.clone();
+                                    let visible_scope = scope.clone();
+                                    let id = thread_id.clone();
+                                    let visible = tokio::task::spawn_blocking(move || {
+                                        let model = crate::client_access::ClientReadModel::load(
+                                            &visible_state,
+                                        );
+                                        crate::client_access::terminal_visible(
+                                            &model,
+                                            &visible_scope,
+                                            &id,
+                                        )
+                                    })
+                                    .await
+                                    .unwrap_or(false);
+                                    visibility
+                                        .insert(thread_id, (visible, std::time::Instant::now()));
+                                    visible
+                                }
+                            };
+                            if !visible {
+                                continue;
+                            }
+                            if out_tx.send(encode_chunk(&request_id, value)).await.is_err() {
+                                break;
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            })))
+        }
+        _ => None,
+    }
 }

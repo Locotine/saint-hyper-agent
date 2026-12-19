@@ -14,7 +14,12 @@ import {
   ThreadId,
   TrimmedNonEmptyString,
 } from "./baseSchemas";
-import { ModelSelection, ProviderKind, RuntimeMode } from "./orchestration";
+import {
+  ModelSelection,
+  ModelSelectionJsonValue,
+  ProviderKind,
+  RuntimeMode,
+} from "./orchestration";
 import { ProviderInstanceId } from "./providerInstance";
 
 export const FLOW_SPEC_VERSION = "flow-v1";
@@ -66,7 +71,7 @@ export const FlowNodeSpec = Schema.Struct({
   provider: Schema.optional(ProviderKind),
   instanceId: Schema.optional(ProviderInstanceId),
   model: Schema.optional(TrimmedNonEmptyString),
-  options: Schema.optional(Schema.Record(Schema.String, Schema.Unknown)),
+  options: Schema.optional(Schema.Record(Schema.String, ModelSelectionJsonValue)),
   mode: Schema.optional(FlowNodeMode),
   maxRefix: Schema.optional(NonNegativeInt),
   gate: Schema.optional(FlowGateSpec),
@@ -203,7 +208,7 @@ export const LedgerEvent = Schema.Struct({
   actor: TrimmedNonEmptyString.check(Schema.isMaxLength(200)),
   flowId: Schema.NullOr(FlowRunId),
   nodeId: Schema.NullOr(Schema.String),
-  payload: Schema.Unknown,
+  payload: Schema.Json,
   prevHash: Schema.String,
   hash: Schema.String,
   sig: Schema.String,

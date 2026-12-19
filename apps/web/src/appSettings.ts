@@ -724,7 +724,7 @@ export const AppSettingsSchema = Schema.Struct({
   // makes new chats reuse the most recent model and options; MODEL_DEFAULT_EFFORT_VALUE leaves
   // the effort to the model.
   defaultModel: TrimmedNonEmptyString.pipe(withDefaults(() => "claude-opus-5-5")),
-  defaultEffort: TrimmedNonEmptyString.pipe(withDefaults(() => "medium")),
+  defaultEffort: TrimmedNonEmptyString.pipe(withDefaults(() => "auto")),
   // Local-only UI preference: providers explicitly hidden from the composer picker.
   // The active/locked provider for a thread is always shown regardless, so users
   // never get stuck on a thread whose provider they later chose to hide.

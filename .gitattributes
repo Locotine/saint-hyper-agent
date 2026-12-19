@@ -1,3 +1,18 @@
+# Match oxfmt on Windows checkouts.
+*.md text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.mjs text eol=lf
+*.toml text eol=lf
+*.json text eol=lf
+*.ts text eol=lf
+*.html text eol=lf
+*.tsx text eol=lf
+*.js text eol=lf
+*.css text eol=lf
+*.jsonc text eol=lf
+*.cjs text eol=lf
+
 bun.lock text eol=lf linguist-generated=true
 *.patch text eol=lf linguist-vendored=true
 

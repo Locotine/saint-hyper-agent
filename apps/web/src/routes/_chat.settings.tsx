@@ -696,8 +696,14 @@ function SettingsRouteView() {
         (option) => option.slug === settings.defaultModel,
       )
     : undefined;
-  const defaultEffortLevels = defaultModelOption
+  const modelEffortLevels = defaultModelOption
     ? getModelCapabilities(settings.defaultProvider, defaultModelOption.slug).reasoningEffortLevels
+    : [];
+  const defaultEffortLevels = modelEffortLevels.length
+    ? [
+        { value: "auto", label: "Auto" },
+        ...modelEffortLevels.filter((level) => level.value !== "auto"),
+      ]
     : [];
   const defaultEffortLevel = defaultEffortLevels.find(
     (level) => level.value === settings.defaultEffort,
@@ -736,7 +742,7 @@ function SettingsRouteView() {
                   ...(value !== settings.defaultProvider
                     ? {
                         defaultModel: LAST_USED_MODEL_VALUE,
-                        defaultEffort: MODEL_DEFAULT_EFFORT_VALUE,
+                        defaultEffort: defaults.defaultEffort,
                       }
                     : {}),
                 });
@@ -790,7 +796,7 @@ function SettingsRouteView() {
                     updateSettings({
                       defaultModel: value,
                       // Effort levels differ per model.
-                      defaultEffort: MODEL_DEFAULT_EFFORT_VALUE,
+                      defaultEffort: defaults.defaultEffort,
                     })
                   }
                   ariaLabel="Default model"

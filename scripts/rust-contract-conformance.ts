@@ -10,7 +10,10 @@
  * and decodes each reply and push frame with the client's own schemas.
  *
  * Usage: bun scripts/rust-contract-conformance.ts [--skip-build] [--bin path] [--json]
- * Exits 1 when any reply does not match its contract.
+ * Add --compare-server path/to/apps/server/src/index.ts to replay against a trusted TypeScript checkout.
+ * Add --dump file.json to also write both servers' normalized replies for review.
+ * Comparison exits nonzero on any untested RPC, inconclusive case or observed difference.
+ * The default mode exits 1 when any reply does not match its contract.
  */
 
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
@@ -27,7 +30,12 @@ import { Rpc, RpcSchema } from "effect/unstable/rpc";
 const ROOT = path.resolve(import.meta.dir, "..");
 const args = process.argv.slice(2);
 const SKIP_BUILD = args.includes("--skip-build");
+const referenceIndex = args.indexOf("--compare-server");
+const reference = referenceIndex < 0 ? undefined : path.resolve(args[referenceIndex + 1]!);
 const AS_JSON = args.includes("--json");
+const dumpIndex = args.indexOf("--dump");
+/** With --compare-server, writes both servers' normalized replies here for review. */
+const DUMP = dumpIndex < 0 ? undefined : path.resolve(args[dumpIndex + 1]!);
 const binIndex = args.indexOf("--bin");
 const BIN =
   binIndex >= 0
@@ -205,6 +213,11 @@ class RpcSocket {
   private nextId = 0;
   private readonly handlers = new Map<string, (frame: Record<string, unknown>) => void>();
   private constructor(private readonly socket: WebSocket) {
+    // Match the web transport so long sweeps retain the same connection.
+    const ping = setInterval(() => {
+      if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ _tag: "Ping" }));
+    }, 5000);
+    socket.addEventListener("close", () => clearInterval(ping), { once: true });
     socket.addEventListener("message", (event) => {
       const frames = JSON.parse(String(event.data)) as unknown;
       for (const frame of Array.isArray(frames) ? frames : [frames]) {
@@ -233,6 +246,8 @@ class RpcSocket {
     waitMs: number,
     stream: boolean,
   ): Promise<{ chunks: unknown[][]; exit: unknown | undefined }> {
+    if (this.socket.readyState !== WebSocket.OPEN)
+      throw new Error("RPC socket disconnected before " + method);
     const id = String(this.nextId++);
     const chunks: unknown[][] = [];
     return new Promise((resolve) => {
@@ -487,6 +502,7 @@ async function seedFixtures(
     commandId: crypto.randomUUID(),
     projectId: groupProjectId,
     title: "Conformance Hub",
+    createWorkspaceRootIfMissing: true,
     workspaceRoot: groupCwd,
     kind: "group",
     createdAt,
@@ -527,7 +543,7 @@ async function seedFixtures(
     "flow.start",
     {
       projectId,
-      template: "implement",
+      template: "bugfix",
       goal: "Conformance flow smoke check",
       modelSelection: MODEL_SELECTION,
       runtimeMode: "full-access",
@@ -537,8 +553,19 @@ async function seedFixtures(
   );
   results.push(flowRes.result);
   const flowId =
-    ((flowRes.value as { run?: { flowId?: string } })?.run?.flowId as string | undefined) ??
-    "flow_seed";
+    ((flowRes.value as { run?: { id?: string } })?.run?.id as string | undefined) ?? "flow_seed";
+
+  // Exercise controls while the seed run is live, before unrelated RPCs and provider completion.
+  for (const action of ["pause", "resume", "cancel"]) {
+    const { result } = await callWithValue(
+      "flow.action " + action,
+      "flow.action",
+      { flowId, action },
+      undefined,
+      true,
+    );
+    results.push(result);
+  }
 
   const cfgRes = await callWithValue(
     "seed projectAgent.configure",
@@ -583,7 +610,7 @@ async function seedFixtures(
   results.push(taskRes.result);
   const taskId = ((taskRes.value as { id?: string })?.id as string | undefined) ?? "task_seed";
 
-  const docLogicalPath = "notes.md";
+  const docLogicalPath = "conformance-notes.md";
   const docRes = await callWithValue(
     "seed projectAgent.writeDocument",
     "projectAgent.writeDocument",
@@ -654,8 +681,43 @@ function validateStreamChunks(
     : { name, method, outcome: { kind: "ok", detail: `${stream.items.length} event(s)` } };
 }
 
-async function run(): Promise<CaseResult[]> {
-  if (!SKIP_BUILD) {
+// Compare the same named scenarios, never persist provider output, paths or request bodies.
+type Sample = {
+  name: string;
+  method: string;
+  input: string;
+  output: string;
+  kind: string;
+  value?: unknown;
+};
+function fingerprint(home: string, value: unknown): string {
+  return crypto
+    .createHash("sha256")
+    .update(JSON.stringify(normalize(home, value)))
+    .digest("hex");
+}
+
+function normalize(home: string, value: unknown): unknown {
+  const canonical = (v: unknown): unknown => {
+    if (Array.isArray(v)) return v.map(canonical);
+    if (v && typeof v === "object")
+      return Object.fromEntries(
+        Object.entries(v)
+          .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+          .map(([k, item]) => [k, canonical(item)]),
+      );
+    if (typeof v !== "string") return v;
+    return v
+      .replaceAll(home, "<home>")
+      .replaceAll(home.replaceAll("\\", "/"), "<home>")
+      .replace(/(?<=\b|mcp_int_)[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}\b/gi, "<uuid>")
+      .replace(/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z/g, "<timestamp>");
+  };
+  return canonical(value);
+}
+
+async function run(samples: Sample[], entry?: string): Promise<CaseResult[]> {
+  if (!entry && !SKIP_BUILD) {
     const build = spawnSync("cargo", ["build", "-p", "saint-server"], {
       cwd: ROOT,
       stdio: "inherit",
@@ -674,11 +736,41 @@ async function run(): Promise<CaseResult[]> {
   const base = `http://127.0.0.1:${port}`;
   const env: NodeJS.ProcessEnv = { ...process.env, RUST_LOG: "warn" };
   delete env.SAINT_AUTH_TOKEN;
-  const child = spawn(BIN, ["--port", String(port), "--home-dir", home, "--no-browser"], {
-    cwd: home,
-    env,
-    stdio: ["ignore", "ignore", "pipe"],
-  });
+  delete env.SAINT_RUST_DB_PATH;
+  delete env.SAINT_RUST_UPSTREAM_URL;
+  env.SAINT_DESKTOP_PARENT_STDIN = "1";
+  delete env.SAINT_IDLE_EXIT_MS;
+  delete env.SAINT_CLIENT_SCOPED;
+  delete env.SAINT_PUBLIC_URL;
+  if (reference) {
+    Object.assign(env, {
+      HOME: home,
+      USERPROFILE: home,
+      CODEX_HOME: path.join(home, "codex"),
+      CLAUDE_CONFIG_DIR: path.join(home, "claude"),
+    });
+    for (const key of Object.keys(env))
+      if (/(?:TOKEN|PASSWORD|API_KEY|SECRET|HOST_SOCKET|HOST_CAPABILITY)$/i.test(key))
+        delete env[key];
+  }
+  const child = spawn(
+    entry ? process.execPath : BIN,
+    [
+      ...(entry ? [entry] : []),
+      "--host",
+      "127.0.0.1",
+      "--port",
+      String(port),
+      "--home-dir",
+      home,
+      "--no-browser",
+    ],
+    {
+      cwd: home,
+      env,
+      stdio: ["pipe", "ignore", "pipe"],
+    },
+  );
   let stderr = "";
   child.stderr?.on("data", (chunk) => {
     stderr += String(chunk);
@@ -693,7 +785,7 @@ async function run(): Promise<CaseResult[]> {
       )
     ).json()) as { serverInstanceId: string; negotiatedRevision: number };
     const socket = await RpcSocket.open(
-      `ws://127.0.0.1:${port}/ws?x-saint-protocol-epoch=1&x-saint-protocol-revision=${negotiation.negotiatedRevision}&x-saint-server-instance=${negotiation.serverInstanceId}`,
+      `ws://127.0.0.1:${port}/ws?x-saint-client-build=conformance&x-saint-protocol-epoch=1&x-saint-protocol-revision=${negotiation.negotiatedRevision}&x-saint-server-instance=${negotiation.serverInstanceId}`,
       base,
     );
     const rpcs = collectRpcs();
@@ -713,6 +805,26 @@ async function run(): Promise<CaseResult[]> {
         decode.isStream ? STREAM_WINDOW_MS : UNARY_TIMEOUT_MS,
         decode.isStream,
       );
+      if (reference) {
+        const reply = exit as { _tag?: string } | undefined;
+        samples.push({
+          name,
+          method,
+          input: fingerprint(home, payload),
+          output: fingerprint(home, { exit, items: chunks.flat() }),
+          kind:
+            reply?._tag ??
+            (decode.isStream ? (chunks.flat().length ? "events" : "silent") : "timeout"),
+          ...(DUMP
+            ? {
+                value: {
+                  input: normalize(home, payload),
+                  output: normalize(home, { exit, items: chunks.flat() }),
+                },
+              }
+            : {}),
+        });
+      }
       for (const chunk of chunks) {
         const decoded = decode.chunk!(chunk);
         if (Exit.isFailure(decoded)) {
@@ -786,11 +898,36 @@ async function run(): Promise<CaseResult[]> {
       method: string,
       payload: unknown,
       expect?: (value: unknown) => string | null,
-      mustSucceed = false,
-    ): Promise<CaseResult> =>
-      (await callWithValue(name, method, payload, expect, mustSucceed)).result;
+      mustSucceed: boolean | string = false,
+    ): Promise<CaseResult> => {
+      const { result } = await callWithValue(name, method, payload, expect, mustSucceed === true);
+      if (typeof mustSucceed !== "string") return result;
+      const { outcome } = result;
+      if (outcome.kind === "rpc-error" && outcome.detail.startsWith(mustSucceed + ":"))
+        return { name, method, outcome: { kind: "ok" } };
+      return {
+        name,
+        method,
+        outcome: {
+          kind: "mismatch",
+          detail: "Expected " + mustSucceed + ", got " + JSON.stringify(outcome),
+        },
+      };
+    };
 
     const seed = await seedFixtures(home, callWithValue, results);
+    results.push(
+      await call(
+        "flow.templates",
+        "flow.templates",
+        {},
+        (value) =>
+          (value as { templates?: unknown[] }).templates?.length === 5
+            ? null
+            : "expected five built-in templates",
+        true,
+      ),
+    );
 
     const methods = [...rpcs.keys()].toSorted();
     const unreached: string[] = [];
@@ -798,7 +935,16 @@ async function run(): Promise<CaseResult[]> {
       const rpc = rpcs.get(method)!;
       if (!READ_ONLY_METHOD.test(method) || SKIPPED_METHODS.has(method)) continue;
       const payload = seed
-        ? candidatePayloads(seed).find((candidate) => acceptsPayload(rpc, candidate))
+        ? candidatePayloads(seed)
+            .map((candidate) =>
+              method.startsWith("projectAgent.") &&
+              candidate &&
+              typeof candidate === "object" &&
+              "projectId" in candidate
+                ? { ...candidate, projectId: seed.groupProjectId }
+                : candidate,
+            )
+            .find((candidate) => acceptsPayload(rpc, candidate))
         : acceptsPayload(rpc, {})
           ? {}
           : undefined;
@@ -808,7 +954,7 @@ async function run(): Promise<CaseResult[]> {
       }
       results.push(await call(method, method, payload));
     }
-    if (!AS_JSON && unreached.length > 0) {
+    if (!reference && !AS_JSON && unreached.length > 0) {
       console.log(
         `Read-only methods without a synthesizable payload (${unreached.length}): ${unreached.join(", ")}\n`,
       );
@@ -865,7 +1011,8 @@ async function run(): Promise<CaseResult[]> {
         {
           edits: [{ type: "remove", rule: { key: "mod+alt+shift+0", command: "terminal.toggle" } }],
         },
-        () => "expected a stale-edit error",
+        undefined,
+        "KEYBINDINGS_EDIT_STALE",
       ),
     );
 
@@ -945,7 +1092,7 @@ async function run(): Promise<CaseResult[]> {
       const todoCreate = await callWithValue(
         "todo.create",
         "todo.create",
-        { title: "Conformance todo", projectId: seed.projectId },
+        { id: crypto.randomUUID(), title: "Conformance todo", projectId: seed.projectId },
         undefined,
         true,
       );
@@ -953,7 +1100,14 @@ async function run(): Promise<CaseResult[]> {
       const todoId = (todoCreate.value as { id?: string })?.id;
       if (todoId) {
         results.push(
-          await call("todo.update", "todo.update", { id: todoId, status: "done" }, undefined, true),
+          await call(
+            "todo.update",
+            "todo.update",
+            { id: todoId, completed: true },
+            (value) =>
+              (value as { completedAt?: unknown }).completedAt ? null : "todo was not completed",
+            true,
+          ),
           await call("todo.delete", "todo.delete", { id: todoId }, undefined, true),
         );
       }
@@ -980,6 +1134,141 @@ async function run(): Promise<CaseResult[]> {
       );
 
       // ── Scope A: terminal.ackOutput + real PTY flow + terminal.subscribeEvents ──
+      // Verify local mutations against the filesystem and Git, independently of the reply.
+      const { cwd, projectId } = seed;
+      const local = async (method: string, payload: unknown, verify?: () => boolean) => {
+        const rpc = rpcs.get(method);
+        if (!rpc || !acceptsPayload(rpc, payload)) throw new Error("Invalid scenario: " + method);
+        results.push(
+          await call(
+            method,
+            method,
+            payload,
+            verify ? () => (verify() ? null : "local postcondition failed") : undefined,
+            true,
+          ),
+        );
+      };
+      const gitOutput = (...args: string[]) =>
+        spawnSync("git", args, { cwd, encoding: "utf8" }).stdout?.trim();
+      await local("filesystem.browse", { cwd, partialPath: cwd });
+      await local("projects.discoverScripts", { cwd, depth: 0 });
+      await local("projects.prewarmSearchIndex", { cwd });
+      await local("projects.resolveWorkspaceFileReferences", { cwd, relativePaths: ["README.md"] });
+      const file = "compare.html";
+      const contents = "<p>workspace check</p>\n";
+      const absolute = path.join(cwd, file);
+      await local("projects.createEntry", { cwd, relativePath: file, kind: "file" }, () =>
+        fs.existsSync(absolute),
+      );
+      await local(
+        "projects.writeFile",
+        { cwd, relativePath: file, contents },
+        () => fs.existsSync(absolute) && fs.readFileSync(absolute, "utf8") === contents,
+      );
+      await local("projects.createHtmlPreviewGrant", { path: absolute });
+      await local("projects.createLocalFilePreviewGrant", { path: absolute });
+      await local(
+        "git.stageFiles",
+        { cwd, paths: [file] },
+        () => gitOutput("diff", "--cached", "--name-only") === file,
+      );
+      await local("git.workingTreeDiffStats", { cwd, scope: "staged" });
+      await local(
+        "git.unstageFiles",
+        { cwd, paths: [file] },
+        () => gitOutput("diff", "--cached", "--name-only") === "",
+      );
+      const renamed = path.join(cwd, "renamed.html");
+      await local(
+        "projects.renameEntry",
+        { cwd, relativePath: file, newName: "renamed.html" },
+        () => !fs.existsSync(absolute) && fs.existsSync(renamed),
+      );
+      const nested = path.join(cwd, "nested", "renamed.html");
+      fs.mkdirSync(path.dirname(nested), { recursive: true });
+      await local(
+        "projects.moveEntry",
+        { cwd, relativePath: "renamed.html", destinationDirectory: "nested" },
+        () =>
+          !fs.existsSync(renamed) &&
+          fs.existsSync(nested) &&
+          fs.readFileSync(nested, "utf8") === contents,
+      );
+      await local(
+        "projects.deleteEntry",
+        { cwd, relativePath: "nested/renamed.html" },
+        () => !fs.existsSync(nested),
+      );
+      await local("git.blameLine", { cwd, filePath: "README.md", line: 1 });
+      fs.appendFileSync(path.join(cwd, "README.md"), "stash fixture\n");
+      if (
+        spawnSync(
+          "git",
+          [
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=test@example.invalid",
+            "stash",
+            "push",
+            "-m",
+            "conformance",
+            "--",
+            "README.md",
+          ],
+          { cwd },
+        ).status !== 0
+      )
+        throw new Error("Failed to create isolated stash");
+      await local("git.stashInfo", { cwd });
+      await local(
+        "git.stashDrop",
+        { cwd, stashRef: "stash@{0}" },
+        () => gitOutput("stash", "list") === "",
+      );
+      const fileWatch = socket.openStream("projects.subscribeFileChange", {
+        cwd,
+        relativePath: "README.md",
+      });
+      const seen = await fileWatch.waitFor((items) => items.length > 0);
+      fileWatch.close();
+      results.push(
+        validateStreamChunks(
+          "file watch emits initial state",
+          "projects.subscribeFileChange",
+          rpcs.get("projects.subscribeFileChange")!,
+          fileWatch,
+          (items) =>
+            seen && (items[0] as { type?: string })?.type === "changed"
+              ? null
+              : "missing initial changed event",
+        ),
+      );
+      await local(
+        "git.createBranch",
+        { cwd, branch: "compare-local" },
+        () => !!gitOutput("branch", "--list", "compare-local"),
+      );
+      await local(
+        "git.checkout",
+        { cwd, branch: "main" },
+        () => gitOutput("branch", "--show-current") === "main",
+      );
+      const tree = path.join(home, "worktree");
+      await local("git.createWorktree", { cwd, branch: "compare-local", path: tree }, () =>
+        fs.existsSync(path.join(tree, "README.md")),
+      );
+      await local("git.removeWorktree", { cwd, path: tree }, () => !fs.existsSync(tree));
+      const fresh = path.join(home, "fresh-repository");
+      fs.mkdirSync(fresh);
+      await local("git.init", { cwd: fresh }, () => fs.existsSync(path.join(fresh, ".git")));
+      await local("flow.saveSpec", {
+        projectId,
+        yaml: "version: flow-v1\nname: check\nnodes:\n  - id: review\n    role: Reviewer\n    prompt: Check the sample\nedges: []\n",
+      });
+      await local("flow.specs", { projectId });
+
       const termStream = socket.openStream("terminal.subscribeEvents", {});
       results.push(
         await call(
@@ -1145,7 +1434,7 @@ async function run(): Promise<CaseResult[]> {
         ),
       );
 
-      // ── Scope A: ledger.export, ledger.handle, ledger.verify + flow.action/killAll ──
+      // ── Scope A: ledger.export, ledger.handle, ledger.verify + flow.killAll ──
       results.push(
         await call(
           "ledger.verify",
@@ -1169,30 +1458,9 @@ async function run(): Promise<CaseResult[]> {
         await call(
           "ledger.handle missing returns null handle",
           "ledger.handle",
-          { handle: "h_000000000000" },
+          { handle: "h:000000000000" },
           (value) =>
             (value as { handle?: unknown })?.handle === null ? null : "expected handle=null",
-          true,
-        ),
-        await call(
-          "flow.action pause",
-          "flow.action",
-          { flowId: seed.flowId, action: "pause" },
-          undefined,
-          true,
-        ),
-        await call(
-          "flow.action resume",
-          "flow.action",
-          { flowId: seed.flowId, action: "resume" },
-          undefined,
-          true,
-        ),
-        await call(
-          "flow.action cancel",
-          "flow.action",
-          { flowId: seed.flowId, action: "cancel" },
-          undefined,
           true,
         ),
         await call("flow.killAll", "flow.killAll", {}, undefined, true),
@@ -1401,50 +1669,6 @@ async function run(): Promise<CaseResult[]> {
         );
       }
 
-      // ── Dev server stream + run/stop ───────────────────────────────
-      const devStream = socket.openStream("projects.subscribeDevServerEvents", {});
-      await devStream.waitFor((items) =>
-        items.some((e) => (e as { type?: string }).type === "snapshot"),
-      );
-      results.push(
-        await call(
-          "projects.runDevServer",
-          "projects.runDevServer",
-          { projectId: seed.projectId, cwd: seed.cwd, command: "sleep 30" },
-          undefined,
-          true,
-        ),
-        await call(
-          "projects.stopDevServer",
-          "projects.stopDevServer",
-          { projectId: seed.projectId },
-          (value) =>
-            (value as { stopped?: boolean })?.stopped === true ? null : "expected stopped=true",
-          true,
-        ),
-      );
-      await devStream.waitFor(
-        (items) =>
-          items.some((e) => (e as { type?: string }).type === "upserted") &&
-          items.some((e) => (e as { type?: string }).type === "removed"),
-      );
-      devStream.close();
-      results.push(
-        validateStreamChunks(
-          "projects.subscribeDevServerEvents emits valid snapshot, upserted, removed",
-          "projects.subscribeDevServerEvents",
-          rpcs.get("projects.subscribeDevServerEvents")!,
-          devStream,
-          (items) => {
-            const types = items.map((e) => (e as { type?: string }).type);
-            if (!types.includes("snapshot")) return "missing snapshot";
-            if (!types.includes("upserted")) return "missing upserted";
-            if (!types.includes("removed")) return "missing removed";
-            return null;
-          },
-        ),
-      );
-
       // ── Scope A + B: projectAgent.* & projectAgent.library.* ───────
       const paStream = socket.openStream("projectAgent.subscribe", {
         projectId: seed.groupProjectId,
@@ -1511,7 +1735,7 @@ async function run(): Promise<CaseResult[]> {
           true,
         ),
         await call(
-          "projectAgent.listDocuments returns seeded notes.md",
+          "projectAgent.listDocuments returns seeded conformance-notes.md",
           "projectAgent.listDocuments",
           { projectId: seed.groupProjectId },
           (value) => {
@@ -1655,7 +1879,7 @@ async function run(): Promise<CaseResult[]> {
             action: "stop",
           },
           undefined,
-          true,
+          "NOT_FOUND",
         ),
       );
 
@@ -1766,6 +1990,15 @@ async function run(): Promise<CaseResult[]> {
       if (libRoot) {
         fs.writeFileSync(path.join(libRoot, "Specs", "brief.md"), "# Conformance Brief\n");
       }
+      results.push(
+        await call(
+          "projectAgent.library.mkdir rename parent",
+          "projectAgent.library.mkdir",
+          { projectId: seed.groupProjectId, relativePath: "Design" },
+          undefined,
+          true,
+        ),
+      );
       const libRenameRes = await callWithValue(
         "projectAgent.library.rename",
         "projectAgent.library.rename",
@@ -1833,6 +2066,7 @@ async function run(): Promise<CaseResult[]> {
             projectId: disposableGroupId,
             title: "Disposable Hub",
             workspaceRoot: disposableCwd,
+            createWorkspaceRootIfMissing: true,
             kind: "group",
             createdAt: new Date().toISOString(),
           },
@@ -1877,7 +2111,8 @@ async function run(): Promise<CaseResult[]> {
             pullRequestUrl: "not-a-github-pr-url",
             enabled: true,
           },
-          () => "expected typed domain error for invalid PR URL",
+          undefined,
+          "INVALID_INPUT",
         ),
       );
 
@@ -1939,9 +2174,64 @@ async function run(): Promise<CaseResult[]> {
           },
         ),
       );
+
+      // ── Dev server stream + run/stop ───────────────────────────────
+      const devStream = socket.openStream("projects.subscribeDevServerEvents", {});
+      await devStream.waitFor((items) =>
+        items.some((e) => (e as { type?: string }).type === "snapshot"),
+      );
+      results.push(
+        await call(
+          "projects.runDevServer",
+          "projects.runDevServer",
+          { projectId: seed.projectId, cwd: seed.cwd, command: "sleep 30" },
+          undefined,
+          true,
+        ),
+        await call(
+          "projects.stopDevServer",
+          "projects.stopDevServer",
+          { projectId: seed.projectId },
+          (value) =>
+            (value as { stopped?: boolean })?.stopped === true ? null : "expected stopped=true",
+          true,
+        ),
+      );
+      await devStream.waitFor(
+        (items) =>
+          items.some((e) => (e as { type?: string }).type === "upserted") &&
+          items.some((e) => (e as { type?: string }).type === "removed"),
+      );
+      devStream.close();
+      results.push(
+        validateStreamChunks(
+          "projects.subscribeDevServerEvents emits valid snapshot, upserted, removed",
+          "projects.subscribeDevServerEvents",
+          rpcs.get("projects.subscribeDevServerEvents")!,
+          devStream,
+          (items) => {
+            const types = items.map((e) => (e as { type?: string }).type);
+            if (!types.includes("snapshot")) return "missing snapshot";
+            if (!types.includes("upserted")) return "missing upserted";
+            if (!types.includes("removed")) return "missing removed";
+            return null;
+          },
+        ),
+      );
     }
 
     socket.close();
+  } catch (error) {
+    if (!reference) throw error;
+    results.push({
+      name: "incomplete run",
+      method: "-",
+      outcome: { kind: "mismatch", detail: String(error) },
+    });
+    console.error(
+      entry ? "TypeScript comparison incomplete" : "Rust comparison incomplete",
+      String(error).slice(0, 140),
+    );
   } finally {
     const exited =
       child.exitCode !== null
@@ -1961,13 +2251,28 @@ async function run(): Promise<CaseResult[]> {
             });
           });
     try {
-      child.kill("SIGTERM");
+      child.stdin?.end();
     } catch {
       // Already exited.
     }
     await exited;
     try {
-      fs.rmSync(home, { recursive: true, force: true, maxRetries: 15, retryDelay: 150 });
+      // Windows may still hold a descendant's cwd after the server exits.
+      const deadline = Date.now() + 35_000;
+      for (;;) {
+        try {
+          await fs.promises.rm(home, { recursive: true, force: true });
+          break;
+        } catch (error) {
+          const code = (error as NodeJS.ErrnoException).code;
+          if (
+            Date.now() >= deadline ||
+            (code !== "EBUSY" && code !== "EPERM" && code !== "ENOTEMPTY")
+          )
+            throw error;
+          await new Promise((resolve) => setTimeout(resolve, 250));
+        }
+      }
     } catch (error) {
       console.warn(`Warning: failed to remove temp dir ${home}: ${String(error)}`);
     }
@@ -1982,7 +2287,81 @@ async function run(): Promise<CaseResult[]> {
   return results;
 }
 
-const results = await run();
+const nativeSamples: Sample[] = [];
+const results = await run(nativeSamples);
+if (reference) {
+  const previous: Sample[] = [];
+  const legacyResults = await run(previous, reference);
+  const unmatched = previous.slice();
+  const rows = nativeSamples.map((sample) => {
+    const index = unmatched.findIndex(
+      (old) => old.method === sample.method && old.name === sample.name,
+    );
+    const old = index === -1 ? undefined : unmatched.splice(index, 1)[0];
+    const outcome = !old
+      ? "rust-only"
+      : old.input !== sample.input
+        ? "different-input"
+        : old.kind === "timeout" || sample.kind === "timeout"
+          ? "timeout"
+          : old.kind !== sample.kind
+            ? "different-outcome"
+            : old.kind === "silent"
+              ? "no-events"
+              : old.output !== sample.output
+                ? "different-output"
+                : sample.kind === "Failure"
+                  ? "same-error"
+                  : "matched";
+    return {
+      name: sample.name,
+      method: sample.method,
+      typescript: old?.kind ?? null,
+      rust: sample.kind,
+      outcome,
+    };
+  });
+  const cases = [
+    ...rows,
+    ...unmatched.map((old) => ({
+      method: old.method,
+      name: old.name,
+      typescript: old.kind,
+      rust: null,
+      outcome: "typescript-only",
+    })),
+  ];
+  const untested = [...collectRpcs().keys()]
+    .filter((m) => !cases.some((c) => c.method === m))
+    .sort();
+  if (DUMP) {
+    const pair = (sample: Sample) => ({
+      name: sample.name,
+      method: sample.method,
+      ...(sample.value as object),
+    });
+    fs.writeFileSync(
+      DUMP,
+      `${JSON.stringify({ typescript: previous.map(pair), rust: nativeSamples.map(pair) }, null, 2)}\n`,
+    );
+  }
+  const checks = (items: CaseResult[]) =>
+    items.map(({ method, name, outcome }) => ({ method, name, result: outcome.kind }));
+  console.log(
+    JSON.stringify(
+      { cases, untested, typescript: checks(legacyResults), rust: checks(results) },
+      null,
+      2,
+    ),
+  );
+  process.exit(
+    untested.length ||
+      cases.some((c) => c.outcome !== "matched") ||
+      [...results, ...legacyResults].some((c) => c.outcome.kind !== "ok")
+      ? 1
+      : 0,
+  );
+}
 const counts = new Map<string, number>();
 for (const result of results)
   counts.set(result.outcome.kind, (counts.get(result.outcome.kind) ?? 0) + 1);

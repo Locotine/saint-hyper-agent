@@ -6,26 +6,27 @@
 
 use std::{
     collections::HashMap,
-    sync::{Arc, atomic::Ordering},
+    sync::{atomic::Ordering, Arc},
 };
 
 use axum::{
-    Json,
     extract::ws::{Message, WebSocket, WebSocketUpgrade},
     http::{HeaderMap, StatusCode, Uri},
     response::{IntoResponse, Response},
+    Json,
 };
 use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use tokio::{sync::mpsc, task::JoinHandle};
 
 use crate::{
-    AppState, auth,
+    auth,
     http_native::{
-        WS_PROTOCOL_EPOCH, WS_PROTOCOL_MAX_REVISION, WS_PROTOCOL_MIN_REVISION,
-        WS_SERVER_CAPABILITIES, attach_dev_cors_headers,
+        attach_dev_cors_headers, WS_PROTOCOL_EPOCH, WS_PROTOCOL_MAX_REVISION,
+        WS_PROTOCOL_MIN_REVISION, WS_SERVER_CAPABILITIES,
     },
+    AppState,
 };
 
 #[derive(Debug, Clone)]
@@ -35,6 +36,7 @@ pub struct RpcError {
     pub code: Option<String>,
     pub retryable: bool,
     pub retry_after_ms: Option<u64>,
+    pub extra_fields: Option<Box<serde_json::Map<String, Value>>>,
 }
 
 impl RpcError {
@@ -45,6 +47,7 @@ impl RpcError {
             code: None,
             retryable: false,
             retry_after_ms: None,
+            extra_fields: None,
         }
     }
 
@@ -55,6 +58,7 @@ impl RpcError {
             code: Some(code.into()),
             retryable: false,
             retry_after_ms: None,
+            extra_fields: None,
         }
     }
 
@@ -65,12 +69,20 @@ impl RpcError {
             code: None,
             retryable: false,
             retry_after_ms: None,
+            extra_fields: None,
         }
     }
 
     pub fn with_retry_after(mut self, retry_after_ms: u64) -> Self {
         self.retryable = true;
         self.retry_after_ms = Some(retry_after_ms);
+        self
+    }
+
+    pub fn with_extra_field(mut self, key: impl Into<String>, value: Value) -> Self {
+        self.extra_fields
+            .get_or_insert_with(|| Box::new(serde_json::Map::new()))
+            .insert(key.into(), value);
         self
     }
 }
@@ -116,11 +128,43 @@ fn missing_required_capabilities(pairs: &[(String, String)]) -> Vec<String> {
         .collect()
 }
 
+pub(crate) fn is_valid_remote_client_id(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    if bytes.len() < 10 || bytes.len() > 50 {
+        return false;
+    }
+    let Some(dash_pos) = raw.rfind('-') else {
+        return false;
+    };
+    let (prefix, suffix) = (&raw[..dash_pos], &raw[dash_pos + 1..]);
+    if prefix.is_empty() || prefix.len() > 41 || suffix.len() != 8 {
+        return false;
+    }
+    let first = prefix.as_bytes()[0];
+    if !(first.is_ascii_lowercase() || first.is_ascii_digit()) {
+        return false;
+    }
+    prefix
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+        && suffix
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 fn extract_client_scope(
     headers: &HeaderMap,
     pairs: &[(String, String)],
     session: Option<&auth::AuthenticatedSession>,
 ) -> Option<String> {
+    if let Some(q) = first_query_value(pairs, "client")
+        .or_else(|| first_query_value(pairs, "x-saint-client-id"))
+        .or_else(|| first_query_value(pairs, "clientId"))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(q.to_string());
+    }
     if let Some(hdr) = headers
         .get("x-saint-client-id")
         .and_then(|v| v.to_str().ok())
@@ -128,13 +172,6 @@ fn extract_client_scope(
         .filter(|s| !s.is_empty())
     {
         return Some(hdr.to_string());
-    }
-    if let Some(q) = first_query_value(pairs, "x-saint-client-id")
-        .or_else(|| first_query_value(pairs, "clientId"))
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return Some(q.to_string());
     }
     session.map(|s| s.session_id.clone())
 }
@@ -145,12 +182,11 @@ pub async fn handle_native_ws_bootstrap(
     state: Arc<AppState>,
 ) -> Response {
     if auth::should_reject_untrusted_origin(&headers, &state.config) {
-        let mut resp =
-            (StatusCode::FORBIDDEN, "Trusted request origin required.").into_response();
+        let mut resp = (StatusCode::FORBIDDEN, "Trusted request origin required.").into_response();
         attach_dev_cors_headers(&mut resp, &headers);
         return resp;
     }
-    ws.on_upgrade(move |socket| serve_ws_loop(socket, state, true, None))
+    ws.on_upgrade(move |socket| serve_ws_loop(socket, state, true, None, None, false))
 }
 
 pub async fn handle_native_ws_feature(
@@ -161,11 +197,22 @@ pub async fn handle_native_ws_feature(
 ) -> Response {
     let pairs = parse_query_pairs(uri.query());
 
-    // 1. Protocol compatibility check (matches wsCompatibility.ts -> HTTP 426)
-    let epoch = first_query_value(&pairs, "x-saint-protocol-epoch")
-        .and_then(|v| v.parse::<i64>().ok());
-    let revision = first_query_value(&pairs, "x-saint-protocol-revision")
-        .and_then(|v| v.parse::<i64>().ok());
+    // 1. Origin + Auth check first (HTTP 403 / 401 before protocol negotiation)
+    if auth::should_reject_untrusted_origin(&headers, &state.config) {
+        let mut resp = (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "Trusted request origin required." })),
+        )
+            .into_response();
+        attach_dev_cors_headers(&mut resp, &headers);
+        return resp;
+    }
+
+    // 2. Protocol compatibility check (matches wsCompatibility.ts -> HTTP 426)
+    let epoch =
+        first_query_value(&pairs, "x-saint-protocol-epoch").and_then(|v| v.parse::<i64>().ok());
+    let revision =
+        first_query_value(&pairs, "x-saint-protocol-revision").and_then(|v| v.parse::<i64>().ok());
     let instance_id = first_query_value(&pairs, "x-saint-server-instance");
 
     if epoch != Some(WS_PROTOCOL_EPOCH)
@@ -174,17 +221,40 @@ pub async fn handle_native_ws_feature(
         })
         || instance_id != Some(state.config.server_instance_id.as_str())
     {
+        let (code, action) = if instance_id.is_some()
+            && instance_id != Some(state.config.server_instance_id.as_str())
+        {
+            ("WS_SERVER_GENERATION_CHANGED", "reload")
+        } else if let Some(e) = epoch.filter(|e| *e != WS_PROTOCOL_EPOCH) {
+            (
+                "WS_PROTOCOL_INCOMPATIBLE",
+                if e > WS_PROTOCOL_EPOCH {
+                    "update-server"
+                } else {
+                    "update-client"
+                },
+            )
+        } else if let Some(r) =
+            revision.filter(|r| !(WS_PROTOCOL_MIN_REVISION..=WS_PROTOCOL_MAX_REVISION).contains(r))
+        {
+            (
+                "WS_PROTOCOL_INCOMPATIBLE",
+                if r > WS_PROTOCOL_MAX_REVISION {
+                    "update-server"
+                } else {
+                    "update-client"
+                },
+            )
+        } else {
+            ("WS_NEGOTIATION_REQUIRED", "reload")
+        };
         let mut resp = (
             StatusCode::UPGRADE_REQUIRED,
             Json(json!({
                 "_tag": "WsCompatibilityError",
-                "code": if instance_id.is_some() && instance_id != Some(state.config.server_instance_id.as_str()) {
-                    "WS_SERVER_GENERATION_CHANGED"
-                } else {
-                    "WS_NEGOTIATION_REQUIRED"
-                },
+                "code": code,
                 "message": "Negotiate WebSocket compatibility via /ws/negotiate before connecting.",
-                "action": "reload",
+                "action": action,
                 "retryable": false,
                 "serverBuild": state.config.server_build,
                 "protocolEpoch": WS_PROTOCOL_EPOCH,
@@ -193,6 +263,10 @@ pub async fn handle_native_ws_feature(
             })),
         )
             .into_response();
+        resp.headers_mut().insert(
+            axum::http::header::CACHE_CONTROL,
+            axum::http::HeaderValue::from_static("no-store"),
+        );
         attach_dev_cors_headers(&mut resp, &headers);
         return resp;
     }
@@ -203,11 +277,10 @@ pub async fn handle_native_ws_feature(
             StatusCode::UPGRADE_REQUIRED,
             Json(json!({
                 "_tag": "WsCompatibilityError",
-                "code": "WS_CAPABILITY_MISSING",
+                "code": "WS_CAPABILITIES_INCOMPATIBLE",
                 "message": format!("Server is missing required capabilities: {}", missing_caps.join(", ")),
                 "action": "update-server",
                 "retryable": false,
-                "missingCapabilities": missing_caps,
                 "serverBuild": state.config.server_build,
                 "protocolEpoch": WS_PROTOCOL_EPOCH,
                 "minRevision": WS_PROTOCOL_MIN_REVISION,
@@ -215,11 +288,15 @@ pub async fn handle_native_ws_feature(
             })),
         )
             .into_response();
+        resp.headers_mut().insert(
+            axum::http::header::CACHE_CONTROL,
+            axum::http::HeaderValue::from_static("no-store"),
+        );
         attach_dev_cors_headers(&mut resp, &headers);
         return resp;
     }
 
-    // 2. Origin + Auth check (HTTP 403 / 401 before 101 Switching Protocols)
+    // 3. Auth check (HTTP 401 before 101 Switching Protocols)
     let auth_session = match auth::authenticate_ws_upgrade(&state, &headers, uri.query()) {
         Ok(sess) => sess,
         Err((status, msg)) => {
@@ -229,32 +306,91 @@ pub async fn handle_native_ws_feature(
         }
     };
 
-    if let Some(ref sess) = auth_session {
-        if let Some(db) = state.db.as_ref().and_then(|m| m.lock().ok()) {
-            let _ = db.touch_auth_session_connected(&sess.session_id, &Utc::now().to_rfc3339());
+    if state.config.client_scoped {
+        let client_param = first_query_value(&pairs, "client").map(str::trim);
+        if !client_param.is_some_and(is_valid_remote_client_id) {
+            let mut resp = (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "This server needs a client id." })),
+            )
+                .into_response();
+            attach_dev_cors_headers(&mut resp, &headers);
+            return resp;
         }
     }
 
+    let session_registration = if let Some(ref sess) = auth_session {
+        if let Some(db) = state.db.as_ref().and_then(|m| m.lock().ok()) {
+            let _ = db.touch_auth_session_connected(&sess.session_id, &Utc::now().to_rfc3339());
+        }
+        match state.auth.register_ws_session(&sess.session_id) {
+            Some((conn_id, close_rx)) => Some((sess.session_id.clone(), conn_id, close_rx)),
+            None => {
+                let mut resp = (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    Json(json!({ "error": "Too many concurrent WebSocket connections for this session." })),
+                )
+                    .into_response();
+                attach_dev_cors_headers(&mut resp, &headers);
+                return resp;
+            }
+        }
+    } else {
+        None
+    };
+
+    let can_observe = auth_session
+        .as_ref()
+        .map_or_else(|| !state.config.requires_auth(), |s| s.role == "owner");
     let client_scope = extract_client_scope(&headers, &pairs, auth_session.as_ref());
-    ws.on_upgrade(move |socket| serve_ws_loop(socket, state, false, client_scope))
+    ws.on_upgrade(move |socket| {
+        serve_ws_loop(
+            socket,
+            state,
+            false,
+            client_scope,
+            session_registration,
+            can_observe,
+        )
+    })
 }
 
 struct WsConnectionGuard {
     state: Arc<AppState>,
     client_scope: Option<String>,
+    session_key: Option<(String, u64)>,
     counted: bool,
 }
 
 impl Drop for WsConnectionGuard {
     fn drop(&mut self) {
+        if let Some((ref sid, conn_id)) = self.session_key {
+            self.state.auth.unregister_ws_session(sid, conn_id);
+        }
         if self.counted {
-            self.state.active_ws_connections.fetch_sub(1, Ordering::SeqCst);
+            self.state
+                .active_ws_connections
+                .fetch_sub(1, Ordering::SeqCst);
             if let Ok(mut ts) = self.state.last_ws_activity_at.lock() {
                 *ts = std::time::Instant::now();
             }
             self.state
                 .gitlab_auth
                 .note_client_disconnected(self.client_scope.as_deref());
+            if let Some(ref cid) = self.client_scope {
+                let st = self.state.clone();
+                let cid_owned = cid.clone();
+                tokio::spawn(async move {
+                    let mut ui = st.ui_sync_state.lock().await;
+                    if ui.presence.remove(&cid_owned).is_some() {
+                        let presence_list: Vec<Value> = ui.presence.values().cloned().collect();
+                        let _ = st.events.ui_sync.send(json!({
+                            "type": "presenceUpdated",
+                            "presence": presence_list,
+                        }));
+                    }
+                });
+            }
         }
     }
 }
@@ -264,7 +400,13 @@ async fn serve_ws_loop(
     state: Arc<AppState>,
     bootstrap_only: bool,
     client_scope: Option<String>,
+    session_registration: Option<(String, u64, tokio::sync::oneshot::Receiver<()>)>,
+    can_observe: bool,
 ) {
+    let (session_key, mut revoke_rx) = match session_registration {
+        Some((sid, cid, rx)) => (Some((sid, cid)), Some(rx)),
+        None => (None, None),
+    };
     let _conn_guard = if !bootstrap_only {
         state.active_ws_connections.fetch_add(1, Ordering::SeqCst);
         if let Ok(mut ts) = state.last_ws_activity_at.lock() {
@@ -276,12 +418,14 @@ async fn serve_ws_loop(
         WsConnectionGuard {
             state: state.clone(),
             client_scope: client_scope.clone(),
+            session_key,
             counted: true,
         }
     } else {
         WsConnectionGuard {
             state: state.clone(),
             client_scope: None,
+            session_key,
             counted: false,
         }
     };
@@ -300,7 +444,18 @@ async fn serve_ws_loop(
     let active_tasks: Arc<tokio::sync::Mutex<HashMap<String, JoinHandle<()>>>> =
         Arc::new(tokio::sync::Mutex::new(HashMap::new()));
 
-    while let Some(Ok(msg)) = ws_rx.next().await {
+    loop {
+        let next_msg = if let Some(ref mut rrx) = revoke_rx {
+            tokio::select! {
+                _ = rrx => break,
+                m = ws_rx.next() => m,
+            }
+        } else {
+            ws_rx.next().await
+        };
+        let Some(Ok(msg)) = next_msg else {
+            break;
+        };
         match msg {
             Message::Text(text) => {
                 if let Ok(mut ts) = state.last_ws_activity_at.lock() {
@@ -333,13 +488,88 @@ async fn serve_ws_loop(
                                 .and_then(Value::as_str)
                                 .unwrap_or("")
                                 .to_string();
-                            let payload = frame.get("payload").cloned().unwrap_or_else(|| json!({}));
+                            let payload =
+                                frame.get("payload").cloned().unwrap_or_else(|| json!({}));
                             tracing::debug!(%req_id, %method, "ws rpc request");
 
                             if method == "bootstrap.negotiate" {
+                                let req_epoch =
+                                    payload.get("protocolEpoch").and_then(Value::as_i64);
+                                let req_min = payload.get("minRevision").and_then(Value::as_i64);
+                                let req_max = payload.get("maxRevision").and_then(Value::as_i64);
+                                let req_caps: Vec<String> = payload
+                                    .get("requiredCapabilities")
+                                    .and_then(Value::as_array)
+                                    .map(|arr| {
+                                        arr.iter()
+                                            .filter_map(Value::as_str)
+                                            .filter(|c| !WS_SERVER_CAPABILITIES.contains(c))
+                                            .map(ToString::to_string)
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                                if let (Some(e), Some(lo), Some(hi)) = (req_epoch, req_min, req_max)
+                                {
+                                    if lo > hi
+                                        || e != WS_PROTOCOL_EPOCH
+                                        || hi < WS_PROTOCOL_MIN_REVISION
+                                        || lo > WS_PROTOCOL_MAX_REVISION
+                                    {
+                                        let err = RpcError::with_tag(
+                                            "WsCompatibilityError",
+                                            "Client and server WebSocket protocol versions are incompatible.",
+                                        )
+                                        .with_extra_field("code", json!("WS_PROTOCOL_INCOMPATIBLE"))
+                                        .with_extra_field(
+                                            "action",
+                                            json!(if lo > hi {
+                                                "reload"
+                                            } else if e > WS_PROTOCOL_EPOCH || lo > WS_PROTOCOL_MAX_REVISION {
+                                                "update-server"
+                                            } else {
+                                                "update-client"
+                                            }),
+                                        )
+                                        .with_extra_field("serverBuild", json!(state.config.server_build))
+                                        .with_extra_field("protocolEpoch", json!(WS_PROTOCOL_EPOCH))
+                                        .with_extra_field("minRevision", json!(WS_PROTOCOL_MIN_REVISION))
+                                        .with_extra_field("maxRevision", json!(WS_PROTOCOL_MAX_REVISION));
+                                        let _ = out_tx.send(encode_exit_err(&req_id, &err)).await;
+                                        continue;
+                                    }
+                                }
+                                if !req_caps.is_empty() {
+                                    let err = RpcError::with_tag(
+                                        "WsCompatibilityError",
+                                        format!(
+                                            "Server is missing required capabilities: {}",
+                                            req_caps.join(", ")
+                                        ),
+                                    )
+                                    .with_extra_field("code", json!("WS_CAPABILITIES_INCOMPATIBLE"))
+                                    .with_extra_field("action", json!("update-server"))
+                                    .with_extra_field(
+                                        "serverBuild",
+                                        json!(state.config.server_build),
+                                    )
+                                    .with_extra_field("protocolEpoch", json!(WS_PROTOCOL_EPOCH))
+                                    .with_extra_field(
+                                        "minRevision",
+                                        json!(WS_PROTOCOL_MIN_REVISION),
+                                    )
+                                    .with_extra_field(
+                                        "maxRevision",
+                                        json!(WS_PROTOCOL_MAX_REVISION),
+                                    );
+                                    let _ = out_tx.send(encode_exit_err(&req_id, &err)).await;
+                                    continue;
+                                }
+                                let negotiated = req_max
+                                    .map(|hi| hi.min(WS_PROTOCOL_MAX_REVISION))
+                                    .unwrap_or(WS_PROTOCOL_MAX_REVISION);
                                 let res = json!({
                                     "protocolEpoch": WS_PROTOCOL_EPOCH,
-                                    "negotiatedRevision": WS_PROTOCOL_MAX_REVISION,
+                                    "negotiatedRevision": negotiated,
                                     "serverBuild": state.config.server_build,
                                     "serverInstanceId": state.config.server_instance_id,
                                     "capabilities": WS_SERVER_CAPABILITIES,
@@ -359,13 +589,32 @@ async fn serve_ws_loop(
                                 continue;
                             }
 
-                            // Spawn every RPC concurrently so slow calls (usage fetches, git status,
-                            // model discovery, etc.) never block Ping/Pong, Interrupt, or other RPCs.
+                            if !can_observe
+                                && matches!(
+                                    method.as_str(),
+                                    "computer.getState"
+                                        | "computer.getScreenSize"
+                                        | "computer.listWindows"
+                                        | "device.list" | "device.describeUi"
+                                        | "server.listExternalMcpIntegrations" | "server.createExternalMcpIntegration"
+                                        | "server.refreshExternalMcpPairing" | "server.revokeExternalMcpIntegration"
+                                )
+                            {
+                                let error = RpcError::with_code(
+                                    "This operation requires owner access.",
+                                    "FORBIDDEN",
+                                );
+                                let _ = out_tx.send(encode_exit_err(&req_id, &error)).await;
+                                continue;
+                            }
+
+                            // Register task handle BEFORE letting it remove itself to avoid active_tasks leak.
                             let state_c = state.clone();
                             let out_tx_c = out_tx.clone();
                             let req_id_c = req_id.clone();
                             let scope_c = client_scope.clone();
                             let tasks_c = active_tasks.clone();
+                            let mut tasks_guard = active_tasks.lock().await;
                             let handle = tokio::spawn(async move {
                                 let outcome = crate::rpc::dispatch_with_scope(
                                     state_c,
@@ -382,19 +631,18 @@ async fn serve_ws_loop(
                                         tasks_c.lock().await.remove(&req_id_c);
                                     }
                                     RpcOutcome::Unary(Err(err)) => {
-                                        let _ = out_tx_c.send(encode_exit_err(&req_id_c, &err)).await;
+                                        let _ =
+                                            out_tx_c.send(encode_exit_err(&req_id_c, &err)).await;
                                         tasks_c.lock().await.remove(&req_id_c);
                                     }
                                     RpcOutcome::Stream(stream_handle) => {
                                         let mut guard = tasks_c.lock().await;
-                                        if let Some(prev) = guard.insert(req_id_c.clone(), stream_handle) {
-                                            // Keep stream handle registered; our wrapper task is finishing now.
-                                            drop(prev);
-                                        }
+                                        guard.insert(req_id_c.clone(), stream_handle);
                                     }
                                 }
                             });
-                            active_tasks.lock().await.insert(req_id, handle);
+                            tasks_guard.insert(req_id, handle);
+                            drop(tasks_guard);
                         }
                         _ => {}
                     }
@@ -448,6 +696,11 @@ pub fn encode_exit_err(request_id: &str, err: &RpcError) -> String {
     error_obj.insert("retryable".into(), json!(err.retryable));
     if let Some(retry_after_ms) = err.retry_after_ms {
         error_obj.insert("retryAfterMs".into(), json!(retry_after_ms));
+    }
+    if let Some(extra) = &err.extra_fields {
+        for (k, v) in extra.as_ref() {
+            error_obj.insert(k.clone(), v.clone());
+        }
     }
     json!({
         "_tag": "Exit",

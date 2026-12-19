@@ -28,10 +28,10 @@ describe("resolveThreadModelSummary", () => {
     expect(summary).toMatchObject({ statusLabel: "Extra High", fastMode: true });
   });
 
-  it("uses the runtime default effort when no override is stored", () => {
+  it("shows Auto when no effort override is stored", () => {
     expect(
       resolveThreadModelSummary({ provider: "codex", model: "gpt-6.1-sol" }, runtimeModel),
-    ).toMatchObject({ statusLabel: "Medium", fastMode: false });
+    ).toMatchObject({ statusLabel: "Auto", fastMode: false });
   });
 
   it("respects runtime Fast support instead of the static catalog", () => {

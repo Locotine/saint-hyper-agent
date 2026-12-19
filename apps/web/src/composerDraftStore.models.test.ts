@@ -1389,12 +1389,12 @@ describe("resolveDefaultModelSelection", () => {
     expect(selection?.options).toBeUndefined();
   });
 
-  it("starts new chats on Opus 5.5 medium by default and honors the Last used sentinel", () => {
+  it("starts new chats on Opus 5.5 Auto by default and honors the Last used sentinel", () => {
     const defaults = AppSettingsSchema.makeUnsafe({});
     expect(resolveDefaultModelSelection(defaults)).toMatchObject({
       provider: "claudeAgent",
       model: "claude-opus-5-5",
-      options: { effort: "medium" },
+      options: { effort: "auto" },
     });
     expect(
       resolveDefaultModelSelection({ ...defaults, defaultModel: LAST_USED_MODEL_VALUE }),

@@ -3,9 +3,9 @@
 #![allow(clippy::too_many_arguments)]
 
 use chrono::Utc;
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::{SqliteStore, SqliteStoreError};
@@ -20,7 +20,7 @@ pub(crate) fn sha256_hex(input: &str) -> String {
     hex::encode(hasher.finalize())
 }
 
-fn canonical_json(value: &Value) -> String {
+pub(crate) fn canonical_json(value: &Value) -> String {
     match value {
         Value::Object(map) => {
             let mut keys: Vec<&String> = map.keys().collect();
@@ -249,7 +249,10 @@ impl SqliteStore {
         Ok(changed > 0)
     }
 
-    pub fn revoke_other_auth_sessions(&self, keep_session_id: &str) -> Result<usize, SqliteStoreError> {
+    pub fn revoke_other_auth_sessions(
+        &self,
+        keep_session_id: &str,
+    ) -> Result<usize, SqliteStoreError> {
         let changed = self.conn.execute(
             "UPDATE auth_sessions SET revoked_at = ?1 WHERE session_id != ?2 AND revoked_at IS NULL",
             params![now_iso(), keep_session_id],
@@ -269,7 +272,10 @@ impl SqliteStore {
         Ok(())
     }
 
-    pub fn list_active_auth_sessions(&self, now: &str) -> Result<Vec<AuthSessionRow>, SqliteStoreError> {
+    pub fn list_active_auth_sessions(
+        &self,
+        now: &str,
+    ) -> Result<Vec<AuthSessionRow>, SqliteStoreError> {
         let mut stmt = self.conn.prepare(
             "SELECT session_id, subject, role, method, client_label, client_ip_address, client_user_agent, client_device_type, client_os, client_browser, issued_at, expires_at, last_connected_at, revoked_at
              FROM auth_sessions
@@ -345,7 +351,10 @@ impl SqliteStore {
         Ok(())
     }
 
-    pub fn find_project_by_workspace_root(&self, workspace_root: &str) -> Result<Option<String>, SqliteStoreError> {
+    pub fn find_project_by_workspace_root(
+        &self,
+        workspace_root: &str,
+    ) -> Result<Option<String>, SqliteStoreError> {
         self.conn
             .query_row(
                 "SELECT project_id FROM projection_projects WHERE workspace_root = ?1 AND deleted_at IS NULL",
@@ -359,7 +368,7 @@ impl SqliteStore {
     pub fn get_project_json(&self, project_id: &str) -> Result<Option<Value>, SqliteStoreError> {
         self.conn
             .query_row(
-                "SELECT project_id, kind, title, workspace_root, scripts_json, created_at, updated_at, default_model_selection_json, is_pinned, space_id, additional_folders_json
+                "SELECT project_id, kind, title, workspace_root, scripts_json, created_at, updated_at, default_model_selection_json, is_pinned, space_id, additional_folders_json, owner_client_id
                  FROM projection_projects WHERE project_id = ?1 AND deleted_at IS NULL",
                 params![project_id],
                 |r| {
@@ -380,6 +389,7 @@ impl SqliteStore {
                         "isPinned": r.get::<_, i64>(8)? != 0,
                         "spaceId": r.get::<_, Option<String>>(9)?,
                         "additionalFolders": additional_folders,
+                        "ownerClientId": r.get::<_, Option<String>>(11)?,
                         // Only live rows are read (`deleted_at IS NULL`).
                         "deletedAt": Value::Null,
                     }))
@@ -391,16 +401,19 @@ impl SqliteStore {
 
     pub fn list_projects_json(&self) -> Result<Vec<Value>, SqliteStoreError> {
         let mut stmt = self.conn.prepare(
-            "SELECT project_id, kind, title, workspace_root, scripts_json, created_at, updated_at, default_model_selection_json, is_pinned, space_id, additional_folders_json
+            "SELECT project_id, kind, title, workspace_root, scripts_json, created_at, updated_at, default_model_selection_json, is_pinned, space_id, additional_folders_json, owner_client_id
              FROM projection_projects WHERE deleted_at IS NULL ORDER BY is_pinned DESC, created_at ASC",
         )?;
         let rows = stmt
             .query_map([], |r| {
-                let scripts: Value = serde_json::from_str(&r.get::<_, String>(4)?).unwrap_or_else(|_| json!([]));
-                let default_model: Value = r.get::<_, Option<String>>(7)?
+                let scripts: Value =
+                    serde_json::from_str(&r.get::<_, String>(4)?).unwrap_or_else(|_| json!([]));
+                let default_model: Value = r
+                    .get::<_, Option<String>>(7)?
                     .and_then(|s| serde_json::from_str(&s).ok())
                     .unwrap_or(Value::Null);
-                let additional_folders: Value = serde_json::from_str(&r.get::<_, String>(10)?).unwrap_or_else(|_| json!([]));
+                let additional_folders: Value =
+                    serde_json::from_str(&r.get::<_, String>(10)?).unwrap_or_else(|_| json!([]));
                 Ok(json!({
                     "id": r.get::<_, String>(0)?,
                     "kind": r.get::<_, String>(1)?,
@@ -413,6 +426,7 @@ impl SqliteStore {
                     "isPinned": r.get::<_, i64>(8)? != 0,
                     "spaceId": r.get::<_, Option<String>>(9)?,
                     "additionalFolders": additional_folders,
+                    "ownerClientId": r.get::<_, Option<String>>(11)?,
                     // Only live rows are read (`deleted_at IS NULL`).
                     "deletedAt": Value::Null,
                 }))
@@ -693,7 +707,11 @@ impl SqliteStore {
         Ok(changed > 0)
     }
 
-    pub fn set_thread_archived(&self, thread_id: &str, archived: bool) -> Result<bool, SqliteStoreError> {
+    pub fn set_thread_archived(
+        &self,
+        thread_id: &str,
+        archived: bool,
+    ) -> Result<bool, SqliteStoreError> {
         let now = now_iso();
         let archived_at = if archived { Some(now.clone()) } else { None };
         let changed = self.conn.execute(
@@ -703,7 +721,11 @@ impl SqliteStore {
         Ok(changed > 0)
     }
 
-    pub fn set_thread_pinned(&self, thread_id: &str, pinned: bool) -> Result<bool, SqliteStoreError> {
+    pub fn set_thread_pinned(
+        &self,
+        thread_id: &str,
+        pinned: bool,
+    ) -> Result<bool, SqliteStoreError> {
         let changed = self.conn.execute(
             "UPDATE projection_threads SET is_pinned = ?1, updated_at = ?2 WHERE thread_id = ?3 AND deleted_at IS NULL",
             params![if pinned { 1 } else { 0 }, now_iso(), thread_id],
@@ -760,7 +782,10 @@ impl SqliteStore {
         Ok(())
     }
 
-    pub fn get_thread_session_json(&self, thread_id: &str) -> Result<Option<Value>, SqliteStoreError> {
+    pub fn get_thread_session_json(
+        &self,
+        thread_id: &str,
+    ) -> Result<Option<Value>, SqliteStoreError> {
         self.conn
             .query_row(
                 "SELECT thread_id, status, provider_name, provider_instance_id, runtime_mode, active_turn_id, last_error, last_activity_at, last_progress_at, updated_at
@@ -883,7 +908,10 @@ impl SqliteStore {
             .map_err(Into::into)
     }
 
-    pub fn list_thread_checkpoints_json(&self, thread_id: &str) -> Result<Vec<Value>, SqliteStoreError> {
+    pub fn list_thread_checkpoints_json(
+        &self,
+        thread_id: &str,
+    ) -> Result<Vec<Value>, SqliteStoreError> {
         let mut stmt = self.conn.prepare(
             "SELECT turn_id, checkpoint_turn_count, checkpoint_ref, checkpoint_status, checkpoint_files_json, assistant_message_id, started_at, completed_at
              FROM projection_turns
@@ -892,7 +920,8 @@ impl SqliteStore {
         )?;
         let rows = stmt
             .query_map(params![thread_id], |r| {
-                let files: Value = serde_json::from_str(&r.get::<_, String>(4)?).unwrap_or_else(|_| json!([]));
+                let files: Value =
+                    serde_json::from_str(&r.get::<_, String>(4)?).unwrap_or_else(|_| json!([]));
                 let status = r
                     .get::<_, Option<String>>(3)?
                     .filter(|s| matches!(s.as_str(), "ready" | "missing" | "error"))
@@ -942,7 +971,10 @@ impl SqliteStore {
         Ok(())
     }
 
-    pub fn list_thread_activities_json(&self, thread_id: &str) -> Result<Vec<Value>, SqliteStoreError> {
+    pub fn list_thread_activities_json(
+        &self,
+        thread_id: &str,
+    ) -> Result<Vec<Value>, SqliteStoreError> {
         let mut stmt = self.conn.prepare(
             "SELECT activity_id, tone, kind, summary, payload_json, turn_id, sequence, created_at
              FROM projection_thread_activities
@@ -951,7 +983,8 @@ impl SqliteStore {
         )?;
         let rows = stmt
             .query_map(params![thread_id], |r| {
-                let payload: Value = serde_json::from_str(&r.get::<_, String>(4)?).unwrap_or_else(|_| json!({}));
+                let payload: Value =
+                    serde_json::from_str(&r.get::<_, String>(4)?).unwrap_or_else(|_| json!({}));
                 let tone_raw = r.get::<_, String>(1)?;
                 let tone = match tone_raw.as_str() {
                     "info" | "tool" | "approval" | "error" => tone_raw,
@@ -1000,7 +1033,10 @@ impl SqliteStore {
         Ok(())
     }
 
-    pub fn list_thread_proposed_plans_json(&self, thread_id: &str) -> Result<Vec<Value>, SqliteStoreError> {
+    pub fn list_thread_proposed_plans_json(
+        &self,
+        thread_id: &str,
+    ) -> Result<Vec<Value>, SqliteStoreError> {
         let mut stmt = self.conn.prepare(
             "SELECT plan_id, turn_id, plan_markdown, implemented_at, implementation_thread_id, created_at, updated_at
              FROM projection_thread_proposed_plans WHERE thread_id = ?1 ORDER BY created_at ASC",
@@ -1072,6 +1108,11 @@ impl SqliteStore {
         let mut ms: Value = raw
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_else(|| json!({ "provider": "codex", "model": "gpt-5.4" }));
+        Self::normalize_model_selection(&mut ms);
+        ms
+    }
+
+    pub fn normalize_model_selection(ms: &mut Value) {
         if let Some(obj) = ms.as_object_mut() {
             if let Some(p) = obj.get("provider").and_then(Value::as_str) {
                 match p {
@@ -1084,16 +1125,29 @@ impl SqliteStore {
                     _ => {}
                 }
             }
-            if obj.get("instanceId").and_then(Value::as_str).map(str::trim).unwrap_or("").is_empty() {
-                if let Some(p) = obj.get("provider").and_then(Value::as_str).map(ToString::to_string) {
+            if obj
+                .get("instanceId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("")
+                .is_empty()
+            {
+                if let Some(p) = obj
+                    .get("provider")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string)
+                {
                     obj.insert("instanceId".into(), Value::String(p));
                 }
             }
         }
-        ms
     }
 
-    fn build_thread_json_row(&self, thread_id: &str, include_details: bool) -> Result<Option<Value>, SqliteStoreError> {
+    fn build_thread_json_row(
+        &self,
+        thread_id: &str,
+        include_details: bool,
+    ) -> Result<Option<Value>, SqliteStoreError> {
         let mut stmt = self.conn.prepare(
             "SELECT thread_id, project_id, title, branch, worktree_path, latest_turn_id, created_at, updated_at,
                     runtime_mode, interaction_mode, model_selection_json, env_mode, archived_at, is_pinned,
@@ -1109,7 +1163,8 @@ impl SqliteStore {
         let base_opt = stmt
             .query_row(params![thread_id], |r| {
                 let id = r.get::<_, String>(0)?;
-                let model_selection = Self::normalize_persisted_model_selection(r.get::<_, Option<String>>(10)?);
+                let model_selection =
+                    Self::normalize_persisted_model_selection(r.get::<_, Option<String>>(10)?);
                 let handoff: Value = r
                     .get::<_, Option<String>>(39)?
                     .and_then(|s| serde_json::from_str(&s).ok())
@@ -1173,7 +1228,10 @@ impl SqliteStore {
                 if let Some(lhm) = r.get::<_, Option<String>>(32)? {
                     obj["latestHumanMessageAt"] = Value::String(lhm);
                 }
-                if let Some(goal) = r.get::<_, Option<String>>(15)?.filter(|s| !s.trim().is_empty()) {
+                if let Some(goal) = r
+                    .get::<_, Option<String>>(15)?
+                    .filter(|s| !s.trim().is_empty())
+                {
                     obj["goal"] = Value::String(goal);
                 }
                 if let Some(gs) = r.get::<_, Option<String>>(42)? {
@@ -1213,10 +1271,22 @@ impl SqliteStore {
             obj["latestTurn"] = latest_turn;
         }
         if include_details {
-            obj["messages"] = Value::Array(self.list_thread_messages_json(thread_id).unwrap_or_default());
-            obj["activities"] = Value::Array(self.list_thread_activities_json(thread_id).unwrap_or_default());
-            obj["proposedPlans"] = Value::Array(self.list_thread_proposed_plans_json(thread_id).unwrap_or_default());
-            obj["checkpoints"] = Value::Array(self.list_thread_checkpoints_json(thread_id).unwrap_or_default());
+            obj["messages"] = Value::Array(
+                self.list_thread_messages_json(thread_id)
+                    .unwrap_or_default(),
+            );
+            obj["activities"] = Value::Array(
+                self.list_thread_activities_json(thread_id)
+                    .unwrap_or_default(),
+            );
+            obj["proposedPlans"] = Value::Array(
+                self.list_thread_proposed_plans_json(thread_id)
+                    .unwrap_or_default(),
+            );
+            obj["checkpoints"] = Value::Array(
+                self.list_thread_checkpoints_json(thread_id)
+                    .unwrap_or_default(),
+            );
         }
         Ok(Some(obj))
     }
@@ -1253,7 +1323,10 @@ impl SqliteStore {
         Ok(out)
     }
 
-    pub fn get_thread_shell_json(&self, thread_id: &str) -> Result<Option<Value>, SqliteStoreError> {
+    pub fn get_thread_shell_json(
+        &self,
+        thread_id: &str,
+    ) -> Result<Option<Value>, SqliteStoreError> {
         self.build_thread_json_row(thread_id, false)
     }
 
@@ -1265,6 +1338,18 @@ impl SqliteStore {
         tokens: &[String],
         limit: usize,
     ) -> Result<Vec<(String, String, i64)>, SqliteStoreError> {
+        self.search_thread_messages_for_owner(tokens, limit, None)
+    }
+
+    /// [`Self::search_thread_messages`] limited to projects owned by `owner` when it is
+    /// set (a client-scoped server). Filtering in the query, not after `LIMIT`, keeps a
+    /// scoped client from getting few or no hits when other clients' threads match first.
+    pub fn search_thread_messages_for_owner(
+        &self,
+        tokens: &[String],
+        limit: usize,
+        owner: Option<&str>,
+    ) -> Result<Vec<(String, String, i64)>, SqliteStoreError> {
         if tokens.is_empty() {
             return Ok(Vec::new());
         }
@@ -1274,6 +1359,14 @@ impl SqliteStore {
             .map(|i| format!("instr(lower(COALESCE(json_extract(messages.text_json, '$'), messages.text)), ?{}) > 0", i + 1))
             .collect::<Vec<_>>()
             .join(" AND ");
+        let owner_filter = if owner.is_some() {
+            format!(
+                "\n                 AND projects.owner_client_id = ?{}",
+                tokens.len() + 2
+            )
+        } else {
+            String::new()
+        };
         let sql = format!(
             "WITH hits AS (
                SELECT messages.thread_id, messages.message_id, messages.role, messages.created_at,
@@ -1288,7 +1381,7 @@ impl SqliteStore {
                  AND projects.deleted_at IS NULL
                  AND messages.is_streaming = 0
                  AND messages.role IN ('user', 'assistant')
-                 AND {predicates}
+                 AND {predicates}{owner_filter}
              ),
              ranked AS (
                SELECT thread_id, body, thread_updated_at,
@@ -1305,20 +1398,34 @@ impl SqliteStore {
              LIMIT ?{}",
             tokens.len() + 1
         );
-        let mut values: Vec<rusqlite::types::Value> =
-            tokens.iter().map(|t| rusqlite::types::Value::Text(t.clone())).collect();
-        values.push(rusqlite::types::Value::Integer(i64::try_from(limit).unwrap_or(i64::MAX)));
+        let mut values: Vec<rusqlite::types::Value> = tokens
+            .iter()
+            .map(|t| rusqlite::types::Value::Text(t.clone()))
+            .collect();
+        values.push(rusqlite::types::Value::Integer(
+            i64::try_from(limit).unwrap_or(i64::MAX),
+        ));
+        if let Some(owner) = owner {
+            values.push(rusqlite::types::Value::Text(owner.to_string()));
+        }
         let mut statement = self.conn.prepare(&sql)?;
         let rows = statement
             .query_map(rusqlite::params_from_iter(values), |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?.unwrap_or_default(), r.get::<_, i64>(2)?))
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                    r.get::<_, i64>(2)?,
+                ))
             })?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
     }
 
     /// Every pull request a thread watches for "Auto-fix CI", as contract JSON.
-    pub fn list_pull_request_auto_fix_json(&self, thread_id: &str) -> Result<Vec<Value>, SqliteStoreError> {
+    pub fn list_pull_request_auto_fix_json(
+        &self,
+        thread_id: &str,
+    ) -> Result<Vec<Value>, SqliteStoreError> {
         let mut statement = self.conn.prepare(
             "SELECT thread_id, pull_request_url, requested_pull_request_url, status, pause_reason,
                     attempts, last_handled_head_sha, updated_at
@@ -1345,7 +1452,11 @@ impl SqliteStore {
     }
 
     /// Turns "Auto-fix CI" off for one pull request of a thread (matching either URL form).
-    pub fn delete_pull_request_auto_fix(&self, thread_id: &str, pull_request_url: &str) -> Result<usize, SqliteStoreError> {
+    pub fn delete_pull_request_auto_fix(
+        &self,
+        thread_id: &str,
+        pull_request_url: &str,
+    ) -> Result<usize, SqliteStoreError> {
         Ok(self.conn.execute(
             "DELETE FROM pull_request_auto_fix
              WHERE thread_id = ?1 AND (pull_request_url = ?2 OR requested_pull_request_url = ?2)",
@@ -1499,7 +1610,10 @@ impl SqliteStore {
         Ok(())
     }
 
-    pub fn list_thread_messages_json(&self, thread_id: &str) -> Result<Vec<Value>, SqliteStoreError> {
+    pub fn list_thread_messages_json(
+        &self,
+        thread_id: &str,
+    ) -> Result<Vec<Value>, SqliteStoreError> {
         let mut stmt = self.conn.prepare(
             "SELECT message_id, thread_id, turn_id, role,
                     COALESCE(json_extract(text_json, '$'), text) AS body,
@@ -1512,7 +1626,12 @@ impl SqliteStore {
             .query_map(params![thread_id], |r| {
                 let source = r
                     .get::<_, Option<String>>(9)?
-                    .filter(|s| matches!(s.as_str(), "native" | "async-user-input" | "handoff-import" | "fork-import"))
+                    .filter(|s| {
+                        matches!(
+                            s.as_str(),
+                            "native" | "async-user-input" | "handoff-import" | "fork-import"
+                        )
+                    })
                     .unwrap_or_else(|| "native".to_string());
                 let mut obj = json!({
                     "id": r.get::<_, String>(0)?,
@@ -1673,7 +1792,11 @@ impl SqliteStore {
         Ok(changed > 0)
     }
 
-    pub fn soft_delete_space(&self, space_id: &str, updated_at: &str) -> Result<bool, SqliteStoreError> {
+    pub fn soft_delete_space(
+        &self,
+        space_id: &str,
+        updated_at: &str,
+    ) -> Result<bool, SqliteStoreError> {
         let changed = self.conn.execute(
             "UPDATE projection_spaces SET deleted_at = ?1, updated_at = ?1 WHERE space_id = ?2 AND deleted_at IS NULL",
             params![updated_at, space_id],
@@ -1685,7 +1808,11 @@ impl SqliteStore {
         Ok(changed > 0)
     }
 
-    pub fn reorder_spaces(&self, ordered_ids: &[String], updated_at: &str) -> Result<(), SqliteStoreError> {
+    pub fn reorder_spaces(
+        &self,
+        ordered_ids: &[String],
+        updated_at: &str,
+    ) -> Result<(), SqliteStoreError> {
         for (idx, sid) in ordered_ids.iter().enumerate() {
             self.conn.execute(
                 "UPDATE projection_spaces SET sort_order = ?1, updated_at = ?2 WHERE space_id = ?3 AND deleted_at IS NULL",
@@ -1909,7 +2036,9 @@ impl SqliteStore {
     }
 
     pub fn delete_todo(&self, todo_id: &str) -> Result<bool, SqliteStoreError> {
-        let changed = self.conn.execute("DELETE FROM todos WHERE todo_id = ?1", params![todo_id])?;
+        let changed = self
+            .conn
+            .execute("DELETE FROM todos WHERE todo_id = ?1", params![todo_id])?;
         Ok(changed > 0)
     }
 
@@ -2015,13 +2144,25 @@ impl SqliteStore {
     }
 
     pub fn delete_automation(&self, automation_id: &str) -> Result<bool, SqliteStoreError> {
-        self.conn.execute("DELETE FROM automation_runs WHERE automation_id = ?1", params![automation_id])?;
-        self.conn.execute("DELETE FROM automation_memory WHERE automation_id = ?1", params![automation_id])?;
-        let changed = self.conn.execute("DELETE FROM automation_definitions WHERE automation_id = ?1", params![automation_id])?;
+        self.conn.execute(
+            "DELETE FROM automation_runs WHERE automation_id = ?1",
+            params![automation_id],
+        )?;
+        self.conn.execute(
+            "DELETE FROM automation_memory WHERE automation_id = ?1",
+            params![automation_id],
+        )?;
+        let changed = self.conn.execute(
+            "DELETE FROM automation_definitions WHERE automation_id = ?1",
+            params![automation_id],
+        )?;
         Ok(changed > 0)
     }
 
-    pub fn get_automation_memory(&self, automation_id: &str) -> Result<Option<String>, SqliteStoreError> {
+    pub fn get_automation_memory(
+        &self,
+        automation_id: &str,
+    ) -> Result<Option<String>, SqliteStoreError> {
         self.conn
             .query_row(
                 "SELECT content FROM automation_memory WHERE automation_id = ?1",
@@ -2119,7 +2260,11 @@ impl SqliteStore {
         Ok((true, count, None))
     }
 
-    pub fn list_ledger_events(&self, flow_id: &str, after_seq: i64) -> Result<Vec<Value>, SqliteStoreError> {
+    pub fn list_ledger_events(
+        &self,
+        flow_id: &str,
+        after_seq: i64,
+    ) -> Result<Vec<Value>, SqliteStoreError> {
         let mut stmt = self.conn.prepare(
             "SELECT seq, ts, kind, actor, flow_id, node_id, payload_json, prev_hash, hash, sig
              FROM ledger_events WHERE flow_id = ?1 AND seq > ?2 ORDER BY seq ASC",
@@ -2153,14 +2298,22 @@ impl SqliteStore {
         )?;
         let rows = stmt
             .query_map([], |r| {
-                let record: Value = serde_json::from_str(&r.get::<_, String>(4)?).unwrap_or_else(|_| json!({}));
+                let record: Value =
+                    serde_json::from_str(&r.get::<_, String>(4)?).unwrap_or_else(|_| json!({}));
                 Ok(record)
             })?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
     }
 
-    pub fn upsert_flow_run(&self, flow_id: &str, project_id: &str, status: &str, revision: i64, record_json: &str) -> Result<(), SqliteStoreError> {
+    pub fn upsert_flow_run(
+        &self,
+        flow_id: &str,
+        project_id: &str,
+        status: &str,
+        revision: i64,
+        record_json: &str,
+    ) -> Result<(), SqliteStoreError> {
         let now = now_iso();
         self.conn.execute(
             "INSERT INTO flow_runs (flow_id, project_id, status, revision, record_json, created_at, updated_at)
@@ -2177,13 +2330,17 @@ impl SqliteStore {
         )?;
         let rows = stmt
             .query_map(params![flow_id], |r| {
-                Ok(serde_json::from_str::<Value>(&r.get::<_, String>(0)?).unwrap_or_else(|_| json!({})))
+                Ok(serde_json::from_str::<Value>(&r.get::<_, String>(0)?)
+                    .unwrap_or_else(|_| json!({})))
             })?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
     }
 
-    pub fn latest_cyber_assessment(&self, project_id: &str) -> Result<Option<Value>, SqliteStoreError> {
+    pub fn latest_cyber_assessment(
+        &self,
+        project_id: &str,
+    ) -> Result<Option<Value>, SqliteStoreError> {
         let row = self
             .conn
             .query_row(
@@ -2377,7 +2534,10 @@ impl SqliteStore {
         Ok(next_rev)
     }
 
-    pub fn get_project_agent_config(&self, project_id: &str) -> Result<Option<Value>, SqliteStoreError> {
+    pub fn get_project_agent_config(
+        &self,
+        project_id: &str,
+    ) -> Result<Option<Value>, SqliteStoreError> {
         self.conn
             .query_row(
                 "SELECT project_id, coordinator_thread_id, coordinator_name, coordinator_model_selection_json, enabled, revision, goal, created_at, updated_at
@@ -2461,9 +2621,9 @@ impl SqliteStore {
     }
 
     pub fn kill_all_flow_runs(&self, now: &str) -> Result<usize, SqliteStoreError> {
-        let mut stmt = self.conn.prepare(
-            "SELECT flow_id FROM flow_runs WHERE status IN ('running', 'paused')",
-        )?;
+        let mut stmt = self
+            .conn
+            .prepare("SELECT flow_id FROM flow_runs WHERE status IN ('running', 'paused')")?;
         let ids = stmt
             .query_map([], |r| r.get::<_, String>(0))?
             .collect::<Result<Vec<_>, _>>()?;
@@ -2540,7 +2700,14 @@ impl SqliteStore {
                model_selection_json = COALESCE(?4, model_selection_json),
                updated_at = ?5
              WHERE automation_id = ?6",
-            params![name, prompt, enabled_int, model_selection_json, now, automation_id],
+            params![
+                name,
+                prompt,
+                enabled_int,
+                model_selection_json,
+                now,
+                automation_id
+            ],
         )?;
         Ok(changed > 0)
     }
@@ -2614,9 +2781,10 @@ impl SqliteStore {
 
     pub fn query_stats_raw_data(&self) -> Result<StatsRawData, SqliteStoreError> {
         let mut projects = Vec::new();
-        if let Ok(mut stmt) = self.conn.prepare(
-            "SELECT project_id, kind, title, workspace_root FROM projection_projects",
-        ) {
+        if let Ok(mut stmt) = self
+            .conn
+            .prepare("SELECT project_id, kind, title, workspace_root FROM projection_projects")
+        {
             if let Ok(rows) = stmt.query_map([], |r| {
                 Ok(StatsProjectRow {
                     project_id: r.get(0)?,
@@ -2702,6 +2870,467 @@ impl SqliteStore {
             sessions,
         })
     }
+
+    // -----------------------------------------------------------------------
+    // Thread Lineage, Rollback, Checkpoints & Pending Counts
+    // -----------------------------------------------------------------------
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_thread_lineage(
+        &self,
+        thread_id: &str,
+        is_pinned: Option<bool>,
+        parent_thread_id: Option<&str>,
+        fork_source_thread_id: Option<&str>,
+        fork_source_message_id: Option<&str>,
+        handoff_json: Option<&str>,
+        creation_source: Option<&str>,
+        source_thread_id: Option<&str>,
+        source_turn_id: Option<&str>,
+        updated_at: &str,
+    ) -> Result<(), SqliteStoreError> {
+        self.conn.execute(
+            "UPDATE projection_threads SET
+               is_pinned = COALESCE(?1, is_pinned),
+               parent_thread_id = COALESCE(?2, parent_thread_id),
+               fork_source_thread_id = COALESCE(?3, fork_source_thread_id),
+               fork_source_message_id = COALESCE(?4, fork_source_message_id),
+               handoff_json = COALESCE(?5, handoff_json),
+               creation_source = COALESCE(?6, creation_source),
+               source_thread_id = COALESCE(?7, source_thread_id),
+               source_turn_id = COALESCE(?8, source_turn_id),
+               updated_at = ?9
+             WHERE thread_id = ?10",
+            params![
+                is_pinned.map(|b| if b { 1 } else { 0 }),
+                parent_thread_id,
+                fork_source_thread_id,
+                fork_source_message_id,
+                handoff_json,
+                creation_source,
+                source_thread_id,
+                source_turn_id,
+                updated_at,
+                thread_id
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_thread_pending_counts(
+        &self,
+        thread_id: &str,
+        pending_approvals: i64,
+        pending_user_inputs: i64,
+    ) -> Result<(), SqliteStoreError> {
+        self.conn.execute(
+            "UPDATE projection_threads SET
+               pending_approval_count = ?1,
+               pending_user_input_count = ?2,
+               updated_at = ?3
+             WHERE thread_id = ?4",
+            params![
+                pending_approvals.max(0),
+                pending_user_inputs.max(0),
+                now_iso(),
+                thread_id
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_thread_messages_by_ids(
+        &self,
+        thread_id: &str,
+        message_ids: &[String],
+    ) -> Result<usize, SqliteStoreError> {
+        let mut total = 0usize;
+        for mid in message_ids {
+            total += self.conn.execute(
+                "DELETE FROM projection_thread_messages WHERE thread_id = ?1 AND message_id = ?2",
+                params![thread_id, mid],
+            )?;
+        }
+        Ok(total)
+    }
+
+    pub fn delete_thread_turns_by_ids(
+        &self,
+        thread_id: &str,
+        turn_ids: &[String],
+    ) -> Result<usize, SqliteStoreError> {
+        let mut total = 0usize;
+        for tid in turn_ids {
+            total += self.conn.execute(
+                "DELETE FROM projection_turns WHERE thread_id = ?1 AND turn_id = ?2",
+                params![thread_id, tid],
+            )?;
+        }
+        Ok(total)
+    }
+
+    pub fn delete_thread_activities_by_turn_ids(
+        &self,
+        thread_id: &str,
+        turn_ids: &[String],
+    ) -> Result<usize, SqliteStoreError> {
+        let mut total = 0usize;
+        for tid in turn_ids {
+            total += self.conn.execute(
+                "DELETE FROM projection_thread_activities WHERE thread_id = ?1 AND turn_id = ?2",
+                params![thread_id, tid],
+            )?;
+        }
+        Ok(total)
+    }
+
+    pub fn next_checkpoint_turn_count(&self, thread_id: &str) -> Result<i64, SqliteStoreError> {
+        let max_count: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT MAX(checkpoint_turn_count) FROM projection_turns WHERE thread_id = ?1",
+                params![thread_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        Ok(max_count.unwrap_or(0) + 1)
+    }
+
+    pub fn get_thread_checkpoint_by_turn_count(
+        &self,
+        thread_id: &str,
+        turn_count: i64,
+    ) -> Result<Option<(String, String)>, SqliteStoreError> {
+        self.conn
+            .query_row(
+                "SELECT turn_id, checkpoint_ref FROM projection_turns
+                 WHERE thread_id = ?1 AND checkpoint_turn_count = ?2 AND checkpoint_ref IS NOT NULL
+                 LIMIT 1",
+                params![thread_id, turn_count],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn delete_checkpoints_after(
+        &self,
+        thread_id: &str,
+        turn_count: i64,
+    ) -> Result<Vec<String>, SqliteStoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT turn_id FROM projection_turns
+             WHERE thread_id = ?1 AND checkpoint_turn_count > ?2 AND turn_id IS NOT NULL",
+        )?;
+        let removed: Vec<String> = stmt
+            .query_map(params![thread_id, turn_count], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        self.conn.execute(
+            "DELETE FROM projection_turns WHERE thread_id = ?1 AND checkpoint_turn_count > ?2",
+            params![thread_id, turn_count],
+        )?;
+        Ok(removed)
+    }
+
+    // -----------------------------------------------------------------------
+    // Managed Attachment Blobs (`managed_attachment_blobs`)
+    // -----------------------------------------------------------------------
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn reserve_managed_attachment(
+        &self,
+        attachment_id: &str,
+        owner_thread_id: &str,
+        owner_kind: &str,
+        owner_id: &str,
+        kind: &str,
+        original_name: &str,
+        mime_type: &str,
+        reserved_bytes: i64,
+        relative_path: &str,
+        staging_expires_at: &str,
+    ) -> Result<(), SqliteStoreError> {
+        let now = now_iso();
+        self.conn.execute(
+            "INSERT INTO managed_attachment_blobs (
+               attachment_id, owner_thread_id, owner_kind, owner_id, kind,
+               original_name, mime_type, reserved_bytes, size_bytes, sha256,
+               relative_path, state, staging_expires_at, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, NULL, ?9, 'uploading', ?10, ?11, ?11)",
+            params![
+                attachment_id,
+                owner_thread_id,
+                owner_kind,
+                owner_id,
+                kind,
+                original_name,
+                mime_type,
+                reserved_bytes,
+                relative_path,
+                staging_expires_at,
+                now
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn finalize_managed_attachment(
+        &self,
+        attachment_id: &str,
+        size_bytes: i64,
+        sha256: &str,
+        staging_expires_at: &str,
+    ) -> Result<bool, SqliteStoreError> {
+        let now = now_iso();
+        let changed = self.conn.execute(
+            "UPDATE managed_attachment_blobs
+             SET size_bytes = ?1, sha256 = ?2, state = 'staged', staging_expires_at = ?3, updated_at = ?4
+             WHERE attachment_id = ?5 AND state = 'uploading'",
+            params![size_bytes, sha256, staging_expires_at, now, attachment_id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn get_managed_attachment(
+        &self,
+        attachment_id: &str,
+    ) -> Result<Option<ManagedAttachmentRow>, SqliteStoreError> {
+        self.conn
+            .query_row(
+                "SELECT attachment_id, owner_thread_id, owner_kind, owner_id, kind, original_name,
+                        mime_type, reserved_bytes, size_bytes, sha256, relative_path, state,
+                        staging_expires_at, claim_command_id, claim_message_id, claimed_at
+                 FROM managed_attachment_blobs WHERE attachment_id = ?1 LIMIT 1",
+                params![attachment_id],
+                |r| {
+                    Ok(ManagedAttachmentRow {
+                        attachment_id: r.get(0)?,
+                        owner_thread_id: r.get(1)?,
+                        owner_kind: r.get(2)?,
+                        owner_id: r.get(3)?,
+                        kind: r.get(4)?,
+                        original_name: r.get(5)?,
+                        mime_type: r.get(6)?,
+                        reserved_bytes: r.get(7)?,
+                        size_bytes: r.get(8)?,
+                        sha256: r.get(9)?,
+                        relative_path: r.get(10)?,
+                        state: r.get(11)?,
+                        staging_expires_at: r.get(12)?,
+                        claim_command_id: r.get(13)?,
+                        claim_message_id: r.get(14)?,
+                        claimed_at: r.get(15)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn claim_managed_attachments(
+        &self,
+        attachment_ids: &[String],
+        claim_command_id: &str,
+        claim_message_id: &str,
+    ) -> Result<usize, SqliteStoreError> {
+        let now = now_iso();
+        let mut claimed = 0usize;
+        for id in attachment_ids {
+            claimed += self.conn.execute(
+                "UPDATE managed_attachment_blobs
+                 SET state = 'claimed', claim_command_id = ?1, claim_message_id = ?2, claimed_at = ?3, updated_at = ?3
+                 WHERE attachment_id = ?4 AND state = 'staged'",
+                params![claim_command_id, claim_message_id, now, id],
+            )?;
+        }
+        Ok(claimed)
+    }
+
+    pub fn mark_managed_attachment_deleted(
+        &self,
+        attachment_id: &str,
+        reason: &str,
+    ) -> Result<bool, SqliteStoreError> {
+        let now = now_iso();
+        let changed = self.conn.execute(
+            "UPDATE managed_attachment_blobs
+             SET state = 'deleted', delete_reason = ?1, delete_requested_at = COALESCE(delete_requested_at, ?2), deleted_at = ?2, updated_at = ?2
+             WHERE attachment_id = ?3 AND state IN ('uploading', 'staged', 'deleting')",
+            params![reason, now, attachment_id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn sum_reserved_attachment_bytes(
+        &self,
+        owner_thread_id: Option<&str>,
+    ) -> Result<i64, SqliteStoreError> {
+        let total: i64 = match owner_thread_id {
+            Some(tid) => self.conn.query_row(
+                "SELECT COALESCE(SUM(COALESCE(size_bytes, reserved_bytes)), 0)
+                 FROM managed_attachment_blobs
+                 WHERE owner_thread_id = ?1 AND state IN ('uploading', 'staged', 'claimed')",
+                params![tid],
+                |r| r.get(0),
+            )?,
+            None => self.conn.query_row(
+                "SELECT COALESCE(SUM(COALESCE(size_bytes, reserved_bytes)), 0)
+                 FROM managed_attachment_blobs
+                 WHERE state IN ('uploading', 'staged', 'claimed')",
+                [],
+                |r| r.get(0),
+            )?,
+        };
+        Ok(total.max(0))
+    }
+
+    // -----------------------------------------------------------------------
+    // Git Handoff Operations (`git_handoff_operations`)
+    // -----------------------------------------------------------------------
+
+    pub fn upsert_git_handoff_operation(
+        &self,
+        command_id: &str,
+        thread_id: &str,
+        input_json: &str,
+        phase: &str,
+        result_json: Option<&str>,
+    ) -> Result<(), SqliteStoreError> {
+        let now = now_iso();
+        self.conn.execute(
+            "INSERT INTO git_handoff_operations (command_id, thread_id, input_json, phase, result_json, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)
+             ON CONFLICT(command_id) DO UPDATE SET
+               phase = excluded.phase,
+               result_json = COALESCE(excluded.result_json, git_handoff_operations.result_json),
+               updated_at = excluded.updated_at",
+            params![command_id, thread_id, input_json, phase, result_json, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_git_handoff_operation(
+        &self,
+        command_id: &str,
+    ) -> Result<Option<(String, String, Option<String>)>, SqliteStoreError> {
+        self.conn
+            .query_row(
+                "SELECT phase, input_json, result_json FROM git_handoff_operations WHERE command_id = ?1 LIMIT 1",
+                params![command_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn provider_delivery_blockers(
+        &self,
+        thread_id: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<Value>, SqliteStoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT d.consumer_name, d.event_sequence, e.event_id, e.event_type, e.occurred_at,
+                    d.thread_id, d.state, d.attempt_count, d.last_error, d.updated_at,
+                    r.outcome, r.reconciled_at, r.reconciled_by, r.note
+             FROM orchestration_event_deliveries d
+             JOIN orchestration_events e ON e.sequence = d.event_sequence
+             LEFT JOIN provider_delivery_reconciliations r ON r.reconciliation_id = (
+                SELECT reconciliation_id FROM provider_delivery_reconciliations
+                WHERE consumer_name = d.consumer_name AND event_sequence = d.event_sequence
+                ORDER BY reconciled_at DESC, reconciliation_id DESC LIMIT 1
+             )
+             WHERE d.consumer_name = ?1 AND d.state IN ('dead', 'uncertain')
+               AND (?2 IS NULL OR d.thread_id = ?2)
+             ORDER BY d.event_sequence LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(
+            params![PROVIDER_CONSUMER, thread_id, limit.clamp(1, 100)],
+            |r| {
+                Ok(json!({
+                    "consumerName": r.get::<_, String>(0)?,
+                    "eventSequence": r.get::<_, i64>(1)?,
+                    "eventId": r.get::<_, String>(2)?,
+                    "eventType": r.get::<_, String>(3)?,
+                    "occurredAt": r.get::<_, String>(4)?,
+                    "threadId": r.get::<_, String>(5)?,
+                    "state": r.get::<_, String>(6)?,
+                    "attemptCount": r.get::<_, i64>(7)?,
+                    "lastError": r.get::<_, Option<String>>(8)?,
+                    "updatedAt": r.get::<_, String>(9)?,
+                    "lastReconciliationOutcome": r.get::<_, Option<String>>(10)?,
+                    "lastReconciledAt": r.get::<_, Option<String>>(11)?,
+                    "lastReconciledBy": r.get::<_, Option<String>>(12)?,
+                    "lastReconciliationNote": r.get::<_, Option<String>>(13)?,
+                }))
+            },
+        )?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn record_provider_delivery_reconciliation(
+        &self,
+        reconciliation_id: &str,
+        event_sequence: i64,
+        thread_id: &str,
+        expected_state: &str,
+        outcome: &str,
+        reconciled_by: &str,
+        note: Option<&str>,
+    ) -> Result<Option<Value>, SqliteStoreError> {
+        let now = now_iso();
+        let next = if outcome == "safe_retry" {
+            "retry"
+        } else {
+            "succeeded"
+        };
+        let tx = self.conn.unchecked_transaction()?;
+        let changed = tx.execute(
+            "UPDATE orchestration_event_deliveries
+             SET state = ?1, updated_at = ?2, claim_owner = NULL, claimed_at = NULL,
+                 claim_expires_at = NULL, completed_at = CASE WHEN ?1 = 'retry' THEN NULL ELSE ?2 END
+             WHERE consumer_name = ?3 AND event_sequence = ?4 AND thread_id = ?5
+               AND state = ?6 AND state IN ('dead', 'uncertain')",
+            params![next, now, PROVIDER_CONSUMER, event_sequence, thread_id, expected_state],
+        )?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        tx.execute(
+            "INSERT INTO provider_delivery_reconciliations
+               (reconciliation_id, consumer_name, event_sequence, thread_id, previous_state, outcome, reconciled_by, note, reconciled_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![reconciliation_id, PROVIDER_CONSUMER, event_sequence, thread_id,
+                    expected_state, outcome, reconciled_by, note, now],
+        )?;
+        tx.commit()?;
+        Ok(Some(json!({
+            "eventSequence": event_sequence, "threadId": thread_id, "outcome": outcome,
+            "state": next, "reconciledAt": now,
+        })))
+    }
+}
+
+const PROVIDER_CONSUMER: &str = "provider-command-reactor.v1";
+
+#[derive(Debug, Clone)]
+pub struct ManagedAttachmentRow {
+    pub attachment_id: String,
+    pub owner_thread_id: String,
+    pub owner_kind: String,
+    pub owner_id: String,
+    pub kind: String,
+    pub original_name: String,
+    pub mime_type: String,
+    pub reserved_bytes: i64,
+    pub size_bytes: Option<i64>,
+    pub sha256: Option<String>,
+    pub relative_path: String,
+    pub state: String,
+    pub staging_expires_at: Option<String>,
+    pub claim_command_id: Option<String>,
+    pub claim_message_id: Option<String>,
+    pub claimed_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]

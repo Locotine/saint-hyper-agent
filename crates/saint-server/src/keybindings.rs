@@ -15,7 +15,7 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
 pub const MAX_KEYBINDING_VALUE_LENGTH: usize = 64;
 pub const MAX_KEYBINDING_WHEN_LENGTH: usize = 256;
@@ -147,7 +147,11 @@ const DEFAULT_KEYBINDINGS: &[(&str, &str, Option<&str>)] = &[
     ("mod+alt+u", "sidebar.activity", Some(TERMINAL_ESCAPE)),
     ("mod+shift+o", "sidebar.addProject", Some("!terminalFocus")),
     ("mod+i", "sidebar.importThread", Some("!terminalFocus")),
-    ("mod+alt+arrowleft", "space.previous", Some("!terminalFocus")),
+    (
+        "mod+alt+arrowleft",
+        "space.previous",
+        Some("!terminalFocus"),
+    ),
     ("mod+alt+arrowright", "space.next", Some("!terminalFocus")),
     ("mod+alt+1", "space.jump.1", Some(TERMINAL_ESCAPE)),
     ("mod+alt+2", "space.jump.2", Some(TERMINAL_ESCAPE)),
@@ -162,17 +166,45 @@ const DEFAULT_KEYBINDINGS: &[(&str, &str, Option<&str>)] = &[
     ("mod+t", "terminal.new", Some("terminalFocus")),
     ("mod+w", "terminal.close", Some("terminalFocus")),
     ("mod+shift+j", "terminal.workspace.newFullWidth", None),
-    ("mod+w", "terminal.workspace.closeActive", Some("terminalWorkspaceOpen")),
-    ("mod+w", "threadTab.close", Some("!terminalFocus && !terminalWorkspaceOpen")),
-    ("ctrl+1", "terminal.workspace.terminal", Some("terminalWorkspaceOpen")),
-    ("ctrl+2", "terminal.workspace.chat", Some("terminalWorkspaceOpen")),
+    (
+        "mod+w",
+        "terminal.workspace.closeActive",
+        Some("terminalWorkspaceOpen"),
+    ),
+    (
+        "mod+w",
+        "threadTab.close",
+        Some("!terminalFocus && !terminalWorkspaceOpen"),
+    ),
+    (
+        "ctrl+1",
+        "terminal.workspace.terminal",
+        Some("terminalWorkspaceOpen"),
+    ),
+    (
+        "ctrl+2",
+        "terminal.workspace.chat",
+        Some("terminalWorkspaceOpen"),
+    ),
     ("mod+shift+b", "browser.toggle", Some("!terminalFocus")),
     ("mod+alt+s", "sidechat.toggle", Some(TERMINAL_ESCAPE)),
     ("mod+d", "diff.toggle", Some("!terminalFocus")),
     ("alt+arrowdown", "diff.change.next", Some("!terminalFocus")),
-    ("alt+arrowup", "diff.change.previous", Some("!terminalFocus")),
-    ("cmd+l", "composer.focus.toggle", Some("!terminalFocus && isMac")),
-    ("ctrl+shift+l", "composer.focus.toggle", Some("!terminalFocus && !isMac")),
+    (
+        "alt+arrowup",
+        "diff.change.previous",
+        Some("!terminalFocus"),
+    ),
+    (
+        "cmd+l",
+        "composer.focus.toggle",
+        Some("!terminalFocus && isMac"),
+    ),
+    (
+        "ctrl+shift+l",
+        "composer.focus.toggle",
+        Some("!terminalFocus && !isMac"),
+    ),
     ("mod+f", "chat.find", Some("!terminalFocus")),
     ("mod+p", "search.files", Some("!terminalFocus")),
     ("mod+shift+f", "search.content", Some("!terminalFocus")),
@@ -183,7 +215,11 @@ const DEFAULT_KEYBINDINGS: &[(&str, &str, Option<&str>)] = &[
     ("mod+shift+e", "traitsPicker.toggle", Some("!terminalFocus")),
     ("mod+shift+u", "settings.usage", Some("!terminalFocus")),
     ("mod+n", "chat.new", Some(TERMINAL_ESCAPE)),
-    ("mod+shift+n", "chat.newLatestProject", Some(TERMINAL_ESCAPE)),
+    (
+        "mod+shift+n",
+        "chat.newLatestProject",
+        Some(TERMINAL_ESCAPE),
+    ),
     ("mod+alt+n", "chat.newChat", Some(TERMINAL_ESCAPE)),
     ("mod+shift+t", "chat.newTerminal", Some(TERMINAL_ESCAPE)),
     ("mod+alt+c", "chat.newClaude", Some(TERMINAL_ESCAPE)),
@@ -204,16 +240,40 @@ const DEFAULT_KEYBINDINGS: &[(&str, &str, Option<&str>)] = &[
     ("mod+shift+c", "thread.copyId", Some(TERMINAL_ESCAPE)),
     ("mod+alt+shift+a", "thread.archive", Some(TERMINAL_ESCAPE)),
     ("mod+alt+shift+s", "thread.snooze", Some(TERMINAL_ESCAPE)),
-    ("mod+alt+shift+u", "thread.markUnread", Some(TERMINAL_ESCAPE)),
+    (
+        "mod+alt+shift+u",
+        "thread.markUnread",
+        Some(TERMINAL_ESCAPE),
+    ),
     ("mod+shift+]", "chat.visible.next", Some("!terminalFocus")),
-    ("mod+shift+[", "chat.visible.previous", Some("!terminalFocus")),
+    (
+        "mod+shift+[",
+        "chat.visible.previous",
+        Some("!terminalFocus"),
+    ),
     ("mod+alt+a", "chat.attention.next", Some(TERMINAL_ESCAPE)),
     ("mod+ctrl+arrowright", "threadTab.next", Some("isMac")),
     ("mod+ctrl+arrowleft", "threadTab.previous", Some("isMac")),
-    ("ctrl+pagedown", "threadTab.next", Some("!terminalFocus && !isMac")),
-    ("ctrl+pageup", "threadTab.previous", Some("!terminalFocus && !isMac")),
-    ("meta+ctrl+p", "git.commitAndPush", Some("!terminalFocus && isMac")),
-    ("ctrl+alt+p", "git.commitAndPush", Some("!terminalFocus && !isMac")),
+    (
+        "ctrl+pagedown",
+        "threadTab.next",
+        Some("!terminalFocus && !isMac"),
+    ),
+    (
+        "ctrl+pageup",
+        "threadTab.previous",
+        Some("!terminalFocus && !isMac"),
+    ),
+    (
+        "meta+ctrl+p",
+        "git.commitAndPush",
+        Some("!terminalFocus && isMac"),
+    ),
+    (
+        "ctrl+alt+p",
+        "git.commitAndPush",
+        Some("!terminalFocus && !isMac"),
+    ),
     ("mod+o", "editor.openFavorite", None),
     ("mod+s", "editor.file.save", Some("!terminalFocus")),
     ("f1", "editor.commands", Some("!terminalFocus")),
@@ -223,7 +283,11 @@ const DEFAULT_KEYBINDINGS: &[(&str, &str, Option<&str>)] = &[
     ("mod+.", "editor.quickFix", Some("!terminalFocus")),
     ("f5", "editor.debug.start", Some("!terminalFocus")),
     ("shift+f5", "editor.debug.stop", Some("!terminalFocus")),
-    ("f9", "editor.debug.toggleBreakpoint", Some("!terminalFocus")),
+    (
+        "f9",
+        "editor.debug.toggleBreakpoint",
+        Some("!terminalFocus"),
+    ),
     ("f10", "editor.debug.stepOver", Some("!terminalFocus")),
     ("f11", "editor.debug.stepInto", Some("!terminalFocus")),
     ("shift+f11", "editor.debug.stepOut", Some("!terminalFocus")),
@@ -265,10 +329,20 @@ pub struct KeybindingShortcut {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum WhenNode {
-    Identifier { name: String },
-    Not { node: Box<WhenNode> },
-    And { left: Box<WhenNode>, right: Box<WhenNode> },
-    Or { left: Box<WhenNode>, right: Box<WhenNode> },
+    Identifier {
+        name: String,
+    },
+    Not {
+        node: Box<WhenNode>,
+    },
+    And {
+        left: Box<WhenNode>,
+        right: Box<WhenNode>,
+    },
+    Or {
+        left: Box<WhenNode>,
+        right: Box<WhenNode>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -338,8 +412,14 @@ impl KeybindingsState {
 /// Why a write was refused or failed; nothing was written.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum KeybindingsWriteError {
-    Rejected { reason: RejectReason, detail: String },
-    Config { path: String, detail: String },
+    Rejected {
+        reason: RejectReason,
+        detail: String,
+    },
+    Config {
+        path: String,
+        detail: String,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -351,7 +431,10 @@ pub enum RejectReason {
 
 impl KeybindingsWriteError {
     fn rejected(reason: RejectReason, detail: impl Into<String>) -> Self {
-        Self::Rejected { reason, detail: detail.into() }
+        Self::Rejected {
+            reason,
+            detail: detail.into(),
+        }
     }
 
     fn invalid_rule() -> Self {
@@ -369,9 +452,18 @@ impl KeybindingsWriteError {
 
     pub fn code(&self) -> &'static str {
         match self {
-            Self::Rejected { reason: RejectReason::Invalid, .. } => "KEYBINDINGS_EDIT_INVALID",
-            Self::Rejected { reason: RejectReason::Stale, .. } => "KEYBINDINGS_EDIT_STALE",
-            Self::Rejected { reason: RejectReason::Limit, .. } => "KEYBINDINGS_EDIT_LIMIT",
+            Self::Rejected {
+                reason: RejectReason::Invalid,
+                ..
+            } => "KEYBINDINGS_EDIT_INVALID",
+            Self::Rejected {
+                reason: RejectReason::Stale,
+                ..
+            } => "KEYBINDINGS_EDIT_STALE",
+            Self::Rejected {
+                reason: RejectReason::Limit,
+                ..
+            } => "KEYBINDINGS_EDIT_LIMIT",
             Self::Config { .. } => "KEYBINDINGS_CONFIG_ERROR",
         }
     }
@@ -543,7 +635,9 @@ impl WhenParser {
         }
         let mut node = self.parse_primary(depth)?;
         for _ in 0..not_count {
-            node = WhenNode::Not { node: Box::new(node) };
+            node = WhenNode::Not {
+                node: Box::new(node),
+            };
         }
         Some(node)
     }
@@ -553,7 +647,10 @@ impl WhenParser {
         while self.peek() == Some(&WhenToken::And) {
             self.index += 1;
             let right = self.parse_unary(depth)?;
-            left = WhenNode::And { left: Box::new(left), right: Box::new(right) };
+            left = WhenNode::And {
+                left: Box::new(left),
+                right: Box::new(right),
+            };
         }
         Some(left)
     }
@@ -563,7 +660,10 @@ impl WhenParser {
         while self.peek() == Some(&WhenToken::Or) {
             self.index += 1;
             let right = self.parse_and(depth)?;
-            left = WhenNode::Or { left: Box::new(left), right: Box::new(right) };
+            left = WhenNode::Or {
+                left: Box::new(left),
+                right: Box::new(right),
+            };
         }
         Some(left)
     }
@@ -587,7 +687,11 @@ pub fn compile_keybinding_rule(rule: &KeybindingRule) -> Option<ResolvedKeybindi
         None => None,
         Some(when) => Some(parse_keybinding_when_expression(when)?),
     };
-    Some(ResolvedKeybindingRule { command: rule.command.clone(), shortcut, when_ast })
+    Some(ResolvedKeybindingRule {
+        command: rule.command.clone(),
+        shortcut,
+        when_ast,
+    })
 }
 
 /// The config key string for `shortcut`, or None for a key the grammar cannot spell.
@@ -614,7 +718,11 @@ pub fn encode_keybinding_shortcut(shortcut: &KeybindingShortcut) -> Option<Strin
     if shortcut.key != "+" && shortcut.key.contains('+') {
         return None;
     }
-    let key = if shortcut.key == " " { "space" } else { shortcut.key.as_str() };
+    let key = if shortcut.key == " " {
+        "space"
+    } else {
+        shortcut.key.as_str()
+    };
     parts.push(key);
     Some(parts.join("+"))
 }
@@ -644,7 +752,11 @@ pub fn encode_keybinding_when(node: &WhenNode) -> String {
             format!("!{}", operand(child, when_precedence(child) < precedence))
         }
         WhenNode::And { left, right } | WhenNode::Or { left, right } => {
-            let op = if matches!(node, WhenNode::And { .. }) { "&&" } else { "||" };
+            let op = if matches!(node, WhenNode::And { .. }) {
+                "&&"
+            } else {
+                "||"
+            };
             format!(
                 "{} {op} {}",
                 operand(left, when_precedence(left) < precedence),
@@ -669,7 +781,11 @@ pub fn resolved_keybinding_rule_identity(rule: &ResolvedKeybindingRule) -> Strin
     } else {
         encode_keybinding_shortcut(&rule.shortcut).unwrap_or_else(|| rule.shortcut.key.clone())
     };
-    let when = rule.when_ast.as_ref().map(encode_keybinding_when).unwrap_or_default();
+    let when = rule
+        .when_ast
+        .as_ref()
+        .map(encode_keybinding_when)
+        .unwrap_or_default();
     format!("{}\u{0}{key}\u{0}{when}", rule.command)
 }
 
@@ -682,7 +798,10 @@ pub fn keybinding_rule_identity(rule: &KeybindingRule) -> Option<String> {
 // ---------------------------------------------------------------------------
 
 fn is_script_run_command(command: &str) -> bool {
-    let Some(id) = command.strip_prefix("script.").and_then(|r| r.strip_suffix(".run")) else {
+    let Some(id) = command
+        .strip_prefix("script.")
+        .and_then(|r| r.strip_suffix(".run"))
+    else {
         return false;
     };
     let mut chars = id.chars();
@@ -702,11 +821,19 @@ pub fn is_valid_keybinding_command(command: &str) -> bool {
 /// `key` and `when`, ignoring extra properties), then checks that it compiles.
 pub fn decode_keybinding_rule(entry: &Value) -> Result<KeybindingRule, String> {
     let Some(object) = entry.as_object() else {
-        return Err(format!("expected a rule object, got {}", describe_json_shape(entry)));
+        return Err(format!(
+            "expected a rule object, got {}",
+            describe_json_shape(entry)
+        ));
     };
     let key = match object.get("key") {
         Some(Value::String(s)) => s.trim().to_string(),
-        Some(other) => return Err(format!("\"key\": expected string, got {}", describe_json_shape(other))),
+        Some(other) => {
+            return Err(format!(
+                "\"key\": expected string, got {}",
+                describe_json_shape(other)
+            ))
+        }
         None => return Err("\"key\": missing".to_string()),
     };
     if key.is_empty() || key.chars().count() > MAX_KEYBINDING_VALUE_LENGTH {
@@ -717,7 +844,10 @@ pub fn decode_keybinding_rule(entry: &Value) -> Result<KeybindingRule, String> {
     let command = match object.get("command") {
         Some(Value::String(s)) => s.clone(),
         Some(other) => {
-            return Err(format!("\"command\": expected string, got {}", describe_json_shape(other)));
+            return Err(format!(
+                "\"command\": expected string, got {}",
+                describe_json_shape(other)
+            ));
         }
         None => return Err("\"command\": missing".to_string()),
     };
@@ -736,12 +866,17 @@ pub fn decode_keybinding_rule(entry: &Value) -> Result<KeybindingRule, String> {
             Some(trimmed)
         }
         Some(other) => {
-            return Err(format!("\"when\": expected string, got {}", describe_json_shape(other)));
+            return Err(format!(
+                "\"when\": expected string, got {}",
+                describe_json_shape(other)
+            ));
         }
     };
     let rule = KeybindingRule { key, command, when };
     if compile_keybinding_rule(&rule).is_none() {
-        return Err(format!("Invalid keybinding rule: {KEYBINDING_INVALID_RULE_DETAIL}"));
+        return Err(format!(
+            "Invalid keybinding rule: {KEYBINDING_INVALID_RULE_DETAIL}"
+        ));
     }
     Ok(rule)
 }
@@ -777,7 +912,10 @@ fn compile_rules(rules: &[KeybindingRule]) -> Vec<ResolvedKeybindingRule> {
 }
 
 fn default_command_set() -> HashSet<&'static str> {
-    DEFAULT_KEYBINDINGS.iter().map(|(_, command, _)| *command).collect()
+    DEFAULT_KEYBINDINGS
+        .iter()
+        .map(|(_, command, _)| *command)
+        .collect()
 }
 
 fn same_resolved_rule(left: &KeybindingRule, right: &KeybindingRule) -> bool {
@@ -789,7 +927,10 @@ fn same_resolved_rule(left: &KeybindingRule, right: &KeybindingRule) -> bool {
 
 fn shortcut_context(rule: &KeybindingRule) -> Option<String> {
     let encoded = encode_keybinding_shortcut(&parse_keybinding_shortcut(&rule.key)?)?;
-    Some(format!("{encoded}\u{0}{}", rule.when.as_deref().unwrap_or("")))
+    Some(format!(
+        "{encoded}\u{0}{}",
+        rule.when.as_deref().unwrap_or("")
+    ))
 }
 
 fn has_same_shortcut_context(left: &KeybindingRule, right: &KeybindingRule) -> bool {
@@ -825,7 +966,9 @@ fn insert_shipped_rules(rules: &[KeybindingRule], command: &str) -> Vec<Keybindi
     default_keybindings()
         .into_iter()
         .filter(|rule| rule.command == command)
-        .fold(rules.to_vec(), |next, rule| insert_keybinding_rule(&next, rule))
+        .fold(rules.to_vec(), |next, rule| {
+            insert_keybinding_rule(&next, rule)
+        })
 }
 
 /// Startup may leave a shipped command with nothing on disk (its key was taken). Write
@@ -843,7 +986,9 @@ fn is_valid_assignable_rule(rule: &KeybindingRule) -> bool {
 }
 
 fn has_resolved_rule(rules: &[KeybindingRule], rule: &KeybindingRule) -> bool {
-    rules.iter().any(|existing| same_resolved_rule(existing, rule))
+    rules
+        .iter()
+        .any(|existing| same_resolved_rule(existing, rule))
 }
 
 fn validate_wire_rule(rule: &KeybindingRule) -> Result<KeybindingRule, KeybindingsWriteError> {
@@ -857,7 +1002,8 @@ pub fn apply_keybinding_edits(
     rules: &[KeybindingRule],
     edits: &[KeybindingEdit],
 ) -> Result<Vec<KeybindingRule>, KeybindingsWriteError> {
-    let stale = || KeybindingsWriteError::rejected(RejectReason::Stale, KEYBINDING_EDIT_STALE_DETAIL);
+    let stale =
+        || KeybindingsWriteError::rejected(RejectReason::Stale, KEYBINDING_EDIT_STALE_DETAIL);
     let mut next = rules.to_vec();
     for edit in edits {
         match edit {
@@ -883,7 +1029,9 @@ pub fn apply_keybinding_edits(
                 }
                 next.retain(|existing| {
                     !(existing.command == rule.command && is_unassigned_keybinding_rule(existing))
-                        && !replacing.as_ref().is_some_and(|r| same_resolved_rule(existing, r))
+                        && !replacing
+                            .as_ref()
+                            .is_some_and(|r| same_resolved_rule(existing, r))
                         && !same_resolved_rule(existing, &rule)
                 });
                 next = insert_keybinding_rule(&next, rule);
@@ -900,19 +1048,26 @@ pub fn apply_keybinding_edits(
                 if default_command_set().contains(rule.command.as_str())
                     && !next.iter().any(|existing| existing.command == rule.command)
                 {
-                    next.push(KeybindingRule::new(UNASSIGNED_KEYBINDING_KEY, &rule.command, None));
+                    next.push(KeybindingRule::new(
+                        UNASSIGNED_KEYBINDING_KEY,
+                        &rule.command,
+                        None,
+                    ));
                 }
             }
             KeybindingEdit::Reset { command: None } => {
                 // Project script shortcuts belong to their project, not to this reset.
                 let mut reset = default_keybindings();
                 reset.extend(
-                    next.into_iter()
-                        .filter(|rule| !STATIC_KEYBINDING_COMMANDS.contains(&rule.command.as_str())),
+                    next.into_iter().filter(|rule| {
+                        !STATIC_KEYBINDING_COMMANDS.contains(&rule.command.as_str())
+                    }),
                 );
                 next = reset;
             }
-            KeybindingEdit::Reset { command: Some(command) } => {
+            KeybindingEdit::Reset {
+                command: Some(command),
+            } => {
                 if !is_valid_keybinding_command(command) {
                     return Err(KeybindingsWriteError::invalid_rule());
                 }
@@ -925,7 +1080,9 @@ pub fn apply_keybinding_edits(
 }
 
 /// User rules override every default of their command; defaults for other commands stay.
-pub fn merge_with_default_keybindings(custom: Vec<ResolvedKeybindingRule>) -> Vec<ResolvedKeybindingRule> {
+pub fn merge_with_default_keybindings(
+    custom: Vec<ResolvedKeybindingRule>,
+) -> Vec<ResolvedKeybindingRule> {
     if custom.is_empty() {
         return default_resolved_keybindings();
     }
@@ -988,7 +1145,13 @@ fn migrate_outdated_default_rule(rule: KeybindingRule) -> (KeybindingRule, bool)
     };
     if let Some(arrow) = tab_arrow {
         if rule.key == format!("mod+alt+{arrow}") && rule.when.as_deref() == Some("isMac") {
-            return (KeybindingRule { key: format!("mod+ctrl+{arrow}"), ..rule }, true);
+            return (
+                KeybindingRule {
+                    key: format!("mod+ctrl+{arrow}"),
+                    ..rule
+                },
+                true,
+            );
         }
     }
     let recent = match rule.command.as_str() {
@@ -1020,7 +1183,11 @@ fn migrate_outdated_default_rules(rules: Vec<KeybindingRule>) -> (Vec<Keybinding
         if rule.command == "sidebar.search" && rule.key == "mod+k" && rule.when.is_none() {
             migrated += 1;
             expanded.push(KeybindingRule::new("cmd+k", "sidebar.search", None));
-            expanded.push(KeybindingRule::new("ctrl+k", "sidebar.search", Some("!isMac")));
+            expanded.push(KeybindingRule::new(
+                "ctrl+k",
+                "sidebar.search",
+                Some("!isMac"),
+            ));
         } else {
             expanded.push(rule);
         }
@@ -1034,7 +1201,10 @@ fn migrate_outdated_default_rules(rules: Vec<KeybindingRule>) -> (Vec<Keybinding
                 && CREATION_COMMANDS_WITH_TERMINAL_ESCAPE.contains(&rule.command.as_str())
             {
                 migrated += 1;
-                KeybindingRule { when: Some(TERMINAL_ESCAPE.to_string()), ..rule }
+                KeybindingRule {
+                    when: Some(TERMINAL_ESCAPE.to_string()),
+                    ..rule
+                }
             } else {
                 rule
             }
@@ -1053,7 +1223,10 @@ fn migrate_outdated_default_rules(rules: Vec<KeybindingRule>) -> (Vec<Keybinding
             if let Some((old, new)) = outdated_workspace {
                 if rule.key == old && rule.when.as_deref() == Some("terminalWorkspaceOpen") {
                     migrated += 1;
-                    return KeybindingRule { key: new.to_string(), ..rule };
+                    return KeybindingRule {
+                        key: new.to_string(),
+                        ..rule
+                    };
                 }
             }
             if let Some(digit) = rule.command.strip_prefix("thread.jump.") {
@@ -1063,7 +1236,10 @@ fn migrate_outdated_default_rules(rules: Vec<KeybindingRule>) -> (Vec<Keybinding
                     && rule.when.as_deref() == Some("!terminalFocus && !terminalWorkspaceOpen")
                 {
                     migrated += 1;
-                    return KeybindingRule { when: Some(THREAD_JUMP_GUARD.to_string()), ..rule };
+                    return KeybindingRule {
+                        when: Some(THREAD_JUMP_GUARD.to_string()),
+                        ..rule
+                    };
                 }
             }
             rule
@@ -1077,7 +1253,9 @@ fn migrate_outdated_default_rules(rules: Vec<KeybindingRule>) -> (Vec<Keybinding
         .enumerate()
         .filter(|(index, _)| match &identities[*index] {
             None => true,
-            Some(identity) => !identities[index + 1..].iter().any(|later| later.as_ref() == Some(identity)),
+            Some(identity) => !identities[index + 1..]
+                .iter()
+                .any(|later| later.as_ref() == Some(identity)),
         })
         .map(|(_, rule)| rule)
         .collect();
@@ -1174,7 +1352,10 @@ fn decode_raw_entries(raw: &str) -> Result<(Vec<Value>, bool), String> {
             }
             Err("expected JSON array, got object".to_string())
         }
-        other => Err(format!("expected JSON array, got {}", describe_json_shape(&other))),
+        other => Err(format!(
+            "expected JSON array, got {}",
+            describe_json_shape(&other)
+        )),
     }
 }
 
@@ -1187,7 +1368,10 @@ fn decode_custom_config(raw: &str) -> LoadResult {
     let mut invalid_entries = Vec::new();
     let mut migrated_legacy_count = 0;
     for (index, entry) in entries.into_iter().enumerate() {
-        let command = entry.get("command").and_then(Value::as_str).map(str::to_string);
+        let command = entry
+            .get("command")
+            .and_then(Value::as_str)
+            .map(str::to_string);
         if command.as_deref().is_some_and(is_retired_legacy_command) {
             migrated_legacy_count += 1;
             continue;
@@ -1205,7 +1389,11 @@ fn decode_custom_config(raw: &str) -> LoadResult {
         };
         match decode_keybinding_rule(&normalized) {
             Ok(rule) => rules.push(rule),
-            Err(detail) => invalid_entries.push(InvalidEntry { index, entry, detail }),
+            Err(detail) => invalid_entries.push(InvalidEntry {
+                index,
+                entry,
+                detail,
+            }),
         }
     }
     let (rules, migrated_default_count) = migrate_outdated_default_rules(rules);
@@ -1230,7 +1418,10 @@ struct Fingerprint {
 
 fn fingerprint(path: &Path) -> Option<Fingerprint> {
     let metadata = std::fs::metadata(path).ok()?;
-    Some(Fingerprint { len: metadata.len(), modified: metadata.modified().ok() })
+    Some(Fingerprint {
+        len: metadata.len(),
+        modified: metadata.modified().ok(),
+    })
 }
 
 struct Cached {
@@ -1281,9 +1472,10 @@ impl KeybindingsRuntime {
     fn load_writable(&self) -> Result<CustomConfig, KeybindingsWriteError> {
         match self.load_custom()? {
             LoadResult::Loaded(config) => Ok(config),
-            LoadResult::Malformed(detail) => {
-                Err(KeybindingsWriteError::Config { path: self.path_display(), detail })
-            }
+            LoadResult::Malformed(detail) => Err(KeybindingsWriteError::Config {
+                path: self.path_display(),
+                detail,
+            }),
         }
     }
 
@@ -1292,11 +1484,15 @@ impl KeybindingsRuntime {
             Ok(LoadResult::Loaded(config)) => config.to_state(),
             Ok(LoadResult::Malformed(detail)) => KeybindingsState {
                 keybindings: default_resolved_keybindings(),
-                issues: vec![ConfigIssue::MalformedConfig { message: trim_issue_message(&detail) }],
+                issues: vec![ConfigIssue::MalformedConfig {
+                    message: trim_issue_message(&detail),
+                }],
             },
             Err(error) => KeybindingsState {
                 keybindings: default_resolved_keybindings(),
-                issues: vec![ConfigIssue::MalformedConfig { message: trim_issue_message(&error.message()) }],
+                issues: vec![ConfigIssue::MalformedConfig {
+                    message: trim_issue_message(&error.message()),
+                }],
             },
         }
     }
@@ -1311,7 +1507,10 @@ impl KeybindingsRuntime {
             }
         }
         let state = self.state_from_disk();
-        *cache = Some(Cached { fingerprint: current, state: state.clone() });
+        *cache = Some(Cached {
+            fingerprint: current,
+            state: state.clone(),
+        });
         state
     }
 
@@ -1319,7 +1518,10 @@ impl KeybindingsRuntime {
     /// only records the baseline). Drives change notifications for external edits.
     pub fn poll_external_change(&self) -> Option<KeybindingsState> {
         let current = fingerprint(&self.path);
-        let mut last = self.last_published.lock().unwrap_or_else(|e| e.into_inner());
+        let mut last = self
+            .last_published
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         match last.as_ref() {
             None => {
                 *last = Some(current);
@@ -1336,25 +1538,35 @@ impl KeybindingsRuntime {
 
     fn mark_published(&self) {
         let current = fingerprint(&self.path);
-        *self.last_published.lock().unwrap_or_else(|e| e.into_inner()) = Some(current);
+        *self
+            .last_published
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(current);
     }
 
-    fn write_rules(&self, rules: &[KeybindingRule], invalid: &[InvalidEntry]) -> Result<(), KeybindingsWriteError> {
+    fn write_rules(
+        &self,
+        rules: &[KeybindingRule],
+        invalid: &[InvalidEntry],
+    ) -> Result<(), KeybindingsWriteError> {
         let mut entries: Vec<Value> = rules
             .iter()
             .map(|rule| serde_json::to_value(rule).unwrap_or(Value::Null))
             .collect();
         entries.extend(invalid.iter().map(|entry| entry.entry.clone()));
-        let mut contents = serde_json::to_string_pretty(&Value::Array(entries)).map_err(|error| {
+        let mut contents =
+            serde_json::to_string_pretty(&Value::Array(entries)).map_err(|error| {
+                KeybindingsWriteError::Config {
+                    path: self.path_display(),
+                    detail: format!("failed to encode keybindings config ({error})"),
+                }
+            })?;
+        contents.push('\n');
+        write_file_atomically(&self.path, contents.as_bytes()).map_err(|error| {
             KeybindingsWriteError::Config {
                 path: self.path_display(),
-                detail: format!("failed to encode keybindings config ({error})"),
+                detail: format!("failed to write keybindings config ({error})"),
             }
-        })?;
-        contents.push('\n');
-        write_file_atomically(&self.path, contents.as_bytes()).map_err(|error| KeybindingsWriteError::Config {
-            path: self.path_display(),
-            detail: format!("failed to write keybindings config ({error})"),
         })
     }
 
@@ -1389,13 +1601,21 @@ impl KeybindingsRuntime {
             );
             return Ok(());
         }
-        let existing: HashSet<&str> = config.rules.iter().map(|rule| rule.command.as_str()).collect();
+        let existing: HashSet<&str> = config
+            .rules
+            .iter()
+            .map(|rule| rule.command.as_str())
+            .collect();
         let mut missing = Vec::new();
         for default in default_keybindings() {
             if existing.contains(default.command.as_str()) {
                 continue;
             }
-            if let Some(conflict) = config.rules.iter().find(|rule| has_same_shortcut_context(rule, &default)) {
+            if let Some(conflict) = config
+                .rules
+                .iter()
+                .find(|rule| has_same_shortcut_context(rule, &default))
+            {
                 tracing::warn!(
                     default_command = %default.command,
                     conflicting_command = %conflict.command,
@@ -1409,7 +1629,10 @@ impl KeybindingsRuntime {
         let exceeds = !missing.is_empty()
             && exceeds_limit(config.rules.len(), config.rules.len() + missing.len());
         if exceeds {
-            tracing::warn!(max = MAX_KEYBINDINGS_COUNT, "skipping default keybinding backfill at max entries");
+            tracing::warn!(
+                max = MAX_KEYBINDINGS_COUNT,
+                "skipping default keybinding backfill at max entries"
+            );
         }
         if missing.is_empty() || exceeds {
             if config.needs_rewrite() {
@@ -1422,22 +1645,38 @@ impl KeybindingsRuntime {
         self.write_rules(&next, &[])
     }
 
-    fn persist(&self, current: &CustomConfig, edited: Vec<KeybindingRule>) -> Result<KeybindingsState, KeybindingsWriteError> {
+    fn persist(
+        &self,
+        current: &CustomConfig,
+        edited: Vec<KeybindingRule>,
+    ) -> Result<KeybindingsState, KeybindingsWriteError> {
         let (next, _) = migrate_outdated_default_rules(edited);
         if exceeds_limit(current.rules.len(), next.len()) {
-            return Err(KeybindingsWriteError::rejected(RejectReason::Limit, keybinding_limit_detail()));
+            return Err(KeybindingsWriteError::rejected(
+                RejectReason::Limit,
+                keybinding_limit_detail(),
+            ));
         }
         let invalid: Vec<InvalidEntry> = current
             .invalid_entries
             .iter()
             .enumerate()
-            .map(|(offset, entry)| InvalidEntry { index: next.len() + offset, ..entry.clone() })
+            .map(|(offset, entry)| InvalidEntry {
+                index: next.len() + offset,
+                ..entry.clone()
+            })
             .collect();
         self.write_rules(&next, &invalid)?;
-        let config = CustomConfig { rules: next, invalid_entries: invalid, ..CustomConfig::empty() };
+        let config = CustomConfig {
+            rules: next,
+            invalid_entries: invalid,
+            ..CustomConfig::empty()
+        };
         let state = config.to_state();
-        *self.cache.lock().unwrap_or_else(|e| e.into_inner()) =
-            Some(Cached { fingerprint: fingerprint(&self.path), state: state.clone() });
+        *self.cache.lock().unwrap_or_else(|e| e.into_inner()) = Some(Cached {
+            fingerprint: fingerprint(&self.path),
+            state: state.clone(),
+        });
         self.mark_published();
         Ok(state)
     }
@@ -1472,7 +1711,10 @@ impl KeybindingsRuntime {
     }
 
     /// Applies editor changes in order and persists them in one write.
-    pub fn edit(&self, edits: &[KeybindingEdit]) -> Result<KeybindingsState, KeybindingsWriteError> {
+    pub fn edit(
+        &self,
+        edits: &[KeybindingEdit],
+    ) -> Result<KeybindingsState, KeybindingsWriteError> {
         if edits.is_empty() || edits.len() > MAX_KEYBINDING_EDITS {
             return Err(KeybindingsWriteError::rejected(
                 RejectReason::Invalid,
@@ -1491,11 +1733,14 @@ fn exceeds_limit(previous: usize, next: usize) -> bool {
     next > MAX_KEYBINDINGS_COUNT && next > previous
 }
 
-fn write_file_atomically(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_file_atomically(path: &Path, contents: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(parent)?;
-    let file_name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
     let temp = parent.join(format!(".{file_name}.{}.tmp", uuid::Uuid::new_v4()));
     let result = (|| {
         let mut file = std::fs::File::create(&temp)?;
@@ -1536,7 +1781,8 @@ mod tests {
         }
         impl Dir {
             pub fn new() -> Self {
-                let path = std::env::temp_dir().join(format!("saint-keybindings-{}", uuid::Uuid::new_v4()));
+                let path = std::env::temp_dir()
+                    .join(format!("saint-keybindings-{}", uuid::Uuid::new_v4()));
                 std::fs::create_dir_all(&path).unwrap();
                 Self { path }
             }
@@ -1551,12 +1797,18 @@ mod tests {
     #[test]
     fn static_commands_match_contracts() {
         let source = include_str!("../../../packages/contracts/src/keybindings.ts");
-        let start = source.find("export const STATIC_KEYBINDING_COMMANDS = [").expect("list start");
+        let start = source
+            .find("export const STATIC_KEYBINDING_COMMANDS = [")
+            .expect("list start");
         let body = &source[start..];
         let end = body.find("] as const;").expect("list end");
         let contract: Vec<&str> = body[..end]
             .lines()
-            .filter_map(|line| line.trim().strip_prefix('"').and_then(|l| l.strip_suffix("\",")))
+            .filter_map(|line| {
+                line.trim()
+                    .strip_prefix('"')
+                    .and_then(|l| l.strip_suffix("\","))
+            })
             .collect();
         assert_eq!(contract, STATIC_KEYBINDING_COMMANDS);
     }
@@ -1564,9 +1816,15 @@ mod tests {
     #[test]
     fn contract_limits_match() {
         let source = include_str!("../../../packages/contracts/src/keybindings.ts");
-        assert!(source.contains(&format!("MAX_KEYBINDING_VALUE_LENGTH = {MAX_KEYBINDING_VALUE_LENGTH};")));
-        assert!(source.contains(&format!("MAX_KEYBINDING_WHEN_LENGTH = {MAX_KEYBINDING_WHEN_LENGTH};")));
-        assert!(source.contains(&format!("MAX_WHEN_EXPRESSION_DEPTH = {MAX_WHEN_EXPRESSION_DEPTH};")));
+        assert!(source.contains(&format!(
+            "MAX_KEYBINDING_VALUE_LENGTH = {MAX_KEYBINDING_VALUE_LENGTH};"
+        )));
+        assert!(source.contains(&format!(
+            "MAX_KEYBINDING_WHEN_LENGTH = {MAX_KEYBINDING_WHEN_LENGTH};"
+        )));
+        assert!(source.contains(&format!(
+            "MAX_WHEN_EXPRESSION_DEPTH = {MAX_WHEN_EXPRESSION_DEPTH};"
+        )));
         assert!(source.contains(&format!("MAX_SCRIPT_ID_LENGTH = {MAX_SCRIPT_ID_LENGTH};")));
         assert!(source.contains(&format!("MAX_KEYBINDINGS_COUNT = {MAX_KEYBINDINGS_COUNT};")));
         let server = include_str!("../../../packages/contracts/src/server.ts");
@@ -1576,10 +1834,17 @@ mod tests {
     #[test]
     fn every_default_compiles_and_uses_a_known_command() {
         for rule in default_keybindings() {
-            assert!(is_valid_keybinding_command(&rule.command), "{}", rule.command);
+            assert!(
+                is_valid_keybinding_command(&rule.command),
+                "{}",
+                rule.command
+            );
             assert!(compile_keybinding_rule(&rule).is_some(), "{rule:?}");
         }
-        assert_eq!(default_resolved_keybindings().len(), DEFAULT_KEYBINDINGS.len());
+        assert_eq!(
+            default_resolved_keybindings().len(),
+            DEFAULT_KEYBINDINGS.len()
+        );
     }
 
     #[test]
@@ -1597,8 +1862,13 @@ mod tests {
 
     #[test]
     fn parses_and_encodes_when_expressions() {
-        let ast = parse_keybinding_when_expression("(!terminalFocus && !terminalWorkspaceOpen) || isMac").unwrap();
-        assert_eq!(encode_keybinding_when(&ast), "!terminalFocus && !terminalWorkspaceOpen || isMac");
+        let ast =
+            parse_keybinding_when_expression("(!terminalFocus && !terminalWorkspaceOpen) || isMac")
+                .unwrap();
+        assert_eq!(
+            encode_keybinding_when(&ast),
+            "!terminalFocus && !terminalWorkspaceOpen || isMac"
+        );
         let ast = parse_keybinding_when_expression("a && (b || c)").unwrap();
         assert_eq!(encode_keybinding_when(&ast), "a && (b || c)");
         assert!(parse_keybinding_when_expression("a &&").is_none());
@@ -1611,7 +1881,9 @@ mod tests {
 
     #[test]
     fn resolved_rule_serializes_to_contract_shape() {
-        let resolved = compile_keybinding_rule(&rule("mod+b", "sidebar.toggle", Some("!terminalFocus"))).unwrap();
+        let resolved =
+            compile_keybinding_rule(&rule("mod+b", "sidebar.toggle", Some("!terminalFocus")))
+                .unwrap();
         assert_eq!(
             serde_json::to_value(&resolved).unwrap(),
             json!({
@@ -1624,7 +1896,10 @@ mod tests {
             })
         );
         let plain = compile_keybinding_rule(&rule("mod+j", "terminal.toggle", None)).unwrap();
-        assert!(serde_json::to_value(&plain).unwrap().get("whenAst").is_none());
+        assert!(serde_json::to_value(&plain)
+            .unwrap()
+            .get("whenAst")
+            .is_none());
     }
 
     #[test]
@@ -1632,7 +1907,10 @@ mod tests {
         assert!(is_valid_keybinding_command("script.build-app.run"));
         assert!(!is_valid_keybinding_command("script.Build.run"));
         assert!(!is_valid_keybinding_command("script..run"));
-        assert!(!is_valid_keybinding_command(&format!("script.{}.run", "a".repeat(25))));
+        assert!(!is_valid_keybinding_command(&format!(
+            "script.{}.run",
+            "a".repeat(25)
+        )));
         assert!(!is_valid_keybinding_command("nope.command"));
     }
 
@@ -1647,7 +1925,9 @@ mod tests {
             {"key": "mod+x", "command": "unknown.cmd"},
             {"key": "  mod+y  ", "command": "chat.find", "when": " composerFocus ", "extra": 1}
         ]"#;
-        let LoadResult::Loaded(config) = decode_custom_config(raw) else { panic!("malformed") };
+        let LoadResult::Loaded(config) = decode_custom_config(raw) else {
+            panic!("malformed")
+        };
         assert_eq!(config.migrated_legacy_count, 3);
         assert_eq!(
             config.rules,
@@ -1661,23 +1941,42 @@ mod tests {
         assert_eq!(indexes, vec![4, 5]);
         let state = config.to_state();
         assert_eq!(state.issues.len(), 2);
-        assert!(state.keybindings.iter().any(|r| r.command == "terminal.toggle"));
-        assert_eq!(state.keybindings.iter().filter(|r| r.command == "sidebar.toggle").count(), 1);
+        assert!(state
+            .keybindings
+            .iter()
+            .any(|r| r.command == "terminal.toggle"));
+        assert_eq!(
+            state
+                .keybindings
+                .iter()
+                .filter(|r| r.command == "sidebar.toggle")
+                .count(),
+            1
+        );
     }
 
     #[test]
     fn tolerated_shapes_and_malformed_files() {
         for raw in ["", "null", "{}"] {
-            let LoadResult::Loaded(c) = decode_custom_config(raw) else { panic!("{raw}") };
+            let LoadResult::Loaded(c) = decode_custom_config(raw) else {
+                panic!("{raw}")
+            };
             assert!(c.migrated_shape && c.rules.is_empty());
         }
-        let LoadResult::Loaded(c) = decode_custom_config(r#"{"keybindings":[{"key":"mod+j","command":"terminal.toggle"}]}"#)
-        else {
+        let LoadResult::Loaded(c) = decode_custom_config(
+            r#"{"keybindings":[{"key":"mod+j","command":"terminal.toggle"}]}"#,
+        ) else {
             panic!()
         };
         assert_eq!(c.rules.len(), 1);
-        assert!(matches!(decode_custom_config("[1,"), LoadResult::Malformed(_)));
-        assert!(matches!(decode_custom_config("42"), LoadResult::Malformed(_)));
+        assert!(matches!(
+            decode_custom_config("[1,"),
+            LoadResult::Malformed(_)
+        ));
+        assert!(matches!(
+            decode_custom_config("42"),
+            LoadResult::Malformed(_)
+        ));
     }
 
     #[test]
@@ -1685,8 +1984,16 @@ mod tests {
         let (rules, count) = migrate_outdated_default_rules(vec![
             rule("mod+k", "sidebar.search", None),
             rule("mod+n", "chat.new", Some("!terminalFocus")),
-            rule("mod+1", "terminal.workspace.terminal", Some("terminalWorkspaceOpen")),
-            rule("mod+3", "thread.jump.3", Some("!terminalFocus && !terminalWorkspaceOpen")),
+            rule(
+                "mod+1",
+                "terminal.workspace.terminal",
+                Some("terminalWorkspaceOpen"),
+            ),
+            rule(
+                "mod+3",
+                "thread.jump.3",
+                Some("!terminalFocus && !terminalWorkspaceOpen"),
+            ),
             rule("ctrl+tab", "view.recent.next", Some("!terminalFocus")),
             rule("mod+alt+arrowright", "threadTab.next", Some("isMac")),
         ]);
@@ -1697,7 +2004,11 @@ mod tests {
                 rule("cmd+k", "sidebar.search", None),
                 rule("ctrl+k", "sidebar.search", Some("!isMac")),
                 rule("mod+n", "chat.new", Some(TERMINAL_ESCAPE)),
-                rule("ctrl+1", "terminal.workspace.terminal", Some("terminalWorkspaceOpen")),
+                rule(
+                    "ctrl+1",
+                    "terminal.workspace.terminal",
+                    Some("terminalWorkspaceOpen")
+                ),
                 rule("mod+3", "thread.jump.3", Some(THREAD_JUMP_GUARD)),
                 rule("ctrl+tab", "view.recent.next", None),
                 rule("mod+ctrl+arrowright", "threadTab.next", Some("isMac")),
@@ -1721,7 +2032,10 @@ mod tests {
         // terminal.toggle's default key is taken by the custom rule's context, so it is skipped.
         assert!(!written.iter().any(|r| r.command == "terminal.toggle"));
         assert!(written.iter().any(|r| r.command == "chat.new"));
-        assert!(!written.iter().skip(1).any(|r| r.command == "sidebar.toggle"));
+        assert!(!written
+            .iter()
+            .skip(1)
+            .any(|r| r.command == "sidebar.toggle"));
     }
 
     #[test]
@@ -1734,7 +2048,10 @@ mod tests {
         runtime.sync_defaults_on_startup().unwrap();
         assert_eq!(std::fs::read_to_string(runtime.path()).unwrap(), "[oops");
         let state = runtime.snapshot();
-        assert!(matches!(state.issues[0], ConfigIssue::MalformedConfig { .. }));
+        assert!(matches!(
+            state.issues[0],
+            ConfigIssue::MalformedConfig { .. }
+        ));
         assert_eq!(state.keybindings, default_resolved_keybindings());
     }
 
@@ -1747,7 +2064,10 @@ mod tests {
         ]"#;
         let (_dir, runtime) = temp_runtime(Some(raw));
         let state = runtime
-            .upsert(&rule("mod+e", "sidebar.search", None), Some(&rule("meta+k", "sidebar.search", None)))
+            .upsert(
+                &rule("mod+e", "sidebar.search", None),
+                Some(&rule("meta+k", "sidebar.search", None)),
+            )
             .unwrap();
         let search: Vec<String> = state
             .keybindings
@@ -1756,15 +2076,31 @@ mod tests {
             .map(|r| encode_keybinding_shortcut(&r.shortcut).unwrap())
             .collect();
         assert_eq!(search, vec!["ctrl+k", "mod+e"]);
-        assert!(matches!(state.issues.as_slice(), [ConfigIssue::InvalidEntry { index: 2, .. }]));
-        let written: Value = serde_json::from_str(&std::fs::read_to_string(runtime.path()).unwrap()).unwrap();
+        assert!(matches!(
+            state.issues.as_slice(),
+            [ConfigIssue::InvalidEntry { index: 2, .. }]
+        ));
+        let written: Value =
+            serde_json::from_str(&std::fs::read_to_string(runtime.path()).unwrap()).unwrap();
         assert_eq!(written[2], json!({"key":"a+b","command":"diff.toggle"}));
 
-        let state = runtime.upsert(&rule("mod+u", "sidebar.search", None), None).unwrap();
-        assert_eq!(state.keybindings.iter().filter(|r| r.command == "sidebar.search").count(), 1);
+        let state = runtime
+            .upsert(&rule("mod+u", "sidebar.search", None), None)
+            .unwrap();
+        assert_eq!(
+            state
+                .keybindings
+                .iter()
+                .filter(|r| r.command == "sidebar.search")
+                .count(),
+            1
+        );
         assert!(matches!(
             runtime.upsert(&rule("a+b", "sidebar.search", None), None),
-            Err(KeybindingsWriteError::Rejected { reason: RejectReason::Invalid, .. })
+            Err(KeybindingsWriteError::Rejected {
+                reason: RejectReason::Invalid,
+                ..
+            })
         ));
     }
 
@@ -1773,48 +2109,84 @@ mod tests {
         let base = vec![rule("mod+b", "sidebar.toggle", Some("!terminalFocus"))];
         let removed = apply_keybinding_edits(
             &base,
-            &[KeybindingEdit::Remove { rule: rule("mod+b", "sidebar.toggle", Some("!terminalFocus")) }],
+            &[KeybindingEdit::Remove {
+                rule: rule("mod+b", "sidebar.toggle", Some("!terminalFocus")),
+            }],
         )
         .unwrap();
-        assert_eq!(removed, vec![rule(UNASSIGNED_KEYBINDING_KEY, "sidebar.toggle", None)]);
+        assert_eq!(
+            removed,
+            vec![rule(UNASSIGNED_KEYBINDING_KEY, "sidebar.toggle", None)]
+        );
 
         let set = apply_keybinding_edits(
             &removed,
-            &[KeybindingEdit::Set { rule: rule("mod+shift+b", "sidebar.toggle", None), replacing: None }],
+            &[KeybindingEdit::Set {
+                rule: rule("mod+shift+b", "sidebar.toggle", None),
+                replacing: None,
+            }],
         )
         .unwrap();
         assert_eq!(set, vec![rule("mod+shift+b", "sidebar.toggle", None)]);
 
         let stale = apply_keybinding_edits(
             &set,
-            &[KeybindingEdit::Remove { rule: rule("mod+q", "sidebar.toggle", None) }],
+            &[KeybindingEdit::Remove {
+                rule: rule("mod+q", "sidebar.toggle", None),
+            }],
         );
-        assert!(matches!(stale, Err(KeybindingsWriteError::Rejected { reason: RejectReason::Stale, .. })));
+        assert!(matches!(
+            stale,
+            Err(KeybindingsWriteError::Rejected {
+                reason: RejectReason::Stale,
+                ..
+            })
+        ));
 
         // Editing a shipped command with nothing on disk materializes its defaults first.
         let materialized = apply_keybinding_edits(
             &[],
-            &[KeybindingEdit::Remove { rule: rule("ctrl+k", "sidebar.search", Some("!isMac")) }],
+            &[KeybindingEdit::Remove {
+                rule: rule("ctrl+k", "sidebar.search", Some("!isMac")),
+            }],
         )
         .unwrap();
         assert_eq!(materialized, vec![rule("cmd+k", "sidebar.search", None)]);
 
         let reset = apply_keybinding_edits(
-            &[rule("mod+q", "sidebar.toggle", None), rule("mod+r", "script.build.run", None)],
+            &[
+                rule("mod+q", "sidebar.toggle", None),
+                rule("mod+r", "script.build.run", None),
+            ],
             &[KeybindingEdit::Reset { command: None }],
         )
         .unwrap();
         assert_eq!(reset.len(), DEFAULT_KEYBINDINGS.len() + 1);
-        assert_eq!(reset.last().unwrap(), &rule("mod+r", "script.build.run", None));
+        assert_eq!(
+            reset.last().unwrap(),
+            &rule("mod+r", "script.build.run", None)
+        );
 
-        let shipped_close = rule("mod+w", "threadTab.close", Some("!terminalFocus && !terminalWorkspaceOpen"));
+        let shipped_close = rule(
+            "mod+w",
+            "threadTab.close",
+            Some("!terminalFocus && !terminalWorkspaceOpen"),
+        );
         let reset_one = apply_keybinding_edits(
             &[rule("mod+q", "terminal.close", None), shipped_close.clone()],
-            &[KeybindingEdit::Reset { command: Some("terminal.close".into()) }],
+            &[KeybindingEdit::Reset {
+                command: Some("terminal.close".into()),
+            }],
         )
         .unwrap();
         // terminal.close ships before threadTab.close, so its default goes back ahead of it.
-        assert_eq!(reset_one, vec![rule("mod+w", "terminal.close", Some("terminalFocus")), shipped_close]);
+        assert_eq!(
+            reset_one,
+            vec![
+                rule("mod+w", "terminal.close", Some("terminalFocus")),
+                shipped_close
+            ]
+        );
 
         let cross = apply_keybinding_edits(
             &base,
@@ -1823,7 +2195,13 @@ mod tests {
                 replacing: Some(rule("mod+b", "sidebar.toggle", Some("!terminalFocus"))),
             }],
         );
-        assert!(matches!(cross, Err(KeybindingsWriteError::Rejected { reason: RejectReason::Invalid, .. })));
+        assert!(matches!(
+            cross,
+            Err(KeybindingsWriteError::Rejected {
+                reason: RejectReason::Invalid,
+                ..
+            })
+        ));
     }
 
     #[test]
@@ -1833,23 +2211,42 @@ mod tests {
             .collect();
         let (_dir, runtime) = temp_runtime(Some(&serde_json::to_string(&rules).unwrap()));
         let result = runtime.upsert(&rule("mod+z", "script.new.run", None), None);
-        assert!(matches!(result, Err(KeybindingsWriteError::Rejected { reason: RejectReason::Limit, .. })));
+        assert!(matches!(
+            result,
+            Err(KeybindingsWriteError::Rejected {
+                reason: RejectReason::Limit,
+                ..
+            })
+        ));
         let state = runtime.snapshot();
         assert!(state.keybindings.len() <= max_resolved_keybindings_count());
     }
 
     #[test]
     fn snapshot_follows_external_edits_and_poll_reports_them() {
-        let (_dir, runtime) = temp_runtime(Some(r#"[{"key":"mod+j","command":"terminal.toggle"}]"#));
+        let (_dir, runtime) =
+            temp_runtime(Some(r#"[{"key":"mod+j","command":"terminal.toggle"}]"#));
         assert!(runtime.poll_external_change().is_none());
         let first = runtime.snapshot();
-        assert!(first.keybindings.iter().any(|r| r.shortcut.key == "j" && r.command == "terminal.toggle"));
-        std::fs::write(runtime.path(), r#"[{"key":"mod+shift+y","command":"terminal.toggle"}]"#).unwrap();
+        assert!(first
+            .keybindings
+            .iter()
+            .any(|r| r.shortcut.key == "j" && r.command == "terminal.toggle"));
+        std::fs::write(
+            runtime.path(),
+            r#"[{"key":"mod+shift+y","command":"terminal.toggle"}]"#,
+        )
+        .unwrap();
         let changed = runtime.poll_external_change().expect("change detected");
-        assert!(changed.keybindings.iter().any(|r| r.shortcut.key == "y" && r.command == "terminal.toggle"));
+        assert!(changed
+            .keybindings
+            .iter()
+            .any(|r| r.shortcut.key == "y" && r.command == "terminal.toggle"));
         assert!(runtime.poll_external_change().is_none());
         // A write through the runtime is not reported again as an external change.
-        runtime.upsert(&rule("mod+shift+z", "terminal.toggle", None), None).unwrap();
+        runtime
+            .upsert(&rule("mod+shift+z", "terminal.toggle", None), None)
+            .unwrap();
         assert!(runtime.poll_external_change().is_none());
     }
 }

@@ -15,16 +15,18 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use base64::Engine as _;
 use chrono::{DateTime, TimeZone, Utc};
 use futures_util::future::join_all;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use tokio::process::Command;
 use tokio::sync::Mutex;
 
-use crate::{AppState, rpc::server_and_provider::load_settings, rpc_ws::RpcError};
+use crate::{rpc::server_and_provider::load_settings, rpc_ws::RpcError, AppState};
 
 const CACHE_TTL_OK: Duration = Duration::from_secs(5 * 60);
 const CACHE_TTL_DEGRADED: Duration = Duration::from_secs(60);
+const LOCAL_ARCHIVE_CACHE_TTL: Duration = Duration::from_secs(30);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(12);
 const KEYRING_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
 
@@ -61,6 +63,7 @@ struct KeyringCacheEntry {
 #[derive(Default)]
 pub struct ProviderUsageRuntime {
     cache: Mutex<HashMap<String, CachedSnapshot>>,
+    local_archive_cache: Mutex<HashMap<String, CachedSnapshot>>,
     claude_rate_limit: Mutex<HashMap<String, ClaudeCooldownEntry>>,
     agy_keyring_cache: Mutex<Option<KeyringCacheEntry>>,
 }
@@ -68,6 +71,27 @@ pub struct ProviderUsageRuntime {
 impl ProviderUsageRuntime {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub async fn invalidate_all(&self) {
+        self.cache.lock().await.clear();
+        self.local_archive_cache.lock().await.clear();
+        *self.agy_keyring_cache.lock().await = None;
+    }
+
+    pub async fn invalidate_provider(&self, provider: &str) {
+        let prefix = format!("{provider}:");
+        self.cache
+            .lock()
+            .await
+            .retain(|k, _| !k.starts_with(&prefix));
+        self.local_archive_cache
+            .lock()
+            .await
+            .retain(|k, _| !k.starts_with(&prefix));
+        if provider == "antigravity" {
+            *self.agy_keyring_cache.lock().await = None;
+        }
     }
 }
 
@@ -126,9 +150,10 @@ fn iso_from_str(val: Option<&Value>) -> Option<String> {
     if raw.is_empty() {
         return None;
     }
-    DateTime::parse_from_rfc3339(raw)
-        .ok()
-        .map(|dt| dt.with_timezone(&Utc).to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+    DateTime::parse_from_rfc3339(raw).ok().map(|dt| {
+        dt.with_timezone(&Utc)
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    })
 }
 
 fn iso_from_unix_seconds(secs: f64) -> Option<String> {
@@ -208,7 +233,52 @@ struct UsageTarget {
     provider: String,
     instance_id: String,
     home_path: Option<String>,
+    env_overrides: HashMap<String, String>,
 }
+
+fn extract_instance_home_path(val: Option<&Value>) -> Option<String> {
+    let v = val?;
+    for ptr in [
+        "/config/homePath",
+        "/config/configDir",
+        "/config/profileDir",
+        "/config/shadowHomePath",
+        "/config/agentDir",
+        "/homePath",
+        "/configDir",
+    ] {
+        if let Some(s) = v
+            .pointer(ptr)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(s.to_string());
+        }
+    }
+    None
+}
+
+fn extract_instance_env(val: Option<&Value>) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    let Some(map) = val
+        .and_then(|v| {
+            v.pointer("/config/environment")
+                .or_else(|| v.get("environment"))
+        })
+        .and_then(Value::as_object)
+    else {
+        return out;
+    };
+    for (k, v) in map {
+        if let Some(s) = v.as_str().filter(|s| !s.is_empty()) {
+            out.insert(k.clone(), s.to_string());
+        }
+    }
+    out
+}
+
+const CLAUDE_USAGE_NEEDS_AUTH_DETAIL: &str = "No Claude usage credentials were found. A token supplied by a wrapper may support chats without access to usage. Sign in with `claude auth login` for this account to enable usage.";
 
 fn resolve_usage_targets(state: &AppState, filter_provider: Option<&str>) -> Vec<UsageTarget> {
     let settings = load_settings(state);
@@ -224,7 +294,17 @@ fn resolve_usage_targets(state: &AppState, filter_provider: Option<&str>) -> Vec
                 .collect::<Vec<_>>()
         });
 
-    let supported = ["codex", "claudeAgent", "antigravity", "cursor", "grok", "droid", "opencode", "devin"];
+    let supported = [
+        "codex",
+        "claudeAgent",
+        "antigravity",
+        "cursor",
+        "grok",
+        "droid",
+        "opencode",
+        "devin",
+        "pi",
+    ];
     let mut targets = Vec::new();
     let mut seen_instances = std::collections::HashSet::new();
 
@@ -249,46 +329,49 @@ fn resolve_usage_targets(state: &AppState, filter_provider: Option<&str>) -> Vec
         if !enabled {
             continue;
         }
-        let home_path = inst_override
-            .and_then(|v| v.pointer("/config/homePath"))
-            .and_then(Value::as_str)
-            .or_else(|| cfg.and_then(|v| v.get("homePath")).and_then(Value::as_str))
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string);
-        let binary_path = inst_override
-            .and_then(|v| v.pointer("/config/binaryPath"))
-            .and_then(Value::as_str)
-            .or_else(|| cfg.and_then(|v| v.get("binaryPath")).and_then(Value::as_str))
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string);
-
-        // Include primary usage providers (`codex`, `claudeAgent`, `antigravity`) always when enabled;
-        // include others only if installed on PATH so we don't spam irrelevant rows.
-        let always_include = matches!(key, "codex" | "claudeAgent" | "antigravity");
-        let default_bin = match key {
-            "cursor" => "cursor-agent",
-            "grok" => "grok",
-            "droid" => "droid",
-            "opencode" => "opencode",
-            "devin" => "devin",
-            _ => key,
-        };
-        if !always_include
-            && !saint_providers::generic_cli::find_binary_on_path(
-                binary_path.as_deref().unwrap_or(default_bin),
-            )
-        {
-            continue;
-        }
-
+        let home_path =
+            extract_instance_home_path(inst_override).or_else(|| extract_instance_home_path(cfg));
+        let env_overrides = extract_instance_env(inst_override);
+        // Every enabled provider with a usage fetcher gets a row, as in TS: fetchers report
+        // `needs-auth` when credentials are missing, whether or not the CLI is on PATH.
         targets.push(UsageTarget {
             provider: key.to_string(),
             instance_id: key.to_string(),
             home_path,
+            env_overrides,
         });
         seen_instances.insert(key.to_string());
+    }
+
+    // Multi-account Codex profiles (`providers.codex.accounts[]`)
+    if filter_provider.is_none() || filter_provider == Some("codex") {
+        if let Some(accounts) = settings
+            .pointer("/providers/codex/accounts")
+            .and_then(Value::as_array)
+        {
+            for acc in accounts {
+                if acc.get("enabled").and_then(Value::as_bool) == Some(false) {
+                    continue;
+                }
+                let Some(acc_id) = acc
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                if !seen_instances.insert(acc_id.to_string()) {
+                    continue;
+                }
+                targets.push(UsageTarget {
+                    provider: "codex".to_string(),
+                    instance_id: acc_id.to_string(),
+                    home_path: extract_instance_home_path(Some(acc)),
+                    env_overrides: extract_instance_env(Some(acc)),
+                });
+            }
+        }
     }
 
     if let Some(instances) = instances_obj {
@@ -310,18 +393,14 @@ fn resolve_usage_targets(state: &AppState, filter_provider: Option<&str>) -> Vec
                     continue;
                 }
             }
-            if !matches!(driver, "codex" | "claudeAgent" | "antigravity") {
+            if !supported.contains(&driver) {
                 continue;
             }
             targets.push(UsageTarget {
                 provider: driver.to_string(),
                 instance_id: inst_id.clone(),
-                home_path: inst
-                    .pointer("/config/homePath")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(ToString::to_string),
+                home_path: extract_instance_home_path(Some(inst)),
+                env_overrides: extract_instance_env(Some(inst)),
             });
         }
     }
@@ -342,17 +421,73 @@ pub async fn list_provider_usage(
     join_all(futs).await.into_iter().flatten().collect()
 }
 
+/// Local-archive-only provider usage snapshot (30s TTL, zero network I/O).
+/// Matches `apps/server/src/providerUsageSnapshot.ts` for `server.getProviderUsageSnapshot`.
 pub async fn get_provider_usage_snapshot(
     state: Arc<AppState>,
     provider: &str,
     home_path: Option<String>,
 ) -> Option<Value> {
-    let target = UsageTarget {
-        provider: provider.to_string(),
-        instance_id: provider.to_string(),
-        home_path,
-    };
-    fetch_target_usage_cached(state, target, false).await
+    let cache_key = format!("{provider}:{}", home_path.as_deref().unwrap_or(""));
+    {
+        let guard = state.provider_usage.local_archive_cache.lock().await;
+        if let Some(entry) = guard.get(&cache_key) {
+            if entry.fetched_at.elapsed() < LOCAL_ARCHIVE_CACHE_TTL {
+                return Some(entry.snapshot.clone());
+            }
+        }
+    }
+
+    let home_dir = state.config.home_dir.clone();
+    let provider_owned = provider.to_string();
+    let home_override = home_path.clone();
+    let lines = tokio::task::spawn_blocking(move || match provider_owned.as_str() {
+        "claudeAgent" => {
+            let dir = home_override
+                .as_deref()
+                .map(|h| expand_tilde(h, &home_dir))
+                .unwrap_or_else(|| home_dir.join(".claude"));
+            scan_claude_local_usage_lines(&dir)
+        }
+        "codex" => {
+            let dir = home_override
+                .as_deref()
+                .map(|h| expand_tilde(h, &home_dir))
+                .unwrap_or_else(|| home_dir.join(".codex"));
+            scan_codex_local_usage_lines(&dir)
+        }
+        "antigravity" => scan_antigravity_local_usage_lines(&home_dir),
+        _ => Vec::new(),
+    })
+    .await
+    .unwrap_or_default();
+
+    let snapshot = build_snapshot(
+        provider,
+        Some(provider),
+        "ok",
+        "local-archive",
+        Vec::new(),
+        lines,
+        None,
+        None,
+        None,
+        false,
+    );
+    state
+        .provider_usage
+        .local_archive_cache
+        .lock()
+        .await
+        .insert(
+            cache_key,
+            CachedSnapshot {
+                snapshot: snapshot.clone(),
+                fetched_at: Instant::now(),
+                ttl: LOCAL_ARCHIVE_CACHE_TTL,
+            },
+        );
+    Some(snapshot)
 }
 
 async fn fetch_target_usage_cached(
@@ -360,10 +495,23 @@ async fn fetch_target_usage_cached(
     target: UsageTarget,
     force_refresh: bool,
 ) -> Option<Value> {
+    let env_fp = if target.env_overrides.is_empty() {
+        String::new()
+    } else {
+        let mut pairs: Vec<String> = target
+            .env_overrides
+            .iter()
+            .map(|(k, v)| format!("{k}={}", fingerprint(v)))
+            .collect();
+        pairs.sort();
+        fingerprint(&pairs.join(";"))
+    };
     let cache_key = format!(
-        "{}:{}",
+        "{}:{}:{}:{}",
+        target.provider,
         target.instance_id,
-        target.home_path.as_deref().unwrap_or("")
+        target.home_path.as_deref().unwrap_or(""),
+        env_fp
     );
     if !force_refresh {
         let guard = state.provider_usage.cache.lock().await;
@@ -378,15 +526,21 @@ async fn fetch_target_usage_cached(
         "claudeAgent" => fetch_claude_usage(&state, &target).await,
         "antigravity" => fetch_antigravity_usage(&state, &target).await,
         "codex" => fetch_codex_usage(&state, &target).await,
+        "cursor" => fetch_cursor_usage(&state, &target).await,
+        "grok" => fetch_grok_usage(&state, &target).await,
+        "droid" => fetch_droid_usage(&state, &target).await,
+        "opencode" => fetch_opencode_usage(&state, &target).await,
+        "devin" => fetch_devin_usage(&state, &target).await,
+        "pi" => fetch_pi_usage(&state, &target).await,
         other => build_snapshot(
             other,
             Some(&target.instance_id),
-            "needs-auth",
+            "unsupported",
             "live-usage",
             Vec::new(),
             Vec::new(),
             None,
-            Some(format!("Live usage is not configured for {other}.")),
+            Some(format!("Live usage is not supported for {other}.")),
             None,
             false,
         ),
@@ -569,20 +723,20 @@ async fn resolve_claude_creds(home_dir: &Path, custom_home: Option<&str>) -> Vec
     }
 
     // macOS Keychain fallback ("Claude Code-credentials" or hashed config dir suffix).
-    if let Some(h) = custom_home
-        .or_else(|| {
-            std::env::var("CLAUDE_CONFIG_DIR")
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-                .map(|_| "")
-        })
-        .filter(|s| !s.is_empty())
-    {
+    let claude_config_dir_owned = custom_home.map(ToString::to_string).or_else(|| {
+        std::env::var("CLAUDE_CONFIG_DIR")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    });
+    if let Some(ref h) = claude_config_dir_owned {
         let expanded = expand_tilde(h, home_dir).to_string_lossy().to_string();
         let mut hasher = Sha256::new();
         hasher.update(expanded.as_bytes());
         let suffix = &hex::encode(hasher.finalize())[..8];
-        if let Some(val) = read_macos_keychain_json(&format!("Claude Code-credentials-{suffix}")).await {
+        if let Some(val) =
+            read_macos_keychain_json(&format!("Claude Code-credentials-{suffix}")).await
+        {
             if let Some(creds) = parse_claude_creds(&val) {
                 candidates.push(creds);
             }
@@ -724,9 +878,10 @@ async fn fetch_claude_usage(state: &AppState, target: &UsageTarget) -> Value {
         .as_deref()
         .map(|h| expand_tilde(h, &state.config.home_dir))
         .unwrap_or_else(|| state.config.home_dir.join(".claude"));
-    let local_lines = tokio::task::spawn_blocking(move || scan_claude_local_usage_lines(&local_dir))
-        .await
-        .unwrap_or_default();
+    let local_lines =
+        tokio::task::spawn_blocking(move || scan_claude_local_usage_lines(&local_dir))
+            .await
+            .unwrap_or_default();
 
     if std::env::var("CLAUDE_CODE_OAUTH_TOKEN")
         .ok()
@@ -746,7 +901,8 @@ async fn fetch_claude_usage(state: &AppState, target: &UsageTarget) -> Value {
         );
     }
 
-    let candidates = resolve_claude_creds(&state.config.home_dir, target.home_path.as_deref()).await;
+    let candidates =
+        resolve_claude_creds(&state.config.home_dir, target.home_path.as_deref()).await;
     if candidates.is_empty() {
         return build_snapshot(
             "claudeAgent",
@@ -756,7 +912,7 @@ async fn fetch_claude_usage(state: &AppState, target: &UsageTarget) -> Value {
             Vec::new(),
             local_lines,
             None,
-            Some("Sign in with `claude auth login` to enable usage.".to_string()),
+            Some(CLAUDE_USAGE_NEEDS_AUTH_DETAIL.to_string()),
             None,
             false,
         );
@@ -775,23 +931,27 @@ async fn fetch_claude_usage(state: &AppState, target: &UsageTarget) -> Value {
                 Vec::new(),
                 local_lines.clone(),
                 claude_plan_name(&creds),
-                Some("This Claude login lacks the user:profile scope needed for usage.".to_string()),
+                Some(
+                    "This Claude login lacks the user:profile scope needed for usage.".to_string(),
+                ),
                 None,
                 false,
             ));
             continue;
         }
-        if creds
-            .expires_at_ms
-            .is_some_and(|exp| exp <= now_ms())
-        {
+        if creds.expires_at_ms.is_some_and(|exp| exp <= now_ms()) {
             continue;
         }
 
         let rl_key = format!(
             "{}:{}",
             target.instance_id,
-            fingerprint(creds.refresh_token.as_deref().unwrap_or(&creds.access_token))
+            fingerprint(
+                creds
+                    .refresh_token
+                    .as_deref()
+                    .unwrap_or(&creds.access_token)
+            )
         );
 
         // Check active 429 cooldown first so we serve last-good values instead of hammering Anthropic.
@@ -927,7 +1087,7 @@ async fn fetch_claude_usage(state: &AppState, target: &UsageTarget) -> Value {
             Vec::new(),
             local_lines,
             None,
-            Some("Sign in with `claude auth login` to enable usage.".to_string()),
+            Some(CLAUDE_USAGE_NEEDS_AUTH_DETAIL.to_string()),
             None,
             false,
         )
@@ -987,7 +1147,11 @@ fn agy_oauth_client(kind: GoogleOAuthClientKind) -> (String, String) {
 fn expiry_ms_from_value(val: Option<&Value>) -> Option<i64> {
     let v = val?;
     if let Some(n) = v.as_f64().filter(|n| n.is_finite()) {
-        return Some(if n < 1e12 { (n * 1000.0) as i64 } else { n as i64 });
+        return Some(if n < 1e12 {
+            (n * 1000.0) as i64
+        } else {
+            n as i64
+        });
     }
     if let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
         if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
@@ -1056,7 +1220,15 @@ async fn read_agy_os_keyring(state: &AppState) -> Option<Value> {
     {
         let guard = state.provider_usage.agy_keyring_cache.lock().await;
         if let Some(ref cached) = *guard {
-            if cached.home_dir == home_dir && Instant::now() < cached.expires_at {
+            let token_exp = cached
+                .value
+                .pointer("/token/expiry_date")
+                .or_else(|| cached.value.pointer("/token/expiry"))
+                .or_else(|| cached.value.get("expiry_date"))
+                .or_else(|| cached.value.get("expiry"));
+            let token_expired =
+                expiry_ms_from_value(token_exp).is_some_and(|exp| exp <= now_ms() + 60_000);
+            if cached.home_dir == home_dir && Instant::now() < cached.expires_at && !token_expired {
                 return Some(cached.value.clone());
             }
         }
@@ -1068,7 +1240,14 @@ async fn read_agy_os_keyring(state: &AppState) -> Option<Value> {
             tokio::time::timeout(
                 Duration::from_secs(4),
                 Command::new("security")
-                    .args(["find-generic-password", "-s", "gemini", "-a", "antigravity", "-w"])
+                    .args([
+                        "find-generic-password",
+                        "-s",
+                        "gemini",
+                        "-a",
+                        "antigravity",
+                        "-w",
+                    ])
                     .stdin(Stdio::null())
                     .stderr(Stdio::null())
                     .output(),
@@ -1136,7 +1315,11 @@ finally:
             }
             found
         }
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        #[cfg(target_os = "windows")]
+        {
+            read_windows_generic_credential("gemini:antigravity")
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
         {
             None
         }
@@ -1152,17 +1335,107 @@ finally:
     Some(parsed)
 }
 
+#[cfg(target_os = "windows")]
+fn read_windows_generic_credential(target: &str) -> Option<String> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+
+    #[repr(C)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+
+    #[repr(C)]
+    struct CredentialW {
+        flags: u32,
+        cred_type: u32,
+        target_name: *const u16,
+        comment: *const u16,
+        last_written: FileTime,
+        credential_blob_size: u32,
+        credential_blob: *const u8,
+        persist: u32,
+        attribute_count: u32,
+        attributes: *const std::ffi::c_void,
+        target_alias: *const u16,
+        user_name: *const u16,
+    }
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn CredReadW(
+            target_name: *const u16,
+            cred_type: u32,
+            flags: u32,
+            credential: *mut *mut CredentialW,
+        ) -> i32;
+        fn CredFree(buffer: *mut std::ffi::c_void);
+    }
+
+    const CRED_TYPE_GENERIC: u32 = 1;
+    let wide_target: Vec<u16> = OsStr::new(target)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut ptr: *mut CredentialW = std::ptr::null_mut();
+    // SAFETY: `wide_target` is NUL-terminated UTF-16 and `ptr` is a valid out-pointer.
+    let ok = unsafe { CredReadW(wide_target.as_ptr(), CRED_TYPE_GENERIC, 0, &mut ptr) };
+    if ok == 0 || ptr.is_null() {
+        return None;
+    }
+    let result = unsafe {
+        let cred = &*ptr;
+        if cred.credential_blob.is_null() || cred.credential_blob_size == 0 {
+            None
+        } else {
+            let bytes = std::slice::from_raw_parts(
+                cred.credential_blob,
+                cred.credential_blob_size as usize,
+            );
+            match (!bytes.contains(&0))
+                .then(|| std::str::from_utf8(bytes).ok())
+                .flatten()
+            {
+                Some(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+                _ if bytes.len() % 2 == 0 => {
+                    let u16s: Vec<u16> = bytes
+                        .chunks_exact(2)
+                        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                        .collect();
+                    let s = String::from_utf16_lossy(&u16s);
+                    let trimmed = s.trim_matches('\0').trim();
+                    if trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(trimmed.to_string())
+                    }
+                }
+                _ => None,
+            }
+        }
+    };
+    // SAFETY: `ptr` was allocated by `CredReadW` and is freed exactly once.
+    unsafe { CredFree(ptr as *mut std::ffi::c_void) };
+    result
+}
+
 async fn resolve_gemini_creds(state: &AppState) -> Option<GeminiOAuthCreds> {
+    let default_gemini_home = state.config.home_dir.join(".gemini");
     let gemini_home = std::env::var("GEMINI_CONFIG_DIR")
         .ok()
         .filter(|s| !s.trim().is_empty())
         .map(|s| expand_tilde(s.trim(), &state.config.home_dir))
-        .unwrap_or_else(|| state.config.home_dir.join(".gemini"));
+        .unwrap_or_else(|| default_gemini_home.clone());
 
-    let agy_files = [
+    let mut agy_files = vec![
         gemini_home.join("antigravity-cli/antigravity-oauth-token"),
         gemini_home.join("antigravity-cli/oauth_creds.json"),
     ];
+    if gemini_home != default_gemini_home {
+        agy_files.push(default_gemini_home.join("antigravity-cli/antigravity-oauth-token"));
+        agy_files.push(default_gemini_home.join("antigravity-cli/oauth_creds.json"));
+    }
     for p in &agy_files {
         if let Ok(raw) = tokio::fs::read_to_string(p).await {
             if let Ok(val) = serde_json::from_str::<Value>(&raw) {
@@ -1186,16 +1459,27 @@ async fn resolve_gemini_creds(state: &AppState) -> Option<GeminiOAuthCreds> {
         }
     }
 
-    let gemini_cli_path = gemini_home.join("oauth_creds.json");
-    if let Ok(raw) = tokio::fs::read_to_string(&gemini_cli_path).await {
-        if let Ok(val) = serde_json::from_str::<Value>(&raw) {
-            if let Some(c) = parse_gemini_creds(
-                gemini_cli_path,
-                GoogleOAuthClientKind::GeminiCli,
-                false,
-                val,
-            ) {
-                return Some(c);
+    let mut gemini_cli_paths = vec![gemini_home.join("oauth_creds.json")];
+    if gemini_home != default_gemini_home {
+        gemini_cli_paths.push(default_gemini_home.join("oauth_creds.json"));
+    }
+    gemini_cli_paths.push(
+        state
+            .config
+            .home_dir
+            .join(".config/gemini/oauth_creds.json"),
+    );
+    for gemini_cli_path in gemini_cli_paths {
+        if let Ok(raw) = tokio::fs::read_to_string(&gemini_cli_path).await {
+            if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+                if let Some(c) = parse_gemini_creds(
+                    gemini_cli_path,
+                    GoogleOAuthClientKind::GeminiCli,
+                    false,
+                    val,
+                ) {
+                    return Some(c);
+                }
             }
         }
     }
@@ -1368,7 +1652,11 @@ fn parse_agy_quota_summary(quota: &Value) -> Option<Vec<Value>> {
                 .or_else(|| bucket.get("used_fraction"))
                 .and_then(Value::as_f64)
                 .and_then(|u| {
-                    let pct = if u <= 1.0 { (u * 100.0).round() } else { u.round() };
+                    let pct = if u <= 1.0 {
+                        (u * 100.0).round()
+                    } else {
+                        u.round()
+                    };
                     clamp_percent(Some(pct))
                 }),
         };
@@ -1422,7 +1710,13 @@ fn parse_agy_legacy_quota(quota: &Value) -> Vec<Value> {
                 .get("usedFraction")
                 .or_else(|| bucket.get("used_fraction"))
                 .and_then(Value::as_f64)
-                .and_then(|u| clamp_percent(Some(if u <= 1.0 { (u * 100.0).round() } else { u.round() }))),
+                .and_then(|u| {
+                    clamp_percent(Some(if u <= 1.0 {
+                        (u * 100.0).round()
+                    } else {
+                        u.round()
+                    }))
+                }),
         };
         let resets_at = iso_from_str(bucket.get("resetTime").or_else(|| bucket.get("reset_time")));
         if used.is_none() && resets_at.is_none() {
@@ -1487,21 +1781,28 @@ fn parse_agy_legacy_quota(quota: &Value) -> Vec<Value> {
 
 async fn fetch_antigravity_usage(state: &AppState, target: &UsageTarget) -> Value {
     let source = "antigravity-cloudcode";
+    let home_for_scan = state.config.home_dir.clone();
+    let local_lines =
+        tokio::task::spawn_blocking(move || scan_antigravity_local_usage_lines(&home_for_scan))
+            .await
+            .unwrap_or_default();
     let Some(mut creds) = resolve_gemini_creds(state).await else {
         if std::env::var("GEMINI_API_KEY")
             .ok()
             .is_some_and(|v| !v.trim().is_empty())
         {
+            let mut lines = vec![json!({
+                "label": "Credits",
+                "value": "This Gemini API key has no Cloud Code quota window; remaining limits stay in `agy`.",
+            })];
+            lines.extend(local_lines);
             return build_snapshot(
                 "antigravity",
                 Some(&target.instance_id),
                 "ok",
                 source,
                 Vec::new(),
-                vec![json!({
-                    "label": "Credits",
-                    "value": "This Gemini API key has no Cloud Code quota window; remaining limits stay in `agy`.",
-                })],
+                lines,
                 Some("API key".to_string()),
                 None,
                 None,
@@ -1514,7 +1815,7 @@ async fn fetch_antigravity_usage(state: &AppState, target: &UsageTarget) -> Valu
             "needs-auth",
             source,
             Vec::new(),
-            Vec::new(),
+            local_lines,
             None,
             Some("Sign in with `agy login` to enable usage.".to_string()),
             None,
@@ -1543,7 +1844,23 @@ async fn fetch_antigravity_usage(state: &AppState, target: &UsageTarget) -> Valu
                     false,
                 );
             }
-            _ => {}
+            Err(other_err) => {
+                return build_snapshot(
+                    "antigravity",
+                    Some(&target.instance_id),
+                    "error",
+                    source,
+                    Vec::new(),
+                    Vec::new(),
+                    None,
+                    Some(format!(
+                        "Could not refresh Antigravity OAuth token ({other_err})."
+                    )),
+                    None,
+                    false,
+                );
+            }
+            Ok(None) => {}
         }
     }
 
@@ -1667,7 +1984,7 @@ async fn fetch_antigravity_usage(state: &AppState, target: &UsageTarget) -> Valu
                     "ok",
                     source,
                     summary_limits,
-                    Vec::new(),
+                    local_lines,
                     plan_name,
                     None,
                     None,
@@ -1686,7 +2003,9 @@ async fn fetch_antigravity_usage(state: &AppState, target: &UsageTarget) -> Valu
             Vec::new(),
             Vec::new(),
             None,
-            Some(format!("Antigravity quota request failed ({summary_status}).")),
+            Some(format!(
+                "Antigravity quota request failed ({summary_status})."
+            )),
             None,
             false,
         );
@@ -1730,7 +2049,27 @@ async fn fetch_antigravity_usage(state: &AppState, target: &UsageTarget) -> Valu
             false,
         );
     }
-    let load_json = load_resp.json::<Value>().await.unwrap_or_else(|_| json!({}));
+    if !load_resp.status().is_success() {
+        return build_snapshot(
+            "antigravity",
+            Some(&target.instance_id),
+            "error",
+            source,
+            Vec::new(),
+            Vec::new(),
+            None,
+            Some(format!(
+                "Antigravity Code Assist request failed ({}).",
+                load_resp.status().as_u16()
+            )),
+            None,
+            false,
+        );
+    }
+    let load_json = load_resp
+        .json::<Value>()
+        .await
+        .unwrap_or_else(|_| json!({}));
     let plan_name = parse_agy_plan_name(&load_json);
     let project_id = load_json
         .get("cloudaicompanionProject")
@@ -1757,7 +2096,7 @@ async fn fetch_antigravity_usage(state: &AppState, target: &UsageTarget) -> Valu
                 "ok",
                 source,
                 parse_agy_legacy_quota(&qjson),
-                Vec::new(),
+                local_lines,
                 plan_name,
                 None,
                 None,
@@ -1784,7 +2123,10 @@ async fn fetch_antigravity_usage(state: &AppState, target: &UsageTarget) -> Valu
             Vec::new(),
             Vec::new(),
             plan_name,
-            Some(format!("Antigravity quota request failed ({}).", r.status().as_u16())),
+            Some(format!(
+                "Antigravity quota request failed ({}).",
+                r.status().as_u16()
+            )),
             None,
             false,
         ),
@@ -1825,7 +2167,9 @@ fn decode_jwt_exp_ms(token: &str) -> Option<i64> {
         .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(payload_b64))
         .ok()?;
     let val: Value = serde_json::from_slice(&decoded).ok()?;
-    val.get("exp").and_then(Value::as_f64).map(|s| (s * 1000.0) as i64)
+    val.get("exp")
+        .and_then(Value::as_f64)
+        .map(|s| (s * 1000.0) as i64)
 }
 
 async fn resolve_codex_auth(home_dir: &Path, custom_home: Option<&str>) -> Option<CodexAuth> {
@@ -1921,11 +2265,47 @@ async fn refresh_codex_file_token(
     record: &Value,
     refresh_token: &str,
 ) -> Option<(String, Option<String>, Option<String>)> {
+    // Re-read auth.json right before rotating refresh token in case Codex CLI already refreshed it.
+    let (latest_record, latest_refresh) = match tokio::fs::read_to_string(path).await {
+        Ok(raw) => match serde_json::from_str::<Value>(&raw) {
+            Ok(disk_val) => {
+                if let Some(disk_access) = disk_val
+                    .pointer("/tokens/access_token")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if decode_jwt_exp_ms(disk_access)
+                        .is_some_and(|exp| exp > now_ms() + 5 * 60 * 1000)
+                    {
+                        let disk_rt = disk_val
+                            .pointer("/tokens/refresh_token")
+                            .and_then(Value::as_str)
+                            .map(ToString::to_string);
+                        let disk_aid = disk_val
+                            .pointer("/tokens/account_id")
+                            .and_then(Value::as_str)
+                            .map(ToString::to_string);
+                        return Some((disk_access.to_string(), disk_rt, disk_aid));
+                    }
+                }
+                let rt = disk_val
+                    .pointer("/tokens/refresh_token")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| refresh_token.to_string());
+                (disk_val, rt)
+            }
+            Err(_) => (record.clone(), refresh_token.to_string()),
+        },
+        Err(_) => (record.clone(), refresh_token.to_string()),
+    };
+
     let resp = client
         .post(CODEX_REFRESH_URL)
         .json(&json!({
             "grant_type": "refresh_token",
-            "refresh_token": refresh_token,
+            "refresh_token": latest_refresh,
             "client_id": CODEX_OAUTH_CLIENT_ID,
         }))
         .send()
@@ -1945,8 +2325,8 @@ async fn refresh_codex_file_token(
         .get("refresh_token")
         .and_then(Value::as_str)
         .map(ToString::to_string)
-        .or_else(|| Some(refresh_token.to_string()));
-    let mut updated = record.clone();
+        .or_else(|| Some(latest_refresh.clone()));
+    let mut updated = latest_record;
     if let Some(tokens) = updated.get_mut("tokens").and_then(Value::as_object_mut) {
         tokens.insert("access_token".into(), Value::String(new_access.clone()));
         if let Some(ref rt) = new_refresh {
@@ -1960,9 +2340,19 @@ async fn refresh_codex_file_token(
         obj.insert("last_refresh".into(), Value::String(now_iso()));
     }
     if let Ok(serialized) = serde_json::to_string_pretty(&updated) {
-        let tmp = path.with_extension("json.tmp");
+        let tmp = path.with_extension(format!("json.{}.tmp", uuid::Uuid::new_v4()));
         if tokio::fs::write(&tmp, &serialized).await.is_ok() {
-            let _ = tokio::fs::rename(&tmp, path).await;
+            let mut renamed = false;
+            for attempt in 0..4u64 {
+                if tokio::fs::rename(&tmp, path).await.is_ok() {
+                    renamed = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25 * (attempt + 1))).await;
+            }
+            if !renamed {
+                let _ = tokio::fs::remove_file(&tmp).await;
+            }
         }
     }
     let account_id = updated
@@ -1970,6 +2360,59 @@ async fn refresh_codex_file_token(
         .and_then(Value::as_str)
         .map(ToString::to_string);
     Some((new_access, new_refresh, account_id))
+}
+
+fn parse_codex_reset_credits(val: &Value) -> Option<Value> {
+    let raw = val
+        .get("rateLimitResetCredits")
+        .or_else(|| val.get("rate_limit_reset_credits"))?;
+    let rec = raw.as_object()?;
+    let count = rec
+        .get("availableCount")
+        .or_else(|| rec.get("available_count"))
+        .and_then(Value::as_f64)
+        .filter(|n| n.is_finite())
+        .map(|n| n.max(0.0) as u64)?;
+    let mut out = json!({ "availableCount": count });
+    if let Some(aid) = val.get("accountId").and_then(Value::as_str) {
+        out["accountId"] = Value::String(aid.to_string());
+    }
+    if let Some(arr) = rec.get("credits").and_then(Value::as_array) {
+        let credits: Vec<Value> = arr
+            .iter()
+            .filter_map(|entry| {
+                let obj = entry.as_object()?;
+                let id = obj.get("id").and_then(Value::as_str)?;
+                let status = obj
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .filter(|s| matches!(*s, "available" | "redeeming" | "redeemed"))
+                    .unwrap_or("unknown");
+                let mut item = json!({ "id": id, "status": status });
+                for (k_camel, k_snake) in [("grantedAt", "granted_at"), ("expiresAt", "expires_at")]
+                {
+                    if let Some(v) = obj.get(k_camel).or_else(|| obj.get(k_snake)) {
+                        if let Some(ms) = expiry_ms_from_value(Some(v)) {
+                            if let Some(dt) = Utc.timestamp_millis_opt(ms).single() {
+                                item[k_camel] = Value::String(
+                                    dt.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                                );
+                            }
+                        }
+                    }
+                }
+                if let Some(t) = obj.get("title").and_then(Value::as_str) {
+                    item["title"] = Value::String(t.to_string());
+                }
+                if let Some(d) = obj.get("description").and_then(Value::as_str) {
+                    item["description"] = Value::String(d.to_string());
+                }
+                Some(item)
+            })
+            .collect();
+        out["credits"] = Value::Array(credits);
+    }
+    Some(out)
 }
 
 async fn fetch_codex_usage(state: &AppState, target: &UsageTarget) -> Value {
@@ -2009,7 +2452,10 @@ async fn fetch_codex_usage(state: &AppState, target: &UsageTarget) -> Value {
                 Vec::new(),
                 local_lines,
                 None,
-                Some("Codex API-key auth has no usage endpoint. Sign in with ChatGPT to see usage.".to_string()),
+                Some(
+                    "Codex API-key auth has no usage endpoint. Sign in with ChatGPT to see usage."
+                        .to_string(),
+                ),
                 None,
                 false,
             );
@@ -2024,8 +2470,8 @@ async fn fetch_codex_usage(state: &AppState, target: &UsageTarget) -> Value {
     };
 
     let client = usage_client();
-    let needs_refresh = decode_jwt_exp_ms(&access_token)
-        .is_some_and(|exp| exp <= now_ms() + 5 * 60 * 1000);
+    let needs_refresh =
+        decode_jwt_exp_ms(&access_token).is_some_and(|exp| exp <= now_ms() + 5 * 60 * 1000);
     if needs_refresh {
         if let (Some(ref p), Some(ref rt)) = (&file_path, &refresh_token) {
             if let Some((na, _, aid)) = refresh_codex_file_token(&client, p, &record, rt).await {
@@ -2131,43 +2577,45 @@ async fn fetch_codex_usage(state: &AppState, target: &UsageTarget) -> Value {
     let mut limits = Vec::new();
     let mut usage_lines = Vec::new();
 
-    let mut push_window = |label: &str, win: Option<&Value>, hdr_pct: Option<f64>, fallback_mins: i64| {
-        let used = clamp_percent(
-            hdr_pct.or_else(|| win.and_then(|w| w.get("used_percent")).and_then(Value::as_f64)),
-        );
-        let resets_at = win
-            .and_then(|w| w.get("reset_at"))
-            .and_then(Value::as_f64)
-            .and_then(iso_from_unix_seconds)
-            .or_else(|| {
-                win.and_then(|w| w.get("reset_after_seconds"))
+    let mut push_window =
+        |label: &str, win: Option<&Value>, hdr_pct: Option<f64>, fallback_mins: i64| {
+            let used = clamp_percent(hdr_pct.or_else(|| {
+                win.and_then(|w| w.get("used_percent"))
                     .and_then(Value::as_f64)
-                    .filter(|&s| s.is_finite() && s > 0.0)
-                    .map(|s| {
-                        (Utc::now() + chrono::Duration::seconds(s as i64))
-                            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
-                    })
+            }));
+            let resets_at = win
+                .and_then(|w| w.get("reset_at"))
+                .and_then(Value::as_f64)
+                .and_then(iso_from_unix_seconds)
+                .or_else(|| {
+                    win.and_then(|w| w.get("reset_after_seconds"))
+                        .and_then(Value::as_f64)
+                        .filter(|&s| s.is_finite() && s > 0.0)
+                        .map(|s| {
+                            (Utc::now() + chrono::Duration::seconds(s as i64))
+                                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+                        })
+                });
+            let mins = win
+                .and_then(|w| w.get("limit_window_seconds"))
+                .and_then(Value::as_f64)
+                .map(|s| (s / 60.0).round() as i64)
+                .unwrap_or(fallback_mins);
+            if used.is_none() && resets_at.is_none() {
+                return;
+            }
+            let mut row = json!({
+                "window": label,
+                "windowDurationMins": mins.max(0),
             });
-        let mins = win
-            .and_then(|w| w.get("limit_window_seconds"))
-            .and_then(Value::as_f64)
-            .map(|s| (s / 60.0).round() as i64)
-            .unwrap_or(fallback_mins);
-        if used.is_none() && resets_at.is_none() {
-            return;
-        }
-        let mut row = json!({
-            "window": label,
-            "windowDurationMins": mins.max(0),
-        });
-        if let Some(u) = used {
-            row["usedPercent"] = json!(u);
-        }
-        if let Some(r) = resets_at {
-            row["resetsAt"] = Value::String(r);
-        }
-        limits.push(row);
-    };
+            if let Some(u) = used {
+                row["usedPercent"] = json!(u);
+            }
+            if let Some(r) = resets_at {
+                row["resetsAt"] = Value::String(r);
+            }
+            limits.push(row);
+        };
 
     push_window(
         "5h",
@@ -2183,8 +2631,11 @@ async fn fetch_codex_usage(state: &AppState, target: &UsageTarget) -> Value {
     );
 
     let balance = hdr_credits.or_else(|| body.pointer("/credits/balance").and_then(Value::as_f64));
-    let has_credits = body.pointer("/credits/has_credits").and_then(Value::as_bool);
-    if let Some(bal) = balance.filter(|&b| b.is_finite() && (has_credits != Some(false) || b > 0.0)) {
+    let has_credits = body
+        .pointer("/credits/has_credits")
+        .and_then(Value::as_bool);
+    if let Some(bal) = balance.filter(|&b| b.is_finite() && (has_credits != Some(false) || b > 0.0))
+    {
         usage_lines.push(json!({
             "label": "Credits",
             "value": format!("{bal:.2} remaining (≈ {})", format_usd(bal * 0.04)),
@@ -2197,6 +2648,34 @@ async fn fetch_codex_usage(state: &AppState, target: &UsageTarget) -> Value {
         .and_then(Value::as_str)
         .map(title_case);
 
+    // Optional Codex resetCredits probe via `codex app-server` `account/rateLimits/read`.
+    let settings = load_settings(state);
+    let disable_reset_credits = settings
+        .pointer("/providers/codex/disableResetCredits")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let reset_credits = if !disable_reset_credits {
+        let bin_name = settings
+            .pointer("/providers/codex/binaryPath")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("codex");
+        if let Some(bin_path) = saint_providers::generic_cli::resolve_binary_path(bin_name) {
+            let home_override = target
+                .home_path
+                .as_deref()
+                .map(|h| expand_tilde(h, &state.config.home_dir));
+            crate::provider_runtime::query_codex_rate_limits(&bin_path, home_override.as_deref())
+                .await
+                .and_then(|v| parse_codex_reset_credits(&v))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     build_snapshot(
         "codex",
         Some(&target.instance_id),
@@ -2206,7 +2685,7 @@ async fn fetch_codex_usage(state: &AppState, target: &UsageTarget) -> Value {
         usage_lines,
         plan_name,
         None,
-        None,
+        reset_credits,
         false,
     )
 }
@@ -2225,12 +2704,11 @@ pub async fn consume_codex_reset_credit(
         .filter(|s| !s.is_empty())
         .unwrap_or("codex");
     let Some(executable) = saint_providers::generic_cli::resolve_binary_path(bin_name) else {
-        return Err(RpcError::new(
-            "Codex CLI is not installed on this host.",
-        ));
+        return Err(RpcError::new("Codex CLI is not installed on this host."));
     };
 
-    let mut child = Command::new(&executable)
+    let mut cmd = crate::provider_runtime::build_spawn_command(&executable);
+    let mut child = cmd
         .arg("app-server")
         .current_dir(&state.config.home_dir)
         .stdin(Stdio::piped())
@@ -2263,7 +2741,10 @@ pub async fn consume_codex_reset_credit(
             .write_all(line.as_bytes())
             .await
             .map_err(|e| RpcError::new(e.to_string()))?;
-        stdin.flush().await.map_err(|e| RpcError::new(e.to_string()))?;
+        stdin
+            .flush()
+            .await
+            .map_err(|e| RpcError::new(e.to_string()))?;
 
         while let Ok(Some(raw)) = reader.next_line().await {
             let Ok(msg) = serde_json::from_str::<Value>(&raw) else {
@@ -2331,7 +2812,851 @@ pub async fn consume_codex_reset_credit(
     .map_err(|_| RpcError::new("Codex reset-credit request timed out. Retry the same attempt."))?;
 
     let _ = child.kill().await;
+    if result.is_ok() {
+        state.provider_usage.invalidate_provider("codex").await;
+    }
     result
+}
+
+// ---------------------------------------------------------------------------
+// 4. Cursor, Grok, Droid, OpenCode, Devin & Pi Live Usage Fetchers
+// ---------------------------------------------------------------------------
+
+fn env_or_override(target: &UsageTarget, key: &str) -> Option<String> {
+    target
+        .env_overrides
+        .get(key)
+        .cloned()
+        .or_else(|| std::env::var(key).ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+async fn fetch_cursor_usage(state: &AppState, target: &UsageTarget) -> Value {
+    let source = "cursor-dashboard";
+    let home = state.config.home_dir.clone();
+    let vscdb_result = tokio::task::spawn_blocking(move || {
+        let mut paths = Vec::new();
+        #[cfg(target_os = "macos")]
+        {
+            paths.push(home.join("Library/Application Support/Cursor/User/globalStorage/state.vscdb"));
+        }
+        #[cfg(target_os = "windows")]
+        {
+            if let Ok(appdata) = std::env::var("APPDATA") {
+                paths.push(PathBuf::from(appdata).join("Cursor/User/globalStorage/state.vscdb"));
+            }
+            paths.push(home.join("AppData/Roaming/Cursor/User/globalStorage/state.vscdb"));
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+                paths.push(PathBuf::from(xdg).join("Cursor/User/globalStorage/state.vscdb"));
+            }
+            paths.push(home.join(".config/Cursor/User/globalStorage/state.vscdb"));
+        }
+        for path in paths {
+            if !path.is_file() {
+                continue;
+            }
+            if let Ok(store) = saint_sqlite::SqliteStore::open_read_only(&path) {
+                let token: Option<String> = store
+                    .connection()
+                    .query_row(
+                        "SELECT value FROM ItemTable WHERE key = 'cursorAuth/accessToken' LIMIT 1",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .ok();
+                let plan: Option<String> = store
+                    .connection()
+                    .query_row(
+                        "SELECT value FROM ItemTable WHERE key = 'cursorAuth/stripeMembershipType' LIMIT 1",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .ok();
+                if let Some(tok) = token.filter(|s| !s.trim().is_empty()) {
+                    return Some((tok.trim().to_string(), plan));
+                }
+            }
+        }
+        None
+    })
+    .await
+    .ok()
+    .flatten();
+
+    let (access_token, plan_hint) = match vscdb_result {
+        Some(pair) => pair,
+        None => {
+            if let Some(tok) = env_or_override(target, "CURSOR_API_KEY") {
+                (tok, None)
+            } else {
+                return build_snapshot(
+                    "cursor",
+                    Some(&target.instance_id),
+                    "needs-auth",
+                    source,
+                    Vec::new(),
+                    Vec::new(),
+                    None,
+                    Some("Sign in to Cursor to enable usage tracking.".to_string()),
+                    None,
+                    false,
+                );
+            }
+        }
+    };
+
+    let client = usage_client();
+    let resp = client
+        .post("https://api2.cursor.sh/aiserver.v1.DashboardService/GetCurrentPeriodUsage")
+        .header("Authorization", format!("Bearer {access_token}"))
+        .header("Content-Type", "application/json")
+        .json(&json!({}))
+        .send()
+        .await;
+    match resp {
+        Ok(r) if matches!(r.status().as_u16(), 401 | 403) => build_snapshot(
+            "cursor",
+            Some(&target.instance_id),
+            "needs-auth",
+            source,
+            Vec::new(),
+            Vec::new(),
+            plan_hint.map(|p| title_case(&p)),
+            Some("Cursor session expired. Sign in again to enable usage.".to_string()),
+            None,
+            false,
+        ),
+        Ok(r) if r.status().is_success() => {
+            let body = r.json::<Value>().await.unwrap_or_else(|_| json!({}));
+            let mut limits = Vec::new();
+            let mut usage_lines = Vec::new();
+            let resets_at = body
+                .get("billingCycleEnd")
+                .and_then(Value::as_f64)
+                .and_then(|ms| Utc.timestamp_millis_opt(ms as i64).single())
+                .map(|dt| dt.to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
+            if let Some(pct) = clamp_percent(
+                body.pointer("/planUsage/totalPercentUsed")
+                    .or_else(|| body.pointer("/planUsage/autoPercentUsed"))
+                    .and_then(Value::as_f64),
+            ) {
+                let mut row = json!({
+                    "window": "Monthly",
+                    "windowDurationMins": 43_200,
+                    "usedPercent": pct,
+                });
+                if let Some(ref ra) = resets_at {
+                    row["resetsAt"] = Value::String(ra.clone());
+                }
+                limits.push(row);
+            }
+            if let Some(spend) = body
+                .pointer("/spendLimitUsage/individualUsed")
+                .and_then(Value::as_f64)
+            {
+                if spend > 0.0 {
+                    usage_lines.push(json!({
+                        "label": "On-demand spend",
+                        "value": format_usd(spend / 100.0),
+                    }));
+                }
+            }
+            build_snapshot(
+                "cursor",
+                Some(&target.instance_id),
+                "ok",
+                source,
+                limits,
+                usage_lines,
+                plan_hint.map(|p| title_case(&p)),
+                None,
+                None,
+                false,
+            )
+        }
+        Ok(r) => build_snapshot(
+            "cursor",
+            Some(&target.instance_id),
+            "error",
+            source,
+            Vec::new(),
+            Vec::new(),
+            plan_hint.map(|p| title_case(&p)),
+            Some(format!(
+                "Cursor usage request failed ({}).",
+                r.status().as_u16()
+            )),
+            None,
+            false,
+        ),
+        Err(_) => build_snapshot(
+            "cursor",
+            Some(&target.instance_id),
+            "error",
+            source,
+            Vec::new(),
+            Vec::new(),
+            plan_hint.map(|p| title_case(&p)),
+            Some("Could not reach Cursor usage endpoint.".to_string()),
+            None,
+            false,
+        ),
+    }
+}
+
+async fn fetch_grok_usage(state: &AppState, target: &UsageTarget) -> Value {
+    let source = "grok-xai";
+    let auth_path = target
+        .home_path
+        .as_deref()
+        .map(|h| expand_tilde(h, &state.config.home_dir).join("auth.json"))
+        .unwrap_or_else(|| state.config.home_dir.join(".grok/auth.json"));
+    let client = usage_client();
+
+    if let Ok(raw) = tokio::fs::read_to_string(&auth_path).await {
+        if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+            if let Some(token) = val
+                .get("access_token")
+                .or_else(|| val.pointer("/tokens/access_token"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                match client
+                    .get("https://cli-chat-proxy.grok.com/v1/billing?format=credits")
+                    .header("Authorization", format!("Bearer {token}"))
+                    .header("Accept", "application/json")
+                    .send()
+                    .await
+                {
+                    Ok(r) if r.status().is_success() => {
+                        let body = r.json::<Value>().await.unwrap_or_else(|_| json!({}));
+                        let mut lines = Vec::new();
+                        if let Some(rem) = body
+                            .get("remainingCredits")
+                            .or_else(|| body.get("balance"))
+                            .and_then(Value::as_f64)
+                        {
+                            lines.push(json!({ "label": "Credits", "value": format!("{rem:.2} remaining") }));
+                        }
+                        return build_snapshot(
+                            "grok",
+                            Some(&target.instance_id),
+                            "ok",
+                            source,
+                            Vec::new(),
+                            lines,
+                            body.get("plan").and_then(Value::as_str).map(title_case),
+                            None,
+                            None,
+                            false,
+                        );
+                    }
+                    Ok(r) if matches!(r.status().as_u16(), 401 | 403) => {
+                        return build_snapshot(
+                            "grok",
+                            Some(&target.instance_id),
+                            "needs-auth",
+                            source,
+                            Vec::new(),
+                            Vec::new(),
+                            None,
+                            Some("Sign in with `grok auth login` to see usage.".to_string()),
+                            None,
+                            false,
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    if let Some(api_key) = env_or_override(target, "XAI_API_KEY") {
+        let resp = client
+            .get("https://api.x.ai/v1/api-key")
+            .header("Authorization", format!("Bearer {api_key}"))
+            .send()
+            .await;
+        return match resp {
+            Ok(r) if r.status().is_success() => build_snapshot(
+                "grok",
+                Some(&target.instance_id),
+                "ok",
+                source,
+                Vec::new(),
+                vec![json!({ "label": "Auth", "value": "xAI API key connected" })],
+                Some("API key".to_string()),
+                None,
+                None,
+                false,
+            ),
+            Ok(r) if matches!(r.status().as_u16(), 401 | 403) => build_snapshot(
+                "grok",
+                Some(&target.instance_id),
+                "needs-auth",
+                source,
+                Vec::new(),
+                Vec::new(),
+                None,
+                Some("Invalid XAI_API_KEY.".to_string()),
+                None,
+                false,
+            ),
+            _ => build_snapshot(
+                "grok",
+                Some(&target.instance_id),
+                "error",
+                source,
+                Vec::new(),
+                Vec::new(),
+                None,
+                Some("Could not reach xAI API.".to_string()),
+                None,
+                false,
+            ),
+        };
+    }
+
+    build_snapshot(
+        "grok",
+        Some(&target.instance_id),
+        "needs-auth",
+        source,
+        Vec::new(),
+        Vec::new(),
+        None,
+        Some("Sign in with `grok` or set XAI_API_KEY to enable usage.".to_string()),
+        None,
+        false,
+    )
+}
+
+async fn fetch_droid_usage(state: &AppState, target: &UsageTarget) -> Value {
+    let source = "factory-billing-limits";
+    let token = env_or_override(target, "FACTORY_API_KEY").or_else(|| {
+        let path = target
+            .home_path
+            .as_deref()
+            .map(|h| expand_tilde(h, &state.config.home_dir).join("auth.json"))
+            .unwrap_or_else(|| state.config.home_dir.join(".factory/auth.json"));
+        let raw = std::fs::read_to_string(path).ok()?;
+        let val: Value = serde_json::from_str(&raw).ok()?;
+        val.get("access_token")
+            .or_else(|| val.get("accessToken"))
+            .or_else(|| val.get("apiKey"))
+            .and_then(Value::as_str)
+            .map(ToString::to_string)
+    });
+    let Some(tok) = token else {
+        return build_snapshot(
+            "droid",
+            Some(&target.instance_id),
+            "needs-auth",
+            source,
+            Vec::new(),
+            Vec::new(),
+            None,
+            Some("Sign in with `droid` or set FACTORY_API_KEY to enable usage.".to_string()),
+            None,
+            false,
+        );
+    };
+
+    let client = usage_client();
+    let resp = client
+        .get("https://api.factory.ai/api/organization/usage")
+        .header("Authorization", format!("Bearer {tok}"))
+        .header("Accept", "application/json")
+        .send()
+        .await;
+    match resp {
+        Ok(r) if matches!(r.status().as_u16(), 401 | 403) => build_snapshot(
+            "droid",
+            Some(&target.instance_id),
+            "needs-auth",
+            source,
+            Vec::new(),
+            Vec::new(),
+            None,
+            Some("Factory credentials expired or invalid.".to_string()),
+            None,
+            false,
+        ),
+        Ok(r) if r.status().is_success() => {
+            let body = r.json::<Value>().await.unwrap_or_else(|_| json!({}));
+            let mut limits = Vec::new();
+            if let Some(pct) = clamp_percent(
+                body.pointer("/standard/usedPercent")
+                    .or_else(|| body.get("usedPercent"))
+                    .and_then(Value::as_f64),
+            ) {
+                limits.push(json!({ "window": "Monthly", "windowDurationMins": 43_200, "usedPercent": pct }));
+            }
+            build_snapshot(
+                "droid",
+                Some(&target.instance_id),
+                "ok",
+                source,
+                limits,
+                Vec::new(),
+                body.get("plan").and_then(Value::as_str).map(title_case),
+                None,
+                None,
+                false,
+            )
+        }
+        Ok(r) => build_snapshot(
+            "droid",
+            Some(&target.instance_id),
+            "error",
+            source,
+            Vec::new(),
+            Vec::new(),
+            None,
+            Some(format!(
+                "Factory usage request failed ({}).",
+                r.status().as_u16()
+            )),
+            None,
+            false,
+        ),
+        Err(_) => build_snapshot(
+            "droid",
+            Some(&target.instance_id),
+            "error",
+            source,
+            Vec::new(),
+            Vec::new(),
+            None,
+            Some("Could not reach Factory usage endpoint.".to_string()),
+            None,
+            false,
+        ),
+    }
+}
+
+async fn fetch_opencode_usage(state: &AppState, target: &UsageTarget) -> Value {
+    let source = "opencode-go-usage";
+    let mut paths = Vec::new();
+    if let Some(ref hp) = target.home_path {
+        paths.push(expand_tilde(hp, &state.config.home_dir).join("auth.json"));
+    }
+    if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
+        if !xdg.trim().is_empty() {
+            paths.push(PathBuf::from(xdg.trim()).join("opencode/auth.json"));
+        }
+    }
+    paths.push(
+        state
+            .config
+            .home_dir
+            .join(".local/share/opencode/auth.json"),
+    );
+    #[cfg(windows)]
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        paths.push(PathBuf::from(appdata).join("opencode/auth.json"));
+    }
+
+    let mut api_key: Option<String> = None;
+    for path in paths {
+        if let Ok(raw) = tokio::fs::read_to_string(&path).await {
+            if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+                for key_name in ["opencode-go", "opencode"] {
+                    if let Some(k) = val
+                        .pointer(&format!("/{key_name}/key"))
+                        .or_else(|| val.pointer(&format!("/{key_name}/access")))
+                        .or_else(|| val.pointer(&format!("/{key_name}/apiKey")))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        api_key = Some(k.to_string());
+                        break;
+                    }
+                }
+                if api_key.is_some() {
+                    break;
+                }
+            }
+        }
+    }
+    let Some(key) = api_key else {
+        return build_snapshot(
+            "opencode",
+            Some(&target.instance_id),
+            "needs-auth",
+            source,
+            Vec::new(),
+            Vec::new(),
+            None,
+            Some("Sign in with `opencode auth login` (OpenCode Go) to see usage.".to_string()),
+            None,
+            false,
+        );
+    };
+
+    let client = usage_client();
+    let resp = client
+        .get("https://opencode.ai/zen/go/v1/usage")
+        .header("Authorization", format!("Bearer {key}"))
+        .header("Accept", "application/json")
+        .send()
+        .await;
+    match resp {
+        Ok(r) if matches!(r.status().as_u16(), 401 | 403) => build_snapshot(
+            "opencode",
+            Some(&target.instance_id),
+            "needs-auth",
+            source,
+            Vec::new(),
+            Vec::new(),
+            None,
+            Some("OpenCode Go credentials expired or invalid.".to_string()),
+            None,
+            false,
+        ),
+        Ok(r) if r.status().is_success() => {
+            let body = r.json::<Value>().await.unwrap_or_else(|_| json!({}));
+            let mut limits = Vec::new();
+            for (field, label, mins) in [
+                ("rolling", "5h", 300_i64),
+                ("weekly", "Weekly", 10_080_i64),
+                ("monthly", "Monthly", 43_200_i64),
+            ] {
+                if let Some(w) = body.get(field).and_then(Value::as_object) {
+                    let used = clamp_percent(
+                        w.get("usedPercent")
+                            .or_else(|| w.get("utilization"))
+                            .and_then(Value::as_f64),
+                    );
+                    let resets_at = iso_from_str(w.get("resetsAt").or_else(|| w.get("resetAt")));
+                    if used.is_some() || resets_at.is_some() {
+                        let mut row = json!({ "window": label, "windowDurationMins": mins });
+                        if let Some(u) = used {
+                            row["usedPercent"] = json!(u);
+                        }
+                        if let Some(ra) = resets_at {
+                            row["resetsAt"] = Value::String(ra);
+                        }
+                        limits.push(row);
+                    }
+                }
+            }
+            build_snapshot(
+                "opencode",
+                Some(&target.instance_id),
+                "ok",
+                source,
+                limits,
+                Vec::new(),
+                Some("Go".to_string()),
+                None,
+                None,
+                false,
+            )
+        }
+        Ok(r) => build_snapshot(
+            "opencode",
+            Some(&target.instance_id),
+            "error",
+            source,
+            Vec::new(),
+            Vec::new(),
+            None,
+            Some(format!(
+                "OpenCode usage request failed ({}).",
+                r.status().as_u16()
+            )),
+            None,
+            false,
+        ),
+        Err(_) => build_snapshot(
+            "opencode",
+            Some(&target.instance_id),
+            "error",
+            source,
+            Vec::new(),
+            Vec::new(),
+            None,
+            Some("Could not reach OpenCode usage endpoint.".to_string()),
+            None,
+            false,
+        ),
+    }
+}
+
+async fn fetch_devin_usage(state: &AppState, target: &UsageTarget) -> Value {
+    let source = "devin-get-user-status";
+    let api_key = env_or_override(target, "DEVIN_API_KEY")
+        .or_else(|| env_or_override(target, "WINDSURF_API_KEY"))
+        .or_else(|| {
+            for rel in [".devin/auth.json", ".codeium/windsurf/auth.json"] {
+                let p = state.config.home_dir.join(rel);
+                if let Ok(raw) = std::fs::read_to_string(&p) {
+                    if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                        if let Some(k) = v
+                            .get("apiKey")
+                            .or_else(|| v.get("api_key"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            return Some(k.to_string());
+                        }
+                    }
+                }
+            }
+            None
+        });
+    let Some(key) = api_key else {
+        return build_snapshot(
+            "devin",
+            Some(&target.instance_id),
+            "needs-auth",
+            source,
+            Vec::new(),
+            Vec::new(),
+            None,
+            Some(
+                "Sign in with `devin auth login` or set DEVIN_API_KEY to enable usage.".to_string(),
+            ),
+            None,
+            false,
+        );
+    };
+    let origin = env_or_override(target, "DEVIN_API_SERVER_URL")
+        .unwrap_or_else(|| "https://server.codeium.com".to_string());
+    let url = format!(
+        "{}/exa.seat_management_pb.SeatManagementService/GetUserStatus",
+        origin.trim_end_matches('/')
+    );
+    let client = usage_client();
+    let resp = client
+        .post(url)
+        .header("Content-Type", "application/json")
+        .json(&json!({ "metadata": { "api_key": key } }))
+        .send()
+        .await;
+    match resp {
+        Ok(r) if matches!(r.status().as_u16(), 401 | 403) => build_snapshot(
+            "devin",
+            Some(&target.instance_id),
+            "needs-auth",
+            source,
+            Vec::new(),
+            Vec::new(),
+            None,
+            Some("Devin credentials expired or invalid.".to_string()),
+            None,
+            false,
+        ),
+        Ok(r) if r.status().is_success() => {
+            let body = r.json::<Value>().await.unwrap_or_else(|_| json!({}));
+            let plan = body
+                .pointer("/userStatus/planStatus/planInfo/planName")
+                .and_then(Value::as_str)
+                .map(title_case);
+            let mut limits = Vec::new();
+            let used_c = body
+                .pointer("/userStatus/planStatus/usedPromptCredits")
+                .and_then(Value::as_f64);
+            let avail_c = body
+                .pointer("/userStatus/planStatus/planInfo/monthlyPromptCredits")
+                .and_then(Value::as_f64);
+            if let (Some(u), Some(a)) = (used_c, avail_c) {
+                if a > 0.0 {
+                    if let Some(pct) = clamp_percent(Some((u / a) * 100.0)) {
+                        limits.push(json!({ "window": "Monthly", "windowDurationMins": 43_200, "usedPercent": pct }));
+                    }
+                }
+            }
+            build_snapshot(
+                "devin",
+                Some(&target.instance_id),
+                "ok",
+                source,
+                limits,
+                Vec::new(),
+                plan,
+                None,
+                None,
+                false,
+            )
+        }
+        Ok(r) => build_snapshot(
+            "devin",
+            Some(&target.instance_id),
+            "error",
+            source,
+            Vec::new(),
+            Vec::new(),
+            None,
+            Some(format!(
+                "Devin usage request failed ({}).",
+                r.status().as_u16()
+            )),
+            None,
+            false,
+        ),
+        Err(_) => build_snapshot(
+            "devin",
+            Some(&target.instance_id),
+            "error",
+            source,
+            Vec::new(),
+            Vec::new(),
+            None,
+            Some("Could not reach Devin usage endpoint.".to_string()),
+            None,
+            false,
+        ),
+    }
+}
+
+async fn fetch_pi_usage(state: &AppState, target: &UsageTarget) -> Value {
+    let source = "pi-local-credentials";
+    let auth_path = target
+        .home_path
+        .as_deref()
+        .map(|h| expand_tilde(h, &state.config.home_dir).join("auth.json"))
+        .unwrap_or_else(|| state.config.home_dir.join(".pi/agent/auth.json"));
+    let has_file = tokio::fs::read_to_string(&auth_path)
+        .await
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .is_some_and(|v| v.as_object().is_some_and(|m| !m.is_empty()));
+    let has_env = ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY"]
+        .iter()
+        .any(|k| env_or_override(target, k).is_some());
+    if has_file || has_env {
+        build_snapshot(
+            "pi",
+            Some(&target.instance_id),
+            "ok",
+            source,
+            Vec::new(),
+            vec![json!({ "label": "Auth", "value": "Local provider credentials configured" })],
+            Some("BYOK".to_string()),
+            None,
+            None,
+            false,
+        )
+    } else {
+        build_snapshot(
+            "pi",
+            Some(&target.instance_id),
+            "needs-auth",
+            source,
+            Vec::new(),
+            Vec::new(),
+            None,
+            Some("Configure provider API keys for Pi to enable usage.".to_string()),
+            None,
+            false,
+        )
+    }
+}
+
+fn scan_antigravity_local_usage_lines(home_dir: &Path) -> Vec<Value> {
+    let candidates = [
+        home_dir.join(".gemini/antigravity-cli/brain"),
+        home_dir.join(".gemini/antigravity/brain"),
+    ];
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let cutoff_30d = now_secs.saturating_sub(30 * 86_400);
+    let cutoff_7d = now_secs.saturating_sub(7 * 86_400);
+    let cutoff_24h = now_secs.saturating_sub(86_400);
+
+    let mut total_24h: u64 = 0;
+    let mut total_7d: u64 = 0;
+    let mut total_30d: u64 = 0;
+
+    for brain_dir in candidates {
+        if !brain_dir.is_dir() {
+            continue;
+        }
+        for entry in walkdir::WalkDir::new(&brain_dir)
+            .max_depth(4)
+            .into_iter()
+            .flatten()
+        {
+            let path = entry.path();
+            if path.file_name().and_then(|n| n.to_str()) != Some("transcript.jsonl") {
+                continue;
+            }
+            let mtime = entry
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            if mtime < cutoff_30d {
+                continue;
+            }
+            let Ok(raw) = std::fs::read_to_string(path) else {
+                continue;
+            };
+            for line in raw.lines() {
+                if !line.contains("token") && !line.contains("usage") {
+                    continue;
+                }
+                let Ok(val) = serde_json::from_str::<Value>(line) else {
+                    continue;
+                };
+                let usage = val
+                    .pointer("/usageMetadata")
+                    .or_else(|| val.pointer("/usage"))
+                    .or_else(|| val.pointer("/metadata/usage"))
+                    .and_then(Value::as_object);
+                let Some(u) = usage else {
+                    continue;
+                };
+                let tokens = u
+                    .get("totalTokenCount")
+                    .or_else(|| u.get("total_tokens"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or_else(|| {
+                        u.get("promptTokenCount")
+                            .or_else(|| u.get("input_tokens"))
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0)
+                            + u.get("candidatesTokenCount")
+                                .or_else(|| u.get("output_tokens"))
+                                .and_then(Value::as_u64)
+                                .unwrap_or(0)
+                    });
+                if tokens == 0 {
+                    continue;
+                }
+                let ts = val
+                    .get("timestamp")
+                    .and_then(Value::as_str)
+                    .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                    .map(|dt| dt.timestamp().max(0) as u64)
+                    .unwrap_or(mtime);
+                if ts >= cutoff_30d {
+                    total_30d = total_30d.saturating_add(tokens);
+                }
+                if ts >= cutoff_7d {
+                    total_7d = total_7d.saturating_add(tokens);
+                }
+                if ts >= cutoff_24h {
+                    total_24h = total_24h.saturating_add(tokens);
+                }
+            }
+        }
+    }
+
+    build_token_lines(total_24h, total_7d, total_30d)
 }
 
 // ---------------------------------------------------------------------------
@@ -2526,6 +3851,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn usage_targets_include_every_enabled_provider_without_path_checks() {
+        if std::env::var("SAINT_PROVIDERS").is_ok_and(|v| !v.trim().is_empty()) {
+            return;
+        }
+        let (state, tmp) = crate::rpc::server_and_provider::tests::isolated_state();
+        assert!(state.config.settings_path.starts_with(&tmp));
+        let mut settings = crate::rpc::server_and_provider::load_settings(&state);
+        settings["providers"]["pi"] = json!({ "enabled": false });
+        crate::rpc::server_and_provider::save_settings(&state, &settings).unwrap();
+        let providers: Vec<String> = resolve_usage_targets(&state, None)
+            .into_iter()
+            .filter(|t| t.provider == t.instance_id)
+            .map(|t| t.provider)
+            .collect();
+        for p in ["codex", "claudeAgent", "antigravity", "cursor", "grok", "droid", "opencode", "devin"] {
+            assert!(providers.iter().any(|x| x == p), "{p} missing from {providers:?}");
+        }
+        assert!(!providers.iter().any(|x| x == "pi"));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
     fn parses_claude_usage_windows_and_extra_usage() {
         let body = json!({
             "five_hour": { "utilization": 42.5, "resets_at": "2026-12-18T12:00:00Z" },
@@ -2540,7 +3887,8 @@ mod tests {
             ],
             "extra_usage": { "is_enabled": true, "used_credits": 1250, "monthly_limit": 5000 }
         });
-        let snap = parse_claude_usage_response(&body, Some("Max (5x)".into()), "claudeAgent", vec![]);
+        let snap =
+            parse_claude_usage_response(&body, Some("Max (5x)".into()), "claudeAgent", vec![]);
         assert_eq!(snap["status"], "ok");
         assert_eq!(snap["planName"], "Max (5x)");
         let limits = snap["limits"].as_array().unwrap();

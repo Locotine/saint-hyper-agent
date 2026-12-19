@@ -8,16 +8,91 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 use walkdir::WalkDir;
 
 use crate::{
-    AppState,
     http_native::resolve_contained_path,
-    rpc_ws::{RpcError, RpcOutcome, encode_chunk, encode_exit_err, encode_exit_ok},
+    rpc_ws::{encode_chunk, encode_exit_err, encode_exit_ok, RpcError, RpcOutcome},
+    AppState,
 };
+
+fn no_window_cmd(program: impl AsRef<std::ffi::OsStr>) -> tokio::process::Command {
+    let mut cmd = tokio::process::Command::new(program);
+    // Child commands must not consume the desktop parent lifetime pipe.
+    cmd.stdin(std::process::Stdio::null());
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
+    cmd
+}
+
+impl crate::DevServerProcess {
+    pub(crate) async fn stop(&mut self) -> Result<(), RpcError> {
+        let failed = |e: std::io::Error| RpcError::new(format!("Failed to stop dev server: {e}"));
+        if self.child.try_wait().map_err(failed)?.is_some() {
+            return Ok(());
+        }
+        #[cfg(windows)]
+        {
+            // The managed process is cmd.exe. Killing only it leaves the actual server running.
+            let pid = self
+                .child
+                .id()
+                .ok_or_else(|| RpcError::new("Missing dev server PID."))?;
+            let system = std::env::var_os("SystemRoot")
+                .ok_or_else(|| RpcError::new("Missing SystemRoot."))?;
+            let status = no_window_cmd(std::path::Path::new(&system).join("System32/taskkill.exe"))
+                .args(["/T", "/F", "/PID", &pid.to_string()])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .await
+                .map_err(failed)?;
+            if !status.success() && self.child.try_wait().map_err(failed)?.is_none() {
+                return Err(RpcError::new(format!(
+                    "Failed to stop dev server tree: {status}"
+                )));
+            }
+            self.child.wait().await.map_err(failed)?;
+        }
+        #[cfg(not(windows))]
+        self.child.kill().await.map_err(failed)?;
+        Ok(())
+    }
+}
+
+fn pull_requests_unavailable_error(reason: &str, message: impl Into<String>) -> RpcError {
+    RpcError::with_tag("PullRequestsUnavailableError", message)
+        .with_extra_field("reason", json!(reason))
+}
+
+fn classify_gh_failure(stderr: &str) -> RpcError {
+    let lower = stderr.to_ascii_lowercase();
+    if lower.contains("not logged into")
+        || lower.contains("gh auth login")
+        || lower.contains("authentication required")
+        || lower.contains("bad credentials")
+        || lower.contains("401")
+    {
+        pull_requests_unavailable_error(
+            "gh-not-authenticated",
+            "GitHub CLI (`gh`) is not authenticated. Run `gh auth login`.",
+        )
+    } else if lower.contains("rate limit") || lower.contains("403") {
+        pull_requests_unavailable_error(
+            "rate-limited",
+            "GitHub API rate limit reached. Try again later.",
+        )
+    } else {
+        RpcError::new(if stderr.trim().is_empty() {
+            "GitHub CLI command failed."
+        } else {
+            stderr.trim()
+        })
+    }
+}
 
 fn file_version_sha256(bytes: &[u8]) -> String {
     format!("sha256:{}", hex::encode(Sha256::digest(bytes)))
@@ -32,7 +107,273 @@ fn req_str<'a>(payload: &'a Value, key: &str) -> Result<&'a str, RpcError> {
 }
 
 fn is_ignored_dir(name: &str) -> bool {
-    matches!(name, ".git" | "node_modules" | "target" | "dist" | ".next" | ".turbo" | ".cache")
+    matches!(
+        name,
+        ".git" | "node_modules" | "target" | "dist" | ".next" | ".turbo" | ".cache"
+    )
+}
+
+const LOCAL_SEARCH_MAX_DEPTH: usize = 6;
+const LOCAL_SEARCH_DEFAULT_LIMIT: usize = 50;
+const LOCAL_SEARCH_TIME_BUDGET: Duration = Duration::from_millis(600);
+
+/// Caches, VCS metadata and user-private areas skipped by the composer's local search.
+fn is_local_search_ignored_name(name: &str) -> bool {
+    matches!(
+        name,
+        ".git"
+            | ".hg"
+            | ".svn"
+            | ".DS_Store"
+            | ".Trash"
+            | "node_modules"
+            | ".next"
+            | ".turbo"
+            | ".cache"
+            | ".convex"
+            | ".pnpm-store"
+            | ".yarn"
+            | ".gradle"
+            | ".m2"
+            | ".nuget"
+            | ".bundle"
+            | "Library"
+            | "Pods"
+            | "dist"
+            | "build"
+            | "out"
+            | "target"
+            | "vendor"
+            | "__pycache__"
+            | ".venv"
+            | "venv"
+    )
+}
+
+/// Strips mention/path noise (`@`, `/`, `./`) but keeps a leading `.`, which opts the
+/// search into dotfiles.
+fn normalize_local_search_query(input: &str) -> String {
+    let mut query = input.trim();
+    loop {
+        if let Some(rest) = query.strip_prefix("./") {
+            query = rest;
+        } else if let Some(rest) = query.strip_prefix('@').or_else(|| query.strip_prefix('/')) {
+            query = rest;
+        } else {
+            break;
+        }
+    }
+    query.to_lowercase()
+}
+
+/// Fuzzy score for `query` as an ordered subsequence of `value` (lower is better).
+fn score_subsequence_match(value: &[char], query: &[char]) -> Option<usize> {
+    if query.is_empty() {
+        return Some(0);
+    }
+    let mut query_index = 0;
+    let mut first_match: Option<usize> = None;
+    let mut previous_match: Option<usize> = None;
+    let mut gap_penalty = 0;
+    for (value_index, ch) in value.iter().enumerate() {
+        if *ch != query[query_index] {
+            continue;
+        }
+        first_match.get_or_insert(value_index);
+        if let Some(prev) = previous_match {
+            gap_penalty += value_index - prev - 1;
+        }
+        previous_match = Some(value_index);
+        query_index += 1;
+        if query_index == query.len() {
+            let first = first_match.unwrap_or(value_index);
+            let span_penalty = value_index - first + 1 - query.len();
+            let length_penalty = value.len().saturating_sub(query.len()).min(64);
+            return Some(first * 2 + gap_penalty * 3 + span_penalty + length_penalty);
+        }
+    }
+    None
+}
+
+/// Exact name 0, prefix 2, substring 5, fuzzy subsequence 100+.
+fn score_local_name(name: &str, query: &str) -> Option<usize> {
+    let name = name.to_lowercase();
+    if name == query {
+        return Some(0);
+    }
+    if name.starts_with(query) {
+        return Some(2);
+    }
+    if name.contains(query) {
+        return Some(5);
+    }
+    let name_chars: Vec<char> = name.chars().collect();
+    let query_chars: Vec<char> = query.chars().collect();
+    score_subsequence_match(&name_chars, &query_chars).map(|score| 100 + score)
+}
+
+/// Orders by score, then path (case-insensitive first), and keeps the best `limit`.
+fn rank_and_truncate(ranked: &mut Vec<(usize, String, Value)>, limit: usize) {
+    ranked.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase()))
+            .then_with(|| a.1.cmp(&b.1))
+    });
+    ranked.truncate(limit);
+}
+
+/// Breadth-first name search under `root` for the composer's local file picker. Entries
+/// carry absolute `path` and `parentPath`. `truncated` is set when the time budget ends
+/// the walk early.
+fn search_local_entries(
+    root: &Path,
+    query: &str,
+    limit: usize,
+    include_files: bool,
+) -> (Vec<Value>, bool) {
+    let include_dotfiles = query.starts_with('.');
+    let deadline = std::time::Instant::now() + LOCAL_SEARCH_TIME_BUDGET;
+    let mut ranked: Vec<(usize, String, Value)> = Vec::new();
+    let mut truncated = false;
+    let mut current_level: Vec<(PathBuf, usize)> = vec![(root.to_path_buf(), 0)];
+    'walk: while !current_level.is_empty() {
+        let mut next_level = Vec::new();
+        for (dir, depth) in current_level {
+            if std::time::Instant::now() > deadline {
+                truncated = true;
+                break 'walk;
+            }
+            let Ok(rd) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            let parent_path = dir.to_string_lossy().into_owned();
+            for entry in rd.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.is_empty()
+                    || is_local_search_ignored_name(&name)
+                    || (!include_dotfiles && name.starts_with('.'))
+                {
+                    continue;
+                }
+                // Like `Dirent.isDirectory()`/`isFile()`: symlinks are not followed.
+                let Ok(file_type) = entry.file_type() else {
+                    continue;
+                };
+                let is_dir = file_type.is_dir();
+                if !is_dir && !file_type.is_file() {
+                    continue;
+                }
+                if !is_dir && !include_files {
+                    continue;
+                }
+                let child = entry.path();
+                if let Some(score) = score_local_name(&name, query) {
+                    let path = child.to_string_lossy().into_owned();
+                    ranked.push((
+                        score,
+                        path.clone(),
+                        json!({
+                            "path": path,
+                            "name": name,
+                            "kind": if is_dir { "directory" } else { "file" },
+                            "parentPath": parent_path,
+                        }),
+                    ));
+                }
+                if is_dir && depth + 1 < LOCAL_SEARCH_MAX_DEPTH {
+                    next_level.push((child, depth + 1));
+                }
+            }
+        }
+        // Keep memory bounded on huge trees: only the best `limit` can ever be returned.
+        if ranked.len() > limit.saturating_mul(8) {
+            rank_and_truncate(&mut ranked, limit);
+        }
+        current_level = next_level;
+    }
+    rank_and_truncate(&mut ranked, limit);
+    (ranked.into_iter().map(|(_, _, v)| v).collect(), truncated)
+}
+
+/// Drops `.` and folds `..` without touching the filesystem (like Node's `path.resolve`).
+fn lexical_normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// `.`, `..`, `./…` or `../…` (either separator): relative to the current project.
+fn is_explicit_relative_path(value: &str) -> bool {
+    value == "."
+        || value == ".."
+        || ["./", "../", ".\\", "..\\"]
+            .iter()
+            .any(|prefix| value.starts_with(prefix))
+}
+
+/// Absolute path for a `filesystem.browse` input: `~` expands to `home`, explicit relative
+/// paths resolve against the request's project `cwd` (required), other relative paths
+/// against the server working directory.
+fn resolve_browse_target(
+    partial: &str,
+    cwd: Option<&str>,
+    home: &Path,
+    server_cwd: &Path,
+) -> Result<PathBuf, RpcError> {
+    #[cfg(not(windows))]
+    {
+        let bytes = partial.as_bytes();
+        let is_windows_absolute = partial.starts_with("\\\\")
+            || (bytes.len() >= 3
+                && bytes[0].is_ascii_alphabetic()
+                && bytes[1] == b':'
+                && matches!(bytes[2], b'/' | b'\\'));
+        if is_windows_absolute {
+            return Err(RpcError::new(
+                "Windows-style paths are only supported on Windows.",
+            ));
+        }
+    }
+    let expand_home = |value: &str| -> PathBuf {
+        if value == "~" {
+            home.to_path_buf()
+        } else if let Some(rest) = value
+            .strip_prefix("~/")
+            .or_else(|| value.strip_prefix("~\\"))
+        {
+            home.join(rest)
+        } else {
+            PathBuf::from(value)
+        }
+    };
+    let joined = if is_explicit_relative_path(partial) {
+        let cwd = cwd.ok_or_else(|| {
+            RpcError::new("Relative filesystem browse paths require a current project.")
+        })?;
+        let base = expand_home(cwd);
+        let base = if base.is_absolute() {
+            base
+        } else {
+            server_cwd.join(base)
+        };
+        base.join(partial)
+    } else {
+        let target = expand_home(partial);
+        if target.is_absolute() {
+            target
+        } else {
+            server_cwd.join(target)
+        }
+    };
+    Ok(lexical_normalize(&joined))
 }
 
 pub async fn handle(state: Arc<AppState>, method: &str, payload: Value) -> Result<Value, RpcError> {
@@ -54,62 +395,72 @@ pub async fn handle_with_scope(
                 .or_else(|| payload.get("path"))
                 .and_then(Value::as_str)
                 .map(str::trim)
-                .unwrap_or(".");
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    RpcError::with_code("Missing required field: partialPath", "INVALID_INPUT")
+                })?;
             let base_cwd = payload
                 .get("cwd")
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
-            let expanded = if partial == "~" {
-                state.config.home_dir.to_string_lossy().into_owned()
-            } else if let Some(rest) = partial.strip_prefix("~/").or_else(|| partial.strip_prefix("~\\")) {
-                state.config.home_dir.join(rest).to_string_lossy().into_owned()
-            } else if Path::new(partial).is_absolute() {
-                partial.to_string()
-            } else if let Some(cwd) = base_cwd {
-                Path::new(cwd).join(partial).to_string_lossy().into_owned()
-            } else {
-                state.config.cwd.join(partial).to_string_lossy().into_owned()
-            };
-            let ends_with_sep = partial.ends_with('/') || partial.ends_with('\\');
-            let target_path = Path::new(&expanded);
-            let (parent_dir, prefix) = if ends_with_sep || target_path.is_dir() {
-                (target_path.to_path_buf(), String::new())
-            } else {
-                (
-                    target_path.parent().unwrap_or_else(|| Path::new("/")).to_path_buf(),
-                    target_path
+            let home = &state.config.home_dir;
+            let resolved = resolve_browse_target(partial, base_cwd, home, &state.config.cwd)?;
+            // Like a shell completion: a trailing separator (or bare `~`) lists the folder
+            // itself; otherwise the last segment is a name prefix inside its parent.
+            let ends_with_sep = partial.ends_with('/') || partial.ends_with('\\') || partial == "~";
+            let (parent_dir, prefix) = match (ends_with_sep, resolved.parent()) {
+                (false, Some(parent)) => (
+                    parent.to_path_buf(),
+                    resolved
                         .file_name()
-                        .map(|n| n.to_string_lossy().to_lowercase())
+                        .map(|n| n.to_string_lossy().into_owned())
                         .unwrap_or_default(),
-                )
+                ),
+                _ => (resolved.clone(), String::new()),
             };
-            let mut entries = Vec::new();
-            if let Ok(rd) = std::fs::read_dir(&parent_dir) {
-                for entry in rd.flatten().take(500) {
-                    let Ok(meta) = entry.metadata() else {
-                        continue;
-                    };
-                    if !meta.is_dir() {
-                        continue;
+            let show_hidden = ends_with_sep || prefix.starts_with('.');
+            let lower_prefix = prefix.to_lowercase();
+            let rd = std::fs::read_dir(&parent_dir).map_err(|err| {
+                RpcError::new(format!(
+                    "Failed to browse filesystem: {}: {err}",
+                    parent_dir.display()
+                ))
+            })?;
+            let mut names: Vec<String> = rd
+                .flatten()
+                .filter_map(|entry| {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if !name.to_lowercase().starts_with(&lower_prefix)
+                        || (!show_hidden && name.starts_with('.'))
+                    {
+                        return None;
                     }
-                    let name = entry.file_name().to_string_lossy().to_string();
-                    if !prefix.is_empty() && !name.to_lowercase().starts_with(&prefix) {
-                        continue;
-                    }
-                    let full_path = entry.path();
-                    let is_git_repo = full_path.join(".git").exists();
-                    entries.push(json!({
-                        "name": name,
+                    // Follow symlinked folders; skip broken links and unreadable entries.
+                    std::fs::metadata(entry.path())
+                        .ok()
+                        .filter(std::fs::Metadata::is_dir)
+                        .map(|_| name)
+                })
+                .collect();
+            names.sort_by(|a, b| {
+                a.to_lowercase()
+                    .cmp(&b.to_lowercase())
+                    .then_with(|| a.cmp(b))
+            });
+            let entries: Vec<Value> = names
+                .into_iter()
+                .map(|name| {
+                    let full_path = parent_dir.join(&name);
+                    json!({
+                        "isGitRepository": full_path.join(".git").exists(),
                         "fullPath": full_path.to_string_lossy(),
-                        "isGitRepository": is_git_repo,
-                    }));
-                }
-            }
-            entries.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
-            let parent_str = parent_dir.to_string_lossy().into_owned();
+                        "name": name,
+                    })
+                })
+                .collect();
             Ok(json!({
-                "parentPath": if parent_str.is_empty() { "/".to_string() } else { parent_str },
+                "parentPath": parent_dir.to_string_lossy(),
                 "entries": entries,
             }))
         }
@@ -136,7 +487,7 @@ pub async fn handle_with_scope(
 
             let root = Path::new(cwd);
             let target_dir = match rel_prefix {
-                Some(rel) => root.join(rel),
+                Some(rel) => resolve_contained_path(root, rel).map_err(RpcError::new)?,
                 None => root.to_path_buf(),
             };
             let mut entries: Vec<Value> = Vec::new();
@@ -176,7 +527,10 @@ pub async fn handle_with_scope(
                 let mut obj = serde_json::Map::new();
                 obj.insert("path".into(), json!(rel));
                 obj.insert("name".into(), json!(name));
-                obj.insert("kind".into(), json!(if is_dir { "directory" } else { "file" }));
+                obj.insert(
+                    "kind".into(),
+                    json!(if is_dir { "directory" } else { "file" }),
+                );
                 if let Some(pp) = parent_path {
                     obj.insert("parentPath".into(), json!(pp));
                 }
@@ -275,71 +629,30 @@ pub async fn handle_with_scope(
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .ok_or_else(|| RpcError::with_code("Missing required field: rootPath", "INVALID_INPUT"))?;
-            let query = payload
-                .get("query")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_lowercase();
+                .ok_or_else(|| {
+                    RpcError::with_code("Missing required field: rootPath", "INVALID_INPUT")
+                })?
+                .to_string();
+            let query = normalize_local_search_query(
+                payload.get("query").and_then(Value::as_str).unwrap_or(""),
+            );
             let limit = payload
                 .get("limit")
                 .and_then(Value::as_u64)
-                .unwrap_or(50)
-                .clamp(1, 100) as usize;
+                .unwrap_or(LOCAL_SEARCH_DEFAULT_LIMIT as u64)
+                .clamp(1, LOCAL_SEARCH_DEFAULT_LIMIT as u64) as usize;
             let include_files = payload
                 .get("includeFiles")
                 .and_then(Value::as_bool)
                 .unwrap_or(true);
-            let root = Path::new(root_path);
-            let mut entries = Vec::new();
-            let mut truncated = false;
-            for entry in WalkDir::new(root)
-                .max_depth(8)
-                .into_iter()
-                .filter_entry(|e| {
-                    e.depth() == 0
-                        || !e.file_type().is_dir()
-                        || !is_ignored_dir(&e.file_name().to_string_lossy())
-                })
-                .flatten()
-            {
-                if entry.depth() == 0 {
-                    continue;
-                }
-                let is_dir = entry.file_type().is_dir();
-                if !is_dir && !include_files {
-                    continue;
-                }
-                let name = entry.file_name().to_string_lossy().to_string();
-                let rel = entry
-                    .path()
-                    .strip_prefix(root)
-                    .unwrap_or(entry.path())
-                    .to_string_lossy()
-                    .replace('\\', "/");
-                if rel.is_empty() || name.is_empty() {
-                    continue;
-                }
-                if query.is_empty() || rel.to_lowercase().contains(&query) {
-                    if entries.len() >= limit {
-                        truncated = true;
-                        break;
-                    }
-                    let mut obj = json!({
-                        "path": rel,
-                        "name": name,
-                        "kind": if is_dir { "directory" } else { "file" },
-                    });
-                    if let Some(pp) = Path::new(&rel)
-                        .parent()
-                        .map(|p| p.to_string_lossy().replace('\\', "/"))
-                        .filter(|s| !s.is_empty())
-                    {
-                        obj["parentPath"] = Value::String(pp);
-                    }
-                    entries.push(obj);
-                }
+            if query.is_empty() {
+                return Ok(json!({ "entries": [], "truncated": false }));
             }
+            let (entries, truncated) = tokio::task::spawn_blocking(move || {
+                search_local_entries(Path::new(&root_path), &query, limit, include_files)
+            })
+            .await
+            .map_err(|e| RpcError::new(e.to_string()))?;
             Ok(json!({ "entries": entries, "truncated": truncated }))
         }
         "projects.searchContent" => {
@@ -402,13 +715,34 @@ pub async fn handle_with_scope(
             Ok(json!({ "matches": matches, "truncated": truncated }))
         }
         "projects.readFile" => {
-            let cwd = req_str(&payload, "cwd")?;
-            let rel = req_str(&payload, "relativePath")?;
             let max_bytes = payload
                 .get("maxBytes")
                 .and_then(Value::as_u64)
                 .map(|n| n.clamp(1, 1_000_000) as usize);
-            let target = resolve_contained_path(Path::new(cwd), rel).map_err(RpcError::new)?;
+            let granted_target = payload
+                .get("previewGrant")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .and_then(|g| crate::http_native::lookup_local_file_preview_grant(&state, g));
+            let (rel, target) = if let Some(gp) = granted_target {
+                let rel_label = payload
+                    .get("relativePath")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| {
+                        gp.file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("file")
+                            .to_string()
+                    });
+                (rel_label, gp)
+            } else {
+                let cwd = req_str(&payload, "cwd")?;
+                let rel = req_str(&payload, "relativePath")?;
+                let target = resolve_contained_path(Path::new(cwd), rel).map_err(RpcError::new)?;
+                (rel.to_string(), target)
+            };
             let raw_bytes = std::fs::read(&target)
                 .map_err(|e| RpcError::new(format!("Failed to read {rel}: {e}")))?;
             let truncated = max_bytes.is_some_and(|limit| raw_bytes.len() > limit);
@@ -451,7 +785,10 @@ pub async fn handle_with_scope(
         "projects.writeFile" => {
             let cwd = req_str(&payload, "cwd")?;
             let rel = req_str(&payload, "relativePath")?;
-            let contents = payload.get("contents").and_then(Value::as_str).unwrap_or("");
+            let contents = payload
+                .get("contents")
+                .and_then(Value::as_str)
+                .unwrap_or("");
             let expected_version = payload
                 .get("expectedVersion")
                 .and_then(Value::as_str)
@@ -460,17 +797,30 @@ pub async fn handle_with_scope(
             let line_ending = payload.get("lineEnding").and_then(Value::as_str);
             let target = resolve_contained_path(Path::new(cwd), rel).map_err(RpcError::new)?;
             if let Some(expected) = expected_version {
-                if let Ok(existing) = std::fs::read(&target) {
-                    let actual = file_version_sha256(&existing);
-                    if actual != expected {
-                        return Err(RpcError::new(
-                            "File changed on disk. Reload before saving.",
+                match std::fs::read(&target) {
+                    Ok(existing) => {
+                        let actual = file_version_sha256(&existing);
+                        if actual != expected {
+                            return Err(RpcError::with_code(
+                                "File changed on disk. Reload before saving.",
+                                "WORKSPACE_FILE_WRITE_CONFLICT",
+                            ));
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        return Err(RpcError::with_code(
+                            "File was deleted on disk. Reload before saving.",
+                            "WORKSPACE_FILE_DELETED",
                         ));
                     }
+                    Err(_) => {}
                 }
             }
             let normalized = match line_ending {
-                Some("crlf") => contents.replace("\r\n", "\n").replace('\r', "\n").replace('\n', "\r\n"),
+                Some("crlf") => contents
+                    .replace("\r\n", "\n")
+                    .replace('\r', "\n")
+                    .replace('\n', "\r\n"),
                 Some("cr") => contents.replace("\r\n", "\n").replace('\n', "\r"),
                 Some("lf") => contents.replace("\r\n", "\n").replace('\r', "\n"),
                 _ => contents.to_string(),
@@ -491,7 +841,10 @@ pub async fn handle_with_scope(
         "projects.createEntry" => {
             let cwd = req_str(&payload, "cwd")?;
             let rel = req_str(&payload, "relativePath")?;
-            let kind = payload.get("kind").and_then(Value::as_str).unwrap_or("file");
+            let kind = payload
+                .get("kind")
+                .and_then(Value::as_str)
+                .unwrap_or("file");
             let target = resolve_contained_path(Path::new(cwd), rel).map_err(RpcError::new)?;
             if target.exists() || std::fs::symlink_metadata(&target).is_ok() {
                 return Err(RpcError::with_code(
@@ -538,7 +891,10 @@ pub async fn handle_with_scope(
             };
             let dst = src.parent().unwrap_or(root).join(new_name);
             if dst.exists() {
-                return Err(RpcError::with_code("Destination already exists.", "CONFLICT"));
+                return Err(RpcError::with_code(
+                    "Destination already exists.",
+                    "CONFLICT",
+                ));
             }
             std::fs::rename(&src, &dst).map_err(|e| RpcError::new(e.to_string()))?;
             let new_rel = dst
@@ -550,8 +906,8 @@ pub async fn handle_with_scope(
         }
         "projects.moveEntry" => {
             let cwd = req_str(&payload, "cwd")?;
-            let src_rel = req_str(&payload, "relativePath")
-                .or_else(|_| req_str(&payload, "sourcePath"))?;
+            let src_rel =
+                req_str(&payload, "relativePath").or_else(|_| req_str(&payload, "sourcePath"))?;
             let root = Path::new(cwd);
             let src = resolve_contained_path(root, src_rel).map_err(RpcError::new)?;
             let kind = if std::fs::symlink_metadata(&src)
@@ -582,7 +938,10 @@ pub async fn handle_with_scope(
             };
             let dst = resolve_contained_path(root, &dst_rel).map_err(RpcError::new)?;
             if dst.exists() {
-                return Err(RpcError::with_code("Destination already exists.", "CONFLICT"));
+                return Err(RpcError::with_code(
+                    "Destination already exists.",
+                    "CONFLICT",
+                ));
             }
             if let Some(parent) = dst.parent() {
                 let _ = std::fs::create_dir_all(parent);
@@ -607,50 +966,87 @@ pub async fn handle_with_scope(
         }
         "projects.discoverScripts" => {
             let cwd = req_str(&payload, "cwd")?;
+            let max_depth = payload
+                .get("depth")
+                .or_else(|| payload.get("maxDepth"))
+                .and_then(Value::as_u64)
+                .unwrap_or(2)
+                .clamp(0, 3) as usize;
             let root = Path::new(cwd);
             let mut targets = Vec::new();
-            let pkg_path = root.join("package.json");
-            if let Ok(raw) = std::fs::read_to_string(&pkg_path) {
-                if let Ok(val) = serde_json::from_str::<Value>(&raw) {
-                    let pkg_name = val
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(ToString::to_string);
-                    let scripts: Vec<Value> = val
-                        .get("scripts")
-                        .and_then(Value::as_object)
-                        .map(|obj| {
-                            obj.iter()
-                                .filter_map(|(name, cmd)| {
-                                    let name_trimmed = name.trim();
-                                    let cmd_trimmed = cmd.as_str()?.trim();
-                                    if name_trimmed.is_empty() || cmd_trimmed.is_empty() {
-                                        return None;
-                                    }
-                                    Some(json!({
-                                        "name": name_trimmed,
-                                        "command": cmd_trimmed,
-                                    }))
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    if !scripts.is_empty() {
-                        let mut target = json!({
-                            "cwd": cwd,
-                            "relativePath": "",
-                            "packageJsonPath": pkg_path.to_string_lossy(),
-                            "scripts": scripts,
-                        });
-                        if let Some(name) = pkg_name {
-                            target["packageName"] = Value::String(name);
+            for entry in WalkDir::new(root)
+                .max_depth(max_depth + 1)
+                .follow_links(false)
+                .into_iter()
+                .filter_entry(|e| {
+                    if e.depth() == 0 {
+                        return true;
+                    }
+                    let name = e.file_name().to_string_lossy();
+                    !is_ignored_dir(&name)
+                })
+                .flatten()
+            {
+                if !entry.file_type().is_file() || entry.file_name() != "package.json" {
+                    continue;
+                }
+                let pkg_path = entry.path();
+                let Some(pkg_dir) = pkg_path.parent() else {
+                    continue;
+                };
+                let rel_dir = pkg_dir
+                    .strip_prefix(root)
+                    .ok()
+                    .map(|p| p.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_default();
+                if let Ok(raw) = std::fs::read_to_string(pkg_path) {
+                    if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+                        let pkg_name = val
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string);
+                        let scripts: Vec<Value> = val
+                            .get("scripts")
+                            .and_then(Value::as_object)
+                            .map(|obj| {
+                                obj.iter()
+                                    .filter_map(|(name, cmd)| {
+                                        let name_trimmed = name.trim();
+                                        let cmd_trimmed = cmd.as_str()?.trim();
+                                        if name_trimmed.is_empty() || cmd_trimmed.is_empty() {
+                                            return None;
+                                        }
+                                        Some(json!({
+                                            "name": name_trimmed,
+                                            "command": cmd_trimmed,
+                                        }))
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        if !scripts.is_empty() {
+                            let mut target = json!({
+                                "cwd": pkg_dir.to_string_lossy(),
+                                "relativePath": rel_dir,
+                                "packageJsonPath": pkg_path.to_string_lossy(),
+                                "scripts": scripts,
+                            });
+                            if let Some(name) = pkg_name {
+                                target["packageName"] = Value::String(name);
+                            }
+                            targets.push(target);
                         }
-                        targets.push(target);
                     }
                 }
             }
+            targets.sort_by(|a, b| {
+                a["relativePath"]
+                    .as_str()
+                    .unwrap_or("")
+                    .cmp(b["relativePath"].as_str().unwrap_or(""))
+            });
             Ok(json!({ "targets": targets }))
         }
         "projects.listDevServers" => {
@@ -665,7 +1061,9 @@ pub async fn handle_with_scope(
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .ok_or_else(|| RpcError::with_code("Missing required field: projectId", "INVALID_INPUT"))?
+                .ok_or_else(|| {
+                    RpcError::with_code("Missing required field: projectId", "INVALID_INPUT")
+                })?
                 .to_string();
             let cwd = req_str(&payload, "cwd")?.to_string();
             let command = req_str(&payload, "command")?.to_string();
@@ -676,11 +1074,11 @@ pub async fn handle_with_scope(
                 .unwrap_or("dev-server")
                 .to_string();
             let mut cmd = if cfg!(windows) {
-                let mut c = tokio::process::Command::new("cmd");
+                let mut c = no_window_cmd("cmd");
                 c.args(["/C", &command]);
                 c
             } else {
-                let mut c = tokio::process::Command::new("sh");
+                let mut c = no_window_cmd("sh");
                 c.args(["-lc", &command]);
                 c
             };
@@ -702,12 +1100,17 @@ pub async fn handle_with_scope(
             }
             #[cfg(windows)]
             cmd.creation_flags(0x0800_0000);
+            let mut servers = state.dev_servers.lock().await;
+            if let Some(prev) = servers.get_mut(&project_id) {
+                prev.stop().await?;
+            }
             let child = cmd
                 .spawn()
                 .map_err(|e| RpcError::new(format!("Failed to start dev server: {e}")))?;
             let pid = child.id();
-            let started_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-            if let Some(mut prev) = state.dev_servers.lock().await.insert(
+            let started_at =
+                chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+            servers.insert(
                 project_id.clone(),
                 crate::DevServerProcess {
                     id: project_id.clone(),
@@ -717,9 +1120,8 @@ pub async fn handle_with_scope(
                     started_at: started_at.clone(),
                     child,
                 },
-            ) {
-                let _ = prev.child.kill().await;
-            }
+            );
+            drop(servers);
             // Watch for natural exit and emit a "removed" event so UI updates live.
             let state_watch = state.clone();
             let watch_project_id = project_id.clone();
@@ -781,10 +1183,13 @@ pub async fn handle_with_scope(
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .ok_or_else(|| RpcError::with_code("Missing required field: projectId", "INVALID_INPUT"))?;
+                .ok_or_else(|| {
+                    RpcError::with_code("Missing required field: projectId", "INVALID_INPUT")
+                })?;
             let mut guard = state.dev_servers.lock().await;
-            if let Some(mut entry) = guard.remove(project_id) {
-                let _ = entry.child.kill().await;
+            if let Some(entry) = guard.get_mut(project_id) {
+                entry.stop().await?;
+                guard.remove(project_id);
                 let _ = state.events.dev_servers.send(json!({
                     "type": "removed",
                     "projectId": project_id,
@@ -817,7 +1222,12 @@ pub async fn handle_with_scope(
                 .or_else(|| payload.get("references"))
                 .or_else(|| payload.get("paths"))
                 .and_then(Value::as_array)
-                .map(|a| a.iter().filter_map(Value::as_str).map(ToString::to_string).collect())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .map(ToString::to_string)
+                        .collect()
+                })
                 .unwrap_or_default();
             let mut resolved = Vec::with_capacity(refs.len());
             for r in refs {
@@ -825,7 +1235,8 @@ pub async fn handle_with_scope(
                     .ok()
                     .filter(|p| p.exists())
                     .map(|p| {
-                        let canon_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+                        let canon_root =
+                            std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
                         p.strip_prefix(&canon_root)
                             .unwrap_or(&p)
                             .to_string_lossy()
@@ -841,8 +1252,8 @@ pub async fn handle_with_scope(
             let home_canon = std::fs::canonicalize(&state.config.home_dir)
                 .unwrap_or_else(|_| state.config.home_dir.clone());
             let mut full_path: Option<String> = None;
-            let mut cursor = std::fs::canonicalize(cwd)
-                .unwrap_or_else(|_| Path::new(cwd).to_path_buf());
+            let mut cursor =
+                std::fs::canonicalize(cwd).unwrap_or_else(|_| Path::new(cwd).to_path_buf());
             while let Some(parent) = cursor.parent() {
                 if !parent.starts_with(&home_canon) && parent != home_canon {
                     break;
@@ -864,11 +1275,27 @@ pub async fn handle_with_scope(
             Ok(json!({ "fullPath": full_path }))
         }
         "projects.createLocalFilePreviewGrant" => {
-            let _path = req_str(&payload, "path")?;
-            let expires_at = (chrono::Utc::now() + chrono::Duration::minutes(10))
+            let raw_path = req_str(&payload, "path")?;
+            let canon = std::fs::canonicalize(Path::new(raw_path)).map_err(|_| {
+                RpcError::with_code(format!("Preview file not found: {raw_path}"), "NOT_FOUND")
+            })?;
+            if !canon.is_file() {
+                return Err(RpcError::with_code(
+                    "Preview target must be a file.",
+                    "INVALID_INPUT",
+                ));
+            }
+            let grant = uuid::Uuid::new_v4().to_string();
+            let ttl = std::time::Duration::from_secs(120);
+            if let Ok(mut grants) = state.local_file_preview_grants.lock() {
+                let now = std::time::Instant::now();
+                grants.retain(|_, (_, exp)| *exp > now);
+                grants.insert(grant.clone(), (canon, now + ttl));
+            }
+            let expires_at = (chrono::Utc::now() + chrono::Duration::seconds(120))
                 .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
             Ok(json!({
-                "grant": uuid::Uuid::new_v4().to_string(),
+                "grant": grant,
                 "expiresAt": expires_at,
             }))
         }
@@ -879,7 +1306,10 @@ pub async fn handle_with_scope(
                 RpcError::with_code(format!("Preview file not found: {path}"), "NOT_FOUND")
             })?;
             if !canon.is_file() {
-                return Err(RpcError::with_code("Preview target must be a file.", "INVALID_INPUT"));
+                return Err(RpcError::with_code(
+                    "Preview target must be a file.",
+                    "INVALID_INPUT",
+                ));
             }
             let root_dir = canon
                 .parent()
@@ -905,7 +1335,10 @@ pub async fn handle_with_scope(
                 .or_else(|| payload.get("cwd"))
                 .and_then(Value::as_str)
                 .ok_or_else(|| RpcError::new("Missing path or cwd."))?;
-            let editor = payload.get("editor").and_then(Value::as_str).unwrap_or("cursor");
+            let editor = payload
+                .get("editor")
+                .and_then(Value::as_str)
+                .unwrap_or("cursor");
             let bin = if cfg!(target_os = "windows") {
                 match editor {
                     "vscode" | "code" => "code.cmd",
@@ -924,14 +1357,17 @@ pub async fn handle_with_scope(
                     _ => "xdg-open",
                 }
             };
-            let mut cmd = tokio::process::Command::new(bin);
+            let mut cmd = no_window_cmd(bin);
             if bin == "cmd" {
                 cmd.args(["/C", "start", "", target]);
             } else {
                 cmd.arg(target);
             }
+            // The editor must outlive the server, which kills its own process tree on exit.
             #[cfg(windows)]
-            cmd.creation_flags(0x0800_0000);
+            cmd.creation_flags(
+                0x0800_0000 | saint_providers::process_tree::detached_creation_flags(),
+            );
             let _ = cmd.spawn();
             Ok(Value::Null)
         }
@@ -951,6 +1387,7 @@ pub async fn handle_with_scope(
                         "workingTree": { "files": [], "insertions": 0, "deletions": 0 },
                         "hasUpstream": false,
                         "upstreamBranch": Value::Null,
+                        "configuredPrBaseBranch": Value::Null,
                         "aheadCount": 0,
                         "behindCount": 0,
                         "pr": Value::Null,
@@ -998,6 +1435,10 @@ pub async fn handle_with_scope(
                     })
                     .collect();
                 let has_changes = !files.is_empty();
+                let configured_pr_base_branch = st
+                    .branch
+                    .as_deref()
+                    .and_then(|b| saint_git::git_configured_pr_base_branch(cwd_path, b));
                 json!({
                     "isRepo": true,
                     "hasOriginRemote": has_origin,
@@ -1011,6 +1452,7 @@ pub async fn handle_with_scope(
                     },
                     "hasUpstream": st.upstream.is_some(),
                     "upstreamBranch": st.upstream,
+                    "configuredPrBaseBranch": configured_pr_base_branch,
                     "aheadCount": st.ahead,
                     "behindCount": st.behind,
                     "pr": Value::Null,
@@ -1039,12 +1481,10 @@ pub async fn handle_with_scope(
                         let mut item = json!({
                             "name": b.name,
                             "current": b.current,
+                            "isRemote": b.is_remote,
                             "isDefault": b.is_default,
                             "worktreePath": b.worktree_path,
                         });
-                        if b.is_remote {
-                            item["isRemote"] = Value::Bool(true);
-                        }
                         if let Some(rn) = b.remote_name {
                             item["remoteName"] = Value::String(rn);
                         }
@@ -1143,7 +1583,12 @@ pub async fn handle_with_scope(
             let paths: Vec<String> = payload
                 .get("paths")
                 .and_then(Value::as_array)
-                .map(|a| a.iter().filter_map(Value::as_str).map(ToString::to_string).collect())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .map(ToString::to_string)
+                        .collect()
+                })
                 .unwrap_or_default();
             saint_git::git_stage_files(cwd, &paths).map_err(|e| RpcError::new(e.to_string()))?;
             Ok(json!({ "ok": true }))
@@ -1153,7 +1598,12 @@ pub async fn handle_with_scope(
             let paths: Vec<String> = payload
                 .get("paths")
                 .and_then(Value::as_array)
-                .map(|a| a.iter().filter_map(Value::as_str).map(ToString::to_string).collect())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .map(ToString::to_string)
+                        .collect()
+                })
                 .unwrap_or_default();
             saint_git::git_unstage_files(cwd, &paths).map_err(|e| RpcError::new(e.to_string()))?;
             Ok(json!({ "ok": true }))
@@ -1232,8 +1682,14 @@ pub async fn handle_with_scope(
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| RpcError::new("Missing required field: filePath"))?
                 .to_string();
-            let rev = payload.get("rev").and_then(Value::as_str).map(ToString::to_string);
-            let base = payload.get("base").and_then(Value::as_str).map(ToString::to_string);
+            let rev = payload
+                .get("rev")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            let base = payload
+                .get("base")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
             let max_bytes = payload
                 .get("maxBytes")
                 .and_then(Value::as_u64)
@@ -1248,7 +1704,11 @@ pub async fn handle_with_scope(
                 )
             })
             .await
-            .map_err(|e| RpcError::new(e.to_string()))?;
+            .map_err(|e| RpcError::new(e.to_string()))?
+            .map_err(|e| match e {
+                saint_git::GitError::CommandFailed { stderr, .. } => RpcError::new(stderr),
+                other => RpcError::new(other.to_string()),
+            })?;
             let (contents, truncated) = if res.contents.len() > max_bytes {
                 let mut end = max_bytes;
                 while end > 0 && !res.contents.is_char_boundary(end) {
@@ -1268,8 +1728,8 @@ pub async fn handle_with_scope(
         "git.listRecentCommits" => {
             let cwd = Path::new(req_str(&payload, "cwd")?);
             let limit = payload.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize;
-            let raw_commits =
-                saint_git::git_list_recent_commits(cwd, limit).map_err(|e| RpcError::new(e.to_string()))?;
+            let raw_commits = saint_git::git_list_recent_commits(cwd, limit)
+                .map_err(|e| RpcError::new(e.to_string()))?;
             let commits: Vec<Value> = raw_commits
                 .into_iter()
                 .map(|c| {
@@ -1290,7 +1750,9 @@ pub async fn handle_with_scope(
                 .or_else(|| payload.get("relativePath"))
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
-                .ok_or_else(|| RpcError::with_code("Missing required field: filePath", "INVALID_INPUT"))?;
+                .ok_or_else(|| {
+                    RpcError::with_code("Missing required field: filePath", "INVALID_INPUT")
+                })?;
             let line = payload.get("line").and_then(Value::as_u64).unwrap_or(1) as u32;
             let rev = payload.get("rev").and_then(Value::as_str);
             let base = payload.get("base").and_then(Value::as_str);
@@ -1300,7 +1762,7 @@ pub async fn handle_with_scope(
         }
         "git.stashInfo" => {
             let cwd = req_str(&payload, "cwd")?;
-            let list_out = tokio::process::Command::new("git")
+            let list_out = no_window_cmd("git")
                 .args(["-C", cwd, "stash", "list", "-n", "1", "--format=%gd%x09%gs"])
                 .output()
                 .await
@@ -1314,9 +1776,12 @@ pub async fn handle_with_scope(
                 None => (stash_line.clone(), stash_line),
             };
             if stash_ref.is_empty() || message.is_empty() {
-                return Err(RpcError::with_code("No stash entry is available.", "NOT_FOUND"));
+                return Err(RpcError::with_code(
+                    "No stash entry is available.",
+                    "NOT_FOUND",
+                ));
             }
-            let branch = tokio::process::Command::new("git")
+            let branch = no_window_cmd("git")
                 .args(["-C", cwd, "branch", "--show-current"])
                 .output()
                 .await
@@ -1324,8 +1789,16 @@ pub async fn handle_with_scope(
                 .filter(|o| o.status.success())
                 .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
                 .filter(|s| !s.is_empty());
-            let files: Vec<String> = tokio::process::Command::new("git")
-                .args(["-C", cwd, "stash", "show", "--include-untracked", "--name-only", &stash_ref])
+            let files: Vec<String> = no_window_cmd("git")
+                .args([
+                    "-C",
+                    cwd,
+                    "stash",
+                    "show",
+                    "--include-untracked",
+                    "--name-only",
+                    &stash_ref,
+                ])
                 .output()
                 .await
                 .ok()
@@ -1375,7 +1848,13 @@ pub async fn handle_with_scope(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToString::to_string)
-                .unwrap_or_else(|| default_worktree_path(&state.config.home_dir, cwd, new_branch_name.unwrap_or(branch)));
+                .unwrap_or_else(|| {
+                    default_worktree_path(
+                        &state.config.worktrees_dir,
+                        cwd,
+                        new_branch_name.unwrap_or(branch),
+                    )
+                });
             if let Some(parent) = Path::new(&wt_path).parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
@@ -1394,7 +1873,10 @@ pub async fn handle_with_scope(
         "git.removeWorktree" => {
             let cwd = Path::new(req_str(&payload, "cwd")?);
             let wt_path = req_str(&payload, "path")?;
-            let force = payload.get("force").and_then(Value::as_bool).unwrap_or(false);
+            let force = payload
+                .get("force")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let reclaim_temp = payload
                 .get("reclaimTemporaryBranch")
                 .and_then(Value::as_bool)
@@ -1407,7 +1889,8 @@ pub async fn handle_with_scope(
             } else {
                 None
             };
-            saint_git::git_remove_worktree(cwd, wt_path, force).map_err(|e| RpcError::new(e.to_string()))?;
+            saint_git::git_remove_worktree(cwd, wt_path, force)
+                .map_err(|e| RpcError::new(e.to_string()))?;
             if let Some(temp_branch) = branch_before {
                 let _ = saint_git::run_git_with_env(cwd, &["branch", "-D", &temp_branch], None);
             }
@@ -1415,7 +1898,8 @@ pub async fn handle_with_scope(
         }
         "git.removeIndexLock" => {
             let cwd = Path::new(req_str(&payload, "cwd")?);
-            let _ = saint_git::git_remove_index_lock(cwd).map_err(|e| RpcError::new(e.to_string()))?;
+            let _ =
+                saint_git::git_remove_index_lock(cwd).map_err(|e| RpcError::new(e.to_string()))?;
             Ok(Value::Null)
         }
         "git.handoffThread" => {
@@ -1454,127 +1938,162 @@ pub async fn handle_with_scope(
                 .get("preferredNewWorktreeName")
                 .and_then(Value::as_str)
                 .map(ToString::to_string);
-            let home_dir = state.config.home_dir.clone();
-
-            let target_mode_for_task = target_mode.clone();
-            let (out_branch, out_wt, out_assoc_wt, out_assoc_branch, out_assoc_ref, transferred, conflicts, message) =
-                tokio::task::spawn_blocking(move || -> Result<_, RpcError> {
-                    let root = Path::new(&cwd);
-                    if target_mode_for_task == "worktree" {
-                        // Reuse existing associated worktree if present on disk, otherwise create one.
-                        if let Some(ref existing) = assoc_wt {
-                            if Path::new(existing).is_dir() {
-                                let br = saint_git::git_status(Path::new(existing))
-                                    .ok()
-                                    .and_then(|s| s.branch)
-                                    .or_else(|| assoc_branch.clone())
-                                    .or_else(|| current_branch.clone());
-                                return Ok((
-                                    br.clone(),
-                                    Some(existing.clone()),
-                                    Some(existing.clone()),
-                                    br,
-                                    assoc_ref.clone(),
-                                    false,
-                                    false,
-                                    None::<String>,
-                                ));
-                            }
-                        }
-                        let base_ref = preferred_base
-                            .clone()
-                            .or_else(|| current_branch.clone())
-                            .or_else(|| saint_git::git_status(root).ok().and_then(|s| s.branch))
-                            .unwrap_or_else(|| "HEAD".to_string());
-                        let short = &uuid::Uuid::new_v4().to_string()[..8];
-                        let slug = preferred_wt_name
-                            .as_deref()
-                            .map(sanitize_branch_slug)
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or_else(|| format!("thread-{short}"));
-                        let new_branch = format!("saint/{slug}");
-                        let wt_path = default_worktree_path(&home_dir, root, &slug);
-                        if let Some(parent) = Path::new(&wt_path).parent() {
-                            let _ = std::fs::create_dir_all(parent);
-                        }
-                        saint_git::git_create_detached_worktree(
-                            root,
-                            &wt_path,
-                            &base_ref,
-                            Some(&new_branch),
-                            None,
-                        )
-                        .map_err(|e| RpcError::new(e.to_string()))?;
-                        let transferred = copy_working_tree_changes(root, Path::new(&wt_path));
-                        let head_sha = saint_git::git_current_head_sha(Path::new(&wt_path));
-                        Ok((
-                            Some(new_branch.clone()),
-                            Some(wt_path.clone()),
-                            Some(wt_path),
-                            Some(new_branch),
-                            head_sha,
-                            transferred,
-                            false,
-                            None,
-                        ))
-                    } else {
-                        // Target mode: local checkout in project root.
-                        let source_wt = existing_wt.as_deref().or(assoc_wt.as_deref());
-                        let mut transferred = false;
-                        let mut conflicts = false;
-                        if let Some(src) = source_wt {
-                            if Path::new(src).is_dir() && Path::new(src) != root {
-                                transferred = copy_working_tree_changes(Path::new(src), root);
-                                if let Ok(st) = saint_git::git_status(root) {
-                                    conflicts = st.entries.iter().any(|e| e.status.contains('U'));
-                                }
-                            }
-                        }
-                        let target_branch = preferred_local_branch
-                            .or_else(|| saint_git::git_status(root).ok().and_then(|s| s.branch))
-                            .or(current_branch);
-                        if let Some(ref br) = target_branch {
-                            let cur = saint_git::git_status(root).ok().and_then(|s| s.branch);
-                            if cur.as_deref() != Some(br.as_str()) {
-                                let _ = saint_git::git_checkout(root, br);
-                            }
-                        }
-                        Ok((
-                            target_branch,
-                            None,
-                            assoc_wt,
-                            assoc_branch,
-                            assoc_ref,
-                            transferred,
-                            conflicts,
-                            None,
-                        ))
-                    }
-                })
-                .await
-                .map_err(|e| RpcError::new(e.to_string()))??;
-
+            let command_id = payload
+                .get("commandId")
+                .and_then(Value::as_str)
+                .map(ToString::to_string)
+                .unwrap_or_else(|| format!("handoff-{}", uuid::Uuid::new_v4()));
             if let Some(db_mutex) = &state.db {
                 if let Ok(db) = db_mutex.lock() {
-                    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-                    let _ = db.update_thread_meta_patch(
+                    if let Ok(Some((phase, _, Some(res_json)))) =
+                        db.get_git_handoff_operation(&command_id)
+                    {
+                        if phase == "completed" {
+                            if let Ok(val) = serde_json::from_str::<Value>(&res_json) {
+                                return Ok(val);
+                            }
+                        }
+                    }
+                    let _ = db.upsert_git_handoff_operation(
+                        &command_id,
                         &thread_id,
+                        &payload.to_string(),
+                        "pending",
                         None,
-                        None,
-                        Some(out_branch.as_deref()),
-                        Some(out_wt.as_deref()),
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        &now,
                     );
                 }
             }
+            let worktrees_dir = state.config.worktrees_dir.clone();
 
-            Ok(json!({
+            let target_mode_for_task = target_mode.clone();
+            let (
+                out_branch,
+                out_wt,
+                out_assoc_wt,
+                out_assoc_branch,
+                out_assoc_ref,
+                transferred,
+                conflicts,
+                message,
+            ) = tokio::task::spawn_blocking(move || -> Result<_, RpcError> {
+                let root = Path::new(&cwd);
+                if target_mode_for_task == "worktree" {
+                    // Reuse existing associated worktree if present on disk, otherwise create one.
+                    if let Some(ref existing) = assoc_wt {
+                        if Path::new(existing).is_dir() {
+                            let br = saint_git::git_status(Path::new(existing))
+                                .ok()
+                                .and_then(|s| s.branch)
+                                .or_else(|| assoc_branch.clone())
+                                .or_else(|| current_branch.clone());
+                            return Ok((
+                                br.clone(),
+                                Some(existing.clone()),
+                                Some(existing.clone()),
+                                br,
+                                assoc_ref.clone(),
+                                false,
+                                false,
+                                None::<String>,
+                            ));
+                        }
+                    }
+                    let base_ref = preferred_base
+                        .clone()
+                        .or_else(|| current_branch.clone())
+                        .or_else(|| saint_git::git_status(root).ok().and_then(|s| s.branch))
+                        .unwrap_or_else(|| "HEAD".to_string());
+                    let short = &uuid::Uuid::new_v4().to_string()[..8];
+                    let slug = preferred_wt_name
+                        .as_deref()
+                        .map(sanitize_branch_slug)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| format!("thread-{short}"));
+                    let new_branch = format!("saint/{slug}");
+                    let wt_path = default_worktree_path(&worktrees_dir, root, &slug);
+                    if let Some(parent) = Path::new(&wt_path).parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    saint_git::git_create_detached_worktree(
+                        root,
+                        &wt_path,
+                        &base_ref,
+                        Some(&new_branch),
+                        None,
+                    )
+                    .map_err(|e| RpcError::new(e.to_string()))?;
+                    let transferred = copy_working_tree_changes(root, Path::new(&wt_path));
+                    let head_sha = saint_git::git_current_head_sha(Path::new(&wt_path));
+                    Ok((
+                        Some(new_branch.clone()),
+                        Some(wt_path.clone()),
+                        Some(wt_path),
+                        Some(new_branch),
+                        head_sha,
+                        transferred,
+                        false,
+                        None,
+                    ))
+                } else {
+                    // Target mode: local checkout in project root.
+                    let source_wt = existing_wt.as_deref().or(assoc_wt.as_deref());
+                    let mut transferred = false;
+                    let mut conflicts = false;
+                    if let Some(src) = source_wt {
+                        if Path::new(src).is_dir() && Path::new(src) != root {
+                            transferred = copy_working_tree_changes(Path::new(src), root);
+                            if let Ok(st) = saint_git::git_status(root) {
+                                conflicts = st.entries.iter().any(|e| e.status.contains('U'));
+                            }
+                        }
+                    }
+                    let target_branch = preferred_local_branch
+                        .or_else(|| saint_git::git_status(root).ok().and_then(|s| s.branch))
+                        .or(current_branch);
+                    if let Some(ref br) = target_branch {
+                        let cur = saint_git::git_status(root).ok().and_then(|s| s.branch);
+                        if cur.as_deref() != Some(br.as_str()) {
+                            let _ = saint_git::git_checkout(root, br);
+                        }
+                    }
+                    Ok((
+                        target_branch,
+                        None,
+                        assoc_wt,
+                        assoc_branch,
+                        assoc_ref,
+                        transferred,
+                        conflicts,
+                        None,
+                    ))
+                }
+            })
+            .await
+            .map_err(|e| RpcError::new(e.to_string()))??;
+
+            if let Some(db_mutex) = &state.db {
+                if let Ok(db) = db_mutex.lock() {
+                    let _ = db.upsert_git_handoff_operation(
+                        &command_id,
+                        &thread_id,
+                        &payload.to_string(),
+                        "git_applied",
+                        None,
+                    );
+                }
+            }
+            let _ = crate::rpc::orchestration::dispatch_command(
+                state.clone(),
+                json!({
+                    "type": "thread.meta.update",
+                    "threadId": thread_id,
+                    "branch": out_branch,
+                    "worktreePath": out_wt,
+                    "envMode": target_mode,
+                }),
+            )
+            .await;
+            let result_val = json!({
                 "targetMode": target_mode,
                 "branch": out_branch,
                 "worktreePath": out_wt,
@@ -1584,7 +2103,19 @@ pub async fn handle_with_scope(
                 "changesTransferred": transferred,
                 "conflictsDetected": conflicts,
                 "message": message,
-            }))
+            });
+            if let Some(db_mutex) = &state.db {
+                if let Ok(db) = db_mutex.lock() {
+                    let _ = db.upsert_git_handoff_operation(
+                        &command_id,
+                        &thread_id,
+                        &payload.to_string(),
+                        "completed",
+                        Some(&result_val.to_string()),
+                    );
+                }
+            }
+            Ok(result_val)
         }
         "git.preparePullRequestThread" => {
             let cwd = req_str(&payload, "cwd")?.to_string();
@@ -1607,43 +2138,44 @@ pub async fn handle_with_scope(
             let home_dir = state.config.home_dir.clone();
             let head_c = head_branch.clone();
             let cwd_c = cwd.clone();
-            let wt_path = tokio::task::spawn_blocking(move || -> Result<Option<String>, RpcError> {
-                let root = Path::new(&cwd_c);
-                let fetch_spec = format!("pull/{pr_number}/head:{head_c}");
-                let _ = saint_git::run_git_with_env(
-                    root,
-                    &["fetch", "origin", &fetch_spec],
-                    Some(&gitlab_env),
-                );
-                if mode == "worktree" {
-                    let wt = default_worktree_path(
-                        &home_dir,
+            let wt_path =
+                tokio::task::spawn_blocking(move || -> Result<Option<String>, RpcError> {
+                    let root = Path::new(&cwd_c);
+                    let fetch_spec = format!("pull/{pr_number}/head:{head_c}");
+                    let _ = saint_git::run_git_with_env(
                         root,
-                        &format!("pr-{pr_number}-{}", sanitize_branch_slug(&head_c)),
+                        &["fetch", "origin", &fetch_spec],
+                        Some(&gitlab_env),
                     );
-                    if let Some(parent) = Path::new(&wt).parent() {
-                        let _ = std::fs::create_dir_all(parent);
+                    if mode == "worktree" {
+                        let wt = default_worktree_path(
+                            &home_dir,
+                            root,
+                            &format!("pr-{pr_number}-{}", sanitize_branch_slug(&head_c)),
+                        );
+                        if let Some(parent) = Path::new(&wt).parent() {
+                            let _ = std::fs::create_dir_all(parent);
+                        }
+                        saint_git::git_create_worktree(root, &wt, &head_c, false, None)
+                            .or_else(|_| {
+                                saint_git::git_create_detached_worktree(
+                                    root,
+                                    &wt,
+                                    "FETCH_HEAD",
+                                    Some(&format!("saint/pr-{pr_number}")),
+                                    Some(&gitlab_env),
+                                )
+                            })
+                            .map_err(|e| RpcError::new(e.to_string()))?;
+                        Ok(Some(wt))
+                    } else {
+                        saint_git::git_checkout(root, &head_c)
+                            .map_err(|e| RpcError::new(e.to_string()))?;
+                        Ok(None)
                     }
-                    saint_git::git_create_worktree(root, &wt, &head_c, false, None)
-                        .or_else(|_| {
-                            saint_git::git_create_detached_worktree(
-                                root,
-                                &wt,
-                                "FETCH_HEAD",
-                                Some(&format!("saint/pr-{pr_number}")),
-                                Some(&gitlab_env),
-                            )
-                        })
-                        .map_err(|e| RpcError::new(e.to_string()))?;
-                    Ok(Some(wt))
-                } else {
-                    saint_git::git_checkout(root, &head_c)
-                        .map_err(|e| RpcError::new(e.to_string()))?;
-                    Ok(None)
-                }
-            })
-            .await
-            .map_err(|e| RpcError::new(e.to_string()))??;
+                })
+                .await
+                .map_err(|e| RpcError::new(e.to_string()))??;
 
             Ok(json!({
                 "pullRequest": pr_obj,
@@ -1653,15 +2185,7 @@ pub async fn handle_with_scope(
         }
         "git.githubRepository" => {
             let cwd = req_str(&payload, "cwd")?.to_string();
-            let out = tokio::process::Command::new("git")
-                .args(["-C", &cwd, "remote", "get-url", "origin"])
-                .output()
-                .await
-                .ok()
-                .filter(|o| o.status.success())
-                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-                .unwrap_or_default();
-            let parsed = parse_github_remote(&out);
+            let parsed = github_origin(&cwd).await;
             let repositories: Vec<Value> = parsed.iter().cloned().collect();
             Ok(json!({
                 "repository": parsed.unwrap_or(Value::Null),
@@ -1686,10 +2210,7 @@ pub async fn handle_with_scope(
             }
             let out = tokio::time::timeout(
                 std::time::Duration::from_secs(10),
-                tokio::process::Command::new("gh")
-                    .args(&args)
-                    .current_dir(&cwd)
-                    .output(),
+                no_window_cmd("gh").args(&args).current_dir(&cwd).output(),
             )
             .await
             .map_err(|_| RpcError::new("Timed out querying GitHub pull request."))?
@@ -1821,7 +2342,10 @@ pub async fn handle_with_scope(
             .gitlab_auth
             .logout(scope_ref, Some(&state.events.gitlab_auth))
             .await),
-        "githubInbox.list" => handle_github_inbox_list(&state, &payload).await,
+        "githubInbox.list" => {
+            let result = handle_github_inbox_list(&state, &payload).await?;
+            Ok(github_inbox_for_client(&state, scope_ref, result))
+        }
         "githubInbox.issueDetail" => handle_github_issue_detail(&state, &payload).await,
         "githubInbox.issueComment" => handle_github_issue_comment(&state, &payload).await,
         "pullRequests.detail" => handle_pull_request_detail(&state, &payload).await,
@@ -1835,7 +2359,9 @@ pub async fn handle_with_scope(
                 .get("number")
                 .and_then(Value::as_i64)
                 .filter(|&n| n > 0)
-                .ok_or_else(|| RpcError::with_code("Missing required field: number", "INVALID_INPUT"))?;
+                .ok_or_else(|| {
+                    RpcError::with_code("Missing required field: number", "INVALID_INPUT")
+                })?;
             let is_pinned = payload
                 .get("isPinned")
                 .and_then(Value::as_bool)
@@ -1854,14 +2380,21 @@ pub async fn handle_with_scope(
             }))
         }
         "pullRequests.getAutoFix" => {
-            let thread_id = payload.get("threadId").and_then(Value::as_str).unwrap_or("");
+            let thread_id = payload
+                .get("threadId")
+                .and_then(Value::as_str)
+                .unwrap_or("");
             let Some(db_mutex) = &state.db else {
                 return Err(RpcError::new("Auto-fix state needs the Saint database."));
             };
-            let db = db_mutex.lock().map_err(|_| RpcError::new("Saint database is unavailable."))?;
+            let db = db_mutex
+                .lock()
+                .map_err(|_| RpcError::new("Saint database is unavailable."))?;
             let states = db
                 .list_pull_request_auto_fix_json(thread_id)
-                .map_err(|error| RpcError::new(format!("Failed to read auto-fix state: {error}")))?;
+                .map_err(|error| {
+                    RpcError::new(format!("Failed to read auto-fix state: {error}"))
+                })?;
             Ok(json!({ "states": states }))
         }
         "pullRequests.setAutoFix" => crate::pr_auto_fix::set_auto_fix(&state, payload).await,
@@ -1914,6 +2447,25 @@ fn parse_git_blame_porcelain(raw: &str) -> Value {
         "summary": summary,
         "uncommitted": uncommitted,
     })
+}
+
+async fn github_origin(cwd: &str) -> Option<Value> {
+    // --get-url expands insteadOf locally, without contacting the remote.
+    let output = tokio::time::timeout(
+        Duration::from_secs(3),
+        no_window_cmd("git")
+            .args(["-C", cwd, "ls-remote", "--get-url", "origin"])
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    parse_github_remote(String::from_utf8_lossy(&output.stdout).trim())
 }
 
 fn parse_github_remote(remote: &str) -> Option<Value> {
@@ -1998,8 +2550,14 @@ pub fn handle_stream(
         }
         "git.createDetachedWorktree" => {
             let handle = tokio::spawn(async move {
-                run_create_detached_worktree_stream(state, payload, request_id, out_tx, client_scope)
-                    .await;
+                run_create_detached_worktree_stream(
+                    state,
+                    payload,
+                    request_id,
+                    out_tx,
+                    client_scope,
+                )
+                .await;
             });
             RpcOutcome::Stream(handle)
         }
@@ -2056,15 +2614,15 @@ async fn run_watch_file_stream(payload: Value, request_id: String, out_tx: mpsc:
         }
     };
     let rel_owned = rel.to_string();
-    let mut prev = file_fingerprint(&target);
+    // Emit the initial changed/deleted state, including when the file is absent.
+    let mut prev = None;
     let mut interval = tokio::time::interval(Duration::from_millis(500));
-    interval.tick().await;
     loop {
         tokio::select! {
             _ = out_tx.closed() => break,
             _ = interval.tick() => {
                 let current = file_fingerprint(&target);
-                if current != prev {
+                if Some(current) != prev {
                     let event = match current {
                         Some((mtime_ms, _)) => json!({
                             "type": "changed",
@@ -2076,7 +2634,7 @@ async fn run_watch_file_stream(payload: Value, request_id: String, out_tx: mpsc:
                             "relativePath": rel_owned,
                         }),
                     };
-                    prev = current;
+                    prev = Some(current);
                     if out_tx.send(encode_chunk(&request_id, event)).await.is_err() {
                         break;
                     }
@@ -2107,10 +2665,30 @@ fn dir_fingerprint(path: &Path) -> Vec<(String, u128, u64)> {
 }
 
 fn git_meta_fingerprint(cwd: &Path) -> Vec<(String, u128, u64)> {
-    let git_dir = cwd.join(".git");
-    if !git_dir.exists() {
+    let dot_git = cwd.join(".git");
+    if !dot_git.exists() {
         return Vec::new();
     }
+    let git_dir = if dot_git.is_file() {
+        // Worktrees store a `.git` file containing `gitdir: <path>`.
+        std::fs::read_to_string(&dot_git)
+            .ok()
+            .and_then(|s| {
+                s.lines()
+                    .find_map(|l| l.trim().strip_prefix("gitdir:").map(str::trim))
+                    .map(|rel| {
+                        let p = PathBuf::from(rel);
+                        if p.is_absolute() {
+                            p
+                        } else {
+                            cwd.join(p)
+                        }
+                    })
+            })
+            .unwrap_or(dot_git)
+    } else {
+        dot_git
+    };
     let mut out = Vec::new();
     for rel in ["HEAD", "index", "packed-refs", "FETCH_HEAD", "MERGE_HEAD"] {
         let p = git_dir.join(rel);
@@ -2493,9 +3071,7 @@ async fn run_stacked_action_stream(
             } else {
                 "pushed"
             };
-            let upstream = st
-                .upstream
-                .unwrap_or_else(|| format!("origin/{br}"));
+            let upstream = st.upstream.unwrap_or_else(|| format!("origin/{br}"));
             Ok((
                 br.clone(),
                 json!({
@@ -2581,7 +3157,7 @@ async fn run_stacked_action_stream(
                     }
                 });
             let body = pr_body_override.unwrap_or_default();
-            let mut cmd = tokio::process::Command::new("gh");
+            let mut cmd = no_window_cmd("gh");
             cmd.current_dir(&cwd)
                 .args(["pr", "create", "--title", &title, "--body", &body]);
             if pr_draft {
@@ -2679,9 +3255,7 @@ async fn run_stacked_action_stream(
             }),
         ))
         .await;
-    let _ = out_tx
-        .send(encode_exit_ok(&request_id, Value::Null))
-        .await;
+    let _ = out_tx.send(encode_exit_ok(&request_id, Value::Null)).await;
 }
 
 async fn run_create_detached_worktree_stream(
@@ -2839,6 +3413,11 @@ async fn run_create_detached_worktree_stream(
         .await;
     }
 
+    if let Some(scope) = crate::client_access::ownership_scope(&state, scope_ref) {
+        // Git runs on the fresh worktree before a thread records it; until then only its
+        // creating client may use it.
+        crate::client_access::reserve_worktree(&wt_path, &scope);
+    }
     let _ = out_tx
         .send(encode_chunk(
             &request_id,
@@ -2855,9 +3434,7 @@ async fn run_create_detached_worktree_stream(
             }),
         ))
         .await;
-    let _ = out_tx
-        .send(encode_exit_ok(&request_id, Value::Null))
-        .await;
+    let _ = out_tx.send(encode_exit_ok(&request_id, Value::Null)).await;
 }
 
 async fn run_provision_github_stream(
@@ -2932,7 +3509,12 @@ async fn run_provision_github_stream(
         )
     };
 
-    let _ = out_tx.send(send_phase("validating", "Validating repository and destination")).await;
+    let _ = out_tx
+        .send(send_phase(
+            "validating",
+            "Validating repository and destination",
+        ))
+        .await;
     if dir_name.contains('/') || dir_name.contains('\\') || dir_name == ".." || dir_name == "." {
         let _ = out_tx
             .send(encode_exit_err(
@@ -2958,7 +3540,12 @@ async fn run_provision_github_stream(
     let workspace_path = parent_path.join(&dir_name);
     let workspace_root = workspace_path.to_string_lossy().to_string();
 
-    let _ = out_tx.send(send_phase("resolving-access", "Resolving repository access")).await;
+    let _ = out_tx
+        .send(send_phase(
+            "resolving-access",
+            "Resolving repository access",
+        ))
+        .await;
     let gitlab_env = state.gitlab_auth.child_env_for_scope(scope_ref).await;
 
     let checkout_mode = if workspace_path.join(".git").exists() {
@@ -2973,7 +3560,9 @@ async fn run_provision_github_stream(
                     .send(encode_exit_err(
                         &request_id,
                         &RpcError::with_code(
-                            format!("Destination already exists and is not empty: {workspace_root}"),
+                            format!(
+                                "Destination already exists and is not empty: {workspace_root}"
+                            ),
                             "CONFLICT",
                         ),
                     ))
@@ -3010,12 +3599,14 @@ async fn run_provision_github_stream(
         let mut last_err = String::new();
         // Prefer `gh repo clone` for owner/repo slugs when `gh` is available.
         if !repository.contains("://") && !repository.starts_with("git@") {
-            let mut gh_cmd = tokio::process::Command::new("gh");
+            let mut gh_cmd = no_window_cmd("gh");
             gh_cmd.args(["repo", "clone", &repository, &workspace_root]);
             for (k, v) in &gitlab_env {
                 gh_cmd.env(k, v);
             }
-            if let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(180), gh_cmd.output()).await {
+            if let Ok(Ok(out)) =
+                tokio::time::timeout(Duration::from_secs(180), gh_cmd.output()).await
+            {
                 if out.status.success() {
                     cloned = true;
                 } else {
@@ -3024,7 +3615,7 @@ async fn run_provision_github_stream(
             }
         }
         if !cloned {
-            let mut git_cmd = tokio::process::Command::new("git");
+            let mut git_cmd = no_window_cmd("git");
             git_cmd.args(["clone", &clone_url, &workspace_root]);
             for (k, v) in &gitlab_env {
                 git_cmd.env(k, v);
@@ -3040,7 +3631,9 @@ async fn run_provision_github_stream(
                     } else {
                         "git clone failed.".to_string()
                     };
-                    state.gitlab_auth.mark_expired_if_needed(scope_ref, &err_str);
+                    state
+                        .gitlab_auth
+                        .mark_expired_if_needed(scope_ref, &err_str);
                     let _ = out_tx
                         .send(encode_exit_err(&request_id, &RpcError::new(err_str)))
                         .await;
@@ -3069,7 +3662,9 @@ async fn run_provision_github_stream(
         "created"
     };
 
-    let _ = out_tx.send(send_phase("verifying", "Verifying repository checkout")).await;
+    let _ = out_tx
+        .send(send_phase("verifying", "Verifying repository checkout"))
+        .await;
     if !saint_git::git_is_repo(&workspace_path) {
         let _ = out_tx
             .send(encode_exit_err(
@@ -3080,47 +3675,33 @@ async fn run_provision_github_stream(
         return;
     }
 
-    let _ = out_tx.send(send_phase("registering", "Registering project")).await;
+    let _ = out_tx
+        .send(send_phase("registering", "Registering project"))
+        .await;
     let mut final_project_id = project_id.clone();
-    if let Some(db_mutex) = &state.db {
-        if let Ok(db) = db_mutex.lock() {
-            let existing = db
-                .list_projects_json()
-                .ok()
-                .and_then(|list| {
-                    list.into_iter().find(|p| {
-                        p["workspaceRoot"].as_str() == Some(workspace_root.as_str())
-                    })
-                });
-            if let Some(existing_proj) = existing {
-                if let Some(id) = existing_proj["id"].as_str() {
-                    final_project_id = id.to_string();
-                }
-            } else {
-                let model_json = default_model_selection.to_string();
-                let _ = db.upsert_project(
-                    &final_project_id,
-                    "project",
-                    &dir_name,
-                    &workspace_root,
-                    Some(&model_json),
-                    "[]",
-                    false,
-                    new_project_space_id.as_deref(),
-                    &created_at,
-                    &created_at,
-                );
-                if let Some(ref sid) = new_project_space_id {
-                    let _ = db.assign_projects_to_space(sid, &[final_project_id.clone()], &created_at);
-                }
-                if let Ok(Some(proj_json)) = db.get_project_json(&final_project_id) {
-                    let _ = state.events.orchestration_shell.send(json!({
-                        "kind": "project-upserted",
-                        "project": proj_json,
-                    }));
-                }
-            }
-        }
+    let existing_id = state.db.as_ref().and_then(|db_mutex| {
+        let db = db_mutex.lock().ok()?;
+        db.find_project_by_workspace_root(&workspace_root)
+            .ok()
+            .flatten()
+    });
+    if let Some(existing) = existing_id {
+        final_project_id = existing;
+    } else {
+        let _ = crate::rpc::orchestration::dispatch_command(
+            state.clone(),
+            json!({
+                "type": "project.create",
+                "projectId": final_project_id,
+                "kind": "project",
+                "title": dir_name,
+                "workspaceRoot": workspace_root,
+                "defaultModelSelection": default_model_selection,
+                "spaceId": new_project_space_id,
+                "createdAt": created_at,
+            }),
+        )
+        .await;
     }
 
     let _ = out_tx
@@ -3139,9 +3720,7 @@ async fn run_provision_github_stream(
             }),
         ))
         .await;
-    let _ = out_tx
-        .send(encode_exit_ok(&request_id, Value::Null))
-        .await;
+    let _ = out_tx.send(encode_exit_ok(&request_id, Value::Null)).await;
 }
 
 // ---------------------------------------------------------------------------
@@ -3162,7 +3741,7 @@ async fn fetch_gh_pr_view(
     if let Some(r) = reference.filter(|s| !s.is_empty()) {
         args.insert(2, r.to_string());
     }
-    let mut cmd = tokio::process::Command::new("gh");
+    let mut cmd = no_window_cmd("gh");
     cmd.args(&args).current_dir(cwd);
     for (k, v) in extra_env {
         cmd.env(k, v);
@@ -3170,14 +3749,23 @@ async fn fetch_gh_pr_view(
     let out = tokio::time::timeout(Duration::from_secs(12), cmd.output())
         .await
         .map_err(|_| RpcError::new("Timed out querying GitHub pull request."))?
-        .map_err(|e| RpcError::new(format!("Failed to execute gh CLI: {e}")))?;
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                pull_requests_unavailable_error(
+                    "gh-not-installed",
+                    "GitHub CLI (`gh`) is not installed on this host.",
+                )
+            } else {
+                RpcError::new(format!("Failed to execute gh CLI: {e}"))
+            }
+        })?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(RpcError::new(if stderr.is_empty() {
-            "No pull request found for current branch.".to_string()
+        return Err(if stderr.is_empty() {
+            RpcError::new("No pull request found for current branch.")
         } else {
-            stderr
-        }));
+            classify_gh_failure(&stderr)
+        });
     }
     serde_json::from_slice::<Value>(&out.stdout)
         .map_err(|e| RpcError::new(format!("Invalid gh pr view JSON: {e}")))
@@ -3213,7 +3801,11 @@ fn map_gh_actor(raw: &Value) -> Value {
     let Some(obj) = raw.as_object() else {
         return Value::Null;
     };
-    let Some(login) = obj.get("login").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) else {
+    let Some(login) = obj
+        .get("login")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    else {
         return Value::Null;
     };
     json!({
@@ -3294,11 +3886,15 @@ async fn handle_github_inbox_list(state: &AppState, payload: &Value) -> Result<V
         .get("state")
         .and_then(Value::as_str)
         .unwrap_or("open");
-    let gh_state = if wanted_state == "closed" { "closed" } else { "open" };
+    let gh_state = if wanted_state == "closed" {
+        "closed"
+    } else {
+        "open"
+    };
 
     let viewer_login = tokio::time::timeout(
         Duration::from_secs(4),
-        tokio::process::Command::new("gh")
+        no_window_cmd("gh")
             .args(["api", "user", "--jq", ".login"])
             .output(),
     )
@@ -3340,15 +3936,7 @@ async fn handle_github_inbox_list(state: &AppState, payload: &Value) -> Result<V
     // Group projects by their GitHub `owner/repo` slug.
     let mut repo_projects: HashMap<String, Vec<(String, String)>> = HashMap::new();
     for (id, title, root) in projects {
-        let out = tokio::process::Command::new("git")
-            .args(["-C", &root, "remote", "get-url", "origin"])
-            .output()
-            .await
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-            .unwrap_or_default();
-        if let Some(parsed) = parse_github_remote(&out) {
+        if let Some(parsed) = github_origin(&root).await {
             if let Some(slug) = parsed["nameWithOwner"].as_str() {
                 repo_projects
                     .entry(slug.to_string())
@@ -3372,7 +3960,7 @@ async fn handle_github_inbox_list(state: &AppState, payload: &Value) -> Result<V
             let repo_key = repo.to_ascii_lowercase();
             let pr_out = tokio::time::timeout(
                 Duration::from_secs(10),
-                tokio::process::Command::new("gh")
+                no_window_cmd("gh")
                     .args([
                         "pr",
                         "list",
@@ -3391,8 +3979,7 @@ async fn handle_github_inbox_list(state: &AppState, payload: &Value) -> Result<V
 
             match pr_out {
                 Ok(Ok(o)) if o.status.success() => {
-                    let prs: Vec<Value> =
-                        serde_json::from_slice(&o.stdout).unwrap_or_default();
+                    let prs: Vec<Value> = serde_json::from_slice(&o.stdout).unwrap_or_default();
                     for pr in prs {
                         let number = pr["number"].as_i64().unwrap_or(0);
                         let title = pr["title"].as_str().unwrap_or("").trim();
@@ -3409,9 +3996,9 @@ async fn handle_github_inbox_list(state: &AppState, payload: &Value) -> Result<V
                             assignees.iter().any(|a| a["login"].as_str() == Some(v))
                         });
                         let review_requested = viewer_login.as_deref().is_some_and(|v| {
-                            pr["reviewRequests"].as_array().is_some_and(|rr| {
-                                rr.iter().any(|r| r["login"].as_str() == Some(v))
-                            })
+                            pr["reviewRequests"]
+                                .as_array()
+                                .is_some_and(|rr| rr.iter().any(|r| r["login"].as_str() == Some(v)))
                         });
                         if gh_state == "open" && review_requested {
                             review_requested_count += 1;
@@ -3436,7 +4023,8 @@ async fn handle_github_inbox_list(state: &AppState, payload: &Value) -> Result<V
                                 })
                             })
                             .collect();
-                        let is_pinned = pins.contains(&(primary_id.clone(), repo_key.clone(), number));
+                        let is_pinned =
+                            pins.contains(&(primary_id.clone(), repo_key.clone(), number));
                         items.push(json!({
                             "kind": "pullRequest",
                             "projectId": primary_id,
@@ -3488,7 +4076,7 @@ async fn handle_github_inbox_list(state: &AppState, payload: &Value) -> Result<V
 
             let issue_out = tokio::time::timeout(
                 Duration::from_secs(10),
-                tokio::process::Command::new("gh")
+                no_window_cmd("gh")
                     .args([
                         "issue",
                         "list",
@@ -3507,8 +4095,7 @@ async fn handle_github_inbox_list(state: &AppState, payload: &Value) -> Result<V
 
             if let Ok(Ok(o)) = issue_out {
                 if o.status.success() {
-                    let issues: Vec<Value> =
-                        serde_json::from_slice(&o.stdout).unwrap_or_default();
+                    let issues: Vec<Value> = serde_json::from_slice(&o.stdout).unwrap_or_default();
                     for issue in issues {
                         let number = issue["number"].as_i64().unwrap_or(0);
                         let title = issue["title"].as_str().unwrap_or("").trim();
@@ -3544,7 +4131,8 @@ async fn handle_github_inbox_list(state: &AppState, payload: &Value) -> Result<V
                                 })
                             })
                             .collect();
-                        let is_pinned = pins.contains(&(primary_id.clone(), repo_key.clone(), number));
+                        let is_pinned =
+                            pins.contains(&(primary_id.clone(), repo_key.clone(), number));
                         items.push(json!({
                             "kind": "issue",
                             "projectId": primary_id,
@@ -3595,6 +4183,47 @@ async fn handle_github_inbox_list(state: &AppState, payload: &Value) -> Result<V
     }))
 }
 
+/// The inbox as the requesting client may see it: unchanged on an unscoped server, scoped to
+/// the client's own projects on a client-scoped one.
+fn github_inbox_for_client(state: &AppState, scope_ref: Option<&str>, result: Value) -> Value {
+    match crate::client_access::ownership_scope(state, scope_ref) {
+        None => result,
+        Some(scope) => {
+            let model = crate::client_access::ClientReadModel::load(state);
+            scope_github_inbox_to_client(result, &model, &scope)
+        }
+    }
+}
+
+/// On a client-scoped server, keeps only the inbox items, errors and repository batches of
+/// projects the client owns (TS wsRpc.ts `githubInboxList`). Batches left with no owned
+/// project are dropped; every other field passes through unchanged.
+fn scope_github_inbox_to_client(
+    mut result: Value,
+    model: &crate::client_access::ClientReadModel,
+    scope: &str,
+) -> Value {
+    let owns_id = |id: &Value| id.as_str().is_some_and(|id| model.owns_project(scope, id));
+    for key in ["items", "errors"] {
+        if let Some(list) = result.get_mut(key).and_then(Value::as_array_mut) {
+            list.retain(|entry| entry.get("projectId").is_some_and(owns_id));
+        }
+    }
+    if let Some(batches) = result
+        .get_mut("repositoryBatches")
+        .and_then(Value::as_array_mut)
+    {
+        batches.retain_mut(|batch| {
+            let Some(ids) = batch.get_mut("projectIds").and_then(Value::as_array_mut) else {
+                return false;
+            };
+            ids.retain(owns_id);
+            !ids.is_empty()
+        });
+    }
+    result
+}
+
 async fn handle_github_issue_detail(state: &AppState, payload: &Value) -> Result<Value, RpcError> {
     let project_id = req_str(payload, "projectId")?;
     let repository = req_str(payload, "repository")?;
@@ -3607,7 +4236,7 @@ async fn handle_github_issue_detail(state: &AppState, payload: &Value) -> Result
 
     let out = tokio::time::timeout(
         Duration::from_secs(12),
-        tokio::process::Command::new("gh")
+        no_window_cmd("gh")
             .args([
                 "issue",
                 "view",
@@ -3698,7 +4327,7 @@ async fn handle_github_issue_comment(state: &AppState, payload: &Value) -> Resul
 
     let out = tokio::time::timeout(
         Duration::from_secs(15),
-        tokio::process::Command::new("gh")
+        no_window_cmd("gh")
             .args([
                 "issue",
                 "comment",
@@ -3742,7 +4371,7 @@ async fn handle_pull_request_detail(state: &AppState, payload: &Value) -> Result
 
     let out = tokio::time::timeout(
         Duration::from_secs(15),
-        tokio::process::Command::new("gh")
+        no_window_cmd("gh")
             .args([
                 "pr",
                 "view",
@@ -3929,7 +4558,7 @@ async fn handle_pull_request_diff(payload: &Value) -> Result<Value, RpcError> {
 
     let out = tokio::time::timeout(
         Duration::from_secs(15),
-        tokio::process::Command::new("gh")
+        no_window_cmd("gh")
             .args(["pr", "diff", &number.to_string(), "--repo", repository])
             .output(),
     )
@@ -3997,7 +4626,7 @@ async fn handle_pull_request_action(state: &AppState, payload: &Value) -> Result
 
     let out = tokio::time::timeout(
         Duration::from_secs(20),
-        tokio::process::Command::new("gh").args(&args).output(),
+        no_window_cmd("gh").args(&args).output(),
     )
     .await
     .map_err(|_| RpcError::new("Timed out executing pull request action."))?
@@ -4043,7 +4672,7 @@ async fn handle_pull_request_comment(state: &AppState, payload: &Value) -> Resul
 
     let out = tokio::time::timeout(
         Duration::from_secs(15),
-        tokio::process::Command::new("gh")
+        no_window_cmd("gh")
             .args([
                 "pr",
                 "comment",
@@ -4094,7 +4723,7 @@ fn sanitize_branch_slug(raw: &str) -> String {
     out.trim_matches('-').to_string()
 }
 
-fn default_worktree_path(home_dir: &Path, repo_cwd: &Path, label: &str) -> String {
+fn default_worktree_path(worktrees_dir: &Path, repo_cwd: &Path, label: &str) -> String {
     let repo_name = repo_cwd
         .file_name()
         .map(|n| sanitize_branch_slug(&n.to_string_lossy()))
@@ -4107,11 +4736,7 @@ fn default_worktree_path(home_dir: &Path, repo_cwd: &Path, label: &str) -> Strin
     } else {
         format!("{repo_name}-{slug}-{short}")
     };
-    home_dir
-        .join("worktrees")
-        .join(dir_name)
-        .to_string_lossy()
-        .to_string()
+    worktrees_dir.join(dir_name).to_string_lossy().to_string()
 }
 
 fn copy_working_tree_changes(src_dir: &Path, dst_dir: &Path) -> bool {
@@ -4140,4 +4765,110 @@ fn copy_working_tree_changes(src_dir: &Path, dst_dir: &Path) -> bool {
         }
     }
     copied
+}
+
+#[cfg(test)]
+mod github_inbox_scope_tests {
+    use std::sync::Arc;
+
+    use saint_sqlite::repo_client_ownership::OwnedProjectRow;
+    use serde_json::json;
+
+    use super::*;
+    use crate::client_access::ClientReadModel;
+
+    const CLIENT_A: &str = "desktop-a-1a2b3c4d";
+
+    fn project(id: &str, owner: Option<&str>) -> OwnedProjectRow {
+        OwnedProjectRow {
+            id: id.to_string(),
+            owner_client_id: owner.map(ToString::to_string),
+            workspace_root: format!("/work/{id}"),
+            additional_folders: Vec::new(),
+        }
+    }
+
+    fn inbox() -> Value {
+        json!({
+            "viewer": "octo",
+            "items": [
+                { "id": "a1", "projectId": "proj-a" },
+                { "id": "b1", "projectId": "proj-b" },
+                { "id": "u1", "projectId": "proj-unowned" },
+                { "id": "x1" },
+            ],
+            "errors": [
+                { "projectId": "proj-a", "message": "a failed" },
+                { "projectId": "proj-b", "message": "b failed" },
+            ],
+            "repositoryBatches": [
+                { "repository": "o/shared", "projectIds": ["proj-a", "proj-b"] },
+                { "repository": "o/b-only", "projectIds": ["proj-b"] },
+                { "repository": "o/a-only", "projectIds": ["proj-a"] },
+            ],
+            "rateLimit": null,
+            "reviewRequestedCount": 3,
+            "reviewRequestedCountIncomplete": true,
+        })
+    }
+
+    fn state(scoped: bool) -> AppState {
+        let mut state = AppState::with_db(None, None);
+        let mut config = (*state.config).clone();
+        config.client_scoped = scoped;
+        state.config = Arc::new(config);
+        state
+    }
+
+    #[test]
+    fn scoped_inbox_keeps_only_the_clients_projects() {
+        let model = ClientReadModel {
+            projects: vec![
+                project("proj-a", Some(CLIENT_A)),
+                project("proj-b", Some("desktop-b-5e6f7a8b")),
+                project("proj-unowned", None),
+            ],
+            ..ClientReadModel::default()
+        };
+        let scoped = scope_github_inbox_to_client(inbox(), &model, CLIENT_A);
+        assert_eq!(scoped["items"], json!([{ "id": "a1", "projectId": "proj-a" }]));
+        assert_eq!(
+            scoped["errors"],
+            json!([{ "projectId": "proj-a", "message": "a failed" }])
+        );
+        assert_eq!(
+            scoped["repositoryBatches"],
+            json!([
+                { "repository": "o/shared", "projectIds": ["proj-a"] },
+                { "repository": "o/a-only", "projectIds": ["proj-a"] },
+            ])
+        );
+        // Fields TS passes through unchanged.
+        assert_eq!(scoped["viewer"], json!("octo"));
+        assert_eq!(scoped["reviewRequestedCount"], json!(3));
+        assert_eq!(scoped["reviewRequestedCountIncomplete"], json!(true));
+    }
+
+    #[test]
+    fn unscoped_server_returns_the_inbox_unchanged() {
+        let state = state(false);
+        assert_eq!(
+            github_inbox_for_client(&state, Some(CLIENT_A), inbox()),
+            inbox()
+        );
+        assert_eq!(github_inbox_for_client(&state, None, inbox()), inbox());
+    }
+
+    #[test]
+    fn scoped_server_without_owned_projects_returns_nothing() {
+        // No database: the empty read model fails closed.
+        let state = state(true);
+        let scoped = github_inbox_for_client(&state, Some(CLIENT_A), inbox());
+        assert_eq!(scoped["items"], json!([]));
+        assert_eq!(scoped["errors"], json!([]));
+        assert_eq!(scoped["repositoryBatches"], json!([]));
+        // A connection without a client key on a scoped server is not filtered (TS
+        // `CurrentClientScope` null).
+        assert_eq!(github_inbox_for_client(&state, None, inbox()), inbox());
+    }
 }

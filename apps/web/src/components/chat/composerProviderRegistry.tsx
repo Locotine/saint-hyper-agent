@@ -206,7 +206,7 @@ export function getComposerProviderState(input: ComposerProviderStateInput): Com
   }
 
   const draftEffort = trimOrNull(rawEffort);
-  const defaultEffort = getDefaultEffort(caps);
+
   const isPromptInjected = draftEffort
     ? caps.promptInjectedEffortLevels.includes(draftEffort)
     : false;
@@ -226,9 +226,7 @@ export function getComposerProviderState(input: ComposerProviderStateInput): Com
                 }) !== "unsupported"
               : hasEffortLevel(caps, draftEffort)))
         ? draftEffort
-        : defaultEffort && hasEffortLevel(caps, defaultEffort)
-          ? defaultEffort
-          : null;
+        : null;
 
   const ultrathinkActive =
     caps.promptInjectedEffortLevels.length > 0 && isClaudeUltrathinkPrompt(prompt);

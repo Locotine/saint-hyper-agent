@@ -8,8 +8,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 pub mod auth;
+pub mod client_access;
 pub mod config;
 pub mod db_routes;
+pub mod external_mcp_bridge;
 pub mod fast_tools_mcp;
 pub mod git_routes;
 pub mod gitlab_auth;
@@ -20,20 +22,23 @@ pub mod path_env;
 pub mod pr_auto_fix;
 pub mod project_agent;
 pub mod project_agent_library;
+pub mod provider_runtime;
 pub mod provider_transcripts;
 pub mod provider_usage;
 pub mod rpc;
 pub mod rpc_ws;
+pub mod runtime_monitor;
+pub mod thread_diagnostics;
 pub mod workspace;
 pub mod ws_proxy;
 
 use axum::{
-    Json, Router,
     body::Body,
-    extract::{FromRequestParts, Request, State, ws::WebSocketUpgrade},
+    extract::{ws::WebSocketUpgrade, FromRequestParts, Request, State},
     http::{HeaderName, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
+    Json, Router,
 };
 use reqwest::Client;
 use saint_contracts::HealthResponse;
@@ -41,7 +46,7 @@ use saint_core::orchestration::OrchestrationSnapshot;
 use saint_providers::ProviderRegistry;
 use saint_sqlite::SqliteStore;
 use saint_terminal::TerminalManager;
-use tokio::sync::{Mutex, broadcast};
+use tokio::sync::{broadcast, Mutex};
 
 use crate::{auth::AuthRuntime, config::ServerConfig};
 
@@ -133,6 +138,8 @@ pub struct AppState {
     pub settings_cache: Arc<std::sync::RwLock<Option<serde_json::Value>>>,
     pub provider_statuses_cache:
         Arc<std::sync::RwLock<Option<(std::time::Instant, serde_json::Value)>>>,
+    /// Held while provider CLIs are probed so concurrent cold callers share one probe.
+    pub provider_statuses_refresh: Arc<std::sync::Mutex<()>>,
     pub editors_cache: Arc<std::sync::OnceLock<Vec<String>>>,
     pub claude_sessions: Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
     pub editor: crate::rpc::editor::EditorIntelligenceRuntime,
@@ -147,8 +154,12 @@ pub struct AppState {
     pub last_ws_activity_at: Arc<std::sync::Mutex<std::time::Instant>>,
     pub active_turn_cancels:
         Arc<Mutex<std::collections::HashMap<String, tokio::sync::oneshot::Sender<()>>>>,
-    pub html_preview_grants: Arc<std::sync::Mutex<std::collections::HashMap<String, (PathBuf, String)>>>,
-    pub fast_tools_mcp_token: String,
+    pub turn_runtime: Arc<provider_runtime::ThreadTurnRuntime>,
+    pub html_preview_grants:
+        Arc<std::sync::Mutex<std::collections::HashMap<String, (PathBuf, String)>>>,
+    pub local_file_preview_grants:
+        Arc<std::sync::Mutex<std::collections::HashMap<String, (PathBuf, std::time::Instant)>>>,
+    fast_tools_grants: fast_tools_mcp::Grants,
 }
 
 pub struct UiSyncState {
@@ -227,6 +238,20 @@ impl AppState {
 
     pub fn with_db(upstream_url: Option<String>, db_path: Option<PathBuf>) -> Self {
         let mut cfg = ServerConfig::from_env_and_args();
+        // Unit tests must never read or write the developer's real ~/.saint (settings,
+        // keybindings, secrets, worktrees): rebase every state path into a per-process temp dir.
+        #[cfg(test)]
+        {
+            let base = std::env::temp_dir().join(format!("saint-unit-{}", std::process::id()));
+            cfg.state_dir = base.join("userdata");
+            cfg.db_path = cfg.state_dir.join("state.sqlite");
+            cfg.settings_path = cfg.state_dir.join("settings.json");
+            cfg.keybindings_path = cfg.state_dir.join("keybindings.json");
+            cfg.attachments_dir = cfg.state_dir.join("attachments");
+            cfg.logs_dir = cfg.state_dir.join("logs");
+            cfg.worktrees_dir = base.join("worktrees");
+            cfg.base_dir = base;
+        }
         cfg.upstream_url = upstream_url.clone();
         if let Some(ref p) = db_path {
             cfg.db_path = p.clone();
@@ -242,13 +267,10 @@ impl AppState {
     }
 
     fn from_config_inner(config: ServerConfig, db_path: Option<PathBuf>, open_rw_db: bool) -> Self {
-        let initial_snapshot = db_path
-            .as_deref()
-            .map(orchestration_routes::replay_snapshot_from_sqlite)
-            .unwrap_or_default();
         let db = if open_rw_db {
             if let Some(ref p) = db_path {
                 SqliteStore::open_and_migrate(p)
+                    .inspect_err(|error| tracing::error!(%error, "Database migration failed"))
                     .ok()
                     .map(|s| Arc::new(std::sync::Mutex::new(s)))
             } else {
@@ -260,6 +282,10 @@ impl AppState {
         } else {
             None
         };
+        let initial_snapshot = db_path
+            .as_deref()
+            .map(orchestration_routes::replay_snapshot_from_sqlite)
+            .unwrap_or_default();
         let initial_event_seq = db
             .as_ref()
             .and_then(|d| d.lock().ok()?.orchestration_max_sequence().ok())
@@ -283,13 +309,18 @@ impl AppState {
             }
             ui
         };
-        let keybindings = Arc::new(keybindings::KeybindingsRuntime::new(config.keybindings_path.clone()));
+        let keybindings = Arc::new(keybindings::KeybindingsRuntime::new(
+            config.keybindings_path.clone(),
+        ));
         let http_client = Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap_or_else(|_| Client::new());
         Self {
-            upstream_url: config.upstream_url.as_ref().map(|u| u.trim_end_matches('/').to_string()),
+            upstream_url: config
+                .upstream_url
+                .as_ref()
+                .map(|u| u.trim_end_matches('/').to_string()),
             db_path,
             db,
             config: Arc::new(config),
@@ -303,6 +334,7 @@ impl AppState {
             event_seq: Arc::new(std::sync::atomic::AtomicI64::new(initial_event_seq)),
             settings_cache: Arc::new(std::sync::RwLock::new(None)),
             provider_statuses_cache: Arc::new(std::sync::RwLock::new(None)),
+            provider_statuses_refresh: Arc::new(std::sync::Mutex::new(())),
             editors_cache: Arc::new(std::sync::OnceLock::new()),
             claude_sessions: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             editor: crate::rpc::editor::EditorIntelligenceRuntime::new(),
@@ -316,13 +348,26 @@ impl AppState {
             active_ws_connections: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             last_ws_activity_at: Arc::new(std::sync::Mutex::new(std::time::Instant::now())),
             active_turn_cancels: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            turn_runtime: Arc::new(provider_runtime::ThreadTurnRuntime::new()),
             html_preview_grants: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
-            fast_tools_mcp_token: format!("ft-{}", uuid::Uuid::new_v4()),
+            local_file_preview_grants: Arc::new(std::sync::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
+            fast_tools_grants: Default::default(),
         }
     }
 
     /// Backfills shipped keybindings into the user's file and publishes `configUpdated`
     /// whenever the file changes outside the server (another editor, a synced copy).
+    /// Probes provider CLIs and detects editors off the request path at startup,
+    /// so the first `server.getConfig` does not wait on CLI spawns.
+    pub fn warm_config_caches(&self) {
+        let state = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let _ = crate::rpc::server_and_provider::build_config_payload(&state);
+        });
+    }
+
     pub fn start_keybindings_runtime(&self) {
         if let Err(error) = self.keybindings.sync_defaults_on_startup() {
             tracing::warn!(error = %error.message(), "keybindings startup sync failed");
@@ -348,8 +393,11 @@ impl AppState {
 
 pub fn build_router(state: AppState) -> Router {
     let standalone = state.upstream_url.is_none();
-    let mut router = Router::new()
-        .route("/health", get(health_handler))
+    let shared = Arc::new(state);
+    // The `/api/rust/*` routes are internal/diagnostic: they read workspaces and dispatch
+    // commands without client scoping, so they demand the same auth as every other route and
+    // are refused outright on a server shared by several desktops.
+    let rust_routes = Router::new()
         .route("/api/rust/health", get(rust_health_handler))
         .route(
             "/api/rust/workspace/list",
@@ -364,7 +412,10 @@ pub fn build_router(state: AppState) -> Router {
             "/api/rust/git/branches",
             get(git_routes::git_branches_handler),
         )
-        .route("/api/rust/db/projects", get(db_routes::list_projects_handler))
+        .route(
+            "/api/rust/db/projects",
+            get(db_routes::list_projects_handler),
+        )
         .route("/api/rust/db/threads", get(db_routes::list_threads_handler))
         .route("/api/rust/db/todos", get(db_routes::list_todos_handler))
         .route("/api/rust/db/flows", get(db_routes::list_flows_handler))
@@ -387,7 +438,14 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/rust/threads/turn/stream",
             post(orchestration_routes::stream_turn_handler),
-        );
+        )
+        .route_layer(axum::middleware::from_fn_with_state(
+            shared.clone(),
+            guard_internal_rust_routes,
+        ));
+    let mut router = Router::new()
+        .route("/health", get(health_handler))
+        .merge(rust_routes);
 
     if standalone {
         router = router
@@ -439,47 +497,104 @@ pub fn build_router(state: AppState) -> Router {
                 "/api/auth/clients/revoke-others",
                 post(auth::post_revoke_other_clients).options(http_native::options_cors_preflight),
             )
-            .route("/api/workspace/upload", post(http_native::post_workspace_upload))
-            .route("/api/workspace/download", get(http_native::get_workspace_download))
+            .route(
+                "/api/workspace/upload",
+                post(http_native::post_workspace_upload)
+                    .options(http_native::options_cors_preflight)
+                    .layer(axum::extract::DefaultBodyLimit::max(256 * 1024 * 1024)),
+            )
+            .route(
+                "/api/workspace/download",
+                get(http_native::get_workspace_download),
+            )
             .route("/api/local-image", get(http_native::get_local_image))
             .route(
                 "/api/attachments/upload",
-                post(http_native::post_attachment_upload).options(http_native::options_cors_preflight),
+                post(http_native::post_attachment_upload)
+                    .options(http_native::options_cors_preflight)
+                    .layer(axum::extract::DefaultBodyLimit::max(25 * 1024 * 1024)),
             )
             .route(
                 "/api/attachments/cancel",
-                post(http_native::post_attachment_cancel).options(http_native::options_cors_preflight),
+                post(http_native::post_attachment_cancel)
+                    .options(http_native::options_cors_preflight),
             )
             .route("/api/attachments/{*path}", get(http_native::get_attachment))
             .route("/attachments/{*path}", get(http_native::get_attachment))
-            .route("/api/desktop/shutdown", post(http_native::post_desktop_shutdown))
+            .route(
+                "/api/desktop/shutdown",
+                post(http_native::post_desktop_shutdown),
+            )
             .route(
                 "/api/desktop/computer/emergency-stop",
                 post(http_native::post_computer_emergency_stop)
                     .options(http_native::options_cors_preflight),
             )
-            .route("/api/html-preview/{*path}", get(http_native::get_html_preview))
-            .route("/api/project-favicon", get(http_native::get_project_favicon))
+            .route(
+                "/api/html-preview/{*path}",
+                get(http_native::get_html_preview),
+            )
+            .route(
+                "/api/project-favicon",
+                get(http_native::get_project_favicon),
+            )
             .route("/api/site-favicon", get(http_native::get_site_favicon))
             .route(
                 "/api/library/upload",
-                post(http_native::post_library_upload).options(http_native::options_cors_preflight),
+                post(http_native::post_library_upload)
+                    .options(http_native::options_cors_preflight)
+                    .layer(axum::extract::DefaultBodyLimit::max(25 * 1024 * 1024)),
             )
             .route("/api/thread-export", get(http_native::get_thread_export))
             .route("/api/editor-icon", get(http_native::get_editor_icon))
             .route(
                 "/api/voice/transcribe",
-                post(http_native::post_voice_transcribe).options(http_native::options_cors_preflight),
+                post(http_native::post_voice_transcribe)
+                    .options(http_native::options_cors_preflight)
+                    .layer(axum::extract::DefaultBodyLimit::max(10 * 1024 * 1024)),
             )
-            .route("/api/remote-ssh/state", get(http_native::get_remote_ssh_state))
-            .route("/api/lan-relay/session", get(http_native::get_lan_relay_session))
+            .route(
+                "/api/remote-ssh/state",
+                get(http_native::get_remote_ssh_state),
+            )
+            .route(
+                "/api/lan-relay/session",
+                get(http_native::get_lan_relay_session),
+            )
             .route(
                 "/api/mcp/fast-tools",
                 post(fast_tools_mcp::post_mcp_fast_tools),
-            );
+            )
+            .route("/mcp", post(fast_tools_mcp::post_mcp_fast_tools))
+            .route("/mcp/external", post(fast_tools_mcp::post_mcp_fast_tools));
     }
 
-    router.fallback(proxy_fallback).with_state(Arc::new(state))
+    router.fallback(proxy_fallback).with_state(shared)
+}
+
+async fn guard_internal_rust_routes(
+    axum::extract::State(state): axum::extract::State<Arc<AppState>>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    if state.config.client_scoped {
+        return (
+            axum::http::StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "This is only available to the server's owner." })),
+        )
+            .into_response();
+    }
+    if state.config.requires_auth()
+        && auth::authenticate_request(&state, request.headers(), request.uri().query()).is_none()
+    {
+        return (
+            axum::http::StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": "Unauthorized" })),
+        )
+            .into_response();
+    }
+    next.run(request).await
 }
 
 async fn rust_health_handler(State(state): State<Arc<AppState>>) -> Json<HealthResponse> {
@@ -557,8 +672,14 @@ async fn proxy_fallback(State(state): State<Arc<AppState>>, req: Request) -> Res
                     ws_proxy::handle_ws_upgrade(ws, uri, headers, state).await
                 } else if uri.path() == "/ws/bootstrap" {
                     rpc_ws::handle_native_ws_bootstrap(ws, headers, state).await
-                } else {
+                } else if matches!(uri.path(), "/" | "/ws" | "/ws/feature") {
                     rpc_ws::handle_native_ws_feature(ws, uri, headers, state).await
+                } else {
+                    (
+                        StatusCode::NOT_FOUND,
+                        Json(serde_json::json!({ "error": "Unknown WebSocket endpoint.", "path": uri.path() })),
+                    )
+                        .into_response()
                 }
             }
             Err(rejection) => rejection.into_response(),
@@ -641,6 +762,37 @@ mod tests {
     use tokio::net::TcpListener;
 
     #[tokio::test]
+    async fn internal_rust_routes_require_auth_and_refuse_shared_servers() {
+        async fn status_for(state: AppState, path: &str) -> reqwest::StatusCode {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            let app = build_router(state);
+            let server = tokio::spawn(async move {
+                axum::serve(listener, app).await.expect("serve");
+            });
+            let status = reqwest::get(format!("http://{addr}{path}"))
+                .await
+                .expect("request")
+                .status();
+            server.abort();
+            status
+        }
+
+        let mut token_state = AppState::new(None);
+        Arc::make_mut(&mut token_state.config).auth_token = Some("secret-token".into());
+        for path in ["/api/rust/workspace/list?path=.", "/api/rust/orchestration/snapshot"] {
+            assert_eq!(status_for(token_state.clone(), path).await, 401, "{path}");
+        }
+
+        let mut shared_state = AppState::new(None);
+        Arc::make_mut(&mut shared_state.config).client_scoped = true;
+        assert_eq!(status_for(shared_state, "/api/rust/db/projects").await, 403);
+
+        // A plain loopback desktop server keeps them open.
+        assert_eq!(status_for(AppState::new(None), "/api/rust/health").await, 200);
+    }
+
+    #[tokio::test]
     async fn health_returns_rust_runtime() {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");
@@ -710,7 +862,7 @@ mod tests {
         use futures_util::{SinkExt, StreamExt};
         use tokio_tungstenite::{
             connect_async,
-            tungstenite::{Message as TungMessage, client::IntoClientRequest},
+            tungstenite::{client::IntoClientRequest, Message as TungMessage},
         };
 
         let upstream_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -811,10 +963,7 @@ mod tests {
 
     #[tokio::test]
     async fn workspace_endpoints_list_read_and_block_traversal() {
-        let dir = std::env::temp_dir().join(format!(
-            "saint-rust-ws-test-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("saint-rust-ws-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("mkdir");
         std::fs::write(dir.join("hello.txt"), "rust-native-read").expect("write");
@@ -930,10 +1079,8 @@ mod tests {
 
     #[tokio::test]
     async fn persists_orchestration_events_to_sqlite_and_validates_flow_dag() {
-        let db_file = std::env::temp_dir().join(format!(
-            "saint-rust-orch-{}.sqlite",
-            std::process::id()
-        ));
+        let db_file =
+            std::env::temp_dir().join(format!("saint-rust-orch-{}.sqlite", std::process::id()));
         let _ = std::fs::remove_file(&db_file);
         {
             let store = saint_sqlite::SqliteStore::open(&db_file).expect("open db");
@@ -1017,10 +1164,12 @@ mod tests {
     async fn streams_provider_events_over_sse() {
         let mut registry = ProviderRegistry::default();
         let script = r#"echo '{"type":"assistant","message":{"content":[{"type":"text","text":"sse-ok"}]}}'; echo '{"type":"result","is_error":false}'"#;
-        registry.register(Arc::new(saint_providers::claude::ClaudeCliAdapter::with_args(
-            "sh",
-            vec!["-c".to_string(), script.to_string()],
-        )));
+        registry.register(Arc::new(
+            saint_providers::claude::ClaudeCliAdapter::with_args(
+                "sh",
+                vec!["-c".to_string(), script.to_string()],
+            ),
+        ));
         let mut state = AppState::new(None);
         state.providers = Arc::new(registry);
 
@@ -1062,7 +1211,9 @@ mod tests {
         use axum::{extract::ws::WebSocketUpgrade, http::HeaderMap};
         use tokio_tungstenite::{connect_async, tungstenite::client::IntoClientRequest};
 
-        let upstream_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind upstream");
+        let upstream_listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind upstream");
         let upstream_addr = upstream_listener.local_addr().expect("upstream addr");
         let upstream_app = Router::new()
             .route(
@@ -1081,7 +1232,10 @@ mod tests {
                     if origin == format!("http://{host}") {
                         (StatusCode::OK, host)
                     } else {
-                        (StatusCode::FORBIDDEN, format!("origin={origin} host={host}"))
+                        (
+                            StatusCode::FORBIDDEN,
+                            format!("origin={origin} host={host}"),
+                        )
                     }
                 }),
             )
@@ -1127,7 +1281,10 @@ mod tests {
             .await
             .expect("post /api/check-origin");
         assert_eq!(http_resp.status(), StatusCode::OK);
-        assert_eq!(http_resp.text().await.expect("body"), proxy_addr.to_string());
+        assert_eq!(
+            http_resp.text().await.expect("body"),
+            proxy_addr.to_string()
+        );
 
         let mut ws_req = format!("ws://{proxy_addr}/ws")
             .into_client_request()

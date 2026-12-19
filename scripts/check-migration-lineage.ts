@@ -2,6 +2,7 @@
 // Purpose: Fail closed when a released migration's (id, name) tracker identity changes.
 // Layer: CI preflight
 
+import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
@@ -72,6 +73,12 @@ const aliasesBlockPattern = /export const MIGRATION_LINEAGE_ALIASES[^=]*=\s*\[([
 const aliasPattern = /historicalId:\s*(\d+),\s*(?:\/\/[^\n]*\n\s*)*historicalName:\s*"([^"]+)"/gu;
 
 export function parseMigrationLineage(source: string): MigrationLineageEntry[] {
+  if (source.startsWith("-- Frozen TypeScript")) {
+    return Array.from(source.matchAll(/^-- migration (\d+) (\w+)$/gmu), (match) => ({
+      id: Number(match[1]),
+      name: match[2]!,
+    }));
+  }
   const block = entriesBlockPattern.exec(source);
   if (block === null || block[1] === undefined) {
     throw new Error(`Could not locate the migrationEntries array in ${migrationsFile}.`);
@@ -92,6 +99,9 @@ export function parseMigrationLineage(source: string): MigrationLineageEntry[] {
  * — only a parsed-but-empty block would be suspicious, and that reads the same.
  */
 export function parseMigrationLineageAllowances(source: string): MigrationLineageAllowance[] {
+  if (source.startsWith("-- Frozen TypeScript")) {
+    return [{ id: 54, name: "ProjectPullRequestPins" }];
+  }
   const block = aliasesBlockPattern.exec(source);
   if (block === null || block[1] === undefined) {
     return [];
@@ -190,7 +200,11 @@ function currentMigrationLineageFamily(): MigrationLineageFamily {
   const versionAt = (path: string): unknown =>
     (JSON.parse(readFileSync(resolve(repoRoot, path), "utf8")) as { version?: unknown }).version;
   return resolveMigrationLineageFamily(
-    versionAt("apps/server/package.json"),
+    existsSync(resolve(repoRoot, "apps/server/package.json"))
+      ? versionAt("apps/server/package.json")
+      : /^version\s*=\s*"([^"]+)"/mu.exec(
+          readFileSync(resolve(repoRoot, "Cargo.toml"), "utf8"),
+        )?.[1],
     versionAt("apps/desktop-rust/package.json"),
   );
 }
@@ -241,22 +255,25 @@ export function groupViolationsByPair(
 
 function main(): void {
   const migrationsPath = resolve(repoRoot, migrationsFile);
-  if (!existsSync(migrationsPath)) {
-    const rustSchema = resolve(repoRoot, "crates/saint-sqlite/src/schema.sql");
-    if (!existsSync(rustSchema)) {
-      console.error(
-        "Neither legacy Migrations.ts nor Rust crates/saint-sqlite/src/schema.sql exists.",
-      );
-      process.exitCode = 1;
-      return;
-    }
-    console.log(
-      "Migration lineage check passed: managed by native Rust canonical schema (crates/saint-sqlite/src/schema.sql).",
-    );
-    return;
-  }
-  const currentSource = readFileSync(migrationsPath, "utf8");
+  const native = !existsSync(migrationsPath);
+  const currentSource = readFileSync(
+    native ? resolve(repoRoot, "crates/saint-sqlite/src/legacy.sql") : migrationsPath,
+    "utf8",
+  );
   const currentEntries = parseMigrationLineage(currentSource);
+  if (native) {
+    // Last TypeScript migrationEntries (5061638e78). The compatibility path is frozen.
+    const pairs = currentEntries.map(({ id, name }) => String(id) + " " + name).join("\n");
+    if (
+      createHash("sha256").update(pairs).digest("hex") !==
+      "c4a8eda9879ca4c299582c3cf22265d3150f9aab22def7ca520cd32286b725e1"
+    ) {
+      throw new Error(
+        "Rust legacy migration IDs or names differ from the 145 TypeScript migrations.",
+      );
+    }
+    console.log("Verified all 145 TypeScript migration identities in legacy.sql.");
+  }
   const allowances = [
     ...parseMigrationLineageAllowances(currentSource),
     ...HANDLED_RELEASED_DIVERGENCES,

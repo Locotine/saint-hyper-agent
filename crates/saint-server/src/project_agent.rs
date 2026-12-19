@@ -8,15 +8,23 @@
 use std::path::PathBuf;
 
 use chrono::Utc;
+use saint_sqlite::repo_features::{AutomationCreateParams, AutomationUpdateParams};
 use saint_sqlite::repo_project_agent::{
-    ProjectAgentConfigFullParams, default_project_agent_limits_json,
+    default_project_agent_limits_json, ProjectAgentConfigFullParams,
+    PROJECT_AGENT_SEED_INSTRUCTIONS,
 };
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use uuid::Uuid;
 
-use crate::AppState;
 use crate::project_agent_library as lib;
 use crate::rpc_ws::RpcError;
+use crate::AppState;
+
+#[path = "project_agent_wake.rs"]
+pub(crate) mod wake;
+
+#[path = "project_agent_playbook.rs"]
+mod playbook;
 
 fn now_iso() -> String {
     Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
@@ -77,7 +85,13 @@ fn build_overview(state: &AppState, project_id: &str) -> Result<Value, RpcError>
         .map_err(|e| RpcError::new(e.to_string()))?;
 
     let (configured, config_val, coordinator_status) = match cfg {
-        Some(ref c) => (true, c.to_contract_json(), c.coordinator_status()),
+        Some(ref c) => (
+            true,
+            c.to_contract_json(),
+            guard
+                .project_agent_coordinator_status(c)
+                .map_err(|e| RpcError::new(e.to_string()))?,
+        ),
         None => (false, Value::Null, "unconfigured"),
     };
 
@@ -98,6 +112,7 @@ fn build_overview(state: &AppState, project_id: &str) -> Result<Value, RpcError>
 
 /// Builds the initial `snapshot` event for `projectAgent.subscribe`.
 pub fn initial_snapshot_event(state: &AppState, project_id: &str) -> Result<Value, RpcError> {
+    require_hub(state, project_id)?;
     let overview = build_overview(state, project_id)?;
     Ok(json!({
         "type": "snapshot",
@@ -116,7 +131,23 @@ fn require_project_exists(state: &AppState, project_id: &str) -> Result<Value, R
     guard
         .get_project_json(project_id)
         .map_err(|e| RpcError::new(e.to_string()))?
-        .ok_or_else(|| RpcError::with_code(format!("Project '{project_id}' was not found."), "NOT_FOUND"))
+        .ok_or_else(|| {
+            RpcError::with_code(
+                format!("Project '{project_id}' was not found."),
+                "NOT_FOUND",
+            )
+        })
+}
+
+fn require_hub(state: &AppState, project_id: &str) -> Result<Value, RpcError> {
+    let project = require_project_exists(state, project_id)?;
+    if project["kind"] != "group" {
+        return Err(RpcError::with_code(
+            "The coordinator is only available on hubs.",
+            "INVALID_INPUT",
+        ));
+    }
+    Ok(project)
 }
 
 struct ResolvedLibrary {
@@ -197,6 +228,17 @@ fn save_receipt(
 
 /// Dispatches all `projectAgent.*` and `projectAgent.library.*` RPC methods.
 pub async fn handle(state: &AppState, method: &str, params: Value) -> Result<Value, RpcError> {
+    if matches!(
+        method,
+        "projectAgent.getOverview"
+            | "projectAgent.listActivity"
+            | "projectAgent.listDocuments"
+            | "projectAgent.listTasks"
+            | "projectAgent.listThreadIndex"
+    ) || method.starts_with("projectAgent.library.")
+    {
+        require_hub(state, req_str(&params, "projectId")?)?;
+    }
     match method {
         "projectAgent.getOverview" => {
             let project_id = req_str(&params, "projectId")?;
@@ -378,13 +420,7 @@ async fn handle_configure(state: &AppState, params: Value) -> Result<Value, RpcE
     if let Some(prev) = replay_receipt(state, request_id)? {
         return Ok(prev);
     }
-    let project = require_project_exists(state, project_id)?;
-    if project["kind"].as_str() != Some("group") {
-        return Err(RpcError::with_code(
-            "The coordinator is only available on hubs.",
-            "INVALID_INPUT",
-        ));
-    }
+    let project = require_hub(state, project_id)?;
 
     let model_selection = params
         .get("coordinatorModelSelection")
@@ -426,13 +462,9 @@ async fn handle_configure(state: &AppState, params: Value) -> Result<Value, RpcE
                 .map(ToString::to_string)
         })
         .unwrap_or_else(|| "Coordinator".to_string());
-    let coordinator_thread_id = existing_cfg
-        .as_ref()
-        .map(|c| c.coordinator_thread_id.clone())
-        .unwrap_or_else(|| format!("coord-{}", Uuid::new_v4()));
-
     let limits_json = match params.get("limits").filter(|v| v.is_object()) {
-        Some(v) => serde_json::to_string(v).unwrap_or_else(|_| default_project_agent_limits_json().to_string()),
+        Some(v) => serde_json::to_string(v)
+            .unwrap_or_else(|_| default_project_agent_limits_json().to_string()),
         None => existing_cfg
             .as_ref()
             .map(|c| c.limits.to_string())
@@ -446,9 +478,11 @@ async fn handle_configure(state: &AppState, params: Value) -> Result<Value, RpcE
     let provider_options_json = match params.get("coordinatorProviderOptions") {
         Some(v) if v.is_object() => Some(v.to_string()),
         Some(Value::Null) => None,
-        _ => existing_cfg
-            .as_ref()
-            .and_then(|c| c.coordinator_provider_options.as_ref().map(Value::to_string)),
+        _ => existing_cfg.as_ref().and_then(|c| {
+            c.coordinator_provider_options
+                .as_ref()
+                .map(Value::to_string)
+        }),
     };
     let worker_routing_json = match params.get("workerRouting") {
         Some(v) if v.is_object() => Some(v.to_string()),
@@ -470,12 +504,16 @@ async fn handle_configure(state: &AppState, params: Value) -> Result<Value, RpcE
     let coordinator_icon = match params.get("coordinatorIcon") {
         Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
         Some(Value::Null) => None,
-        _ => existing_cfg.as_ref().and_then(|c| c.coordinator_icon.clone()),
+        _ => existing_cfg
+            .as_ref()
+            .and_then(|c| c.coordinator_icon.clone()),
     };
     let coordinator_color = match params.get("coordinatorColor") {
         Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
         Some(Value::Null) => None,
-        _ => existing_cfg.as_ref().and_then(|c| c.coordinator_color.clone()),
+        _ => existing_cfg
+            .as_ref()
+            .and_then(|c| c.coordinator_color.clone()),
     };
     let auto_memory_enabled = params
         .get("autoMemoryEnabled")
@@ -484,7 +522,8 @@ async fn handle_configure(state: &AppState, params: Value) -> Result<Value, RpcE
         .unwrap_or(false);
     let library_path = match params.get("libraryPath") {
         Some(Value::String(s)) if !s.trim().is_empty() => {
-            let candidate = lib::resolve_library_root(&state.config.state_dir, project_id, Some(s))?;
+            let candidate =
+                lib::resolve_library_root(&state.config.state_dir, project_id, Some(s))?;
             lib::assert_library_root_location(
                 &candidate,
                 &state.config.state_dir,
@@ -509,7 +548,9 @@ async fn handle_configure(state: &AppState, params: Value) -> Result<Value, RpcE
             Some(s.trim().to_string())
         }
         Some(Value::Null) => None,
-        _ => existing_cfg.as_ref().and_then(|c| c.library_remote_url.clone()),
+        _ => existing_cfg
+            .as_ref()
+            .and_then(|c| c.library_remote_url.clone()),
     };
     let library_push_on_change = params
         .get("libraryPushOnChange")
@@ -519,30 +560,74 @@ async fn handle_configure(state: &AppState, params: Value) -> Result<Value, RpcE
     let expected_revision = params.get("expectedRevision").and_then(Value::as_i64);
     let imported_instructions = params.get("importedInstructions").and_then(Value::as_str);
 
-    let cfg_row = {
-        let db = state
-            .db
-            .as_ref()
-            .ok_or_else(|| RpcError::new("Database unavailable"))?;
-        let guard = db
-            .lock()
-            .map_err(|_| RpcError::new("Database lock poisoned"))?;
-        if existing_cfg.is_none() {
-            let now = now_iso();
-            let _ = guard.upsert_thread(
-                &coordinator_thread_id,
-                project_id,
-                &coordinator_name,
-                &model_selection_json,
-                "full-access",
-                "default",
-                None,
-                None,
-                "local",
-                &now,
-                &now,
-            );
+    let project_title = project["title"].as_str().unwrap_or_default().to_string();
+    let is_first_configure = existing_cfg.is_none();
+
+    // Coordinator thread: reuse the configured one; on a first configure adopt a
+    // thread a failed earlier attempt already created, else create it through
+    // orchestration so clients receive the thread events.
+    let coordinator_thread_id = match existing_cfg.as_ref() {
+        Some(c) => c.coordinator_thread_id.clone(),
+        None => {
+            let fallback_title = format!("{project_title} Coordinator");
+            let reusable = with_db(state, |guard| {
+                guard
+                    .list_threads(Some(project_id))
+                    .map_err(|e| RpcError::new(e.to_string()))
+            })?
+            .into_iter()
+            .find(|t| t.title == coordinator_name || t.title == fallback_title)
+            .map(|t| t.thread_id);
+            match reusable {
+                Some(id) => id,
+                None => {
+                    let thread_id = Uuid::new_v4().to_string();
+                    crate::rpc::orchestration::dispatch_command(
+                        std::sync::Arc::new(state.clone()),
+                        json!({
+                            "type": "thread.create",
+                            "commandId": format!("cmd-{}", Uuid::new_v4()),
+                            "threadId": thread_id,
+                            "projectId": project_id,
+                            "title": coordinator_name,
+                            "modelSelection": model_selection,
+                            "runtimeMode": "approval-required",
+                            "interactionMode": "default",
+                            "envMode": "local",
+                            "branch": null,
+                            "worktreePath": null,
+                            "createdAt": now_iso(),
+                        }),
+                    )
+                    .await
+                    .map_err(|e| {
+                        RpcError::new(format!(
+                            "Failed to create coordinator thread: {}",
+                            e.message
+                        ))
+                    })?;
+                    thread_id
+                }
+            }
         }
+    };
+
+    let cfg = with_db(state, |guard| {
+        // Same idempotency for the heartbeat automation: adopt one a past attempt created.
+        let automation_id = match existing_cfg.as_ref().and_then(|c| c.automation_id.clone()) {
+            Some(id) => Some(id),
+            None => guard
+                .list_automations_full(Some(project_id), false)
+                .map_err(|e| RpcError::new(e.to_string()))?
+                .into_iter()
+                .find(|d| {
+                    d["mode"] == "heartbeat"
+                        && d.pointer("/schedule/type").and_then(Value::as_str)
+                            == Some("project-event")
+                        && d["sourceThreadId"].as_str() == Some(coordinator_thread_id.as_str())
+                })
+                .and_then(|d| d["id"].as_str().map(ToString::to_string)),
+        };
         let cfg = guard
             .upsert_project_agent_config_full(
                 &ProjectAgentConfigFullParams {
@@ -554,8 +639,8 @@ async fn handle_configure(state: &AppState, params: Value) -> Result<Value, RpcE
                     worker_routing_json,
                     limits_json,
                     capture_enabled,
-                    enabled: existing_cfg.as_ref().map(|c| c.enabled).unwrap_or(true),
-                    automation_id: existing_cfg.as_ref().and_then(|c| c.automation_id.clone()),
+                    enabled: true,
+                    automation_id,
                     goal,
                     icon,
                     coordinator_icon,
@@ -570,34 +655,76 @@ async fn handle_configure(state: &AppState, params: Value) -> Result<Value, RpcE
             .map_err(|e| RpcError::new(e.to_string()))?
             .map_err(|msg| RpcError::with_code(msg, "CONFLICT"))?;
 
-        // Seed instructions.md on first configure (or if importedInstructions supplied).
-        let has_instructions = guard
-            .get_project_agent_document_head(project_id, "instructions.md")
+        let has_documents = !guard
+            .list_project_agent_documents(project_id, None)
             .map_err(|e| RpcError::new(e.to_string()))?
-            .is_some();
-        if let Some(imported) = imported_instructions {
-            let _ = guard.write_project_agent_document(
-                project_id,
-                "instructions.md",
-                None,
-                imported,
-                "user",
-                None,
-                &json!([]),
-                None,
-            );
-        } else if !has_instructions {
-            let _ = guard.write_project_agent_document(
-                project_id,
-                "instructions.md",
-                Some(0),
-                "# Instructions\n",
-                "system",
-                None,
-                &json!([]),
-                None,
-            );
+            .is_empty();
+        if !has_documents {
+            seed_project_documents(state, guard, project_id, imported_instructions)?;
         }
+        Ok(cfg)
+    })?;
+
+    import_coordinator_greeting(
+        state,
+        &cfg.coordinator_thread_id,
+        params.get("userDisplayName").and_then(Value::as_str),
+    )?;
+
+    let cfg = if cfg.automation_id.is_none() {
+        create_coordinator_heartbeat(state, &cfg, model_selection)?
+    } else {
+        cfg
+    };
+    with_db(state, |guard| {
+        ensure_project_bot_playbook(state, guard, project_id)
+    })?;
+
+    let coordinator_model_changed = existing_cfg
+        .as_ref()
+        .is_some_and(|c| &c.coordinator_model_selection != model_selection);
+    if coordinator_model_changed {
+        // Apply the new model to the live coordinator thread; the stored selection
+        // diverging from the bound session is what rebinds the next turn.
+        let _ = crate::rpc::orchestration::dispatch_command(
+            std::sync::Arc::new(state.clone()),
+            json!({
+                "type": "thread.meta.update",
+                "commandId": format!("cmd-{}", Uuid::new_v4()),
+                "threadId": coordinator_thread_id,
+                "modelSelection": model_selection,
+                "createdAt": now_iso(),
+            }),
+        )
+        .await;
+    }
+    if let Some(automation_id) = cfg.automation_id.as_deref() {
+        refresh_coordinator_heartbeat(
+            state,
+            automation_id,
+            coordinator_model_changed.then_some(model_selection),
+        )?;
+        // A model change runs the heartbeat once so the coordinator picks up the new
+        // model right away (TypeScript `configure`); a failed run does not fail configure.
+        if coordinator_model_changed
+            && cfg.enabled
+            && cfg.paused_at.is_none()
+            && cfg.archived_at.is_none()
+        {
+            if let Err(err) = crate::rpc::features::run_automation_now(
+                &std::sync::Arc::new(state.clone()),
+                automation_id,
+            ) {
+                tracing::warn!(%project_id, err = %err.message, "coordinator heartbeat run failed");
+            }
+        }
+    }
+
+    let latest = with_db(state, |guard| {
+        let latest = guard
+            .get_project_agent_config_row(project_id)
+            .map_err(|e| RpcError::new(e.to_string()))?
+            .ok_or_else(|| RpcError::new("Project Coordinator is not configured."))?;
         let act = guard
             .append_project_agent_activity(
                 project_id,
@@ -607,17 +734,425 @@ async fn handle_configure(state: &AppState, params: Value) -> Result<Value, RpcE
                 None,
                 None,
                 None,
-                &format!("Updated project coordinator ({coordinator_name})."),
+                if is_first_configure {
+                    "Configured Project Coordinator."
+                } else {
+                    "Updated Project Coordinator settings."
+                },
             )
             .map_err(|e| RpcError::new(e.to_string()))?;
-        publish_event(state, json!({ "type": "config-upserted", "config": cfg.to_contract_json() }));
-        publish_event(state, json!({ "type": "activity-appended", "activity": act }));
-        cfg
-    };
-    let _ = cfg_row;
+        publish_event(
+            state,
+            json!({ "type": "activity-appended", "activity": act }),
+        );
+        Ok(latest)
+    })?;
+    // Publish the persisted row (with automationId and the real revision).
+    publish_event(
+        state,
+        json!({ "type": "config-upserted", "config": latest.to_contract_json() }),
+    );
     let overview = build_overview(state, project_id)?;
     save_receipt(state, request_id, project_id, "configure", &overview);
     Ok(overview)
+}
+
+/// Runs `f` with the locked store.
+fn with_db<T>(
+    state: &AppState,
+    f: impl FnOnce(&saint_sqlite::SqliteStore) -> Result<T, RpcError>,
+) -> Result<T, RpcError> {
+    let db = state
+        .db
+        .as_ref()
+        .ok_or_else(|| RpcError::new("Database unavailable"))?;
+    let guard = db
+        .lock()
+        .map_err(|_| RpcError::new("Database lock poisoned"))?;
+    f(&guard)
+}
+
+/// Mirrors a document revision to `<stateDir>/project-context/<projectId>/<logicalPath>`.
+fn write_document_mirror(state: &AppState, project_id: &str, logical_path: &str, content: &str) {
+    let disk_path = state
+        .config
+        .state_dir
+        .join("project-context")
+        .join(project_id)
+        .join(logical_path);
+    if let Some(parent) = disk_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Err(error) = std::fs::write(&disk_path, content) {
+        tracing::warn!(path = %disk_path.display(), %error, "failed to mirror hub document");
+    }
+}
+
+/// Documents every new hub starts with (`SEED_DOCUMENTS` in the TypeScript server).
+fn seed_documents() -> [(&'static str, &'static str); 9] {
+    [
+        (
+            "overview.md",
+            "# Overview\n\nCoordinator is not configured.\n",
+        ),
+        ("instructions.md", PROJECT_AGENT_SEED_INSTRUCTIONS),
+        ("notes.md", "# Notes\n\n"),
+        ("decisions.md", "# Decisions\n\n"),
+        ("archived.md", "# Archived\n\n"),
+        ("artifacts/index.md", "# Artifacts\n\n"),
+        (
+            playbook::PROJECT_BOT_PLAYBOOK_PATH,
+            playbook::PROJECT_BOT_PLAYBOOK,
+        ),
+        ("internal/manifest.json", "{}\n"),
+        (
+            "memory/MEMORY.md",
+            "# Memory\n\nCurated memory. Threads write their own notes under memory/threads/.\n",
+        ),
+    ]
+}
+
+/// First-configure setup: seed documents, index the hub's threads, and store
+/// the initial digest.
+fn seed_project_documents(
+    state: &AppState,
+    guard: &saint_sqlite::SqliteStore,
+    project_id: &str,
+    imported_instructions: Option<&str>,
+) -> Result<(), RpcError> {
+    let imported = imported_instructions.filter(|s| !s.trim().is_empty());
+    for (path, seed) in seed_documents() {
+        let content = match imported {
+            Some(text) if path == "instructions.md" => text,
+            _ => seed,
+        };
+        let (_, head) = guard
+            .write_project_agent_document(
+                project_id,
+                path,
+                None,
+                content,
+                "system",
+                None,
+                &json!([]),
+                None,
+            )
+            .map_err(|e| RpcError::new(e.to_string()))?
+            .map_err(|msg| RpcError::with_code(msg, "CONFLICT"))?;
+        write_document_mirror(state, project_id, path, content);
+        publish_event(
+            state,
+            json!({ "type": "document-head-updated", "head": head }),
+        );
+    }
+    if imported.is_some() {
+        let act = guard
+            .append_project_agent_activity(
+                project_id,
+                "document-written",
+                "user",
+                None,
+                None,
+                None,
+                Some(&json!({ "path": "instructions.md" })),
+                "Imported existing project instructions without overwriting newer server content.",
+            )
+            .map_err(|e| RpcError::new(e.to_string()))?;
+        publish_event(
+            state,
+            json!({ "type": "activity-appended", "activity": act }),
+        );
+    }
+    let (upserted, summarized, pending) = guard
+        .index_project_agent_threads(project_id)
+        .map_err(|e| RpcError::new(e.to_string()))?;
+    if !upserted.is_empty() {
+        publish_event(
+            state,
+            json!({ "type": "thread-index-upserted", "projectId": project_id, "threads": upserted }),
+        );
+    }
+    let digest = guard
+        .save_initial_project_agent_digest(project_id, summarized, pending)
+        .map_err(|e| RpcError::new(e.to_string()))?;
+    publish_event(
+        state,
+        json!({ "type": "digest-upserted", "digest": digest }),
+    );
+    Ok(())
+}
+
+/// Creates the hub's project-managed heartbeat automation (project-event
+/// schedule, heartbeat mode on the coordinator thread) and links it to the config.
+/// Name in the coordinator greeting: the given display name, else the home folder's name
+/// (TypeScript `coordinatorWelcomeDisplayName`).
+fn coordinator_welcome_display_name(
+    user_display_name: Option<&str>,
+    home_dir: &std::path::Path,
+) -> String {
+    if let Some(name) = user_display_name.map(str::trim).filter(|s| !s.is_empty()) {
+        return name.to_string();
+    }
+    let home = home_dir.to_string_lossy();
+    home.trim_end_matches(['/', '\\'])
+        .rsplit(['/', '\\'])
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("there")
+        .to_string()
+}
+
+fn coordinator_welcome_text(name: &str) -> String {
+    format!(
+        "Hi {name}, welcome to your new hub. I coordinate the work here: ask for whatever you need, and I'll either answer you directly or start threads to work on things in parallel.\n\nThreads do the work on their own. The Hub panel on the right shows which ones are working, which are done, and which need you. I'll keep an eye on what's running and post updates when something finishes or needs you. You can also ask me to change my instructions, add repositories, or send you scheduled updates."
+    )
+}
+
+/// Deterministic greeting id: SHA-1 of `<threadId>:welcome` shaped as a version-5 UUID
+/// (TypeScript `coordinatorWelcomeMessageId`), so a reconfigure never greets twice.
+fn coordinator_welcome_message_id(thread_id: &str) -> String {
+    use sha1::Digest as _;
+    let mut hash = sha1::Sha1::digest(format!("{thread_id}:welcome").as_bytes());
+    hash[6] = (hash[6] & 0x0f) | 0x50;
+    hash[8] = (hash[8] & 0x3f) | 0x80;
+    let hex = hex::encode(&hash[..16]);
+    format!(
+        "{}-{}-{}-{}-{}",
+        &hex[0..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..32]
+    )
+}
+
+/// Writes the assistant welcome into the coordinator thread once, with the
+/// `thread.message-sent` event the TypeScript `thread.messages.import` command records.
+fn import_coordinator_greeting(
+    state: &AppState,
+    thread_id: &str,
+    user_display_name: Option<&str>,
+) -> Result<(), RpcError> {
+    let message_id = coordinator_welcome_message_id(thread_id);
+    let name = coordinator_welcome_display_name(user_display_name, &state.config.home_dir);
+    let text = coordinator_welcome_text(&name);
+    let now = now_iso();
+    let command_id = format!("project-agent-greeting-{}", Uuid::new_v4());
+    let payload = json!({
+        "threadId": thread_id,
+        "messageId": message_id,
+        "role": "assistant",
+        "text": text,
+        "turnId": Value::Null,
+        "streaming": false,
+        "source": "native",
+        "createdAt": now,
+        "updatedAt": now,
+    });
+    let event_id = format!("ev-{}", Uuid::new_v4());
+    let sequence = with_db(state, |guard| {
+        let already = guard
+            .list_thread_messages_json(thread_id)
+            .map_err(|e| RpcError::new(e.to_string()))?
+            .iter()
+            .any(|m| m["id"].as_str() == Some(message_id.as_str()));
+        if already {
+            return Ok(None);
+        }
+        guard
+            .upsert_thread_message_full(
+                thread_id,
+                &message_id,
+                None,
+                "assistant",
+                &text,
+                false,
+                None,
+                None,
+                None,
+                "native",
+                None,
+                None,
+                &now,
+                &now,
+            )
+            .map_err(|e| RpcError::new(e.to_string()))?;
+        let mut event = saint_sqlite::NewOrchestrationEvent {
+            event_id: event_id.clone(),
+            aggregate_kind: "thread".to_string(),
+            stream_id: thread_id.to_string(),
+            stream_version: 1,
+            event_type: "thread.message-sent".to_string(),
+            occurred_at: now.clone(),
+            command_id: Some(command_id.clone()),
+            causation_event_id: None,
+            correlation_id: Some(command_id.clone()),
+            actor_kind: "server".to_string(),
+            payload_json: payload.to_string(),
+            metadata_json: "{}".to_string(),
+        };
+        let (sequence, _) = guard
+            .append_orchestration_event_auto(&mut event)
+            .map_err(|e| RpcError::new(e.to_string()))?;
+        Ok(Some(sequence))
+    })?;
+    let Some(sequence) = sequence else {
+        return Ok(());
+    };
+    state
+        .event_seq
+        .fetch_max(sequence, std::sync::atomic::Ordering::SeqCst);
+    let _ = state.events.orchestration.send(json!({
+        "sequence": sequence,
+        "eventId": event_id,
+        "aggregateKind": "thread",
+        "aggregateId": thread_id,
+        "type": "thread.message-sent",
+        "occurredAt": now,
+        "commandId": command_id,
+        "causationEventId": Value::Null,
+        "correlationId": command_id,
+        "metadata": {},
+        "payload": payload,
+    }));
+    Ok(())
+}
+
+fn create_coordinator_heartbeat(
+    state: &AppState,
+    cfg: &saint_sqlite::repo_project_agent::ProjectAgentConfigRow,
+    model_selection: &Value,
+) -> Result<saint_sqlite::repo_project_agent::ProjectAgentConfigRow, RpcError> {
+    with_db(state, |guard| {
+        let definition = guard
+            .create_automation_full(&AutomationCreateParams {
+                automation_id: format!("automation:{}", Uuid::new_v4()),
+                project_id: cfg.project_id.clone(),
+                source_thread_id: Some(cfg.coordinator_thread_id.clone()),
+                name: format!("{} events", cfg.coordinator_name),
+                prompt: playbook::PROJECT_BOT_HEARTBEAT_PROMPT.to_string(),
+                schedule_json: json!({ "type": "project-event", "projectId": cfg.project_id })
+                    .to_string(),
+                enabled: true,
+                next_run_at: None,
+                model_selection_json: model_selection.to_string(),
+                provider_options_json: None,
+                runtime_mode: "approval-required".to_string(),
+                interaction_mode: "default".to_string(),
+                worktree_mode: "auto".to_string(),
+                mode: "heartbeat".to_string(),
+                target_thread_id: Some(cfg.coordinator_thread_id.clone()),
+                proposal_state: None,
+                notification_policy: "all".to_string(),
+                heartbeat_cooldown_seconds: 60,
+                max_iterations: None,
+                stop_after_consecutive_failures: Some(3),
+                completion_policy_json: r#"{"type":"none"}"#.to_string(),
+                minimum_interval_seconds: 60,
+                max_runtime_seconds: Some(3600),
+                retry_policy_json: r#"{"type":"none"}"#.to_string(),
+                misfire_policy: "coalesce".to_string(),
+                acknowledged_risks_json: "[]".to_string(),
+                managed_by_project: true,
+            })
+            .map_err(|e| {
+                RpcError::new(format!("Failed to create project-event automation: {e}"))
+            })?;
+        let _ = state.events.automations.send(json!({
+            "type": "definition-upserted",
+            "definition": definition,
+        }));
+        let automation_id = definition["id"].as_str().unwrap_or_default();
+        guard
+            .set_project_agent_automation_id(&cfg.project_id, automation_id, cfg.revision)
+            .map_err(|e| RpcError::new(e.to_string()))?
+            .map_err(|msg| RpcError::with_code(msg, "CONFLICT"))
+    })
+}
+
+/// Keeps the heartbeat automation on the current prompt and, when the
+/// coordinator model changed, on the new model.
+fn refresh_coordinator_heartbeat(
+    state: &AppState,
+    automation_id: &str,
+    model_selection: Option<&Value>,
+) -> Result<(), RpcError> {
+    with_db(state, |guard| {
+        let Some(current) = guard
+            .get_automation_json(automation_id)
+            .map_err(|e| RpcError::new(e.to_string()))?
+        else {
+            return Ok(());
+        };
+        let prompt_stale =
+            current["prompt"].as_str() != Some(playbook::PROJECT_BOT_HEARTBEAT_PROMPT);
+        let model_stale = model_selection.is_some_and(|ms| &current["modelSelection"] != ms);
+        if !prompt_stale && !model_stale {
+            return Ok(());
+        }
+        let update = AutomationUpdateParams {
+            prompt: prompt_stale.then(|| playbook::PROJECT_BOT_HEARTBEAT_PROMPT.to_string()),
+            model_selection_json: model_selection
+                .filter(|_| model_stale)
+                .map(Value::to_string),
+            ..AutomationUpdateParams::default()
+        };
+        if let Some(updated) = guard
+            .update_automation_full(automation_id, &update)
+            .map_err(|e| RpcError::new(format!("Failed to refresh project heartbeat: {e}")))?
+        {
+            let _ = state.events.automations.send(json!({
+                "type": "definition-upserted",
+                "definition": updated,
+            }));
+        }
+        Ok(())
+    })
+}
+
+/// Seeds the coordinator playbook, or refreshes a system-authored copy that
+/// drifted from the bundled text; a user-edited playbook is left alone.
+fn ensure_project_bot_playbook(
+    state: &AppState,
+    guard: &saint_sqlite::SqliteStore,
+    project_id: &str,
+) -> Result<(), RpcError> {
+    let path = playbook::PROJECT_BOT_PLAYBOOK_PATH;
+    let existing = guard
+        .read_project_agent_document(project_id, path, None)
+        .map_err(|e| RpcError::new(e.to_string()))?;
+    let expected = match &existing {
+        None => None,
+        Some(doc) => {
+            let document = &doc["document"];
+            if document["content"].as_str() == Some(playbook::PROJECT_BOT_PLAYBOOK)
+                || document["authorKind"].as_str() != Some("system")
+            {
+                return Ok(());
+            }
+            document["revision"].as_i64()
+        }
+    };
+    let (_, head) = guard
+        .write_project_agent_document(
+            project_id,
+            path,
+            expected,
+            playbook::PROJECT_BOT_PLAYBOOK,
+            "system",
+            None,
+            &json!([]),
+            None,
+        )
+        .map_err(|e| RpcError::new(e.to_string()))?
+        .map_err(|msg| RpcError::with_code(msg, "CONFLICT"))?;
+    write_document_mirror(state, project_id, path, playbook::PROJECT_BOT_PLAYBOOK);
+    publish_event(
+        state,
+        json!({ "type": "document-head-updated", "head": head }),
+    );
+    Ok(())
 }
 
 async fn handle_delete(state: &AppState, params: Value) -> Result<Value, RpcError> {
@@ -666,11 +1201,8 @@ async fn handle_delete(state: &AppState, params: Value) -> Result<Value, RpcErro
             }
         }
         let custom_lib = cfg.as_ref().and_then(|c| c.library_path.clone());
-        let lib_root = lib::resolve_library_root(
-            &state.config.state_dir,
-            project_id,
-            custom_lib.as_deref(),
-        )?;
+        let lib_root =
+            lib::resolve_library_root(&state.config.state_dir, project_id, custom_lib.as_deref())?;
         let library_left = if custom_lib.is_some() && lib_root.exists() {
             Some(lib_root.to_string_lossy().into_owned())
         } else {
@@ -709,9 +1241,7 @@ fn handle_link_project(state: &AppState, params: Value, link: bool) -> Result<Va
         return Ok(prev);
     }
     let _ = require_project_exists(state, project_id)?;
-    if link {
-        let _ = require_project_exists(state, linked_project_id)?;
-    }
+
     {
         let db = state
             .db
@@ -720,14 +1250,27 @@ fn handle_link_project(state: &AppState, params: Value, link: bool) -> Result<Va
         let guard = db
             .lock()
             .map_err(|_| RpcError::new("Database lock poisoned"))?;
-        if link {
-            guard
-                .link_project_agent_project(project_id, linked_project_id)
-                .map_err(|e| RpcError::new(e.to_string()))?;
-        } else {
-            guard
-                .unlink_project_agent_project(project_id, linked_project_id)
-                .map_err(|e| RpcError::new(e.to_string()))?;
+        let linked = guard
+            .get_project_json(linked_project_id)
+            .map_err(|e| RpcError::new(e.to_string()))?;
+        if link && linked.is_none() {
+            return Err(RpcError::with_code(
+                format!("Project '{linked_project_id}' was not found."),
+                "NOT_FOUND",
+            ));
+        }
+        let title = linked
+            .as_ref()
+            .and_then(|p| p["title"].as_str())
+            .unwrap_or(linked_project_id);
+        if let Some(activity) = guard
+            .update_project_agent_link(project_id, linked_project_id, link, title)
+            .map_err(|e| RpcError::new(e.to_string()))?
+        {
+            publish_event(
+                state,
+                json!({"type":"activity-appended","activity":activity}),
+            );
         }
         if let Some(cfg) = guard
             .get_project_agent_config_row(project_id)
@@ -783,6 +1326,10 @@ fn handle_pause(state: &AppState, params: Value, pause: bool) -> Result<Value, R
         if pause { "pause" } else { "resume" },
         &overview,
     );
+    // Resuming re-drives the events recorded while paused (TypeScript `resumeGroup`).
+    if !pause {
+        wake::spawn_process_pending_wakes(state, project_id);
+    }
     Ok(overview)
 }
 
@@ -819,6 +1366,14 @@ fn handle_archive(state: &AppState, params: Value, archive: bool) -> Result<Valu
         if archive { "archive" } else { "unarchive" },
         &overview,
     );
+    // Unarchiving re-drives the events recorded meanwhile (TypeScript `unarchiveGroup`).
+    if !archive
+        && overview
+            .pointer("/config/pausedAt")
+            .map_or(true, Value::is_null)
+    {
+        wake::spawn_process_pending_wakes(state, project_id);
+    }
     Ok(overview)
 }
 
@@ -842,7 +1397,7 @@ fn handle_restart_coordinator(state: &AppState, params: Value) -> Result<Value, 
             .ok_or_else(|| {
                 RpcError::with_code("Project coordinator is not configured.", "NOT_FOUND")
             })?;
-        let new_thread_id = format!("coord-{}", Uuid::new_v4());
+        let new_thread_id = Uuid::new_v4().to_string();
         let now = now_iso();
         let _ = guard.upsert_thread(
             &new_thread_id,
@@ -867,7 +1422,13 @@ fn handle_restart_coordinator(state: &AppState, params: Value) -> Result<Value, 
         );
     }
     let overview = build_overview(state, project_id)?;
-    save_receipt(state, request_id, project_id, "restartCoordinator", &overview);
+    save_receipt(
+        state,
+        request_id,
+        project_id,
+        "restartCoordinator",
+        &overview,
+    );
     Ok(overview)
 }
 
@@ -915,7 +1476,10 @@ fn handle_start_goal(state: &AppState, params: Value) -> Result<Value, RpcError>
             )
             .map_err(|e| RpcError::new(e.to_string()))?;
         publish_event(state, json!({ "type": "goal-upserted", "goal": goal }));
-        publish_event(state, json!({ "type": "activity-appended", "activity": act }));
+        publish_event(
+            state,
+            json!({ "type": "activity-appended", "activity": act }),
+        );
         goal
     };
     save_receipt(state, request_id, project_id, "startGoal", &goal);
@@ -974,7 +1538,10 @@ fn handle_update_goal(state: &AppState, params: Value) -> Result<Value, RpcError
             )
             .map_err(|e| RpcError::new(e.to_string()))?;
         publish_event(state, json!({ "type": "goal-upserted", "goal": goal }));
-        publish_event(state, json!({ "type": "activity-appended", "activity": act }));
+        publish_event(
+            state,
+            json!({ "type": "activity-appended", "activity": act }),
+        );
         goal
     };
     save_receipt(state, request_id, project_id, "updateGoal", &goal);
@@ -1030,7 +1597,10 @@ fn handle_goal_status(
             )
             .map_err(|e| RpcError::new(e.to_string()))?;
         publish_event(state, json!({ "type": "goal-upserted", "goal": goal }));
-        publish_event(state, json!({ "type": "activity-appended", "activity": act }));
+        publish_event(
+            state,
+            json!({ "type": "activity-appended", "activity": act }),
+        );
         goal
     };
     save_receipt(state, request_id, project_id, activity_kind, &goal);
@@ -1091,7 +1661,10 @@ fn handle_create_task(state: &AppState, params: Value) -> Result<Value, RpcError
             )
             .map_err(|e| RpcError::new(e.to_string()))?;
         publish_event(state, json!({ "type": "task-upserted", "task": task }));
-        publish_event(state, json!({ "type": "activity-appended", "activity": act }));
+        publish_event(
+            state,
+            json!({ "type": "activity-appended", "activity": act }),
+        );
         task
     };
     save_receipt(state, request_id, project_id, "createTask", &task);
@@ -1121,13 +1694,16 @@ fn handle_update_task(state: &AppState, params: Value) -> Result<Value, RpcError
         _ => None,
     };
     let status = opt_str(&params, "status");
-    let deps_vec: Option<Vec<String>> = params.get("dependsOnTaskIds").and_then(Value::as_array).map(|arr| {
-        arr.iter()
-            .filter_map(Value::as_str)
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect()
-    });
+    let deps_vec: Option<Vec<String>> = params
+        .get("dependsOnTaskIds")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        });
     let archived = params.get("archived").and_then(Value::as_bool);
     let accept = params.get("accept").and_then(Value::as_bool);
 
@@ -1168,11 +1744,17 @@ fn handle_update_task(state: &AppState, params: Value) -> Result<Value, RpcError
                 task["goalId"].as_str(),
                 Some(task_id),
                 None,
-                &format!("Updated task: {}", task["title"].as_str().unwrap_or(task_id)),
+                &format!(
+                    "Updated task: {}",
+                    task["title"].as_str().unwrap_or(task_id)
+                ),
             )
             .map_err(|e| RpcError::new(e.to_string()))?;
         publish_event(state, json!({ "type": "task-upserted", "task": task }));
-        publish_event(state, json!({ "type": "activity-appended", "activity": act }));
+        publish_event(
+            state,
+            json!({ "type": "activity-appended", "activity": act }),
+        );
         task
     };
     save_receipt(state, request_id, project_id, "updateTask", &task);
@@ -1198,10 +1780,7 @@ fn handle_write_document(state: &AppState, params: Value) -> Result<Value, RpcEr
         return Ok(prev);
     }
     let expected_revision = params.get("expectedRevision").and_then(Value::as_i64);
-    let sources = params
-        .get("sources")
-        .cloned()
-        .unwrap_or_else(|| json!([]));
+    let sources = params.get("sources").cloned().unwrap_or_else(|| json!([]));
 
     // Materialize to `<stateDir>/project-context/<projectId>/<logicalPath>`.
     let disk_path = state
@@ -1245,11 +1824,17 @@ fn handle_write_document(state: &AppState, params: Value) -> Result<Value, RpcEr
                 None,
                 None,
                 Some(&json!({ "path": logical_path })),
-                &format!("Updated {logical_path}"),
+                &format!("Wrote {logical_path}"),
             )
             .map_err(|e| RpcError::new(e.to_string()))?;
-        publish_event(state, json!({ "type": "document-head-updated", "head": head }));
-        publish_event(state, json!({ "type": "activity-appended", "activity": act }));
+        publish_event(
+            state,
+            json!({ "type": "document-head-updated", "head": head }),
+        );
+        publish_event(
+            state,
+            json!({ "type": "activity-appended", "activity": act }),
+        );
         doc
     };
     save_receipt(state, request_id, project_id, "writeDocument", &doc);
@@ -1302,8 +1887,9 @@ fn handle_export_documents(state: &AppState, params: Value) -> Result<Value, Rpc
             let content = doc_res["document"]["content"].as_str().unwrap_or("");
             let out_path = dest_root.join(&lp);
             if let Some(parent) = out_path.parent() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| RpcError::new(format!("Failed creating export parent dir: {e}")))?;
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    RpcError::new(format!("Failed creating export parent dir: {e}"))
+                })?;
             }
             std::fs::write(&out_path, content)
                 .map_err(|e| RpcError::new(format!("Failed writing exported document: {e}")))?;
@@ -1395,10 +1981,19 @@ fn handle_backfill_summaries(state: &AppState, params: Value) -> Result<Value, R
         let digest = guard
             .refresh_project_agent_digest(project_id)
             .map_err(|e| RpcError::new(e.to_string()))?;
-        publish_event(state, json!({ "type": "digest-upserted", "digest": digest }));
+        publish_event(
+            state,
+            json!({ "type": "digest-upserted", "digest": digest }),
+        );
     }
     let overview = build_overview(state, project_id)?;
-    save_receipt(state, request_id, project_id, "backfillSummaries", &overview);
+    save_receipt(
+        state,
+        request_id,
+        project_id,
+        "backfillSummaries",
+        &overview,
+    );
     Ok(overview)
 }
 
@@ -1432,8 +2027,14 @@ fn handle_refresh_digest(state: &AppState, params: Value) -> Result<Value, RpcEr
                 "Refreshed project digest.",
             )
             .map_err(|e| RpcError::new(e.to_string()))?;
-        publish_event(state, json!({ "type": "digest-upserted", "digest": digest }));
-        publish_event(state, json!({ "type": "activity-appended", "activity": act }));
+        publish_event(
+            state,
+            json!({ "type": "digest-upserted", "digest": digest }),
+        );
+        publish_event(
+            state,
+            json!({ "type": "activity-appended", "activity": act }),
+        );
     }
     let overview = build_overview(state, project_id)?;
     save_receipt(state, request_id, project_id, "refreshDigest", &overview);
@@ -1462,10 +2063,26 @@ fn handle_resolve_worker(state: &AppState, params: Value) -> Result<Value, RpcEr
         let guard = db
             .lock()
             .map_err(|_| RpcError::new("Database lock poisoned"))?;
+        if guard
+            .get_project_agent_config_row(project_id)
+            .map_err(|e| RpcError::new(e.to_string()))?
+            .is_none()
+        {
+            return Err(RpcError::with_code(
+                "Project coordinator not found.",
+                "NOT_FOUND",
+            ));
+        }
         guard
             .resolve_project_agent_managed_worker(project_id, thread_id, action)
             .map_err(|e| RpcError::new(e.to_string()))?
     };
+    if !resolved {
+        return Err(RpcError::with_code(
+            "Managed worker not found.",
+            "NOT_FOUND",
+        ));
+    }
     let result = json!({ "resolved": resolved });
     save_receipt(state, request_id, project_id, "resolveWorker", &result);
     Ok(result)
@@ -1603,8 +2220,30 @@ async fn handle_library_status(state: &AppState, params: Value) -> Result<Value,
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn project_agent_rpc_handlers_manage_hub_tasks_docs_evidence_activity_and_threads() {
+    #[test]
+    fn coordinator_greeting_matches_typescript_ids_and_names() {
+        assert_eq!(
+            coordinator_welcome_message_id("thread-1"),
+            "f98b6f6a-c41a-5118-88cf-958ae6178437"
+        );
+        let home = std::path::Path::new("/home/alex/");
+        assert_eq!(
+            coordinator_welcome_display_name(Some("  Sam "), home),
+            "Sam"
+        );
+        assert_eq!(coordinator_welcome_display_name(None, home), "alex");
+        assert_eq!(
+            coordinator_welcome_display_name(Some(""), std::path::Path::new("C:\\Users\\kim")),
+            "kim"
+        );
+        assert_eq!(
+            coordinator_welcome_display_name(None, std::path::Path::new("/")),
+            "there"
+        );
+    }
+
+    /// A server state rooted in a fresh temp directory.
+    fn isolated_state() -> (AppState, PathBuf) {
         let tmp = std::env::temp_dir().join(format!("saint-pa-test-{}", Uuid::new_v4()));
         let mut cfg = crate::config::ServerConfig::from_env_and_args();
         cfg.base_dir = tmp.clone();
@@ -1618,18 +2257,459 @@ mod tests {
         cfg.groups_workspace_root = tmp.join("groups");
         cfg.studio_workspace_root = tmp.join("studio");
         cfg.upstream_url = None;
-        let state = AppState::from_config(cfg);
+        (AppState::from_config(cfg), tmp)
+    }
+
+    /// Registers group project `hub-1` and configures its coordinator; returns the
+    /// coordinator thread and heartbeat automation ids.
+    async fn configured_hub(state: &AppState, tmp: &std::path::Path) -> (String, String) {
+        let now = now_iso();
+        let hub_dir = tmp.join("groups").join("hub-1");
+        std::fs::create_dir_all(&hub_dir).unwrap();
+        state
+            .db
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .upsert_project(
+                "hub-1",
+                "group",
+                "Hub One",
+                hub_dir.to_str().unwrap(),
+                None,
+                "[]",
+                false,
+                None,
+                &now,
+                &now,
+            )
+            .unwrap();
+        let overview = handle(
+            state,
+            "projectAgent.configure",
+            json!({
+                "requestId": "req-cfg",
+                "projectId": "hub-1",
+                "coordinatorName": "Coord",
+                "coordinatorModelSelection": { "provider": "codex", "model": "gpt-5.4" },
+            }),
+        )
+        .await
+        .expect("configure hub");
+        (
+            overview["config"]["coordinatorThreadId"]
+                .as_str()
+                .expect("coordinator thread")
+                .to_string(),
+            overview["config"]["automationId"]
+                .as_str()
+                .expect("automation")
+                .to_string(),
+        )
+    }
+
+    fn heartbeat_runs(state: &AppState, automation_id: &str) -> Vec<Value> {
+        let mut runs: Vec<Value> = state
+            .db
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .list_automation_runs_json(Some("hub-1"))
+            .unwrap()
+            .into_iter()
+            .filter(|r| r["automationId"] == automation_id)
+            .collect();
+        runs.sort_by(|a, b| a["createdAt"].as_str().cmp(&b["createdAt"].as_str()));
+        runs
+    }
+
+    fn activity_summaries(state: &AppState, kind: &str) -> Vec<String> {
+        state
+            .db
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .list_project_agent_activity("hub-1", None, 100)
+            .unwrap()
+            .0
+            .into_iter()
+            .filter(|a| a["kind"] == kind)
+            .map(|a| a["summary"].as_str().unwrap_or_default().to_string())
+            .collect()
+    }
+
+    fn domain_event(sequence: i64, event_type: &str, payload: Value) -> Value {
+        json!({
+            "sequence": sequence,
+            "eventId": format!("ev-{sequence}"),
+            "aggregateKind": "thread",
+            "aggregateId": payload["threadId"],
+            "type": event_type,
+            "occurredAt": now_iso(),
+            "commandId": null,
+            "payload": payload,
+        })
+    }
+
+    fn request_event(sequence: i64, thread_id: &str, kind: &str) -> Value {
+        domain_event(
+            sequence,
+            "thread.activity-appended",
+            json!({ "threadId": thread_id, "activity": { "kind": kind, "turnId": null } }),
+        )
+    }
+
+    async fn wait_for(mut check: impl FnMut() -> bool) {
+        for _ in 0..200 {
+            if check() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        panic!("condition not reached");
+    }
+
+    #[tokio::test]
+    async fn worker_events_wake_the_coordinator_once_per_burst_and_queue_while_busy() {
+        let (state, tmp) = isolated_state();
+        let (coordinator, automation_id) = configured_hub(&state, &tmp).await;
+        let now = now_iso();
+        {
+            let db = state.db.as_ref().unwrap().lock().unwrap();
+            // An empty prompt records runs without starting provider turns, so the test
+            // drives the coordinator's turn state itself.
+            db.update_automation_full(
+                &automation_id,
+                &AutomationUpdateParams {
+                    prompt: Some(String::new()),
+                    ..AutomationUpdateParams::default()
+                },
+            )
+            .unwrap();
+            db.upsert_thread(
+                "worker-1",
+                "hub-1",
+                "Worker",
+                "{}",
+                "full-access",
+                "default",
+                None,
+                None,
+                "local",
+                &now,
+                &now,
+            )
+            .unwrap();
+        }
+        let shared = std::sync::Arc::new(state.clone());
+        wake::spawn_wake_reactor(shared.clone());
+        let inbox_len = |state: &AppState| {
+            state
+                .db
+                .as_ref()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .list_project_agent_inbox_after("hub-1", None, None, 50)
+                .unwrap()
+                .len()
+        };
+
+        // A routine session change on an unmanaged hub thread is recorded but wakes nobody.
+        let orchestration = &state.events.orchestration;
+        orchestration
+            .send(domain_event(
+                101,
+                "thread.session-set",
+                json!({ "threadId": "worker-1", "session": { "status": "ready" } }),
+            ))
+            .unwrap();
+        wait_for(|| inbox_len(&state) == 1).await;
+        wake::process_pending_wakes(&shared, "hub-1").await.unwrap();
+        assert!(heartbeat_runs(&state, &automation_id).is_empty());
+
+        // An approval request on it wakes the coordinator through the heartbeat.
+        orchestration
+            .send(request_event(102, "worker-1", "approval.requested"))
+            .unwrap();
+        wait_for(|| heartbeat_runs(&state, &automation_id).len() == 1).await;
+        let first_run = heartbeat_runs(&state, &automation_id)[0].clone();
+        assert_eq!(first_run["trigger"]["type"], "manual");
+        assert_eq!(first_run["threadId"], coordinator.as_str());
+
+        // A burst while that run is still starting stays queued; a replayed event is ignored.
+        for event in [
+            request_event(103, "worker-1", "user-input.requested"),
+            request_event(104, "worker-1", "approval.requested"),
+            request_event(102, "worker-1", "approval.requested"),
+        ] {
+            orchestration.send(event).unwrap();
+        }
+        wait_for(|| inbox_len(&state) == 4).await;
+        wake::process_pending_wakes(&shared, "hub-1").await.unwrap();
+        assert_eq!(heartbeat_runs(&state, &automation_id).len(), 1);
+
+        // The run's turn landed and is running: the coordinator is busy.
+        let run_message = first_run["messageId"].as_str().unwrap().to_string();
+        let set_turn = |turn: &str, message: &str, turn_state: &str, completed: Option<&str>| {
+            state
+                .db
+                .as_ref()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .upsert_projection_turn(
+                    &coordinator,
+                    turn,
+                    Some(message),
+                    None,
+                    turn_state,
+                    &now_iso(),
+                    Some(&now_iso()),
+                    completed,
+                    None,
+                    None,
+                    None,
+                    "[]",
+                )
+                .unwrap();
+        };
+        set_turn("turn-r1", &run_message, "running", None);
+        wake::process_pending_wakes(&shared, "hub-1").await.unwrap();
+        assert_eq!(heartbeat_runs(&state, &automation_id).len(), 1);
+
+        // Once it completes, the whole queued burst goes out as ONE continuation; the
+        // heartbeat's own finished run does not hold it in the activity cooldown.
+        set_turn("turn-r1", &run_message, "completed", Some(&now_iso()));
+        wake::process_pending_wakes(&shared, "hub-1").await.unwrap();
+        assert_eq!(heartbeat_runs(&state, &automation_id).len(), 2);
+        wake::process_pending_wakes(&shared, "hub-1").await.unwrap();
+        assert_eq!(heartbeat_runs(&state, &automation_id).len(), 2);
+        let enqueued = activity_summaries(&state, "wake-enqueued");
+        assert_eq!(enqueued.len(), 2, "{enqueued:?}");
+        assert!(enqueued
+            .iter()
+            .all(|s| s.starts_with("Dispatched coordinator continuation ")));
+        let cursor = state
+            .db
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .get_project_agent_wake_cursor("hub-1")
+            .unwrap();
+        assert!(!cursor.coordinator_busy);
+        assert!(cursor.frozen_from_inbox_id.is_none());
+
+        // A user turn that just finished on the coordinator holds the next wake in the
+        // heartbeat's activity cooldown.
+        let second_message = heartbeat_runs(&state, &automation_id)[1]["messageId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        set_turn("turn-r2", &second_message, "completed", Some(&now_iso()));
+        set_turn("turn-user", "user-msg-1", "completed", Some(&now_iso()));
+        orchestration
+            .send(request_event(105, "worker-1", "approval.requested"))
+            .unwrap();
+        wait_for(|| inbox_len(&state) == 5).await;
+        wake::process_pending_wakes(&shared, "hub-1").await.unwrap();
+        assert_eq!(heartbeat_runs(&state, &automation_id).len(), 2);
+
+        // A paused hub records events but never wakes; resuming re-drives them.
+        handle(
+            &state,
+            "projectAgent.pause",
+            json!({ "requestId": "req-pause", "projectId": "hub-1" }),
+        )
+        .await
+        .unwrap();
+        // The heartbeat's own run finishes last, so the cooldown no longer applies.
+        set_turn("turn-r2b", &second_message, "completed", Some(&now_iso()));
+        orchestration
+            .send(request_event(106, "worker-1", "approval.requested"))
+            .unwrap();
+        wait_for(|| inbox_len(&state) == 6).await;
+        wake::process_pending_wakes(&shared, "hub-1").await.unwrap();
+        assert_eq!(heartbeat_runs(&state, &automation_id).len(), 2);
+        handle(
+            &state,
+            "projectAgent.resume",
+            json!({ "requestId": "req-resume", "projectId": "hub-1" }),
+        )
+        .await
+        .unwrap();
+        // Both events recorded meanwhile go out in one continuation.
+        wait_for(|| heartbeat_runs(&state, &automation_id).len() == 3).await;
+        wake::process_pending_wakes(&shared, "hub-1").await.unwrap();
+        assert_eq!(heartbeat_runs(&state, &automation_id).len(), 3);
+        assert_eq!(activity_summaries(&state, "wake-enqueued").len(), 3);
+    }
+
+    #[tokio::test]
+    async fn coordinator_checkins_are_logged_and_model_changes_run_the_heartbeat() {
+        let (state, tmp) = isolated_state();
+        let (coordinator, automation_id) = configured_hub(&state, &tmp).await;
+        let now = now_iso();
+        {
+            let db = state.db.as_ref().unwrap().lock().unwrap();
+            db.update_automation_full(
+                &automation_id,
+                &AutomationUpdateParams {
+                    prompt: Some(String::new()),
+                    ..AutomationUpdateParams::default()
+                },
+            )
+            .unwrap();
+            db.upsert_thread_message_full(
+                &coordinator,
+                "m-u",
+                Some("turn-c"),
+                "user",
+                "check in",
+                false,
+                None,
+                None,
+                None,
+                "native",
+                None,
+                Some("automation"),
+                &now,
+                &now,
+            )
+            .unwrap();
+            db.insert_thread_message(
+                &coordinator,
+                "m-a",
+                Some("turn-c"),
+                "assistant",
+                "SILENT.",
+                false,
+                &now,
+            )
+            .unwrap();
+            db.insert_thread_message(
+                &coordinator,
+                "m-u2",
+                Some("turn-d"),
+                "user",
+                "hello",
+                false,
+                &now,
+            )
+            .unwrap();
+        }
+        let shared = std::sync::Arc::new(state.clone());
+        let diff = |seq: i64, turn: &str| {
+            domain_event(
+                seq,
+                "thread.turn-diff-completed",
+                json!({ "threadId": coordinator, "turnId": turn, "status": "ready" }),
+            )
+        };
+        wake::handle_orchestration_event(&shared, &diff(201, "turn-c")).await;
+        wake::handle_orchestration_event(&shared, &diff(202, "turn-d")).await;
+        assert_eq!(
+            activity_summaries(&state, "coordinator-checkin"),
+            vec!["Coordinator check-in: nothing to report.".to_string()]
+        );
+        assert_eq!(
+            activity_summaries(&state, "wake-skipped"),
+            vec!["Coordinator self-events do not wake coordination.".to_string()]
+        );
+        // Coordinator self-events never enter the inbox.
+        assert!(state
+            .db
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .list_project_agent_inbox_after("hub-1", None, None, 50)
+            .unwrap()
+            .is_empty());
+
+        // Same model: no run. A new coordinator model runs the heartbeat once.
+        let configure = |request: &str, model: &str| {
+            json!({
+                "requestId": request,
+                "projectId": "hub-1",
+                "coordinatorName": "Coord",
+                "coordinatorModelSelection": { "provider": "codex", "model": model },
+            })
+        };
+        handle(
+            &state,
+            "projectAgent.configure",
+            configure("req-same", "gpt-5.4"),
+        )
+        .await
+        .unwrap();
+        assert!(heartbeat_runs(&state, &automation_id).is_empty());
+        handle(
+            &state,
+            "projectAgent.configure",
+            configure("req-model", "gpt-5.5"),
+        )
+        .await
+        .unwrap();
+        let runs = heartbeat_runs(&state, &automation_id);
+        assert_eq!(runs.len(), 1);
+        assert_eq!(
+            runs[0]["permissionSnapshot"]["modelSelection"]["model"],
+            "gpt-5.5"
+        );
+    }
+
+    #[tokio::test]
+    async fn project_agent_rpc_handlers_manage_hub_tasks_docs_evidence_activity_and_threads() {
+        let (state, tmp) = isolated_state();
 
         let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         let hub_dir = tmp.join("groups").join("hub-1");
         std::fs::create_dir_all(&hub_dir).unwrap();
         {
             let db = state.db.as_ref().unwrap().lock().unwrap();
-            db.upsert_project("hub-1", "group", "Hub One", hub_dir.to_str().unwrap(), None, "[]", false, None, &now, &now)
-                .unwrap();
-            db.upsert_project("repo-1", "project", "Repo One", tmp.to_str().unwrap(), None, "[]", false, None, &now, &now)
-                .unwrap();
+            db.upsert_project(
+                "hub-1",
+                "group",
+                "Hub One",
+                hub_dir.to_str().unwrap(),
+                None,
+                "[]",
+                false,
+                None,
+                &now,
+                &now,
+            )
+            .unwrap();
+            db.upsert_project(
+                "repo-1",
+                "project",
+                "Repo One",
+                tmp.to_str().unwrap(),
+                None,
+                "[]",
+                false,
+                None,
+                &now,
+                &now,
+            )
+            .unwrap();
         }
+
+        for method in [
+            "projectAgent.getOverview",
+            "projectAgent.listTasks",
+            "projectAgent.library.list",
+        ] {
+            assert!(handle(&state, method, json!({"projectId":"repo-1"}))
+                .await
+                .is_err());
+        }
+        assert!(initial_snapshot_event(&state, "repo-1").is_err());
 
         // Configure rejects non-group projects and accepts group hubs.
         let non_group = handle(
@@ -1658,6 +2738,144 @@ mod tests {
         .await
         .expect("configure hub");
 
+        // First configure matches the TypeScript server: heartbeat automation linked
+        // (revision 2), initial digest, seeded documents, and the coordinator indexed.
+        let configured = handle(
+            &state,
+            "projectAgent.getOverview",
+            json!({ "projectId": "hub-1" }),
+        )
+        .await
+        .expect("overview after configure");
+        assert_eq!(configured["config"]["revision"], 2);
+        assert_eq!(configured["config"]["pausedAutomationIds"], json!([]));
+        assert_eq!(configured["coordinatorStatus"], "idle");
+        assert_eq!(configured["digest"]["summary"], "Coordinator is ready.");
+        assert_eq!(configured["digest"]["summarizedThreadCount"], 1);
+        assert_eq!(
+            configured["recentOutcomes"][0]["summary"],
+            "Configured Project Coordinator."
+        );
+        let automation_id = configured["config"]["automationId"]
+            .as_str()
+            .expect("automationId")
+            .to_string();
+        let coordinator_thread_id = configured["config"]["coordinatorThreadId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        {
+            let db = state.db.as_ref().unwrap().lock().unwrap();
+            let heartbeat = db
+                .get_automation_json(&automation_id)
+                .unwrap()
+                .expect("heartbeat");
+            assert_eq!(heartbeat["mode"], "heartbeat");
+            assert_eq!(heartbeat["schedule"]["type"], "project-event");
+            assert_eq!(heartbeat["managedByProject"], true);
+            assert_eq!(heartbeat["targetThreadId"], coordinator_thread_id.as_str());
+            assert_eq!(heartbeat["prompt"], playbook::PROJECT_BOT_HEARTBEAT_PROMPT);
+            let thread = db
+                .get_thread_json(&coordinator_thread_id)
+                .unwrap()
+                .expect("coordinator thread");
+            assert_eq!(thread["runtimeMode"], "approval-required");
+            // thread.created then the assistant welcome, as the TypeScript server records them.
+            let events: Vec<(String, Value)> = db
+                .list_orchestration_events_by_stream("thread", &coordinator_thread_id)
+                .unwrap()
+                .into_iter()
+                .map(|row| {
+                    (
+                        row.event_type,
+                        serde_json::from_str(&row.payload_json).unwrap(),
+                    )
+                })
+                .collect();
+            assert_eq!(events[0].0, "thread.created");
+            let greeting = events
+                .iter()
+                .find(|(t, _)| t == "thread.message-sent")
+                .expect("greeting event");
+            assert_eq!(greeting.1["role"], "assistant");
+            assert_eq!(greeting.1["source"], "native");
+            assert_eq!(
+                greeting.1["messageId"],
+                coordinator_welcome_message_id(&coordinator_thread_id).as_str()
+            );
+            assert!(greeting.1["text"]
+                .as_str()
+                .unwrap()
+                .contains("welcome to your new hub"));
+        }
+        for action in ["retry", "stop"] {
+            let err=handle(&state,"projectAgent.resolveWorker",json!({"requestId":format!("missing-{action}"),"projectId":"hub-1","threadId":"unmanaged","action":action})).await.unwrap_err();
+            assert_eq!(err.message, "Managed worker not found.");
+        }
+        let seeded = handle(
+            &state,
+            "projectAgent.listDocuments",
+            json!({ "projectId": "hub-1" }),
+        )
+        .await
+        .expect("listDocuments after configure");
+        let seeded_paths: Vec<&str> = seeded["documents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|d| d["logicalPath"].as_str())
+            .collect();
+        assert_eq!(
+            seeded_paths,
+            vec![
+                "archived.md",
+                "artifacts/index.md",
+                "decisions.md",
+                "docs/project-bot.md",
+                "instructions.md",
+                "internal/manifest.json",
+                "memory/MEMORY.md",
+                "notes.md",
+                "overview.md"
+            ]
+        );
+        assert!(state
+            .config
+            .state_dir
+            .join("project-context")
+            .join("hub-1")
+            .join("docs")
+            .join("project-bot.md")
+            .is_file());
+
+        // Re-saving settings is an update: no second automation, no reseed.
+        let resaved = handle(
+            &state,
+            "projectAgent.configure",
+            json!({
+                "requestId": "req-cfg-2",
+                "projectId": "hub-1",
+                "coordinatorModelSelection": { "provider": "codex", "model": "gpt-5.4", "options": { "reasoningEffort": "medium" } },
+            }),
+        )
+        .await
+        .expect("reconfigure hub");
+        assert_eq!(resaved["config"]["revision"], 3);
+        assert_eq!(resaved["config"]["automationId"], automation_id.as_str());
+        assert_eq!(
+            resaved["recentOutcomes"][0]["summary"],
+            "Updated Project Coordinator settings."
+        );
+        {
+            let db = state.db.as_ref().unwrap().lock().unwrap();
+            assert_eq!(
+                db.list_automations_full(Some("hub-1"), false)
+                    .unwrap()
+                    .len(),
+                1
+            );
+        }
+
         let goal = handle(
             &state,
             "projectAgent.startGoal",
@@ -1666,6 +2884,14 @@ mod tests {
         .await
         .expect("startGoal");
         let goal_id = goal["id"].as_str().unwrap();
+        let with_goal = handle(
+            &state,
+            "projectAgent.getOverview",
+            json!({ "projectId": "hub-1" }),
+        )
+        .await
+        .expect("overview with goal");
+        assert_eq!(with_goal["coordinatorStatus"], "running");
 
         let task = handle(
             &state,
@@ -1676,9 +2902,13 @@ mod tests {
         .expect("createTask");
         let task_id = task["id"].as_str().unwrap();
 
-        let tasks = handle(&state, "projectAgent.listTasks", json!({ "projectId": "hub-1" }))
-            .await
-            .expect("listTasks");
+        let tasks = handle(
+            &state,
+            "projectAgent.listTasks",
+            json!({ "projectId": "hub-1" }),
+        )
+        .await
+        .expect("listTasks");
         assert_eq!(tasks["tasks"].as_array().unwrap().len(), 1);
 
         let ev = handle(
@@ -1697,25 +2927,47 @@ mod tests {
         )
         .await
         .expect("writeDocument");
+        let notes = handle(
+            &state,
+            "projectAgent.readDocument",
+            json!({ "projectId": "hub-1", "logicalPath": "notes.md" }),
+        )
+        .await
+        .expect("readDocument");
+        assert_eq!(notes["head"]["revision"], 2);
+        assert_eq!(notes["history"].as_array().unwrap().len(), 2);
 
-        let docs = handle(&state, "projectAgent.listDocuments", json!({ "projectId": "hub-1" }))
-            .await
-            .expect("listDocuments");
+        let docs = handle(
+            &state,
+            "projectAgent.listDocuments",
+            json!({ "projectId": "hub-1" }),
+        )
+        .await
+        .expect("listDocuments");
         assert!(docs["documents"]
             .as_array()
             .unwrap()
             .iter()
             .any(|d| d["logicalPath"] == "notes.md"));
 
-        let activity = handle(&state, "projectAgent.listActivity", json!({ "projectId": "hub-1" }))
-            .await
-            .expect("listActivity");
+        let activity = handle(
+            &state,
+            "projectAgent.listActivity",
+            json!({ "projectId": "hub-1" }),
+        )
+        .await
+        .expect("listActivity");
         assert!(!activity["activity"].as_array().unwrap().is_empty());
 
-        let threads = handle(&state, "projectAgent.listThreadIndex", json!({ "projectId": "hub-1" }))
-            .await
-            .expect("listThreadIndex");
-        assert!(threads["threads"].is_array());
+        let threads = handle(
+            &state,
+            "projectAgent.listThreadIndex",
+            json!({ "projectId": "hub-1" }),
+        )
+        .await
+        .expect("listThreadIndex");
+        assert_eq!(threads["threads"].as_array().unwrap().len(), 1);
+        assert_eq!(threads["threads"][0]["summaryStatus"], "covered");
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

@@ -10,19 +10,19 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::{
-    Router,
     extract::{Query, State as AxumState},
-    http::{HeaderMap, StatusCode, header},
+    http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::get,
+    Router,
 };
 use chrono::{DateTime, Local, NaiveTime, TimeZone, Utc};
 use rand::RngCore;
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
-use tokio::sync::{Mutex as AsyncMutex, broadcast, oneshot};
+use tokio::sync::{broadcast, oneshot, Mutex as AsyncMutex};
 use tokio::task::JoinHandle;
 
 pub const SAINT_GITLAB_SHIM_URL_ENV: &str = "SAINT_GITLAB_SHIM_URL";
@@ -300,8 +300,7 @@ impl GitLabAuthRuntime {
                         match err_stream.read(&mut buf).await {
                             Ok(0) => {
                                 if !pending_bytes.is_empty() {
-                                    let text =
-                                        String::from_utf8_lossy(&pending_bytes).to_string();
+                                    let text = String::from_utf8_lossy(&pending_bytes).to_string();
                                     let _ = chunk_tx.send(text).await;
                                 }
                                 break;
@@ -313,17 +312,15 @@ impl GitLabAuthRuntime {
                                     Err(err) => err.valid_up_to(),
                                 };
                                 if valid_up_to > 0 {
-                                    let text = String::from_utf8_lossy(
-                                        &pending_bytes[..valid_up_to],
-                                    )
-                                    .to_string();
+                                    let text =
+                                        String::from_utf8_lossy(&pending_bytes[..valid_up_to])
+                                            .to_string();
                                     pending_bytes.drain(..valid_up_to);
                                     if chunk_tx.send(text).await.is_err() {
                                         break;
                                     }
                                 } else if pending_bytes.len() > 8 {
-                                    let text =
-                                        String::from_utf8_lossy(&pending_bytes).to_string();
+                                    let text = String::from_utf8_lossy(&pending_bytes).to_string();
                                     pending_bytes.clear();
                                     if chunk_tx.send(text).await.is_err() {
                                         break;
@@ -406,8 +403,32 @@ impl GitLabAuthRuntime {
                 }
             }
 
-            let exit = child.wait().await;
-            let stdout_capture = stdout_task.await.unwrap_or_default();
+            let exit = tokio::select! {
+                _ = &mut cancel_rx => {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    return;
+                }
+                _ = &mut timeout => {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    let mut scopes = inner.scopes.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(state) = scopes.get_mut(&key) {
+                        if state.pending.as_ref().is_some_and(|p| p.snapshot.started_at == started_at) {
+                            state.pending = None;
+                            state.last_error = Some("Timed out waiting for GitLab authorization.".to_string());
+                            emit_status_inner(&inner, &key, true, state, ext_events.as_ref());
+                        }
+                    }
+                    return;
+                }
+                res = child.wait() => res,
+            };
+            let stdout_capture = tokio::select! {
+                _ = &mut cancel_rx => return,
+                _ = &mut timeout => return,
+                res = stdout_task => res.unwrap_or_default(),
+            };
 
             let raw_prompt = {
                 let mut scopes = inner.scopes.lock().unwrap_or_else(|e| e.into_inner());
@@ -430,6 +451,28 @@ impl GitLabAuthRuntime {
 
             match (exit, captured_delta) {
                 (Ok(status), Some(delta)) if status.success() && !delta.is_empty() => {
+                    // Commit `env_delta` immediately BEFORE awaiting `query_status_text` so
+                    // concurrent `status()` calls never observe a transient unauthenticated gap.
+                    {
+                        let mut scopes = inner.scopes.lock().unwrap_or_else(|e| e.into_inner());
+                        let state = scopes.entry(key.clone()).or_default();
+                        for k in delta.keys() {
+                            state.known_keys.insert(k.clone());
+                        }
+                        if state.gitlab_url.is_none() {
+                            if let Some((origin, _)) = delta
+                                .get("GITLAB_URL")
+                                .or_else(|| delta.get("GITLAB_HOST"))
+                                .and_then(|u| normalize_gitlab_url(u))
+                            {
+                                state.gitlab_url = Some(origin);
+                            }
+                        }
+                        state.env_delta = delta.clone();
+                        state.env_version += 1;
+                        state.expired = false;
+                        state.last_error = None;
+                    }
                     let status_output = query_status_text(&resolved_bin, &delta).await;
                     let combined_text = status_output.as_deref().unwrap_or(&raw_prompt);
                     let expires_at = delta
@@ -711,12 +754,7 @@ impl GitLabAuthRuntime {
         scope: Option<&str>,
         existing_path: Option<&str>,
     ) -> HashMap<String, String> {
-        let meta = self
-            .inner
-            .shim_meta
-            .lock()
-            .ok()
-            .and_then(|g| g.clone());
+        let meta = self.inner.shim_meta.lock().ok().and_then(|g| g.clone());
         let Some(meta) = meta else {
             return HashMap::new();
         };
@@ -777,12 +815,7 @@ impl GitLabAuthRuntime {
                 None => return,
             }
         };
-        mark_expired_inner(
-            &self.inner,
-            &key,
-            "GitLab session has expired.",
-            None,
-        );
+        mark_expired_inner(&self.inner, &key, "GitLab session has expired.", None);
     }
 
     /// Starts the loopback HTTP shim server and writes `0700` `git`, `gitlab-login`, and
@@ -1352,7 +1385,10 @@ fn parse_env_dump(raw: &str) -> Option<HashMap<String, String>> {
             break;
         }
         let colon1 = bytes[pos..].iter().position(|&b| b == b':')? + pos;
-        let klen: usize = std::str::from_utf8(&bytes[pos..colon1]).ok()?.parse().ok()?;
+        let klen: usize = std::str::from_utf8(&bytes[pos..colon1])
+            .ok()?
+            .parse()
+            .ok()?;
         let k_start = colon1 + 1;
         let k_end = k_start.checked_add(klen)?;
         if k_end >= bytes.len() || bytes[k_end] != b'=' {
@@ -1485,7 +1521,8 @@ pub fn is_gitlab_session_expired_error(message: &str) -> bool {
 pub fn parse_gitlab_expiry_iso(text: &str, now: DateTime<Utc>) -> String {
     // Look for ISO-8601 tokens first.
     for raw_tok in text.split_whitespace() {
-        let tok = raw_tok.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | '"' | '\'' | ',' | ';'));
+        let tok = raw_tok
+            .trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | '"' | '\'' | ',' | ';'));
         if tok.len() >= 16 && tok.contains('T') {
             if let Ok(dt) = DateTime::parse_from_rfc3339(tok) {
                 return dt
@@ -1605,7 +1642,10 @@ pub fn parse_gitlab_device_prompt(raw: &str) -> (Option<String>, Option<String>)
         .find(|tok| tok.starts_with("https://") || tok.starts_with("http://"))
         .map(|tok| {
             tok.trim_matches(|c: char| {
-                matches!(c, '"' | '\'' | '<' | '>' | '(' | ')' | '.' | ',' | ';' | ':')
+                matches!(
+                    c,
+                    '"' | '\'' | '<' | '>' | '(' | ')' | '.' | ',' | ';' | ':'
+                )
             })
             .to_string()
         })
@@ -1702,11 +1742,18 @@ mod tests {
         let (tx, mut rx) = broadcast::channel(8);
 
         let started = runtime
-            .start_login(Some("client-a"), Some("https://gitlab.example.com"), Some(&tx))
+            .start_login(
+                Some("client-a"),
+                Some("https://gitlab.example.com"),
+                Some(&tx),
+            )
             .await;
         assert_eq!(started["available"], false);
         assert_eq!(started["authenticated"], false);
-        assert!(started["lastError"].as_str().unwrap().contains("not installed"));
+        assert!(started["lastError"]
+            .as_str()
+            .unwrap()
+            .contains("not installed"));
         let ev = rx.try_recv().expect("start_login emitted event");
         assert_eq!(ev["status"]["available"], false);
 

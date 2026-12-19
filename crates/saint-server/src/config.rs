@@ -28,6 +28,7 @@ pub struct ServerConfig {
     pub auth_token: Option<String>,
     pub public_url: Option<String>,
     pub allow_insecure_remote: bool,
+    pub client_scoped: bool,
     pub no_browser: bool,
     pub mode: String,
     pub upstream_url: Option<String>,
@@ -54,10 +55,13 @@ impl ServerConfig {
         let mut allow_insecure_remote = std::env::var("SAINT_ALLOW_INSECURE_REMOTE")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
+        let client_scoped = std::env::var("SAINT_CLIENT_SCOPED")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
         let mut no_browser = std::env::var("SAINT_NO_BROWSER")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
-        let mut mode = std::env::var("SAINT_MODE").unwrap_or_else(|_| "server".to_string());
+        let mut mode = std::env::var("SAINT_MODE").unwrap_or_else(|_| "web".to_string());
         let mut static_dir_override = std::env::var("SAINT_STATIC_DIR")
             .ok()
             .filter(|s| !s.trim().is_empty())
@@ -126,16 +130,7 @@ impl ServerConfig {
             i += 1;
         }
 
-        let user_home = std::env::var("HOME")
-            .or_else(|_| std::env::var("USERPROFILE"))
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| PathBuf::from("."));
-        let custom_base = home_dir_override.is_some()
-            || std::env::var("SAINT_HOME")
-                .or_else(|_| std::env::var("SAINT_BASE_DIR"))
-                .or_else(|_| std::env::var("SAINT_STATE_DIR"))
-                .ok()
-                .is_some_and(|s| !s.trim().is_empty());
+        let user_home = saint_providers::generic_cli::resolve_user_home();
         let base_dir = home_dir_override
             .or_else(|| {
                 std::env::var("SAINT_HOME")
@@ -174,19 +169,11 @@ impl ServerConfig {
                 .unwrap_or_else(|| cwd.join("apps/web/dist"))
         });
 
-        let (chat_workspace_root, groups_workspace_root, studio_workspace_root) = if custom_base {
-            (
-                base_dir.join("chats"),
-                base_dir.join("groups"),
-                base_dir.join("studio"),
-            )
-        } else {
-            (
-                user_home.join("Documents/Saint"),
-                user_home.join("Documents/Saint/Groups"),
-                user_home.join("Documents/Saint/Studio"),
-            )
-        };
+        // Workspace roots follow the OS user home, never SAINT_HOME: the desktop app and the dev
+        // runner always set SAINT_HOME, and stored project rows (TS-era included) live under
+        // ~/Documents/Saint. Matches TS `resolveDefault*WorkspaceRoot`.
+        let (chat_workspace_root, groups_workspace_root, studio_workspace_root) =
+            default_workspace_roots(&user_home);
 
         Self {
             host,
@@ -208,6 +195,7 @@ impl ServerConfig {
             auth_token,
             public_url,
             allow_insecure_remote,
+            client_scoped,
             no_browser,
             mode,
             upstream_url,
@@ -237,6 +225,12 @@ impl ServerConfig {
     }
 }
 
+/// Chat, Groups and Studio workspace roots under `<home>/Documents/Saint`.
+fn default_workspace_roots(user_home: &std::path::Path) -> (PathBuf, PathBuf, PathBuf) {
+    let chat = user_home.join("Documents").join("Saint");
+    (chat.clone(), chat.join("Groups"), chat.join("Studio"))
+}
+
 pub fn is_loopback_host(host: &str) -> bool {
     let trimmed = host.trim().trim_matches(['[', ']']);
     matches!(trimmed, "127.0.0.1" | "localhost" | "::1") || trimmed.starts_with("127.")
@@ -245,4 +239,19 @@ pub fn is_loopback_host(host: &str) -> bool {
 pub fn is_wildcard_host(host: &str) -> bool {
     let trimmed = host.trim().trim_matches(['[', ']']);
     matches!(trimmed, "0.0.0.0" | "::" | "")
+}
+
+#[cfg(test)]
+mod workspace_root_tests {
+    use super::default_workspace_roots;
+    use std::path::Path;
+
+    #[test]
+    fn workspace_roots_live_under_documents_saint() {
+        let home = Path::new("/home/someone");
+        let (chat, groups, studio) = default_workspace_roots(home);
+        assert_eq!(chat, home.join("Documents").join("Saint"));
+        assert_eq!(groups, home.join("Documents").join("Saint").join("Groups"));
+        assert_eq!(studio, home.join("Documents").join("Saint").join("Studio"));
+    }
 }

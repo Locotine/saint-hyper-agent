@@ -6,13 +6,13 @@ use std::{
     collections::HashSet,
     path::{Path, PathBuf},
     process::Stdio,
-    sync::{Arc, atomic::Ordering},
+    sync::{atomic::Ordering, Arc},
 };
 
 use chrono::Utc;
 use saint_providers::generic_cli::{default_binary_for_provider, resolve_binary_path};
 use saint_sqlite::NewOrchestrationEvent;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
@@ -22,12 +22,9 @@ use tokio::{
 use uuid::Uuid;
 
 use crate::{
+    rpc::{server_and_provider::load_settings, spawn_broadcast_stream, validate_effort_value},
+    rpc_ws::{encode_chunk, RpcError, RpcOutcome},
     AppState,
-    rpc::{
-        server_and_provider::load_settings,
-        spawn_broadcast_stream, validate_effort_value,
-    },
-    rpc_ws::{RpcError, RpcOutcome, encode_chunk},
 };
 
 fn now_iso() -> String {
@@ -157,7 +154,7 @@ fn emit_shell_space_upserted(state: &AppState, space_id: &str, sequence: i64) {
     }
 }
 
-fn emit_domain_event(
+pub(super) fn emit_domain_event(
     state: &AppState,
     aggregate_kind: &str,
     stream_id: &str,
@@ -262,7 +259,9 @@ fn build_thread_search_excerpt(text: &str, query: &str, tokens: &[String]) -> St
         if needle.is_empty() || lower.len() != display.len() {
             return None;
         }
-        lower.windows(needle.len()).position(|w| w == needle.as_slice())
+        lower
+            .windows(needle.len())
+            .position(|w| w == needle.as_slice())
     };
     let hit = find(&normalize_whitespace(query).to_lowercase())
         .or_else(|| tokens.iter().filter_map(|t| find(t)).min())
@@ -276,7 +275,11 @@ fn build_thread_search_excerpt(text: &str, query: &str, tokens: &[String]) -> St
         "{}{}{}",
         if start > 0 { SEARCH_ELLIPSIS } else { "" },
         body.trim(),
-        if end < display.len() { SEARCH_ELLIPSIS } else { "" }
+        if end < display.len() {
+            SEARCH_ELLIPSIS
+        } else {
+            ""
+        }
     )
 }
 
@@ -289,7 +292,9 @@ async fn thread_transcript(state: &Arc<AppState>, thread_id: &str) -> Result<Val
             .lock()
             .map_err(|_| RpcError::new("Saint database is unavailable."))?;
         db.get_provider_session_binding(thread_id)
-            .map_err(|error| RpcError::new(format!("Failed to locate the thread transcript: {error}")))?
+            .map_err(|error| {
+                RpcError::new(format!("Failed to locate the thread transcript: {error}"))
+            })?
     };
     let Some((provider, cursor)) = binding else {
         return Ok(json!({ "provider": Value::Null, "transcriptPath": Value::Null }));
@@ -318,10 +323,62 @@ fn build_thread_detail_snapshot(state: &AppState, thread_id: &str) -> Option<Val
     let db = state.db.as_ref()?.lock().ok()?;
     let thread = db.get_thread_json(thread_id).ok()??;
     let snapshot_seq = db.orchestration_max_sequence().unwrap_or(0).max(0);
+    let history_revision_seq = thread_history_revision_sequence(&db, thread_id, snapshot_seq);
     Some(json!({
         "snapshotSequence": snapshot_seq,
         "thread": thread,
+        "historyRevisionSequence": history_revision_seq,
     }))
+}
+
+/// `orchestration.replayEvents`: every event past the cursor, like the TypeScript server.
+/// The contract has no page size, and the web client treats an empty reply as proof that
+/// it is in sync, so the reply is never truncated and a storage failure is an error, not
+/// an empty array.
+fn replay_events(
+    state: &AppState,
+    from_sequence_exclusive: i64,
+    thread_id: Option<&str>,
+) -> Result<Value, RpcError> {
+    let Some(db) = state.db.as_ref() else {
+        return Ok(Value::Array(Vec::new()));
+    };
+    let guard = db
+        .lock()
+        .map_err(|_| RpcError::new("Failed to replay orchestration events"))?;
+    let from = from_sequence_exclusive.max(0);
+    let rows = match thread_id {
+        Some(tid) => guard.list_thread_orchestration_events_after(tid, from, i64::MAX),
+        None => guard.list_orchestration_events_after(from, i64::MAX),
+    }
+    .map_err(|err| {
+        tracing::warn!(%err, "orchestration.replayEvents failed");
+        RpcError::new("Failed to replay orchestration events")
+    })?;
+    Ok(Value::Array(
+        rows.into_iter().map(event_row_to_json).collect(),
+    ))
+}
+
+/// Sequence of the thread's latest projected rollback/revert (0 when none). The web
+/// client compares it across detail snapshots and replaces local history when it moves,
+/// so messages removed by a rollback are not revived from its cache.
+fn thread_history_revision_sequence(
+    db: &saint_sqlite::SqliteStore,
+    thread_id: &str,
+    snapshot_seq: i64,
+) -> i64 {
+    db.connection()
+        .query_row(
+            "SELECT COALESCE(MAX(sequence), 0) FROM orchestration_events
+             WHERE aggregate_kind = 'thread' AND stream_id = ?1
+               AND event_type IN ('thread.reverted', 'thread.conversation-rolled-back')
+               AND sequence <= ?2",
+            (thread_id, snapshot_seq),
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+        .max(0)
 }
 
 fn slugify(input: &str) -> String {
@@ -368,7 +425,64 @@ fn record_command_receipt(
     }
 }
 
-pub(crate) async fn dispatch_command(state: Arc<AppState>, payload: Value) -> Result<Value, RpcError> {
+pub(crate) async fn dispatch_command(
+    state: Arc<AppState>,
+    payload: Value,
+) -> Result<Value, RpcError> {
+    dispatch_command_scoped(state, payload, None).await
+}
+
+/// Dispatches a command for `scope`, the calling client on a client-scoped server (`None`
+/// on an unscoped server and for the server's own reactors). A scoped client may only name
+/// its own threads, projects and spaces, and projects and spaces it creates belong to it:
+/// the server sets `ownerClientId`, never the command's sender.
+pub(crate) async fn dispatch_command_scoped(
+    state: Arc<AppState>,
+    mut payload: Value,
+    scope: Option<&str>,
+) -> Result<Value, RpcError> {
+    if let Some(scope) = scope {
+        // The checks resolve symlinks on disk, so they run off the async runtime.
+        let check_state = state.clone();
+        let check_scope = scope.to_string();
+        let command = payload.clone();
+        tokio::task::spawn_blocking(move || {
+            let model = crate::client_access::ClientReadModel::load(&check_state);
+            if !crate::client_access::client_may_run_command(&check_scope, &command, &model) {
+                return Err(crate::client_access::item_denied());
+            }
+            if !crate::client_access::client_may_record_command_paths(
+                &check_state,
+                &check_scope,
+                &command,
+                &model,
+            ) {
+                return Err(crate::client_access::folder_denied());
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|_| RpcError::new("Access check failed."))??;
+    }
+    let command_type = payload
+        .get("type")
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+    if let Some(obj) = payload.as_object_mut() {
+        match (scope, command_type.as_deref()) {
+            (Some(scope), Some("project.create" | "space.create")) => {
+                obj.insert(
+                    "ownerClientId".to_string(),
+                    Value::String(scope.to_string()),
+                );
+            }
+            // Unscoped: a project keeps no owner, as before (a sent owner was never stored).
+            (None, Some("project.create")) => {
+                obj.remove("ownerClientId");
+            }
+            _ => {}
+        }
+    }
     let cmd_type = payload
         .get("type")
         .and_then(Value::as_str)
@@ -470,7 +584,14 @@ pub(crate) async fn dispatch_command(state: Arc<AppState>, payload: Value) -> Re
             if let Some(i) = icon {
                 ev_payload["icon"] = json!(i);
             }
-            let seq = emit_domain_event(&state, "space", space_id, "space.meta-updated", command_id, ev_payload);
+            let seq = emit_domain_event(
+                &state,
+                "space",
+                space_id,
+                "space.meta-updated",
+                command_id,
+                ev_payload,
+            );
             emit_shell_space_upserted(&state, space_id, seq);
             record_command_receipt(&state, command_id, "space", space_id, seq);
             Ok(json!({ "sequence": seq }))
@@ -560,7 +681,10 @@ pub(crate) async fn dispatch_command(state: Arc<AppState>, payload: Value) -> Re
                 })
                 .unwrap_or_default();
             if let Some(db) = &state.db {
-                let _ = db.lock().unwrap().assign_projects_to_space(space_id, &project_ids, &now);
+                let _ = db
+                    .lock()
+                    .unwrap()
+                    .assign_projects_to_space(space_id, &project_ids, &now);
             }
             let mut last_seq = 0;
             for pid in &project_ids {
@@ -589,11 +713,28 @@ pub(crate) async fn dispatch_command(state: Arc<AppState>, payload: Value) -> Re
                 .and_then(Value::as_str)
                 .map(ToString::to_string)
                 .unwrap_or_else(|| format!("proj-{}", Uuid::new_v4()));
-            let kind = payload.get("kind").and_then(Value::as_str).unwrap_or("project");
+            let kind = payload
+                .get("kind")
+                .and_then(Value::as_str)
+                .unwrap_or("project");
             let title = payload
                 .get("title")
                 .and_then(Value::as_str)
                 .ok_or_else(|| RpcError::new("Missing project title."))?;
+            // Multi-folder projects need the extra folders persisted and granted to every
+            // provider session (Claude/Antigravity additional directories, Codex writable
+            // roots). This server does neither yet, so refuse them instead of silently
+            // creating a single-folder project.
+            if payload
+                .get("additionalFolders")
+                .and_then(Value::as_array)
+                .is_some_and(|folders| !folders.is_empty())
+            {
+                return Err(RpcError::with_code(
+                    "Orchestration command invariant failed (project.create): Projects with additional folders are not supported by this server yet. Create the project with one folder.",
+                    "ORCHESTRATION_COMMAND_REJECTED",
+                ));
+            }
             let create_if_missing = payload
                 .get("createWorkspaceRootIfMissing")
                 .and_then(Value::as_bool)
@@ -628,7 +769,9 @@ pub(crate) async fn dispatch_command(state: Arc<AppState>, payload: Value) -> Re
                         "ORCHESTRATION_COMMAND_REJECTED",
                     ));
                 }
-                normalize_display_path(&std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()))
+                normalize_display_path(
+                    &std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()),
+                )
             };
 
             if !Path::new(&workspace_root).is_dir() {
@@ -642,11 +785,23 @@ pub(crate) async fn dispatch_command(state: Arc<AppState>, payload: Value) -> Re
                 .get("defaultModelSelection")
                 .cloned()
                 .unwrap_or(Value::Null);
-            let is_pinned = payload.get("isPinned").and_then(Value::as_bool).unwrap_or(false);
+            let is_pinned = payload
+                .get("isPinned")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let space_id = payload.get("spaceId").and_then(Value::as_str);
+            let owner = payload.get("ownerClientId").and_then(Value::as_str);
             if let Some(db_mutex) = &state.db {
                 let db = db_mutex.lock().unwrap();
-                if let Ok(Some(existing_id)) = db.find_project_by_workspace_root(&workspace_root) {
+                // One project per folder holds per client on a shared server: each client
+                // sees only its own projects, so two clients may add the same folder.
+                let existing = match owner {
+                    Some(owner) => {
+                        db.find_project_by_workspace_root_for_owner(&workspace_root, Some(owner))
+                    }
+                    None => db.find_project_by_workspace_root(&workspace_root),
+                };
+                if let Ok(Some(existing_id)) = existing {
                     if existing_id != project_id {
                         return Err(RpcError::with_code(
                             format!(
@@ -656,7 +811,8 @@ pub(crate) async fn dispatch_command(state: Arc<AppState>, payload: Value) -> Re
                         ));
                     }
                 }
-                let default_model_json = (!default_model_val.is_null()).then(|| default_model_val.to_string());
+                let default_model_json =
+                    (!default_model_val.is_null()).then(|| default_model_val.to_string());
                 db.upsert_project(
                     &project_id,
                     kind,
@@ -670,6 +826,10 @@ pub(crate) async fn dispatch_command(state: Arc<AppState>, payload: Value) -> Re
                     &now,
                 )
                 .map_err(|e| RpcError::new(e.to_string()))?;
+                if owner.is_some() {
+                    db.set_project_owner_client_id(&project_id, owner)
+                        .map_err(|e| RpcError::new(e.to_string()))?;
+                }
             }
 
             let seq = emit_domain_event(
@@ -687,6 +847,8 @@ pub(crate) async fn dispatch_command(state: Arc<AppState>, payload: Value) -> Re
                     "scripts": [],
                     "isPinned": is_pinned,
                     "spaceId": space_id,
+                    "additionalFolders": [],
+                    "ownerClientId": owner,
                     "createdAt": now,
                     "updatedAt": now,
                 }),
@@ -796,10 +958,9 @@ pub(crate) async fn dispatch_command(state: Arc<AppState>, payload: Value) -> Re
                 .get("title")
                 .and_then(Value::as_str)
                 .unwrap_or("New thread");
-            let model_selection = payload
-                .get("modelSelection")
-                .cloned()
-                .unwrap_or_else(|| json!({ "provider": "claudeAgent", "model": "claude-sonnet-4-6" }));
+            let model_selection = payload.get("modelSelection").cloned().unwrap_or_else(
+                || json!({ "provider": "claudeAgent", "model": "claude-sonnet-4-6" }),
+            );
             validate_effort_value(&model_selection, "Thread")?;
             let runtime_mode = payload
                 .get("runtimeMode")
@@ -816,75 +977,6 @@ pub(crate) async fn dispatch_command(state: Arc<AppState>, payload: Value) -> Re
                 .and_then(Value::as_str)
                 .unwrap_or("local");
 
-            if let Some(db_mutex) = &state.db {
-                let db = db_mutex.lock().unwrap();
-                db.upsert_thread(
-                    &thread_id,
-                    project_id,
-                    title,
-                    &model_selection.to_string(),
-                    runtime_mode,
-                    interaction_mode,
-                    branch,
-                    worktree_path,
-                    env_mode,
-                    &now,
-                    &now,
-                )
-                .map_err(|e| RpcError::new(e.to_string()))?;
-                if let Some(wd) = payload.get("workingDirectory").and_then(Value::as_str) {
-                    let _ = db.update_thread_meta_patch(
-                        &thread_id,
-                        None,
-                        None,
-                        None,
-                        None,
-                        Some(Some(wd)),
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        &now,
-                    );
-                }
-                // Import messages for fork/handoff threads.
-                if let Some(imported) = payload.get("importedMessages").and_then(Value::as_array) {
-                    let source = if cmd_type == "thread.fork.create" {
-                        "fork-import"
-                    } else {
-                        "handoff-import"
-                    };
-                    for m in imported {
-                        let mid = m
-                            .get("messageId")
-                            .and_then(Value::as_str)
-                            .map(ToString::to_string)
-                            .unwrap_or_else(|| format!("msg-{}", Uuid::new_v4()));
-                        let role = m.get("role").and_then(Value::as_str).unwrap_or("user");
-                        let text = m.get("text").and_then(Value::as_str).unwrap_or("");
-                        let created = m.get("createdAt").and_then(Value::as_str).unwrap_or(&now);
-                        let updated = m.get("updatedAt").and_then(Value::as_str).unwrap_or(created);
-                        let att_json = m.get("attachments").map(Value::to_string);
-                        let _ = db.upsert_thread_message_full(
-                            &thread_id,
-                            &mid,
-                            None,
-                            role,
-                            text,
-                            false,
-                            att_json.as_deref(),
-                            None,
-                            None,
-                            source,
-                            None,
-                            m.get("dispatchOrigin").and_then(Value::as_str),
-                            created,
-                            updated,
-                        );
-                    }
-                }
-            }
             let handoff_meta = if cmd_type == "thread.handoff.create" {
                 payload
                     .get("sourceThreadId")
@@ -911,7 +1003,114 @@ pub(crate) async fn dispatch_command(state: Arc<AppState>, payload: Value) -> Re
             } else {
                 Value::Null
             };
-            let seq = emit_domain_event(
+            let is_pinned = payload.get("isPinned").and_then(Value::as_bool);
+            let parent_thread_id = payload.get("parentThreadId").and_then(Value::as_str);
+            let fork_source_thread_id = if cmd_type == "thread.fork.create" {
+                payload.get("sourceThreadId").and_then(Value::as_str)
+            } else {
+                payload.get("forkSourceThreadId").and_then(Value::as_str)
+            };
+            let fork_source_message_id = payload.get("forkSourceMessageId").and_then(Value::as_str);
+            let creation_source = payload.get("creationSource").and_then(Value::as_str);
+            let source_thread_id = payload.get("sourceThreadId").and_then(Value::as_str);
+            let source_turn_id = payload.get("sourceTurnId").and_then(Value::as_str);
+            let handoff_json_str = (!handoff_meta.is_null()).then(|| handoff_meta.to_string());
+            let mut imported_events_payload: Vec<Value> = Vec::new();
+
+            if let Some(db_mutex) = &state.db {
+                let db = db_mutex.lock().unwrap();
+                db.upsert_thread(
+                    &thread_id,
+                    project_id,
+                    title,
+                    &model_selection.to_string(),
+                    runtime_mode,
+                    interaction_mode,
+                    branch,
+                    worktree_path,
+                    env_mode,
+                    &now,
+                    &now,
+                )
+                .map_err(|e| RpcError::new(e.to_string()))?;
+                let _ = db.update_thread_lineage(
+                    &thread_id,
+                    is_pinned,
+                    parent_thread_id,
+                    fork_source_thread_id,
+                    fork_source_message_id,
+                    handoff_json_str.as_deref(),
+                    creation_source,
+                    source_thread_id,
+                    source_turn_id,
+                    &now,
+                );
+                if let Some(wd) = payload.get("workingDirectory").and_then(Value::as_str) {
+                    let _ = db.update_thread_meta_patch(
+                        &thread_id,
+                        None,
+                        None,
+                        None,
+                        None,
+                        Some(Some(wd)),
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        &now,
+                    );
+                }
+                // Import messages for fork/handoff threads.
+                if let Some(imported) = payload.get("importedMessages").and_then(Value::as_array) {
+                    let source = if cmd_type == "thread.fork.create" {
+                        "fork-import"
+                    } else {
+                        "handoff-import"
+                    };
+                    for m in imported {
+                        let mid = m
+                            .get("messageId")
+                            .or_else(|| m.get("id"))
+                            .and_then(Value::as_str)
+                            .map(ToString::to_string)
+                            .unwrap_or_else(|| format!("msg-{}", Uuid::new_v4()));
+                        let role = m.get("role").and_then(Value::as_str).unwrap_or("user");
+                        let text = m.get("text").and_then(Value::as_str).unwrap_or("");
+                        let created = m.get("createdAt").and_then(Value::as_str).unwrap_or(&now);
+                        let updated = m
+                            .get("updatedAt")
+                            .and_then(Value::as_str)
+                            .unwrap_or(created);
+                        let att_json = m.get("attachments").map(Value::to_string);
+                        let _ = db.upsert_thread_message_full(
+                            &thread_id,
+                            &mid,
+                            None,
+                            role,
+                            text,
+                            false,
+                            att_json.as_deref(),
+                            None,
+                            None,
+                            source,
+                            None,
+                            m.get("dispatchOrigin").and_then(Value::as_str),
+                            created,
+                            updated,
+                        );
+                        imported_events_payload.push(json!({
+                            "id": mid,
+                            "role": role,
+                            "text": text,
+                            "source": source,
+                            "createdAt": created,
+                            "updatedAt": updated,
+                        }));
+                    }
+                }
+            }
+            let mut seq = emit_domain_event(
                 &state,
                 "thread",
                 &thread_id,
@@ -928,18 +1127,29 @@ pub(crate) async fn dispatch_command(state: Arc<AppState>, payload: Value) -> Re
                     "branch": branch,
                     "worktreePath": worktree_path,
                     "workingDirectory": payload.get("workingDirectory").and_then(Value::as_str),
-                    "isPinned": payload.get("isPinned").and_then(Value::as_bool).unwrap_or(false),
-                    "parentThreadId": payload.get("parentThreadId").and_then(Value::as_str),
-                    "forkSourceThreadId": if cmd_type == "thread.fork.create" {
-                        payload.get("sourceThreadId").and_then(Value::as_str)
-                    } else {
-                        None
-                    },
+                    "isPinned": is_pinned.unwrap_or(false),
+                    "parentThreadId": parent_thread_id,
+                    "forkSourceThreadId": fork_source_thread_id,
+                    "forkSourceMessageId": fork_source_message_id,
                     "handoff": handoff_meta,
                     "createdAt": now,
                     "updatedAt": now,
                 }),
             );
+            if !imported_events_payload.is_empty() {
+                seq = emit_domain_event(
+                    &state,
+                    "thread",
+                    &thread_id,
+                    "thread.messages-imported",
+                    command_id,
+                    json!({
+                        "threadId": thread_id,
+                        "messages": imported_events_payload,
+                        "createdAt": now,
+                    }),
+                );
+            }
             emit_shell_thread_upserted(&state, &thread_id, seq);
             record_command_receipt(&state, command_id, "thread", &thread_id, seq);
             Ok(json!({ "sequence": seq }))
@@ -1033,8 +1243,9 @@ pub(crate) async fn dispatch_command(state: Arc<AppState>, payload: Value) -> Re
             );
             if is_provider_handoff {
                 if let Some(target_ms) = payload.get("modelSelection") {
-                    let source_ms = prior_model_selection
-                        .unwrap_or_else(|| json!({ "provider": "claudeAgent", "model": "claude-sonnet-4-6" }));
+                    let source_ms = prior_model_selection.unwrap_or_else(
+                        || json!({ "provider": "claudeAgent", "model": "claude-sonnet-4-6" }),
+                    );
                     let source_provider = source_ms
                         .get("provider")
                         .and_then(Value::as_str)
@@ -1056,6 +1267,23 @@ pub(crate) async fn dispatch_command(state: Arc<AppState>, payload: Value) -> Re
                         .map(|id| format!("provider-handoff:{id}"))
                         .unwrap_or_else(|| format!("provider-handoff:{}", Uuid::new_v4()));
                     let summary = format!("Handed off from {source_provider} to {target_provider}");
+                    let context_text =
+                        state
+                            .db
+                            .as_ref()
+                            .and_then(|m| m.lock().ok())
+                            .and_then(|db| {
+                                let t = db.get_thread_json(thread_id).ok().flatten()?;
+                                let t_title = t["title"].as_str().unwrap_or("Thread");
+                                let msgs = t["messages"].as_array().cloned().unwrap_or_default();
+                                crate::provider_runtime::build_handoff_bootstrap_context(
+                                    t_title,
+                                    &format!(
+                                        "provider handoff {source_provider} -> {target_provider}"
+                                    ),
+                                    &msgs,
+                                )
+                            });
                     let handoff_payload = json!({
                         "sourceProvider": source_provider,
                         "sourceModel": source_model,
@@ -1063,7 +1291,7 @@ pub(crate) async fn dispatch_command(state: Arc<AppState>, payload: Value) -> Re
                         "targetModel": target_model,
                         "sourceModelSelection": source_ms,
                         "targetModelSelection": target_ms,
-                        "contextText": Value::Null,
+                        "contextText": context_text,
                     });
                     if let Some(db) = &state.db {
                         if let Ok(guard) = db.lock() {
@@ -1115,10 +1343,10 @@ pub(crate) async fn dispatch_command(state: Arc<AppState>, payload: Value) -> Re
                 .and_then(Value::as_str)
                 .unwrap_or("full-access");
             if let Some(db) = &state.db {
-                let _ = db
-                    .lock()
-                    .unwrap()
-                    .update_thread_runtime_mode(thread_id, runtime_mode, &now);
+                let _ =
+                    db.lock()
+                        .unwrap()
+                        .update_thread_runtime_mode(thread_id, runtime_mode, &now);
             }
             let seq = emit_domain_event(
                 &state,
@@ -1146,10 +1374,11 @@ pub(crate) async fn dispatch_command(state: Arc<AppState>, payload: Value) -> Re
                 .and_then(Value::as_str)
                 .unwrap_or("default");
             if let Some(db) = &state.db {
-                let _ = db
-                    .lock()
-                    .unwrap()
-                    .update_thread_interaction_mode(thread_id, interaction_mode, &now);
+                let _ = db.lock().unwrap().update_thread_interaction_mode(
+                    thread_id,
+                    interaction_mode,
+                    &now,
+                );
             }
             let seq = emit_domain_event(
                 &state,
@@ -1187,7 +1416,8 @@ pub(crate) async fn dispatch_command(state: Arc<AppState>, payload: Value) -> Re
                     json!({ "threadId": thread_id, "unarchivedAt": now, "updatedAt": now }),
                 )
             };
-            let seq = emit_domain_event(&state, "thread", thread_id, ev_type, command_id, ev_payload);
+            let seq =
+                emit_domain_event(&state, "thread", thread_id, ev_type, command_id, ev_payload);
             emit_shell_thread_upserted(&state, thread_id, seq);
             record_command_receipt(&state, command_id, "thread", thread_id, seq);
             Ok(json!({ "sequence": seq }))
@@ -1218,6 +1448,7 @@ pub(crate) async fn dispatch_command(state: Arc<AppState>, payload: Value) -> Re
                 .get("threadId")
                 .and_then(Value::as_str)
                 .ok_or_else(|| RpcError::new("Missing threadId."))?;
+            state.turn_runtime.clear_queued_turns(thread_id).await;
             cancel_active_turn(&state, thread_id).await;
             if let Some(db) = &state.db {
                 let _ = db.lock().unwrap().soft_delete_thread(thread_id);
@@ -1247,7 +1478,8 @@ pub(crate) async fn dispatch_command(state: Arc<AppState>, payload: Value) -> Re
                 .and_then(Value::as_str)
                 .ok_or_else(|| RpcError::new("Missing threadId."))?;
             let turn_id = payload.get("turnId").and_then(Value::as_str);
-            cancel_active_turn(&state, thread_id).await;
+            state.turn_runtime.clear_queued_turns(thread_id).await;
+            let had_active = cancel_active_turn(&state, thread_id).await;
             let mut ev_payload = json!({ "threadId": thread_id, "createdAt": now });
             if let Some(tid) = turn_id {
                 ev_payload["turnId"] = json!(tid);
@@ -1260,7 +1492,19 @@ pub(crate) async fn dispatch_command(state: Arc<AppState>, payload: Value) -> Re
                 command_id,
                 ev_payload,
             );
-            settle_thread_session(&state, thread_id, "interrupted", None, None, None, None);
+            // If a live turn task is active, let `run_live_provider_turn` settle once without wiping provider metadata.
+            if !had_active {
+                let (prov, inst, rmode) = existing_thread_session_meta(&state, thread_id);
+                settle_thread_session(
+                    &state,
+                    thread_id,
+                    "interrupted",
+                    prov.as_deref(),
+                    inst.as_deref(),
+                    rmode.as_deref(),
+                    None,
+                );
+            }
             record_command_receipt(&state, command_id, "thread", thread_id, seq);
             Ok(json!({ "sequence": seq }))
         }
@@ -1269,7 +1513,8 @@ pub(crate) async fn dispatch_command(state: Arc<AppState>, payload: Value) -> Re
                 .get("threadId")
                 .and_then(Value::as_str)
                 .ok_or_else(|| RpcError::new("Missing threadId."))?;
-            cancel_active_turn(&state, thread_id).await;
+            state.turn_runtime.clear_queued_turns(thread_id).await;
+            let had_active = cancel_active_turn(&state, thread_id).await;
             if let Ok(mut map) = state.claude_sessions.lock() {
                 map.remove(thread_id);
             }
@@ -1284,7 +1529,18 @@ pub(crate) async fn dispatch_command(state: Arc<AppState>, payload: Value) -> Re
                 command_id,
                 json!({ "threadId": thread_id, "createdAt": now }),
             );
-            settle_thread_session(&state, thread_id, "stopped", None, None, None, None);
+            if !had_active {
+                let (prov, inst, rmode) = existing_thread_session_meta(&state, thread_id);
+                settle_thread_session(
+                    &state,
+                    thread_id,
+                    "stopped",
+                    prov.as_deref(),
+                    inst.as_deref(),
+                    rmode.as_deref(),
+                    None,
+                );
+            }
             record_command_receipt(&state, command_id, "thread", thread_id, seq);
             Ok(json!({ "sequence": seq }))
         }
@@ -1301,6 +1557,10 @@ pub(crate) async fn dispatch_command(state: Arc<AppState>, payload: Value) -> Re
                 .get("decision")
                 .and_then(Value::as_str)
                 .unwrap_or("accept");
+            let resolved = state
+                .turn_runtime
+                .resolve_pending_approval(&state, thread_id, request_id, decision)
+                .await;
             let seq = emit_domain_event(
                 &state,
                 "thread",
@@ -1311,9 +1571,11 @@ pub(crate) async fn dispatch_command(state: Arc<AppState>, payload: Value) -> Re
                     "threadId": thread_id,
                     "requestId": request_id,
                     "decision": decision,
+                    "resolved": resolved,
                     "createdAt": now,
                 }),
             );
+            emit_shell_thread_upserted(&state, thread_id, seq);
             record_command_receipt(&state, command_id, "thread", thread_id, seq);
             Ok(json!({ "sequence": seq }))
         }
@@ -1327,6 +1589,10 @@ pub(crate) async fn dispatch_command(state: Arc<AppState>, payload: Value) -> Re
                 .and_then(Value::as_str)
                 .unwrap_or("req");
             let answers = payload.get("answers").cloned().unwrap_or_else(|| json!({}));
+            let resolved = state
+                .turn_runtime
+                .resolve_pending_user_input(&state, thread_id, request_id, answers.clone())
+                .await;
             let seq = emit_domain_event(
                 &state,
                 "thread",
@@ -1337,9 +1603,11 @@ pub(crate) async fn dispatch_command(state: Arc<AppState>, payload: Value) -> Re
                     "threadId": thread_id,
                     "requestId": request_id,
                     "answers": answers,
+                    "resolved": resolved,
                     "createdAt": now,
                 }),
             );
+            emit_shell_thread_upserted(&state, thread_id, seq);
             record_command_receipt(&state, command_id, "thread", thread_id, seq);
             Ok(json!({ "sequence": seq }))
         }
@@ -1349,11 +1617,120 @@ pub(crate) async fn dispatch_command(state: Arc<AppState>, payload: Value) -> Re
         | "thread.pinned-message.label.set" => {
             handle_pinned_message_command(&state, cmd_type, &payload, command_id, &now)
         }
-        "thread.turn.start" | "thread.message.edit-and-resend" => {
+        "thread.turn.start" | "thread.turn.dispatch-queued" | "thread.message.edit-and-resend" => {
             let thread_id = payload
                 .get("threadId")
                 .and_then(Value::as_str)
                 .ok_or_else(|| RpcError::new("Missing threadId."))?;
+
+            // If editing and resending, validate the target message is the latest rollbackable user
+            // message, roll back target + subsequent messages/turns, and reset the provider cursor.
+            if cmd_type == "thread.message.edit-and-resend" {
+                let target_msg_id = payload
+                    .get("messageId")
+                    .or_else(|| payload.pointer("/message/messageId"))
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        RpcError::with_code(
+                            "Missing messageId for edit-and-resend.",
+                            "ORCHESTRATION_COMMAND_REJECTED",
+                        )
+                    })?;
+                if state.turn_runtime.has_active_turn(thread_id).await {
+                    return Err(RpcError::with_code(
+                        "Cannot edit and resend while a turn is running.",
+                        "ORCHESTRATION_COMMAND_REJECTED",
+                    ));
+                }
+                let (removed_msg_ids, removed_turn_ids) = if let Some(db_mutex) = &state.db {
+                    let db = db_mutex.lock().unwrap();
+                    let msgs = db.list_thread_messages_json(thread_id).unwrap_or_default();
+                    let target_idx = msgs
+                        .iter()
+                        .position(|m| m["id"].as_str() == Some(target_msg_id) && m["role"].as_str() == Some("user"))
+                        .ok_or_else(|| {
+                            RpcError::with_code(
+                                format!("Only the latest rollbackable user message can be edited and resent (message '{target_msg_id}' not found)."),
+                                "ORCHESTRATION_COMMAND_REJECTED",
+                            )
+                        })?;
+                    let has_later_user = msgs[target_idx + 1..]
+                        .iter()
+                        .any(|m| m["role"].as_str() == Some("user"));
+                    if has_later_user {
+                        return Err(RpcError::with_code(
+                            "Only the latest rollbackable user message can be edited and resent (newer user message exists).",
+                            "ORCHESTRATION_COMMAND_REJECTED",
+                        ));
+                    }
+                    let mut r_msgs = Vec::new();
+                    let mut r_turns: HashSet<String> = HashSet::new();
+                    for m in &msgs[target_idx..] {
+                        if let Some(id) = m["id"].as_str() {
+                            r_msgs.push(id.to_string());
+                        }
+                        if let Some(tid) = m["turnId"].as_str() {
+                            r_turns.insert(tid.to_string());
+                        }
+                    }
+                    let r_turns_vec: Vec<String> = r_turns.into_iter().collect();
+                    let _ = db.delete_thread_messages_by_ids(thread_id, &r_msgs);
+                    let _ = db.delete_thread_turns_by_ids(thread_id, &r_turns_vec);
+                    let _ = db.delete_thread_activities_by_turn_ids(thread_id, &r_turns_vec);
+                    let _ = db.clear_provider_session_runtime(thread_id);
+                    (r_msgs, r_turns_vec)
+                } else {
+                    (Vec::new(), Vec::new())
+                };
+                if let Ok(mut map) = state.claude_sessions.lock() {
+                    map.remove(thread_id);
+                }
+                let _ = emit_domain_event(
+                    &state,
+                    "thread",
+                    thread_id,
+                    "thread.message-edit-resend-requested",
+                    command_id,
+                    json!({
+                        "threadId": thread_id,
+                        "messageId": target_msg_id,
+                        "rollbackTurnCount": removed_turn_ids.len(),
+                        "removedTurnIds": removed_turn_ids,
+                        "removedMessageIds": removed_msg_ids,
+                        "createdAt": now,
+                    }),
+                );
+                let _ = emit_domain_event(
+                    &state,
+                    "thread",
+                    thread_id,
+                    "thread.conversation-rolled-back",
+                    command_id,
+                    json!({
+                        "threadId": thread_id,
+                        "messageId": target_msg_id,
+                        "removedMessageIds": removed_msg_ids,
+                        "removedTurnIds": removed_turn_ids,
+                        "createdAt": now,
+                    }),
+                );
+            }
+
+            // `thread.turn.dispatch-queued` can pop the next queued turn if no explicit message text was supplied.
+            let popped_queued = if cmd_type == "thread.turn.dispatch-queued"
+                && payload.pointer("/message/text").is_none()
+                && payload.get("text").is_none()
+            {
+                state.turn_runtime.pop_next_queued_turn(thread_id).await
+            } else {
+                None
+            };
+            if let Some(queued) = popped_queued {
+                let seq = start_queued_turn_execution(state.clone(), thread_id, queued);
+                record_command_receipt(&state, command_id, "thread", thread_id, seq);
+                return Ok(json!({ "sequence": seq }));
+            }
+
             let message_text = payload
                 .pointer("/message/text")
                 .or_else(|| payload.get("text"))
@@ -1417,12 +1794,347 @@ pub(crate) async fn dispatch_command(state: Arc<AppState>, payload: Value) -> Re
                 .map(ToString::to_string)
                 .unwrap_or_else(|| provider.clone());
 
+            // Resolve and validate attachments BEFORE persisting state so missing attachments fail atomically.
+            let mut base_prompt =
+                crate::provider_runtime::enrich_prompt_with_skills_mentions_and_mode(
+                    message_text,
+                    &skills,
+                    &mentions,
+                    &effective_interaction_mode,
+                    effective_cwd.as_deref(),
+                );
+            let mut image_attachments: Vec<(PathBuf, String)> = Vec::new();
+            let mut file_attachment_lines: Vec<String> = Vec::new();
+            let mut all_attachment_paths: Vec<PathBuf> = Vec::new();
+            let mut managed_claim_ids: Vec<String> = Vec::new();
+            if !attachments.is_empty() {
+                for att in &attachments {
+                    if att.get("type").and_then(Value::as_str) == Some("assistant-selection") {
+                        continue;
+                    }
+                    if let Some(id) = att.get("id").and_then(Value::as_str) {
+                        let name = att
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or("attachment");
+                        let Some(p) = find_attachment_path(&state.config.attachments_dir, id)
+                        else {
+                            return Err(RpcError::with_code(
+                                format!("Attachment '{name}' ({id}) could not be found on disk."),
+                                "ATTACHMENT_NOT_FOUND",
+                            ));
+                        };
+                        if id.starts_with("att_v2_") {
+                            managed_claim_ids.push(id.to_string());
+                        }
+                        let mime = att
+                            .get("mimeType")
+                            .and_then(Value::as_str)
+                            .map(ToString::to_string)
+                            .unwrap_or_else(|| {
+                                mime_guess::from_path(&p)
+                                    .first_or_octet_stream()
+                                    .to_string()
+                            });
+                        let is_image = att.get("type").and_then(Value::as_str) == Some("image")
+                            || mime.starts_with("image/");
+                        all_attachment_paths.push(p.clone());
+                        if is_image {
+                            image_attachments.push((p.clone(), mime.clone()));
+                        } else {
+                            let size_bytes = att
+                                .get("sizeBytes")
+                                .and_then(Value::as_u64)
+                                .unwrap_or_else(|| {
+                                    std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0)
+                                });
+                            file_attachment_lines.push(format!(
+                                "- name={} mime={} bytes={} path={}",
+                                serde_json::to_string(name)
+                                    .unwrap_or_else(|_| format!("\"{name}\"")),
+                                mime,
+                                size_bytes,
+                                p.display()
+                            ));
+                        }
+                    }
+                }
+                let supports_native_images = matches!(
+                    provider.as_str(),
+                    "claudeAgent"
+                        | "codex"
+                        | "antigravity"
+                        | "opencode"
+                        | "cursor"
+                        | "devin"
+                        | "droid"
+                        | "grok"
+                        | "omp"
+                );
+                if !supports_native_images {
+                    for (p, mime) in &image_attachments {
+                        let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("image");
+                        let size_bytes = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+                        file_attachment_lines.push(format!(
+                            "- name={} mime={} bytes={} path={}",
+                            serde_json::to_string(name).unwrap_or_else(|_| format!("\"{name}\"")),
+                            mime,
+                            size_bytes,
+                            p.display()
+                        ));
+                    }
+                }
+                if !file_attachment_lines.is_empty() {
+                    if !base_prompt.is_empty() {
+                        base_prompt.push_str("\n\n");
+                    }
+                    base_prompt.push_str("<attached_files>\n");
+                    base_prompt.push_str(&file_attachment_lines.join("\n"));
+                    base_prompt.push_str("\n</attached_files>");
+                }
+            }
+
+            // If this is the first turn on a forked/handed-off thread (no provider session cursor yet),
+            // prepend prior transcript bootstrap context so the new provider knows the conversation so far.
+            let full_prompt = {
+                let needs_bootstrap =
+                    load_persisted_resume_id(&state, thread_id, &provider).is_none();
+                if needs_bootstrap {
+                    let bootstrap = state.db.as_ref().and_then(|db_mutex| {
+                        let db = db_mutex.lock().ok()?;
+                        let thread = db.get_thread_json(thread_id).ok().flatten()?;
+                        let msgs = thread.get("messages").and_then(Value::as_array)?;
+                        let has_imported = msgs.iter().any(|m| {
+                            matches!(
+                                m.get("source").and_then(Value::as_str),
+                                Some("fork-import" | "handoff-import")
+                            )
+                        });
+                        let handoff_ctx = thread
+                            .get("activities")
+                            .and_then(Value::as_array)
+                            .and_then(|acts| {
+                                acts.iter()
+                                    .rev()
+                                    .find(|a| {
+                                        a.get("kind").and_then(Value::as_str)
+                                            == Some("provider.handoff")
+                                    })
+                                    .and_then(|a| {
+                                        a.pointer("/payload/contextText").and_then(Value::as_str)
+                                    })
+                                    .map(ToString::to_string)
+                            });
+                        if let Some(ctx) = handoff_ctx {
+                            return Some(ctx);
+                        }
+                        if has_imported {
+                            let t_title = thread["title"].as_str().unwrap_or("Thread");
+                            return crate::provider_runtime::build_handoff_bootstrap_context(
+                                t_title,
+                                "fork/handoff",
+                                msgs,
+                            );
+                        }
+                        None
+                    });
+                    if let Some(ctx) = bootstrap {
+                        format!("{ctx}\n\n{base_prompt}")
+                    } else {
+                        base_prompt
+                    }
+                } else {
+                    base_prompt
+                }
+            };
+
+            // Claim managed attachment blobs atomically on turn submission.
+            if !managed_claim_ids.is_empty() {
+                if let Some(db_mutex) = &state.db {
+                    if let Ok(db) = db_mutex.lock() {
+                        let cid = command_id.unwrap_or(&turn_id);
+                        let _ = db.claim_managed_attachments(&managed_claim_ids, cid, &message_id);
+                    }
+                }
+            }
+
+            let active_turn_running = state.turn_runtime.has_active_turn(thread_id).await;
+
+            // Live steer fast path: Codex app-server (`turn/steer`) and Claude stream-json stdin
+            // take the message without tearing down the active turn.
+            let steer_attempt = if active_turn_running
+                && dispatch_mode == "steer"
+                && image_attachments.is_empty()
+            {
+                Some(
+                    state
+                        .turn_runtime
+                        .try_steer_active_turn(thread_id, &full_prompt)
+                        .await,
+                )
+            } else {
+                None
+            };
+            if steer_attempt == Some(crate::provider_runtime::SteerAttempt::Delivered) {
+                if let Some(db_mutex) = &state.db {
+                    let db = db_mutex.lock().unwrap();
+                    let _ = db.upsert_thread_message_full(
+                        thread_id,
+                        &message_id,
+                        None,
+                        "user",
+                        message_text,
+                        false,
+                        None,
+                        None,
+                        None,
+                        "native",
+                        Some("steer"),
+                        dispatch_origin,
+                        &now,
+                        &now,
+                    );
+                }
+                let seq = emit_domain_event(
+                    &state,
+                    "thread",
+                    thread_id,
+                    "thread.message-sent",
+                    command_id,
+                    json!({
+                        "threadId": thread_id,
+                        "messageId": message_id,
+                        "role": "user",
+                        "text": message_text,
+                        "turnId": Value::Null,
+                        "streaming": false,
+                        "source": "native",
+                        "dispatchMode": "steer",
+                        "createdAt": now,
+                        "updatedAt": now,
+                    }),
+                );
+                record_command_receipt(&state, command_id, "thread", thread_id, seq);
+                return Ok(json!({ "sequence": seq }));
+            }
+
+            // Queue path:
+            // - `dispatchMode == "queue"`: enqueue behind the active turn without interrupting.
+            // - `dispatchMode == "steer"` when live native steer was not possible (e.g. Antigravity/ACP
+            //   where `supportsNativeTurnSteering == false`): enqueue the steer turn AND request interrupt
+            //   of the active turn so the queued steer immediately takes over as soon as it stops.
+            if active_turn_running {
+                if let Some(db_mutex) = &state.db {
+                    let db = db_mutex.lock().unwrap();
+                    let att_json = (!attachments.is_empty())
+                        .then(|| Value::Array(attachments.clone()).to_string());
+                    let sk_json =
+                        (!skills.is_empty()).then(|| Value::Array(skills.clone()).to_string());
+                    let mn_json =
+                        (!mentions.is_empty()).then(|| Value::Array(mentions.clone()).to_string());
+                    let _ = db.upsert_thread_message_full(
+                        thread_id,
+                        &message_id,
+                        Some(&turn_id),
+                        "user",
+                        message_text,
+                        false,
+                        att_json.as_deref(),
+                        sk_json.as_deref(),
+                        mn_json.as_deref(),
+                        "native",
+                        Some(dispatch_mode),
+                        dispatch_origin,
+                        &now,
+                        &now,
+                    );
+                }
+                let mut msg_payload = json!({
+                    "threadId": thread_id,
+                    "messageId": message_id,
+                    "role": "user",
+                    "text": message_text,
+                    "turnId": turn_id,
+                    "streaming": false,
+                    "source": "native",
+                    "dispatchMode": dispatch_mode,
+                    "createdAt": now,
+                    "updatedAt": now,
+                });
+                if !attachments.is_empty() {
+                    msg_payload["attachments"] = Value::Array(attachments);
+                }
+                let seq = emit_domain_event(
+                    &state,
+                    "thread",
+                    thread_id,
+                    "thread.message-sent",
+                    command_id,
+                    msg_payload,
+                );
+                let queue_pos = state
+                    .turn_runtime
+                    .enqueue_turn(
+                        thread_id,
+                        crate::provider_runtime::QueuedTurnItem {
+                            command_id: command_id.map(ToString::to_string),
+                            message_id: message_id.clone(),
+                            turn_id: turn_id.clone(),
+                            model_selection: effective_model_selection.clone(),
+                            runtime_mode: effective_runtime_mode.clone(),
+                            interaction_mode: effective_interaction_mode.clone(),
+                            prompt: full_prompt,
+                            image_attachments,
+                            all_attachment_paths,
+                            cwd: effective_cwd,
+                        },
+                    )
+                    .await;
+                let _ = emit_domain_event(
+                    &state,
+                    "thread",
+                    thread_id,
+                    "thread.turn-queued",
+                    command_id,
+                    json!({
+                        "threadId": thread_id,
+                        "messageId": message_id,
+                        "turnId": turn_id,
+                        "position": queue_pos,
+                        "createdAt": now,
+                    }),
+                );
+                // A turn that is already closing finishes on its own; interrupting it would
+                // discard a complete answer, so the steer simply runs next.
+                let turn_closing =
+                    steer_attempt == Some(crate::provider_runtime::SteerAttempt::TurnClosing);
+                if dispatch_mode == "steer" && !turn_closing {
+                    let _ = emit_domain_event(
+                        &state,
+                        "thread",
+                        thread_id,
+                        "thread.turn-interrupt-requested",
+                        command_id,
+                        json!({
+                            "threadId": thread_id,
+                            "createdAt": now,
+                        }),
+                    );
+                    cancel_active_turn(&state, thread_id).await;
+                }
+                record_command_receipt(&state, command_id, "thread", thread_id, seq);
+                return Ok(json!({ "sequence": seq }));
+            }
+
             // 1. Persist user message, running turn, and running session in SQLite.
             if let Some(db_mutex) = &state.db {
                 let db = db_mutex.lock().unwrap();
-                let att_json = (!attachments.is_empty()).then(|| Value::Array(attachments.clone()).to_string());
-                let sk_json = (!skills.is_empty()).then(|| Value::Array(skills.clone()).to_string());
-                let mn_json = (!mentions.is_empty()).then(|| Value::Array(mentions.clone()).to_string());
+                let att_json = (!attachments.is_empty())
+                    .then(|| Value::Array(attachments.clone()).to_string());
+                let sk_json =
+                    (!skills.is_empty()).then(|| Value::Array(skills.clone()).to_string());
+                let mn_json =
+                    (!mentions.is_empty()).then(|| Value::Array(mentions.clone()).to_string());
                 let _ = db.upsert_thread_message_full(
                     thread_id,
                     &message_id,
@@ -1485,7 +2197,7 @@ pub(crate) async fn dispatch_command(state: Arc<AppState>, payload: Value) -> Re
                 "updatedAt": now,
             });
             if !attachments.is_empty() {
-                msg_payload["attachments"] = Value::Array(attachments.clone());
+                msg_payload["attachments"] = Value::Array(attachments);
             }
             if !skills.is_empty() {
                 msg_payload["skills"] = Value::Array(skills);
@@ -1551,7 +2263,10 @@ pub(crate) async fn dispatch_command(state: Arc<AppState>, payload: Value) -> Re
             if current_title == "New thread" || current_title.trim().is_empty() {
                 if let Some(derived) = derive_thread_title_from_text(message_text) {
                     if let Some(db) = &state.db {
-                        let _ = db.lock().unwrap().update_thread_title_if_live(thread_id, &derived);
+                        let _ = db
+                            .lock()
+                            .unwrap()
+                            .update_thread_title_if_live(thread_id, &derived);
                     }
                     let title_seq = emit_domain_event(
                         &state,
@@ -1569,33 +2284,7 @@ pub(crate) async fn dispatch_command(state: Arc<AppState>, payload: Value) -> Re
                 }
             }
 
-            // 3. Spawn real streaming provider execution in background.
-            let mut full_prompt = message_text.to_string();
-            if !attachments.is_empty() {
-                let mut att_notes = Vec::new();
-                for att in &attachments {
-                    if let (Some(id), Some(name)) = (
-                        att.get("id").and_then(Value::as_str),
-                        att.get("name").and_then(Value::as_str),
-                    ) {
-                        if let Some(p) = find_attachment_path(&state.config.attachments_dir, id) {
-                            att_notes.push(format!("[Attached file: {name} at {}]", p.display()));
-                        }
-                    } else if att.get("type").and_then(Value::as_str) == Some("assistant-selection") {
-                        if let Some(sel) = att.get("text").and_then(Value::as_str) {
-                            att_notes.push(format!("Selected excerpt:\n> {sel}"));
-                        }
-                    }
-                }
-                if !att_notes.is_empty() {
-                    if !full_prompt.is_empty() {
-                        full_prompt.push_str("\n\n");
-                    }
-                    full_prompt.push_str(&att_notes.join("\n"));
-                }
-            }
-
-            if !full_prompt.trim().is_empty() {
+            if !full_prompt.trim().is_empty() || !image_attachments.is_empty() {
                 let req = LiveTurnRequest {
                     state: state.clone(),
                     thread_id: thread_id.to_string(),
@@ -1605,6 +2294,8 @@ pub(crate) async fn dispatch_command(state: Arc<AppState>, payload: Value) -> Re
                     runtime_mode: effective_runtime_mode,
                     interaction_mode: effective_interaction_mode,
                     prompt: full_prompt,
+                    image_attachments,
+                    all_attachment_paths,
                     cwd: effective_cwd,
                 };
                 tokio::spawn(async move {
@@ -1629,7 +2320,10 @@ pub(crate) async fn dispatch_command(state: Arc<AppState>, payload: Value) -> Re
                 .get("threadId")
                 .and_then(Value::as_str)
                 .ok_or_else(|| RpcError::new("Missing threadId."))?;
-            let task_id = payload.get("taskId").and_then(Value::as_str).unwrap_or("task");
+            let task_id = payload
+                .get("taskId")
+                .and_then(Value::as_str)
+                .unwrap_or("task");
             let seq = emit_domain_event(
                 &state,
                 "thread",
@@ -1666,8 +2360,68 @@ pub(crate) async fn dispatch_command(state: Arc<AppState>, payload: Value) -> Re
                 .get("threadId")
                 .and_then(Value::as_str)
                 .ok_or_else(|| RpcError::new("Missing threadId."))?;
-            let turn_count = payload.get("turnCount").and_then(Value::as_u64).unwrap_or(0);
-            let scope = payload.get("scope").and_then(Value::as_str).unwrap_or("thread");
+            let turn_count = payload
+                .get("turnCount")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as i64;
+            let scope = payload
+                .get("scope")
+                .and_then(Value::as_str)
+                .unwrap_or("thread");
+            if state.turn_runtime.has_active_turn(thread_id).await {
+                return Err(RpcError::with_code(
+                    format!(
+                        "Cannot revert checkpoint while a turn is active on thread '{thread_id}'."
+                    ),
+                    "ORCHESTRATION_COMMAND_REJECTED",
+                ));
+            }
+            let (_, _, _, cwd_opt, _) =
+                resolve_thread_execution_context(&state, thread_id, &payload);
+            let checkpoint_info = state.db.as_ref().and_then(|db| {
+                db.lock()
+                    .ok()?
+                    .get_thread_checkpoint_by_turn_count(thread_id, turn_count)
+                    .ok()
+                    .flatten()
+            });
+            if let (Some(cwd_str), Some((_, ref ckpt_ref))) = (&cwd_opt, &checkpoint_info) {
+                if ckpt_ref.starts_with("refs/saint/checkpoints/") {
+                    let cwd_clone = PathBuf::from(cwd_str);
+                    let ref_clone = ckpt_ref.clone();
+                    let revert_res = tokio::task::spawn_blocking(move || {
+                        crate::provider_runtime::revert_git_checkpoint(&cwd_clone, &ref_clone)
+                    })
+                    .await
+                    .map_err(|e| RpcError::new(e.to_string()))?;
+                    if let Err(err_msg) = revert_res {
+                        return Err(RpcError::with_code(err_msg, "CHECKPOINT_REVERT_FAILED"));
+                    }
+                }
+            }
+            if let Some(db_mutex) = &state.db {
+                if let Ok(db) = db_mutex.lock() {
+                    if let Ok(removed_turns) = db.delete_checkpoints_after(thread_id, turn_count) {
+                        if !removed_turns.is_empty() {
+                            let msgs = db.list_thread_messages_json(thread_id).unwrap_or_default();
+                            let r_set: HashSet<&str> =
+                                removed_turns.iter().map(String::as_str).collect();
+                            let r_msgs: Vec<String> = msgs
+                                .iter()
+                                .filter(|m| m["turnId"].as_str().is_some_and(|t| r_set.contains(t)))
+                                .filter_map(|m| m["id"].as_str().map(ToString::to_string))
+                                .collect();
+                            let _ = db.delete_thread_messages_by_ids(thread_id, &r_msgs);
+                            let _ =
+                                db.delete_thread_activities_by_turn_ids(thread_id, &removed_turns);
+                        }
+                    }
+                    let _ = db.clear_provider_session_runtime(thread_id);
+                }
+            }
+            if let Ok(mut map) = state.claude_sessions.lock() {
+                map.remove(thread_id);
+            }
             let seq = emit_domain_event(
                 &state,
                 "thread",
@@ -1681,8 +2435,22 @@ pub(crate) async fn dispatch_command(state: Arc<AppState>, payload: Value) -> Re
                     "createdAt": now,
                 }),
             );
-            record_command_receipt(&state, command_id, "thread", thread_id, seq);
-            Ok(json!({ "sequence": seq }))
+            let done_seq = emit_domain_event(
+                &state,
+                "thread",
+                thread_id,
+                "thread.reverted",
+                command_id,
+                json!({
+                    "threadId": thread_id,
+                    "turnCount": turn_count,
+                    "scope": scope,
+                    "createdAt": now,
+                }),
+            );
+            emit_shell_thread_upserted(&state, thread_id, done_seq);
+            record_command_receipt(&state, command_id, "thread", thread_id, done_seq);
+            Ok(json!({ "sequence": done_seq.max(seq) }))
         }
         "thread.conversation.rollback" => {
             let thread_id = payload
@@ -1694,6 +2462,37 @@ pub(crate) async fn dispatch_command(state: Arc<AppState>, payload: Value) -> Re
                 .and_then(Value::as_str)
                 .unwrap_or("msg");
             let num_turns = payload.get("numTurns").and_then(Value::as_u64).unwrap_or(1);
+            let (removed_msg_ids, removed_turn_ids) = if let Some(db_mutex) = &state.db {
+                let db = db_mutex.lock().unwrap();
+                let msgs = db.list_thread_messages_json(thread_id).unwrap_or_default();
+                if let Some(target_idx) = msgs.iter().position(|m| {
+                    m["id"].as_str() == Some(message_id) && m["role"].as_str() == Some("user")
+                }) {
+                    let mut r_msgs = Vec::new();
+                    let mut r_turns: HashSet<String> = HashSet::new();
+                    for m in &msgs[target_idx..] {
+                        if let Some(id) = m["id"].as_str() {
+                            r_msgs.push(id.to_string());
+                        }
+                        if let Some(tid) = m["turnId"].as_str() {
+                            r_turns.insert(tid.to_string());
+                        }
+                    }
+                    let r_turns_vec: Vec<String> = r_turns.into_iter().collect();
+                    let _ = db.delete_thread_messages_by_ids(thread_id, &r_msgs);
+                    let _ = db.delete_thread_turns_by_ids(thread_id, &r_turns_vec);
+                    let _ = db.delete_thread_activities_by_turn_ids(thread_id, &r_turns_vec);
+                    let _ = db.clear_provider_session_runtime(thread_id);
+                    (r_msgs, r_turns_vec)
+                } else {
+                    (Vec::new(), Vec::new())
+                }
+            } else {
+                (Vec::new(), Vec::new())
+            };
+            if let Ok(mut map) = state.claude_sessions.lock() {
+                map.remove(thread_id);
+            }
             let seq = emit_domain_event(
                 &state,
                 "thread",
@@ -1707,8 +2506,24 @@ pub(crate) async fn dispatch_command(state: Arc<AppState>, payload: Value) -> Re
                     "createdAt": now,
                 }),
             );
-            record_command_receipt(&state, command_id, "thread", thread_id, seq);
-            Ok(json!({ "sequence": seq }))
+            let done_seq = emit_domain_event(
+                &state,
+                "thread",
+                thread_id,
+                "thread.conversation-rolled-back",
+                command_id,
+                json!({
+                    "threadId": thread_id,
+                    "messageId": message_id,
+                    "numTurns": num_turns,
+                    "removedMessageIds": removed_msg_ids,
+                    "removedTurnIds": removed_turn_ids,
+                    "createdAt": now,
+                }),
+            );
+            emit_shell_thread_upserted(&state, thread_id, done_seq);
+            record_command_receipt(&state, command_id, "thread", thread_id, done_seq);
+            Ok(json!({ "sequence": done_seq.max(seq) }))
         }
         other => Err(RpcError::with_code(
             format!("Unsupported orchestration command: {other}"),
@@ -1764,7 +2579,10 @@ fn handle_pinned_message_command(
             )
         }
         "thread.pinned-message.done.set" => {
-            let done = payload.get("done").and_then(Value::as_bool).unwrap_or(false);
+            let done = payload
+                .get("done")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             for p in &mut pins {
                 if p["messageId"].as_str() == Some(message_id) {
                     p["done"] = json!(done);
@@ -1790,12 +2608,15 @@ fn handle_pinned_message_command(
     };
 
     if let Some(db) = &state.db {
-        let _ = db
-            .lock()
-            .unwrap()
-            .update_thread_pinned_messages(thread_id, &Value::Array(pins).to_string(), now);
+        let _ = db.lock().unwrap().update_thread_pinned_messages(
+            thread_id,
+            &Value::Array(pins).to_string(),
+            now,
+        );
     }
-    let seq = emit_domain_event(state, "thread", thread_id, event_type, command_id, ev_payload);
+    let seq = emit_domain_event(
+        state, "thread", thread_id, event_type, command_id, ev_payload,
+    );
     record_command_receipt(state, command_id, "thread", thread_id, seq);
     Ok(json!({ "sequence": seq }))
 }
@@ -1804,10 +2625,25 @@ fn find_attachment_path(attachments_dir: &Path, id: &str) -> Option<PathBuf> {
     if id.is_empty() || id.contains('/') || id.contains('\\') || id.contains("..") {
         return None;
     }
+    let prefix = format!("{id}.");
+    // Support TS v2 sharded content store (`attachments/objects/<2 hex>/<id><ext>`).
+    if let Some(hex_part) = id.strip_prefix("att_v2_") {
+        if hex_part.len() >= 2 {
+            let shard_dir = attachments_dir.join("objects").join(&hex_part[..2]);
+            if let Ok(rd) = std::fs::read_dir(&shard_dir) {
+                for entry in rd.flatten() {
+                    let name = entry.file_name().to_string_lossy().to_string();
+                    if (name == id || name.starts_with(&prefix)) && entry.path().is_file() {
+                        return Some(entry.path());
+                    }
+                }
+            }
+        }
+    }
     let rd = std::fs::read_dir(attachments_dir).ok()?;
     for entry in rd.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
-        if name == id || name.starts_with(&format!("{id}.")) {
+        if (name == id || name.starts_with(&prefix)) && entry.path().is_file() {
             return Some(entry.path());
         }
     }
@@ -1849,7 +2685,11 @@ fn resolve_thread_execution_context(
                 cwd = thread["worktreePath"]
                     .as_str()
                     .filter(|s| !s.trim().is_empty())
-                    .or_else(|| thread["workingDirectory"].as_str().filter(|s| !s.trim().is_empty()))
+                    .or_else(|| {
+                        thread["workingDirectory"]
+                            .as_str()
+                            .filter(|s| !s.trim().is_empty())
+                    })
                     .map(ToString::to_string);
                 if cwd.is_none() {
                     if let Some(pid) = thread["projectId"].as_str() {
@@ -1875,11 +2715,155 @@ fn resolve_thread_execution_context(
     )
 }
 
-async fn cancel_active_turn(state: &AppState, thread_id: &str) {
-    let tx = state.active_turn_cancels.lock().await.remove(thread_id);
-    if let Some(tx) = tx {
+async fn cancel_active_turn(state: &AppState, thread_id: &str) -> bool {
+    let runtime_canceled = state.turn_runtime.cancel_active_turn(thread_id).await;
+    let legacy_tx = state.active_turn_cancels.lock().await.remove(thread_id);
+    if let Some(tx) = legacy_tx {
         let _ = tx.send(());
+        true
+    } else {
+        runtime_canceled
     }
+}
+
+fn start_queued_turn_execution(
+    state: Arc<AppState>,
+    thread_id: &str,
+    queued: crate::provider_runtime::QueuedTurnItem,
+) -> i64 {
+    let now = now_iso();
+    let provider = queued
+        .model_selection
+        .get("provider")
+        .and_then(Value::as_str)
+        .unwrap_or("claudeAgent")
+        .to_string();
+    let provider_instance_id = queued
+        .model_selection
+        .get("instanceId")
+        .and_then(Value::as_str)
+        .map(ToString::to_string)
+        .unwrap_or_else(|| provider.clone());
+
+    if let Some(db_mutex) = &state.db {
+        if let Ok(db) = db_mutex.lock() {
+            let _ = db.upsert_projection_turn(
+                thread_id,
+                &queued.turn_id,
+                Some(&queued.message_id),
+                None,
+                "running",
+                &now,
+                Some(&now),
+                None,
+                None,
+                None,
+                None,
+                "[]",
+            );
+            let _ = db.update_thread_latest_turn(thread_id, Some(&queued.turn_id), &now);
+            let _ = db.upsert_thread_session(
+                thread_id,
+                "running",
+                Some(&provider),
+                Some(&provider_instance_id),
+                &queued.runtime_mode,
+                Some(&queued.turn_id),
+                None,
+                &now,
+            );
+        }
+    }
+
+    let _ = emit_domain_event(
+        &state,
+        "thread",
+        thread_id,
+        "thread.turn-start-requested",
+        queued.command_id.as_deref(),
+        json!({
+            "threadId": thread_id,
+            "messageId": queued.message_id,
+            "modelSelection": queued.model_selection,
+            "dispatchMode": "queue",
+            "runtimeMode": queued.runtime_mode,
+            "interactionMode": queued.interaction_mode,
+            "createdAt": now,
+        }),
+    );
+    let session_seq = emit_domain_event(
+        &state,
+        "thread",
+        thread_id,
+        "thread.session-set",
+        queued.command_id.as_deref(),
+        json!({
+            "threadId": thread_id,
+            "session": {
+                "threadId": thread_id,
+                "status": "running",
+                "providerName": provider,
+                "providerInstanceId": provider_instance_id,
+                "runtimeMode": queued.runtime_mode,
+                "activeTurnId": queued.turn_id,
+                "lastError": Value::Null,
+                "lastActivityAt": now,
+                "lastProgressAt": now,
+                "updatedAt": now,
+            }
+        }),
+    );
+    emit_shell_thread_upserted(&state, thread_id, session_seq);
+
+    let req = LiveTurnRequest {
+        state,
+        thread_id: thread_id.to_string(),
+        turn_id: queued.turn_id,
+        command_id: queued.command_id,
+        model_selection: queued.model_selection,
+        runtime_mode: queued.runtime_mode,
+        interaction_mode: queued.interaction_mode,
+        prompt: queued.prompt,
+        image_attachments: queued.image_attachments,
+        all_attachment_paths: queued.all_attachment_paths,
+        cwd: queued.cwd,
+    };
+    tokio::spawn(async move {
+        run_live_provider_turn(req).await;
+    });
+    session_seq
+}
+
+fn existing_thread_session_meta(
+    state: &AppState,
+    thread_id: &str,
+) -> (Option<String>, Option<String>, Option<String>) {
+    let Some(db_mutex) = &state.db else {
+        return (None, None, None);
+    };
+    let Ok(db) = db_mutex.lock() else {
+        return (None, None, None);
+    };
+    let Ok(Some(thread)) = db.get_thread_json(thread_id) else {
+        return (None, None, None);
+    };
+    let prov = thread
+        .pointer("/session/providerName")
+        .or_else(|| thread.pointer("/modelSelection/provider"))
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+    let inst = thread
+        .pointer("/session/providerInstanceId")
+        .or_else(|| thread.pointer("/modelSelection/instanceId"))
+        .and_then(Value::as_str)
+        .map(ToString::to_string)
+        .or_else(|| prov.clone());
+    let rmode = thread
+        .pointer("/session/runtimeMode")
+        .or_else(|| thread.get("runtimeMode"))
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+    (prov, inst, rmode)
 }
 
 fn settle_thread_session(
@@ -1932,6 +2916,7 @@ fn settle_thread_session(
             }
         }
     }
+    super::features::settle_automation_turns(state, Some(thread_id));
     let mut sess = json!({
         "threadId": thread_id,
         "status": status,
@@ -1960,6 +2945,198 @@ fn settle_thread_session(
     emit_shell_thread_upserted(state, thread_id, seq);
 }
 
+async fn prepare_quit_resume(state: &AppState, payload: &Value) -> Result<Value, RpcError> {
+    let invalid = || RpcError::with_code("Invalid quit resume request.", "INVALID_INPUT");
+    let ids = payload["threadIds"]
+        .as_array()
+        .filter(|ids| !ids.is_empty() && ids.len() <= 256)
+        .ok_or_else(invalid)?;
+    let prompt = payload["continuationPrompt"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.chars().count() <= 2000)
+        .ok_or_else(invalid)?;
+    let mut seen = HashSet::new();
+    let mut threads = Vec::new();
+    for id in ids {
+        let id = id
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(invalid)?;
+        if seen.insert(id) {
+            if let Some(turn) = state.turn_runtime.active_turn_id(id).await {
+                threads.push(json!({"threadId": id, "turnId": turn}));
+            }
+        }
+    }
+    let path = state.config.state_dir.join("quit-resume.json");
+    let recorded_at = now_iso();
+    let record = json!({
+        "version": 1, "recordId": Uuid::new_v4().to_string(), "recordedAt": recorded_at,
+        "continuationPrompt": prompt, "threads": threads,
+    })
+    .to_string();
+    crate::keybindings::write_file_atomically(&path, record.as_bytes())
+        .map_err(|e| RpcError::new(format!("Cannot save quit resume record: {e}")))?;
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        if tokio::fs::read_to_string(&path).await.as_deref().ok() == Some(record.as_str()) {
+            let _ = tokio::fs::remove_file(path).await;
+        }
+    });
+    let mut recorded = Vec::new();
+    for thread in threads {
+        let id = thread["threadId"].as_str().unwrap();
+        if state
+            .turn_runtime
+            .cancel_matching_turn(id, thread["turnId"].as_str())
+            .await
+        {
+            recorded.push(thread["threadId"].clone());
+        }
+    }
+    Ok(json!({"recordedThreadIds": recorded, "recordedAt": recorded_at}))
+}
+
+/// Claim before accepting RPCs. A later launch must never replay the same continuation.
+pub async fn resume_after_quit(state: &AppState) {
+    let path = state.config.state_dir.join("quit-resume.json");
+    let claimed = path.with_extension(format!("{}.claimed", Uuid::new_v4()));
+    if let Err(error) = std::fs::rename(&path, &claimed) {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            tracing::warn!(%error, "Cannot claim quit resume record");
+        }
+        return;
+    }
+    let record = std::fs::read(&claimed)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+    let _ = std::fs::remove_file(claimed);
+    let Some(record) = record.filter(|r| r["version"] == 1) else {
+        return;
+    };
+    let Some(prompt) = record["continuationPrompt"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.chars().count() <= 2000)
+    else {
+        return;
+    };
+    let Some(threads) = record["threads"].as_array().filter(|a| a.len() <= 256) else {
+        return;
+    };
+    let Some(record_id) = record["recordId"]
+        .as_str()
+        .and_then(|s| Uuid::parse_str(s).ok())
+    else {
+        return;
+    };
+    let mut seen = HashSet::new();
+    for entry in threads {
+        let Some(id) = entry["threadId"].as_str().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        if !seen.insert(id) || !can_resume_after_quit(state, id, &entry["turnId"]) {
+            continue;
+        }
+        let key = format!("quit-resume:{record_id}:{id}");
+        let command = json!({
+            "type": "thread.turn.start", "commandId": key, "threadId": id,
+            "message": {"messageId": key, "text": prompt}, "dispatchOrigin": "automation",
+        });
+        if dispatch_command(Arc::new(state.clone()), command)
+            .await
+            .is_err()
+        {
+            tracing::warn!("Failed to resume a chat after quit");
+        }
+    }
+}
+
+fn can_resume_after_quit(state: &AppState, id: &str, turn_id: &Value) -> bool {
+    let Some(db) = state.db.as_ref().and_then(|db| db.lock().ok()) else {
+        return false;
+    };
+    let Ok(Some(thread)) = db.get_thread_shell_json(id) else {
+        return false;
+    };
+    let Some(project) = thread["projectId"].as_str() else {
+        return false;
+    };
+    thread["archivedAt"].is_null()
+        && turn_id.is_string()
+        && thread["latestTurn"]["turnId"] == *turn_id
+        && matches!(
+            thread["latestTurn"]["state"].as_str(),
+            Some("running" | "interrupted")
+        )
+        && matches!(db.get_project_json(project), Ok(Some(_)))
+}
+
+fn provider_delivery(state: &AppState, method: &str, payload: &Value) -> Result<Value, RpcError> {
+    let db = state
+        .db
+        .as_ref()
+        .ok_or_else(|| RpcError::new("Database unavailable."))?
+        .lock()
+        .map_err(|_| RpcError::new("Database lock failed."))?;
+    let thread = payload["threadId"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if method == "orchestration.listProviderDeliveryBlockers" {
+        if payload.get("threadId").is_some() && thread.is_none() {
+            return Err(RpcError::with_code("Invalid threadId.", "INVALID_INPUT"));
+        }
+        let limit = payload["limit"].as_i64().unwrap_or(50);
+        return db
+            .provider_delivery_blockers(thread, limit)
+            .map(Value::Array)
+            .map_err(|e| RpcError::new(e.to_string()));
+    }
+    let (Some(seq), Some(thread), Some(expected), Some(outcome)) = (
+        payload["eventSequence"].as_i64().filter(|n| *n >= 0),
+        thread,
+        payload["expectedState"]
+            .as_str()
+            .filter(|s| matches!(*s, "dead" | "uncertain")),
+        payload["outcome"]
+            .as_str()
+            .filter(|s| matches!(*s, "accepted" | "safe_retry" | "abandon")),
+    ) else {
+        return Err(RpcError::with_code(
+            "Invalid delivery reconciliation.",
+            "INVALID_INPUT",
+        ));
+    };
+    let note = payload["note"].as_str().map(str::trim);
+    if payload.get("note").is_some()
+        && !note.is_some_and(|s| !s.is_empty() && s.chars().count() <= 2000)
+    {
+        return Err(RpcError::with_code(
+            "Invalid reconciliation note.",
+            "INVALID_INPUT",
+        ));
+    }
+    db.record_provider_delivery_reconciliation(
+        &Uuid::new_v4().to_string(),
+        seq,
+        thread,
+        expected,
+        outcome,
+        "operator",
+        note,
+    )
+    .map_err(|e| RpcError::new(e.to_string()))?
+    .ok_or_else(|| {
+        RpcError::with_code(
+            "Provider delivery no longer matches the requested thread and blocking state.",
+            "PROVIDER_DELIVERY_RECONCILIATION_CONFLICT",
+        )
+    })
+}
+
 pub async fn handle(
     state: Arc<AppState>,
     method: &str,
@@ -1967,13 +3144,103 @@ pub async fn handle(
     request_id: String,
     out_tx: mpsc::Sender<String>,
 ) -> RpcOutcome {
+    handle_with_scope(state, method, payload, request_id, out_tx, None).await
+}
+
+/// Per-client checks a scoped request needs before its handler runs: an existing thread or
+/// project it names must belong to the caller (see `client_access`).
+fn require_scoped_items(
+    state: &AppState,
+    scope: &str,
+    method: &str,
+    payload: &Value,
+) -> Result<(), RpcError> {
+    let thread_id = payload.get("threadId").and_then(Value::as_str);
+    let model = || crate::client_access::ClientReadModel::load(state);
+    let checked = match method {
+        "orchestration.getThreadTranscript"
+        | "orchestration.getTurnDiff"
+        | "orchestration.getFullThreadDiff"
+        | "orchestration.getInlineVisual"
+        | "orchestration.listProviderDeliveryBlockers"
+        | "orchestration.reconcileProviderDelivery"
+        | "orchestration.regenerateThreadTitle"
+        | "orchestration.loadProjectImportHistory" => Some(
+            crate::client_access::require_client_thread(&model(), scope, thread_id),
+        ),
+        "orchestration.importThread" => {
+            let model = model();
+            Some(
+                crate::client_access::require_client_thread(&model, scope, thread_id).and_then(
+                    |()| {
+                        crate::client_access::require_client_project(
+                            &model,
+                            scope,
+                            payload.get("projectId").and_then(Value::as_str),
+                        )
+                    },
+                ),
+            )
+        }
+        "orchestration.settleTurnDispatch" => {
+            let command = payload.get("command").unwrap_or(payload);
+            Some(
+                if crate::client_access::client_may_run_command(scope, command, &model()) {
+                    Ok(())
+                } else {
+                    Err(crate::client_access::item_denied())
+                },
+            )
+        }
+        // Every other method names no thread or project of its own to check.
+        _ => None,
+    };
+    checked.unwrap_or(Ok(()))
+}
+
+/// `handle` for a request from `scope`, the calling client on a client-scoped server
+/// (`None` on an unscoped server, which keeps every path below unchanged).
+pub async fn handle_with_scope(
+    state: Arc<AppState>,
+    method: &str,
+    payload: Value,
+    request_id: String,
+    out_tx: mpsc::Sender<String>,
+    scope: Option<String>,
+) -> RpcOutcome {
+    if let Some(scope) = scope.as_deref() {
+        if let Err(err) = require_scoped_items(&state, scope, method, &payload) {
+            return RpcOutcome::Unary(Err(err));
+        }
+    }
+    let scope_snapshot = |snapshot: Value| match scope.as_deref() {
+        Some(scope) => crate::client_access::scope_snapshot_to_client(snapshot, scope),
+        None => snapshot,
+    };
     match method {
-        "orchestration.dispatchCommand" => RpcOutcome::Unary(dispatch_command(state, payload).await),
-        "orchestration.getSnapshot" => RpcOutcome::Unary(Ok(build_snapshot(&state))),
-        "orchestration.getShellSnapshot" => RpcOutcome::Unary(Ok(build_shell_snapshot(&state))),
+        "orchestration.dispatchCommand" => {
+            RpcOutcome::Unary(dispatch_command_scoped(state, payload, scope.as_deref()).await)
+        }
+        "orchestration.getSnapshot" => {
+            RpcOutcome::Unary(Ok(scope_snapshot(build_snapshot(&state))))
+        }
+        "orchestration.getShellSnapshot" => {
+            RpcOutcome::Unary(Ok(scope_snapshot(build_shell_snapshot(&state))))
+        }
         "orchestration.getThreadDetailSnapshot" => {
-            let thread_id = payload.get("threadId").and_then(Value::as_str).unwrap_or("");
-            RpcOutcome::Unary(Ok(build_thread_detail_snapshot(&state, thread_id).unwrap_or(Value::Null)))
+            let thread_id = payload
+                .get("threadId")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if let Some(scope) = scope.as_deref() {
+                let model = crate::client_access::ClientReadModel::load(&state);
+                if !model.owns_thread(scope, thread_id) {
+                    return RpcOutcome::Unary(Ok(Value::Null));
+                }
+            }
+            RpcOutcome::Unary(Ok(
+                build_thread_detail_snapshot(&state, thread_id).unwrap_or(Value::Null)
+            ))
         }
         "orchestration.getThreadTranscript" => {
             let thread_id = payload
@@ -2001,11 +3268,9 @@ pub async fn handle(
                 return RpcOutcome::Unary(Ok(json!({ "matches": [] })));
             };
             let rows = match db_mutex.lock() {
-                Ok(db) => db.search_thread_messages(&tokens, limit),
+                Ok(db) => db.search_thread_messages_for_owner(&tokens, limit, scope.as_deref()),
                 Err(_) => {
-                    return RpcOutcome::Unary(Err(RpcError::new(
-                        "Saint database is unavailable.",
-                    )));
+                    return RpcOutcome::Unary(Err(RpcError::new("Saint database is unavailable.")));
                 }
             };
             match rows {
@@ -2041,19 +3306,59 @@ pub async fn handle(
                 .get("toTurnCount")
                 .and_then(Value::as_u64)
                 .unwrap_or(0);
-            let cwd = state.db.as_ref().and_then(|db| {
-                let db = db.lock().ok()?;
-                let thread = db.get_thread_json(&thread_id).ok().flatten()?;
-                if let Some(wt) = thread["worktreePath"].as_str().filter(|s| !s.is_empty()) {
-                    return Some(wt.to_string());
-                }
-                let pid = thread["projectId"].as_str()?;
-                let proj = db.get_project_json(pid).ok().flatten()?;
-                proj["workspaceRoot"].as_str().map(ToString::to_string)
-            });
+            let (cwd, from_ref, to_ref) = state
+                .db
+                .as_ref()
+                .and_then(|db| {
+                    let db = db.lock().ok()?;
+                    let thread = db.get_thread_json(&thread_id).ok().flatten()?;
+                    let dir = thread["worktreePath"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| {
+                            thread["workingDirectory"]
+                                .as_str()
+                                .filter(|s| !s.is_empty())
+                        })
+                        .map(ToString::to_string)
+                        .or_else(|| {
+                            let pid = thread["projectId"].as_str()?;
+                            let proj = db.get_project_json(pid).ok().flatten()?;
+                            proj["workspaceRoot"].as_str().map(ToString::to_string)
+                        });
+                    let from_r = if from_turn > 0 {
+                        db.get_thread_checkpoint_by_turn_count(&thread_id, from_turn as i64)
+                            .ok()
+                            .flatten()
+                            .map(|(_, r)| r)
+                    } else {
+                        None
+                    };
+                    let to_r = if to_turn > 0 {
+                        db.get_thread_checkpoint_by_turn_count(&thread_id, to_turn as i64)
+                            .ok()
+                            .flatten()
+                            .map(|(_, r)| r)
+                    } else {
+                        None
+                    };
+                    Some((dir, from_r, to_r))
+                })
+                .unwrap_or((None, None, None));
             let diff = if let Some(cwd_str) = cwd {
                 tokio::task::spawn_blocking(move || {
-                    saint_git::git_read_working_tree_diff(Path::new(&cwd_str)).unwrap_or_default()
+                    let path = Path::new(&cwd_str);
+                    if let Some(ref tr) = to_ref {
+                        if tr.starts_with("refs/saint/checkpoints/") {
+                            let fr = from_ref.as_deref().unwrap_or("HEAD");
+                            if let Some(d) =
+                                crate::provider_runtime::diff_git_checkpoints(path, fr, tr)
+                            {
+                                return d;
+                            }
+                        }
+                    }
+                    saint_git::git_read_working_tree_diff(path).unwrap_or_default()
                 })
                 .await
                 .unwrap_or_default()
@@ -2077,38 +3382,55 @@ pub async fn handle(
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
-            let limit = payload
-                .get("limit")
-                .and_then(Value::as_i64)
-                .unwrap_or(500)
-                .clamp(1, 5000);
-            let rows = state
-                .db
-                .as_ref()
-                .and_then(|db| {
-                    db.lock()
-                        .ok()?
-                        .list_orchestration_events_after(from_seq, limit)
-                        .ok()
-                })
-                .unwrap_or_default();
-            let events: Vec<Value> = rows
-                .into_iter()
-                .filter(|r| thread_filter.map_or(true, |tid| r.stream_id == tid))
-                .map(event_row_to_json)
-                .collect();
-            RpcOutcome::Unary(Ok(Value::Array(events)))
+            let replayed = replay_events(&state, from_seq, thread_filter);
+            RpcOutcome::Unary(match (scope.as_deref(), replayed) {
+                (Some(scope), Ok(Value::Array(events))) => {
+                    let model = crate::client_access::ClientReadModel::load(&state);
+                    let mut keep = crate::client_access::ClientEventFilter::new(&model, scope);
+                    Ok(Value::Array(
+                        events.into_iter().filter(|ev| keep.keep(ev)).collect(),
+                    ))
+                }
+                (_, other) => other,
+            })
         }
-        "orchestration.getInlineVisual" => {
-            RpcOutcome::Unary(read_inline_visual(&state, &payload))
-        }
-        "orchestration.subscribeDomainEvents" => {
-            spawn_broadcast_stream(state.events.orchestration.subscribe(), request_id, out_tx)
-        }
+        "orchestration.getInlineVisual" => RpcOutcome::Unary(read_inline_visual(&state, &payload)),
+        "orchestration.subscribeDomainEvents" => match scope {
+            None => {
+                spawn_broadcast_stream(state.events.orchestration.subscribe(), request_id, out_tx)
+            }
+            Some(scope) => {
+                // Subscribe before reading the read model, so every creation is either in the
+                // seed or still ahead in the stream.
+                let mut rx = state.events.orchestration.subscribe();
+                let model = crate::client_access::ClientReadModel::load(&state);
+                let mut keep = crate::client_access::ClientEventFilter::new(&model, &scope);
+                RpcOutcome::Stream(tokio::spawn(async move {
+                    loop {
+                        match rx.recv().await {
+                            Ok(ev) => {
+                                if !keep.keep(&ev) {
+                                    continue;
+                                }
+                                if out_tx.send(encode_chunk(&request_id, ev)).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                        }
+                    }
+                }))
+            }
+        },
         "orchestration.subscribeShell" => {
             // Subscribe BEFORE reading snapshot so no shell mutations are missed in the gap.
             let mut rx = state.events.orchestration_shell.subscribe();
-            let snapshot = build_shell_snapshot(&state);
+            let mut shell_filter = scope.as_deref().map(|scope| {
+                let model = crate::client_access::ClientReadModel::load(&state);
+                crate::client_access::ClientShellFilter::new(&model, scope)
+            });
+            let snapshot = scope_snapshot(build_shell_snapshot(&state));
             let snap_seq = snapshot["snapshotSequence"].as_i64().unwrap_or(0);
             let handle = tokio::spawn(async move {
                 if out_tx
@@ -2128,11 +3450,28 @@ pub async fn handle(
                             if ev_seq > 0 && ev_seq <= snap_seq {
                                 continue;
                             }
+                            let ev = match shell_filter.as_mut() {
+                                Some(filter) => match filter.filter(ev) {
+                                    Some(ev) => ev,
+                                    None => continue,
+                                },
+                                None => ev,
+                            };
                             if out_tx.send(encode_chunk(&request_id, ev)).await.is_err() {
                                 break;
                             }
                         }
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            let err = RpcError::with_code(
+                                "Orchestration shell stream overflowed; re-subscribing required.",
+                                "ORCHESTRATION_STREAM_OVERFLOW",
+                            )
+                            .with_retry_after(250);
+                            let _ = out_tx
+                                .send(crate::rpc_ws::encode_exit_err(&request_id, &err))
+                                .await;
+                            break;
+                        }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     }
                 }
@@ -2151,6 +3490,15 @@ pub async fn handle(
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
 
+            if let Some(scope) = scope.as_deref() {
+                let model = crate::client_access::ClientReadModel::load(&state);
+                if !model.owns_thread(scope, &thread_id) {
+                    return RpcOutcome::Unary(Err(RpcError::with_code(
+                        format!("Thread detail snapshot not found for thread {thread_id}."),
+                        "THREAD_SNAPSHOT_NOT_FOUND",
+                    )));
+                }
+            }
             // Subscribe BEFORE reading snapshot/replay so zero live events are dropped.
             let mut rx = state.events.orchestration.subscribe();
             let Some(snap) = build_thread_detail_snapshot(&state, &thread_id) else {
@@ -2163,40 +3511,46 @@ pub async fn handle(
 
             // Decide whether we can satisfy via cursor-resume replay or need a full snapshot.
             let initial_items: Vec<Value> = if let Some(cursor) = after_sequence {
-                let gap: Vec<Value> = state
-                    .db
-                    .as_ref()
-                    .and_then(|db| {
-                        db.lock()
-                            .ok()?
-                            .list_orchestration_events_after(cursor, 501)
-                            .ok()
-                    })
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter(|r| r.stream_id == thread_id)
-                    .map(event_row_to_json)
-                    .collect();
-                if gap.len() <= 500 {
-                    if gap.is_empty() {
-                        Vec::new()
-                    } else if batch_replay {
-                        vec![json!({ "kind": "replay", "events": gap })]
-                    } else {
-                        gap.into_iter()
-                            .map(|ev| json!({ "kind": "event", "event": ev }))
-                            .collect()
-                    }
-                } else {
+                if cursor > snap_seq {
+                    // Negative gap (e.g. DB restore/reset): force full snapshot.
                     vec![json!({ "kind": "snapshot", "snapshot": snap })]
+                } else {
+                    let gap: Vec<Value> = state
+                        .db
+                        .as_ref()
+                        .and_then(|db| {
+                            db.lock()
+                                .ok()?
+                                .list_thread_orchestration_events_after(&thread_id, cursor, 129)
+                                .ok()
+                        })
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(event_row_to_json)
+                        .collect();
+                    let byte_size: usize = gap.iter().map(|v| v.to_string().len()).sum();
+                    if gap.len() <= 128 && byte_size <= 1_048_576 {
+                        if gap.is_empty() {
+                            Vec::new()
+                        } else if batch_replay {
+                            vec![json!({ "kind": "replay", "events": gap })]
+                        } else {
+                            gap.into_iter()
+                                .map(|ev| json!({ "kind": "event", "event": ev }))
+                                .collect()
+                        }
+                    } else {
+                        vec![json!({ "kind": "snapshot", "snapshot": snap })]
+                    }
                 }
             } else {
                 vec![json!({ "kind": "snapshot", "snapshot": snap })]
             };
 
-            let high_water = after_sequence
-                .map(|c| c.max(snap_seq))
-                .unwrap_or(snap_seq);
+            let high_water = match after_sequence {
+                Some(c) if c <= snap_seq => c.max(snap_seq),
+                _ => snap_seq,
+            };
 
             let handle = tokio::spawn(async move {
                 for item in initial_items {
@@ -2232,7 +3586,17 @@ pub async fn handle(
                                 break;
                             }
                         }
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            let err = RpcError::with_code(
+                                "Orchestration shell stream overflowed; re-subscribing required.",
+                                "ORCHESTRATION_STREAM_OVERFLOW",
+                            )
+                            .with_retry_after(250);
+                            let _ = out_tx
+                                .send(crate::rpc_ws::encode_exit_err(&request_id, &err))
+                                .await;
+                            break;
+                        }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     }
                 }
@@ -2286,12 +3650,48 @@ pub async fn handle(
                         .collect()
                 })
                 .unwrap_or_default();
-            let sources: Vec<Value> = providers
-                .into_iter()
-                .map(|provider| json!({ "provider": provider, "error": Value::Null }))
-                .collect();
+            let mut existing_projects: std::collections::HashMap<String, String> =
+                std::collections::HashMap::new();
+            if let Some(db_mutex) = &state.db {
+                if let Ok(db) = db_mutex.lock() {
+                    if let Ok(rows) = db.list_projects_json() {
+                        for row in rows {
+                            if let Some(scope) = scope.as_deref() {
+                                if row.get("ownerClientId").and_then(Value::as_str) != Some(scope) {
+                                    continue;
+                                }
+                            }
+                            if let (Some(id), Some(root)) = (
+                                row.get("id").and_then(Value::as_str),
+                                row.get("workspaceRoot").and_then(Value::as_str),
+                            ) {
+                                let norm =
+                                    root.trim().trim_end_matches(['/', '\\']).replace('\\', "/");
+                                let key = if cfg!(windows) {
+                                    norm.to_lowercase()
+                                } else {
+                                    norm
+                                };
+                                if !key.is_empty() {
+                                    existing_projects.insert(key, id.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let home_dir = state.config.home_dir.clone();
+            let (projects, sources) = tokio::task::spawn_blocking(move || {
+                crate::provider_runtime::discover_local_project_imports(
+                    &home_dir,
+                    &providers,
+                    &existing_projects,
+                )
+            })
+            .await
+            .unwrap_or_default();
             RpcOutcome::Unary(Ok(json!({
-                "projects": [],
+                "projects": projects,
                 "sources": sources,
             })))
         }
@@ -2322,20 +3722,17 @@ pub async fn handle(
                 let guard = db
                     .lock()
                     .map_err(|_| RpcError::new("Database lock poisoned"))?;
-                let existing = guard
-                    .list_projects_json()
-                    .ok()
-                    .and_then(|list| {
-                        list.into_iter().find(|p| {
-                            p["workspaceRoot"].as_str() == Some(workspace_root)
-                        })
-                    });
+                let existing = guard.list_projects_json().ok().and_then(|list| {
+                    list.into_iter().find(|p| {
+                        p["workspaceRoot"].as_str() == Some(workspace_root)
+                            && scope
+                                .as_deref()
+                                .map_or(true, |scope| p["ownerClientId"].as_str() == Some(scope))
+                    })
+                });
                 let (project_id, status) = if let Some(p) = existing {
                     (
-                        p["id"]
-                            .as_str()
-                            .unwrap_or("imported")
-                            .to_string(),
+                        p["id"].as_str().unwrap_or("imported").to_string(),
                         "already-present",
                     )
                 } else {
@@ -2362,6 +3759,9 @@ pub async fn handle(
                         &now,
                         &now,
                     );
+                    if scope.is_some() {
+                        let _ = guard.set_project_owner_client_id(&pid, scope.as_deref());
+                    }
                     if let Ok(Some(proj_json)) = guard.get_project_json(&pid) {
                         let _ = state.events.orchestration_shell.send(json!({
                             "kind": "project-upserted",
@@ -2423,80 +3823,38 @@ pub async fn handle(
                 "messages": messages,
             })))
         }
-        "orchestration.listProviderDeliveryBlockers" => {
-            let mut blockers: Vec<Value> = Vec::new();
-            if let Some(db_mutex) = &state.db {
-                if let Ok(db) = db_mutex.lock() {
-                    if let Ok(raw) = db.query_stats_raw_data() {
-                        for turn in raw.turns {
-                            if turn.state == "error" {
-                                blockers.push(json!({
-                                    "threadId": turn.thread_id,
-                                    "turnId": turn.turn_id,
-                                    "state": turn.state,
-                                    "requestedAt": turn.requested_at,
-                                }));
-                            }
-                        }
-                    }
+        "orchestration.listProviderDeliveryBlockers"
+        | "orchestration.reconcileProviderDelivery" => {
+            let result = provider_delivery(&state, method, &payload);
+            RpcOutcome::Unary(match (scope.as_deref(), result) {
+                (Some(scope), Ok(Value::Array(blockers)))
+                    if method == "orchestration.listProviderDeliveryBlockers" =>
+                {
+                    let model = crate::client_access::ClientReadModel::load(&state);
+                    Ok(Value::Array(
+                        blockers
+                            .into_iter()
+                            .filter(|b| {
+                                b["threadId"]
+                                    .as_str()
+                                    .is_some_and(|tid| model.owns_thread(scope, tid))
+                            })
+                            .collect(),
+                    ))
                 }
-            }
-            RpcOutcome::Unary(Ok(Value::Array(blockers)))
-        }
-        "orchestration.reconcileProviderDelivery" => {
-            let event_seq = payload
-                .get("eventSequence")
-                .and_then(Value::as_i64)
-                .unwrap_or(0);
-            let thread_id = payload
-                .get("threadId")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let outcome = payload
-                .get("outcome")
-                .and_then(Value::as_str)
-                .unwrap_or("accepted");
-            let state_str = match outcome {
-                "safe_retry" => "retry",
-                "abandon" => "dead",
-                _ => "succeeded",
-            };
-            RpcOutcome::Unary(Ok(json!({
-                "eventSequence": event_seq,
-                "threadId": thread_id,
-                "outcome": outcome,
-                "state": state_str,
-                "reconciledAt": now_iso(),
-            })))
+                (_, other) => other,
+            })
         }
         "orchestration.prepareQuitResume" => {
-            let requested: Vec<String> = payload
-                .get("threadIds")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(Value::as_str)
-                        .map(ToString::to_string)
-                        .collect()
-                })
-                .unwrap_or_default();
-            let existing: HashSet<String> = state
-                .db
-                .as_ref()
-                .and_then(|db| db.lock().ok()?.list_threads(None).ok())
-                .map(|threads| threads.into_iter().map(|t| t.thread_id).collect())
-                .unwrap_or_default();
-            let recorded: Vec<String> = requested
-                .into_iter()
-                .filter(|id| existing.contains(id))
-                .collect();
-            for tid in &recorded {
-                cancel_active_turn(&state, tid).await;
+            let mut payload = payload;
+            if let Some(scope) = scope.as_deref() {
+                // A scoped client records only its own chats; others' turns are left running.
+                let model = crate::client_access::ClientReadModel::load(&state);
+                if let Some(ids) = payload.get_mut("threadIds").and_then(Value::as_array_mut) {
+                    ids.retain(|id| id.as_str().is_some_and(|tid| model.owns_thread(scope, tid)));
+                }
             }
-            RpcOutcome::Unary(Ok(json!({
-                "recordedThreadIds": recorded,
-                "recordedAt": now_iso(),
-            })))
+            RpcOutcome::Unary(prepare_quit_resume(&state, &payload).await)
         }
         "orchestration.repairState" => {
             if let Some(ref db_path) = state.db_path {
@@ -2504,7 +3862,7 @@ pub async fn handle(
                 let mut guard = state.orchestration.lock().await;
                 *guard = replayed;
             }
-            RpcOutcome::Unary(Ok(build_snapshot(&state)))
+            RpcOutcome::Unary(Ok(scope_snapshot(build_snapshot(&state))))
         }
         "orchestration.settleTurnDispatch" => {
             RpcOutcome::Unary(handle_settle_turn_dispatch(&state, &payload))
@@ -2532,6 +3890,8 @@ struct LiveTurnRequest {
     runtime_mode: String,
     interaction_mode: String,
     prompt: String,
+    image_attachments: Vec<(PathBuf, String)>,
+    all_attachment_paths: Vec<PathBuf>,
     cwd: Option<String>,
 }
 
@@ -2549,10 +3909,16 @@ fn normalize_display_path(p: &Path) -> String {
     s.to_string()
 }
 
-fn resolve_configured_binary(state: &AppState, provider: &str, instance_id: &str) -> Option<(PathBuf, String)> {
+pub(super) fn resolve_configured_binary(
+    state: &AppState,
+    provider: &str,
+    instance_id: &str,
+) -> Option<(PathBuf, String)> {
     let settings = load_settings(state);
     let inst_bin = settings
-        .pointer(&format!("/providerInstances/{instance_id}/config/binaryPath"))
+        .pointer(&format!(
+            "/providerInstances/{instance_id}/config/binaryPath"
+        ))
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty());
@@ -2651,10 +4017,129 @@ fn emit_activity(
 ) {
     let act_id = format!("act-{}", Uuid::new_v4());
     let created_at = now_iso();
+    emit_activity_record(
+        state,
+        thread_id,
+        turn_id,
+        &act_id,
+        &created_at,
+        tone,
+        kind,
+        summary,
+        payload_val,
+    );
+}
+
+/// Quiet `turn.started` lifecycle row: records the model the turn ran on so the
+/// transcript can mark model changes and time the turn (same shape as the TS server).
+fn emit_turn_started_activity(
+    state: &AppState,
+    thread_id: &str,
+    turn_id: &str,
+    provider: &str,
+    model: Option<&str>,
+) {
+    let Some(model) = model.map(str::trim).filter(|m| !m.is_empty()) else {
+        return;
+    };
+    emit_activity(
+        state,
+        thread_id,
+        turn_id,
+        "info",
+        "turn.started",
+        "Turn started",
+        json!({ "model": model, "provider": provider }),
+    );
+}
+
+/// Terminal `turn.completed` lifecycle row. The web reads its `state` for the turn's
+/// outcome, its `totalCostUsd` for the thread cost, and its `errorMessage` for the failure
+/// reason. `turn_state` is the projected turn state (`completed`/`error`/`interrupted`).
+fn turn_completed_activity(
+    provider: &str,
+    turn_state: &str,
+    total_cost_usd: Option<f64>,
+    error_message: Option<&str>,
+) -> (&'static str, &'static str, Value) {
+    let (state, tone, summary) = match turn_state {
+        "error" => ("failed", "error", "Turn failed"),
+        "interrupted" => ("interrupted", "info", "Turn interrupted"),
+        _ => ("completed", "info", "Turn completed"),
+    };
+    let mut payload = json!({ "state": state });
+    if provider == "claudeAgent" {
+        payload["provider"] = json!(provider);
+    }
+    if let Some(cost) = total_cost_usd.filter(|c| c.is_finite()) {
+        payload["totalCostUsd"] = json!(cost);
+    }
+    if state == "failed" {
+        if let Some(msg) = error_message.map(str::trim).filter(|m| !m.is_empty()) {
+            payload["errorMessage"] = json!(msg);
+        }
+    }
+    (tone, summary, payload)
+}
+
+fn emit_turn_completed_activity(
+    state: &AppState,
+    thread_id: &str,
+    turn_id: &str,
+    provider: &str,
+    turn_state: &str,
+    total_cost_usd: Option<f64>,
+    error_message: Option<&str>,
+) {
+    let (tone, summary, payload) =
+        turn_completed_activity(provider, turn_state, total_cost_usd, error_message);
+    emit_activity(
+        state,
+        thread_id,
+        turn_id,
+        tone,
+        "turn.completed",
+        summary,
+        payload,
+    );
+}
+
+/// Upserts one reasoning row; repeated ids replace the row in SQLite and in the web store.
+fn emit_reasoning_activity(
+    state: &AppState,
+    thread_id: &str,
+    turn_id: &str,
+    row: &crate::provider_runtime::ReasoningActivity,
+) {
+    emit_activity_record(
+        state,
+        thread_id,
+        turn_id,
+        &row.id,
+        &row.created_at,
+        crate::provider_runtime::REASONING_ACTIVITY_TONE,
+        crate::provider_runtime::REASONING_ACTIVITY_KIND,
+        crate::provider_runtime::REASONING_ACTIVITY_SUMMARY,
+        row.payload.clone(),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_activity_record(
+    state: &AppState,
+    thread_id: &str,
+    turn_id: &str,
+    act_id: &str,
+    created_at: &str,
+    tone: &str,
+    kind: &str,
+    summary: &str,
+    payload_val: Value,
+) {
     if let Some(db) = &state.db {
         if let Ok(guard) = db.lock() {
             let _ = guard.insert_thread_activity(
-                &act_id,
+                act_id,
                 thread_id,
                 Some(turn_id),
                 tone,
@@ -2662,7 +4147,7 @@ fn emit_activity(
                 summary,
                 &payload_val.to_string(),
                 None,
-                &created_at,
+                created_at,
             );
         }
     }
@@ -2687,11 +4172,85 @@ fn emit_activity(
     );
 }
 
+/// Writes a steer message to Claude's stream-json stdin. Returns whether it was delivered.
+async fn write_claude_steer(pipe: &mut tokio::process::ChildStdin, text: &str) -> bool {
+    use tokio::io::AsyncWriteExt;
+    let frame = build_claude_stream_json_user_line(text, &[]);
+    pipe.write_all(frame.as_bytes()).await.is_ok() && pipe.flush().await.is_ok()
+}
+
+/// Persists a finished assistant answer mid-turn (before a steered follow-up starts).
+fn seal_assistant_message(
+    state: &AppState,
+    thread_id: &str,
+    turn_id: &str,
+    msg_id: &str,
+    created_at: &str,
+    text: &str,
+) {
+    let updated = now_iso();
+    if let Some(db) = &state.db {
+        if let Ok(guard) = db.lock() {
+            let _ = guard.upsert_thread_message_full(
+                thread_id,
+                msg_id,
+                Some(turn_id),
+                "assistant",
+                text,
+                false,
+                None,
+                None,
+                None,
+                "native",
+                None,
+                None,
+                created_at,
+                &updated,
+            );
+        }
+    }
+    emit_domain_event(
+        state,
+        "thread",
+        thread_id,
+        "thread.message-sent",
+        None,
+        json!({
+            "threadId": thread_id,
+            "messageId": msg_id,
+            "role": "assistant",
+            "text": text,
+            "turnId": turn_id,
+            "streaming": false,
+            "source": "native",
+            "createdAt": created_at,
+            "updatedAt": updated,
+        }),
+    );
+}
+
+fn seal_segment_message(
+    state: &AppState,
+    thread_id: &str,
+    turn_id: &str,
+    sealed: &crate::provider_runtime::SealedSegment,
+) {
+    seal_assistant_message(
+        state,
+        thread_id,
+        turn_id,
+        &sealed.msg_id,
+        &sealed.created_at,
+        &sealed.text,
+    );
+}
+
 fn resolve_antigravity_cli_model_label(model: &str, effort: Option<&str>) -> String {
     saint_providers::generic_cli::resolve_antigravity_cli_model_label(model, effort)
 }
 
 struct FastToolsMcpTurnConfig {
+    state: Arc<AppState>,
     url: String,
     token: String,
     temp_config_path: Option<PathBuf>,
@@ -2699,6 +4258,9 @@ struct FastToolsMcpTurnConfig {
 
 impl Drop for FastToolsMcpTurnConfig {
     fn drop(&mut self) {
+        if let Ok(mut grants) = self.state.fast_tools_grants.lock() {
+            grants.remove(&self.token);
+        }
         if let Some(path) = self.temp_config_path.take() {
             let _ = std::fs::remove_file(path);
         }
@@ -2707,23 +4269,20 @@ impl Drop for FastToolsMcpTurnConfig {
 
 fn prepare_fast_tools_mcp_config(
     provider: &str,
-    port: u16,
-    token: &str,
+    state: &Arc<AppState>,
+    writable: bool,
     cwd: Option<&str>,
 ) -> Option<FastToolsMcpTurnConfig> {
-    if port == 0 || token.is_empty() {
+    let port = state.config.port;
+    if port == 0 {
         return None;
     }
-    let base = format!("http://127.0.0.1:{port}/api/mcp/fast-tools");
-    let url = match cwd.filter(|s| !s.trim().is_empty()) {
-        Some(dir) => reqwest::Url::parse_with_params(&base, &[("cwd", dir)])
-            .map(|u| u.to_string())
-            .unwrap_or(base),
-        None => base,
-    };
+    let cwd = cwd.filter(|v| std::path::Path::new(v).is_absolute())?;
+    let token = Uuid::new_v4().to_string();
+    let url = format!("http://127.0.0.1:{port}/api/mcp/fast-tools");
     let temp_config_path = if provider == "claudeAgent" {
-        let path = std::env::temp_dir()
-            .join(format!("saint-fast-tools-mcp-{}.json", Uuid::new_v4()));
+        let path =
+            std::env::temp_dir().join(format!("saint-fast-tools-mcp-{}.json", Uuid::new_v4()));
         let cfg = json!({
             "mcpServers": {
                 "saint-fast-tools": {
@@ -2735,86 +4294,212 @@ fn prepare_fast_tools_mcp_config(
                 }
             }
         });
-        std::fs::write(&path, cfg.to_string()).ok().map(|_| path)
+        std::fs::write(&path, cfg.to_string()).ok()?;
+        Some(path)
     } else {
         None
     };
+    state.fast_tools_grants.lock().ok()?.insert(
+        token.clone(),
+        crate::fast_tools_mcp::Grant {
+            cwd: cwd.into(),
+            writable,
+        },
+    );
     Some(FastToolsMcpTurnConfig {
+        state: state.clone(),
         url,
         token: token.to_string(),
         temp_config_path,
     })
 }
 
+fn build_claude_stream_json_user_line(
+    prompt: &str,
+    image_attachments: &[(PathBuf, String)],
+) -> String {
+    use base64::Engine as _;
+    let mut content: Vec<Value> = Vec::new();
+    for (path, mime) in image_attachments {
+        let lower_mime = mime.to_ascii_lowercase();
+        let supported_media = matches!(
+            lower_mime.as_str(),
+            "image/png" | "image/jpeg" | "image/jpg" | "image/gif" | "image/webp"
+        );
+        if supported_media {
+            if let Ok(bytes) = std::fs::read(path) {
+                let media_type = if lower_mime == "image/jpg" {
+                    "image/jpeg"
+                } else {
+                    lower_mime.as_str()
+                };
+                let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                content.push(json!({
+                    "type": "image",
+                    "source": {
+                        "type": "base64",
+                        "media_type": media_type,
+                        "data": encoded,
+                    }
+                }));
+                continue;
+            }
+        }
+        content.push(json!({
+            "type": "text",
+            "text": format!("[Attached image: {}]", path.display()),
+        }));
+    }
+    let text_body = if prompt.trim().is_empty() && !image_attachments.is_empty() {
+        "Please inspect the attached image(s)."
+    } else {
+        prompt
+    };
+    content.push(json!({ "type": "text", "text": text_body }));
+    let msg = json!({
+        "type": "user",
+        "message": {
+            "role": "user",
+            "content": content,
+        }
+    });
+    format!("{msg}\n")
+}
+
+/// Claude binaries that rejected `--thinking-display` during this server run.
+static CLAUDE_NO_THINKING_DISPLAY: std::sync::Mutex<Vec<PathBuf>> =
+    std::sync::Mutex::new(Vec::new());
+
+fn claude_rejects_thinking_display(bin_path: &Path) -> bool {
+    CLAUDE_NO_THINKING_DISPLAY
+        .lock()
+        .map(|known| known.iter().any(|p| p == bin_path))
+        .unwrap_or(false)
+}
+
+fn remember_claude_rejects_thinking_display(bin_path: &Path) {
+    if let Ok(mut known) = CLAUDE_NO_THINKING_DISPLAY.lock() {
+        if !known.iter().any(|p| p == bin_path) {
+            known.push(bin_path.to_path_buf());
+        }
+    }
+}
+
+/// Commander reports an unrecognized flag as `error: unknown option '--thinking-display'`.
+fn is_unknown_thinking_display_error(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("thinking-display")
+        && (lower.contains("unknown option") || lower.contains("unrecognized"))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_provider_command(
     bin_path: &Path,
     provider: &str,
+    instance_id: &str,
     model: Option<&str>,
     effort: Option<&str>,
+    model_options: Option<&serde_json::Map<String, Value>>,
     runtime_mode: &str,
     interaction_mode: &str,
     resume_id: Option<&str>,
     prompt: &str,
+    image_attachments: &[(PathBuf, String)],
+    all_attachment_paths: &[PathBuf],
+    attachments_dir: &Path,
     settings: &Value,
     home_dir: &Path,
     fast_tools_mcp: Option<&FastToolsMcpTurnConfig>,
-) -> Command {
-    let mut cmd = {
-        #[cfg(windows)]
-        {
-            let lower = bin_path.to_string_lossy().to_ascii_lowercase();
-            let mut c = if lower.ends_with(".cmd") || lower.ends_with(".bat") {
-                let mut shell = Command::new("cmd");
-                shell.args(["/C", &bin_path.to_string_lossy()]);
-                shell
-            } else {
-                Command::new(bin_path)
-            };
-            c.creation_flags(0x0800_0000);
-            c
-        }
-        #[cfg(not(windows))]
-        {
-            Command::new(bin_path)
-        }
-    };
+) -> (Command, Option<String>) {
+    let mut cmd = crate::provider_runtime::build_spawn_command(bin_path);
 
     cmd.env_remove("CLAUDECODE")
-        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
 
-    let effective_prompt = if provider == "claudeAgent" && effort == Some("ultrathink") {
+    // Apply per-instance environment overrides from settings (excluding redacted placeholders).
+    let instance_env_map = settings
+        .pointer(&format!(
+            "/providerInstances/{instance_id}/config/environment"
+        ))
+        .and_then(Value::as_object);
+    if let Some(env_map) = instance_env_map {
+        for (k, v) in env_map {
+            if let Some(val_str) = v.as_str() {
+                if !val_str.is_empty() {
+                    cmd.env(k, val_str);
+                }
+            }
+        }
+    }
+
+    let effective_prompt = if provider == "claudeAgent"
+        && effort == Some("ultrathink")
+        && !prompt.trim_start().starts_with('/')
+    {
         format!("ultrathink\n\n{prompt}")
+    } else if provider == "antigravity" && interaction_mode == "plan" {
+        format!(
+            "You are in plan mode. Do not modify files or run mutating commands; inspect the workspace and present a clear step-by-step plan.\n\n{prompt}"
+        )
     } else {
         prompt.to_string()
     };
 
+    let mut stdin_payload: Option<String> = None;
+
     match provider {
         "claudeAgent" => {
-            if let Some(hp) = settings
-                .pointer("/providers/claudeAgent/homePath")
+            let instance_home = settings
+                .pointer(&format!("/providerInstances/{instance_id}/config/homePath"))
+                .or_else(|| {
+                    settings.pointer(&format!(
+                        "/providerInstances/{instance_id}/config/configDir"
+                    ))
+                })
+                .or_else(|| settings.pointer("/providers/claudeAgent/homePath"))
                 .and_then(Value::as_str)
                 .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
+                .filter(|s| !s.is_empty());
+            let mut config_dir_override: Option<PathBuf> = None;
+            if let Some(hp) = instance_home {
                 let expanded = if let Some(rest) = hp.strip_prefix("~/") {
                     home_dir.join(rest)
                 } else {
                     PathBuf::from(hp)
                 };
-                cmd.env("CLAUDE_CONFIG_DIR", expanded);
+                cmd.env("CLAUDE_CONFIG_DIR", &expanded);
+                config_dir_override = Some(expanded);
             }
+            let enable_artifacts = settings
+                .pointer("/providers/claudeAgent/enableArtifacts")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            crate::provider_runtime::apply_claude_process_env(
+                &mut cmd,
+                home_dir,
+                config_dir_override.as_deref(),
+                instance_env_map,
+                enable_artifacts,
+            );
+            cmd.stdin(Stdio::piped());
+            stdin_payload = Some(build_claude_stream_json_user_line(
+                &effective_prompt,
+                image_attachments,
+            ));
             cmd.args([
                 "-p",
-                &effective_prompt,
+                "--input-format",
+                "stream-json",
                 "--output-format",
                 "stream-json",
                 "--verbose",
                 "--include-partial-messages",
             ]);
+            if !all_attachment_paths.is_empty() && attachments_dir.is_dir() {
+                cmd.args(["--add-dir", &attachments_dir.to_string_lossy()]);
+            }
             if let Some(sid) = resume_id {
                 cmd.args(["--resume", sid]);
             }
@@ -2826,12 +4511,39 @@ fn build_provider_command(
             {
                 cmd.args(["--effort", eff]);
             }
+            // Claude Code omits thinking text in print mode unless a display is requested.
+            let thinking_disabled = model_options
+                .and_then(|opts| opts.get("thinking"))
+                .and_then(Value::as_bool)
+                == Some(false);
+            if !thinking_disabled && !claude_rejects_thinking_display(bin_path) {
+                cmd.args(["--thinking-display", "summarized"]);
+            }
+            // Forward fastMode / thinking settings via `--settings` when explicitly configured.
+            let mut claude_settings_obj = serde_json::Map::new();
+            if let Some(opts) = model_options {
+                if let Some(fm) = opts.get("fastMode").and_then(Value::as_bool) {
+                    claude_settings_obj.insert("fastMode".to_string(), Value::Bool(fm));
+                }
+                if let Some(th) = opts.get("thinking").and_then(Value::as_bool) {
+                    claude_settings_obj
+                        .insert("alwaysThinkingEnabled".to_string(), Value::Bool(th));
+                }
+            }
+            if !claude_settings_obj.is_empty() {
+                cmd.args([
+                    "--settings",
+                    &Value::Object(claude_settings_obj).to_string(),
+                ]);
+            }
             if interaction_mode == "plan" {
                 cmd.args(["--permission-mode", "plan"]);
             } else if runtime_mode == "full-access" {
                 cmd.arg("--dangerously-skip-permissions");
             } else if runtime_mode == "auto" {
-                cmd.args(["--permission-mode", "acceptEdits"]);
+                cmd.args(["--permission-mode", "auto"]);
+            } else {
+                cmd.args(["--permission-mode", "default"]);
             }
             if let Some(mcp) = fast_tools_mcp {
                 if let Some(cfg_path) = &mcp.temp_config_path {
@@ -2850,16 +4562,15 @@ fn build_provider_command(
             }
         }
         "antigravity" => {
+            cmd.stdin(Stdio::null())
+                .env("NO_BROWSER", "true")
+                .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
             if let Some(cid) = resume_id {
                 cmd.args(["--conversation", cid]);
             } else {
                 cmd.arg("--new-project");
             }
-            if interaction_mode == "plan" {
-                cmd.args(["--mode", "plan"]);
-            } else {
-                cmd.arg("--dangerously-skip-permissions");
-            }
+            cmd.args(["--dangerously-skip-permissions", "--print-timeout", "0s"]);
             if let Some(m) = model.filter(|m| !m.is_empty() && *m != "default" && *m != "auto") {
                 let cli_model = resolve_antigravity_cli_model_label(m, effort);
                 cmd.args(["--model", &cli_model]);
@@ -2867,19 +4578,17 @@ fn build_provider_command(
             cmd.args(["--output-format", "stream-json", "-p", &effective_prompt]);
         }
         "codex" => {
-            if let Some(hp) = settings
-                .pointer("/providers/codex/homePath")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                let expanded = if let Some(rest) = hp.strip_prefix("~/") {
-                    home_dir.join(rest)
-                } else {
-                    PathBuf::from(hp)
-                };
-                cmd.env("CODEX_HOME", expanded);
+            if let Ok(Some(home)) = super::server_and_provider::codex_home(settings, instance_id) {
+                cmd.env("CODEX_HOME", home);
             }
+            cmd.stdin(Stdio::piped());
+            let codex_prompt =
+                if effective_prompt.trim().is_empty() && !image_attachments.is_empty() {
+                    "Please inspect the attached image(s).".to_string()
+                } else {
+                    effective_prompt
+                };
+            stdin_payload = Some(codex_prompt);
             cmd.arg("exec");
             if let Some(sid) = resume_id {
                 cmd.args(["resume", sid]);
@@ -2908,9 +4617,13 @@ fn build_provider_command(
             } else if runtime_mode == "auto" {
                 cmd.arg("--full-auto");
             }
-            cmd.arg(&effective_prompt);
+            for (img, _) in image_attachments {
+                cmd.args(["--image", &img.to_string_lossy()]);
+            }
+            cmd.arg("-");
         }
         "cursor" => {
+            cmd.stdin(Stdio::null());
             cmd.args(["--print", "--output-format", "stream-json"]);
             if let Some(m) = model.filter(|m| !m.is_empty() && *m != "default" && *m != "auto") {
                 cmd.args(["--model", m]);
@@ -2918,6 +4631,7 @@ fn build_provider_command(
             cmd.arg(&effective_prompt);
         }
         "opencode" => {
+            cmd.stdin(Stdio::null());
             cmd.arg("run");
             if let Some(m) = model.filter(|m| !m.is_empty() && *m != "default" && *m != "auto") {
                 cmd.args(["--model", m]);
@@ -2925,9 +4639,13 @@ fn build_provider_command(
             if let Some(v) = effort.filter(|e| !e.is_empty() && *e != "auto") {
                 cmd.args(["--variant", v]);
             }
+            for p in all_attachment_paths {
+                cmd.args(["-f", &p.to_string_lossy()]);
+            }
             cmd.arg(&effective_prompt);
         }
         _ => {
+            cmd.stdin(Stdio::null());
             if let Some(m) = model.filter(|m| !m.is_empty() && *m != "default" && *m != "auto") {
                 cmd.args(["--model", m]);
             }
@@ -2935,7 +4653,7 @@ fn build_provider_command(
         }
     }
 
-    cmd
+    (cmd, stdin_payload)
 }
 
 async fn run_live_provider_turn(req: LiveTurnRequest) {
@@ -2969,11 +4687,11 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
         })
         .map(ToString::to_string);
 
-    let Some((bin_path, _default_bin)) = resolve_configured_binary(&req.state, &provider, &instance_id)
+    let Some((bin_path, _default_bin)) =
+        resolve_configured_binary(&req.state, &provider, &instance_id)
     else {
-        let err_msg = format!(
-            "Provider CLI for '{provider}' is not installed or not found on PATH."
-        );
+        let err_msg =
+            format!("Provider CLI for '{provider}' is not installed or not found on PATH.");
         emit_activity(
             &req.state,
             &req.thread_id,
@@ -2996,23 +4714,49 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
     };
 
     let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
-    {
-        let mut cancels = req.state.active_turn_cancels.lock().await;
-        if let Some(prev) = cancels.insert(req.thread_id.clone(), cancel_tx) {
-            let _ = prev.send(());
-        }
-    }
+    let (steer_tx, mut steer_rx) = mpsc::unbounded_channel::<String>();
+    req.state
+        .turn_runtime
+        .register_active_turn(
+            &req.thread_id,
+            &req.turn_id,
+            cancel_tx,
+            if matches!(provider.as_str(), "codex" | "claudeAgent") {
+                Some(steer_tx)
+            } else {
+                None
+            },
+        )
+        .await;
+    emit_turn_started_activity(
+        &req.state,
+        &req.thread_id,
+        &req.turn_id,
+        &provider,
+        model.as_deref(),
+    );
 
     let settings = load_settings(&req.state);
     let mut current_resume_id = load_persisted_resume_id(&req.state, &req.thread_id, &provider);
+    // Claude reports the process's cumulative `total_cost_usd` on each `result`; the last
+    // one is the turn's cost and goes on the `turn.completed` row.
+    let mut claude_total_cost_usd: Option<f64> = None;
 
-    let assistant_msg_id = format!("msg-{}", Uuid::new_v4());
-    let assistant_created_at = now_iso();
+    let mut assistant_msg_id = format!("msg-{}", Uuid::new_v4());
+    let mut assistant_created_at = now_iso();
+    // Claude stream-json answers each stdin user message with its own `result`: one for the
+    // prompt plus one per steer written mid-turn. Reset at the start of every attempt.
+    let mut claude_results_expected: usize;
+    let mut claude_results_seen: usize;
+    let mut claude_sealed_output: bool;
     let mut accumulated_text = String::new();
     let mut final_result_text: Option<String> = None;
     let mut stream_error: Option<String> = None;
     let mut interrupted = false;
     let mut emitted_streaming_delta = false;
+    let mut reasoning =
+        crate::provider_runtime::ReasoningTracker::new(&req.thread_id, &req.turn_id);
+    let mut claude_thinking_streamed = false;
     let mut observed_resume_id: Option<String> = None;
     let mut exit_status: std::io::Result<std::process::ExitStatus> =
         Err(std::io::Error::other("provider turn did not run"));
@@ -3075,22 +4819,169 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
         stream_error = None;
         observed_resume_id = None;
         emitted_streaming_delta = false;
+        claude_results_expected = 1;
+        claude_results_seen = 0;
+        claude_sealed_output = false;
 
         let fast_tools_mcp = prepare_fast_tools_mcp_config(
             &provider,
-            req.state.config.port,
-            &req.state.fast_tools_mcp_token,
+            &req.state,
+            req.runtime_mode == "full-access" && req.interaction_mode != "plan",
             req.cwd.as_deref(),
         );
-        let mut cmd = build_provider_command(
+        let prompt = if fast_tools_mcp.is_some()
+            && matches!(provider.as_str(), "claudeAgent" | "codex" | "antigravity")
+        {
+            format!("Use available Saint MCP tools for workspace operations. Prefer saint_repo_map for orientation, saint_code_search for matches, saint_code_read for targeted reads and saint_batch for independent calls. Use relative paths and respect approval requirements.\n\n{}",req.prompt)
+        } else {
+            req.prompt.clone()
+        };
+        // 1. Unified ACP JSON-RPC path (`antigravity`, `cursor`, `devin`, `droid`, `grok`, `omp`).
+        //    Default Antigravity & ACP providers to ACP first; fall back cleanly to CLI print mode if ACP cannot start.
+        if crate::provider_runtime::provider_supports_acp(&provider) {
+            let acp_params = crate::provider_runtime::AcpTurnParams {
+                state: &req.state,
+                provider: &provider,
+                bin_path: &bin_path,
+                thread_id: &req.thread_id,
+                turn_id: &req.turn_id,
+                cwd: req.cwd.as_deref(),
+                model: model.as_deref(),
+                effort: effort.as_deref(),
+                runtime_mode: &req.runtime_mode,
+                resume_id: current_resume_id.as_deref(),
+                prompt: &prompt,
+                image_attachments: &req.image_attachments,
+                fast_tools_mcp_url: fast_tools_mcp.as_ref().map(|m| m.url.as_str()),
+                fast_tools_mcp_token: fast_tools_mcp.as_ref().map(|m| m.token.as_str()),
+            };
+            let mut segment = crate::provider_runtime::AssistantSegment::new(
+                &assistant_msg_id,
+                &assistant_created_at,
+            );
+            let acp_outcome = crate::provider_runtime::run_acp_turn(
+                &acp_params,
+                &mut cancel_rx,
+                &mut accumulated_text,
+                &mut observed_resume_id,
+                &mut reasoning,
+                &mut segment,
+                &emit_delta,
+                &emit_activity,
+                &emit_reasoning_activity,
+                &seal_segment_message,
+            )
+            .await;
+            assistant_msg_id = segment.msg_id.clone();
+            assistant_created_at = segment.created_at.clone();
+            claude_sealed_output |= segment.sealed_any;
+            match acp_outcome {
+                crate::provider_runtime::AcpTurnOutcome::Completed => {
+                    exit_status = Ok(std::process::ExitStatus::default());
+                    break;
+                }
+                crate::provider_runtime::AcpTurnOutcome::Interrupted => {
+                    interrupted = true;
+                    break;
+                }
+                crate::provider_runtime::AcpTurnOutcome::Failed(err_msg) => {
+                    stream_error = Some(err_msg);
+                    break;
+                }
+                crate::provider_runtime::AcpTurnOutcome::FallbackToCli(reason) => {
+                    tracing::debug!(provider = %provider, %reason, "ACP unavailable; falling back to CLI mode");
+                }
+            }
+        }
+
+        // 2. Codex `app-server` JSON-RPC path (live steer, interactive approvals, native localImage).
+        //    Falls back cleanly to `codex exec --json` if `app-server` cannot start/initialize.
+        if provider == "codex" {
+            let codex_home = match super::server_and_provider::codex_home(&settings, &instance_id) {
+                Ok(home) => home,
+                Err(error) => {
+                    stream_error = Some(error.to_string());
+                    break;
+                }
+            };
+            let codex_params = crate::provider_runtime::CodexAppServerTurnParams {
+                state: &req.state,
+                bin_path: &bin_path,
+                thread_id: &req.thread_id,
+                turn_id: &req.turn_id,
+                cwd: req.cwd.as_deref(),
+                codex_home,
+                fast_mode: req
+                    .model_selection
+                    .pointer("/options/fastMode")
+                    .and_then(Value::as_bool),
+                model: model.as_deref(),
+                effort: effort.as_deref(),
+                runtime_mode: &req.runtime_mode,
+                resume_id: current_resume_id.as_deref(),
+                prompt: &prompt,
+                image_attachments: &req.image_attachments,
+                fast_tools_mcp_url: fast_tools_mcp.as_ref().map(|m| m.url.as_str()),
+                fast_tools_mcp_token: fast_tools_mcp.as_ref().map(|m| m.token.as_str()),
+            };
+            let mut segment = crate::provider_runtime::AssistantSegment::new(
+                &assistant_msg_id,
+                &assistant_created_at,
+            );
+            let codex_outcome = crate::provider_runtime::run_codex_app_server_turn(
+                &codex_params,
+                &mut cancel_rx,
+                &mut steer_rx,
+                &mut accumulated_text,
+                &mut observed_resume_id,
+                &mut reasoning,
+                &mut segment,
+                &emit_delta,
+                &emit_activity,
+                &emit_reasoning_activity,
+                &seal_segment_message,
+            )
+            .await;
+            assistant_msg_id = segment.msg_id.clone();
+            assistant_created_at = segment.created_at.clone();
+            claude_sealed_output |= segment.sealed_any;
+            match codex_outcome {
+                crate::provider_runtime::CodexTurnOutcome::Completed => {
+                    exit_status = Ok(std::process::ExitStatus::default());
+                    break;
+                }
+                crate::provider_runtime::CodexTurnOutcome::Interrupted => {
+                    interrupted = true;
+                    break;
+                }
+                crate::provider_runtime::CodexTurnOutcome::Failed(err_msg) => {
+                    stream_error = Some(err_msg);
+                    break;
+                }
+                crate::provider_runtime::CodexTurnOutcome::FallbackToExec(reason) => {
+                    tracing::debug!(%reason, "codex app-server unavailable; falling back to codex exec");
+                }
+            }
+        }
+
+        let model_options = req
+            .model_selection
+            .get("options")
+            .and_then(Value::as_object);
+        let (mut cmd, stdin_payload) = build_provider_command(
             &bin_path,
             &provider,
+            &instance_id,
             model.as_deref(),
             effort.as_deref(),
+            model_options,
             &req.runtime_mode,
             &req.interaction_mode,
             current_resume_id.as_deref(),
-            &req.prompt,
+            &prompt,
+            &req.image_attachments,
+            &req.all_attachment_paths,
+            &req.state.config.attachments_dir,
             &settings,
             &req.state.config.home_dir,
             fast_tools_mcp.as_ref(),
@@ -3109,12 +5000,20 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
             cmd.env(k, v);
         }
 
-        let mut child = match cmd.spawn() {
-            Ok(c) => c,
+        // Stop the whole tree (npm shim -> node) with the child, not just the shim.
+        let (mut child, _tree) = match saint_providers::process_tree::spawn(&mut cmd) {
+            Ok(spawned) => spawned,
             Err(err) => {
-                req.state.active_turn_cancels.lock().await.remove(&req.thread_id);
-                let err_msg =
-                    format!("Failed to start {provider} ({}): {err}", bin_path.display());
+                req.state
+                    .turn_runtime
+                    .finish_active_turn(&req.thread_id, &req.turn_id)
+                    .await;
+                req.state
+                    .active_turn_cancels
+                    .lock()
+                    .await
+                    .remove(&req.thread_id);
+                let err_msg = format!("Failed to start {provider} ({}): {err}", bin_path.display());
                 emit_activity(
                     &req.state,
                     &req.thread_id,
@@ -3123,6 +5022,15 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
                     "runtime.error",
                     &err_msg,
                     json!({ "provider": provider }),
+                );
+                emit_turn_completed_activity(
+                    &req.state,
+                    &req.thread_id,
+                    &req.turn_id,
+                    &provider,
+                    "error",
+                    claude_total_cost_usd,
+                    Some(&err_msg),
                 );
                 settle_thread_session(
                     &req.state,
@@ -3136,6 +5044,26 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
                 return;
             }
         };
+
+        let mut claude_live_stdin: Option<tokio::process::ChildStdin> = None;
+        if let Some(payload_str) = stdin_payload {
+            if let Some(mut stdin_pipe) = child.stdin.take() {
+                if provider == "claudeAgent" {
+                    use tokio::io::AsyncWriteExt;
+                    let _ = stdin_pipe.write_all(payload_str.as_bytes()).await;
+                    let _ = stdin_pipe.flush().await;
+                    // Keep Claude stream-json stdin open so mid-turn `steer` messages can be
+                    // injected live without interrupting the running turn!
+                    claude_live_stdin = Some(stdin_pipe);
+                } else {
+                    tokio::spawn(async move {
+                        use tokio::io::AsyncWriteExt;
+                        let _ = stdin_pipe.write_all(payload_str.as_bytes()).await;
+                        let _ = stdin_pipe.shutdown().await;
+                    });
+                }
+            }
+        }
 
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
@@ -3161,8 +5089,16 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
                 tokio::select! {
                     _ = &mut cancel_rx => {
                         interrupted = true;
+                        drop(claude_live_stdin.take());
                         let _ = child.kill().await;
                         break;
+                    }
+                    Some(steer_text) = steer_rx.recv(), if claude_live_stdin.is_some() => {
+                        if let Some(ref mut pipe) = claude_live_stdin {
+                            if write_claude_steer(pipe, &steer_text).await {
+                                claude_results_expected += 1;
+                            }
+                        }
                     }
                     next_line = lines.next_line() => {
                         match next_line {
@@ -3184,9 +5120,38 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
                                                 "stream_event" => {
                                                     let inner = val.get("event");
                                                     let inner_type = inner.and_then(|e| e.get("type")).and_then(Value::as_str).unwrap_or("");
+                                                    if inner_type == "content_block_start" || inner_type == "content_block_stop" {
+                                                        // Each thinking block gets its own row; a block
+                                                        // boundary settles the one still open.
+                                                        if let Some(row) = reasoning.settle("completed") {
+                                                            emit_reasoning_activity(&req.state, &req.thread_id, &req.turn_id, &row);
+                                                        }
+                                                    }
+                                                    let block_type = inner
+                                                        .and_then(|e| e.pointer("/content_block/type"))
+                                                        .and_then(Value::as_str);
+                                                    if inner_type == "content_block_start" && block_type == Some("text") {
+                                                        // Text after thinking or tool calls is its own message, placed
+                                                        // after those rows, instead of being glued onto earlier text.
+                                                        if !accumulated_text.is_empty() {
+                                                            seal_assistant_message(
+                                                                &req.state,
+                                                                &req.thread_id,
+                                                                &req.turn_id,
+                                                                &assistant_msg_id,
+                                                                &assistant_created_at,
+                                                                &accumulated_text,
+                                                            );
+                                                            claude_sealed_output = true;
+                                                            accumulated_text.clear();
+                                                            assistant_msg_id = format!("msg-{}", Uuid::new_v4());
+                                                        }
+                                                        assistant_created_at = now_iso();
+                                                    }
                                                     if inner_type == "content_block_delta" {
                                                         let delta_obj = inner.and_then(|e| e.get("delta"));
-                                                        if delta_obj.and_then(|d| d.get("type")).and_then(Value::as_str) == Some("text_delta") {
+                                                        let delta_type = delta_obj.and_then(|d| d.get("type")).and_then(Value::as_str);
+                                                        if delta_type == Some("text_delta") {
                                                             if let Some(txt) = delta_obj.and_then(|d| d.get("text")).and_then(Value::as_str) {
                                                                 accumulated_text.push_str(txt);
                                                                 emitted_streaming_delta = true;
@@ -3200,6 +5165,15 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
                                                                     &accumulated_text,
                                                                 );
                                                             }
+                                                        } else if delta_type == Some("thinking_delta") {
+                                                            if let Some(txt) = delta_obj.and_then(|d| d.get("thinking")).and_then(Value::as_str) {
+                                                                if !txt.is_empty() {
+                                                                    claude_thinking_streamed = true;
+                                                                    if let Some(row) = reasoning.push(txt, &now_iso(), std::time::Instant::now()) {
+                                                                        emit_reasoning_activity(&req.state, &req.thread_id, &req.turn_id, &row);
+                                                                    }
+                                                                }
+                                                            }
                                                         }
                                                     }
                                                 }
@@ -3207,6 +5181,16 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
                                                     if let Some(blocks) = val.pointer("/message/content").and_then(Value::as_array) {
                                                         for blk in blocks {
                                                             let btype = blk.get("type").and_then(Value::as_str).unwrap_or("");
+                                                            if btype == "thinking" && !claude_thinking_streamed {
+                                                                // Without partial deltas the snapshot is the only copy.
+                                                                if let Some(txt) = blk.get("thinking").and_then(Value::as_str) {
+                                                                    let _ = reasoning.settle("completed");
+                                                                    let _ = reasoning.push(txt, &now_iso(), std::time::Instant::now());
+                                                                    if let Some(row) = reasoning.settle("completed") {
+                                                                        emit_reasoning_activity(&req.state, &req.thread_id, &req.turn_id, &row);
+                                                                    }
+                                                                }
+                                                            }
                                                             if btype == "tool_use" {
                                                                 let tool_name = blk.get("name").and_then(Value::as_str).unwrap_or("tool");
                                                                 let input = blk.get("input").cloned().unwrap_or_else(|| json!({}));
@@ -3227,6 +5211,22 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
                                                             } else if btype == "text" && !emitted_streaming_delta {
                                                                 if let Some(txt) = blk.get("text").and_then(Value::as_str) {
                                                                     if !txt.is_empty() && !accumulated_text.ends_with(txt) {
+                                                                        if !accumulated_text.is_empty() {
+                                                                            seal_assistant_message(
+                                                                                &req.state,
+                                                                                &req.thread_id,
+                                                                                &req.turn_id,
+                                                                                &assistant_msg_id,
+                                                                                &assistant_created_at,
+                                                                                &accumulated_text,
+                                                                            );
+                                                                            claude_sealed_output = true;
+                                                                            accumulated_text.clear();
+                                                                            assistant_msg_id = format!("msg-{}", Uuid::new_v4());
+                                                                        }
+                                                                        if accumulated_text.is_empty() {
+                                                                            assistant_created_at = now_iso();
+                                                                        }
                                                                         accumulated_text.push_str(txt);
                                                                         emit_delta(
                                                                             &req.state,
@@ -3243,7 +5243,47 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
                                                         }
                                                     }
                                                 }
+                                                "user" => {
+                                                    if let Some(blocks) = val.pointer("/message/content").and_then(Value::as_array) {
+                                                        for blk in blocks {
+                                                            if blk.get("type").and_then(Value::as_str) == Some("tool_result") {
+                                                                let tool_use_id = blk.get("tool_use_id").and_then(Value::as_str);
+                                                                let is_err = blk.get("is_error").and_then(Value::as_bool).unwrap_or(false);
+                                                                emit_activity(
+                                                                    &req.state,
+                                                                    &req.thread_id,
+                                                                    &req.turn_id,
+                                                                    if is_err { "error" } else { "tool" },
+                                                                    "tool.completed",
+                                                                    if is_err { "Tool failed" } else { "Tool completed" },
+                                                                    json!({
+                                                                        "toolUseId": tool_use_id,
+                                                                        "isError": is_err,
+                                                                    }),
+                                                                );
+                                                            }
+                                                        }
+                                                    }
+                                                }
                                                 "result" => {
+                                                    if let Some(cost) = val.get("total_cost_usd").and_then(Value::as_f64) {
+                                                        claude_total_cost_usd = Some(cost);
+                                                    }
+                                                    if let Some(usage) = val.get("usage").or_else(|| val.get("modelUsage")) {
+                                                        emit_activity(
+                                                            &req.state,
+                                                            &req.thread_id,
+                                                            &req.turn_id,
+                                                            "info",
+                                                            "context-window.updated",
+                                                            "Claude usage updated",
+                                                            json!({
+                                                                "usage": usage,
+                                                                "modelUsage": val.get("modelUsage").cloned().unwrap_or(Value::Null),
+                                                                "totalCostUsd": val.get("total_cost_usd").cloned().unwrap_or(Value::Null),
+                                                            }),
+                                                        );
+                                                    }
                                                     if val.get("is_error").and_then(Value::as_bool) == Some(true) {
                                                         let msg = val
                                                             .get("result")
@@ -3273,6 +5313,48 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
                                                         if !res.trim().is_empty() {
                                                             final_result_text = Some(res.to_string());
                                                         }
+                                                    }
+                                                    claude_results_seen += 1;
+                                                    if claude_results_seen >= claude_results_expected {
+                                                        // Last expected answer: hand over any steer that raced in,
+                                                        // otherwise close stdin so the CLI exits and the turn ends.
+                                                        let mut wrote_steer = false;
+                                                        while let Ok(steer_text) = steer_rx.try_recv() {
+                                                            if let Some(ref mut pipe) = claude_live_stdin {
+                                                                if write_claude_steer(pipe, &steer_text).await {
+                                                                    claude_results_expected += 1;
+                                                                    wrote_steer = true;
+                                                                }
+                                                            }
+                                                        }
+                                                        if !wrote_steer {
+                                                            steer_rx.close();
+                                                            drop(claude_live_stdin.take());
+                                                        }
+                                                    } else if stream_error.is_none() {
+                                                        // A steered follow-up comes next: seal this answer as its
+                                                        // own message so the follow-up lands after the steer.
+                                                        let sealed_text = if accumulated_text.trim().is_empty() {
+                                                            final_result_text.take().unwrap_or_default()
+                                                        } else {
+                                                            std::mem::take(&mut accumulated_text)
+                                                        };
+                                                        if !sealed_text.trim().is_empty() {
+                                                            seal_assistant_message(
+                                                                &req.state,
+                                                                &req.thread_id,
+                                                                &req.turn_id,
+                                                                &assistant_msg_id,
+                                                                &assistant_created_at,
+                                                                &sealed_text,
+                                                            );
+                                                            claude_sealed_output = true;
+                                                        }
+                                                        accumulated_text.clear();
+                                                        final_result_text = None;
+                                                        emitted_streaming_delta = false;
+                                                        assistant_msg_id = format!("msg-{}", Uuid::new_v4());
+                                                        assistant_created_at = now_iso();
                                                     }
                                                 }
                                                 _ => {}
@@ -3307,6 +5389,28 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
                                                                     &assistant_created_at,
                                                                     delta,
                                                                     &accumulated_text,
+                                                                );
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                "user" => {
+                                                    if let Some(blocks) = val.pointer("/message/content").and_then(Value::as_array) {
+                                                        for blk in blocks {
+                                                            if blk.get("type").and_then(Value::as_str) == Some("tool_result") {
+                                                                let tool_use_id = blk.get("tool_use_id").and_then(Value::as_str);
+                                                                let is_err = blk.get("is_error").and_then(Value::as_bool).unwrap_or(false);
+                                                                emit_activity(
+                                                                    &req.state,
+                                                                    &req.thread_id,
+                                                                    &req.turn_id,
+                                                                    if is_err { "error" } else { "tool" },
+                                                                    "tool.completed",
+                                                                    if is_err { "Tool failed" } else { "Tool completed" },
+                                                                    json!({
+                                                                        "toolUseId": tool_use_id,
+                                                                        "isError": is_err,
+                                                                    }),
                                                                 );
                                                             }
                                                         }
@@ -3371,18 +5475,36 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
                                                                     &accumulated_text,
                                                                 );
                                                             } else if !txt.is_empty() {
-                                                                final_result_text = Some(txt.to_string());
+                                                                if let Some(ref mut prev) = final_result_text {
+                                                                    if !prev.ends_with(txt) {
+                                                                        prev.push_str("\n\n");
+                                                                        prev.push_str(txt);
+                                                                    }
+                                                                } else {
+                                                                    final_result_text = Some(txt.to_string());
+                                                                }
                                                             }
                                                         }
-                                                    } else if itype == "command_execution" {
-                                                        let cmd_txt = item.get("command").and_then(Value::as_str).unwrap_or("command");
+                                                    } else if matches!(itype, "command_execution" | "file_change" | "mcp_tool_call" | "web_search") {
+                                                        let summary = match itype {
+                                                            "command_execution" => format!(
+                                                                "Ran {}",
+                                                                item.get("command").and_then(Value::as_str).unwrap_or("command")
+                                                            ),
+                                                            "file_change" => "Edited files".to_string(),
+                                                            "mcp_tool_call" => format!(
+                                                                "Called {}",
+                                                                item.get("tool").and_then(Value::as_str).unwrap_or("MCP tool")
+                                                            ),
+                                                            _ => "Searched web".to_string(),
+                                                        };
                                                         emit_activity(
                                                             &req.state,
                                                             &req.thread_id,
                                                             &req.turn_id,
                                                             "tool",
                                                             if ev_type == "item.completed" { "tool.completed" } else { "tool.started" },
-                                                            &format!("Ran {cmd_txt}"),
+                                                            &summary,
                                                             item.clone(),
                                                         );
                                                     }
@@ -3441,16 +5563,26 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
             }
         }
 
+        drop(claude_live_stdin.take());
         exit_status = child.wait().await;
         stderr_text = stderr_task.await.unwrap_or_default();
 
         // Self-heal stale/unpersisted resume IDs (e.g., if turn 1 was interrupted before the CLI
         // saved a session file): clear the stale cursor and retry once as a fresh session.
         let failed_before_output = !interrupted
+            && !claude_sealed_output
             && accumulated_text.trim().is_empty()
             && final_result_text.is_none()
-            && (stream_error.is_some()
-                || exit_status.as_ref().map_or(true, |st| !st.success()));
+            && (stream_error.is_some() || exit_status.as_ref().map_or(true, |st| !st.success()));
+        // Older Claude CLIs do not know `--thinking-display`; remember that and retry without it.
+        if attempt == 0
+            && provider == "claudeAgent"
+            && failed_before_output
+            && is_unknown_thinking_display_error(&stderr_text)
+        {
+            remember_claude_rejects_thinking_display(&bin_path);
+            continue;
+        }
         if attempt == 0 && current_resume_id.is_some() && failed_before_output {
             if provider == "claudeAgent" {
                 if let Ok(mut map) = req.state.claude_sessions.lock() {
@@ -3468,7 +5600,24 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
         break;
     }
 
-    req.state.active_turn_cancels.lock().await.remove(&req.thread_id);
+    let reasoning_status = if interrupted || stream_error.is_some() {
+        "failed"
+    } else {
+        "completed"
+    };
+    if let Some(row) = reasoning.settle(reasoning_status) {
+        emit_reasoning_activity(&req.state, &req.thread_id, &req.turn_id, &row);
+    }
+
+    req.state
+        .turn_runtime
+        .finish_active_turn(&req.thread_id, &req.turn_id)
+        .await;
+    req.state
+        .active_turn_cancels
+        .lock()
+        .await
+        .remove(&req.thread_id);
 
     let final_text = if !accumulated_text.trim().is_empty() {
         accumulated_text.clone()
@@ -3494,7 +5643,11 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
                 };
                 ("error", "error", Some(msg))
             }
-            Err(e) => ("error", "error", Some(format!("Provider process error: {e}"))),
+            Err(e) => (
+                "error",
+                "error",
+                Some(format!("Provider process error: {e}")),
+            ),
         }
     };
 
@@ -3568,15 +5721,43 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
         );
     }
 
-    // Persist turn completion + checkpoint summary so `latestTurn` & diff panel settle cleanly.
+    // Persist turn completion + real non-destructive git checkpoint summary so `latestTurn`,
+    // `getTurnDiff`, and `thread.checkpoint.revert` operate on real git refs when inside a repo.
     let checkpoint_count = req
         .state
         .db
         .as_ref()
-        .and_then(|db| db.lock().ok()?.list_thread_checkpoints_json(&req.thread_id).ok())
-        .map(|v| v.len() as i64 + 1)
+        .and_then(|db| {
+            db.lock()
+                .ok()?
+                .next_checkpoint_turn_count(&req.thread_id)
+                .ok()
+        })
         .unwrap_or(1);
-    let checkpoint_ref = format!("turn-{checkpoint_count}");
+    let (checkpoint_ref, checkpoint_files) = if turn_state == "completed" {
+        if let Some(ref cwd_str) = req.cwd {
+            let cwd_path = PathBuf::from(cwd_str);
+            let tid_clone = req.thread_id.clone();
+            let turn_clone = req.turn_id.clone();
+            tokio::task::spawn_blocking(move || {
+                crate::provider_runtime::capture_git_checkpoint(
+                    &cwd_path,
+                    &tid_clone,
+                    checkpoint_count,
+                    &turn_clone,
+                )
+            })
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| (format!("turn-{checkpoint_count}"), Vec::new()))
+        } else {
+            (format!("turn-{checkpoint_count}"), Vec::new())
+        }
+    } else {
+        (format!("turn-{checkpoint_count}"), Vec::new())
+    };
+    let checkpoint_files_json = Value::Array(checkpoint_files.clone()).to_string();
     let assistant_id_opt = has_assistant_msg.then_some(assistant_msg_id.as_str());
 
     if let Some(db) = &req.state.db {
@@ -3605,7 +5786,7 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
                 } else {
                     None
                 },
-                "[]",
+                &checkpoint_files_json,
             );
         }
     }
@@ -3623,12 +5804,22 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
                 "checkpointTurnCount": checkpoint_count,
                 "checkpointRef": checkpoint_ref,
                 "status": "ready",
-                "files": [],
+                "files": checkpoint_files,
                 "assistantMessageId": assistant_id_opt,
                 "completedAt": completed_at,
             }),
         );
     }
+
+    emit_turn_completed_activity(
+        &req.state,
+        &req.thread_id,
+        &req.turn_id,
+        &provider,
+        turn_state,
+        claude_total_cost_usd,
+        last_error.as_deref(),
+    );
 
     settle_thread_session(
         &req.state,
@@ -3639,6 +5830,20 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
         Some(&req.runtime_mode),
         last_error.as_deref(),
     );
+
+    // Drain the next queued turn sequentially — including steer-queued turns that requested
+    // interruption of a non-native-steering provider (`antigravity`, ACP, etc.).
+    // (`thread.session.stop` and `thread.delete` clear the queue before cancelling.)
+    if let Some(next_queued) = req
+        .state
+        .turn_runtime
+        .pop_next_queued_turn(&req.thread_id)
+        .await
+    {
+        let next_state = req.state.clone();
+        let next_tid = req.thread_id.clone();
+        start_queued_turn_execution(next_state, &next_tid, next_queued);
+    }
 }
 
 fn summarize_tool_use(tool_name: &str, input: &Value) -> String {
@@ -3703,6 +5908,9 @@ fn read_inline_visual(state: &AppState, payload: &Value) -> Result<Value, RpcErr
     }))
 }
 
+const TURN_DISPATCH_INTERRUPTED_MESSAGE: &str =
+    "The connection was interrupted before this message was accepted. Please send it again.";
+
 fn handle_settle_turn_dispatch(state: &AppState, payload: &Value) -> Result<Value, RpcError> {
     let command = payload
         .get("command")
@@ -3749,13 +5957,23 @@ fn handle_settle_turn_dispatch(state: &AppState, payload: &Value) -> Result<Valu
             "status": "rejected",
             "message": receipt
                 .error
-                .unwrap_or_else(|| "Turn dispatch was previously rejected.".to_string()),
+                .unwrap_or_else(|| "Previously rejected.".to_string()),
         }));
     }
 
-    let message = "Turn dispatch was not accepted before disconnect.";
+    // The composer shows this text when a send's acknowledgement was lost; it matches
+    // the TypeScript server so the user is told to send the message again.
+    let message = TURN_DISPATCH_INTERRUPTED_MESSAGE;
+    let snapshot_sequence = guard.orchestration_max_sequence().unwrap_or(0).max(0);
     guard
-        .insert_command_receipt(command_id, "thread", thread_id, 0, "rejected", Some(message))
+        .insert_command_receipt(
+            command_id,
+            "thread",
+            thread_id,
+            snapshot_sequence,
+            "rejected",
+            Some(message),
+        )
         .map_err(|e| RpcError::new(e.to_string()))?;
     Ok(json!({
         "status": "rejected",
@@ -3764,10 +5982,7 @@ fn handle_settle_turn_dispatch(state: &AppState, payload: &Value) -> Result<Valu
 }
 
 fn derive_thread_title_from_text(raw: &str) -> Option<String> {
-    let first_line = raw
-        .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())?;
+    let first_line = raw.lines().map(str::trim).find(|line| !line.is_empty())?;
     let cleaned = first_line
         .trim_start_matches(['#', '>', '-', '*', '`'])
         .trim();
@@ -3783,7 +5998,10 @@ fn derive_thread_title_from_text(raw: &str) -> Option<String> {
         }
     }
     let candidate: String = chars.into_iter().collect();
-    let final_title = candidate.trim().trim_end_matches(['.', ':', ';', ',']).trim();
+    let final_title = candidate
+        .trim()
+        .trim_end_matches(['.', ':', ';', ','])
+        .trim();
     (!final_title.is_empty()).then(|| final_title.to_string())
 }
 
@@ -3831,7 +6049,10 @@ fn handle_regenerate_thread_title(state: &AppState, payload: &Value) -> Result<V
         (current_title, before_seq, fallback_any)
     };
 
-    let Some(next_title) = context_text.as_deref().and_then(derive_thread_title_from_text) else {
+    let Some(next_title) = context_text
+        .as_deref()
+        .and_then(derive_thread_title_from_text)
+    else {
         return Ok(json!({ "status": "no-context", "title": Value::Null }));
     };
     if next_title == current_title {
@@ -3874,12 +6095,96 @@ fn handle_regenerate_thread_title(state: &AppState, payload: &Value) -> Result<V
 }
 
 #[cfg(test)]
-mod search_tests {
+mod claude_flag_tests {
     use super::*;
 
     #[test]
+    fn detects_old_cli_rejecting_thinking_display() {
+        assert!(is_unknown_thinking_display_error(
+            "error: unknown option '--thinking-display'\n"
+        ));
+        assert!(!is_unknown_thinking_display_error(
+            "error: unknown option '--foo'"
+        ));
+        assert!(!is_unknown_thinking_display_error(
+            "API Error: 529 overloaded"
+        ));
+        let bin = Path::new("C:/fake/old-claude.cmd");
+        assert!(!claude_rejects_thinking_display(bin));
+        remember_claude_rejects_thinking_display(bin);
+        assert!(claude_rejects_thinking_display(bin));
+    }
+}
+
+#[cfg(test)]
+mod search_tests {
+    use super::*;
+    #[tokio::test]
+    async fn fast_tools_mcp_turn_grants_expire() {
+        let mut app = AppState::with_db(None, None);
+        Arc::make_mut(&mut app.config).port = 45987;
+        let state = Arc::new(app);
+        let root = std::env::temp_dir();
+        for provider in ["claudeAgent", "codex", "antigravity"] {
+            let config =
+                prepare_fast_tools_mcp_config(provider, &state, false, root.to_str()).unwrap();
+            let path = config.temp_config_path.clone();
+            assert!(state
+                .fast_tools_grants
+                .lock()
+                .unwrap()
+                .contains_key(&config.token));
+            if provider == "claudeAgent" {
+                let json: Value =
+                    serde_json::from_slice(&std::fs::read(path.as_ref().unwrap()).unwrap())
+                        .unwrap();
+                let server = &json["mcpServers"]["saint-fast-tools"];
+                assert_eq!(server["url"], config.url);
+                assert_eq!(
+                    server["headers"]["Authorization"],
+                    format!("Bearer {}", config.token)
+                );
+            }
+            drop(config);
+            assert!(state.fast_tools_grants.lock().unwrap().is_empty());
+            if let Some(path) = path {
+                assert!(!path.exists());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn quit_resume_records_only_active_turns_before_interrupting() {
+        let mut state = AppState::with_db(None, None);
+        let dir = std::env::temp_dir().join(format!("saint-quit-{}", Uuid::new_v4()));
+        Arc::make_mut(&mut state.config).state_dir = dir.clone();
+        let (tx, rx) = oneshot::channel();
+        state
+            .turn_runtime
+            .register_active_turn("t", "turn", tx, None)
+            .await;
+        let request = json!({"threadIds": ["t", "missing", "t"], "continuationPrompt": "continue"});
+        std::fs::write(&dir, "blocked").unwrap();
+        assert!(prepare_quit_resume(&state, &request).await.is_err());
+        assert!(state.turn_runtime.has_active_turn("t").await);
+        std::fs::remove_file(&dir).unwrap();
+        let result = prepare_quit_resume(&state, &request).await.unwrap();
+        assert_eq!(result["recordedThreadIds"], json!(["t"]));
+        rx.await.unwrap();
+        let path = dir.join("quit-resume.json");
+        let record: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(record["threads"][0]["turnId"], "turn");
+        resume_after_quit(&state).await;
+        assert!(!path.exists());
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
     fn tokenizes_and_builds_excerpts() {
-        assert_eq!(tokenize_thread_search_query("  Foo  bar foo "), vec!["foo", "bar"]);
+        assert_eq!(
+            tokenize_thread_search_query("  Foo  bar foo "),
+            vec!["foo", "bar"]
+        );
         assert_eq!(
             build_thread_search_excerpt("short  text", "text", &["text".into()]),
             "short text"
@@ -3902,6 +6207,15 @@ mod search_tests {
         let settled = handle_settle_turn_dispatch(&state, &json!({ "command": cmd }))
             .expect("settle unknown");
         assert_eq!(settled["status"], "rejected");
+        assert_eq!(
+            settled["message"],
+            "The connection was interrupted before this message was accepted. Please send it again."
+        );
+        // Settling again reads the durable rejection instead of inserting a second one.
+        let again = handle_settle_turn_dispatch(&state, &json!({ "command": cmd }))
+            .expect("settle unknown again");
+        assert_eq!(again["status"], "rejected");
+        assert_eq!(again["message"], settled["message"]);
 
         record_command_receipt(&state, Some("cmd-ok-1"), "thread", "t-1", 42);
         let accepted = handle_settle_turn_dispatch(
@@ -4009,5 +6323,264 @@ mod search_tests {
         assert_eq!(found["visualId"], visual_id);
         assert_eq!(found["html"], "<h1>Chart</h1>");
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+}
+
+#[cfg(test)]
+mod ts_parity_tests {
+    use super::*;
+
+    fn seed_thread(state: &AppState, thread_id: &str) {
+        let now = now_iso();
+        let db = state.db.as_ref().unwrap().lock().unwrap();
+        db.upsert_thread(
+            thread_id,
+            "p-1",
+            "Parity thread",
+            r#"{"provider":"codex","model":"gpt-5.4"}"#,
+            "approval-required",
+            "default",
+            None,
+            None,
+            "local",
+            &now,
+            &now,
+        )
+        .expect("seed thread");
+    }
+
+    #[test]
+    fn thread_detail_snapshot_reports_latest_history_revision() {
+        let state = AppState::with_db(None, None);
+        seed_thread(&state, "t-rev");
+        let snap = build_thread_detail_snapshot(&state, "t-rev").expect("snapshot");
+        assert_eq!(snap["historyRevisionSequence"], 0);
+
+        let _ = emit_domain_event(
+            &state,
+            "thread",
+            "t-rev",
+            "thread.meta-updated",
+            None,
+            json!({ "threadId": "t-rev" }),
+        );
+        let rollback_seq = emit_domain_event(
+            &state,
+            "thread",
+            "t-rev",
+            "thread.conversation-rolled-back",
+            None,
+            json!({ "threadId": "t-rev" }),
+        );
+        // A rollback on another thread and later ordinary events do not move the fence.
+        let _ = emit_domain_event(
+            &state,
+            "thread",
+            "t-other",
+            "thread.reverted",
+            None,
+            json!({ "threadId": "t-other" }),
+        );
+        let _ = emit_domain_event(
+            &state,
+            "thread",
+            "t-rev",
+            "thread.meta-updated",
+            None,
+            json!({ "threadId": "t-rev" }),
+        );
+        let snap = build_thread_detail_snapshot(&state, "t-rev").expect("snapshot");
+        assert_eq!(snap["historyRevisionSequence"], rollback_seq);
+        assert!(snap["snapshotSequence"].as_i64().unwrap() > rollback_seq);
+
+        let revert_seq = emit_domain_event(
+            &state,
+            "thread",
+            "t-rev",
+            "thread.reverted",
+            None,
+            json!({ "threadId": "t-rev" }),
+        );
+        let snap = build_thread_detail_snapshot(&state, "t-rev").expect("snapshot");
+        assert_eq!(snap["historyRevisionSequence"], revert_seq);
+    }
+
+    #[test]
+    fn replay_events_returns_every_event_past_the_cursor() {
+        let state = AppState::with_db(None, None);
+        for n in 0..620 {
+            let stream = if n % 2 == 0 { "t-a" } else { "t-b" };
+            let _ = emit_domain_event(
+                &state,
+                "thread",
+                stream,
+                "thread.meta-updated",
+                None,
+                json!({ "threadId": stream, "n": n }),
+            );
+        }
+        let all = replay_events(&state, 0, None).expect("replay all");
+        let all = all.as_array().unwrap();
+        assert_eq!(all.len(), 620, "replay must not be truncated to a page");
+        let seqs: Vec<i64> = all
+            .iter()
+            .map(|e| e["sequence"].as_i64().unwrap())
+            .collect();
+        assert!(seqs.windows(2).all(|w| w[0] < w[1]));
+
+        let after = replay_events(&state, seqs[9], None).expect("replay after cursor");
+        assert_eq!(after.as_array().unwrap().len(), 610);
+        assert_eq!(after[0]["sequence"], seqs[10]);
+
+        let thread = replay_events(&state, 0, Some("t-a")).expect("replay thread");
+        let thread = thread.as_array().unwrap();
+        assert_eq!(thread.len(), 310);
+        assert!(thread.iter().all(|e| e["aggregateId"] == "t-a"));
+
+        let caught_up = replay_events(&state, *seqs.last().unwrap(), None).expect("caught up");
+        assert_eq!(caught_up, json!([]));
+    }
+
+    #[test]
+    fn turn_completed_activity_matches_ts_projection() {
+        let (tone, summary, payload) =
+            turn_completed_activity("claudeAgent", "completed", Some(0.0125), None);
+        assert_eq!((tone, summary), ("info", "Turn completed"));
+        assert_eq!(
+            payload,
+            json!({ "state": "completed", "provider": "claudeAgent", "totalCostUsd": 0.0125 })
+        );
+
+        let (tone, summary, payload) = turn_completed_activity(
+            "codex",
+            "error",
+            None,
+            Some("  codex exited with status 1 "),
+        );
+        assert_eq!((tone, summary), ("error", "Turn failed"));
+        assert_eq!(
+            payload,
+            json!({ "state": "failed", "errorMessage": "codex exited with status 1" })
+        );
+
+        let (tone, summary, payload) =
+            turn_completed_activity("claudeAgent", "interrupted", None, Some("ignored"));
+        assert_eq!((tone, summary), ("info", "Turn interrupted"));
+        assert_eq!(
+            payload,
+            json!({ "state": "interrupted", "provider": "claudeAgent" })
+        );
+
+        let (_, _, payload) = turn_completed_activity("codex", "completed", Some(f64::NAN), None);
+        assert_eq!(payload, json!({ "state": "completed" }));
+    }
+
+    #[test]
+    fn turn_lifecycle_activities_are_persisted_and_broadcast() {
+        let state = AppState::with_db(None, None);
+        seed_thread(&state, "t-life");
+        let mut rx = state.events.orchestration.subscribe();
+        emit_turn_started_activity(&state, "t-life", "turn-1", "codex", Some("  "));
+        emit_turn_started_activity(&state, "t-life", "turn-1", "codex", Some("gpt-5.4"));
+        emit_turn_completed_activity(
+            &state,
+            "t-life",
+            "turn-1",
+            "codex",
+            "error",
+            None,
+            Some("boom"),
+        );
+        let started = rx.try_recv().expect("turn.started event");
+        assert_eq!(started["type"], "thread.activity-appended");
+        assert_eq!(started["payload"]["activity"]["kind"], "turn.started");
+        assert_eq!(
+            started["payload"]["activity"]["payload"],
+            json!({ "model": "gpt-5.4", "provider": "codex" })
+        );
+        let completed = rx.try_recv().expect("turn.completed event");
+        assert_eq!(completed["payload"]["activity"]["kind"], "turn.completed");
+        assert_eq!(completed["payload"]["activity"]["tone"], "error");
+        assert!(
+            rx.try_recv().is_err(),
+            "a blank model emits no turn.started row"
+        );
+
+        let thread = state
+            .db
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .get_thread_json("t-life")
+            .unwrap()
+            .unwrap();
+        let kinds: Vec<&str> = thread["activities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|a| a["kind"].as_str())
+            .collect();
+        assert_eq!(kinds, vec!["turn.started", "turn.completed"]);
+    }
+
+    #[tokio::test]
+    async fn project_create_refuses_additional_folders_instead_of_dropping_them() {
+        let state = Arc::new(AppState::with_db(None, None));
+        let root = std::env::temp_dir().join(format!("saint-multi-{}", Uuid::new_v4()));
+        let extra = root.join("extra");
+        std::fs::create_dir_all(&extra).unwrap();
+        let err = dispatch_command(
+            state.clone(),
+            json!({
+                "type": "project.create",
+                "commandId": "cmd-multi-1",
+                "projectId": "p-multi",
+                "title": "Multi",
+                "workspaceRoot": root.join("main").to_string_lossy(),
+                "createWorkspaceRootIfMissing": true,
+                "additionalFolders": [extra.to_string_lossy()],
+                "createdAt": now_iso(),
+            }),
+        )
+        .await
+        .expect_err("multi-folder project must be refused");
+        assert!(
+            err.message.contains("additional folders"),
+            "{}",
+            err.message
+        );
+        assert!(
+            state
+                .db
+                .as_ref()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .get_project_json("p-multi")
+                .unwrap()
+                .is_none(),
+            "a refused command must not create a project"
+        );
+
+        let ok = dispatch_command(
+            state.clone(),
+            json!({
+                "type": "project.create",
+                "commandId": "cmd-multi-2",
+                "projectId": "p-single",
+                "title": "Single",
+                "workspaceRoot": extra.to_string_lossy(),
+                "additionalFolders": [],
+                "createdAt": now_iso(),
+            }),
+        )
+        .await
+        .expect("single-folder project");
+        let seq = ok["sequence"].as_i64().unwrap();
+        let events = replay_events(&state, seq - 1, None).unwrap();
+        assert_eq!(events[0]["type"], "project.created");
+        assert_eq!(events[0]["payload"]["additionalFolders"], json!([]));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

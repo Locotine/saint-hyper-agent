@@ -45,7 +45,8 @@ impl CodexJsonRpcAdapter {
             .options
             .as_ref()
             .and_then(|o| o.get("reasoningEffort"))
-            .and_then(Value::as_str);
+            .and_then(Value::as_str)
+            .filter(|e| !e.is_empty() && *e != "auto");
 
         JsonRpcRequest {
             jsonrpc: "2.0".to_string(),
@@ -87,14 +88,15 @@ impl ProviderAdapter for CodexJsonRpcAdapter {
         let binary = self.binary.clone();
         let extra_args = self.extra_args.clone();
         Box::pin(async move {
-            let mut child = Command::new(&binary)
-                .args(&extra_args)
+            let mut cmd = Command::new(&binary);
+            cmd.args(&extra_args)
                 .current_dir(&request.cwd)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
-                .kill_on_drop(true)
-                .spawn()
+                .kill_on_drop(true);
+            // Stop the whole tree (npm shim -> node) with the child, not just the shim.
+            let (mut child, _tree) = crate::process_tree::spawn(&mut cmd)
                 .map_err(|err| ProviderError::Process(format!("Failed to spawn {binary}: {err}")))?;
 
             let mut stdin = child

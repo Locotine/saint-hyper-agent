@@ -403,7 +403,7 @@ describe("getComposerProviderState", () => {
 
     expect(state).toEqual({
       provider: "codex",
-      promptEffort: "high",
+      promptEffort: null,
       modelOptionsForDispatch: undefined,
     });
   });
@@ -465,7 +465,7 @@ describe("getComposerProviderState", () => {
 
     expect(state).toEqual({
       provider: "codex",
-      promptEffort: "low",
+      promptEffort: null,
       modelOptionsForDispatch: undefined,
     });
   });
@@ -484,7 +484,7 @@ describe("getComposerProviderState", () => {
 
     expect(state).toEqual({
       provider: "codex",
-      promptEffort: "high",
+      promptEffort: null,
       modelOptionsForDispatch: {
         fastMode: true,
       },
@@ -513,7 +513,7 @@ describe("getComposerProviderState", () => {
 
       expect(state).toEqual({
         provider: "codex",
-        promptEffort: "medium",
+        promptEffort: null,
         modelOptionsForDispatch: expectedOptions,
       });
     },
@@ -605,7 +605,7 @@ describe("getComposerProviderState", () => {
 
     expect(state).toEqual({
       provider: "claudeAgent",
-      promptEffort: "high",
+      promptEffort: null,
       modelOptionsForDispatch: undefined,
     });
   });
@@ -645,8 +645,13 @@ describe("getComposerProviderState", () => {
       modelOptions: { grok: { reasoningEffort: "medium" } },
     });
 
-    expect(selection.effortLevels.map((effort) => effort.value)).toEqual(["low", "medium", "high"]);
-    expect(selection.defaultEffort).toBe("high");
+    expect(selection.effortLevels.map((effort) => effort.value)).toEqual([
+      "auto",
+      "low",
+      "medium",
+      "high",
+    ]);
+    expect(selection.defaultEffort).toBe("auto");
     expect(selection.effort).toBe("medium");
     expect(state).toEqual({
       provider: "grok",
@@ -685,6 +690,7 @@ describe("getComposerProviderState", () => {
     );
 
     expect(selection.effortLevels.map((effort) => effort.value)).toEqual([
+      "auto",
       "none",
       "low",
       "medium",

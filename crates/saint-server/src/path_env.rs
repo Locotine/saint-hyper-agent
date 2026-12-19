@@ -155,13 +155,18 @@ fn probe_launchctl_path() -> Option<String> {
         return None;
     }
     let val = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    if val.is_empty() { None } else { Some(val) }
+    if val.is_empty() {
+        None
+    } else {
+        Some(val)
+    }
 }
 
 pub fn well_known_tool_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
-    if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
-        let home_path = PathBuf::from(home);
+    let home_path = saint_providers::generic_cli::resolve_user_home();
+    if home_path != std::path::Path::new(".") {
+        dirs.push(home_path.join(".gemini/antigravity-cli/bin"));
         dirs.push(home_path.join(".local/bin"));
         dirs.push(home_path.join(".claude/local"));
         dirs.push(home_path.join(".cargo/bin"));

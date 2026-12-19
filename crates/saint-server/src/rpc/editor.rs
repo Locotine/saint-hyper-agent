@@ -4,12 +4,12 @@
 use std::{
     process::Stdio,
     sync::{
-        Arc,
         atomic::{AtomicU64, Ordering},
+        Arc,
     },
 };
 
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::{Child, ChildStdin, ChildStdout, Command},
@@ -42,15 +42,15 @@ impl EditorIntelligenceRuntime {
         slot: &mut Option<WorkerProcess>,
     ) -> Result<&mut WorkerProcess, RpcError> {
         if slot.is_none() {
-            let script_path = std::env::temp_dir().join(format!(
-                "saint-ts-worker-{}.mjs",
-                std::process::id()
-            ));
+            let script_path =
+                std::env::temp_dir().join(format!("saint-ts-worker-{}.mjs", std::process::id()));
             tokio::fs::write(&script_path, TS_WORKER_SOURCE)
                 .await
                 .map_err(|e| RpcError::new(format!("Failed to stage TS worker: {e}")))?;
 
             let mut cmd = Command::new("node");
+            #[cfg(windows)]
+            cmd.creation_flags(0x0800_0000);
             cmd.arg(&script_path)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
@@ -126,7 +126,10 @@ impl EditorIntelligenceRuntime {
                     if let Some(err) = parsed.get("error").and_then(Value::as_str) {
                         return Err(RpcError::new(err));
                     }
-                    return Ok(parsed.get("result").cloned().unwrap_or_else(|| json!({ "version": 0 })));
+                    return Ok(parsed
+                        .get("result")
+                        .cloned()
+                        .unwrap_or_else(|| json!({ "version": 0 })));
                 }
             }
         }

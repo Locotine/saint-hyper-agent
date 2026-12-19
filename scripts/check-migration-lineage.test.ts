@@ -18,10 +18,11 @@ const legacyMigrationsPath = fileURLToPath(
 );
 const hasLegacyMigrations = existsSync(legacyMigrationsPath);
 const rustSchemaPath = fileURLToPath(
-  new URL("../crates/saint-sqlite/src/schema.sql", import.meta.url),
+  new URL("../crates/saint-sqlite/src/legacy.sql", import.meta.url),
 );
 
-const migrationsSource = () => readFileSync(legacyMigrationsPath, "utf8");
+const migrationsSource = () =>
+  readFileSync(hasLegacyMigrations ? legacyMigrationsPath : rustSchemaPath, "utf8");
 
 const sourceFor = (entries: readonly (readonly [number, string])[]) =>
   `export const migrationEntries = [\n${entries
@@ -210,18 +211,15 @@ describe("migration lineage guard", () => {
     ).toEqual([]);
   });
 
-  it.skipIf(!hasLegacyMigrations)(
-    "reads the alias allowances this repository actually declares",
-    () => {
-      // The v0.6.0 renumber is repaired at runtime, so the guard must not keep
-      // failing on it forever.
-      expect(parseMigrationLineageAllowances(migrationsSource())).toContainEqual({
-        id: 54,
-        name: "ProjectPullRequestPins",
-      });
-      expect(parseMigrationLineageAllowances("export const other = [];")).toEqual([]);
-    },
-  );
+  it("reads the alias allowances this repository actually declares", () => {
+    // The v0.6.0 renumber is repaired at runtime, so the guard must not keep
+    // failing on it forever.
+    expect(parseMigrationLineageAllowances(migrationsSource())).toContainEqual({
+      id: 54,
+      name: "ProjectPullRequestPins",
+    });
+    expect(parseMigrationLineageAllowances("export const other = [];")).toEqual([]);
+  });
 
   it("reports one line per broken pair, listing every tag that shipped it", () => {
     const violation = { id: 54, releasedName: "ProjectPullRequestPins", currentName: null };
@@ -234,11 +232,6 @@ describe("migration lineage guard", () => {
   });
 
   it("holds for this repository's own lineage", () => {
-    if (!hasLegacyMigrations) {
-      expect(existsSync(rustSchemaPath)).toBe(true);
-      expect(readFileSync(rustSchemaPath, "utf8").length).toBeGreaterThan(1000);
-      return;
-    }
     const entries = parseMigrationLineage(migrationsSource());
     expect(findLineageStructureViolations(entries)).toEqual([]);
     expect(entries.length).toBeGreaterThan(50);

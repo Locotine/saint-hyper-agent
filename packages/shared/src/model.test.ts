@@ -577,7 +577,12 @@ describe("provider option descriptor helpers", () => {
     });
     const reasoning = descriptors.find((descriptor) => descriptor.id === "reasoningEffort");
     if (reasoning?.type === "select") {
-      expect(reasoning.options.map((option) => option.id)).toEqual(["low", "medium", "high"]);
+      expect(reasoning.options.map((option) => option.id)).toEqual([
+        "auto",
+        "low",
+        "medium",
+        "high",
+      ]);
     }
     expect(descriptors.some((descriptor) => descriptor.id === "variant")).toBe(false);
     expect(descriptors.find((descriptor) => descriptor.id === "fastMode")).toMatchObject({
@@ -1033,7 +1038,6 @@ describe("normalizeCursorModelOptions", () => {
       fastMode: true,
     });
     expect(normalizeCursorModelOptions("grok-4.6", { fastMode: true })).toEqual({
-      reasoningEffort: "high",
       fastMode: true,
     });
     expect(normalizeCursorModelOptions("grok-4.6", { reasoningEffort: "high" })).toEqual({
@@ -1368,32 +1372,55 @@ describe("validateModelSelectionEffort", () => {
     });
   });
 
-  it("requires reasoningEffort for codex models that support effort", () => {
+  it("defaults each provider effort control to Auto while retaining manual choices", () => {
+    for (const provider of Object.keys(DEFAULT_MODEL_BY_PROVIDER) as Array<
+      keyof typeof DEFAULT_MODEL_BY_PROVIDER
+    >) {
+      const caps = {
+        ...EMPTY_MODEL_CAPABILITIES,
+        reasoningEffortLevels: [
+          { value: "low", label: "Low" },
+          { value: "high", label: "High", isDefault: true as const },
+        ],
+      };
+      const key = getPrimaryEffortOptionKey(provider);
+      const options = getProviderOptionDescriptors({ provider, caps });
+      if (provider === "opencode") {
+        expect(options.find((d) => d.id === "variant")).toBeUndefined();
+        continue;
+      }
+      expect(options.find((d) => d.id === key)).toMatchObject({ currentValue: "auto" });
+      const manual = getProviderOptionDescriptors({ provider, caps, selections: { [key]: "low" } });
+      expect(manual.find((d) => d.id === key)).toMatchObject({ currentValue: "low" });
+    }
+  });
+
+  it("accepts implicit Auto for Codex", () => {
     const missing = validateModelSelectionEffort({
       selection: { provider: "codex", model: "gpt-5.4" },
       contextLabel: "Automation",
     });
     expect(missing).toMatchObject({
-      ok: false,
-      reason: "missing-effort",
+      ok: true,
+      reason: null,
       optionKey: "reasoningEffort",
-      requiresEffort: true,
+      requiresEffort: false,
     });
-    expect(missing.message).toContain("Automation:");
+    expect(missing.message).toBeNull();
 
     expect(
       validateModelSelectionEffort({
         selection: { provider: "codex", model: "gpt-5.4", options: { reasoningEffort: "high" } },
       }),
-    ).toMatchObject({ ok: true, requiresEffort: true, reason: null });
+    ).toMatchObject({ ok: true, requiresEffort: false, reason: null });
   });
 
-  it("requires effort for claudeAgent and accepts auto", () => {
+  it("accepts implicit and explicit Auto for Claude", () => {
     expect(
       validateModelSelectionEffort({
         selection: { provider: "claudeAgent", model: "claude-opus-4-8" },
       }),
-    ).toMatchObject({ ok: false, reason: "missing-effort", optionKey: "effort" });
+    ).toMatchObject({ ok: true, reason: null, optionKey: "effort" });
 
     expect(
       validateModelSelectionEffort({
@@ -1403,7 +1430,7 @@ describe("validateModelSelectionEffort", () => {
           options: { effort: "auto" },
         },
       }),
-    ).toMatchObject({ ok: true, requiresEffort: true, reason: null });
+    ).toMatchObject({ ok: true, requiresEffort: false, reason: null });
     expect(
       getModelSelectionEffortValue({
         provider: "claudeAgent",

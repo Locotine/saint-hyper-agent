@@ -31,7 +31,7 @@ describe("planComposerEffortCycle", () => {
 
     expect(planComposerEffortCycle({ provider: "codex", selection, prompt: "" })).toEqual({
       kind: "options",
-      patch: { reasoningEffort: "high" },
+      patch: { reasoningEffort: "low" },
     });
   });
 
@@ -258,8 +258,8 @@ describe("CLI-discovered Claude effort", () => {
         defaultReasoningEffort: "default",
       },
     );
-    expect(selection.effortLevels.map((level) => level.value)).toEqual(["low", "max"]);
-    expect(selection.defaultEffort).toBe("low");
+    expect(selection.effortLevels.map((level) => level.value)).toEqual(["auto", "low", "max"]);
+    expect(selection.defaultEffort).toBe("auto");
     expect(selection.effort).toBe("max");
     expect(
       planComposerEffortChange({
@@ -271,7 +271,7 @@ describe("CLI-discovered Claude effort", () => {
     ).toBeNull();
   });
 
-  it("never falls back to Auto as defaultEffort when a runtime model omits isDefault", () => {
+  it("uses Auto as defaultEffort when a runtime model omits isDefault", () => {
     const runtimeModel = {
       slug: "claude-sonnet-4-6",
       name: "Claude Sonnet 4.6",
@@ -305,8 +305,8 @@ describe("CLI-discovered Claude effort", () => {
       "medium",
       "high",
     ]);
-    expect(unselected.defaultEffort).toBe("low");
-    expect(unselected.effort).toBe("low");
+    expect(unselected.defaultEffort).toBe("auto");
+    expect(unselected.effort).toBe("auto");
 
     const autoSelected = getComposerTraitSelection(
       "claudeAgent",

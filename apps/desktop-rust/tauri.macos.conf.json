@@ -1,0 +1,9 @@
+{
+  "bundle": {
+    "resources": {
+      "../../native/device-helper/build.sh": "device-helper/build.sh",
+      "../../native/device-helper/Sources/": "device-helper/Sources/",
+      "../../native/device-helper/device-helper.sb": "device-helper/device-helper.sb"
+    }
+  }
+}
