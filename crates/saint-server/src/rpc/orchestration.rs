@@ -27,66 +27,50 @@ use crate::{
     AppState,
 };
 
+pub(crate) mod client_thread_commands;
+pub(crate) mod native_subagents;
+pub mod sidechat;
+pub(crate) mod thread_metadata;
+
 fn now_iso() -> String {
     Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
-fn build_snapshot(state: &AppState) -> Value {
-    let Some(db_mutex) = &state.db else {
-        return json!({
-            "snapshotSequence": 0,
-            "projects": [],
-            "threads": [],
-            "spaces": [],
-            "updatedAt": now_iso(),
-        });
-    };
-    let db = db_mutex.lock().unwrap();
-    let projects = db.list_projects_json().unwrap_or_default();
-    let threads = db.list_threads_json().unwrap_or_default();
-    let spaces = db.list_spaces_json().unwrap_or_default();
-    let seq = db.orchestration_max_sequence().unwrap_or(0).max(0);
-    json!({
-        "snapshotSequence": seq,
-        "projects": projects,
-        "threads": threads,
-        "spaces": spaces,
-        "updatedAt": now_iso(),
-    })
+fn snapshot_db(state: &AppState) -> Result<std::sync::MutexGuard<'_, saint_sqlite::SqliteStore>, RpcError> {
+    state.db.as_ref().ok_or_else(|| RpcError::new("Snapshot database unavailable."))?
+        .lock().map_err(|_| RpcError::new("Snapshot database lock poisoned."))
 }
 
-fn build_shell_snapshot(state: &AppState) -> Value {
-    let Some(db_mutex) = &state.db else {
-        return json!({
-            "snapshotSequence": 0,
-            "projects": [],
-            "threads": [],
-            "spaces": [],
-            "updatedAt": now_iso(),
-        });
-    };
-    let db = db_mutex.lock().unwrap();
-    let projects: Vec<Value> = db
-        .list_projects_json()
-        .unwrap_or_default()
-        .into_iter()
-        .map(strip_deleted_at)
-        .collect();
-    let threads = db.list_threads_shell_json().unwrap_or_default();
-    let spaces: Vec<Value> = db
-        .list_spaces_json()
-        .unwrap_or_default()
-        .into_iter()
-        .map(strip_deleted_at)
-        .collect();
-    let seq = db.orchestration_max_sequence().unwrap_or(0).max(0);
-    json!({
+fn snapshot_error(error: impl std::fmt::Display) -> RpcError {
+    tracing::warn!(%error, "Failed to read orchestration snapshot");
+    RpcError::new("Failed to read orchestration snapshot.")
+}
+
+fn build_snapshot(state: &AppState, shell: bool) -> Result<Value, RpcError> {
+    let db = snapshot_db(state)?;
+    let mut projects = db.list_projects_json().map_err(snapshot_error)?;
+    let mut spaces = db.list_spaces_json().map_err(snapshot_error)?;
+    let threads = if shell {
+        projects = projects.into_iter().map(strip_deleted_at).collect();
+        spaces = spaces.into_iter().map(strip_deleted_at).collect();
+        db.list_threads_shell_json()
+    } else {
+        db.list_threads_json()
+    }.map_err(snapshot_error)?;
+    let seq = db.orchestration_max_sequence().map_err(snapshot_error)?.max(0);
+    let mut snapshot = json!({
         "snapshotSequence": seq,
         "projects": projects,
         "threads": threads,
         "spaces": spaces,
         "updatedAt": now_iso(),
-    })
+    });
+    if shell {
+        let repair = projects.is_empty() && threads.is_empty()
+            && db.has_live_project_event().map_err(snapshot_error)?;
+        snapshot["requiresEmptyProjectShellRepair"] = Value::Bool(repair);
+    }
+    Ok(snapshot)
 }
 
 fn strip_deleted_at(mut v: Value) -> Value {
@@ -100,7 +84,7 @@ fn emit_shell_event(state: &AppState, event: Value) {
     let _ = state.events.orchestration_shell.send(event);
 }
 
-fn emit_shell_thread_upserted(state: &AppState, thread_id: &str, sequence: i64) {
+pub(super) fn emit_shell_thread_upserted(state: &AppState, thread_id: &str, sequence: i64) {
     let Some(db_mutex) = &state.db else {
         return;
     };
@@ -162,6 +146,28 @@ pub(super) fn emit_domain_event(
     command_id: Option<&str>,
     payload: Value,
 ) -> i64 {
+    emit_domain_event_with_metadata(
+        state,
+        aggregate_kind,
+        stream_id,
+        event_type,
+        command_id,
+        payload,
+        json!({}),
+    )
+}
+
+/// [`emit_domain_event`] with event metadata (for example the `requestId` the TypeScript
+/// decider records on an appended activity).
+pub(super) fn emit_domain_event_with_metadata(
+    state: &AppState,
+    aggregate_kind: &str,
+    stream_id: &str,
+    event_type: &str,
+    command_id: Option<&str>,
+    payload: Value,
+    metadata: Value,
+) -> i64 {
     let occurred_at = now_iso();
     let event_id = format!("ev-{}", Uuid::new_v4());
     let seq = if let Some(db_mutex) = &state.db {
@@ -178,7 +184,7 @@ pub(super) fn emit_domain_event(
             correlation_id: command_id.map(ToString::to_string),
             actor_kind: "client".to_string(),
             payload_json: payload.to_string(),
-            metadata_json: "{}".to_string(),
+            metadata_json: metadata.to_string(),
         };
         match db.append_orchestration_event_auto(&mut new_ev) {
             Ok((s, _)) => {
@@ -204,7 +210,7 @@ pub(super) fn emit_domain_event(
         "commandId": command_id,
         "causationEventId": Value::Null,
         "correlationId": command_id,
-        "metadata": {},
+        "metadata": metadata,
         "payload": payload,
     });
     let _ = state.events.orchestration.send(envelope);
@@ -319,12 +325,14 @@ async fn thread_transcript(state: &Arc<AppState>, thread_id: &str) -> Result<Val
     }))
 }
 
-fn build_thread_detail_snapshot(state: &AppState, thread_id: &str) -> Option<Value> {
-    let db = state.db.as_ref()?.lock().ok()?;
-    let thread = db.get_thread_json(thread_id).ok()??;
-    let snapshot_seq = db.orchestration_max_sequence().unwrap_or(0).max(0);
-    let history_revision_seq = thread_history_revision_sequence(&db, thread_id, snapshot_seq);
-    Some(json!({
+fn build_thread_detail_snapshot(state: &AppState, thread_id: &str) -> Result<Value, RpcError> {
+    let db = snapshot_db(state)?;
+    let Some(thread) = db.get_thread_json(thread_id).map_err(snapshot_error)? else {
+        return Ok(Value::Null);
+    };
+    let snapshot_seq = db.orchestration_max_sequence().map_err(snapshot_error)?.max(0);
+    let history_revision_seq = thread_history_revision_sequence(&db, thread_id, snapshot_seq)?;
+    Ok(json!({
         "snapshotSequence": snapshot_seq,
         "thread": thread,
         "historyRevisionSequence": history_revision_seq,
@@ -340,12 +348,7 @@ fn replay_events(
     from_sequence_exclusive: i64,
     thread_id: Option<&str>,
 ) -> Result<Value, RpcError> {
-    let Some(db) = state.db.as_ref() else {
-        return Ok(Value::Array(Vec::new()));
-    };
-    let guard = db
-        .lock()
-        .map_err(|_| RpcError::new("Failed to replay orchestration events"))?;
+    let guard = snapshot_db(state)?;
     let from = from_sequence_exclusive.max(0);
     let rows = match thread_id {
         Some(tid) => guard.list_thread_orchestration_events_after(tid, from, i64::MAX),
@@ -367,7 +370,7 @@ fn thread_history_revision_sequence(
     db: &saint_sqlite::SqliteStore,
     thread_id: &str,
     snapshot_seq: i64,
-) -> i64 {
+) -> Result<i64, RpcError> {
     db.connection()
         .query_row(
             "SELECT COALESCE(MAX(sequence), 0) FROM orchestration_events
@@ -377,8 +380,8 @@ fn thread_history_revision_sequence(
             (thread_id, snapshot_seq),
             |row| row.get::<_, i64>(0),
         )
-        .unwrap_or(0)
-        .max(0)
+        .map(|seq| seq.max(0))
+        .map_err(snapshot_error)
 }
 
 fn slugify(input: &str) -> String {
@@ -721,20 +724,6 @@ pub(crate) async fn dispatch_command_scoped(
                 .get("title")
                 .and_then(Value::as_str)
                 .ok_or_else(|| RpcError::new("Missing project title."))?;
-            // Multi-folder projects need the extra folders persisted and granted to every
-            // provider session (Claude/Antigravity additional directories, Codex writable
-            // roots). This server does neither yet, so refuse them instead of silently
-            // creating a single-folder project.
-            if payload
-                .get("additionalFolders")
-                .and_then(Value::as_array)
-                .is_some_and(|folders| !folders.is_empty())
-            {
-                return Err(RpcError::with_code(
-                    "Orchestration command invariant failed (project.create): Projects with additional folders are not supported by this server yet. Create the project with one folder.",
-                    "ORCHESTRATION_COMMAND_REJECTED",
-                ));
-            }
             let create_if_missing = payload
                 .get("createWorkspaceRootIfMissing")
                 .and_then(Value::as_bool)
@@ -744,6 +733,7 @@ pub(crate) async fn dispatch_command_scoped(
                 .and_then(Value::as_str)
                 .ok_or_else(|| RpcError::new("Missing workspaceRoot."))?;
 
+            let folders = project_folders(kind, raw_root, payload.get("additionalFolders"))?;
             let workspace_root = if kind == "group" {
                 let groups_root = &state.config.groups_workspace_root;
                 let _ = std::fs::create_dir_all(groups_root);
@@ -756,7 +746,11 @@ pub(crate) async fn dispatch_command_scoped(
                     }
                     candidate = groups_root.join(format!("{base_slug}-{n}"));
                 }
-                let _ = std::fs::create_dir_all(&candidate);
+                // TS prepareGroupWorkspaceRoot: a reused folder also gets any missing
+                // instruction files; existing ones are never overwritten.
+                if std::fs::create_dir_all(&candidate).is_ok() {
+                    crate::project_agent::ensure_group_workspace_instructions(&candidate);
+                }
                 normalize_display_path(&std::fs::canonicalize(&candidate).unwrap_or(candidate))
             } else {
                 let p = Path::new(raw_root);
@@ -813,7 +807,7 @@ pub(crate) async fn dispatch_command_scoped(
                 }
                 let default_model_json =
                     (!default_model_val.is_null()).then(|| default_model_val.to_string());
-                db.upsert_project(
+                db.upsert_project_with_folders(
                     &project_id,
                     kind,
                     title,
@@ -824,6 +818,7 @@ pub(crate) async fn dispatch_command_scoped(
                     space_id,
                     &now,
                     &now,
+                    Some(&json!(folders).to_string()),
                 )
                 .map_err(|e| RpcError::new(e.to_string()))?;
                 if owner.is_some() {
@@ -847,7 +842,7 @@ pub(crate) async fn dispatch_command_scoped(
                     "scripts": [],
                     "isPinned": is_pinned,
                     "spaceId": space_id,
-                    "additionalFolders": [],
+                    "additionalFolders": folders,
                     "ownerClientId": owner,
                     "createdAt": now,
                     "updatedAt": now,
@@ -873,20 +868,34 @@ pub(crate) async fn dispatch_command_scoped(
             let space_id_patch = payload.get("spaceId").map(|v| v.as_str());
 
             if let Some(db) = &state.db {
-                db.lock()
-                    .unwrap()
-                    .update_project_meta(
-                        project_id,
-                        title,
-                        workspace_root,
-                        kind,
-                        default_model_patch.as_ref().map(|o| o.as_deref()),
-                        scripts_json.as_deref(),
-                        is_pinned,
-                        space_id_patch,
-                        &now,
-                    )
-                    .map_err(|e| RpcError::new(e.to_string()))?;
+                let db = db.lock().unwrap();
+                if workspace_root.is_some() || kind.is_some() {
+                    if let Some(project) = db
+                        .get_project_json(project_id)
+                        .map_err(|e| RpcError::new(e.to_string()))?
+                    {
+                        project_folders(
+                            kind.or_else(|| project["kind"].as_str())
+                                .unwrap_or("project"),
+                            workspace_root
+                                .or_else(|| project["workspaceRoot"].as_str())
+                                .unwrap_or(""),
+                            project.get("additionalFolders"),
+                        )?;
+                    }
+                }
+                db.update_project_meta(
+                    project_id,
+                    title,
+                    workspace_root,
+                    kind,
+                    default_model_patch.as_ref().map(|o| o.as_deref()),
+                    scripts_json.as_deref(),
+                    is_pinned,
+                    space_id_patch,
+                    &now,
+                )
+                .map_err(|e| RpcError::new(e.to_string()))?;
             }
 
             let mut ev_payload = json!({ "projectId": project_id, "updatedAt": now });
@@ -945,393 +954,14 @@ pub(crate) async fn dispatch_command_scoped(
 
         // --- Threads ---
         "thread.create" | "thread.fork.create" | "thread.handoff.create" => {
-            let thread_id = payload
-                .get("threadId")
-                .and_then(Value::as_str)
-                .map(ToString::to_string)
-                .unwrap_or_else(|| format!("thread-{}", Uuid::new_v4()));
-            let project_id = payload
-                .get("projectId")
-                .and_then(Value::as_str)
-                .ok_or_else(|| RpcError::new("Missing projectId."))?;
-            let title = payload
-                .get("title")
-                .and_then(Value::as_str)
-                .unwrap_or("New thread");
-            let model_selection = payload.get("modelSelection").cloned().unwrap_or_else(
-                || json!({ "provider": "claudeAgent", "model": "claude-sonnet-4-6" }),
-            );
-            validate_effort_value(&model_selection, "Thread")?;
-            let runtime_mode = payload
-                .get("runtimeMode")
-                .and_then(Value::as_str)
-                .unwrap_or("full-access");
-            let interaction_mode = payload
-                .get("interactionMode")
-                .and_then(Value::as_str)
-                .unwrap_or("default");
-            let branch = payload.get("branch").and_then(Value::as_str);
-            let worktree_path = payload.get("worktreePath").and_then(Value::as_str);
-            let env_mode = payload
-                .get("envMode")
-                .and_then(Value::as_str)
-                .unwrap_or("local");
-
-            let handoff_meta = if cmd_type == "thread.handoff.create" {
-                payload
-                    .get("sourceThreadId")
-                    .and_then(Value::as_str)
-                    .map(|src_id| {
-                        let src_provider = state
-                            .db
-                            .as_ref()
-                            .and_then(|m| m.lock().ok())
-                            .and_then(|db| db.get_thread_json(src_id).ok().flatten())
-                            .and_then(|t| {
-                                t.get("modelSelection")
-                                    .and_then(|ms| ms.get("provider"))
-                                    .and_then(Value::as_str)
-                                    .map(ToString::to_string)
-                            })
-                            .unwrap_or_else(|| "claudeAgent".to_string());
-                        json!({
-                            "sourceThreadId": src_id,
-                            "sourceProvider": src_provider,
-                        })
-                    })
-                    .unwrap_or(Value::Null)
-            } else {
-                Value::Null
-            };
-            let is_pinned = payload.get("isPinned").and_then(Value::as_bool);
-            let parent_thread_id = payload.get("parentThreadId").and_then(Value::as_str);
-            let fork_source_thread_id = if cmd_type == "thread.fork.create" {
-                payload.get("sourceThreadId").and_then(Value::as_str)
-            } else {
-                payload.get("forkSourceThreadId").and_then(Value::as_str)
-            };
-            let fork_source_message_id = payload.get("forkSourceMessageId").and_then(Value::as_str);
-            let creation_source = payload.get("creationSource").and_then(Value::as_str);
-            let source_thread_id = payload.get("sourceThreadId").and_then(Value::as_str);
-            let source_turn_id = payload.get("sourceTurnId").and_then(Value::as_str);
-            let handoff_json_str = (!handoff_meta.is_null()).then(|| handoff_meta.to_string());
-            let mut imported_events_payload: Vec<Value> = Vec::new();
-
-            if let Some(db_mutex) = &state.db {
-                let db = db_mutex.lock().unwrap();
-                db.upsert_thread(
-                    &thread_id,
-                    project_id,
-                    title,
-                    &model_selection.to_string(),
-                    runtime_mode,
-                    interaction_mode,
-                    branch,
-                    worktree_path,
-                    env_mode,
-                    &now,
-                    &now,
-                )
-                .map_err(|e| RpcError::new(e.to_string()))?;
-                let _ = db.update_thread_lineage(
-                    &thread_id,
-                    is_pinned,
-                    parent_thread_id,
-                    fork_source_thread_id,
-                    fork_source_message_id,
-                    handoff_json_str.as_deref(),
-                    creation_source,
-                    source_thread_id,
-                    source_turn_id,
-                    &now,
-                );
-                if let Some(wd) = payload.get("workingDirectory").and_then(Value::as_str) {
-                    let _ = db.update_thread_meta_patch(
-                        &thread_id,
-                        None,
-                        None,
-                        None,
-                        None,
-                        Some(Some(wd)),
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        &now,
-                    );
-                }
-                // Import messages for fork/handoff threads.
-                if let Some(imported) = payload.get("importedMessages").and_then(Value::as_array) {
-                    let source = if cmd_type == "thread.fork.create" {
-                        "fork-import"
-                    } else {
-                        "handoff-import"
-                    };
-                    for m in imported {
-                        let mid = m
-                            .get("messageId")
-                            .or_else(|| m.get("id"))
-                            .and_then(Value::as_str)
-                            .map(ToString::to_string)
-                            .unwrap_or_else(|| format!("msg-{}", Uuid::new_v4()));
-                        let role = m.get("role").and_then(Value::as_str).unwrap_or("user");
-                        let text = m.get("text").and_then(Value::as_str).unwrap_or("");
-                        let created = m.get("createdAt").and_then(Value::as_str).unwrap_or(&now);
-                        let updated = m
-                            .get("updatedAt")
-                            .and_then(Value::as_str)
-                            .unwrap_or(created);
-                        let att_json = m.get("attachments").map(Value::to_string);
-                        let _ = db.upsert_thread_message_full(
-                            &thread_id,
-                            &mid,
-                            None,
-                            role,
-                            text,
-                            false,
-                            att_json.as_deref(),
-                            None,
-                            None,
-                            source,
-                            None,
-                            m.get("dispatchOrigin").and_then(Value::as_str),
-                            created,
-                            updated,
-                        );
-                        imported_events_payload.push(json!({
-                            "id": mid,
-                            "role": role,
-                            "text": text,
-                            "source": source,
-                            "createdAt": created,
-                            "updatedAt": updated,
-                        }));
-                    }
-                }
-            }
-            let mut seq = emit_domain_event(
-                &state,
-                "thread",
-                &thread_id,
-                "thread.created",
-                command_id,
-                json!({
-                    "threadId": thread_id,
-                    "projectId": project_id,
-                    "title": title,
-                    "modelSelection": model_selection,
-                    "runtimeMode": runtime_mode,
-                    "interactionMode": interaction_mode,
-                    "envMode": env_mode,
-                    "branch": branch,
-                    "worktreePath": worktree_path,
-                    "workingDirectory": payload.get("workingDirectory").and_then(Value::as_str),
-                    "isPinned": is_pinned.unwrap_or(false),
-                    "parentThreadId": parent_thread_id,
-                    "forkSourceThreadId": fork_source_thread_id,
-                    "forkSourceMessageId": fork_source_message_id,
-                    "handoff": handoff_meta,
-                    "createdAt": now,
-                    "updatedAt": now,
-                }),
-            );
-            if !imported_events_payload.is_empty() {
-                seq = emit_domain_event(
-                    &state,
-                    "thread",
-                    &thread_id,
-                    "thread.messages-imported",
-                    command_id,
-                    json!({
-                        "threadId": thread_id,
-                        "messages": imported_events_payload,
-                        "createdAt": now,
-                    }),
-                );
-            }
-            emit_shell_thread_upserted(&state, &thread_id, seq);
-            record_command_receipt(&state, command_id, "thread", &thread_id, seq);
-            Ok(json!({ "sequence": seq }))
+            apply_thread_create(&state, cmd_type, &payload, command_id, &now)
         }
-        "thread.meta.update" => {
-            let thread_id = payload
-                .get("threadId")
-                .and_then(Value::as_str)
-                .ok_or_else(|| RpcError::new("Missing threadId."))?;
-            let title = payload.get("title").and_then(Value::as_str);
-            let branch_patch = payload.get("branch").map(|v| v.as_str());
-            let worktree_patch = payload.get("worktreePath").map(|v| v.as_str());
-            let working_dir_patch = payload.get("workingDirectory").map(|v| v.as_str());
-            let is_pinned = payload.get("isPinned").and_then(Value::as_bool);
-            let snoozed_patch = payload.get("snoozedUntil").map(|v| v.as_str());
-            let settled_patch = payload.get("settledAt").map(|v| v.as_str());
-            let notes_patch = payload.get("notes").map(|v| v.as_str());
-            let goal_patch = payload.get("goal").map(|v| v.as_str());
-            let model_json = payload.get("modelSelection").map(Value::to_string);
-            if let Some(ms) = payload.get("modelSelection") {
-                validate_effort_value(ms, "Thread")?;
-            }
-            let is_provider_handoff = payload
-                .get("providerHandoff")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let prior_model_selection = if is_provider_handoff {
-                state
-                    .db
-                    .as_ref()
-                    .and_then(|m| m.lock().ok())
-                    .and_then(|db| db.get_thread_json(thread_id).ok().flatten())
-                    .and_then(|t| t.get("modelSelection").cloned())
-            } else {
-                None
-            };
-            if let Some(db) = &state.db {
-                let guard = db.lock().unwrap();
-                guard
-                    .update_thread_meta_patch(
-                        thread_id,
-                        title,
-                        model_json.as_deref(),
-                        branch_patch,
-                        worktree_patch,
-                        working_dir_patch,
-                        is_pinned,
-                        snoozed_patch,
-                        settled_patch,
-                        notes_patch,
-                        goal_patch,
-                        &now,
-                    )
-                    .map_err(|e| RpcError::new(e.to_string()))?;
-                if is_provider_handoff {
-                    let _ = guard.clear_provider_session_runtime(thread_id);
-                }
-            }
-            let mut meta_payload = json!({
-                "threadId": thread_id,
-                "updatedAt": now,
-            });
-            if let Some(obj) = meta_payload.as_object_mut() {
-                for key in [
-                    "title",
-                    "modelSelection",
-                    "envMode",
-                    "branch",
-                    "worktreePath",
-                    "workingDirectory",
-                    "isPinned",
-                    "snoozedUntil",
-                    "settledAt",
-                    "notes",
-                    "goal",
-                    "goalStartedAt",
-                    "goalPausedAt",
-                ] {
-                    if let Some(v) = payload.get(key) {
-                        obj.insert(key.into(), v.clone());
-                    }
-                }
-            }
-            let mut seq = emit_domain_event(
-                &state,
-                "thread",
-                thread_id,
-                "thread.meta-updated",
-                command_id,
-                meta_payload,
-            );
-            if is_provider_handoff {
-                if let Some(target_ms) = payload.get("modelSelection") {
-                    let source_ms = prior_model_selection.unwrap_or_else(
-                        || json!({ "provider": "claudeAgent", "model": "claude-sonnet-4-6" }),
-                    );
-                    let source_provider = source_ms
-                        .get("provider")
-                        .and_then(Value::as_str)
-                        .unwrap_or("claudeAgent");
-                    let source_model = source_ms
-                        .get("model")
-                        .and_then(Value::as_str)
-                        .unwrap_or("claude-sonnet-4-6");
-                    let target_provider = target_ms
-                        .get("provider")
-                        .and_then(Value::as_str)
-                        .unwrap_or("claudeAgent");
-                    let target_model = target_ms
-                        .get("model")
-                        .and_then(Value::as_str)
-                        .unwrap_or("claude-sonnet-4-6");
-                    let act_id = command_id
-                        .filter(|id| !id.trim().is_empty())
-                        .map(|id| format!("provider-handoff:{id}"))
-                        .unwrap_or_else(|| format!("provider-handoff:{}", Uuid::new_v4()));
-                    let summary = format!("Handed off from {source_provider} to {target_provider}");
-                    let context_text =
-                        state
-                            .db
-                            .as_ref()
-                            .and_then(|m| m.lock().ok())
-                            .and_then(|db| {
-                                let t = db.get_thread_json(thread_id).ok().flatten()?;
-                                let t_title = t["title"].as_str().unwrap_or("Thread");
-                                let msgs = t["messages"].as_array().cloned().unwrap_or_default();
-                                crate::provider_runtime::build_handoff_bootstrap_context(
-                                    t_title,
-                                    &format!(
-                                        "provider handoff {source_provider} -> {target_provider}"
-                                    ),
-                                    &msgs,
-                                )
-                            });
-                    let handoff_payload = json!({
-                        "sourceProvider": source_provider,
-                        "sourceModel": source_model,
-                        "targetProvider": target_provider,
-                        "targetModel": target_model,
-                        "sourceModelSelection": source_ms,
-                        "targetModelSelection": target_ms,
-                        "contextText": context_text,
-                    });
-                    if let Some(db) = &state.db {
-                        if let Ok(guard) = db.lock() {
-                            let _ = guard.insert_thread_activity(
-                                &act_id,
-                                thread_id,
-                                None,
-                                "info",
-                                "provider.handoff",
-                                &summary,
-                                &handoff_payload.to_string(),
-                                None,
-                                &now,
-                            );
-                        }
-                    }
-                    seq = emit_domain_event(
-                        &state,
-                        "thread",
-                        thread_id,
-                        "thread.activity-appended",
-                        command_id,
-                        json!({
-                            "threadId": thread_id,
-                            "activity": {
-                                "id": act_id,
-                                "tone": "info",
-                                "kind": "provider.handoff",
-                                "summary": summary,
-                                "payload": handoff_payload,
-                                "turnId": Value::Null,
-                                "createdAt": now,
-                            }
-                        }),
-                    );
-                }
-            }
-            emit_shell_thread_upserted(&state, thread_id, seq);
-            record_command_receipt(&state, command_id, "thread", thread_id, seq);
-            Ok(json!({ "sequence": seq }))
+        "thread.meta.update" => apply_thread_meta_update(&state, &payload, command_id, &now),
+        "thread.activity.append" => {
+            client_thread_commands::apply_thread_activity_append(&state, &payload, command_id)
+        }
+        "thread.claude-cache.respond" => {
+            client_thread_commands::apply_claude_cache_respond(&state, &payload, command_id, &now)
         }
         "thread.runtime-mode.set" => {
             let thread_id = payload
@@ -1549,18 +1179,26 @@ pub(crate) async fn dispatch_command_scoped(
                 .get("threadId")
                 .and_then(Value::as_str)
                 .ok_or_else(|| RpcError::new("Missing threadId."))?;
+            sidechat::ensure_sidechat_executable(&state, cmd_type, thread_id)?;
             let request_id = payload
                 .get("requestId")
                 .and_then(Value::as_str)
-                .unwrap_or("req");
+                .filter(|id| !id.trim().is_empty())
+                .ok_or_else(|| RpcError::new("Missing requestId."))?;
             let decision = payload
                 .get("decision")
                 .and_then(Value::as_str)
-                .unwrap_or("accept");
+                .filter(|d| matches!(*d, "accept" | "acceptForSession" | "decline" | "cancel"))
+                .ok_or_else(|| RpcError::new("Invalid approval decision."))?;
             let resolved = state
                 .turn_runtime
-                .resolve_pending_approval(&state, thread_id, request_id, decision)
+                .resolve_pending_approval(&state, thread_id, request_id, decision, command_id)
                 .await;
+            if !resolved {
+                return Err(RpcError::new(
+                    "Request is no longer pending or could not be delivered.",
+                ));
+            }
             let seq = emit_domain_event(
                 &state,
                 "thread",
@@ -1584,15 +1222,40 @@ pub(crate) async fn dispatch_command_scoped(
                 .get("threadId")
                 .and_then(Value::as_str)
                 .ok_or_else(|| RpcError::new("Missing threadId."))?;
+            sidechat::ensure_sidechat_executable(&state, cmd_type, thread_id)?;
             let request_id = payload
                 .get("requestId")
                 .and_then(Value::as_str)
-                .unwrap_or("req");
-            let answers = payload.get("answers").cloned().unwrap_or_else(|| json!({}));
+                .filter(|id| !id.trim().is_empty())
+                .ok_or_else(|| RpcError::new("Missing requestId."))?;
+            let answers = payload
+                .get("answers")
+                .and_then(Value::as_object)
+                .ok_or_else(|| RpcError::new("Missing answers."))?;
+            let mut wire = serde_json::Map::new();
+            for (key, value) in answers {
+                let values = match value {
+                    Value::String(_) => json!([value]),
+                    Value::Array(items) if items.iter().all(Value::is_string) => value.clone(),
+                    _ => return Err(RpcError::new("Invalid user input answer.")),
+                };
+                wire.insert(key.clone(), json!({"answers":values}));
+            }
             let resolved = state
                 .turn_runtime
-                .resolve_pending_user_input(&state, thread_id, request_id, answers.clone())
+                .resolve_pending_user_input(
+                    &state,
+                    thread_id,
+                    request_id,
+                    Value::Object(wire),
+                    command_id,
+                )
                 .await;
+            if !resolved {
+                return Err(RpcError::new(
+                    "Request is no longer pending or could not be delivered.",
+                ));
+            }
             let seq = emit_domain_event(
                 &state,
                 "thread",
@@ -1622,7 +1285,42 @@ pub(crate) async fn dispatch_command_scoped(
                 .get("threadId")
                 .and_then(Value::as_str)
                 .ok_or_else(|| RpcError::new("Missing threadId."))?;
+            sidechat::ensure_sidechat_executable(&state, cmd_type, thread_id)?;
 
+            if super::project_import::is_import_pending(&state, thread_id)? {
+                return Err(RpcError::with_code(
+                    format!("Orchestration command invariant failed ({cmd_type}): This conversation is still being imported. Finish or retry its import before sending a message."),
+                    "ORCHESTRATION_COMMAND_REJECTED",
+                ));
+            }
+            let additional_directories = thread_folders(&state, thread_id)?;
+
+            if let Some(ms) = payload.get("modelSelection") {
+                validate_effort_value(ms, "Turn")?;
+            }
+
+            // Read persisted thread + project metadata so omitted modelSelection / cwd / modes resolve cleanly.
+            let (
+                effective_model_selection,
+                effective_runtime_mode,
+                effective_interaction_mode,
+                effective_cwd,
+                current_title,
+            ) = resolve_thread_execution_context(&state, thread_id, &payload);
+
+            let provider = effective_model_selection
+                .get("provider")
+                .and_then(Value::as_str)
+                .unwrap_or("claudeAgent")
+                .to_string();
+            if !additional_directories.is_empty()
+                && !matches!(provider.as_str(), "codex" | "claudeAgent" | "antigravity")
+            {
+                return Err(RpcError::with_code(
+                    "Provider does not support multi-folder projects.",
+                    "ORCHESTRATION_COMMAND_REJECTED",
+                ));
+            }
             // If editing and resending, validate the target message is the latest rollbackable user
             // message, roll back target + subsequent messages/turns, and reset the provider cursor.
             if cmd_type == "thread.message.edit-and-resend" {
@@ -1745,19 +1443,6 @@ pub(crate) async fn dispatch_command_scoped(
                 .unwrap_or_else(|| format!("msg-{}", Uuid::new_v4()));
             let turn_id = format!("turn-{}", Uuid::new_v4());
 
-            if let Some(ms) = payload.get("modelSelection") {
-                validate_effort_value(ms, "Turn")?;
-            }
-
-            // Read persisted thread + project metadata so omitted modelSelection / cwd / modes resolve cleanly.
-            let (
-                effective_model_selection,
-                effective_runtime_mode,
-                effective_interaction_mode,
-                effective_cwd,
-                current_title,
-            ) = resolve_thread_execution_context(&state, thread_id, &payload);
-
             let attachments = payload
                 .pointer("/message/attachments")
                 .and_then(Value::as_array)
@@ -1783,11 +1468,6 @@ pub(crate) async fn dispatch_command_scoped(
                 .and_then(Value::as_str)
                 .filter(|s| matches!(*s, "user" | "automation" | "agent"));
 
-            let provider = effective_model_selection
-                .get("provider")
-                .and_then(Value::as_str)
-                .unwrap_or("claudeAgent")
-                .to_string();
             let provider_instance_id = effective_model_selection
                 .get("instanceId")
                 .and_then(Value::as_str)
@@ -2087,6 +1767,7 @@ pub(crate) async fn dispatch_command_scoped(
                             image_attachments,
                             all_attachment_paths,
                             cwd: effective_cwd,
+                            additional_directories,
                         },
                     )
                     .await;
@@ -2297,6 +1978,7 @@ pub(crate) async fn dispatch_command_scoped(
                     image_attachments,
                     all_attachment_paths,
                     cwd: effective_cwd,
+                    additional_directories,
                 };
                 tokio::spawn(async move {
                     run_live_provider_turn(req).await;
@@ -2532,6 +2214,703 @@ pub(crate) async fn dispatch_command_scoped(
     }
 }
 
+/// Applies `thread.create` (and its fork/handoff variants): persists the thread and emits
+/// `thread.created`. Shared by command dispatch and provider-native subagent materialization.
+pub(super) fn apply_thread_create(
+    state: &AppState,
+    cmd_type: &str,
+    payload: &Value,
+    command_id: Option<&str>,
+    now: &str,
+) -> Result<Value, RpcError> {
+    let now = now.to_string();
+    let thread_id = payload
+        .get("threadId")
+        .and_then(Value::as_str)
+        .map(ToString::to_string)
+        .unwrap_or_else(|| format!("thread-{}", Uuid::new_v4()));
+    let project_id = payload
+        .get("projectId")
+        .and_then(Value::as_str)
+        .ok_or_else(|| RpcError::new("Missing projectId."))?;
+    let title = payload
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or("New thread");
+    let model_selection = payload
+        .get("modelSelection")
+        .cloned()
+        .unwrap_or_else(|| json!({ "provider": "claudeAgent", "model": "claude-sonnet-4-6" }));
+    validate_effort_value(&model_selection, "Thread")?;
+    let runtime_mode = payload
+        .get("runtimeMode")
+        .and_then(Value::as_str)
+        .unwrap_or("full-access");
+    let interaction_mode = payload
+        .get("interactionMode")
+        .and_then(Value::as_str)
+        .unwrap_or("default");
+    // Group containers (Studio/group) strip worktree semantics; other projects derive the
+    // associated worktree from the command (TS `resolveCreatedThreadWorkspaceMetadata`).
+    let workspace = thread_metadata::resolve_created_thread_workspace(
+        thread_metadata::project_kind(state, project_id).as_deref(),
+        payload,
+    );
+    let branch = workspace.branch.as_deref();
+    let worktree_path = workspace.worktree_path.as_deref();
+    let env_mode = workspace.env_mode.as_str();
+    let working_directory = workspace.working_directory.as_deref();
+    // A standalone side chat (thread.create + sidechatContext) or a forked one
+    // (thread.fork.create + sidechatSourceThreadId) starts its inactivity clock at creation.
+    let sidechat_context = (cmd_type == "thread.create")
+        .then(|| payload.get("sidechatContext").filter(|v| !v.is_null()))
+        .flatten();
+    if sidechat_context.is_some() {
+        sidechat::validate_standalone_sidechat_create(cmd_type, payload)?;
+    }
+    let sidechat_source_thread_id = (cmd_type == "thread.fork.create")
+        .then(|| {
+            payload
+                .get("sidechatSourceThreadId")
+                .and_then(Value::as_str)
+        })
+        .flatten()
+        .filter(|id| !id.is_empty());
+    let sidechat_last_activity_at =
+        (sidechat_context.is_some() || sidechat_source_thread_id.is_some()).then_some(now.as_str());
+    let last_known_pr = if cmd_type == "thread.create" {
+        payload.get("lastKnownPr").cloned().unwrap_or(Value::Null)
+    } else {
+        Value::Null
+    };
+
+    let handoff_meta = if cmd_type == "thread.handoff.create" {
+        payload
+            .get("sourceThreadId")
+            .and_then(Value::as_str)
+            .map(|src_id| {
+                let src_provider = state
+                    .db
+                    .as_ref()
+                    .and_then(|m| m.lock().ok())
+                    .and_then(|db| db.get_thread_json(src_id).ok().flatten())
+                    .and_then(|t| {
+                        t.get("modelSelection")
+                            .and_then(|ms| ms.get("provider"))
+                            .and_then(Value::as_str)
+                            .map(ToString::to_string)
+                    })
+                    .unwrap_or_else(|| "claudeAgent".to_string());
+                json!({
+                    "sourceThreadId": src_id,
+                    "sourceProvider": src_provider,
+                })
+            })
+            .unwrap_or(Value::Null)
+    } else {
+        Value::Null
+    };
+    let is_pinned = payload.get("isPinned").and_then(Value::as_bool);
+    let parent_thread_id = payload.get("parentThreadId").and_then(Value::as_str);
+    let fork_source_thread_id = if cmd_type == "thread.fork.create" {
+        payload.get("sourceThreadId").and_then(Value::as_str)
+    } else {
+        payload.get("forkSourceThreadId").and_then(Value::as_str)
+    };
+    // The contract names the fork point `throughMessageId`; `forkSourceMessageId` is the
+    // projected field (still accepted from Rust-side callers).
+    let fork_source_message_id = payload
+        .get("throughMessageId")
+        .or_else(|| payload.get("forkSourceMessageId"))
+        .and_then(Value::as_str);
+    let creation_source = payload.get("creationSource").and_then(Value::as_str);
+    let source_thread_id = payload.get("sourceThreadId").and_then(Value::as_str);
+    let source_turn_id = payload.get("sourceTurnId").and_then(Value::as_str);
+    let gateway_operation_id = payload.get("gatewayOperationId").and_then(Value::as_str);
+    let gateway_operation_index = payload.get("gatewayOperationIndex").and_then(Value::as_i64);
+    let subagent_agent_id = payload.get("subagentAgentId").and_then(Value::as_str);
+    let subagent_nickname = payload.get("subagentNickname").and_then(Value::as_str);
+    let subagent_role = payload.get("subagentRole").and_then(Value::as_str);
+    let handoff_json_str = (!handoff_meta.is_null()).then(|| handoff_meta.to_string());
+    let mut imported_events_payload: Vec<Value> = Vec::new();
+
+    if let Some(db_mutex) = &state.db {
+        let db = db_mutex.lock().unwrap();
+        db.upsert_thread(
+            &thread_id,
+            project_id,
+            title,
+            &model_selection.to_string(),
+            runtime_mode,
+            interaction_mode,
+            branch,
+            worktree_path,
+            env_mode,
+            &now,
+            &now,
+        )
+        .map_err(|e| RpcError::new(e.to_string()))?;
+        let _ = db.update_thread_lineage(
+            &thread_id,
+            is_pinned,
+            parent_thread_id,
+            fork_source_thread_id,
+            fork_source_message_id,
+            handoff_json_str.as_deref(),
+            creation_source,
+            source_thread_id,
+            source_turn_id,
+            &now,
+        );
+        let _ = db.update_thread_subagent_fields(
+            &thread_id,
+            subagent_agent_id,
+            subagent_nickname,
+            subagent_role,
+            gateway_operation_id,
+            gateway_operation_index,
+            &now,
+        );
+        db.update_thread_meta_patch(
+            &thread_id,
+            None,
+            None,
+            None,
+            None,
+            Some(working_directory),
+            None,
+            None,
+            None,
+            None,
+            None,
+            &now,
+        )
+        .map_err(|e| RpcError::new(e.to_string()))?;
+        use rusqlite::types::Value as Sql;
+        let text = |v: Option<&str>| v.map_or(Sql::Null, |s| Sql::Text(s.to_string()));
+        let json_col = |v: Option<&Value>| match v {
+            Some(v) if !v.is_null() => Sql::Text(v.to_string()),
+            _ => Sql::Null,
+        };
+        db.patch_thread_columns(
+            &thread_id,
+            &[
+                (
+                    "associated_worktree_path",
+                    text(workspace.associated.path.as_deref()),
+                ),
+                (
+                    "associated_worktree_branch",
+                    text(workspace.associated.branch.as_deref()),
+                ),
+                (
+                    "associated_worktree_ref",
+                    text(workspace.associated.r#ref.as_deref()),
+                ),
+                (
+                    "create_branch_flow_completed",
+                    Sql::Integer(i64::from(workspace.create_branch_flow_completed)),
+                ),
+                ("last_known_pr_json", json_col(Some(&last_known_pr))),
+                ("sidechat_source_thread_id", text(sidechat_source_thread_id)),
+                ("sidechat_context_json", json_col(sidechat_context)),
+                ("sidechat_last_activity_at", text(sidechat_last_activity_at)),
+                ("sidechat_expired_at", Sql::Null),
+            ],
+            None,
+        )
+        .map_err(|e| RpcError::new(e.to_string()))?;
+        // Import messages for fork/handoff threads.
+        if let Some(imported) = payload.get("importedMessages").and_then(Value::as_array) {
+            let source = if cmd_type == "thread.fork.create" {
+                "fork-import"
+            } else {
+                "handoff-import"
+            };
+            for m in imported {
+                let mid = m
+                    .get("messageId")
+                    .or_else(|| m.get("id"))
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| format!("msg-{}", Uuid::new_v4()));
+                let role = m.get("role").and_then(Value::as_str).unwrap_or("user");
+                let text = m.get("text").and_then(Value::as_str).unwrap_or("");
+                let created = m.get("createdAt").and_then(Value::as_str).unwrap_or(&now);
+                let updated = m
+                    .get("updatedAt")
+                    .and_then(Value::as_str)
+                    .unwrap_or(created);
+                let att_json = m.get("attachments").map(Value::to_string);
+                let _ = db.upsert_thread_message_full(
+                    &thread_id,
+                    &mid,
+                    None,
+                    role,
+                    text,
+                    false,
+                    att_json.as_deref(),
+                    None,
+                    None,
+                    source,
+                    None,
+                    m.get("dispatchOrigin").and_then(Value::as_str),
+                    created,
+                    updated,
+                );
+                imported_events_payload.push(json!({
+                    "id": mid,
+                    "role": role,
+                    "text": text,
+                    "source": source,
+                    "createdAt": created,
+                    "updatedAt": updated,
+                }));
+            }
+        }
+    }
+    let mut created_payload = json!({
+            "threadId": thread_id,
+            "projectId": project_id,
+            "title": title,
+            "modelSelection": model_selection,
+            "runtimeMode": runtime_mode,
+            "interactionMode": interaction_mode,
+            "envMode": env_mode,
+            "branch": branch,
+            "worktreePath": worktree_path,
+            "workingDirectory": working_directory,
+            "isPinned": is_pinned.unwrap_or(false),
+            "parentThreadId": parent_thread_id,
+            "forkSourceThreadId": fork_source_thread_id,
+            "forkSourceMessageId": fork_source_message_id,
+            "handoff": handoff_meta,
+            "createdAt": now,
+            "updatedAt": now,
+    });
+    // Same shape as the TypeScript decider: provenance only when a creation source is named,
+    // subagent identity always (null when absent).
+    if let Some(obj) = created_payload.as_object_mut() {
+        if let Some(source) = creation_source {
+            obj.insert("creationSource".into(), json!(source));
+            obj.insert("sourceThreadId".into(), json!(source_thread_id));
+            obj.insert("sourceTurnId".into(), json!(source_turn_id));
+            obj.insert("gatewayOperationId".into(), json!(gateway_operation_id));
+            obj.insert(
+                "gatewayOperationIndex".into(),
+                json!(gateway_operation_index),
+            );
+        }
+        obj.insert("subagentAgentId".into(), json!(subagent_agent_id));
+        obj.insert("subagentNickname".into(), json!(subagent_nickname));
+        obj.insert("subagentRole".into(), json!(subagent_role));
+        obj.insert(
+            "associatedWorktreePath".into(),
+            json!(workspace.associated.path),
+        );
+        obj.insert(
+            "associatedWorktreeBranch".into(),
+            json!(workspace.associated.branch),
+        );
+        obj.insert(
+            "associatedWorktreeRef".into(),
+            json!(workspace.associated.r#ref),
+        );
+        obj.insert(
+            "createBranchFlowCompleted".into(),
+            json!(workspace.create_branch_flow_completed),
+        );
+        match cmd_type {
+            "thread.create" => {
+                if let Some(context) = sidechat_context {
+                    obj.insert("sidechatContext".into(), context.clone());
+                    obj.insert("sidechatLastActivityAt".into(), json!(now));
+                    obj.insert("sidechatExpiredAt".into(), Value::Null);
+                }
+                obj.insert("lastKnownPr".into(), last_known_pr.clone());
+            }
+            "thread.fork.create" => {
+                obj.insert(
+                    "sidechatSourceThreadId".into(),
+                    json!(sidechat_source_thread_id),
+                );
+                obj.insert(
+                    "sidechatLastActivityAt".into(),
+                    json!(sidechat_last_activity_at),
+                );
+                obj.insert("sidechatExpiredAt".into(), Value::Null);
+            }
+            _ => {}
+        }
+    }
+    let mut seq = emit_domain_event(
+        state,
+        "thread",
+        &thread_id,
+        "thread.created",
+        command_id,
+        created_payload,
+    );
+    if !imported_events_payload.is_empty() {
+        seq = emit_domain_event(
+            state,
+            "thread",
+            &thread_id,
+            "thread.messages-imported",
+            command_id,
+            json!({
+                "threadId": thread_id,
+                "messages": imported_events_payload,
+                "createdAt": now,
+            }),
+        );
+    }
+    emit_shell_thread_upserted(state, &thread_id, seq);
+    record_command_receipt(state, command_id, "thread", &thread_id, seq);
+    Ok(json!({ "sequence": seq }))
+}
+
+/// Applies `thread.meta.update`: patches the thread and emits `thread.meta-updated`.
+pub(super) fn apply_thread_meta_update(
+    state: &AppState,
+    payload: &Value,
+    command_id: Option<&str>,
+    now: &str,
+) -> Result<Value, RpcError> {
+    let now = now.to_string();
+    let cmd_type = "thread.meta.update";
+    let thread_id = payload
+        .get("threadId")
+        .and_then(Value::as_str)
+        .ok_or_else(|| RpcError::new("Missing threadId."))?;
+    let current_thread =
+        thread_metadata::require_thread(state, cmd_type, thread_id, false)?.unwrap_or(Value::Null);
+    // A snooze (or its due reminder) needs a live, unarchived thread.
+    let expected_snoozed_until = payload.get("expectedSnoozedUntil");
+    let snoozed_until = payload.get("snoozedUntil");
+    if snoozed_until.is_some_and(|v| !v.is_null()) || expected_snoozed_until.is_some() {
+        thread_metadata::require_thread(state, cmd_type, thread_id, true)?;
+    }
+    if let Some(expected) = expected_snoozed_until {
+        let parse = |v: Option<&str>| {
+            v.and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                .map(|d| d.timestamp_millis())
+        };
+        let current_ms = parse(current_thread["snoozedUntil"].as_str());
+        if snoozed_until != Some(&Value::Null)
+            || expected.is_null()
+            || current_ms.is_none()
+            || current_ms != parse(expected.as_str())
+        {
+            return Err(thread_metadata::invariant_error(
+                cmd_type,
+                format!("Thread '{thread_id}' snooze deadline changed before expiry."),
+            ));
+        }
+        if current_ms.is_some_and(|ms| ms > Utc::now().timestamp_millis()) {
+            return Err(thread_metadata::invariant_error(
+                cmd_type,
+                format!("Thread '{thread_id}' snooze reminder is not due."),
+            ));
+        }
+    }
+    let is_provider_handoff = payload
+        .get("providerHandoff")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if !is_provider_handoff
+        && payload
+            .get("providerHandoffStopsBackgroundTasks")
+            .and_then(Value::as_bool)
+            == Some(true)
+    {
+        return Err(thread_metadata::invariant_error(
+            cmd_type,
+            "Stopping background tasks is only allowed as part of a provider handoff.",
+        ));
+    }
+    let title = payload.get("title").and_then(Value::as_str);
+    let is_pinned = payload.get("isPinned").and_then(Value::as_bool);
+    let snoozed_patch = snoozed_until.map(|v| v.as_str());
+    let notes_patch = payload.get("notes").map(|v| v.as_str());
+    let model_json = payload.get("modelSelection").map(Value::to_string);
+    if let Some(ms) = payload.get("modelSelection") {
+        validate_effort_value(ms, "Thread")?;
+    }
+    // Desired states the server stamps (TS decider): `isSettled` -> `settledAt`, a due
+    // snooze reminder -> `snoozeReminderAt` (and unsettles), goal timestamps.
+    let workspace = thread_metadata::resolve_thread_workspace_patch(
+        current_thread["projectId"]
+            .as_str()
+            .and_then(|pid| thread_metadata::project_kind(state, pid))
+            .as_deref(),
+        payload,
+        &current_thread,
+    );
+    let goal = thread_metadata::resolve_thread_goal_patch(payload, &current_thread, &now);
+    let mut settled_patch: Option<Option<String>> = payload
+        .get("isSettled")
+        .and_then(Value::as_bool)
+        .map(|settled| settled.then(|| now.clone()));
+    let mut snooze_reminder_patch: Option<Option<String>> = snoozed_until.map(|_| None);
+    if expected_snoozed_until.is_some() {
+        snooze_reminder_patch = Some(Some(now.clone()));
+        settled_patch = Some(None);
+    }
+    let prior_model_selection = if is_provider_handoff {
+        current_thread.get("modelSelection").cloned()
+    } else {
+        None
+    };
+    if let Some(db) = &state.db {
+        let guard = db.lock().unwrap();
+        guard
+            .update_thread_meta_patch(
+                thread_id,
+                title,
+                model_json.as_deref(),
+                workspace.branch.as_ref().map(Option::as_deref),
+                workspace.worktree_path.as_ref().map(Option::as_deref),
+                workspace.working_directory.as_ref().map(Option::as_deref),
+                is_pinned,
+                snoozed_patch,
+                settled_patch.as_ref().map(Option::as_deref),
+                notes_patch,
+                goal.goal.as_deref().map(Some),
+                &now,
+            )
+            .map_err(|e| RpcError::new(e.to_string()))?;
+        use rusqlite::types::Value as Sql;
+        let text = |v: &Option<String>| v.clone().map_or(Sql::Null, Sql::Text);
+        let json_col = |v: &Value| {
+            if v.is_null() {
+                Sql::Null
+            } else {
+                Sql::Text(v.to_string())
+            }
+        };
+        let mut columns: Vec<(&str, Sql)> = Vec::new();
+        if let Some(env) = &workspace.env_mode {
+            columns.push(("env_mode", Sql::Text(env.clone())));
+        }
+        for (column, value) in [
+            ("associated_worktree_path", &workspace.associated.path),
+            ("associated_worktree_branch", &workspace.associated.branch),
+            ("associated_worktree_ref", &workspace.associated.r#ref),
+            ("snooze_reminder_at", &snooze_reminder_patch),
+            ("goal_started_at", &goal.goal_started_at),
+            ("goal_paused_at", &goal.goal_paused_at),
+        ] {
+            if let Some(v) = value {
+                columns.push((column, text(v)));
+            }
+        }
+        if let Some(done) = workspace.projected_create_branch_flow_completed(&current_thread) {
+            columns.push((
+                "create_branch_flow_completed",
+                Sql::Integer(i64::from(done)),
+            ));
+        }
+        if let Some(achievements) = &goal.goal_achievements {
+            columns.push(("goal_achievements_json", json_col(achievements)));
+        }
+        for (column, key) in [
+            ("last_known_pr_json", "lastKnownPr"),
+            ("handoff_json", "handoff"),
+            ("pinned_messages_json", "pinnedMessages"),
+        ] {
+            if let Some(v) = payload.get(key) {
+                columns.push((column, json_col(v)));
+            }
+        }
+        if !columns.is_empty() {
+            guard
+                .patch_thread_columns(thread_id, &columns, None)
+                .map_err(|e| RpcError::new(e.to_string()))?;
+        }
+        if is_provider_handoff {
+            let _ = guard.clear_provider_session_runtime(thread_id);
+        }
+        let parent_thread_id = payload.get("parentThreadId").and_then(Value::as_str);
+        if parent_thread_id.is_some() {
+            guard
+                .update_thread_lineage(
+                    thread_id,
+                    None,
+                    parent_thread_id,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    &now,
+                )
+                .map_err(|e| RpcError::new(e.to_string()))?;
+        }
+        let subagent_agent_id = payload.get("subagentAgentId").and_then(Value::as_str);
+        let subagent_nickname = payload.get("subagentNickname").and_then(Value::as_str);
+        let subagent_role = payload.get("subagentRole").and_then(Value::as_str);
+        if subagent_agent_id.is_some() || subagent_nickname.is_some() || subagent_role.is_some() {
+            guard
+                .update_thread_subagent_fields(
+                    thread_id,
+                    subagent_agent_id,
+                    subagent_nickname,
+                    subagent_role,
+                    None,
+                    None,
+                    &now,
+                )
+                .map_err(|e| RpcError::new(e.to_string()))?;
+        }
+    }
+    let mut meta_payload = json!({
+        "threadId": thread_id,
+        "updatedAt": now,
+    });
+    if let Some(obj) = meta_payload.as_object_mut() {
+        for key in [
+            "title",
+            "modelSelection",
+            "isPinned",
+            "parentThreadId",
+            "subagentAgentId",
+            "subagentNickname",
+            "subagentRole",
+            "handoff",
+            "lastKnownPr",
+            "pinnedMessages",
+            "notes",
+            "goalStartBehavior",
+        ] {
+            if let Some(v) = payload.get(key) {
+                obj.insert(key.into(), v.clone());
+            }
+        }
+        workspace.write_event_fields(obj);
+        if let Some(v) = &settled_patch {
+            obj.insert("settledAt".into(), thread_metadata::opt_string(v));
+        }
+        if let Some(v) = snoozed_until {
+            obj.insert("snoozedUntil".into(), v.clone());
+        }
+        if let Some(v) = &snooze_reminder_patch {
+            obj.insert("snoozeReminderAt".into(), thread_metadata::opt_string(v));
+        }
+        goal.write_event_fields(obj);
+        if is_provider_handoff {
+            let mut handoff = json!({
+                "sourceModelSelection": prior_model_selection.clone().unwrap_or(Value::Null),
+            });
+            if payload
+                .get("providerHandoffStopsBackgroundTasks")
+                .and_then(Value::as_bool)
+                == Some(true)
+            {
+                handoff["stopBackgroundTasks"] = Value::Bool(true);
+            }
+            obj.insert("providerHandoff".into(), handoff);
+        }
+    }
+    let mut seq = emit_domain_event(
+        state,
+        "thread",
+        thread_id,
+        "thread.meta-updated",
+        command_id,
+        meta_payload,
+    );
+    if is_provider_handoff {
+        if let Some(target_ms) = payload.get("modelSelection") {
+            let source_ms = prior_model_selection.unwrap_or_else(
+                || json!({ "provider": "claudeAgent", "model": "claude-sonnet-4-6" }),
+            );
+            let source_provider = source_ms
+                .get("provider")
+                .and_then(Value::as_str)
+                .unwrap_or("claudeAgent");
+            let source_model = source_ms
+                .get("model")
+                .and_then(Value::as_str)
+                .unwrap_or("claude-sonnet-4-6");
+            let target_provider = target_ms
+                .get("provider")
+                .and_then(Value::as_str)
+                .unwrap_or("claudeAgent");
+            let target_model = target_ms
+                .get("model")
+                .and_then(Value::as_str)
+                .unwrap_or("claude-sonnet-4-6");
+            let act_id = command_id
+                .filter(|id| !id.trim().is_empty())
+                .map(|id| format!("provider-handoff:{id}"))
+                .unwrap_or_else(|| format!("provider-handoff:{}", Uuid::new_v4()));
+            let summary = format!("Handed off from {source_provider} to {target_provider}");
+            let context_text = state
+                .db
+                .as_ref()
+                .and_then(|m| m.lock().ok())
+                .and_then(|db| {
+                    let t = db.get_thread_json(thread_id).ok().flatten()?;
+                    let t_title = t["title"].as_str().unwrap_or("Thread");
+                    let msgs = t["messages"].as_array().cloned().unwrap_or_default();
+                    crate::provider_runtime::build_handoff_bootstrap_context(
+                        t_title,
+                        &format!("provider handoff {source_provider} -> {target_provider}"),
+                        &msgs,
+                    )
+                });
+            let handoff_payload = json!({
+                "sourceProvider": source_provider,
+                "sourceModel": source_model,
+                "targetProvider": target_provider,
+                "targetModel": target_model,
+                "sourceModelSelection": source_ms,
+                "targetModelSelection": target_ms,
+                "contextText": context_text,
+            });
+            if let Some(db) = &state.db {
+                if let Ok(guard) = db.lock() {
+                    let _ = guard.insert_thread_activity(
+                        &act_id,
+                        thread_id,
+                        None,
+                        "info",
+                        "provider.handoff",
+                        &summary,
+                        &handoff_payload.to_string(),
+                        None,
+                        &now,
+                    );
+                }
+            }
+            seq = emit_domain_event(
+                state,
+                "thread",
+                thread_id,
+                "thread.activity-appended",
+                command_id,
+                json!({
+                    "threadId": thread_id,
+                    "activity": {
+                        "id": act_id,
+                        "tone": "info",
+                        "kind": "provider.handoff",
+                        "summary": summary,
+                        "payload": handoff_payload,
+                        "turnId": Value::Null,
+                        "createdAt": now,
+                    }
+                }),
+            );
+        }
+    }
+    emit_shell_thread_upserted(state, thread_id, seq);
+    record_command_receipt(state, command_id, "thread", thread_id, seq);
+    Ok(json!({ "sequence": seq }))
+}
+
 fn handle_pinned_message_command(
     state: &AppState,
     cmd_type: &str,
@@ -2716,7 +3095,10 @@ fn resolve_thread_execution_context(
 }
 
 async fn cancel_active_turn(state: &AppState, thread_id: &str) -> bool {
-    let runtime_canceled = state.turn_runtime.cancel_active_turn(thread_id).await;
+    let runtime_canceled = state
+        .turn_runtime
+        .cancel_matching_turn(state, thread_id, None)
+        .await;
     let legacy_tx = state.active_turn_cancels.lock().await.remove(thread_id);
     if let Some(tx) = legacy_tx {
         let _ = tx.send(());
@@ -2827,6 +3209,7 @@ fn start_queued_turn_execution(
         image_attachments: queued.image_attachments,
         all_attachment_paths: queued.all_attachment_paths,
         cwd: queued.cwd,
+        additional_directories: queued.additional_directories,
     };
     tokio::spawn(async move {
         run_live_provider_turn(req).await;
@@ -2990,7 +3373,7 @@ async fn prepare_quit_resume(state: &AppState, payload: &Value) -> Result<Value,
         let id = thread["threadId"].as_str().unwrap();
         if state
             .turn_runtime
-            .cancel_matching_turn(id, thread["turnId"].as_str())
+            .cancel_matching_turn(state, id, thread["turnId"].as_str())
             .await
         {
             recorded.push(thread["threadId"].clone());
@@ -3222,10 +3605,10 @@ pub async fn handle_with_scope(
             RpcOutcome::Unary(dispatch_command_scoped(state, payload, scope.as_deref()).await)
         }
         "orchestration.getSnapshot" => {
-            RpcOutcome::Unary(Ok(scope_snapshot(build_snapshot(&state))))
+            RpcOutcome::Unary(build_snapshot(&state, false).map(scope_snapshot))
         }
         "orchestration.getShellSnapshot" => {
-            RpcOutcome::Unary(Ok(scope_snapshot(build_shell_snapshot(&state))))
+            RpcOutcome::Unary(build_snapshot(&state, true).map(scope_snapshot))
         }
         "orchestration.getThreadDetailSnapshot" => {
             let thread_id = payload
@@ -3238,9 +3621,7 @@ pub async fn handle_with_scope(
                     return RpcOutcome::Unary(Ok(Value::Null));
                 }
             }
-            RpcOutcome::Unary(Ok(
-                build_thread_detail_snapshot(&state, thread_id).unwrap_or(Value::Null)
-            ))
+            RpcOutcome::Unary(build_thread_detail_snapshot(&state, thread_id))
         }
         "orchestration.getThreadTranscript" => {
             let thread_id = payload
@@ -3430,7 +3811,10 @@ pub async fn handle_with_scope(
                 let model = crate::client_access::ClientReadModel::load(&state);
                 crate::client_access::ClientShellFilter::new(&model, scope)
             });
-            let snapshot = scope_snapshot(build_shell_snapshot(&state));
+            let snapshot = match build_snapshot(&state, true) {
+                Ok(snapshot) => scope_snapshot(snapshot),
+                Err(error) => return RpcOutcome::Unary(Err(error)),
+            };
             let snap_seq = snapshot["snapshotSequence"].as_i64().unwrap_or(0);
             let handle = tokio::spawn(async move {
                 if out_tx
@@ -3501,7 +3885,11 @@ pub async fn handle_with_scope(
             }
             // Subscribe BEFORE reading snapshot/replay so zero live events are dropped.
             let mut rx = state.events.orchestration.subscribe();
-            let Some(snap) = build_thread_detail_snapshot(&state, &thread_id) else {
+            let snap = match build_thread_detail_snapshot(&state, &thread_id) {
+                Ok(snapshot) => snapshot,
+                Err(error) => return RpcOutcome::Unary(Err(error)),
+            };
+            if snap.is_null() {
                 return RpcOutcome::Unary(Err(RpcError::with_code(
                     format!("Thread not found: {thread_id}"),
                     "THREAD_SNAPSHOT_NOT_FOUND",
@@ -3515,19 +3903,14 @@ pub async fn handle_with_scope(
                     // Negative gap (e.g. DB restore/reset): force full snapshot.
                     vec![json!({ "kind": "snapshot", "snapshot": snap })]
                 } else {
-                    let gap: Vec<Value> = state
-                        .db
-                        .as_ref()
-                        .and_then(|db| {
-                            db.lock()
-                                .ok()?
-                                .list_thread_orchestration_events_after(&thread_id, cursor, 129)
-                                .ok()
-                        })
-                        .unwrap_or_default()
-                        .into_iter()
-                        .map(event_row_to_json)
-                        .collect();
+                    let rows = snapshot_db(&state).and_then(|db| {
+                        db.list_thread_orchestration_events_after(&thread_id, cursor, 129)
+                            .map_err(snapshot_error)
+                    });
+                    let gap: Vec<Value> = match rows {
+                        Ok(rows) => rows.into_iter().map(event_row_to_json).collect(),
+                        Err(error) => return RpcOutcome::Unary(Err(error)),
+                    };
                     let byte_size: usize = gap.iter().map(|v| v.to_string().len()).sum();
                     if gap.len() <= 128 && byte_size <= 1_048_576 {
                         if gap.is_empty() {
@@ -3552,7 +3935,10 @@ pub async fn handle_with_scope(
                 _ => snap_seq,
             };
 
+            let lease_state = state.clone();
             let handle = tokio::spawn(async move {
+                // An open side chat stays active while it streams (TS view tracking).
+                let _view_lease = sidechat::SidechatViewLease::begin(lease_state, &thread_id);
                 for item in initial_items {
                     if out_tx.send(encode_chunk(&request_id, item)).await.is_err() {
                         return;
@@ -3607,222 +3993,17 @@ pub async fn handle_with_scope(
             RpcOutcome::Unary(Ok(Value::Null))
         }
         "orchestration.importThread" => {
-            let thread_id = payload
-                .get("threadId")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            let external_id = payload
-                .get("externalId")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            match (thread_id, external_id) {
-                (Some(tid), Some(ext)) => {
-                    if let Some(db) = &state.db {
-                        let _ = db.lock().unwrap().upsert_provider_session_runtime(
-                            tid,
-                            "claudeAgent",
-                            Some("claudeAgent"),
-                            "full-access",
-                            "stopped",
-                            Some(&json!({ "sessionId": ext }).to_string()),
-                            None,
-                            &now_iso(),
-                        );
-                    }
-                    RpcOutcome::Unary(Ok(json!({ "threadId": tid })))
-                }
-                _ => RpcOutcome::Unary(Err(RpcError::with_code(
-                    "threadId and externalId are required",
-                    "INVALID_INPUT",
-                ))),
-            }
+            RpcOutcome::Unary(super::project_import::import_thread(&state, &payload).await)
         }
-        "orchestration.listProjectImports" => {
-            let providers: Vec<String> = payload
-                .get("providers")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(Value::as_str)
-                        .map(ToString::to_string)
-                        .collect()
-                })
-                .unwrap_or_default();
-            let mut existing_projects: std::collections::HashMap<String, String> =
-                std::collections::HashMap::new();
-            if let Some(db_mutex) = &state.db {
-                if let Ok(db) = db_mutex.lock() {
-                    if let Ok(rows) = db.list_projects_json() {
-                        for row in rows {
-                            if let Some(scope) = scope.as_deref() {
-                                if row.get("ownerClientId").and_then(Value::as_str) != Some(scope) {
-                                    continue;
-                                }
-                            }
-                            if let (Some(id), Some(root)) = (
-                                row.get("id").and_then(Value::as_str),
-                                row.get("workspaceRoot").and_then(Value::as_str),
-                            ) {
-                                let norm =
-                                    root.trim().trim_end_matches(['/', '\\']).replace('\\', "/");
-                                let key = if cfg!(windows) {
-                                    norm.to_lowercase()
-                                } else {
-                                    norm
-                                };
-                                if !key.is_empty() {
-                                    existing_projects.insert(key, id.to_string());
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            let home_dir = state.config.home_dir.clone();
-            let (projects, sources) = tokio::task::spawn_blocking(move || {
-                crate::provider_runtime::discover_local_project_imports(
-                    &home_dir,
-                    &providers,
-                    &existing_projects,
-                )
-            })
-            .await
-            .unwrap_or_default();
-            RpcOutcome::Unary(Ok(json!({
-                "projects": projects,
-                "sources": sources,
-            })))
-        }
+        "orchestration.listProjectImports" => RpcOutcome::Unary(
+            super::project_import::list_project_imports(state, payload, scope).await,
+        ),
         "orchestration.importProject" => {
-            let res = (|| {
-                let project_key = payload
-                    .get("projectKey")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("imported");
-                let workspace_root = payload
-                    .get("workspaceRoot")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(project_key);
-                let space_id = payload
-                    .get("spaceId")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty());
-                let now = now_iso();
-                let db = state
-                    .db
-                    .as_ref()
-                    .ok_or_else(|| RpcError::new("Database unavailable"))?;
-                let guard = db
-                    .lock()
-                    .map_err(|_| RpcError::new("Database lock poisoned"))?;
-                let existing = guard.list_projects_json().ok().and_then(|list| {
-                    list.into_iter().find(|p| {
-                        p["workspaceRoot"].as_str() == Some(workspace_root)
-                            && scope
-                                .as_deref()
-                                .map_or(true, |scope| p["ownerClientId"].as_str() == Some(scope))
-                    })
-                });
-                let (project_id, status) = if let Some(p) = existing {
-                    (
-                        p["id"].as_str().unwrap_or("imported").to_string(),
-                        "already-present",
-                    )
-                } else {
-                    let pid = payload
-                        .get("projectId")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                        .map(ToString::to_string)
-                        .unwrap_or_else(|| format!("proj-{}", Uuid::new_v4()));
-                    let title = Path::new(workspace_root)
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or(project_key);
-                    let _ = guard.upsert_project(
-                        &pid,
-                        "project",
-                        title,
-                        workspace_root,
-                        None,
-                        "[]",
-                        false,
-                        space_id,
-                        &now,
-                        &now,
-                    );
-                    if scope.is_some() {
-                        let _ = guard.set_project_owner_client_id(&pid, scope.as_deref());
-                    }
-                    if let Ok(Some(proj_json)) = guard.get_project_json(&pid) {
-                        let _ = state.events.orchestration_shell.send(json!({
-                            "kind": "project-upserted",
-                            "project": proj_json,
-                        }));
-                    }
-                    (pid, "project-linked")
-                };
-                Ok(json!({
-                    "projectId": project_id,
-                    "threadId": Value::Null,
-                    "status": status,
-                }))
-            })();
-            RpcOutcome::Unary(res)
+            RpcOutcome::Unary(super::project_import::import_project(state, payload, scope).await)
         }
-        "orchestration.loadProjectImportHistory" => {
-            let thread_id = payload
-                .get("threadId")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let cursor_idx = payload
-                .get("cursor")
-                .and_then(Value::as_str)
-                .and_then(|c| c.parse::<usize>().ok());
-            let mut all_msgs: Vec<Value> = state
-                .db
-                .as_ref()
-                .and_then(|db| db.lock().ok()?.list_thread_messages_json(thread_id).ok())
-                .unwrap_or_default();
-            all_msgs.retain(|m| matches!(m["role"].as_str(), Some("user" | "assistant")));
-            let page_size = 40usize;
-            let (messages, next_cursor) = match cursor_idx {
-                Some(offset) if offset < all_msgs.len() => {
-                    let end = (offset + page_size).min(all_msgs.len());
-                    let next = if end < all_msgs.len() {
-                        Value::String(end.to_string())
-                    } else {
-                        Value::Null
-                    };
-                    let slice: Vec<Value> = all_msgs[offset..end]
-                        .iter()
-                        .map(|m| {
-                            json!({
-                                "messageId": m["id"],
-                                "role": m["role"],
-                                "text": m["text"],
-                                "createdAt": m["createdAt"],
-                                "updatedAt": m["updatedAt"],
-                            })
-                        })
-                        .collect();
-                    (slice, next)
-                }
-                _ => (Vec::new(), Value::Null),
-            };
-            RpcOutcome::Unary(Ok(json!({
-                "nextCursor": next_cursor,
-                "messages": messages,
-            })))
-        }
+        "orchestration.loadProjectImportHistory" => RpcOutcome::Unary(
+            super::project_import::load_project_import_history(state, payload).await,
+        ),
         "orchestration.listProviderDeliveryBlockers"
         | "orchestration.reconcileProviderDelivery" => {
             let result = provider_delivery(&state, method, &payload);
@@ -3862,7 +4043,7 @@ pub async fn handle_with_scope(
                 let mut guard = state.orchestration.lock().await;
                 *guard = replayed;
             }
-            RpcOutcome::Unary(Ok(scope_snapshot(build_snapshot(&state))))
+            RpcOutcome::Unary(build_snapshot(&state, false).map(scope_snapshot))
         }
         "orchestration.settleTurnDispatch" => {
             RpcOutcome::Unary(handle_settle_turn_dispatch(&state, &payload))
@@ -3893,6 +4074,90 @@ struct LiveTurnRequest {
     image_attachments: Vec<(PathBuf, String)>,
     all_attachment_paths: Vec<PathBuf>,
     cwd: Option<String>,
+    additional_directories: Vec<String>,
+}
+
+fn project_folders(
+    kind: &str,
+    root: &str,
+    folders: Option<&Value>,
+) -> Result<Vec<String>, RpcError> {
+    let Some(folders) = folders else {
+        return Ok(Vec::new());
+    };
+    let reject = |reason| RpcError::with_code(reason, "ORCHESTRATION_COMMAND_REJECTED");
+    let folders = folders
+        .as_array()
+        .ok_or_else(|| reject("Expected a list of additional folders."))?;
+    if folders.is_empty() {
+        return Ok(Vec::new());
+    }
+    if kind != "project" || folders.len() > 16 {
+        return Err(reject(
+            "Only ordinary projects can have up to 16 additional folders.",
+        ));
+    }
+    let primary = crate::client_access::canonicalize_path(Path::new(root));
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for value in folders {
+        let path = Path::new(value.as_str().unwrap_or("").trim());
+        if !path.is_absolute() || !path.is_dir() {
+            return Err(reject(
+                "Additional folders must be existing absolute directories.",
+            ));
+        }
+        let path =
+            std::fs::canonicalize(path).map_err(|_| reject("Cannot resolve additional folder."))?;
+        let path = PathBuf::from(normalize_display_path(&path));
+        if std::iter::once(&primary).chain(&paths).any(|other| {
+            crate::client_access::is_path_within(other, &path)
+                || crate::client_access::is_path_within(&path, other)
+        }) {
+            return Err(reject(
+                "Duplicate or nested additional folders are not allowed.",
+            ));
+        }
+        paths.push(path);
+    }
+    Ok(paths.iter().map(|p| normalize_display_path(p)).collect())
+}
+
+fn thread_folders(state: &AppState, thread_id: &str) -> Result<Vec<String>, RpcError> {
+    let Some(db) = &state.db else {
+        return Ok(Vec::new());
+    };
+    let db = db
+        .lock()
+        .map_err(|_| RpcError::new("Database unavailable."))?;
+    let Some(thread) = db
+        .get_thread_shell_json(thread_id)
+        .map_err(|e| RpcError::new(e.to_string()))?
+    else {
+        return Ok(Vec::new());
+    };
+    let Some(project) = db
+        .get_project_json(thread["projectId"].as_str().unwrap_or_default())
+        .map_err(|e| RpcError::new(e.to_string()))?
+    else {
+        return Ok(Vec::new());
+    };
+    drop(db);
+    let folders = project_folders(
+        "project",
+        project["workspaceRoot"].as_str().unwrap_or_default(),
+        project.get("additionalFolders"),
+    )?;
+    if !folders.is_empty()
+        && thread["worktreePath"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+    {
+        return Err(RpcError::with_code(
+            "Multi-folder projects do not support worktrees.",
+            "ORCHESTRATION_COMMAND_REJECTED",
+        ));
+    }
+    Ok(folders)
 }
 
 fn normalize_display_path(p: &Path) -> String {
@@ -4251,6 +4516,7 @@ fn resolve_antigravity_cli_model_label(model: &str, effort: Option<&str>) -> Str
 
 struct FastToolsMcpTurnConfig {
     state: Arc<AppState>,
+    connectors: Vec<(String, String)>,
     url: String,
     token: String,
     temp_config_path: Option<PathBuf>,
@@ -4280,10 +4546,15 @@ fn prepare_fast_tools_mcp_config(
     let cwd = cwd.filter(|v| std::path::Path::new(v).is_absolute())?;
     let token = Uuid::new_v4().to_string();
     let url = format!("http://127.0.0.1:{port}/api/mcp/fast-tools");
+    let connectors = if writable {
+        super::server_and_provider::mcp::endpoints(state)
+    } else {
+        Vec::new()
+    };
     let temp_config_path = if provider == "claudeAgent" {
         let path =
             std::env::temp_dir().join(format!("saint-fast-tools-mcp-{}.json", Uuid::new_v4()));
-        let cfg = json!({
+        let mut cfg = json!({
             "mcpServers": {
                 "saint-fast-tools": {
                     "type": "http",
@@ -4294,7 +4565,11 @@ fn prepare_fast_tools_mcp_config(
                 }
             }
         });
-        std::fs::write(&path, cfg.to_string()).ok()?;
+        for (name, endpoint) in &connectors {
+            cfg["mcpServers"][name] = json!({"type":"http","url":endpoint,
+                "headers":{"Authorization":format!("Bearer {token}")}});
+        }
+        crate::keybindings::write_file_atomically(&path, cfg.to_string().as_bytes()).ok()?;
         Some(path)
     } else {
         None
@@ -4304,10 +4579,12 @@ fn prepare_fast_tools_mcp_config(
         crate::fast_tools_mcp::Grant {
             cwd: cwd.into(),
             writable,
+            connectors: connectors.clone(),
         },
     );
     Some(FastToolsMcpTurnConfig {
         state: state.clone(),
+        connectors,
         url,
         token: token.to_string(),
         temp_config_path,
@@ -4407,6 +4684,7 @@ fn build_provider_command(
     image_attachments: &[(PathBuf, String)],
     all_attachment_paths: &[PathBuf],
     attachments_dir: &Path,
+    additional_directories: &[String],
     settings: &Value,
     home_dir: &Path,
     fast_tools_mcp: Option<&FastToolsMcpTurnConfig>,
@@ -4434,11 +4712,19 @@ fn build_provider_command(
         }
     }
 
+    // Native slash commands must start the payload; anything else gets its inline
+    // `@alias(task)` directives spelled out for the Agent tool.
     let effective_prompt = if provider == "claudeAgent"
-        && effort == Some("ultrathink")
-        && !prompt.trim_start().starts_with('/')
+        && crate::harness_policy::is_native_slash_command(prompt)
     {
-        format!("ultrathink\n\n{prompt}")
+        prompt.trim().to_string()
+    } else if provider == "claudeAgent" {
+        let base = crate::harness_policy::claude_subagent_prompt(prompt);
+        if effort == Some("ultrathink") {
+            format!("ultrathink\n\n{base}")
+        } else {
+            base
+        }
     } else if provider == "antigravity" && interaction_mode == "plan" {
         format!(
             "You are in plan mode. Do not modify files or run mutating commands; inspect the workspace and present a clear step-by-step plan.\n\n{prompt}"
@@ -4500,8 +4786,24 @@ fn build_provider_command(
             if !all_attachment_paths.is_empty() && attachments_dir.is_dir() {
                 cmd.args(["--add-dir", &attachments_dir.to_string_lossy()]);
             }
+            for dir in additional_directories {
+                cmd.args(["--add-dir", dir]);
+            }
             if let Some(sid) = resume_id {
                 cmd.args(["--resume", sid]);
+            }
+            // Saint's host policy and subagents, as the TypeScript adapter gave the SDK session.
+            // Passed as files: a multi-line argument does not survive a `.cmd` shim on Windows.
+            let policy =
+                crate::harness_policy::claude_system_prompt_append(fast_tools_mcp.is_some());
+            if let Some(path) = crate::harness_policy::content_file("txt", &policy) {
+                cmd.arg("--append-system-prompt-file").arg(path);
+            }
+            if let Some(path) = crate::harness_policy::content_file(
+                "json",
+                &crate::harness_policy::claude_subagents().to_string(),
+            ) {
+                cmd.arg("--agents").arg(path);
             }
             if let Some(m) = model.filter(|m| !m.is_empty() && *m != "default" && *m != "auto") {
                 cmd.args(["--model", m]);
@@ -4589,6 +4891,9 @@ fn build_provider_command(
                     effective_prompt
                 };
             stdin_payload = Some(codex_prompt);
+            for dir in additional_directories {
+                cmd.args(["--add-dir", dir]);
+            }
             cmd.arg("exec");
             if let Some(sid) = resume_id {
                 cmd.args(["resume", sid]);
@@ -4611,6 +4916,7 @@ fn build_provider_command(
                     "mcp_servers.saint_fast_tools.bearer_token_env_var=\"SAINT_FAST_TOOLS_MCP_TOKEN\"",
                 ]);
                 cmd.env("SAINT_FAST_TOOLS_MCP_TOKEN", &mcp.token);
+                super::server_and_provider::mcp::configure_codex(&mut cmd, &mcp.connectors);
             }
             if runtime_mode == "full-access" {
                 cmd.arg("--dangerously-bypass-approvals-and-sandbox");
@@ -4718,6 +5024,7 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
     req.state
         .turn_runtime
         .register_active_turn(
+            &req.state,
             &req.thread_id,
             &req.turn_id,
             cancel_tx,
@@ -4761,6 +5068,11 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
     let mut exit_status: std::io::Result<std::process::ExitStatus> =
         Err(std::io::Error::other("provider turn did not run"));
     let mut stderr_text = String::new();
+    // Provider-native subagents (Codex collab conversations, Claude Task/Agent calls) get
+    // child threads; their transcripts stream there, not into this turn's messages.
+    let mut subagents =
+        native_subagents::NativeSubagentMaterializer::new(&req.thread_id, &req.turn_id);
+    let mut child_streams = native_subagents::ChildConversationStreams::new(&req.turn_id);
 
     let emit_delta = |state: &AppState,
                       thread_id: &str,
@@ -4829,17 +5141,35 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
             req.runtime_mode == "full-access" && req.interaction_mode != "plan",
             req.cwd.as_deref(),
         );
-        let prompt = if fast_tools_mcp.is_some()
-            && matches!(provider.as_str(), "claudeAgent" | "codex" | "antigravity")
-        {
-            format!("Use available Saint MCP tools for workspace operations. Prefer saint_repo_map for orientation, saint_code_search for matches, saint_code_read for targeted reads and saint_batch for independent calls. Use relative paths and respect approval requirements.\n\n{}",req.prompt)
-        } else {
+        // Claude gets the host policy as its system prompt. Every other provider gets it once,
+        // at the start of its provider session (TypeScript `takeSaintHarnessPolicyForSession`);
+        // a native slash command must still start the payload.
+        let slash_command = crate::harness_policy::is_native_slash_command(&req.prompt);
+        let prompt = if provider == "claudeAgent" || slash_command {
             req.prompt.clone()
+        } else {
+            let fast_tools_hint = if fast_tools_mcp.is_some()
+                && matches!(provider.as_str(), "codex" | "antigravity")
+            {
+                "Use available Saint MCP tools for workspace operations. Prefer saint_repo_map for orientation, saint_code_search for matches, saint_code_read for targeted reads and saint_batch for independent calls. Use relative paths and respect approval requirements.\n\n"
+            } else {
+                ""
+            };
+            let host_context = if current_resume_id.is_none() {
+                format!(
+                    "{}\n\n",
+                    crate::harness_policy::saint_host_context(fast_tools_mcp.is_some())
+                )
+            } else {
+                String::new()
+            };
+            format!("{host_context}{fast_tools_hint}{}", req.prompt)
         };
         // 1. Unified ACP JSON-RPC path (`antigravity`, `cursor`, `devin`, `droid`, `grok`, `omp`).
         //    Default Antigravity & ACP providers to ACP first; fall back cleanly to CLI print mode if ACP cannot start.
         if crate::provider_runtime::provider_supports_acp(&provider) {
             let acp_params = crate::provider_runtime::AcpTurnParams {
+                additional_directories: &req.additional_directories,
                 state: &req.state,
                 provider: &provider,
                 bin_path: &bin_path,
@@ -4854,6 +5184,10 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
                 image_attachments: &req.image_attachments,
                 fast_tools_mcp_url: fast_tools_mcp.as_ref().map(|m| m.url.as_str()),
                 fast_tools_mcp_token: fast_tools_mcp.as_ref().map(|m| m.token.as_str()),
+                connectors: fast_tools_mcp
+                    .as_ref()
+                    .map(|m| m.connectors.as_slice())
+                    .unwrap_or_default(),
             };
             let mut segment = crate::provider_runtime::AssistantSegment::new(
                 &assistant_msg_id,
@@ -4889,6 +5223,10 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
                     break;
                 }
                 crate::provider_runtime::AcpTurnOutcome::FallbackToCli(reason) => {
+                    if !req.additional_directories.is_empty() {
+                        stream_error = Some(format!("Multi-folder projects require ACP: {reason}"));
+                        break;
+                    }
                     tracing::debug!(provider = %provider, %reason, "ACP unavailable; falling back to CLI mode");
                 }
             }
@@ -4905,6 +5243,7 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
                 }
             };
             let codex_params = crate::provider_runtime::CodexAppServerTurnParams {
+                additional_directories: &req.additional_directories,
                 state: &req.state,
                 bin_path: &bin_path,
                 thread_id: &req.thread_id,
@@ -4923,6 +5262,10 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
                 image_attachments: &req.image_attachments,
                 fast_tools_mcp_url: fast_tools_mcp.as_ref().map(|m| m.url.as_str()),
                 fast_tools_mcp_token: fast_tools_mcp.as_ref().map(|m| m.token.as_str()),
+                connectors: fast_tools_mcp
+                    .as_ref()
+                    .map(|m| m.connectors.as_slice())
+                    .unwrap_or_default(),
             };
             let mut segment = crate::provider_runtime::AssistantSegment::new(
                 &assistant_msg_id,
@@ -4936,6 +5279,8 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
                 &mut observed_resume_id,
                 &mut reasoning,
                 &mut segment,
+                &mut subagents,
+                &mut child_streams,
                 &emit_delta,
                 &emit_activity,
                 &emit_reasoning_activity,
@@ -4982,6 +5327,7 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
             &req.image_attachments,
             &req.all_attachment_paths,
             &req.state.config.attachments_dir,
+            &req.additional_directories,
             &settings,
             &req.state.config.home_dir,
             fast_tools_mcp.as_ref(),
@@ -5006,7 +5352,7 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
             Err(err) => {
                 req.state
                     .turn_runtime
-                    .finish_active_turn(&req.thread_id, &req.turn_id)
+                    .finish_active_turn(&req.state, &req.thread_id, &req.turn_id)
                     .await;
                 req.state
                     .active_turn_cancels
@@ -5116,10 +5462,37 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
                                                 }
                                             }
                                             let ev_type = val.get("type").and_then(Value::as_str).unwrap_or("");
+                                            // A subagent's conversation (`parent_tool_use_id`) goes to its child thread.
+                                            if let Some(tool_use_id) = native_subagents::claude_parent_tool_use_id(&val) {
+                                                native_subagents::handle_claude_child_line(
+                                                    &req.state,
+                                                    &mut subagents,
+                                                    &mut child_streams,
+                                                    tool_use_id,
+                                                    &val,
+                                                    &emit_delta,
+                                                    &emit_activity,
+                                                    &emit_reasoning_activity,
+                                                    &seal_segment_message,
+                                                );
+                                                continue;
+                                            }
                                             match ev_type {
                                                 "stream_event" => {
                                                     let inner = val.get("event");
                                                     let inner_type = inner.and_then(|e| e.get("type")).and_then(Value::as_str).unwrap_or("");
+                                                    // A cancelled turn may never receive the aggregate result.
+                                                    // Flow accounting takes the maximum per turn across snapshots.
+                                                    if inner_type == "message_start" {
+                                                        if let Some(usage) = inner.and_then(|e| e.pointer("/message/usage"))
+                                                            .filter(|u| u["input_tokens"].as_u64().is_some()) {
+                                                            emit_activity(
+                                                                &req.state, &req.thread_id, &req.turn_id, "info",
+                                                                "context-window.updated", "Claude usage updated",
+                                                                json!({ "usage": usage }),
+                                                            );
+                                                        }
+                                                    }
                                                     if inner_type == "content_block_start" || inner_type == "content_block_stop" {
                                                         // Each thinking block gets its own row; a block
                                                         // boundary settles the one still open.
@@ -5208,6 +5581,7 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
                                                                         "toolUseId": blk.get("id").and_then(Value::as_str),
                                                                     }),
                                                                 );
+                                                                native_subagents::handle_claude_tool_use(&req.state, &mut subagents, blk, None);
                                                             } else if btype == "text" && !emitted_streaming_delta {
                                                                 if let Some(txt) = blk.get("text").and_then(Value::as_str) {
                                                                     if !txt.is_empty() && !accumulated_text.ends_with(txt) {
@@ -5599,6 +5973,7 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
         }
         break;
     }
+    child_streams.flush(&req.state, &seal_segment_message, &emit_reasoning_activity);
 
     let reasoning_status = if interrupted || stream_error.is_some() {
         "failed"
@@ -5611,7 +5986,7 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
 
     req.state
         .turn_runtime
-        .finish_active_turn(&req.thread_id, &req.turn_id)
+        .finish_active_turn(&req.state, &req.thread_id, &req.turn_id)
         .await;
     req.state
         .active_turn_cancels
@@ -5734,7 +6109,15 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
                 .ok()
         })
         .unwrap_or(1);
-    let (checkpoint_ref, checkpoint_files) = if turn_state == "completed" {
+    // TS CheckpointReactor captures every settled turn, so a failed or interrupted
+    // turn still records what it changed; its status says how far it got
+    // (checkpointStatusFromRuntime: failed -> error, interrupted -> missing).
+    let checkpoint_status = match turn_state {
+        "error" => "error",
+        "interrupted" => "missing",
+        _ => "ready",
+    };
+    let (checkpoint_ref, checkpoint_files) = {
         if let Some(ref cwd_str) = req.cwd {
             let cwd_path = PathBuf::from(cwd_str);
             let tid_clone = req.thread_id.clone();
@@ -5754,8 +6137,6 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
         } else {
             (format!("turn-{checkpoint_count}"), Vec::new())
         }
-    } else {
-        (format!("turn-{checkpoint_count}"), Vec::new())
     };
     let checkpoint_files_json = Value::Array(checkpoint_files.clone()).to_string();
     let assistant_id_opt = has_assistant_msg.then_some(assistant_msg_id.as_str());
@@ -5771,27 +6152,15 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
                 &assistant_created_at,
                 Some(&assistant_created_at),
                 Some(&completed_at),
-                if turn_state == "completed" {
-                    Some(checkpoint_count)
-                } else {
-                    None
-                },
-                if turn_state == "completed" {
-                    Some(checkpoint_ref.as_str())
-                } else {
-                    None
-                },
-                if turn_state == "completed" {
-                    Some("ready")
-                } else {
-                    None
-                },
+                Some(checkpoint_count),
+                Some(checkpoint_ref.as_str()),
+                Some(checkpoint_status),
                 &checkpoint_files_json,
             );
         }
     }
 
-    if turn_state == "completed" {
+    {
         emit_domain_event(
             &req.state,
             "thread",
@@ -5803,7 +6172,7 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
                 "turnId": req.turn_id,
                 "checkpointTurnCount": checkpoint_count,
                 "checkpointRef": checkpoint_ref,
-                "status": "ready",
+                "status": checkpoint_status,
                 "files": checkpoint_files,
                 "assistantMessageId": assistant_id_opt,
                 "completedAt": completed_at,
@@ -6120,6 +6489,70 @@ mod claude_flag_tests {
 mod search_tests {
     use super::*;
     #[tokio::test]
+    async fn connector_access_ends_on_disconnect_or_turn_end() {
+        use crate::rpc::server_and_provider::mcp::forward;
+        use axum::{
+            extract::{Path, State},
+            http::{HeaderMap, Method, StatusCode},
+        };
+        let mut app = AppState::with_db(None, None);
+        let root =
+            std::env::temp_dir().join(format!("saint-connector-turn-{}", uuid::Uuid::new_v4()));
+        let config = Arc::make_mut(&mut app.config);
+        config.state_dir = root.clone();
+        config.client_scoped = false;
+        config.host = "127.0.0.1".into();
+        config.public_url = None;
+        config.port = 45987;
+        let state = Arc::new(app);
+        let path = root.join("secrets/mcp-connectors.bin");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            json!({"version":1,"connectors":[{
+                "connectorId":"one","name":"Example","serverName":"example_connector",
+                "url":"https://example.org/mcp","authKind":"none","status":"connected",
+                "createdAt":"2026-01-01T00:00:00Z","updatedAt":"2026-01-01T00:00:00Z"
+            }]})
+            .to_string(),
+        )
+        .unwrap();
+        let prepare = |writable| {
+            prepare_fast_tools_mcp_config("claudeAgent", &state, writable, root.to_str()).unwrap()
+        };
+        assert!(prepare(false).connectors.is_empty());
+        let turn = prepare(true);
+        let cfg: Value = serde_json::from_slice(
+            &std::fs::read(turn.temp_config_path.as_ref().unwrap()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            cfg["mcpServers"]["example_connector"]["url"],
+            "http://127.0.0.1:45987/api/mcp/connectors/one"
+        );
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "authorization",
+            format!("Bearer {}", turn.token).parse().unwrap(),
+        );
+        let call = || {
+            forward(
+                State(state.clone()),
+                Path("one".into()),
+                Method::POST,
+                headers.clone(),
+                Default::default(),
+            )
+        };
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(call().await.unwrap_err(), StatusCode::NOT_FOUND);
+        drop(turn);
+        assert_eq!(call().await.unwrap_err(), StatusCode::UNAUTHORIZED);
+        std::fs::remove_dir(root.join("secrets")).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
+
+    #[tokio::test]
     async fn fast_tools_mcp_turn_grants_expire() {
         let mut app = AppState::with_db(None, None);
         Arc::make_mut(&mut app.config).port = 45987;
@@ -6161,7 +6594,7 @@ mod search_tests {
         let (tx, rx) = oneshot::channel();
         state
             .turn_runtime
-            .register_active_turn("t", "turn", tx, None)
+            .register_active_turn(&state, "t", "turn", tx, None)
             .await;
         let request = json!({"threadIds": ["t", "missing", "t"], "continuationPrompt": "continue"});
         std::fs::write(&dir, "blocked").unwrap();
@@ -6349,6 +6782,138 @@ mod ts_parity_tests {
         .expect("seed thread");
     }
 
+    #[tokio::test]
+    async fn pending_requests_belong_to_their_turn() {
+        let state = std::sync::Arc::new(AppState::with_db(None, None));
+        let rt = &state.turn_runtime;
+        let id = "pending";
+        seed_thread(&state, id);
+        let flags = || {
+            let db = state.db.as_ref().unwrap().lock().unwrap();
+            let row = db.get_thread_shell_json(id).unwrap().unwrap();
+            (
+                row["hasPendingApprovals"] == true,
+                row["hasPendingUserInput"] == true,
+            )
+        };
+        rt.register_active_turn(&state, id, "old", oneshot::channel().0, None)
+            .await;
+        let old = rt
+            .register_pending_approval(&state, id, "old", "a")
+            .await
+            .unwrap();
+        assert_eq!(flags(), (true, false));
+        rt.register_active_turn(&state, id, "new", oneshot::channel().0, None)
+            .await;
+        assert_eq!(old.await.unwrap(), "cancel");
+        assert_eq!(flags(), (false, false));
+        let (approval, input) = tokio::join!(
+            rt.register_pending_approval(&state, id, "new", "b"),
+            rt.register_pending_user_input(&state, id, "new", "c")
+        );
+        rt.finish_active_turn(&state, id, "old").await;
+        assert!(!rt.cancel_matching_turn(&state, id, Some("old")).await);
+        assert!(rt
+            .register_pending_approval(&state, id, "old", "d")
+            .await
+            .is_none());
+        assert_eq!(flags(), (true, true));
+        let snapshot = || {
+            state
+                .db
+                .as_ref()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .get_thread_json(id)
+                .unwrap()
+                .unwrap()["pendingInteractions"]
+                .clone()
+        };
+        assert_eq!(snapshot().as_array().unwrap().len(), 2);
+        let mut command = json!({"type":"thread.approval.respond","threadId":id,"requestId":"b","commandId":"cmd"});
+        assert!(super::dispatch_command(state.clone(), command.clone())
+            .await
+            .is_err());
+        assert_eq!(flags(), (true, true));
+        command["decision"] = json!("decline");
+        assert!(super::dispatch_command(state.clone(), command)
+            .await
+            .is_ok());
+        assert_eq!(snapshot()[0]["status"], "responding");
+        assert_eq!(snapshot()[0]["responseCommandId"], "cmd");
+        assert_eq!(approval.unwrap().await.unwrap(), "decline");
+        assert_eq!(flags(), (false, true));
+        assert!(rt.cancel_matching_turn(&state, id, Some("new")).await);
+        assert!(input.unwrap().await.is_err());
+        assert_eq!(flags(), (false, false));
+        assert_eq!(snapshot()[0]["status"], "uncertain");
+        rt.register_active_turn(&state, id, "next", oneshot::channel().0, None)
+            .await;
+        let input = rt
+            .register_pending_user_input(&state, id, "next", "e")
+            .await
+            .unwrap();
+        let command = json!({"type":"thread.user-input.respond","threadId":id,"requestId":"e","answers":{"q":"yes","multi":["a","b"]}});
+        assert!(super::dispatch_command(state.clone(), command)
+            .await
+            .is_ok());
+        assert_eq!(
+            input.await.unwrap(),
+            json!({"q":{"answers":["yes"]},"multi":{"answers":["a","b"]}})
+        );
+        let db = state.db.as_ref().unwrap().lock().unwrap();
+        assert!(db
+            .record_interaction(id, "next", "userInput", "e", "confirmed", None, None)
+            .unwrap());
+        db.record_interaction(id, "next", "approval", "f", "pending", None, None)
+            .unwrap();
+        db.close_interactions(None).unwrap();
+        drop(db);
+        assert_eq!(snapshot().as_array().unwrap().len(), 1);
+        assert_eq!(flags(), (false, false));
+    }
+
+    #[test]
+    fn empty_shell_detects_missing_project_projection() {
+        let state = AppState::with_db(None, None);
+        let repair =
+            || super::build_snapshot(&state, true).unwrap()["requiresEmptyProjectShellRepair"].clone();
+        assert_eq!(repair(), false);
+        emit_domain_event(
+            &state,
+            "project",
+            "lost",
+            "project.created",
+            None,
+            json!({}),
+        );
+        assert_eq!(repair(), true);
+        emit_domain_event(
+            &state,
+            "project",
+            "lost",
+            "project.deleted",
+            None,
+            json!({}),
+        );
+        assert_eq!(repair(), false);
+    }
+
+    #[test]
+    fn storage_failures_are_not_empty_snapshots_or_successful_replays() {
+        let state = AppState::with_db(None, None);
+        assert!(super::build_thread_detail_snapshot(&state, "absent").unwrap().is_null());
+        state.db.as_ref().unwrap().lock().unwrap().connection()
+            .execute_batch("DROP TABLE orchestration_events; DROP TABLE projection_threads;")
+            .unwrap();
+        assert!(super::build_snapshot(&state, true).is_err());
+        assert!(super::build_snapshot(&state, false).is_err());
+        assert!(super::build_thread_detail_snapshot(&state, "absent").is_err());
+        assert!(super::replay_events(&state, 0, None).is_err());
+        assert!(super::replay_events(&state, 0, Some("absent")).is_err());
+    }
+
     #[test]
     fn thread_detail_snapshot_reports_latest_history_revision() {
         let state = AppState::with_db(None, None);
@@ -6525,7 +7090,7 @@ mod ts_parity_tests {
     }
 
     #[tokio::test]
-    async fn project_create_refuses_additional_folders_instead_of_dropping_them() {
+    async fn project_create_preserves_disjoint_folders_and_rejects_nested_ones() {
         let state = Arc::new(AppState::with_db(None, None));
         let root = std::env::temp_dir().join(format!("saint-multi-{}", Uuid::new_v4()));
         let extra = root.join("extra");
@@ -6537,14 +7102,14 @@ mod ts_parity_tests {
                 "commandId": "cmd-multi-1",
                 "projectId": "p-multi",
                 "title": "Multi",
-                "workspaceRoot": root.join("main").to_string_lossy(),
+                "workspaceRoot": root.to_string_lossy(),
                 "createWorkspaceRootIfMissing": true,
                 "additionalFolders": [extra.to_string_lossy()],
                 "createdAt": now_iso(),
             }),
         )
         .await
-        .expect_err("multi-folder project must be refused");
+        .expect_err("nested folders must be refused");
         assert!(
             err.message.contains("additional folders"),
             "{}",
@@ -6561,6 +7126,28 @@ mod ts_parity_tests {
                 .unwrap()
                 .is_none(),
             "a refused command must not create a project"
+        );
+
+        let created = dispatch_command(state.clone(), json!({
+            "type":"project.create","commandId":"cmd-multi-valid","projectId":"p-multi",
+            "title":"Multi","workspaceRoot":root.join("main"),"createWorkspaceRootIfMissing":true,
+            "additionalFolders":[extra],"createdAt":now_iso(),
+        })).await.unwrap();
+        let project = state
+            .db
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .get_project_json("p-multi")
+            .unwrap()
+            .unwrap();
+        assert_eq!(project["additionalFolders"], json!([extra]));
+        let events =
+            replay_events(&state, created["sequence"].as_i64().unwrap() - 1, None).unwrap();
+        assert_eq!(
+            events[0]["payload"]["additionalFolders"],
+            project["additionalFolders"]
         );
 
         let ok = dispatch_command(

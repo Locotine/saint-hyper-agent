@@ -40,6 +40,12 @@ pub struct RpcError {
 }
 
 impl RpcError {
+    pub fn exception(name: &str, message: impl Into<String>) -> Self {
+        let message = message.into();
+        let cause = json!({ "name": name, "message": message });
+        Self::new(message).with_extra_field("cause", cause)
+    }
+
     pub fn new(message: impl Into<String>) -> Self {
         Self {
             tag: None,
@@ -431,6 +437,8 @@ async fn serve_ws_loop(
     };
 
     let (mut ws_tx, mut ws_rx) = socket.split();
+    // Keep debugger ownership connection-local, including for two owner sockets.
+    let mut debug_state = None;
     let (out_tx, mut out_rx) = mpsc::channel::<String>(512);
 
     let writer_task = tokio::spawn(async move {
@@ -593,11 +601,15 @@ async fn serve_ws_loop(
                                 && matches!(
                                     method.as_str(),
                                     "computer.getState"
+                                        | "computer.getAuditHistory"
+                                        | "computer.getThreadState"
                                         | "computer.getScreenSize"
                                         | "computer.listWindows"
                                         | "device.list" | "device.describeUi"
                                         | "server.listExternalMcpIntegrations" | "server.createExternalMcpIntegration"
                                         | "server.refreshExternalMcpPairing" | "server.revokeExternalMcpIntegration"
+                                        | "server.listMcpConnectors" | "server.getMcpConnectorSetup"
+                                        | "server.connectMcpConnector" | "server.disconnectMcpConnector"
                                 )
                             {
                                 let error = RpcError::with_code(
@@ -609,7 +621,15 @@ async fn serve_ws_loop(
                             }
 
                             // Register task handle BEFORE letting it remove itself to avoid active_tasks leak.
-                            let state_c = state.clone();
+                            let state_c = if method.starts_with("editor.debug.") {
+                                debug_state.get_or_insert_with(|| {
+                                    let mut local = (*state).clone();
+                                    local.editor_debug = crate::rpc::editor_debug::EditorDebugRuntime::new();
+                                    Arc::new(local)
+                                }).clone()
+                            } else {
+                                state.clone()
+                            };
                             let out_tx_c = out_tx.clone();
                             let req_id_c = req_id.clone();
                             let scope_c = client_scope.clone();
@@ -681,19 +701,37 @@ pub fn encode_exit_ok(request_id: &str, value: Value) -> String {
     .to_string()
 }
 
+#[test]
+fn ws_error_only_includes_supplied_retry_metadata_for_plain_errors() {
+    let error = |err: RpcError| {
+        let frame: Value = serde_json::from_str(&encode_exit_err("one", &err)).unwrap();
+        frame["exit"]["cause"][0]["error"].clone()
+    };
+    assert_eq!(
+        error(RpcError::new("Invalid URL")),
+        json!({"_tag":"WsRpcError","message":"Invalid URL"})
+    );
+    let retry = error(RpcError::new("Busy").with_retry_after(500));
+    assert_eq!(retry["retryable"], true);
+    assert_eq!(retry["retryAfterMs"], 500);
+}
+
 pub fn encode_exit_err(request_id: &str, err: &RpcError) -> String {
     let mut error_obj = serde_json::Map::new();
     let tag = err.tag.as_deref().unwrap_or("WsRpcError");
     error_obj.insert("_tag".into(), json!(tag));
     error_obj.insert("message".into(), json!(err.message));
-    error_obj.insert(
-        "cause".into(),
-        json!({ "name": "Error", "message": err.message }),
-    );
+    // Plain WsRpcError has no nested exception or retry hint.
+    if tag != "WsRpcError" || err.code.is_some() || err.retryable {
+        error_obj.insert(
+            "cause".into(),
+            json!({ "name": "Error", "message": err.message }),
+        );
+        error_obj.insert("retryable".into(), json!(err.retryable));
+    }
     if let Some(code) = &err.code {
         error_obj.insert("code".into(), json!(code));
     }
-    error_obj.insert("retryable".into(), json!(err.retryable));
     if let Some(retry_after_ms) = err.retry_after_ms {
         error_obj.insert("retryAfterMs".into(), json!(retry_after_ms));
     }

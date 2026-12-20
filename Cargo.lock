@@ -1355,6 +1355,7 @@ dependencies = [
  "hyper-util",
  "js-sys",
  "log",
+ "mime_guess",
  "percent-encoding",
  "pin-project-lite",
  "quinn",
@@ -1524,13 +1525,16 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "chrono",
+ "form_urlencoded",
  "futures-util",
  "hex",
  "jiff",
+ "libc",
  "mime_guess",
  "rand 0.8.8",
  "regex",
  "reqwest",
+ "rusqlite",
  "saint-contracts",
  "saint-core",
  "saint-fast-tools",
@@ -1550,6 +1554,7 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "walkdir",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

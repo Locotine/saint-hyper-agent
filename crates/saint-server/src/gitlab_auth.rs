@@ -622,7 +622,6 @@ impl GitLabAuthRuntime {
             state.expired = false;
             state.expires_at = None;
             state.status_text = None;
-            state.last_error = None;
             prev
         };
 
@@ -1762,6 +1761,9 @@ mod tests {
         assert_eq!(cancelled["pendingFlow"], Value::Null);
         let ev2 = rx.try_recv().expect("cancel_login emitted event");
         assert_eq!(ev2["status"]["pendingFlow"], Value::Null);
+        let logged_out = runtime.logout(Some("client-a"), Some(&tx)).await;
+        assert_eq!(logged_out["lastError"], started["lastError"]);
+        assert_eq!(rx.try_recv().unwrap()["status"], logged_out);
     }
 
     #[cfg(unix)]

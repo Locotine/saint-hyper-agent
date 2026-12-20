@@ -698,7 +698,7 @@ pub async fn create_library_directory(
         std::fs::write(target.join(".gitkeep"), "")
             .map_err(|e| RpcError::new(format!("Could not create .gitkeep: {e}")))?;
     }
-    commit_library_change(root, &format!("Create folder {normalized}")).await
+    commit_library_change(root, &format!("Create {normalized}")).await
 }
 
 pub async fn rename_library_entry(

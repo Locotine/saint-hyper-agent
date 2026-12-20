@@ -51,6 +51,9 @@ fn publish_event(state: &AppState, event: Value) {
     let _ = state.events.project_agent.send(event);
 }
 
+/// Activity rows an overview carries (TypeScript `buildOverview` lists 8).
+const OVERVIEW_RECENT_OUTCOMES: usize = 8;
+
 fn build_overview(state: &AppState, project_id: &str) -> Result<Value, RpcError> {
     let db = state
         .db
@@ -75,7 +78,7 @@ fn build_overview(state: &AppState, project_id: &str) -> Result<Value, RpcError>
         .list_project_agent_blockers(project_id)
         .map_err(|e| RpcError::new(e.to_string()))?;
     let (recent_outcomes, _) = guard
-        .list_project_agent_activity(project_id, None, 10)
+        .list_project_agent_activity(project_id, None, OVERVIEW_RECENT_OUTCOMES)
         .map_err(|e| RpcError::new(e.to_string()))?;
     let workers = guard
         .list_project_agent_managed_workers(project_id)
@@ -261,11 +264,11 @@ pub async fn handle(state: &AppState, method: &str, params: Value) -> Result<Val
         "projectAgent.delete" => handle_delete(state, params).await,
         "projectAgent.linkProject" => handle_link_project(state, params, true),
         "projectAgent.unlinkProject" => handle_link_project(state, params, false),
-        "projectAgent.pause" => handle_pause(state, params, true),
-        "projectAgent.resume" => handle_pause(state, params, false),
-        "projectAgent.archive" => handle_archive(state, params, true),
-        "projectAgent.unarchive" => handle_archive(state, params, false),
-        "projectAgent.restartCoordinator" => handle_restart_coordinator(state, params),
+        "projectAgent.pause" => handle_lifecycle(state, params, HubLifecycle::Pause).await,
+        "projectAgent.resume" => handle_lifecycle(state, params, HubLifecycle::Resume).await,
+        "projectAgent.archive" => handle_lifecycle(state, params, HubLifecycle::Archive).await,
+        "projectAgent.unarchive" => handle_lifecycle(state, params, HubLifecycle::Unarchive).await,
+        "projectAgent.restartCoordinator" => handle_restart_coordinator(state, params).await,
 
         // Goals
         "projectAgent.startGoal" => handle_start_goal(state, params),
@@ -1155,6 +1158,116 @@ fn ensure_project_bot_playbook(
     Ok(())
 }
 
+/// Instruction files Saint writes into a hub's workspace folder (TypeScript
+/// `groupWorkspaceScaffold.ts`).
+pub(crate) const GROUP_WORKSPACE_INSTRUCTIONS: &str = "# Hub workspace
+
+This folder is the coordinator's scratch space for this Saint Hub.
+
+The hub's instructions live in Saint Hub settings (Memory → Instructions).
+Do not treat this folder as the source of those instructions.
+
+Keep working files here. Do not create Studio-style Inbox/Context/Logs/Skills/Outbox
+directories — those belong to Studio, not Hubs.
+";
+
+const GROUP_WORKSPACE_INSTRUCTION_FILES: [&str; 2] = ["AGENTS.md", "CLAUDE.md"];
+
+/// Writes the hub instruction files that are missing; an existing file is never replaced.
+pub(crate) fn ensure_group_workspace_instructions(workspace_root: &std::path::Path) {
+    for name in GROUP_WORKSPACE_INSTRUCTION_FILES {
+        let path = workspace_root.join(name);
+        if let Ok(mut file) = std::fs::File::create_new(path) {
+            use std::io::Write;
+            let _ = file.write_all(GROUP_WORKSPACE_INSTRUCTIONS.as_bytes());
+        }
+    }
+}
+
+/// Removes a deleted hub's workspace folder only when everything left inside is what Saint
+/// generated (the instruction files, unedited) or `.DS_Store`. Only a direct child of the
+/// Groups root is ever removed, symlinks are never followed, and errors leave the folder.
+/// Returns the folder when it was kept because it holds other files.
+fn cleanup_group_workspace_root(
+    workspace_root: &std::path::Path,
+    groups_root: &std::path::Path,
+) -> Option<PathBuf> {
+    let parent = workspace_root.parent()?;
+    let same = |a: &std::path::Path, b: &std::path::Path| {
+        let canon = |p: &std::path::Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.into());
+        canon(a) == canon(b)
+    };
+    if !same(parent, groups_root) {
+        return None;
+    }
+    let meta = std::fs::symlink_metadata(workspace_root).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return None;
+    }
+    for entry in std::fs::read_dir(workspace_root).ok()? {
+        let entry = entry.ok()?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name == ".DS_Store" {
+            continue;
+        }
+        let generated = GROUP_WORKSPACE_INSTRUCTION_FILES.contains(&name.as_str())
+            && entry.file_type().is_ok_and(|t| t.is_file())
+            && std::fs::read_to_string(entry.path())
+                .is_ok_and(|text| text == GROUP_WORKSPACE_INSTRUCTIONS);
+        if !generated {
+            return Some(workspace_root.to_path_buf());
+        }
+    }
+    let _ = std::fs::remove_dir_all(workspace_root);
+    None
+}
+
+/// Where a deleted hub's managed library goes: `SAINT_TRASH_DIR`, else the user's trash on
+/// macOS and Linux. Windows has no plain trash folder, so the library stays on disk there and
+/// its path goes back to the client.
+fn library_trash_dir(home: &std::path::Path) -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("SAINT_TRASH_DIR").filter(|d| !d.is_empty()) {
+        return Some(PathBuf::from(dir));
+    }
+    if cfg!(target_os = "macos") {
+        Some(home.join(".Trash"))
+    } else if cfg!(windows) {
+        None
+    } else {
+        Some(
+            home.join(".local")
+                .join("share")
+                .join("Trash")
+                .join("files"),
+        )
+    }
+}
+
+/// Moves the library into the trash under a unique name. Never deletes it.
+fn move_library_to_trash(root: &std::path::Path, home: &std::path::Path) -> bool {
+    let Some(trash) = library_trash_dir(home) else {
+        return false;
+    };
+    if std::fs::create_dir_all(&trash).is_err() {
+        return false;
+    }
+    let name = root
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "library".to_string());
+    let suffix: String = Uuid::new_v4()
+        .simple()
+        .to_string()
+        .chars()
+        .take(8)
+        .collect();
+    std::fs::rename(root, trash.join(format!("{name}-{suffix}"))).is_ok()
+}
+
+/// TypeScript `deleteGroup`: the hub's own threads and project go through orchestration
+/// (stopping at the first refusal while the hub is still intact), then its automations,
+/// coordinator rows and context mirror. A managed library moves to the trash, a custom one
+/// is never touched, and the workspace folder goes only when Saint wrote all of it.
 async fn handle_delete(state: &AppState, params: Value) -> Result<Value, RpcError> {
     let request_id = req_str(&params, "requestId")?;
     let project_id = req_str(&params, "projectId")?;
@@ -1174,57 +1287,206 @@ async fn handle_delete(state: &AppState, params: Value) -> Result<Value, RpcErro
         .get("requireEmpty")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let is_group = project["kind"].as_str() == Some("group");
 
     let root_lock = state.library_locks.project_root_lock(project_id).await;
     let _root_guard = root_lock.lock().await;
 
-    let (library_left, workspace_left) = {
-        let db = state
-            .db
-            .as_ref()
-            .ok_or_else(|| RpcError::new("Database unavailable"))?;
-        let guard = db
-            .lock()
-            .map_err(|_| RpcError::new("Database lock poisoned"))?;
-        let cfg = guard
+    let (custom_lib, lib_root, thread_ids) = with_db(state, |db| {
+        let cfg = db
             .get_project_agent_config_row(project_id)
             .map_err(|e| RpcError::new(e.to_string()))?;
+        let coordinator = cfg.as_ref().map(|c| c.coordinator_thread_id.clone());
+        let threads = db
+            .list_project_agent_group_threads(project_id, coordinator.as_deref())
+            .map_err(|e| RpcError::new(e.to_string()))?;
+        let custom_lib = cfg.as_ref().and_then(|c| c.library_path.clone());
+        let lib_root =
+            lib::resolve_library_root(&state.config.state_dir, project_id, custom_lib.as_deref())?;
+        if custom_lib.is_none() {
+            lib::assert_library_root_location(
+                &lib_root,
+                &state.config.state_dir,
+                &state.config.groups_workspace_root,
+                &state.config.studio_workspace_root,
+                false,
+                project_id,
+            )?;
+        }
         if require_empty {
-            let (tasks, _) = guard
+            // The dialog's "still empty" probe is only a hint: check again under the lock.
+            let index_pristine = db
+                .list_project_agent_thread_index(project_id)
+                .map_err(|e| RpcError::new(e.to_string()))?
+                .iter()
+                .all(|e| e["threadId"].as_str() == coordinator.as_deref());
+            let (tasks, _) = db
                 .list_project_agent_tasks(project_id, None, None, 1, true)
                 .map_err(|e| RpcError::new(e.to_string()))?;
-            if !tasks.is_empty() {
+            let seeds = seed_documents();
+            let documents_pristine = db
+                .list_project_agent_documents(project_id, None)
+                .map_err(|e| RpcError::new(e.to_string()))?
+                .iter()
+                .all(|head| {
+                    seeds.iter().any(|(path, content)| {
+                        head["logicalPath"].as_str() == Some(path)
+                            && head["contentHash"].as_str()
+                                == Some(content_sha256(content).as_str())
+                    })
+                });
+            if !index_pristine
+                || !tasks.is_empty()
+                || !threads.is_empty()
+                || !documents_pristine
+                || !library_is_empty(&lib_root)?
+            {
                 return Err(RpcError::with_code(
-                    "Hub is not empty and cannot be discarded.",
+                    "This hub is no longer empty — finish setup or delete it from the hub's settings.",
                     "CONFLICT",
                 ));
             }
         }
-        let custom_lib = cfg.as_ref().and_then(|c| c.library_path.clone());
-        let lib_root =
-            lib::resolve_library_root(&state.config.state_dir, project_id, custom_lib.as_deref())?;
-        let library_left = if custom_lib.is_some() && lib_root.exists() {
-            Some(lib_root.to_string_lossy().into_owned())
-        } else {
-            let _ = std::fs::remove_dir_all(&lib_root);
-            None
-        };
-        guard
-            .purge_project_agent_rows(project_id)
+        // Only threads living in the hub project are deleted; linked-repo workers are
+        // detached and keep running.
+        let thread_ids: Vec<String> = coordinator
+            .into_iter()
+            .chain(
+                threads
+                    .into_iter()
+                    .filter(|t| t.project_id == project_id)
+                    .map(|t| t.thread_id),
+            )
+            .collect();
+        Ok((custom_lib, lib_root, thread_ids))
+    })?;
+
+    let shared = std::sync::Arc::new(state.clone());
+    for thread_id in thread_ids {
+        crate::rpc::orchestration::dispatch_command(
+            shared.clone(),
+            json!({
+                "type": "thread.delete",
+                "commandId": Uuid::new_v4().to_string(),
+                "threadId": thread_id,
+                "createdAt": now_iso(),
+            }),
+        )
+        .await
+        .map_err(|e| {
+            RpcError::with_code(
+                format!("Failed to delete hub threads: {}", e.message),
+                "CONFLICT",
+            )
+        })?;
+    }
+    if is_group {
+        crate::rpc::orchestration::dispatch_command(
+            shared.clone(),
+            json!({
+                "type": "project.delete",
+                "commandId": Uuid::new_v4().to_string(),
+                "projectId": project_id,
+                "createdAt": now_iso(),
+            }),
+        )
+        .await
+        .map_err(|e| RpcError::new(format!("Failed to delete the hub project: {}", e.message)))?;
+    }
+
+    with_db(state, |db| {
+        let automations = db
+            .list_automations_full(Some(project_id), true)
             .map_err(|e| RpcError::new(e.to_string()))?;
-        if project["kind"].as_str() == Some("group") {
-            let _ = guard.soft_delete_project(project_id);
+        for definition in automations {
+            let Some(id) = definition["id"].as_str() else {
+                continue;
+            };
+            if db.delete_automation(id).is_ok() {
+                let _ = state.events.automations.send(json!({
+                    "type": "definition-deleted",
+                    "automationId": id,
+                }));
+            }
         }
-        (library_left, Option::<String>::None)
+        db.purge_project_agent_rows(project_id)
+            .map_err(|e| RpcError::new(format!("Failed to delete hub coordinator data: {e}")))
+    })?;
+
+    let library_left = if custom_lib.is_some() {
+        // A user-chosen library folder is never moved or deleted.
+        lib_root.exists().then_some(lib_root.clone())
+    } else if lib_root.exists() && !move_library_to_trash(&lib_root, &state.config.home_dir) {
+        Some(lib_root.clone())
+    } else {
+        None
+    };
+    // The context mirror is app-owned state. A managed library that could not be trashed
+    // lives inside it and stays.
+    let context_root = state
+        .config
+        .state_dir
+        .join("project-context")
+        .join(project_id);
+    if library_left
+        .as_deref()
+        .is_some_and(|left| left.starts_with(&context_root))
+    {
+        if let Ok(entries) = std::fs::read_dir(&context_root) {
+            for entry in entries.flatten() {
+                if library_left.as_deref() != Some(entry.path().as_path()) {
+                    let path = entry.path();
+                    let _ = if path.is_dir() {
+                        std::fs::remove_dir_all(path)
+                    } else {
+                        std::fs::remove_file(path)
+                    };
+                }
+            }
+        }
+    } else {
+        let _ = std::fs::remove_dir_all(&context_root);
+    }
+    let workspace_left = if is_group {
+        project["workspaceRoot"].as_str().and_then(|root| {
+            cleanup_group_workspace_root(
+                std::path::Path::new(root),
+                &state.config.groups_workspace_root,
+            )
+        })
+    } else {
+        None
     };
 
     let result = json!({
         "deletedProjectId": project_id,
-        "libraryLeftOnDiskPath": library_left,
-        "workspaceLeftOnDiskPath": workspace_left,
+        "libraryLeftOnDiskPath": library_left.map(|p| p.to_string_lossy().into_owned()),
+        "workspaceLeftOnDiskPath": workspace_left.map(|p| p.to_string_lossy().into_owned()),
     });
     save_receipt(state, request_id, project_id, "delete", &result);
     Ok(result)
+}
+
+/// Hex SHA-256 of a document, as document heads store it.
+fn content_sha256(content: &str) -> String {
+    use sha2::Digest as _;
+    hex::encode(sha2::Sha256::digest(content.as_bytes()))
+}
+
+/// Whether the library holds anything a user made. A missing root is empty, and so is one
+/// whose only entry is the seeded `Artifacts/` scaffold with nothing listed inside.
+fn library_is_empty(root: &std::path::Path) -> Result<bool, RpcError> {
+    if !root.is_dir() {
+        return Ok(true);
+    }
+    let top = lib::list_library_entries(root, None)?;
+    Ok(match top.as_slice() {
+        [] => true,
+        [only] if only["name"] == "Artifacts" && only["kind"] == "directory" => {
+            lib::list_library_entries(root, Some("Artifacts"))?.is_empty()
+        }
+        _ => false,
+    })
 }
 
 fn handle_link_project(state: &AppState, params: Value, link: bool) -> Result<Value, RpcError> {
@@ -1293,134 +1555,256 @@ fn handle_link_project(state: &AppState, params: Value, link: bool) -> Result<Va
     Ok(overview)
 }
 
-fn handle_pause(state: &AppState, params: Value, pause: bool) -> Result<Value, RpcError> {
-    let request_id = req_str(&params, "requestId")?;
-    let project_id = req_str(&params, "projectId")?;
-    if let Some(prev) = replay_receipt(state, request_id)? {
-        return Ok(prev);
-    }
-    {
-        let db = state
-            .db
-            .as_ref()
-            .ok_or_else(|| RpcError::new("Database unavailable"))?;
-        let guard = db
-            .lock()
-            .map_err(|_| RpcError::new("Database lock poisoned"))?;
-        let cfg = guard
-            .set_project_agent_paused(project_id, pause)
-            .map_err(|e| RpcError::new(e.to_string()))?
-            .ok_or_else(|| {
-                RpcError::with_code("Project coordinator is not configured.", "NOT_FOUND")
-            })?;
-        publish_event(
-            state,
-            json!({ "type": "config-upserted", "config": cfg.to_contract_json() }),
-        );
-    }
-    let overview = build_overview(state, project_id)?;
-    save_receipt(
-        state,
-        request_id,
-        project_id,
-        if pause { "pause" } else { "resume" },
-        &overview,
-    );
-    // Resuming re-drives the events recorded while paused (TypeScript `resumeGroup`).
-    if !pause {
-        wake::spawn_process_pending_wakes(state, project_id);
-    }
-    Ok(overview)
+/// A hub lifecycle action (TypeScript `pauseGroup`, `resumeGroup`, `archiveGroup`,
+/// `unarchiveGroup`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HubLifecycle {
+    Pause,
+    Resume,
+    Archive,
+    Unarchive,
 }
 
-fn handle_archive(state: &AppState, params: Value, archive: bool) -> Result<Value, RpcError> {
-    let request_id = req_str(&params, "requestId")?;
-    let project_id = req_str(&params, "projectId")?;
-    if let Some(prev) = replay_receipt(state, request_id)? {
-        return Ok(prev);
+impl HubLifecycle {
+    fn receipt(self) -> &'static str {
+        match self {
+            Self::Pause => "pause",
+            Self::Resume => "resume",
+            Self::Archive => "archive",
+            Self::Unarchive => "unarchive",
+        }
     }
-    {
-        let db = state
-            .db
-            .as_ref()
-            .ok_or_else(|| RpcError::new("Database unavailable"))?;
-        let guard = db
-            .lock()
-            .map_err(|_| RpcError::new("Database lock poisoned"))?;
-        let cfg = guard
-            .set_project_agent_archived(project_id, archive)
-            .map_err(|e| RpcError::new(e.to_string()))?
-            .ok_or_else(|| {
-                RpcError::with_code("Project coordinator is not configured.", "NOT_FOUND")
-            })?;
-        publish_event(
-            state,
-            json!({ "type": "config-upserted", "config": cfg.to_contract_json() }),
-        );
+
+    fn summary(self) -> &'static str {
+        match self {
+            Self::Pause => "Paused hub.",
+            Self::Resume => "Resumed hub.",
+            Self::Archive => "Archived hub.",
+            Self::Unarchive => "Unarchived hub.",
+        }
     }
-    let overview = build_overview(state, project_id)?;
-    save_receipt(
-        state,
-        request_id,
-        project_id,
-        if archive { "archive" } else { "unarchive" },
-        &overview,
-    );
-    // Unarchiving re-drives the events recorded meanwhile (TypeScript `unarchiveGroup`).
-    if !archive
-        && overview
-            .pointer("/config/pausedAt")
-            .map_or(true, Value::is_null)
-    {
-        wake::spawn_process_pending_wakes(state, project_id);
-    }
-    Ok(overview)
 }
 
-fn handle_restart_coordinator(state: &AppState, params: Value) -> Result<Value, RpcError> {
+/// Pause and archive turn the hub's automations off and record exactly which were on, so
+/// resume and unarchive restore only those; a hub still paused keeps them off when it is
+/// unarchived. Pause interrupts live turns, archive and unarchive move the hub's own threads
+/// (linked-repo workers stay untouched). Repeating an action changes nothing.
+async fn handle_lifecycle(
+    state: &AppState,
+    params: Value,
+    action: HubLifecycle,
+) -> Result<Value, RpcError> {
     let request_id = req_str(&params, "requestId")?;
     let project_id = req_str(&params, "projectId")?;
     if let Some(prev) = replay_receipt(state, request_id)? {
         return Ok(prev);
     }
-    {
-        let db = state
-            .db
-            .as_ref()
-            .ok_or_else(|| RpcError::new("Database unavailable"))?;
-        let guard = db
-            .lock()
-            .map_err(|_| RpcError::new("Database lock poisoned"))?;
-        let existing = guard
+    let commands = with_db(state, |db| {
+        let cfg = db
             .get_project_agent_config_row(project_id)
             .map_err(|e| RpcError::new(e.to_string()))?
             .ok_or_else(|| {
                 RpcError::with_code("Project coordinator is not configured.", "NOT_FOUND")
             })?;
-        let new_thread_id = Uuid::new_v4().to_string();
+        let paused = cfg.paused_at.is_some();
+        let archived = cfg.archived_at.is_some();
+        let applies = match action {
+            HubLifecycle::Pause => !paused,
+            HubLifecycle::Resume => paused,
+            HubLifecycle::Archive => !archived,
+            HubLifecycle::Unarchive => archived,
+        };
+        if !applies {
+            return Ok(None);
+        }
         let now = now_iso();
-        let _ = guard.upsert_thread(
-            &new_thread_id,
-            project_id,
-            &existing.coordinator_name,
-            &existing.coordinator_model_selection.to_string(),
-            "full-access",
-            "default",
-            None,
-            None,
-            "local",
-            &now,
-            &now,
-        );
-        let cfg = guard
-            .replace_project_agent_coordinator_thread(project_id, &new_thread_id)
+        let mut ids = cfg.paused_automation_ids.clone().unwrap_or_default();
+        let restore = |ids: &mut Vec<String>| {
+            for id in ids.drain(..) {
+                let _ = crate::rpc::features::set_automation_enabled(state, db, &id, true);
+            }
+        };
+        let (paused_at, archived_at) = match action {
+            HubLifecycle::Pause | HubLifecycle::Archive => {
+                let enabled = db
+                    .list_enabled_project_automation_ids(project_id)
+                    .map_err(|e| RpcError::new(e.to_string()))?;
+                for id in enabled {
+                    let _ = crate::rpc::features::set_automation_enabled(state, db, &id, false);
+                    if !ids.contains(&id) {
+                        ids.push(id);
+                    }
+                }
+                if action == HubLifecycle::Pause {
+                    (Some(now.clone()), cfg.archived_at.clone())
+                } else {
+                    (cfg.paused_at.clone(), Some(now.clone()))
+                }
+            }
+            HubLifecycle::Resume => {
+                restore(&mut ids);
+                (None, cfg.archived_at.clone())
+            }
+            HubLifecycle::Unarchive => {
+                if !paused {
+                    restore(&mut ids);
+                }
+                (cfg.paused_at.clone(), None)
+            }
+        };
+        let saved = db
+            .save_project_agent_lifecycle(
+                project_id,
+                paused_at.as_deref(),
+                archived_at.as_deref(),
+                &ids,
+            )
             .map_err(|e| RpcError::new(e.to_string()))?
-            .ok_or_else(|| RpcError::new("Failed to restart coordinator."))?;
+            .ok_or_else(|| {
+                RpcError::with_code("Project coordinator is not configured.", "NOT_FOUND")
+            })?;
         publish_event(
             state,
-            json!({ "type": "config-upserted", "config": cfg.to_contract_json() }),
+            json!({ "type": "config-upserted", "config": saved.to_contract_json() }),
         );
+        let coordinator = cfg.coordinator_thread_id.as_str();
+        let threads = db
+            .list_project_agent_group_threads(project_id, Some(coordinator))
+            .map_err(|e| RpcError::new(e.to_string()))?;
+        let (command, mut targets) = match action {
+            HubLifecycle::Pause => {
+                let coordinator_live = db
+                    .thread_latest_turn_running(coordinator)
+                    .map_err(|e| RpcError::new(e.to_string()))?;
+                let mut targets: Vec<String> = Vec::new();
+                if coordinator_live {
+                    targets.push(coordinator.to_string());
+                }
+                ("thread.turn.interrupt", targets)
+            }
+            HubLifecycle::Resume => ("", Vec::new()),
+            HubLifecycle::Archive => ("thread.archive", vec![coordinator.to_string()]),
+            HubLifecycle::Unarchive => ("thread.unarchive", vec![coordinator.to_string()]),
+        };
+        targets.extend(
+            threads
+                .into_iter()
+                .filter(|t| match action {
+                    HubLifecycle::Pause => t.live,
+                    HubLifecycle::Resume => false,
+                    HubLifecycle::Archive => t.project_id == project_id && !t.archived,
+                    HubLifecycle::Unarchive => t.project_id == project_id && t.archived,
+                })
+                .map(|t| t.thread_id),
+        );
+        Ok(Some((command, targets)))
+    })?;
+    if let Some((command, targets)) = commands {
+        // A failed command must not undo the lifecycle change (TypeScript ignores them too).
+        let shared = std::sync::Arc::new(state.clone());
+        for thread_id in targets {
+            let _ = crate::rpc::orchestration::dispatch_command(
+                shared.clone(),
+                json!({
+                    "type": command,
+                    "commandId": Uuid::new_v4().to_string(),
+                    "threadId": thread_id,
+                    "createdAt": now_iso(),
+                }),
+            )
+            .await;
+        }
+        with_db(state, |db| {
+            let activity = db
+                .append_project_agent_activity(
+                    project_id,
+                    "config-updated",
+                    "user",
+                    None,
+                    None,
+                    None,
+                    None,
+                    action.summary(),
+                )
+                .map_err(|e| RpcError::new(e.to_string()))?;
+            publish_event(
+                state,
+                json!({ "type": "activity-appended", "activity": activity }),
+            );
+            Ok(())
+        })?;
     }
+    let overview = build_overview(state, project_id)?;
+    save_receipt(state, request_id, project_id, action.receipt(), &overview);
+    // Events recorded while the hub was paused are still queued; a fresh wake pass re-drives
+    // them now that the gate is open (TypeScript `processPendingWakes`). A hub unarchived
+    // while still paused stays quiet.
+    let unpaused = overview
+        .pointer("/config/pausedAt")
+        .map_or(true, Value::is_null);
+    if action == HubLifecycle::Resume || (action == HubLifecycle::Unarchive && unpaused) {
+        wake::spawn_process_pending_wakes(state, project_id);
+    }
+    Ok(overview)
+}
+
+/// TypeScript `restartCoordinator`: stops the coordinator's provider session and runs its
+/// heartbeat now, on the same thread, so the conversation carries on. A paused or archived
+/// hub must be reopened first.
+async fn handle_restart_coordinator(state: &AppState, params: Value) -> Result<Value, RpcError> {
+    let request_id = req_str(&params, "requestId")?;
+    let project_id = req_str(&params, "projectId")?;
+    if let Some(prev) = replay_receipt(state, request_id)? {
+        return Ok(prev);
+    }
+    let cfg = with_db(state, |db| {
+        db.get_project_agent_config_row(project_id)
+            .map_err(|e| RpcError::new(e.to_string()))?
+            .ok_or_else(|| {
+                RpcError::with_code("Project coordinator is not configured.", "NOT_FOUND")
+            })
+    })?;
+    if cfg.paused_at.is_some() || cfg.archived_at.is_some() {
+        return Err(RpcError::with_code(
+            "Resume or unarchive the hub before restarting its coordinator.",
+            "CONFLICT",
+        ));
+    }
+    let shared = std::sync::Arc::new(state.clone());
+    let _ = crate::rpc::orchestration::dispatch_command(
+        shared.clone(),
+        json!({
+            "type": "thread.session.stop",
+            "commandId": Uuid::new_v4().to_string(),
+            "threadId": cfg.coordinator_thread_id,
+            "createdAt": now_iso(),
+        }),
+    )
+    .await;
+    if let Some(automation_id) = cfg.automation_id.as_deref().filter(|_| cfg.enabled) {
+        crate::rpc::features::run_automation_now(&shared, automation_id).map_err(|e| {
+            RpcError::new(format!("Failed to restart the coordinator: {}", e.message))
+        })?;
+    }
+    with_db(state, |db| {
+        let activity = db
+            .append_project_agent_activity(
+                project_id,
+                "config-updated",
+                "user",
+                None,
+                None,
+                None,
+                None,
+                "Restarted coordinator.",
+            )
+            .map_err(|e| RpcError::new(e.to_string()))?;
+        publish_event(
+            state,
+            json!({ "type": "activity-appended", "activity": activity }),
+        );
+        Ok(())
+    })?;
     let overview = build_overview(state, project_id)?;
     save_receipt(
         state,
@@ -2256,6 +2640,8 @@ mod tests {
         cfg.logs_dir = tmp.join("userdata").join("logs");
         cfg.groups_workspace_root = tmp.join("groups");
         cfg.studio_workspace_root = tmp.join("studio");
+        // Keeps a deleted hub's library out of the real user's trash.
+        cfg.home_dir = tmp.join("home");
         cfg.upstream_url = None;
         (AppState::from_config(cfg), tmp)
     }
@@ -2547,6 +2933,271 @@ mod tests {
         wake::process_pending_wakes(&shared, "hub-1").await.unwrap();
         assert_eq!(heartbeat_runs(&state, &automation_id).len(), 3);
         assert_eq!(activity_summaries(&state, "wake-enqueued").len(), 3);
+    }
+
+    #[tokio::test]
+    async fn deleting_a_hub_removes_its_threads_automations_and_generated_workspace() {
+        let (state, tmp) = isolated_state();
+        let (coordinator, automation_id) = configured_hub(&state, &tmp).await;
+        let now = now_iso();
+        let model = r#"{"provider":"codex","model":"gpt-5.4"}"#;
+        {
+            let db = state.db.as_ref().unwrap().lock().unwrap();
+            for (thread, project) in [("hub-thread", "hub-1"), ("repo-worker", "repo-1")] {
+                db.upsert_thread(
+                    thread,
+                    project,
+                    thread,
+                    model,
+                    "full-access",
+                    "default",
+                    None,
+                    None,
+                    "local",
+                    &now,
+                    &now,
+                )
+                .unwrap();
+                db.upsert_project_agent_thread_index(
+                    "hub-1", thread, false, false, "pending", None, None,
+                )
+                .unwrap();
+            }
+        }
+        let hub_dir = tmp.join("groups").join("hub-1");
+        ensure_group_workspace_instructions(&hub_dir);
+        let library = lib::default_library_root(&state.config.state_dir, "hub-1");
+        lib::ensure_library_repo(&library, "hub-1", true)
+            .await
+            .unwrap();
+        std::fs::write(library.join("notes.md"), "kept").unwrap();
+
+        // Discarding as "still empty" is refused once the hub holds anything.
+        let refused = handle(
+            &state,
+            "projectAgent.delete",
+            json!({
+                "requestId": "req-discard",
+                "projectId": "hub-1",
+                "confirmName": "Hub One",
+                "requireEmpty": true,
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            refused.code.as_deref(),
+            Some("CONFLICT"),
+            "{}",
+            refused.message
+        );
+
+        let result = handle(
+            &state,
+            "projectAgent.delete",
+            json!({ "requestId": "req-del", "projectId": "hub-1", "confirmName": "Hub One" }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result["deletedProjectId"], "hub-1");
+        assert!(result["workspaceLeftOnDiskPath"].is_null());
+        assert!(
+            !hub_dir.exists(),
+            "a workspace holding only generated files goes"
+        );
+        let db = state.db.as_ref().unwrap().lock().unwrap();
+        let deleted = |id: &str| {
+            db.get_thread_json(id)
+                .unwrap()
+                .map_or(true, |t| !t["deletedAt"].is_null())
+        };
+        assert!(deleted(&coordinator) && deleted("hub-thread"));
+        assert!(!deleted("repo-worker"), "linked-repo workers keep running");
+        assert!(db.get_automation_json(&automation_id).unwrap().is_none());
+        assert!(db.get_project_agent_config_row("hub-1").unwrap().is_none());
+        // The library is never deleted: trashed where a trash exists, else left and reported.
+        if cfg!(windows) {
+            assert_eq!(
+                result["libraryLeftOnDiskPath"].as_str(),
+                Some(library.to_string_lossy().as_ref())
+            );
+            assert!(library.join("notes.md").exists());
+        } else {
+            assert!(result["libraryLeftOnDiskPath"].is_null());
+            assert!(!library.exists());
+        }
+    }
+
+    #[test]
+    fn group_workspace_cleanup_keeps_user_files_and_foreign_folders() {
+        let tmp = std::env::temp_dir().join(format!("saint-ws-cleanup-{}", Uuid::new_v4()));
+        let groups = tmp.join("groups");
+        let generated = groups.join("generated");
+        let edited = groups.join("edited");
+        let nested = groups.join("outer").join("inner");
+        for dir in [&generated, &edited, &nested] {
+            std::fs::create_dir_all(dir).unwrap();
+            ensure_group_workspace_instructions(dir);
+        }
+        std::fs::write(edited.join("AGENTS.md"), "my notes").unwrap();
+        assert_eq!(cleanup_group_workspace_root(&generated, &groups), None);
+        assert!(!generated.exists());
+        assert_eq!(
+            cleanup_group_workspace_root(&edited, &groups),
+            Some(edited.clone())
+        );
+        assert!(edited.join("CLAUDE.md").exists());
+        assert_eq!(cleanup_group_workspace_root(&nested, &groups), None);
+        assert!(
+            nested.exists(),
+            "only direct children of the Groups root are removed"
+        );
+        let _ = std::fs::remove_dir_all(tmp);
+    }
+
+    #[tokio::test]
+    async fn hub_lifecycle_parks_automations_and_moves_only_the_hubs_threads() {
+        let (state, tmp) = isolated_state();
+        let (coordinator, automation_id) = configured_hub(&state, &tmp).await;
+        let now = now_iso();
+        let model = r#"{"provider":"codex","model":"gpt-5.4"}"#;
+        {
+            let db = state.db.as_ref().unwrap().lock().unwrap();
+            for (thread, project) in [("hub-thread", "hub-1"), ("repo-worker", "repo-1")] {
+                db.upsert_thread(
+                    thread,
+                    project,
+                    thread,
+                    model,
+                    "full-access",
+                    "default",
+                    None,
+                    None,
+                    "local",
+                    &now,
+                    &now,
+                )
+                .unwrap();
+                db.upsert_project_agent_thread_index(
+                    "hub-1", thread, false, false, "pending", None, None,
+                )
+                .unwrap();
+            }
+        }
+        let call = |method: &'static str, request: &'static str| {
+            let state = state.clone();
+            async move {
+                handle(
+                    &state,
+                    method,
+                    json!({ "requestId": request, "projectId": "hub-1" }),
+                )
+                .await
+                .unwrap()
+            }
+        };
+        let enabled = |id: &str| {
+            state
+                .db
+                .as_ref()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .get_automation_json(id)
+                .unwrap()
+                .unwrap()["enabled"]
+                == true
+        };
+        let archived = |id: &str| {
+            !state
+                .db
+                .as_ref()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .get_thread_json(id)
+                .unwrap()
+                .unwrap()["archivedAt"]
+                .is_null()
+        };
+        assert!(enabled(&automation_id));
+
+        let paused = call("projectAgent.pause", "req-p1").await;
+        assert!(paused["config"]["pausedAt"].is_string());
+        assert_eq!(
+            paused["config"]["pausedAutomationIds"],
+            json!([automation_id])
+        );
+        assert!(!enabled(&automation_id));
+        let refused = handle(
+            &state,
+            "projectAgent.restartCoordinator",
+            json!({ "requestId": "req-rc0", "projectId": "hub-1" }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(refused.code.as_deref(), Some("CONFLICT"));
+        // Pausing twice keeps the record of what the first pause turned off.
+        let again = call("projectAgent.pause", "req-p2").await;
+        assert_eq!(
+            again["config"]["pausedAutomationIds"],
+            json!([automation_id])
+        );
+        assert_eq!(again["config"]["revision"], paused["config"]["revision"]);
+
+        // Archiving a paused hub, then unarchiving it, keeps its automations off.
+        let archived_hub = call("projectAgent.archive", "req-a1").await;
+        assert!(archived_hub["config"]["archivedAt"].is_string());
+        assert_eq!(archived_hub["config"]["enabled"], true);
+        assert!(archived(&coordinator) && archived("hub-thread"));
+        assert!(
+            !archived("repo-worker"),
+            "linked-repo workers stay untouched"
+        );
+        let unarchived = call("projectAgent.unarchive", "req-u1").await;
+        assert!(unarchived["config"]["archivedAt"].is_null());
+        assert_eq!(
+            unarchived["config"]["pausedAutomationIds"],
+            json!([automation_id])
+        );
+        assert!(!enabled(&automation_id));
+        assert!(!archived(&coordinator) && !archived("hub-thread"));
+
+        let resumed = call("projectAgent.resume", "req-r1").await;
+        assert!(resumed["config"]["pausedAt"].is_null());
+        assert_eq!(resumed["config"]["pausedAutomationIds"], json!([]));
+        assert!(enabled(&automation_id));
+
+        // Restarting keeps the coordinator's thread and runs its heartbeat now. An empty
+        // prompt records the run without starting a provider turn.
+        state
+            .db
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .update_automation_full(
+                &automation_id,
+                &AutomationUpdateParams {
+                    prompt: Some(String::new()),
+                    ..AutomationUpdateParams::default()
+                },
+            )
+            .unwrap();
+        let restarted = call("projectAgent.restartCoordinator", "req-rc1").await;
+        assert_eq!(restarted["config"]["coordinatorThreadId"], coordinator);
+        assert_eq!(heartbeat_runs(&state, &automation_id).len(), 1);
+        assert_eq!(
+            activity_summaries(&state, "config-updated"),
+            [
+                "Restarted coordinator.",
+                "Resumed hub.",
+                "Unarchived hub.",
+                "Archived hub.",
+                "Paused hub.",
+                "Configured Project Coordinator."
+            ]
+        );
     }
 
     #[tokio::test]

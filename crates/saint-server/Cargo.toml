@@ -15,6 +15,7 @@ path = "src/main.rs"
 axum = { workspace = true }
 base64 = { workspace = true }
 chrono = { workspace = true }
+form_urlencoded = "1.2"
 futures-util = { workspace = true }
 hex = { workspace = true }
 # IANA timezones for automation schedules (daily/weekly/cron in a named zone).
@@ -22,7 +23,8 @@ jiff = "0.2"
 mime_guess = { workspace = true }
 rand = { workspace = true }
 regex = "1"
-reqwest = { workspace = true }
+reqwest = { workspace = true, features = ["multipart"] }
+rusqlite = { workspace = true }
 saint-contracts = { path = "../saint-contracts" }
 saint-core = { path = "../saint-core" }
 saint-fast-tools = { path = "../saint-fast-tools" }
@@ -42,3 +44,9 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 uuid = { workspace = true }
 walkdir = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }

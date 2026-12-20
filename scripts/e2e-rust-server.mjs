@@ -8,11 +8,17 @@
  *
  * Usage:
  *   node scripts/e2e-rust-server.mjs [--skip-build] [--screenshot /path/to/out.png]
+ *   Add --live-text-generation for three extra Claude requests using synthetic
+ *   recap, automation and diff inputs. These consume provider quota.
+ *   --skip-live-claude takes precedence over --live-text-generation.
  */
 
 import { execFileSync, spawn, spawnSync } from "node:child_process";
+import assert from "node:assert/strict";
 import fs from "node:fs";
 import http from "node:http";
+import net from "node:net";
+import { randomUUID } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -120,13 +126,13 @@ function connectRpcWs(url, headers = {}) {
       resolve({
         ws,
         chunks,
-        call(tag, payload = {}) {
+        call(tag, payload = {}, timeoutMs = 10000) {
           const id = String(nextId++);
           return new Promise((res, rej) => {
             const timer = setTimeout(() => {
               pending.delete(id);
               rej(new Error(`RPC timeout: ${tag}`));
-            }, 10000);
+            }, timeoutMs);
             pending.set(id, {
               res: (v) => {
                 clearTimeout(timer);
@@ -177,6 +183,8 @@ function connectRpcWs(url, headers = {}) {
 
 function cleanEnv(homeDir) {
   const env = { ...process.env };
+  delete env.SAINT_CUA_HOST_SOCKET;
+  delete env.SAINT_BROWSER_HOST_CAPABILITY;
   delete env.SAINT_AUTH_TOKEN;
   delete env.SAINT_RUST_UPSTREAM_URL;
   delete env.SAINT_RUST_DB_PATH;
@@ -223,6 +231,83 @@ function initTempGitRepo(dir) {
   fs.writeFileSync(path.join(dir, "untracked.txt"), "hello\n");
 }
 
+async function startObservationFixture(home) {
+  const endpoint =
+    process.platform === "win32"
+      ? "\\\\.\\pipe\\saint-cua-host-" + randomUUID()
+      : path.join(home, "cua.sock");
+  const capability = randomUUID();
+  let capture = true;
+  const server = net.createServer((socket) => {
+    let buffer = "";
+    socket.on("error", () => socket.destroy());
+    socket.setTimeout(3000, () => socket.destroy());
+    socket.on("data", (chunk) => {
+      buffer += chunk;
+      if (buffer.length > 8192) return socket.destroy();
+      if (!buffer.includes("\n")) return;
+      let request;
+      try {
+        request = JSON.parse(buffer);
+      } catch {
+        return socket.destroy();
+      }
+      if (request.method !== "call" || request.capability !== capability) return socket.destroy();
+      const responses = {
+        check_permissions: {
+          accessibility: true,
+          screen_recording: capture,
+          input_monitoring: true,
+        },
+        get_screen_size: { width: 1440, height: 900, scale_factor: 2 },
+        list_windows: {
+          windows: [
+            {
+              pid: 17,
+              window_id: 42,
+              title: "Fixture",
+              app_name: "Test",
+              is_on_screen: true,
+              bounds: { x: 0, y: 0, width: 800, height: 500 },
+            },
+          ],
+        },
+        get_window_state: {
+          pid: 17,
+          window_id: 42,
+          elements_complete: true,
+          elements: [
+            { role: "Button", label: "Sample", frame: { x: 8, y: 10, width: 80, height: 25 } },
+          ],
+        },
+      };
+      if (
+        !Object.hasOwn(responses, request.name) ||
+        (request.name === "check_permissions" && request.args.prompt !== false) ||
+        (request.name === "get_window_state" &&
+          (request.args.pid !== 17 || request.args.window_id !== 42))
+      )
+        return socket.destroy();
+      socket.end(
+        JSON.stringify({ ok: true, result: { structuredContent: responses[request.name] } }) + "\n",
+      );
+    });
+  });
+  await new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(endpoint, resolve);
+  });
+  return {
+    env: { SAINT_CUA_HOST_SOCKET: endpoint, SAINT_BROWSER_HOST_CAPABILITY: capability },
+    revokeCapture() {
+      capture = false;
+    },
+    close() {
+      if (server.listening) server.close();
+    },
+  };
+}
+
 async function runCoreSuite() {
   console.log("\n=== Suite 1: Core & Feature Standalone Native Rust E2E ===");
   const home = path.join(TMP_ROOT, "core-home");
@@ -231,13 +316,14 @@ async function runCoreSuite() {
   const base = `http://127.0.0.1:${port}`;
   fs.mkdirSync(home, { recursive: true });
   initTempGitRepo(repo);
+  const desktop = await startObservationFixture(home);
 
   const server = spawn(
     BIN,
     ["--no-browser", "--host", "127.0.0.1", "--port", String(port), "--static-dir", STATIC_DIR],
     {
       cwd: ROOT,
-      env: cleanEnv(home),
+      env: { ...cleanEnv(home), ...desktop.env },
       stdio: ["pipe", "ignore", "ignore"],
     },
   );
@@ -305,6 +391,148 @@ async function runCoreSuite() {
 
     const wsUrl = `ws://127.0.0.1:${port}/ws?x-saint-client-build=1.5.12&x-saint-protocol-epoch=1&x-saint-protocol-revision=3&x-saint-server-instance=${instanceId}`;
     const ws = await connectRpcWs(wsUrl);
+    await check("Debugger isolates sockets and stops Node on owner close", async () => {
+      const owner = await connectRpcWs(wsUrl);
+      const program = "debug-fixture.cjs";
+      const script = path.join(repo, program);
+      const marker = script + ".pid";
+      try {
+        fs.writeFileSync(
+          script,
+          "require('node:fs').writeFileSync(__filename+'.pid',String(process.pid));setInterval(()=>{},1000);",
+        );
+        const { sessionId } = await owner.call(
+          "editor.debug.start",
+          {
+            cwd: repo,
+            request: "launch",
+            program,
+            args: [],
+            stopOnEntry: false,
+            breakpoints: [],
+          },
+          20000,
+        );
+        for (let i = 0; i < 100 && !fs.existsSync(marker); i++)
+          await new Promise((resolve) => setTimeout(resolve, 100));
+        const pid = Number(fs.readFileSync(marker, "utf8"));
+        assert(Number.isSafeInteger(pid) && pid > 0);
+        const denied = /not available to this connection/;
+        await assert.rejects(ws.call("editor.debug.poll", { sessionId, after: 0 }), denied);
+        await assert.rejects(
+          ws.call("editor.debug.action", { sessionId, action: "disconnect" }),
+          denied,
+        );
+        await owner.call("editor.debug.poll", { sessionId, after: 0 });
+        process.kill(pid, 0);
+        owner.close();
+        for (let i = 0; i < 100; i++) {
+          try {
+            process.kill(pid, 0);
+          } catch (error) {
+            if (error.code === "ESRCH") return;
+            throw error;
+          }
+          await new Promise((resolve) => setTimeout(resolve, 100));
+        }
+        throw new Error("Debug target survived owner disconnect");
+      } finally {
+        owner.close();
+        fs.rmSync(script, { force: true });
+        fs.rmSync(marker, { force: true });
+      }
+    });
+    await check("Computer observation over isolated CUA transport", async () => {
+      const status = await ws.call("computer.getStatus");
+      const screen = await ws.call("computer.getScreenSize");
+      const inventory = await ws.call("computer.listWindows");
+      const thread = await ws.call("computer.getThreadState", { threadId: "fixture-thread" });
+      const view = await ws.call("computer.getState", { windowId: "cua:17:42", includeText: true });
+      if (
+        status.health.status !== "connected" ||
+        status.capabilities.input !== false ||
+        screen.screenSize.width !== 1440 ||
+        screen.screenSize.scale !== 2 ||
+        inventory.windows[0]?.id !== "cua:17:42" ||
+        thread.windows[0]?.id !== inventory.windows[0].id ||
+        thread.screenSize.height !== 900 ||
+        view.root.children[0]?.label !== "Sample" ||
+        view.computerId !== status.computerId
+      )
+        throw new Error("Incorrect observation or capability state");
+    });
+    await check("Computer reports permission loss and transport disconnect", async () => {
+      desktop.revokeCapture();
+      const denied = await ws.call("computer.getStatus");
+      if (
+        denied.availability.kind !== "permission-required" ||
+        !denied.availability.missing.includes("screenRecording") ||
+        denied.health.captureAvailable
+      )
+        throw new Error("Capture permission loss was not reported");
+      desktop.close();
+      const offline = await ws.call("computer.getStatus");
+      if (offline.health.status !== "unavailable" || offline.capabilities.windows)
+        throw new Error("Disconnected desktop reported as available");
+    });
+
+    // Opt in to three extra live requests. Only synthetic content leaves the fixture.
+    if (process.argv.includes("--live-text-generation")) {
+      const input = {
+        cwd: repo,
+        textGenerationModelSelection: {
+          provider: "claudeAgent",
+          instanceId: "claudeAgent",
+          model: "default",
+          options: { effort: "low" },
+        },
+      };
+      await check("Claude isolated thread recap", async () => {
+        const skip = claudeSkipReason();
+        if (skip) return skip;
+        const result = await ws.call(
+          "server.generateThreadRecap",
+          {
+            ...input,
+            newMaterial: "The team fixed the timer and added a regression test.",
+          },
+          190000,
+        );
+        if (!result?.recap?.trim()) throw new Error("Missing recap");
+      });
+      await check("Claude isolated automation extraction", async () => {
+        const skip = claudeSkipReason();
+        if (skip) return skip;
+        const result = await ws.call(
+          "server.generateAutomationIntent",
+          {
+            ...input,
+            message: "Create an automation to run unit tests every 15 minutes.",
+            nowIso: new Date().toISOString(),
+          },
+          190000,
+        );
+        if (!result?.isAutomation || !result.taskPrompt || !result.schedule)
+          throw new Error("Missing automation intent or schedule");
+      });
+      await check("Claude isolated Git diff summary", async () => {
+        const skip = claudeSkipReason();
+        if (skip) return skip;
+        const file = path.join(repo, "app.ts");
+        const original = fs.readFileSync(file);
+        try {
+          fs.appendFileSync(file, "export const timeoutMs = 1000;\n");
+          const result = await ws.call(
+            "git.summarizeDiff",
+            { ...input, scope: "unstaged" },
+            190000,
+          );
+          if (!result?.summary?.trim()) throw new Error("Missing summary");
+        } finally {
+          fs.writeFileSync(file, original);
+        }
+      });
+    }
 
     await check(
       "WS server.getConfig / getSettings / updateSettings / getEnvironment / getRuntimeStatus / getDiagnostics",
@@ -619,8 +847,15 @@ async function runCoreSuite() {
           threadId: "thread-1",
         });
         const msgs = detail?.thread?.messages ?? detail?.messages ?? [];
+        const turnId = msgs.find((m) => m.id === "msg-live-user-1")?.turnId;
         const found = msgs.find(
-          (m) => m.role === "assistant" && typeof m.text === "string" && m.text.length > 0,
+          (m) =>
+            turnId &&
+            m.turnId === turnId &&
+            m.role === "assistant" &&
+            m.streaming === false &&
+            typeof m.text === "string" &&
+            m.text.length > 0,
         );
         if (found) {
           assistantReply = found.text;
@@ -653,6 +888,8 @@ async function runCoreSuite() {
   } catch (err) {
     await stopProc(server);
     throw err;
+  } finally {
+    desktop.close();
   }
 
   const server2 = spawn(
@@ -787,6 +1024,48 @@ async function runAuthSuite() {
         }
       },
     );
+
+    await check("Paired clients cannot read desktop history or window metadata", async () => {
+      const pair = await fetch(`${base}/api/auth/pairing-token`, {
+        method: "POST",
+        headers: { cookie, origin: base, "content-type": "application/json" },
+        body: JSON.stringify({ label: "Observation fixture" }),
+      });
+      if (!pair.ok) throw new Error("Could not create client fixture");
+      const { credential } = await pair.json();
+      const session = await fetch(`${base}/api/auth/bootstrap`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ credential }),
+      });
+      const clientCookie = session.headers.get("set-cookie")?.split(";")[0];
+      if (!session.ok || !clientCookie) throw new Error("Missing paired client session");
+      const { token } = await fetch(`${base}/api/auth/ws-token`, {
+        method: "POST",
+        headers: { cookie: clientCookie, origin: base },
+      }).then((r) => r.json());
+      if (!token) throw new Error("Missing paired client socket token");
+      const client = await connectRpcWs(
+        `ws://127.0.0.1:${port}${wsPath}&wsToken=${encodeURIComponent(token)}`,
+      );
+      try {
+        for (const method of [
+          "computer.getAuditHistory",
+          "computer.getThreadState",
+          "computer.listWindows",
+        ]) {
+          const denied = await client
+            .call(method, method === "computer.getThreadState" ? { threadId: "fixture" } : {})
+            .then(
+              () => false,
+              (error) => error.message.includes("FORBIDDEN"),
+            );
+          if (!denied) throw new Error(`Expected owner-only response for ${method}`);
+        }
+      } finally {
+        client.close();
+      }
+    });
 
     await check("POST /api/auth/logout revokes session & WS", async () => {
       const r = await fetch(`${base}/api/auth/logout`, {
@@ -1454,21 +1733,81 @@ async function runRemoteSshRoundTripSuite() {
   });
 }
 
-try {
-  if (!SKIP_BUILD) {
-    console.log("[BUILD] cargo build -p saint-server");
-    const r = spawnSync("cargo", ["build", "-p", "saint-server"], { cwd: ROOT, stdio: "inherit" });
-    if (r.status !== 0) process.exit(r.status ?? 1);
+// Used by the desktop's opt-in live_ssh_lifecycle test. Keep the tunnel credential off argv.
+async function probeDesktopTunnel() {
+  const url = new URL(fs.readFileSync(0, "utf8"));
+  if (url.hostname !== "127.0.0.1" || url.protocol !== "ws:" || !url.port)
+    throw new Error("Expected a local tunnel");
+  const base = `http://127.0.0.1:${url.port}`;
+  const cwd = process.env.SAINT_TEST_SSH_WORKSPACE;
+  if (!cwd?.startsWith("/")) throw new Error("Missing isolated remote workspace");
+  const neg = await fetch(
+    `${base}/ws/negotiate?x-saint-client-build=1.5.12&x-saint-protocol-epoch=1&x-saint-protocol-min-revision=3&x-saint-protocol-max-revision=3`,
+  ).then((r) => r.json());
+  if (!neg.serverInstanceId || neg.negotiatedRevision !== 3)
+    throw new Error("Remote negotiation failed");
+  url.pathname = "/ws";
+  for (const [key, value] of Object.entries({
+    "x-saint-client-build": "1.5.12",
+    "x-saint-protocol-epoch": "1",
+    "x-saint-protocol-revision": "3",
+    "x-saint-server-instance": neg.serverInstanceId,
+  }))
+    url.searchParams.set(key, value);
+  const ws = await connectRpcWs(url.href);
+  try {
+    await ws.call("orchestration.dispatchCommand", {
+      type: "project.create",
+      commandId: "ssh-create",
+      projectId: "ssh-fixture",
+      title: "SSH fixture",
+      workspaceRoot: cwd,
+      createdAt: new Date().toISOString(),
+    });
+    const snapshot = await ws.call("orchestration.getSnapshot");
+    if (!snapshot.projects.some((p) => p.id === "ssh-fixture"))
+      throw new Error("Project missing after SSH create");
+    const upload = new URL("/api/workspace/upload", base);
+    upload.searchParams.set("cwd", cwd);
+    upload.searchParams.set("name", process.env.SAINT_TEST_SSH_FILE);
+    upload.searchParams.set("client", url.searchParams.get("client"));
+    const send = () =>
+      fetch(upload, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${url.searchParams.get("token")}` },
+        body: "Saint SSH round trip",
+      });
+    const result = await send();
+    if (!result.ok) throw new Error(`Upload failed (${result.status})`);
+    upload.searchParams.set("client", "other-ssh-fixture");
+    if ((await send()).status !== 403) throw new Error("Expected cross-client upload rejection");
+  } finally {
+    ws.close();
   }
-  await runCoreSuite();
-  await runAuthSuite();
-  await runFrontendChromeSuite();
-  await runHardKillContainmentSuite();
-  await runRemoteSshRoundTripSuite();
-  console.log(
-    `\n=== STANDALONE RUST E2E SUMMARY: ${totalPassed} passed, ${totalFailed} failed ===`,
-  );
-  if (totalFailed > 0) process.exitCode = 1;
+}
+
+try {
+  if (process.argv.includes("--ssh-probe")) {
+    await probeDesktopTunnel();
+  } else {
+    if (!SKIP_BUILD) {
+      console.log("[BUILD] cargo build -p saint-server");
+      const r = spawnSync("cargo", ["build", "-p", "saint-server"], {
+        cwd: ROOT,
+        stdio: "inherit",
+      });
+      if (r.status !== 0) process.exit(r.status ?? 1);
+    }
+    await runCoreSuite();
+    await runAuthSuite();
+    await runFrontendChromeSuite();
+    await runHardKillContainmentSuite();
+    await runRemoteSshRoundTripSuite();
+    console.log(
+      `\n=== STANDALONE RUST E2E SUMMARY: ${totalPassed} passed, ${totalFailed} failed ===`,
+    );
+    if (totalFailed > 0) process.exitCode = 1;
+  }
 } finally {
   await fs.promises.rm(TMP_ROOT, {
     recursive: true,

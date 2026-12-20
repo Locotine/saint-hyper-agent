@@ -15,7 +15,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
-    process::{Child, Command},
+    process::Child,
     sync::{mpsc, oneshot, Mutex},
 };
 use tokio_tungstenite::tungstenite::Message as WsMsg;
@@ -23,7 +23,7 @@ use uuid::Uuid;
 
 use crate::{http_native::resolve_contained_path, rpc_ws::RpcError};
 
-const CONNECTION_ID: &str = "main";
+const CONNECTION_ID: &str = "root";
 
 type CdpReplyTx = oneshot::Sender<Result<Value, String>>;
 type CdpCommand = (u64, String, Value, Option<CdpReplyTx>);
@@ -44,6 +44,7 @@ struct SessionInner {
     sequence: u64,
     terminated: bool,
     events: Vec<Value>,
+    event_units: usize,
     scripts: HashMap<String, String>,
     call_frames: Vec<StoredCallFrame>,
     var_refs: HashMap<u64, String>,
@@ -67,6 +68,33 @@ impl SessionInner {
         thread_id: Option<u64>,
         exit_code: Option<i32>,
     ) {
+        let execution = |kind: &str| matches!(kind, "stopped" | "continued" | "terminated");
+        if execution(event) {
+            self.events.retain(|item| {
+                if execution(item["event"].as_str().unwrap_or_default()) {
+                    self.event_units -= item["text"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .encode_utf16()
+                        .count();
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        let mut units = 0;
+        let text: String = text
+            .chars()
+            .take_while(|c| {
+                if units + c.len_utf16() > 16_384 {
+                    return false;
+                }
+                units += c.len_utf16();
+                true
+            })
+            .collect();
+        self.event_units += units;
         self.sequence += 1;
         let mut obj = json!({
             "id": self.sequence,
@@ -81,9 +109,16 @@ impl SessionInner {
             obj["exitCode"] = json!(code);
         }
         self.events.push(obj);
-        if self.events.len() > 2000 {
-            let drain = self.events.len() - 2000;
-            self.events.drain(..drain);
+        while self.events.len() > 500 || self.event_units > 512_000 {
+            let index = usize::from(execution(
+                self.events[0]["event"].as_str().unwrap_or_default(),
+            ));
+            let removed = self.events.remove(index);
+            self.event_units -= removed["text"]
+                .as_str()
+                .unwrap_or_default()
+                .encode_utf16()
+                .count();
         }
     }
 
@@ -169,14 +204,34 @@ impl SessionInner {
     }
 }
 
+struct OwnedSession {
+    inner: Arc<Mutex<SessionInner>>,
+    // Dropping the owner also cancels the pump if initialization was interrupted.
+    _lifetime: oneshot::Sender<()>,
+}
+
 #[derive(Clone, Default)]
 pub struct EditorDebugRuntime {
-    sessions: Arc<Mutex<HashMap<String, Arc<Mutex<SessionInner>>>>>,
+    sessions: Arc<Mutex<HashMap<String, OwnedSession>>>,
 }
 
 impl EditorDebugRuntime {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    async fn owned(&self, id: &str) -> Result<Arc<Mutex<SessionInner>>, RpcError> {
+        self.sessions
+            .lock()
+            .await
+            .get(id)
+            .map(|s| s.inner.clone())
+            .ok_or_else(|| {
+                RpcError::exception(
+                    "Error",
+                    "The debug session is not available to this connection.",
+                )
+            })
     }
 
     async fn send_cdp(
@@ -246,7 +301,31 @@ impl EditorDebugRuntime {
             .unwrap_or_default();
 
         let cwd = PathBuf::from(cwd_str);
+        if program.split(['/', '\\']).any(|s| s == ".git" || s == "..") {
+            return Err(RpcError::exception(
+                "Error",
+                "Expected a workspace-relative debug source.",
+            ));
+        }
         let target_path = resolve_contained_path(&cwd, program).map_err(RpcError::new)?;
+        let metadata = target_path.metadata().map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                RpcError::exception(
+                    "Error",
+                    format!(
+                        "ENOENT: no such file or directory, realpath '{}'",
+                        cwd.join(program).display()
+                    ),
+                )
+            } else {
+                RpcError::exception("Error", error.to_string())
+            }
+        })?;
+        if !metadata.is_file() {
+            return Err(RpcError::new(format!(
+                "Debug program is not a file: {program}"
+            )));
+        }
         let program_name = target_path
             .file_name()
             .and_then(|s| s.to_str())
@@ -254,11 +333,7 @@ impl EditorDebugRuntime {
             .to_string();
 
         let target_arg = SessionInner::normalize_path_str(&target_path);
-        let mut cmd = Command::new("node");
-        #[cfg(windows)]
-        cmd.creation_flags(0x0800_0000);
-        // The debuggee is user code; it must not see the server's tokens.
-        crate::provider_runtime::strip_inherited_saint_env(&mut cmd);
+        let mut cmd = crate::provider_runtime::build_spawn_command(Path::new("node"));
         cmd.arg("--inspect-brk=127.0.0.1:0")
             .arg(&target_arg)
             .args(&args)
@@ -267,11 +342,7 @@ impl EditorDebugRuntime {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        #[cfg(windows)]
-        cmd.creation_flags(0x0800_0000);
-
-        let mut child = cmd
-            .spawn()
+        let (mut child, tree) = saint_providers::process_tree::spawn(&mut cmd)
             .map_err(|e| RpcError::new(format!("Failed to launch Node debugger: {e}")))?;
         let stdout = child.stdout.take();
         let stderr = child
@@ -311,6 +382,7 @@ impl EditorDebugRuntime {
             sequence: 0,
             terminated: false,
             events: Vec::new(),
+            event_units: 0,
             scripts: HashMap::new(),
             call_frames: Vec::new(),
             var_refs: HashMap::new(),
@@ -359,12 +431,15 @@ impl EditorDebugRuntime {
 
         // CDP WebSocket pump task.
         let pump_sess = session.clone();
+        let (lifetime, mut closed) = oneshot::channel::<()>();
         tokio::spawn(async move {
+            let _tree = tree;
             let (mut ws_write, mut ws_read) = ws_stream.split();
             let mut pending: HashMap<u64, oneshot::Sender<Result<Value, String>>> = HashMap::new();
 
             loop {
                 tokio::select! {
+                    _ = &mut closed => break,
                     Some((id, method, params, reply)) = cdp_rx.recv() => {
                         if let Some(tx) = reply {
                             pending.insert(id, tx);
@@ -622,10 +697,13 @@ impl EditorDebugRuntime {
             let _ = Self::send_cdp(&session, "Debugger.resume", json!({})).await;
         }
 
-        self.sessions
-            .lock()
-            .await
-            .insert(session_id.clone(), session);
+        self.sessions.lock().await.insert(
+            session_id.clone(),
+            OwnedSession {
+                inner: session,
+                _lifetime: lifetime,
+            },
+        );
         Ok(json!({ "sessionId": session_id }))
     }
 
@@ -638,13 +716,7 @@ impl EditorDebugRuntime {
             .get("action")
             .and_then(Value::as_str)
             .ok_or_else(|| RpcError::new("Missing debug action."))?;
-        let session = self
-            .sessions
-            .lock()
-            .await
-            .get(session_id)
-            .cloned()
-            .ok_or_else(|| RpcError::new("Native debugger session is not active."))?;
+        let session = self.owned(session_id).await?;
 
         match action {
             "continue" => {
@@ -901,13 +973,7 @@ impl EditorDebugRuntime {
             .and_then(Value::as_str)
             .ok_or_else(|| RpcError::new("Missing debug sessionId."))?;
         let after = payload.get("after").and_then(Value::as_u64).unwrap_or(0);
-        let session = self
-            .sessions
-            .lock()
-            .await
-            .get(session_id)
-            .cloned()
-            .ok_or_else(|| RpcError::new("Native debugger session is not active."))?;
+        let session = self.owned(session_id).await?;
         let s = session.lock().await;
         let events: Vec<Value> = s
             .events

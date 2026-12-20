@@ -8,7 +8,7 @@
 //! - Fork/Handoff bootstrap context & local CLI project import discovery
 
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, VecDeque},
     path::{Path, PathBuf},
     process::Stdio,
     sync::Arc,
@@ -24,6 +24,10 @@ use tokio::{
 };
 use uuid::Uuid;
 
+use crate::rpc::orchestration::native_subagents::{
+    handle_codex_child_notification, ChildConversationStreams, CodexConversationRouter,
+    CodexNotificationTarget, NativeSubagentMaterializer,
+};
 use crate::AppState;
 
 // ---------------------------------------------------------------------------
@@ -32,6 +36,7 @@ use crate::AppState;
 
 #[derive(Debug, Clone)]
 pub struct QueuedTurnItem {
+    pub additional_directories: Vec<String>,
     pub command_id: Option<String>,
     pub message_id: String,
     pub turn_id: String,
@@ -48,14 +53,77 @@ pub struct ActiveTurnControl {
     pub turn_id: String,
     pub cancel_tx: Option<oneshot::Sender<()>>,
     pub steer_tx: Option<mpsc::UnboundedSender<String>>,
+    approvals: HashMap<String, oneshot::Sender<String>>,
+    user_inputs: HashMap<String, oneshot::Sender<Value>>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_interaction(
+    state: &AppState,
+    thread: &str,
+    turn: &str,
+    kind: &str,
+    request: &str,
+    status: &str,
+    decision: Option<&str>,
+    command: Option<&str>,
+) -> bool {
+    let Some(db) = state.db.as_ref().and_then(|db| db.lock().ok()) else {
+        tracing::error!("Pending request database unavailable");
+        return false;
+    };
+    db.record_interaction(thread, turn, kind, request, status, decision, command)
+        .inspect_err(|error| tracing::error!(%error, "Failed to persist pending request"))
+        .unwrap_or(false)
+}
+
+fn settle_response(
+    state: &AppState,
+    thread: &str,
+    turn: &str,
+    kind: &str,
+    request: Option<&str>,
+    sent: Result<(), String>,
+) -> Result<(), String> {
+    if let Some(id) = request {
+        let saved = record_interaction(
+            state,
+            thread,
+            turn,
+            kind,
+            id,
+            if sent.is_ok() {
+                "confirmed"
+            } else {
+                "uncertain"
+            },
+            None,
+            None,
+        );
+        if !saved && sent.is_ok() {
+            return Err("Failed to confirm provider response".into());
+        }
+    }
+    sent
+}
+
+impl ActiveTurnControl {
+    fn close_pending(mut self, state: &AppState, thread_id: &str) {
+        if let Some(db) = state.db.as_ref().and_then(|db| db.lock().ok()) {
+            if let Err(error) = db.close_interactions(Some((thread_id, &self.turn_id))) {
+                tracing::error!(%error, "Failed to close pending interactions");
+            }
+        }
+        for (_, tx) in self.approvals.drain() {
+            let _ = tx.send("cancel".to_string());
+        }
+    }
 }
 
 #[derive(Default)]
 pub struct ThreadTurnRuntime {
     active_turns: Mutex<HashMap<String, ActiveTurnControl>>,
     queued_turns: Mutex<HashMap<String, VecDeque<QueuedTurnItem>>>,
-    pending_approvals: Mutex<HashMap<String, HashMap<String, oneshot::Sender<String>>>>,
-    pending_user_inputs: Mutex<HashMap<String, HashMap<String, oneshot::Sender<Value>>>>,
 }
 
 /// Result of offering a steer message to the active turn.
@@ -88,6 +156,7 @@ impl ThreadTurnRuntime {
 
     pub async fn register_active_turn(
         &self,
+        state: &AppState,
         thread_id: &str,
         turn_id: &str,
         cancel_tx: oneshot::Sender<()>,
@@ -100,12 +169,16 @@ impl ThreadTurnRuntime {
                 turn_id: turn_id.to_string(),
                 cancel_tx: Some(cancel_tx),
                 steer_tx,
+                approvals: HashMap::new(),
+                user_inputs: HashMap::new(),
             },
         ) {
             if let Some(tx) = prev.cancel_tx.take() {
                 let _ = tx.send(());
             }
+            prev.close_pending(state, thread_id);
         }
+        state.keep_awake.set_busy(true);
     }
 
     pub async fn has_queued_turns(&self, thread_id: &str) -> bool {
@@ -140,44 +213,39 @@ impl ThreadTurnRuntime {
         }
     }
 
-    pub async fn finish_active_turn(&self, thread_id: &str, turn_id: &str) {
-        let mut guard = self.active_turns.lock().await;
-        if guard.get(thread_id).is_some_and(|c| c.turn_id == turn_id) {
-            guard.remove(thread_id);
+    pub async fn finish_active_turn(&self, state: &AppState, thread_id: &str, turn_id: &str) {
+        let mut turns = self.active_turns.lock().await;
+        if turns
+            .get(thread_id)
+            .is_some_and(|turn| turn.turn_id == turn_id)
+        {
+            if let Some(turn) = turns.remove(thread_id) {
+                turn.close_pending(state, thread_id);
+                state.keep_awake.set_busy(!turns.is_empty());
+            }
         }
-        // Fail-safe: clear any dangling pending approvals/user-inputs for this thread.
-        self.pending_approvals.lock().await.remove(thread_id);
-        self.pending_user_inputs.lock().await.remove(thread_id);
     }
 
-    pub async fn cancel_active_turn(&self, thread_id: &str) -> bool {
-        self.cancel_matching_turn(thread_id, None).await
-    }
-
-    pub async fn cancel_matching_turn(&self, thread_id: &str, expected: Option<&str>) -> bool {
-        let mut guard = self.active_turns.lock().await;
-        if let Some(id) = expected {
-            if guard.get(thread_id).map(|turn| turn.turn_id.as_str()) != Some(id) {
-                return false;
-            }
+    pub async fn cancel_matching_turn(
+        &self,
+        state: &AppState,
+        thread_id: &str,
+        expected: Option<&str>,
+    ) -> bool {
+        let mut turns = self.active_turns.lock().await;
+        if expected.is_some() && turns.get(thread_id).map(|turn| turn.turn_id.as_str()) != expected
+        {
+            return false;
         }
-        let removed = guard.remove(thread_id);
-        drop(guard);
-        // Resolve any waiting approvals/inputs as cancelled so tasks unblock immediately.
-        if let Some(map) = self.pending_approvals.lock().await.remove(thread_id) {
-            for (_, tx) in map {
-                let _ = tx.send("cancel".to_string());
-            }
+        let Some(mut turn) = turns.remove(thread_id) else {
+            return false;
+        };
+        if let Some(tx) = turn.cancel_tx.take() {
+            let _ = tx.send(());
         }
-        self.pending_user_inputs.lock().await.remove(thread_id);
-        if let Some(mut ctrl) = removed {
-            if let Some(tx) = ctrl.cancel_tx.take() {
-                let _ = tx.send(());
-            }
-            true
-        } else {
-            false
-        }
+        turn.close_pending(state, thread_id);
+        state.keep_awake.set_busy(!turns.is_empty());
+        true
     }
 
     pub async fn enqueue_turn(&self, thread_id: &str, item: QueuedTurnItem) -> usize {
@@ -214,30 +282,21 @@ impl ThreadTurnRuntime {
         &self,
         state: &AppState,
         thread_id: &str,
+        turn_id: &str,
         request_id: &str,
-    ) -> oneshot::Receiver<String> {
-        let (tx, rx) = oneshot::channel();
-        let (a_count, u_count) = {
-            let mut approvals = self.pending_approvals.lock().await;
-            approvals
-                .entry(thread_id.to_string())
-                .or_default()
-                .insert(request_id.to_string(), tx);
-            let ac = approvals.get(thread_id).map_or(0, HashMap::len) as i64;
-            let uc = self
-                .pending_user_inputs
-                .lock()
-                .await
-                .get(thread_id)
-                .map_or(0, HashMap::len) as i64;
-            (ac, uc)
-        };
-        if let Some(db) = &state.db {
-            if let Ok(guard) = db.lock() {
-                let _ = guard.update_thread_pending_counts(thread_id, a_count, u_count);
-            }
+    ) -> Option<oneshot::Receiver<String>> {
+        let mut turns = self.active_turns.lock().await;
+        let turn = turns
+            .get_mut(thread_id)
+            .filter(|turn| turn.turn_id == turn_id)?;
+        if !record_interaction(
+            state, thread_id, turn_id, "approval", request_id, "pending", None, None,
+        ) {
+            return None;
         }
-        rx
+        let (tx, rx) = oneshot::channel();
+        turn.approvals.insert(request_id.to_string(), tx);
+        Some(rx)
     }
 
     pub async fn resolve_pending_approval(
@@ -246,64 +305,71 @@ impl ThreadTurnRuntime {
         thread_id: &str,
         request_id: &str,
         decision: &str,
+        command: Option<&str>,
     ) -> bool {
-        let (tx_opt, a_count, u_count) = {
-            let mut approvals = self.pending_approvals.lock().await;
-            let tx_opt = approvals
-                .get_mut(thread_id)
-                .and_then(|m| m.remove(request_id));
-            if approvals.get(thread_id).is_some_and(HashMap::is_empty) {
-                approvals.remove(thread_id);
-            }
-            let ac = approvals.get(thread_id).map_or(0, HashMap::len) as i64;
-            let uc = self
-                .pending_user_inputs
-                .lock()
-                .await
-                .get(thread_id)
-                .map_or(0, HashMap::len) as i64;
-            (tx_opt, ac, uc)
+        let mut turns = self.active_turns.lock().await;
+        let Some(turn) = turns.get_mut(thread_id) else {
+            return false;
         };
-        if let Some(db) = &state.db {
-            if let Ok(guard) = db.lock() {
-                let _ = guard.update_thread_pending_counts(thread_id, a_count, u_count);
-            }
+        let std::collections::hash_map::Entry::Occupied(entry) =
+            turn.approvals.entry(request_id.to_string())
+        else {
+            return false;
+        };
+        if !record_interaction(
+            state,
+            thread_id,
+            &turn.turn_id,
+            "approval",
+            request_id,
+            "responding",
+            Some(decision),
+            command,
+        ) {
+            return false;
         }
-        if let Some(tx) = tx_opt {
-            tx.send(decision.to_string()).is_ok()
-        } else {
-            false
+        if entry.remove().send(decision.to_string()).is_err() {
+            record_interaction(
+                state,
+                thread_id,
+                &turn.turn_id,
+                "approval",
+                request_id,
+                "uncertain",
+                None,
+                None,
+            );
+            return false;
         }
+        true
     }
 
     pub async fn register_pending_user_input(
         &self,
         state: &AppState,
         thread_id: &str,
+        turn_id: &str,
         request_id: &str,
-    ) -> oneshot::Receiver<Value> {
-        let (tx, rx) = oneshot::channel();
-        let (a_count, u_count) = {
-            let mut inputs = self.pending_user_inputs.lock().await;
-            inputs
-                .entry(thread_id.to_string())
-                .or_default()
-                .insert(request_id.to_string(), tx);
-            let uc = inputs.get(thread_id).map_or(0, HashMap::len) as i64;
-            let ac = self
-                .pending_approvals
-                .lock()
-                .await
-                .get(thread_id)
-                .map_or(0, HashMap::len) as i64;
-            (ac, uc)
-        };
-        if let Some(db) = &state.db {
-            if let Ok(guard) = db.lock() {
-                let _ = guard.update_thread_pending_counts(thread_id, a_count, u_count);
-            }
+    ) -> Option<oneshot::Receiver<Value>> {
+        let mut turns = self.active_turns.lock().await;
+        let turn = turns
+            .get_mut(thread_id)
+            .filter(|turn| turn.turn_id == turn_id)?;
+        if !record_interaction(
+            state,
+            thread_id,
+            turn_id,
+            "userInput",
+            request_id,
+            "pending",
+            None,
+            None,
+        ) {
+            return None;
         }
-        rx
+        let (tx, rx) = oneshot::channel();
+        turn.user_inputs.insert(request_id.to_string(), tx);
+        Some(rx)
     }
 
     pub async fn resolve_pending_user_input(
@@ -312,32 +378,43 @@ impl ThreadTurnRuntime {
         thread_id: &str,
         request_id: &str,
         answers: Value,
+        command: Option<&str>,
     ) -> bool {
-        let (tx_opt, a_count, u_count) = {
-            let mut inputs = self.pending_user_inputs.lock().await;
-            let tx_opt = inputs.get_mut(thread_id).and_then(|m| m.remove(request_id));
-            if inputs.get(thread_id).is_some_and(HashMap::is_empty) {
-                inputs.remove(thread_id);
-            }
-            let uc = inputs.get(thread_id).map_or(0, HashMap::len) as i64;
-            let ac = self
-                .pending_approvals
-                .lock()
-                .await
-                .get(thread_id)
-                .map_or(0, HashMap::len) as i64;
-            (tx_opt, ac, uc)
+        let mut turns = self.active_turns.lock().await;
+        let Some(turn) = turns.get_mut(thread_id) else {
+            return false;
         };
-        if let Some(db) = &state.db {
-            if let Ok(guard) = db.lock() {
-                let _ = guard.update_thread_pending_counts(thread_id, a_count, u_count);
-            }
+        let std::collections::hash_map::Entry::Occupied(entry) =
+            turn.user_inputs.entry(request_id.to_string())
+        else {
+            return false;
+        };
+        if !record_interaction(
+            state,
+            thread_id,
+            &turn.turn_id,
+            "userInput",
+            request_id,
+            "responding",
+            None,
+            command,
+        ) {
+            return false;
         }
-        if let Some(tx) = tx_opt {
-            tx.send(answers).is_ok()
-        } else {
-            false
+        if entry.remove().send(answers).is_err() {
+            record_interaction(
+                state,
+                thread_id,
+                &turn.turn_id,
+                "userInput",
+                request_id,
+                "uncertain",
+                None,
+                None,
+            );
+            return false;
         }
+        true
     }
 }
 
@@ -1003,6 +1080,7 @@ fn now_iso_millis() -> String {
 // ---------------------------------------------------------------------------
 
 pub struct AcpTurnParams<'a> {
+    pub additional_directories: &'a [String],
     pub state: &'a Arc<AppState>,
     pub provider: &'a str,
     pub bin_path: &'a Path,
@@ -1017,6 +1095,7 @@ pub struct AcpTurnParams<'a> {
     pub image_attachments: &'a [(PathBuf, String)],
     pub fast_tools_mcp_url: Option<&'a str>,
     pub fast_tools_mcp_token: Option<&'a str>,
+    pub connectors: &'a [(String, String)],
 }
 
 pub enum AcpTurnOutcome {
@@ -1024,6 +1103,49 @@ pub enum AcpTurnOutcome {
     Interrupted,
     FallbackToCli(String),
     Failed(String),
+}
+
+fn acp_permission_outcome(decision: &str, options: &[Value]) -> Value {
+    let kinds = match decision {
+        "acceptForSession" => ["allow_always", "allow_once"],
+        "accept" => ["allow_once", "allow_always"],
+        "decline" => ["reject_once", "reject_always"],
+        _ => return json!({"outcome":"cancelled"}),
+    };
+    for kind in kinds {
+        if let Some(id) = options
+            .iter()
+            .find(|o| o["kind"] == kind)
+            .and_then(|o| o["optionId"].as_str())
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        {
+            return json!({"outcome":"selected","optionId":id});
+        }
+    }
+    json!({"outcome":"cancelled"})
+}
+
+#[test]
+fn acp_respects_permission_scope() {
+    let options = [
+        json!({"kind":"allow_always","optionId":"all"}),
+        json!({"kind":"allow_once","optionId":" once "}),
+    ];
+    assert_eq!(
+        acp_permission_outcome("accept", &options)["optionId"],
+        "once"
+    );
+    assert_eq!(
+        acp_permission_outcome("acceptForSession", &options)["optionId"],
+        "all"
+    );
+    for decision in ["decline", "cancel"] {
+        assert_eq!(
+            acp_permission_outcome(decision, &options),
+            json!({"outcome":"cancelled"})
+        );
+    }
 }
 
 pub fn provider_supports_acp(provider: &str) -> bool {
@@ -1129,7 +1251,7 @@ where
             "method": "initialize",
             "params": {
                 "protocolVersion": 1,
-                "clientCapabilities": {},
+                "clientCapabilities": if params.additional_directories.is_empty() { json!({}) } else { json!({"sessionCapabilities":{"additionalDirectories":{}}}) },
                 "clientInfo": { "name": "saint", "version": env!("CARGO_PKG_VERSION") }
             }
         }),
@@ -1140,7 +1262,7 @@ where
         return AcpTurnOutcome::FallbackToCli(e);
     }
 
-    let mcp_servers_val = match (params.fast_tools_mcp_url, params.fast_tools_mcp_token) {
+    let mut mcp_servers_val = match (params.fast_tools_mcp_url, params.fast_tools_mcp_token) {
         (Some(url), Some(token)) => json!([{
             "name": "saint-fast-tools",
             "type": "http",
@@ -1150,6 +1272,18 @@ where
         _ => json!([]),
     };
 
+    if let (Some(servers), Some(token)) =
+        (mcp_servers_val.as_array_mut(), params.fast_tools_mcp_token)
+    {
+        for (name, url) in params.connectors {
+            servers.push(json!({"name":name,"type":"http","url":url,
+                "headers":[{"name":"Authorization","value":format!("Bearer {token}")}]}));
+        }
+    }
+    let mut session_params = json!({"cwd": cwd_str, "mcpServers": mcp_servers_val});
+    if !params.additional_directories.is_empty() {
+        session_params["additionalDirectories"] = json!(params.additional_directories);
+    }
     let target_model_label = params
         .model
         .filter(|m| !m.is_empty() && *m != "default" && *m != "auto")
@@ -1198,40 +1332,25 @@ where
                                         .and_then(Value::as_array)
                                         .cloned()
                                         .unwrap_or_default();
-                                    let pick_option = |prefer_allow: bool| -> String {
-                                        if prefer_allow {
-                                            options.iter()
-                                                .find(|o| matches!(o.get("kind").and_then(Value::as_str), Some("allow_always" | "allow_once")))
-                                                .or_else(|| options.first())
-                                                .and_then(|o| o.get("optionId"))
-                                                .and_then(Value::as_str)
-                                                .unwrap_or("allow_once")
-                                                .to_string()
-                                        } else {
-                                            options.iter()
-                                                .find(|o| matches!(o.get("kind").and_then(Value::as_str), Some("reject_once" | "reject_always")))
-                                                .and_then(|o| o.get("optionId"))
-                                                .and_then(Value::as_str)
-                                                .unwrap_or("reject_once")
-                                                .to_string()
-                                        }
-                                    };
-
-                                    let chosen_opt = if params.runtime_mode == "approval-required" {
-                                        let approval_req_id = format!("apr-{}", Uuid::new_v4());
+                                    let approval_req_id = format!("apr-{}", Uuid::new_v4());
+                                    let outcome = if params.runtime_mode == "approval-required" {
                                         let title = val
                                             .pointer("/params/toolCall/title")
                                             .and_then(Value::as_str)
                                             .unwrap_or("Tool approval requested");
-                                        let rx = params
+                                        let Some(rx) = params
                                             .state
                                             .turn_runtime
                                             .register_pending_approval(
                                                 params.state,
                                                 params.thread_id,
+                                                params.turn_id,
                                                 &approval_req_id,
                                             )
-                                            .await;
+                                            .await else {
+                                                let _ = child.kill().await;
+                                                return AcpTurnOutcome::Interrupted;
+                                            };
                                         emit_act(
                                             params.state,
                                             params.thread_id,
@@ -1252,18 +1371,25 @@ where
                                             }
                                             res = rx => res.unwrap_or_else(|_| "decline".to_string()),
                                         };
-                                        pick_option(matches!(decision.as_str(), "accept" | "acceptForSession"))
+                                        acp_permission_outcome(&decision, &options)
                                     } else {
-                                        pick_option(true)
+                                        acp_permission_outcome("accept", &options)
                                     };
 
-                                    let _ = send_rpc(&mut stdin, json!({
+                                    let sent = send_rpc(&mut stdin, json!({
                                         "jsonrpc": "2.0",
                                         "id": req_id,
                                         "result": {
-                                            "outcome": { "outcome": "selected", "optionId": chosen_opt }
+                                            "outcome": outcome
                                         }
                                     })).await;
+                                    if let Err(error) = settle_response(
+                                        params.state, params.thread_id, params.turn_id, "approval",
+                                        (params.runtime_mode == "approval-required").then_some(approval_req_id.as_str()), sent,
+                                    ) {
+                                        let _ = child.kill().await;
+                                        return AcpTurnOutcome::Failed(error);
+                                    }
                                 }
                                 continue;
                             }
@@ -1371,7 +1497,7 @@ where
                                     "jsonrpc": "2.0",
                                     "id": new_id,
                                     "method": "session/new",
-                                    "params": { "cwd": cwd_str, "mcpServers": mcp_servers_val }
+                                    "params": session_params
                                 })).await {
                                     let _ = child.kill().await;
                                     return AcpTurnOutcome::Failed(e);
@@ -1395,12 +1521,14 @@ where
                             next_id += 1;
                             session_req_id = Some(sid_req);
                             let send_res = if let Some(rid) = params.resume_id {
+                                let mut resume_params = session_params.clone();
+                                resume_params["sessionId"] = json!(rid);
                                 if supports_resume {
                                     send_rpc(&mut stdin, json!({
                                         "jsonrpc": "2.0",
                                         "id": sid_req,
                                         "method": "session/resume",
-                                        "params": { "sessionId": rid, "cwd": cwd_str, "mcpServers": mcp_servers_val }
+                                        "params": resume_params
                                     })).await
                                 } else {
                                     suppress_load_replay = true;
@@ -1408,7 +1536,7 @@ where
                                         "jsonrpc": "2.0",
                                         "id": sid_req,
                                         "method": "session/load",
-                                        "params": { "sessionId": rid, "cwd": cwd_str, "mcpServers": mcp_servers_val }
+                                        "params": resume_params
                                     })).await
                                 }
                             } else {
@@ -1416,7 +1544,7 @@ where
                                     "jsonrpc": "2.0",
                                     "id": sid_req,
                                     "method": "session/new",
-                                    "params": { "cwd": cwd_str, "mcpServers": mcp_servers_val }
+                                    "params": session_params
                                 })).await
                             };
                             if let Err(e) = send_res {
@@ -1545,6 +1673,7 @@ where
 // ---------------------------------------------------------------------------
 
 pub struct CodexAppServerTurnParams<'a> {
+    pub additional_directories: &'a [String],
     pub state: &'a Arc<AppState>,
     pub bin_path: &'a Path,
     pub thread_id: &'a str,
@@ -1560,6 +1689,7 @@ pub struct CodexAppServerTurnParams<'a> {
     pub image_attachments: &'a [(PathBuf, String)],
     pub fast_tools_mcp_url: Option<&'a str>,
     pub fast_tools_mcp_token: Option<&'a str>,
+    pub connectors: &'a [(String, String)],
 }
 
 pub enum CodexTurnOutcome {
@@ -1577,8 +1707,30 @@ fn map_codex_runtime_mode(runtime_mode: &str) -> (&'static str, &'static str, &'
     }
 }
 
+/// Summary of the tool row a Codex item shows, or `None` for items that are not tool calls.
+pub(crate) fn codex_tool_activity_summary(item_type: &str, item: &Value) -> Option<String> {
+    Some(match item_type {
+        "commandExecution" | "command_execution" => format!(
+            "Ran {}",
+            item.get("command")
+                .and_then(Value::as_str)
+                .unwrap_or("command")
+        ),
+        "fileChange" | "file_change" => "Edited files".to_string(),
+        "mcpToolCall" | "mcp_tool_call" => format!(
+            "Called {}",
+            item.get("tool")
+                .and_then(Value::as_str)
+                .unwrap_or("MCP tool")
+        ),
+        "webSearch" | "web_search" => "Searched web".to_string(),
+        "collabAgentToolCall" | "collabToolCall" | "subAgentActivity" => "Subagent".to_string(),
+        _ => return None,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
-pub async fn run_codex_app_server_turn<FDelta, FAct, FReason, FSeal>(
+pub(crate) async fn run_codex_app_server_turn<FDelta, FAct, FReason, FSeal>(
     params: &CodexAppServerTurnParams<'_>,
     cancel_rx: &mut oneshot::Receiver<()>,
     steer_rx: &mut mpsc::UnboundedReceiver<String>,
@@ -1586,6 +1738,8 @@ pub async fn run_codex_app_server_turn<FDelta, FAct, FReason, FSeal>(
     observed_resume_id: &mut Option<String>,
     reasoning: &mut ReasoningTracker,
     segment: &mut AssistantSegment,
+    subagents: &mut NativeSubagentMaterializer,
+    child_streams: &mut ChildConversationStreams,
     emit_delta: &FDelta,
     emit_act: &FAct,
     emit_reasoning: &FReason,
@@ -1616,6 +1770,7 @@ where
             "mcp_servers.saint_fast_tools.bearer_token_env_var=\"SAINT_FAST_TOOLS_MCP_TOKEN\"",
         ]);
         cmd.env("SAINT_FAST_TOOLS_MCP_TOKEN", token);
+        crate::rpc::server_and_provider::mcp::configure_codex(&mut cmd, params.connectors);
     }
     cmd.arg("app-server")
         .stdin(Stdio::piped())
@@ -1692,6 +1847,8 @@ where
     let mut next_id: u64 = 2;
     let mut thread_open_req_id: Option<u64> = None;
     let mut turn_start_req_id: Option<u64> = None;
+    // Sub-agent conversations the root conversation launches write to their own child threads.
+    let mut conversation_router = CodexConversationRouter::default();
 
     loop {
         tokio::select! {
@@ -1737,6 +1894,37 @@ where
                         // Handle server -> client JSON-RPC requests & notifications
                         if let Some(method) = val.get("method").and_then(Value::as_str) {
                             let rpc_id = val.get("id").cloned();
+                            // Notifications of a child conversation go to its child thread, and
+                            // its lifecycle (a child `turn/completed`) never ends this turn.
+                            // Server requests (approvals, user input) stay on this thread.
+                            if rpc_id.is_none() {
+                                let notification_params = val.get("params").cloned().unwrap_or(Value::Null);
+                                match conversation_router.route(
+                                    params.state,
+                                    subagents,
+                                    method,
+                                    &notification_params,
+                                    turn_start_req_id.is_some(),
+                                ) {
+                                    CodexNotificationTarget::Parent => {}
+                                    CodexNotificationTarget::Drop => continue,
+                                    CodexNotificationTarget::Child { thread_id: child_thread_id, .. } => {
+                                        handle_codex_child_notification(
+                                            params.state,
+                                            subagents,
+                                            child_streams,
+                                            &child_thread_id,
+                                            method,
+                                            &notification_params,
+                                            emit_delta,
+                                            emit_act,
+                                            emit_reasoning,
+                                            seal_message,
+                                        );
+                                        continue;
+                                    }
+                                }
+                            }
                             match method {
                                 "item/commandExecution/requestApproval"
                                 | "item/fileChange/requestApproval"
@@ -1744,15 +1932,18 @@ where
                                 | "item/permissions/requestApproval"
                                 | "mcpServer/elicitation/request" => {
                                     if let Some(id_val) = rpc_id {
+                                        let req_id = format!("apr-{}", Uuid::new_v4());
                                         let decision = if params.runtime_mode == "full-access" {
                                             "accept".to_string()
                                         } else {
-                                            let req_id = format!("apr-{}", Uuid::new_v4());
-                                            let rx = params
+                                            let Some(rx) = params
                                                 .state
                                                 .turn_runtime
-                                                .register_pending_approval(params.state, params.thread_id, &req_id)
-                                                .await;
+                                                .register_pending_approval(params.state, params.thread_id, params.turn_id, &req_id)
+                                                .await else {
+                                                    let _ = child.kill().await;
+                                                    return CodexTurnOutcome::Interrupted;
+                                                };
                                             let summary = val
                                                 .pointer("/params/command")
                                                 .or_else(|| val.pointer("/params/reason"))
@@ -1794,21 +1985,31 @@ where
                                         } else {
                                             json!({ "decision": decision })
                                         };
-                                        let _ = send_rpc(&mut stdin, json!({
+                                        let sent = send_rpc(&mut stdin, json!({
                                             "jsonrpc": "2.0",
                                             "id": id_val,
                                             "result": result_body,
                                         })).await;
+                                        if let Err(error) = settle_response(
+                                            params.state, params.thread_id, params.turn_id, "approval",
+                                            (params.runtime_mode != "full-access").then_some(req_id.as_str()), sent,
+                                        ) {
+                                            let _=child.kill().await;
+                                            return CodexTurnOutcome::Failed(error);
+                                        }
                                     }
                                 }
                                 "item/tool/requestUserInput" => {
                                     if let Some(id_val) = rpc_id {
                                         let req_id = format!("uin-{}", Uuid::new_v4());
-                                        let rx = params
+                                        let Some(rx) = params
                                             .state
                                             .turn_runtime
-                                            .register_pending_user_input(params.state, params.thread_id, &req_id)
-                                            .await;
+                                            .register_pending_user_input(params.state, params.thread_id, params.turn_id, &req_id)
+                                            .await else {
+                                                let _ = child.kill().await;
+                                                return CodexTurnOutcome::Interrupted;
+                                            };
                                         emit_act(
                                             params.state,
                                             params.thread_id,
@@ -1826,13 +2027,26 @@ where
                                                 let _ = child.kill().await;
                                                 return CodexTurnOutcome::Interrupted;
                                             }
-                                            res = rx => res.unwrap_or_else(|_| json!({})),
+                                            res = rx => match res {
+                                                Ok(value) => value,
+                                                Err(_) => {
+                                                    let _ = child.kill().await;
+                                                    return CodexTurnOutcome::Interrupted;
+                                                }
+                                            },
                                         };
-                                        let _ = send_rpc(&mut stdin, json!({
+                                        let sent = send_rpc(&mut stdin, json!({
                                             "jsonrpc": "2.0",
                                             "id": id_val,
                                             "result": { "answers": answers },
                                         })).await;
+                                        if let Err(error) = settle_response(
+                                            params.state, params.thread_id, params.turn_id, "userInput",
+                                            Some(req_id.as_str()), sent,
+                                        ) {
+                                            let _=child.kill().await;
+                                            return CodexTurnOutcome::Failed(error);
+                                        }
                                     }
                                 }
                                 "item/agentMessage/delta" => {
@@ -1915,22 +2129,7 @@ where
                                             }
                                             current_reasoning = None;
                                         }
-                                        if matches!(
-                                            itype,
-                                            "commandExecution" | "command_execution" | "fileChange" | "file_change" | "mcpToolCall" | "mcp_tool_call" | "webSearch" | "web_search"
-                                        ) {
-                                            let summary = match itype {
-                                                "commandExecution" | "command_execution" => format!(
-                                                    "Ran {}",
-                                                    item.get("command").and_then(Value::as_str).unwrap_or("command")
-                                                ),
-                                                "fileChange" | "file_change" => "Edited files".to_string(),
-                                                "mcpToolCall" | "mcp_tool_call" => format!(
-                                                    "Called {}",
-                                                    item.get("tool").and_then(Value::as_str).unwrap_or("MCP tool")
-                                                ),
-                                                _ => "Searched web".to_string(),
-                                            };
+                                        if let Some(summary) = codex_tool_activity_summary(itype, item) {
                                             emit_act(
                                                 params.state,
                                                 params.thread_id,
@@ -2072,6 +2271,7 @@ where
                             }
                             *observed_resume_id = Some(ptid.clone());
                             provider_thread_id = Some(ptid.clone());
+                            conversation_router.set_root(&ptid);
 
                             let mut input_items: Vec<Value> = Vec::new();
                             let prompt_text = if params.prompt.trim().is_empty() && !params.image_attachments.is_empty() {
@@ -2094,6 +2294,12 @@ where
                                 // Ask for readable reasoning summaries; Codex omits them otherwise.
                                 "summary": "auto",
                             });
+                            if sandbox == "workspace-write" && !params.additional_directories.is_empty() {
+                                turn_params["sandboxPolicy"] = json!({
+                                    "type": "workspaceWrite",
+                                    "writableRoots": params.additional_directories,
+                                });
+                            }
                             if let Some(m) = params.model.filter(|m| !m.is_empty() && *m != "default" && *m != "auto") {
                                 turn_params["model"] = json!(m);
                             }
@@ -2238,256 +2444,6 @@ pub async fn query_codex_catalog_or_limits(
 
     let _ = child.kill().await;
     res
-}
-
-// ---------------------------------------------------------------------------
-// Local CLI Project Import Discovery (`orchestration.listProjectImports`)
-// ---------------------------------------------------------------------------
-
-fn normalize_import_workspace_key(path: &str) -> String {
-    let trimmed = path.trim().trim_end_matches(['/', '\\']);
-    let unified = trimmed.replace('\\', "/");
-    if cfg!(windows) {
-        unified.to_lowercase()
-    } else {
-        unified
-    }
-}
-
-fn system_time_iso(time: Option<std::time::SystemTime>) -> String {
-    match time {
-        Some(t) => chrono::DateTime::<chrono::Utc>::from(t)
-            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-        None => chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-    }
-}
-
-pub fn discover_local_project_imports(
-    home_dir: &Path,
-    providers: &[String],
-    existing_projects: &HashMap<String, String>,
-) -> (Vec<Value>, Vec<Value>) {
-    let wanted: HashSet<&str> = if providers.is_empty() {
-        ["claudeAgent", "codex"].into_iter().collect()
-    } else {
-        providers
-            .iter()
-            .map(String::as_str)
-            .filter(|p| matches!(*p, "claudeAgent" | "codex"))
-            .collect()
-    };
-
-    struct ProjectAcc {
-        workspace_root: String,
-        providers: std::collections::BTreeSet<&'static str>,
-        threads: Vec<Value>,
-    }
-
-    let mut grouped: std::collections::BTreeMap<String, ProjectAcc> =
-        std::collections::BTreeMap::new();
-    let mut sources: Vec<Value> = Vec::new();
-
-    if wanted.contains("claudeAgent") {
-        let dir = home_dir.join(".claude").join("projects");
-        if let Ok(rd) = std::fs::read_dir(&dir) {
-            for entry in rd.flatten() {
-                if !entry.path().is_dir() {
-                    continue;
-                }
-                if let Ok(files) = std::fs::read_dir(entry.path()) {
-                    for f in files.flatten() {
-                        let fpath = f.path();
-                        if fpath.extension().and_then(|s| s.to_str()) != Some("jsonl") {
-                            continue;
-                        }
-                        let mut cwd_opt: Option<String> = None;
-                        let mut title_opt: Option<String> = None;
-                        if let Ok(file) = std::fs::File::open(&fpath) {
-                            use std::io::BufRead;
-                            let reader = std::io::BufReader::new(file);
-                            for line in reader.lines().take(25).flatten() {
-                                if let Ok(v) = serde_json::from_str::<Value>(&line) {
-                                    if cwd_opt.is_none() {
-                                        if let Some(c) = v.get("cwd").and_then(Value::as_str) {
-                                            if !c.trim().is_empty() {
-                                                cwd_opt = Some(c.trim().to_string());
-                                            }
-                                        }
-                                    }
-                                    if title_opt.is_none() {
-                                        if let Some(t) = v
-                                            .pointer("/message/content")
-                                            .and_then(Value::as_str)
-                                            .or_else(|| v.get("summary").and_then(Value::as_str))
-                                        {
-                                            let trimmed = t.trim();
-                                            if !trimmed.is_empty() {
-                                                title_opt =
-                                                    Some(trimmed.chars().take(80).collect());
-                                            }
-                                        }
-                                    }
-                                    if cwd_opt.is_some() && title_opt.is_some() {
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                        let Some(cwd) = cwd_opt else {
-                            continue;
-                        };
-                        let stem = fpath
-                            .file_stem()
-                            .and_then(|s| s.to_str())
-                            .unwrap_or("session");
-                        let meta = std::fs::metadata(&fpath).ok();
-                        let updated_at =
-                            system_time_iso(meta.as_ref().and_then(|m| m.modified().ok()));
-                        let created_at = system_time_iso(
-                            meta.as_ref()
-                                .and_then(|m| m.created().ok().or_else(|| m.modified().ok())),
-                        );
-                        let norm = normalize_import_workspace_key(&cwd);
-                        if norm.is_empty() {
-                            continue;
-                        }
-                        let acc = grouped.entry(norm).or_insert_with(|| ProjectAcc {
-                            workspace_root: cwd.clone(),
-                            providers: std::collections::BTreeSet::new(),
-                            threads: Vec::new(),
-                        });
-                        acc.providers.insert("claudeAgent");
-                        acc.threads.push(json!({
-                            "key": format!("claudeAgent:{stem}"),
-                            "provider": "claudeAgent",
-                            "title": title_opt.unwrap_or_else(|| stem.to_string()),
-                            "cwd": cwd,
-                            "createdAt": created_at,
-                            "updatedAt": updated_at,
-                            "archived": false,
-                            "alreadyImported": false,
-                        }));
-                    }
-                }
-            }
-        }
-        sources.push(json!({ "provider": "claudeAgent", "error": Value::Null }));
-    }
-
-    if wanted.contains("codex") {
-        let dir = home_dir.join(".codex").join("sessions");
-        if dir.is_dir() {
-            for entry in walkdir::WalkDir::new(&dir)
-                .max_depth(4)
-                .into_iter()
-                .flatten()
-            {
-                let fpath = entry.path();
-                if fpath.extension().and_then(|s| s.to_str()) != Some("jsonl") {
-                    continue;
-                }
-                let mut cwd_opt: Option<String> = None;
-                let mut title_opt: Option<String> = None;
-                if let Ok(file) = std::fs::File::open(fpath) {
-                    use std::io::BufRead;
-                    let reader = std::io::BufReader::new(file);
-                    for line in reader.lines().take(20).flatten() {
-                        if let Ok(v) = serde_json::from_str::<Value>(&line) {
-                            if cwd_opt.is_none() {
-                                if let Some(cwd) = v
-                                    .pointer("/payload/cwd")
-                                    .or_else(|| v.get("cwd"))
-                                    .and_then(Value::as_str)
-                                {
-                                    if !cwd.trim().is_empty() {
-                                        cwd_opt = Some(cwd.trim().to_string());
-                                    }
-                                }
-                            }
-                            if title_opt.is_none() {
-                                if let Some(t) = v
-                                    .pointer("/payload/message")
-                                    .or_else(|| v.pointer("/payload/text"))
-                                    .and_then(Value::as_str)
-                                {
-                                    let trimmed = t.trim();
-                                    if !trimmed.is_empty() {
-                                        title_opt = Some(trimmed.chars().take(80).collect());
-                                    }
-                                }
-                            }
-                            if cwd_opt.is_some() && title_opt.is_some() {
-                                break;
-                            }
-                        }
-                    }
-                }
-                let Some(cwd) = cwd_opt else {
-                    continue;
-                };
-                let stem = fpath
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("session");
-                let meta = std::fs::metadata(fpath).ok();
-                let updated_at = system_time_iso(meta.as_ref().and_then(|m| m.modified().ok()));
-                let created_at = system_time_iso(
-                    meta.as_ref()
-                        .and_then(|m| m.created().ok().or_else(|| m.modified().ok())),
-                );
-                let norm = normalize_import_workspace_key(&cwd);
-                if norm.is_empty() {
-                    continue;
-                }
-                let acc = grouped.entry(norm).or_insert_with(|| ProjectAcc {
-                    workspace_root: cwd.clone(),
-                    providers: std::collections::BTreeSet::new(),
-                    threads: Vec::new(),
-                });
-                acc.providers.insert("codex");
-                acc.threads.push(json!({
-                    "key": format!("codex:{stem}"),
-                    "provider": "codex",
-                    "title": title_opt.unwrap_or_else(|| stem.to_string()),
-                    "cwd": cwd,
-                    "createdAt": created_at,
-                    "updatedAt": updated_at,
-                    "archived": false,
-                    "alreadyImported": false,
-                }));
-            }
-        }
-        sources.push(json!({ "provider": "codex", "error": Value::Null }));
-    }
-
-    let projects: Vec<Value> = grouped
-        .into_iter()
-        .map(|(norm_key, acc)| {
-            let name = Path::new(&acc.workspace_root)
-                .file_name()
-                .and_then(|s| s.to_str())
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or(&acc.workspace_root)
-                .to_string();
-            let existing_id = existing_projects
-                .get(&norm_key)
-                .cloned()
-                .map(Value::String)
-                .unwrap_or(Value::Null);
-            let provs: Vec<&str> = acc.providers.into_iter().collect();
-            json!({
-                "key": acc.workspace_root,
-                "title": name,
-                "workspaceRoot": acc.workspace_root,
-                "directoryExists": Path::new(&acc.workspace_root).is_dir(),
-                "existingProjectId": existing_id,
-                "providers": provs,
-                "threads": acc.threads,
-            })
-        })
-        .collect();
-
-    (projects, sources)
 }
 
 #[cfg(test)]

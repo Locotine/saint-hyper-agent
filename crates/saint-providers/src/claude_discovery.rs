@@ -527,6 +527,9 @@ fn select_descriptor(
 }
 
 /// `getProviderOptionDescriptors({ provider: "claudeAgent", caps })` on legacy capabilities.
+/// Shared wording for Saint's automatic effort routing (TypeScript `getProviderOptionDescriptors`).
+pub const AUTO_EFFORT_DESCRIPTION: &str = "Matches effort to task complexity and escalates after errors";
+
 fn option_descriptors(caps: &Caps) -> Vec<Value> {
     let mut out = Vec::new();
     let efforts: Vec<&EffortOption> = caps
@@ -542,7 +545,12 @@ fn option_descriptors(caps: &Caps) -> Vec<Value> {
         let auto = non_injected >= 2;
         let mut options: Vec<Value> = Vec::new();
         if auto {
-            options.push(json!({ "id": "auto", "label": "Auto", "isDefault": true }));
+            options.push(json!({
+                "id": "auto",
+                "label": "Auto",
+                "description": AUTO_EFFORT_DESCRIPTION,
+                "isDefault": true,
+            }));
         }
         for o in efforts.iter().filter(|o| !auto || o.value != "auto") {
             let mut row = json!({ "id": o.value, "label": o.label });
@@ -752,7 +760,7 @@ mod tests {
         assert_eq!(effort["currentValue"], "auto");
         assert_eq!(
             effort["options"][0],
-            json!({ "id": "auto", "label": "Auto", "isDefault": true })
+            json!({ "id": "auto", "label": "Auto", "description": AUTO_EFFORT_DESCRIPTION, "isDefault": true })
         );
         assert_eq!(effort["options"][6]["description"], "xhigh + workflows");
         assert!(effort["options"][3].get("isDefault").is_none());

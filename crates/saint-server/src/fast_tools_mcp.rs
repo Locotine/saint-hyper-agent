@@ -37,7 +37,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-fn authorize_request(headers: &HeaderMap, expected_token: &str) -> bool {
+pub(crate) fn authorize_request(headers: &HeaderMap, expected_token: &str) -> bool {
     let Some(raw) = headers
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -55,6 +55,7 @@ pub(crate) type Grants = Arc<std::sync::Mutex<HashMap<String, Grant>>>;
 pub(crate) struct Grant {
     pub cwd: String,
     pub writable: bool,
+    pub connectors: Vec<(String, String)>,
 }
 impl Grant {
     fn allows(&self, name: &str) -> bool {
@@ -475,6 +476,7 @@ mod tests {
         let grant = Grant {
             cwd: ".".into(),
             writable: false,
+            connectors: Vec::new(),
         };
         let result = dispatch_fast_tool_sync(
             "saint_batch",
@@ -504,6 +506,7 @@ mod tests {
             &Grant {
                 cwd: cwd.clone(),
                 writable: false,
+                connectors: Vec::new(),
             },
         )
         .expect("repo_map succeeds");
@@ -520,6 +523,7 @@ mod tests {
             &Grant {
                 cwd: cwd.clone(),
                 writable: false,
+                connectors: Vec::new(),
             },
         )
         .expect("batch succeeds");

@@ -12,6 +12,8 @@
  * Usage: bun scripts/rust-contract-conformance.ts [--skip-build] [--bin path] [--json]
  * Add --compare-server path/to/apps/server/src/index.ts to replay against a trusted TypeScript checkout.
  * Add --dump file.json to also write both servers' normalized replies for review.
+ * Windows comparisons can exercise computer input with SAINT_COMPUTER_BACKEND=fake.
+ * Device cases on Windows only check responses for a missing simulator.
  * Comparison exits nonzero on any untested RPC, inconclusive case or observed difference.
  * The default mode exits 1 when any reply does not match its contract.
  */
@@ -202,6 +204,7 @@ function failureCode(exit: unknown): { code?: string; message?: string } {
 }
 
 interface StreamHandle {
+  readonly payload: unknown;
   readonly items: unknown[];
   readonly chunks: unknown[][];
   readonly getExit: () => unknown | undefined;
@@ -297,6 +300,7 @@ class RpcSocket {
     });
     this.socket.send(JSON.stringify({ _tag: "Request", id, tag: method, payload, headers: [] }));
     return {
+      payload,
       items,
       chunks,
       getExit: () => exitFrame,
@@ -646,7 +650,7 @@ async function seedFixtures(
   };
 }
 
-function validateStreamChunks(
+function checkStreamChunks(
   name: string,
   method: string,
   rpc: AnyRpc,
@@ -716,8 +720,8 @@ function normalize(home: string, value: unknown): unknown {
   return canonical(value);
 }
 
-async function run(samples: Sample[], entry?: string): Promise<CaseResult[]> {
-  if (!entry && !SKIP_BUILD) {
+async function run(samples: Sample[], entry?: string, terminalOnly = false): Promise<CaseResult[]> {
+  if (!entry && !SKIP_BUILD && !terminalOnly) {
     const build = spawnSync("cargo", ["build", "-p", "saint-server"], {
       cwd: ROOT,
       stdio: "inherit",
@@ -742,17 +746,15 @@ async function run(samples: Sample[], entry?: string): Promise<CaseResult[]> {
   delete env.SAINT_IDLE_EXIT_MS;
   delete env.SAINT_CLIENT_SCOPED;
   delete env.SAINT_PUBLIC_URL;
-  if (reference) {
-    Object.assign(env, {
-      HOME: home,
-      USERPROFILE: home,
-      CODEX_HOME: path.join(home, "codex"),
-      CLAUDE_CONFIG_DIR: path.join(home, "claude"),
-    });
-    for (const key of Object.keys(env))
-      if (/(?:TOKEN|PASSWORD|API_KEY|SECRET|HOST_SOCKET|HOST_CAPABILITY)$/i.test(key))
-        delete env[key];
-  }
+  Object.assign(env, {
+    HOME: home,
+    USERPROFILE: home,
+    CODEX_HOME: path.join(home, "codex"),
+    CLAUDE_CONFIG_DIR: path.join(home, "claude"),
+  });
+  for (const key of Object.keys(env))
+    if (/(?:TOKEN|PASSWORD|API_KEY|SECRET|HOST_SOCKET|HOST_CAPABILITY)$/i.test(key))
+      delete env[key];
   const child = spawn(
     entry ? process.execPath : BIN,
     [
@@ -790,6 +792,26 @@ async function run(samples: Sample[], entry?: string): Promise<CaseResult[]> {
     );
     const rpcs = collectRpcs();
 
+    const validateStreamChunks = (...args: Parameters<typeof checkStreamChunks>): CaseResult => {
+      const [name, method, , stream] = args;
+      const result = checkStreamChunks(...args);
+      if (reference) {
+        const output = { exit: stream.getExit(), items: stream.items };
+        samples.push({
+          name,
+          method,
+          input: fingerprint(home, stream.payload),
+          output: fingerprint(home, output),
+          kind:
+            result.outcome.kind !== "ok" ? "invalid" : stream.items.length ? "events" : "silent",
+          ...(DUMP
+            ? { value: { input: normalize(home, stream.payload), output: normalize(home, output) } }
+            : {}),
+        });
+      }
+      return result;
+    };
+
     const callWithValue: CallFn = async (name, method, payload, expect, mustSucceed = false) => {
       const rpc = rpcs.get(method);
       if (!rpc) {
@@ -799,19 +821,35 @@ async function run(samples: Sample[], entry?: string): Promise<CaseResult[]> {
         };
       }
       const decode = decoders(rpc);
-      const { chunks, exit } = await socket.request(
-        method,
-        payload,
-        decode.isStream ? STREAM_WINDOW_MS : UNARY_TIMEOUT_MS,
-        decode.isStream,
-      );
+      const finiteStream = method === "git.createDetachedWorktree";
+      const connection =
+        method === "bootstrap.negotiate"
+          ? await RpcSocket.open(`ws://127.0.0.1:${port}/ws/bootstrap`, base)
+          : socket;
+      const { chunks, exit } = await connection
+        .request(
+          method,
+          payload,
+          decode.isStream && !finiteStream ? STREAM_WINDOW_MS : UNARY_TIMEOUT_MS,
+          decode.isStream,
+        )
+        .finally(() => {
+          if (connection !== socket) connection.close();
+        });
       if (reference) {
-        const reply = exit as { _tag?: string } | undefined;
+        const reply = exit as { _tag?: string; value?: { redirectUrl?: string } } | undefined;
+        // Only the exact callback for this run's ephemeral listener is equivalent.
+        const comparedExit =
+          method === "server.getMcpConnectorSetup" &&
+          reply?.value?.redirectUrl === base + "/oauth/mcp/callback"
+            ? { ...reply, value: { ...reply.value, redirectUrl: "<listener>/oauth/mcp/callback" } }
+            : exit;
+        const output = { exit: comparedExit, items: chunks.flat() };
         samples.push({
           name,
           method,
           input: fingerprint(home, payload),
-          output: fingerprint(home, { exit, items: chunks.flat() }),
+          output: fingerprint(home, output),
           kind:
             reply?._tag ??
             (decode.isStream ? (chunks.flat().length ? "events" : "silent") : "timeout"),
@@ -819,7 +857,7 @@ async function run(samples: Sample[], entry?: string): Promise<CaseResult[]> {
             ? {
                 value: {
                   input: normalize(home, payload),
-                  output: normalize(home, { exit, items: chunks.flat() }),
+                  output: normalize(home, output),
                 },
               }
             : {}),
@@ -840,13 +878,14 @@ async function run(samples: Sample[], entry?: string): Promise<CaseResult[]> {
       }
       if (exit === undefined) {
         return {
-          result: decode.isStream
-            ? { name, method, outcome: { kind: "ok", detail: `${chunks.length} chunk(s)` } }
-            : {
-                name,
-                method,
-                outcome: { kind: "timeout", detail: `no reply in ${UNARY_TIMEOUT_MS}ms` },
-              },
+          result:
+            decode.isStream && !finiteStream
+              ? { name, method, outcome: { kind: "ok", detail: `${chunks.length} chunk(s)` } }
+              : {
+                  name,
+                  method,
+                  outcome: { kind: "timeout", detail: `no reply in ${UNARY_TIMEOUT_MS}ms` },
+                },
           value: undefined,
         };
       }
@@ -884,6 +923,19 @@ async function run(samples: Sample[], entry?: string): Promise<CaseResult[]> {
         };
       }
       const rawValue = (exit as { value?: unknown }).value;
+      if (
+        finiteStream &&
+        !chunks.flat().some((item) => (item as { kind?: string }).kind === "completed")
+      ) {
+        return {
+          result: {
+            name,
+            method,
+            outcome: { kind: "mismatch", detail: "worktree setup did not complete" },
+          },
+          value: undefined,
+        };
+      }
       const problem = expect?.(rawValue);
       return {
         result: problem
@@ -915,6 +967,81 @@ async function run(samples: Sample[], entry?: string): Promise<CaseResult[]> {
       };
     };
 
+    // Keep PTY teardown independent of dev-server process teardown on Windows.
+    if (terminalOnly) {
+      const seed = { threadId: crypto.randomUUID(), cwd: home };
+      const termStream = socket.openStream("terminal.subscribeEvents", {});
+      results.push(
+        await call(
+          "terminal.open",
+          "terminal.open",
+          { threadId: seed.threadId, terminalId: "conf-term", cwd: seed.cwd, cols: 80, rows: 24 },
+          undefined,
+          true,
+        ),
+        await call(
+          "terminal.write",
+          "terminal.write",
+          { threadId: seed.threadId, terminalId: "conf-term", data: "echo ok\n" },
+          undefined,
+          true,
+        ),
+        await call(
+          "terminal.ackOutput",
+          "terminal.ackOutput",
+          { threadId: seed.threadId, terminalId: "conf-term", bytes: 128 },
+          undefined,
+          true,
+        ),
+        await call(
+          "terminal.resize",
+          "terminal.resize",
+          { threadId: seed.threadId, terminalId: "conf-term", cols: 100, rows: 30 },
+          undefined,
+          true,
+        ),
+        await call(
+          "terminal.clear",
+          "terminal.clear",
+          { threadId: seed.threadId, terminalId: "conf-term" },
+          undefined,
+          true,
+        ),
+        await call(
+          "terminal.restart",
+          "terminal.restart",
+          { threadId: seed.threadId, terminalId: "conf-term", cwd: seed.cwd, cols: 100, rows: 30 },
+          (value) =>
+            (value as { status: string }).status === "running" ? null : "terminal not running",
+          true,
+        ),
+        await call(
+          "terminal.close",
+          "terminal.close",
+          { threadId: seed.threadId, terminalId: "conf-term" },
+          undefined,
+          true,
+        ),
+      );
+      await termStream.waitFor((items) =>
+        items.some((e) => (e as { type?: string }).type === "cleared"),
+      );
+      termStream.close();
+      results.push(
+        validateStreamChunks(
+          "terminal.subscribeEvents emits valid PTY events",
+          "terminal.subscribeEvents",
+          rpcs.get("terminal.subscribeEvents")!,
+          termStream,
+          (items) =>
+            items.some((e) => (e as { type?: string }).type === "cleared")
+              ? null
+              : "missing cleared terminal event",
+        ),
+      );
+      socket.close();
+      return results;
+    }
     const seed = await seedFixtures(home, callWithValue, results);
     results.push(
       await call(
@@ -978,6 +1105,37 @@ async function run(samples: Sample[], entry?: string): Promise<CaseResult[]> {
         true,
       ),
       await call(
+        "list saved MCP connectors in an isolated home",
+        "server.listMcpConnectors",
+        {},
+        (value) =>
+          Array.isArray(value) && value.length === 0 ? null : "expected no saved connectors",
+        true,
+      ),
+      await call(
+        "disconnect missing MCP connector",
+        "server.disconnectMcpConnector",
+        { connectorId: "missing-connector" },
+        (value) =>
+          (value as { disconnected?: boolean }).disconnected === false
+            ? null
+            : "unexpected disconnect",
+        true,
+      ),
+      await call("reject insecure MCP connector URL", "server.connectMcpConnector", {
+        url: "http://example.invalid/mcp",
+      }),
+      await call(
+        "MCP app callback uses the listening port",
+        "server.getMcpConnectorSetup",
+        {},
+        (value) =>
+          (value as { redirectUrl?: string }).redirectUrl === base + "/oauth/mcp/callback"
+            ? null
+            : "wrong MCP redirect",
+        true,
+      ),
+      await call(
         "seeded keybindings resolve with issues",
         "server.getConfig",
         {},
@@ -1031,7 +1189,7 @@ async function run(samples: Sample[], entry?: string): Promise<CaseResult[]> {
         await call(
           "server.updateSettings triggers settingsUpdated & keepAwake push",
           "server.updateSettings",
-          { keepAwakeMode: "off" },
+          { keepAwakeMode: "agent" },
           undefined,
           true,
         ),
@@ -1080,7 +1238,14 @@ async function run(samples: Sample[], entry?: string): Promise<CaseResult[]> {
           "server.subscribeKeepAwake",
           rpcs.get("server.subscribeKeepAwake")!,
           keepAwakeStream,
-          (items) => (items.length >= 2 ? null : `expected >= 2 events, got ${items.length}`),
+          (items) => {
+            const modes = items.map(
+              (item) => (item as { keepAwake: { mode: string } }).keepAwake.mode,
+            );
+            return modes[0] === "off" && modes.includes("agent")
+              ? null
+              : "missing off → agent transition";
+          },
         ),
       );
 
@@ -1227,6 +1392,38 @@ async function run(samples: Sample[], entry?: string): Promise<CaseResult[]> {
         { cwd, stashRef: "stash@{0}" },
         () => gitOutput("stash", "list") === "",
       );
+      const watchedDir = "workspace-watch";
+      const watchRoot = path.join(cwd, watchedDir);
+      fs.mkdirSync(watchRoot);
+      const workspaceStream = socket.openStream("projects.subscribeWorkspaceChange", {
+        cwd,
+        directories: [watchedDir],
+        watchGit: false,
+      });
+      const sawChange = (items: unknown[]) =>
+        items.some((item) => {
+          const event = item as { type?: string; directories?: string[] };
+          return event.type === "changed" && event.directories?.includes(watchedDir);
+        });
+      try {
+        // Keep writing until the watcher has subscribed, without assuming a startup delay.
+        for (let i = 0; i < 10; i++) {
+          fs.writeFileSync(path.join(watchRoot, "probe.txt"), "x".repeat(i + 1));
+          if (await workspaceStream.waitFor(sawChange, 500)) break;
+        }
+        results.push(
+          validateStreamChunks(
+            "workspace watch reports the modified directory",
+            "projects.subscribeWorkspaceChange",
+            rpcs.get("projects.subscribeWorkspaceChange")!,
+            workspaceStream,
+            (items) => (sawChange(items) ? null : "missing workspace change"),
+          ),
+        );
+      } finally {
+        workspaceStream.close();
+        fs.rmSync(watchRoot, { recursive: true, force: true });
+      }
       const fileWatch = socket.openStream("projects.subscribeFileChange", {
         cwd,
         relativePath: "README.md",
@@ -1250,6 +1447,36 @@ async function run(samples: Sample[], entry?: string): Promise<CaseResult[]> {
         { cwd, branch: "compare-local" },
         () => !!gitOutput("branch", "--list", "compare-local"),
       );
+      fs.appendFileSync(path.join(cwd, "README.md"), "stash fixture\n");
+      await local(
+        "git.stashAndCheckout",
+        { cwd, branch: "compare-local" },
+        () =>
+          gitOutput("branch", "--show-current") === "compare-local" &&
+          gitOutput("stash", "list") === "" &&
+          fs.readFileSync(path.join(cwd, "README.md"), "utf8").includes("stash fixture"),
+      );
+      const restored = await call("stash restored after checkout failure", "git.stashAndCheckout", {
+        cwd,
+        branch: "missing-branch",
+      });
+      if (
+        restored.outcome.kind === "rpc-error" &&
+        gitOutput("stash", "list") === "" &&
+        gitOutput("branch", "--show-current") === "compare-local" &&
+        fs.readFileSync(path.join(cwd, "README.md"), "utf8").includes("stash fixture")
+      ) {
+        results.push({ ...restored, outcome: { kind: "ok" } });
+      } else {
+        results.push({
+          ...restored,
+          outcome: { kind: "mismatch", detail: "Expected failed checkout with restored changes" },
+        });
+      }
+      fs.writeFileSync(
+        path.join(cwd, "README.md"),
+        fs.readFileSync(path.join(cwd, "README.md"), "utf8").replace(/stash fixture\r?\n$/, ""),
+      );
       await local(
         "git.checkout",
         { cwd, branch: "main" },
@@ -1260,76 +1487,85 @@ async function run(samples: Sample[], entry?: string): Promise<CaseResult[]> {
         fs.existsSync(path.join(tree, "README.md")),
       );
       await local("git.removeWorktree", { cwd, path: tree }, () => !fs.existsSync(tree));
+      const detached = path.join(home, "detached");
+      await local(
+        "git.createDetachedWorktree",
+        { cwd, ref: "HEAD", path: detached },
+        () =>
+          fs.existsSync(path.join(detached, "README.md")) &&
+          gitOutput("-C", detached, "rev-parse", "--abbrev-ref", "HEAD") === "HEAD",
+      );
+      if (fs.existsSync(detached)) {
+        results.push(
+          await call(
+            "remove detached worktree",
+            "git.removeWorktree",
+            { cwd, path: detached },
+            () => (fs.existsSync(detached) ? "worktree still exists" : null),
+            true,
+          ),
+        );
+      }
       const fresh = path.join(home, "fresh-repository");
       fs.mkdirSync(fresh);
       await local("git.init", { cwd: fresh }, () => fs.existsSync(path.join(fresh, ".git")));
+      const lock = path.join(fresh, ".git", "index.lock");
+      fs.writeFileSync(lock, "", { flag: "wx" });
+      await local("git.removeIndexLock", { cwd: fresh }, () => !fs.existsSync(lock));
+      gitOutput("-C", fresh, "remote", "add", "upstream", "https://github.com/fixture/example.git");
+      const pinProject = crypto.randomUUID();
+      results.push(
+        await call(
+          "create local pin project",
+          "orchestration.dispatchCommand",
+          {
+            type: "project.create",
+            commandId: crypto.randomUUID(),
+            projectId: pinProject,
+            title: "Local pins",
+            workspaceRoot: fresh,
+            createdAt: new Date().toISOString(),
+          },
+          undefined,
+          true,
+        ),
+      );
+      const foreign = await call("reject pin outside project", "pullRequests.setPinned", {
+        projectId: pinProject,
+        repository: "fixture/foreign",
+        number: 1,
+        isPinned: true,
+      });
+      results.push(
+        foreign.outcome.kind === "rpc-error" && foreign.outcome.detail.includes("does not belong")
+          ? { ...foreign, outcome: { kind: "ok" } }
+          : {
+              ...foreign,
+              outcome: { kind: "mismatch", detail: "foreign repository pin was not rejected" },
+            },
+      );
+      for (const isPinned of [true, false]) {
+        if (!isPinned) gitOutput("-C", fresh, "remote", "remove", "upstream");
+        results.push(
+          await call(
+            isPinned ? "pin local pull request" : "unpin local pull request",
+            "pullRequests.setPinned",
+            { projectId: pinProject, repository: "fixture/example", number: 1, isPinned },
+            (value) =>
+              (value as { isPinned: boolean }).isPinned === isPinned ? null : "pin mismatch",
+            true,
+          ),
+        );
+      }
+      await local("orchestration.prepareQuitResume", {
+        threadIds: [unknownThread],
+        continuationPrompt: "Continue",
+      });
       await local("flow.saveSpec", {
         projectId,
         yaml: "version: flow-v1\nname: check\nnodes:\n  - id: review\n    role: Reviewer\n    prompt: Check the sample\nedges: []\n",
       });
       await local("flow.specs", { projectId });
-
-      const termStream = socket.openStream("terminal.subscribeEvents", {});
-      results.push(
-        await call(
-          "terminal.open",
-          "terminal.open",
-          { threadId: seed.threadId, terminalId: "conf-term", cwd: seed.cwd, cols: 80, rows: 24 },
-          undefined,
-          true,
-        ),
-        await call(
-          "terminal.write",
-          "terminal.write",
-          { threadId: seed.threadId, terminalId: "conf-term", data: "echo ok\n" },
-          undefined,
-          true,
-        ),
-        await call(
-          "terminal.ackOutput",
-          "terminal.ackOutput",
-          { threadId: seed.threadId, terminalId: "conf-term", bytes: 128 },
-          undefined,
-          true,
-        ),
-        await call(
-          "terminal.resize",
-          "terminal.resize",
-          { threadId: seed.threadId, terminalId: "conf-term", cols: 100, rows: 30 },
-          undefined,
-          true,
-        ),
-        await call(
-          "terminal.clear",
-          "terminal.clear",
-          { threadId: seed.threadId, terminalId: "conf-term" },
-          undefined,
-          true,
-        ),
-        await call(
-          "terminal.close",
-          "terminal.close",
-          { threadId: seed.threadId, terminalId: "conf-term" },
-          undefined,
-          true,
-        ),
-      );
-      await termStream.waitFor((items) =>
-        items.some((e) => (e as { type?: string }).type === "cleared"),
-      );
-      termStream.close();
-      results.push(
-        validateStreamChunks(
-          "terminal.subscribeEvents emits valid PTY events",
-          "terminal.subscribeEvents",
-          rpcs.get("terminal.subscribeEvents")!,
-          termStream,
-          (items) =>
-            items.some((e) => (e as { type?: string }).type === "cleared")
-              ? null
-              : "missing cleared terminal event",
-        ),
-      );
 
       // ── Scope A: automation.* + automation.subscribe ───────────────
       const autoStream = socket.openStream("automation.subscribe", {});
@@ -2175,7 +2411,317 @@ async function run(samples: Sample[], entry?: string): Promise<CaseResult[]> {
         ),
       );
 
+      const workspace = path.join(home, "import-project");
+      const sessions = path.join(
+        home,
+        "claude",
+        "projects",
+        workspace.replace(/[^a-zA-Z0-9]/g, "-"),
+      );
+      fs.mkdirSync(workspace, { recursive: true });
+      fs.mkdirSync(sessions, { recursive: true });
+      const sessionId = crypto.randomUUID();
+      const source = path.join(sessions, sessionId + ".jsonl");
+      const parentUuid = crypto.randomUUID();
+      const original =
+        JSON.stringify({
+          type: "user",
+          sessionId,
+          uuid: parentUuid,
+          parentUuid: null,
+          timestamp: new Date().toISOString(),
+          cwd: workspace,
+          message: { role: "user", content: "Import fixture" },
+        }) +
+        "\n" +
+        JSON.stringify({
+          type: "assistant",
+          sessionId,
+          parentUuid,
+          uuid: crypto.randomUUID(),
+          timestamp: new Date().toISOString(),
+          cwd: workspace,
+          message: {
+            role: "assistant",
+            content: [{ type: "text", text: "Reply" }],
+            stop_reason: "end_turn",
+          },
+        }) +
+        "\n";
+      fs.writeFileSync(source, original);
+      const catalog = await callWithValue(
+        "discover seeded Claude conversation",
+        "orchestration.listProjectImports",
+        { providers: ["claudeAgent"] },
+        undefined,
+        true,
+      );
+      results.push(catalog.result);
+      const projects = (
+        catalog.value as
+          | {
+              projects: Array<{
+                key: string;
+                workspaceRoot: string;
+                threads: Array<{ key: string }>;
+              }>;
+            }
+          | undefined
+      )?.projects;
+      const project = projects?.find((p) => path.resolve(p.workspaceRoot) === workspace);
+      const threadKey = project?.threads[0]?.key;
+      if (!project || !threadKey) {
+        results.push({
+          name: "import fixture",
+          method: "orchestration.listProjectImports",
+          outcome: { kind: "mismatch", detail: "missing seeded Claude conversation" },
+        });
+      } else {
+        const request = { projectKey: project.key, threadKey };
+        const imported = await callWithValue(
+          "import Claude conversation",
+          "orchestration.importProject",
+          request,
+          (value) =>
+            (value as { status: string }).status === "imported" ? null : "expected imported",
+          true,
+        );
+        results.push(imported.result);
+        const threadId = (imported.value as { threadId?: string } | undefined)?.threadId;
+        if (threadId) {
+          results.push(
+            await call(
+              "repeat Claude import",
+              "orchestration.importProject",
+              request,
+              (value) =>
+                (value as { threadId: string }).threadId === threadId &&
+                fs.readFileSync(source, "utf8") === original
+                  ? null
+                  : "duplicate thread or modified source",
+              true,
+            ),
+          );
+          results.push(
+            await call(
+              "read imported history",
+              "orchestration.loadProjectImportHistory",
+              { threadId },
+              undefined,
+              true,
+            ),
+          );
+          const target = crypto.randomUUID();
+          results.push(
+            await call(
+              "create direct import target",
+              "orchestration.dispatchCommand",
+              {
+                type: "thread.create",
+                commandId: crypto.randomUUID(),
+                threadId: target,
+                projectId: (imported.value as { projectId: string }).projectId,
+                title: "Direct import",
+                modelSelection: MODEL_SELECTION,
+                runtimeMode: "approval-required",
+                branch: null,
+                worktreePath: null,
+                createdAt: new Date().toISOString(),
+              },
+              undefined,
+              true,
+            ),
+          );
+          results.push(
+            await call(
+              "import Claude session by ID",
+              "orchestration.importThread",
+              { threadId: target, externalId: sessionId },
+              (value) =>
+                (value as { threadId: string }).threadId === target ? null : "wrong target",
+              true,
+            ),
+          );
+        }
+      }
+      for (const [method, payload] of [
+        ["provider.compactThread", { threadId: unknownThread }],
+        ["server.prewarmVoice", { provider: "claudeAgent", cwd: workspace }],
+        [
+          "server.transcribeVoice",
+          {
+            provider: "codex",
+            cwd: workspace,
+            mimeType: "audio/wav",
+            sampleRateHz: 24000,
+            durationMs: 1,
+            audioBase64: "AAAA",
+          },
+        ],
+      ] as const) {
+        const result = await call(method + " rejects unsupported input", method, payload);
+        results.push(
+          result.outcome.kind === "ok"
+            ? { ...result, outcome: { kind: "mismatch", detail: "invalid input accepted" } }
+            : result,
+        );
+      }
       // ── Dev server stream + run/stop ───────────────────────────────
+      {
+        const probe = async (method: string, payload: unknown) => {
+          const rpc = rpcs.get(method);
+          if (!rpc || !acceptsPayload(rpc, payload)) throw new Error("Invalid scenario: " + method);
+          const requiresFailure = [
+            "economy.agent",
+            "editor.debug.start",
+            "cyberSecurity.start",
+            "git.handoffThread",
+            "git.preparePullRequestThread",
+          ].includes(method);
+          results.push(
+            await call(method, method, payload, undefined, requiresFailure ? "error" : false),
+          );
+        };
+        await probe("bootstrap.negotiate", {
+          protocolEpoch: 1,
+          minRevision: 3,
+          maxRevision: 3,
+          clientBuild: "1.5.12",
+          requiredCapabilities: [],
+        });
+        const { projects, threads, sidebar, appearance, drafts } = Contracts.DEFAULT_UI_SYNC_STATE;
+        const clientId = "conformance-client";
+        await local("uiSync.seedIfEmpty", {
+          clientId,
+          projects,
+          threads,
+          sidebar,
+          appearance,
+          drafts,
+        });
+        await local("uiSync.applyOps", {
+          clientId,
+          ops: [{ kind: "projects.setExpanded", cwd, expanded: true }],
+        });
+        const threadId = "missing-thread";
+        await probe("economy.agent", { threadId, action: "hibernate" });
+        await probe("economy.update", {});
+        await probe("orchestration.reconcileProviderDelivery", {
+          threadId,
+          eventSequence: 1,
+          expectedState: "dead",
+          outcome: "accepted",
+        });
+        await probe("orchestration.repairState", {});
+        await probe("orchestration.unsubscribeShell", {});
+        await probe("orchestration.unsubscribeThread", { threadId });
+        await probe("cyberSecurity.setFindingStatus", {
+          projectId: "missing-project",
+          findingId: "missing-finding",
+          status: "open",
+        });
+        await probe("cyberSecurity.start", {
+          projectId: "missing-project",
+          modelSelection: MODEL_SELECTION,
+        });
+        await probe("server.refreshProviders", {});
+        const sessionId = "missing-debug-session";
+        await probe("editor.debug.action", { sessionId, action: "continue" });
+        await probe("editor.debug.poll", { sessionId, after: 0 });
+        await probe("editor.debug.start", {
+          cwd,
+          request: "launch",
+          program: "missing.js",
+          args: [],
+          port: 0,
+          stopOnEntry: false,
+          breakpoints: [],
+        });
+        await probe("editor.intelligence", {
+          cwd,
+          relativePath: "fixture.ts",
+          documents: [{ relativePath: "fixture.ts", contents: "const value = 1;", version: 1 }],
+          operation: "completion",
+          offset: 0,
+          length: 0,
+        });
+        await probe("projects.resolveOutOfRootFileReference", {
+          cwd,
+          relativePath: "../missing.ts",
+        });
+        await probe("git.githubRepository", { cwd });
+        const missingRepo = { cwd: path.join(home, "missing-repo"), reference: "1" };
+        await probe("git.preparePullRequestThread", { ...missingRepo, mode: "local" });
+        await probe("git.pullRequestSnapshot", missingRepo);
+        await probe("git.resolvePullRequest", missingRepo);
+        await probe("git.pull", { cwd });
+        await probe("git.runStackedAction", {
+          cwd: path.join(home, "group-hub"),
+          actionId: "missing",
+          action: "commit",
+        });
+        await probe("git.handoffThread", {
+          commandId: "fixture",
+          threadId,
+          cwd,
+          targetMode: "local",
+          currentBranch: "main",
+          worktreePath: null,
+          associatedWorktreePath: null,
+          associatedWorktreeBranch: null,
+          associatedWorktreeRef: null,
+          preferredLocalBranch: null,
+          preferredWorktreeBaseBranch: null,
+          preferredNewWorktreeName: null,
+        });
+        if (process.platform === "win32") {
+          const udid = "conformance-missing-device";
+          for (const [action, params] of Object.entries({
+            attach: { threadId },
+            boot: {},
+            installApp: { appPath: path.join(home, "missing.app") },
+            keyEvent: { keyCode: 1, modifiers: [], direction: "up" },
+            launchApp: { bundleId: "invalid.example" },
+            openUrl: { url: "https://example.invalid" },
+            pressButton: { button: "home" },
+            screenshot: {},
+            scrollToElement: { label: "fixture" },
+            shutdown: {},
+            startRecording: {},
+            stopRecording: {},
+            swipe: { fromX: 1, fromY: 1, toX: 2, toY: 2, durationMs: 200 },
+            tap: { x: 1, y: 1 },
+            typeText: { text: "test" },
+          }))
+            await probe("device." + action, { udid, ...params });
+          await probe("device.detach", { threadId });
+          // Only exercise input against the explicitly selected in-memory backend.
+          if (env.SAINT_COMPUTER_BACKEND === "fake") {
+            const point = { x: 1, y: 1 };
+            for (const [action, params] of Object.entries({
+              provision: {},
+              setControlEnabled: { threadId: seed.threadId, enabled: true },
+              click: point,
+              doubleClick: point,
+              drag: { from: point, to: { x: 2, y: 2 } },
+              hotkey: { keys: ["Escape"] },
+              "input.click": point,
+              "input.key": { key: "Escape" },
+              "input.scroll": { ...point, deltaX: 0, deltaY: 1 },
+              launchApp: { app: "fixture.invalid" },
+              moveCursor: point,
+              performAction: { ...point, action: "press" },
+              pressKey: { key: "Escape" },
+              rightClick: point,
+              scroll: { deltaX: 0, deltaY: 1 },
+              selectText: { ...point, start: 0, length: 1 },
+              setValue: { ...point, value: "fixture" },
+              typeText: { text: "test" },
+            }))
+              await probe("computer." + action, params);
+          }
+        }
+      }
       const devStream = socket.openStream("projects.subscribeDevServerEvents", {});
       await devStream.waitFor((items) =>
         items.some((e) => (e as { type?: string }).type === "snapshot"),
@@ -2289,9 +2835,11 @@ async function run(samples: Sample[], entry?: string): Promise<CaseResult[]> {
 
 const nativeSamples: Sample[] = [];
 const results = await run(nativeSamples);
+results.push(...(await run(nativeSamples, undefined, true)));
 if (reference) {
   const previous: Sample[] = [];
   const legacyResults = await run(previous, reference);
+  legacyResults.push(...(await run(previous, reference, true)));
   const unmatched = previous.slice();
   const rows = nativeSamples.map((sample) => {
     const index = unmatched.findIndex(

@@ -26,7 +26,29 @@ use crate::{
     AppState,
 };
 
-pub(super) fn codex_home(
+/// The Codex runtime a voice request authenticates through: an existing, enabled
+/// Codex instance, its CODEX_HOME, its configured CLI, and the request's cwd.
+fn voice_codex_target(
+    state: &AppState,
+    payload: &Value,
+) -> Result<crate::voice_transcription::VoiceCodexTarget, RpcError> {
+    let settings = load_settings(state);
+    let instance_id =
+        crate::voice_transcription::resolve_voice_instance(&settings, payload, |p, i| {
+            provider_instance_enabled(&settings, p, i)
+        })?;
+    let codex_home = codex_home(&settings, &instance_id).map_err(RpcError::new)?;
+    let (binary, _) = super::orchestration::resolve_configured_binary(state, "codex", &instance_id)
+        .ok_or_else(|| RpcError::new("Codex CLI is not installed on this host."))?;
+    Ok(crate::voice_transcription::VoiceCodexTarget {
+        instance_id,
+        binary,
+        codex_home,
+        cwd: crate::voice_transcription::voice_cwd(payload, &state.config.home_dir),
+    })
+}
+
+pub(crate) fn codex_home(
     settings: &Value,
     instance: &str,
 ) -> Result<Option<PathBuf>, &'static str> {
@@ -40,7 +62,9 @@ pub(super) fn codex_home(
             .filter(|s| !s.is_empty())
             .map(saint_providers::generic_cli::expand_tilde)
     };
-    if profile["enabled"] == false || (profile["enabled"].is_null() && provider["enabled"] == false)
+    if config["enabled"] == false
+        || profile["enabled"] == false
+        || (profile["enabled"].is_null() && provider["enabled"] == false)
     {
         return Err("Codex is disabled.");
     }
@@ -68,6 +92,9 @@ pub(super) fn codex_home(
         .as_array()
         .and_then(|accounts| accounts.iter().find(|a| a["id"] == account_id))
         .ok_or("Unknown Codex account.")?;
+    if account["enabled"] == false {
+        return Err("Codex account is disabled.");
+    }
     path(&account["homePath"])
         .or_else(|| path(&account["shadowHomePath"]))
         .map(Some)
@@ -169,6 +196,7 @@ fn default_server_settings_json() -> Value {
         "sourceControlWritingStyle": "repository",
         "sourceControlCustomInstructions": "",
         "textGenerationModelSelection": {
+            "instanceId": "codex",
             "provider": "codex",
             "model": "gpt-6-luna",
         },
@@ -223,6 +251,7 @@ fn normalize_loaded_settings(raw: Value) -> (Value, u64) {
         == Some("kilo")
     {
         base["textGenerationModelSelection"] = json!({
+            "instanceId": "codex",
             "provider": "codex",
             "model": "gpt-6-luna",
         });
@@ -378,6 +407,7 @@ pub fn save_settings(state: &AppState, settings: &Value) -> Result<(), RpcError>
     }
     if let Ok(mut guard) = state.settings_cache.write() {
         *guard = Some(settings.clone());
+        state.keep_awake.settings_changed(settings);
     }
     if let Ok(mut guard) = state.provider_statuses_cache.write() {
         *guard = None;
@@ -474,7 +504,14 @@ fn keybinding_result(
                 "issues": snapshot.issues_json(),
             })))
         }
-        Err(error) => RpcOutcome::Unary(Err(keybindings_write_error(&error))),
+        Err(error) => {
+            // A stale edit means the file changed without the watcher noticing (or before it
+            // did): publish what is on disk so every client catches up.
+            if error.code() == "KEYBINDINGS_EDIT_STALE" {
+                publish_keybindings_changed(state, &state.keybindings.snapshot());
+            }
+            RpcOutcome::Unary(Err(keybindings_write_error(&error)))
+        }
     }
 }
 
@@ -498,22 +535,6 @@ fn deep_merge(base: &mut Value, patch: Value) {
         }
         (b, p) => *b = p,
     }
-}
-
-fn build_keep_awake_state(settings: &Value) -> Value {
-    let mode = settings
-        .get("keepAwakeMode")
-        .and_then(Value::as_str)
-        .filter(|m| matches!(*m, "always" | "agent" | "off"))
-        .unwrap_or("off");
-    let available = cfg!(target_os = "macos");
-    let active = available && mode == "always";
-    json!({
-        "available": available,
-        "mode": mode,
-        "active": active,
-        "error": Value::Null,
-    })
 }
 
 fn broadcast_provider_statuses(state: &AppState, providers: &Value) {
@@ -546,6 +567,8 @@ fn read_current_rss_bytes() -> u64 {
     0
 }
 
+pub(crate) mod mcp;
+
 pub async fn handle(
     state: Arc<AppState>,
     method: &str,
@@ -576,7 +599,7 @@ pub async fn handle(
                     "cwd": state.config.cwd.to_string_lossy(),
                     "homeDir": state.config.home_dir.to_string_lossy(),
                     "chatWorkspaceRoot": state.config.chat_workspace_root.to_string_lossy(),
-                    "projectName": "Saint",
+                    "projectName": cwd_base_name(&state).unwrap_or_else(|| state.config.cwd.to_string_lossy().into_owned()),
                     "groupsWorkspaceRoot": state.config.groups_workspace_root.to_string_lossy(),
                     "studioWorkspaceRoot": state.config.studio_workspace_root.to_string_lossy(),
                 }
@@ -619,9 +642,16 @@ pub async fn handle(
             spawn_snapshot_broadcast_stream(initial, rx, request_id, out_tx)
         }
         "server.subscribeKeepAwake" => {
-            let rx = state.events.keep_awake.subscribe();
-            let initial = json!({ "keepAwake": build_keep_awake_state(&load_settings(&state)) });
-            spawn_snapshot_broadcast_stream(initial, rx, request_id, out_tx)
+            let mut rx = state.keep_awake_status();
+            RpcOutcome::Stream(tokio::spawn(async move {
+                loop {
+                    let item = rx.borrow_and_update().clone();
+                    let chunk = crate::rpc_ws::encode_chunk(&request_id, item);
+                    if out_tx.send(chunk).await.is_err() || rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            }))
         }
         "uiSync.subscribe" => {
             let rx = state.events.ui_sync.subscribe();
@@ -651,7 +681,6 @@ pub async fn handle(
             let mut current = load_settings(&state);
             let providers_changed =
                 payload.get("providers").is_some() || payload.get("providerInstances").is_some();
-            let keep_awake_changed = payload.get("keepAwakeMode").is_some();
             let mut patch = payload;
             // Replace `providerInstances` wholesale (matching TS `applyServerSettingsPatch`)
             // so deleted instances or removed `enabled: false` overrides are never stuck.
@@ -695,12 +724,6 @@ pub async fn handle(
                         .unwrap_or_else(|_| Value::Array(Vec::new()));
                         broadcast_provider_statuses(&state, &providers);
                     }
-                    if keep_awake_changed {
-                        let _ = state
-                            .events
-                            .keep_awake
-                            .send(json!({ "keepAwake": build_keep_awake_state(&current) }));
-                    }
                     RpcOutcome::Unary(Ok(view))
                 }
                 Err(e) => RpcOutcome::Unary(Err(e)),
@@ -726,7 +749,7 @@ pub async fn handle(
             };
             RpcOutcome::Unary(Ok(json!({
                 "environmentId": state.config.server_instance_id,
-                "label": "Local Rust Server",
+                "label": server_environment_label(&state),
                 "platform": { "os": os, "arch": arch },
                 "serverVersion": state.config.server_build,
                 "capabilities": { "repositoryIdentity": true },
@@ -919,7 +942,7 @@ pub async fn handle(
             {
                 Some(Ok(edits)) => edits,
                 Some(Err(error)) => {
-                    return invalid_keybinding_input(&format!("\"edits\": {error}"))
+                    return invalid_keybinding_input(&format!("\"edits\": {error}"));
                 }
                 None => return invalid_keybinding_input("\"edits\": missing"),
             };
@@ -982,55 +1005,37 @@ pub async fn handle(
         "server.refreshExternalMcpPairing" => {
             RpcOutcome::Unary(handle_refresh_external_mcp_pairing(&state, &payload))
         }
-        "server.listMcpConnectors" => {
-            let now = Utc::now().to_rfc3339();
-            let connectors: Vec<Value> = discover_mcp_servers(&state.config.home_dir, &state.config.cwd)
-                .into_iter()
-                .filter_map(|c| {
-                    let name = c["name"].as_str()?.trim();
-                    let url = c["url"].as_str()?.trim();
-                    if name.is_empty() || url.is_empty() {
-                        return None;
-                    }
-                    let server_name: String = name
-                        .chars()
-                        .map(|ch| if ch.is_ascii_alphanumeric() || ch == '_' { ch } else { '_' })
-                        .collect();
-                    Some(json!({
-                        "connectorId": format!("mcp-{server_name}"),
-                        "presetId": Value::Null,
-                        "name": name,
-                        "url": url,
-                        "serverName": if server_name.is_empty() { "mcp_connector".to_string() } else { server_name },
-                        "authKind": "none",
-                        "status": "connected",
-                        "createdAt": now,
-                        "updatedAt": now,
-                    }))
-                })
-                .collect();
-            RpcOutcome::Unary(Ok(Value::Array(connectors)))
-        }
-        "server.getMcpConnectorSetup" => {
-            let base = state.config.public_url.clone().unwrap_or_else(|| {
-                let host = if crate::config::is_wildcard_host(&state.config.host) {
-                    "127.0.0.1"
-                } else {
-                    state.config.host.as_str()
-                };
-                format!("http://{host}:{}", state.config.port)
-            });
-            RpcOutcome::Unary(Ok(json!({
-                "redirectUrl": format!("{}/api/mcp-connectors/oauth/callback", base.trim_end_matches('/')),
-            })))
-        }
-        "server.connectMcpConnector" | "server.disconnectMcpConnector" => {
-            // Remote MCP OAuth connectors require the OAuth broker + encrypted token store.
-            RpcOutcome::Unary(Err(RpcError::with_code(
-                format!("Method not implemented: {method}"),
-                "METHOD_NOT_FOUND",
+        "server.listMcpConnectors" | "server.getMcpConnectorSetup"
+        | "server.connectMcpConnector" | "server.disconnectMcpConnector"
+            if !mcp::available(&state) =>
+        {
+            RpcOutcome::Unary(Err(RpcError::new(
+                "Connectors can be managed only on the computer running Saint.",
             )))
         }
+        "server.listMcpConnectors" => {
+            let path = state
+                .config
+                .state_dir
+                .join("secrets")
+                .join("mcp-connectors.bin");
+            let bytes = match tokio::fs::read(path).await {
+                Ok(bytes) => bytes,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+                Err(_) => {
+                    return RpcOutcome::Unary(Err(RpcError::new("Cannot read saved connectors.")))
+                }
+            };
+            RpcOutcome::Unary(mcp_connector_list(&bytes))
+        }
+        "server.getMcpConnectorSetup" => {
+            RpcOutcome::Unary(Ok(json!({
+                "redirectUrl": mcp::oauth::redirect(&state),
+            })))
+        }
+        "server.connectMcpConnector" | "server.disconnectMcpConnector" => RpcOutcome::Unary(
+            mcp::change(&state, method, &payload).await,
+        ),
         "server.listWorktrees" => {
             let dir = state.config.worktrees_dir.clone();
             let res = tokio::task::spawn_blocking(move || list_managed_worktrees(&dir))
@@ -1233,7 +1238,7 @@ pub async fn handle(
                         return Err(RpcError::with_code(
                             format!("Invalid diagnostics source: {other}"),
                             "INVALID_INPUT",
-                        ))
+                        ));
                     }
                 };
                 drop(guard);
@@ -1258,11 +1263,21 @@ pub async fn handle(
             })();
             RpcOutcome::Unary(res)
         }
-        "server.prewarmVoice" => {
-            let has_whisper = saint_providers::generic_cli::find_binary_on_path("whisper")
-                || saint_providers::generic_cli::find_binary_on_path("ffmpeg");
-            RpcOutcome::Unary(Ok(json!({ "ready": has_whisper })))
-        }
+        "server.prewarmVoice" => RpcOutcome::Unary(match voice_codex_target(&state, &payload) {
+            Ok(target) => crate::voice_transcription::prewarm_voice(&target).await,
+            Err(error) => Err(error),
+        }),
+        "server.transcribeVoice" => RpcOutcome::Unary(
+            async {
+                // TS admits the upload before resolving the instance, so a full
+                // gate fails fast without touching Codex.
+                let _permit = crate::voice_transcription::acquire_upload_permit()?;
+                let target = voice_codex_target(&state, &payload)?;
+                let clip = crate::voice_transcription::parse_clip_input(&payload)?;
+                crate::voice_transcription::transcribe_voice(&target, &clip).await
+            }
+            .await,
+        ),
         "server.consumeCodexResetCredit" => {
             let account_id = payload
                 .get("accountId")
@@ -1290,64 +1305,8 @@ pub async fn handle(
                 ))),
             }
         }
-        "server.transcribeVoice" => RpcOutcome::Unary(Err(RpcError::new(
-            "Voice transcription is not configured on this server.",
-        ))),
-        "server.generateAutomationIntent" => {
-            let message = payload
-                .get("message")
-                .or_else(|| payload.get("input"))
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim();
-            let title = message
-                .lines()
-                .next()
-                .unwrap_or("Automation")
-                .trim()
-                .chars()
-                .take(160)
-                .collect::<String>();
-            let default_mode = payload
-                .get("defaultMode")
-                .and_then(Value::as_str)
-                .filter(|m| matches!(*m, "standalone" | "heartbeat" | "dedicated"))
-                .unwrap_or("standalone");
-            let has_msg = !message.is_empty();
-            RpcOutcome::Unary(Ok(json!({
-                "isAutomation": has_msg,
-                "confidence": if has_msg { 0.5 } else { 0.0 },
-                "language": Value::Null,
-                "name": if title.is_empty() { Value::Null } else { Value::String(title) },
-                "taskPrompt": if has_msg { Value::String(message.to_string()) } else { Value::Null },
-                "schedule": if has_msg { json!({ "type": "manual" }) } else { Value::Null },
-                "mode": default_mode,
-                "maxIterations": Value::Null,
-                "completionPolicy": { "type": "none" },
-                "missingFields": if has_msg { json!(["schedule"]) } else { json!(["schedule", "taskPrompt", "name"]) },
-                "needsConfirmation": true,
-                "reason": Value::Null,
-            })))
-        }
-        "server.generateThreadRecap" => {
-            let new_material = payload
-                .get("newMaterial")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim();
-            let prev = payload
-                .get("previousRecap")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim();
-            let recap = if !new_material.is_empty() {
-                new_material.chars().take(600).collect::<String>()
-            } else if !prev.is_empty() {
-                prev.to_string()
-            } else {
-                "No recent activity.".to_string()
-            };
-            RpcOutcome::Unary(Ok(json!({ "recap": recap })))
+        "server.generateAutomationIntent" | "server.generateThreadRecap" => {
+            RpcOutcome::Unary(super::text_generation::generate(&state, method, &payload).await)
         }
 
         // --- Provider RPCs ---
@@ -1460,7 +1419,7 @@ pub async fn handle(
         }
         "provider.listCommands" => RpcOutcome::Unary(handle_list_commands(&state, &payload).await),
         "provider.listAgents" => RpcOutcome::Unary(handle_list_agents(&state, &payload).await),
-        "provider.listPlugins" => RpcOutcome::Unary(Ok(handle_list_plugins(&state, &payload))),
+        "provider.listPlugins" => RpcOutcome::Unary(handle_list_plugins(&state, &payload)),
         "provider.readPlugin" => RpcOutcome::Unary(handle_read_plugin(&state, &payload)),
         "provider.getComposerCapabilities" => {
             let (provider, instance) = discovery_target(&payload);
@@ -1485,7 +1444,7 @@ pub async fn handle(
                     })
                     .collect();
                 json!({
-                    "supported": true,
+                    "supported": !memory_files.is_empty(),
                     "live": false,
                     "categories": Vec::<Value>::new(),
                     "mcpTools": Vec::<Value>::new(),
@@ -1501,25 +1460,21 @@ pub async fn handle(
         // no live provider session reports connection status between turns.
         "provider.getMcpStatus" => {
             RpcOutcome::Unary(thread_workspace(&state, &payload).map(|cwd| {
+                let servers = discover_mcp_servers(&state.config.home_dir, &cwd);
                 json!({
-                    "supported": true,
+                    "supported": !servers.is_empty(),
                     "live": false,
-                    "servers": discover_mcp_servers(&state.config.home_dir, &cwd),
+                    "servers": servers,
                 })
             }))
         }
-        "provider.compactThread" => {
-            let thread_id = payload
-                .get("threadId")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            if !thread_id.is_empty() {
-                if let Ok(mut map) = state.claude_sessions.lock() {
-                    map.remove(thread_id);
-                }
-            }
-            RpcOutcome::Unary(Ok(Value::Null))
-        }
+        "provider.compactThread" => RpcOutcome::Unary(
+            super::project_import::compact_thread(
+                &state,
+                payload["threadId"].as_str().unwrap_or_default(),
+            )
+            .await,
+        ),
 
         // --- Stats / Studio / Economy ---
         "stats.getProfileStats" => {
@@ -1636,10 +1591,32 @@ pub async fn handle(
                 .and_then(Value::as_str)
                 .unwrap_or("");
             let action = payload.get("action").and_then(Value::as_str).unwrap_or("");
-            if !thread_id.is_empty() && action == "hibernate" {
-                if let Ok(mut map) = state.claude_sessions.lock() {
-                    map.remove(thread_id);
+            if action == "hibernate" {
+                if state.turn_runtime.has_active_turn(thread_id).await
+                    || state.turn_runtime.has_queued_turns(thread_id).await
+                    || state.active_turn_cancels.lock().await.contains_key(thread_id)
+                {
+                    return RpcOutcome::Unary(Err(RpcError::exception(
+                        "EconomyError",
+                        "The agent is busy; try again.",
+                    )));
                 }
+            } else if action != "wake" {
+                return RpcOutcome::Unary(Err(RpcError::new("Unknown economy action.")));
+            }
+            let changed = state.db.as_ref().and_then(|db| db.lock().ok()).map(|db| {
+                db.set_session_hibernated(thread_id, action == "hibernate", &Utc::now().to_rfc3339())
+            });
+            match changed {
+                Some(Ok(false)) if action == "hibernate" => {
+                    return RpcOutcome::Unary(Err(RpcError::exception(
+                        "EconomyError",
+                        "The agent has no live session.",
+                    )));
+                }
+                Some(Ok(_)) => {}
+                Some(Err(e)) => return RpcOutcome::Unary(Err(RpcError::new(e.to_string()))),
+                None => return RpcOutcome::Unary(Err(RpcError::new("Session database unavailable."))),
             }
             RpcOutcome::Unary(Ok(build_economy_status(&state).await))
         }
@@ -1798,7 +1775,6 @@ pub async fn handle(
                     "threadId": tid,
                     "version": 0,
                     "attachedDeviceUdid": Value::Null,
-                    "attachPhase": Value::Null,
                     "devices": [],
                     "agentActive": false,
                     "availability": device_availability(),
@@ -1810,7 +1786,7 @@ pub async fn handle(
                 ))),
             }
         }
-        "computer.getStatus" => RpcOutcome::Unary(Ok(computer_status_snapshot(&state))),
+        "computer.getStatus" => RpcOutcome::Unary(Ok(computer_status_snapshot(&state, method).await)),
         "computer.getThreadState" => {
             let thread_id = payload
                 .get("threadId")
@@ -1819,13 +1795,13 @@ pub async fn handle(
                 .filter(|s| !s.is_empty());
             match thread_id {
                 Some(tid) => {
-                    let status = computer_status_snapshot(&state);
+                    let mut status = computer_status_snapshot(&state, method).await;
                     RpcOutcome::Unary(Ok(json!({
                         "threadId": tid,
                         "version": 0,
                         "computerId": status["computerId"],
-                        "windows": [],
-                        "screenSize": { "width": 1, "height": 1 },
+                        "windows": status["windows"].take(),
+                        "screenSize": status["screenSize"].take(),
                         "agentActive": false,
                         "controlledByOtherThread": false,
                         "availability": status["availability"],
@@ -1841,12 +1817,9 @@ pub async fn handle(
                 ))),
             }
         }
-        "computer.getAuditHistory" => RpcOutcome::Unary(Ok(json!({
-            "entries": [],
-            "nextCursor": Value::Null,
-            "truncated": false,
-            "status": "missing",
-        }))),
+        "computer.getAuditHistory" => RpcOutcome::Unary(
+            super::computer_audit::read(&state.config.state_dir, &payload).await,
+        ),
         "computer.getScreenSize"
         | "computer.getState"
         | "computer.listWindows"
@@ -1854,8 +1827,16 @@ pub async fn handle(
         | "device.describeUi" => {
             RpcOutcome::Unary(super::observation::observe(&state, method, &payload).await)
         }
+        m if COMPUTER_CONTROL_METHODS.contains(&m) => RpcOutcome::Unary(Err(RpcError::with_code(
+            COMPUTER_CONTROL_UNSUPPORTED,
+            "UNSUPPORTED",
+        ))),
+        m if DEVICE_CONTROL_METHODS.contains(&m) => RpcOutcome::Unary(Err(RpcError::with_code(
+            DEVICE_CONTROL_UNSUPPORTED,
+            "UNSUPPORTED",
+        ))),
         "device.status" | "computer.status" => RpcOutcome::Unary(Ok(json!({
-            "platform": std::env::consts::OS,
+            "platform": node_platform(),
             "arch": std::env::consts::ARCH,
             "available": cfg!(any(target_os = "macos", target_os = "linux", target_os = "windows")),
         }))),
@@ -2331,6 +2312,71 @@ fn thread_workspace(state: &AppState, payload: &Value) -> Result<std::path::Path
         .map(|(_, cwd)| std::path::PathBuf::from(cwd))
 }
 
+// The stored document contains credentials. Only copy public contract fields.
+fn mcp_connector_list(bytes: &[u8]) -> Result<Value, RpcError> {
+    if bytes.is_empty() {
+        return Ok(Value::Array(Vec::new()));
+    }
+    let invalid = || RpcError::new("Unrecognized saved connector document.");
+    let doc: Value = serde_json::from_slice(bytes).map_err(|_| invalid())?;
+    let entries = doc["connectors"]
+        .as_array()
+        .filter(|_| doc["version"] == 1)
+        .ok_or_else(invalid)?;
+    let mut list = Vec::new();
+    for entry in entries {
+        let mut public = serde_json::Map::new();
+        let fields = [
+            "connectorId",
+            "name",
+            "url",
+            "serverName",
+            "createdAt",
+            "updatedAt",
+        ];
+        if !fields
+            .iter()
+            .all(|key| entry[*key].as_str().is_some_and(|v| !v.is_empty()))
+            || !matches!(entry["status"].as_str(), Some("connected" | "needs-auth"))
+        {
+            continue;
+        }
+        let oauth = &entry["oauth"];
+        match entry["authKind"].as_str() {
+            Some("none") if oauth.is_null() => {}
+            Some("oauth")
+                if oauth["clientInformation"]["client_id"].is_string()
+                    && oauth["tokens"]["access_token"].is_string()
+                    && oauth["discovery"]["authorizationServerUrl"].is_string() => {}
+            _ => continue,
+        }
+        for key in fields.into_iter().chain(["authKind", "status"]) {
+            public.insert(key.into(), entry[key].clone());
+        }
+        public.insert("presetId".into(), json!(entry["presetId"].as_str()));
+        public.insert("usesOwnOAuthApp".into(), json!(oauth["userClient"] == true));
+        list.push(Value::Object(public));
+    }
+    Ok(Value::Array(list))
+}
+
+#[test]
+fn saved_connector_list_excludes_secrets_and_unreadable_entries() {
+    let doc = json!({"version":1,"connectors":[null,{
+        "connectorId":"one","name":"Example","url":"https://example.org/mcp","serverName":"example",
+        "createdAt":"2026-01-01T00:00:00Z","updatedAt":"2026-01-01T00:00:00Z",
+        "authKind":"oauth","status":"needs-auth","extra":"private",
+        "oauth":{"userClient":true,"clientInformation":{"client_id":"private"},
+            "tokens":{"access_token":"private"},"discovery":{"authorizationServerUrl":"https://example.org"}}
+    }]});
+    let result = mcp_connector_list(doc.to_string().as_bytes()).unwrap();
+    assert_eq!(result.as_array().unwrap().len(), 1);
+    assert_eq!(result[0]["usesOwnOAuthApp"], true);
+    assert_eq!(result[0]["status"], "needs-auth");
+    assert!(!result.to_string().contains("private"));
+    assert!(mcp_connector_list(br#"{"version":2,"connectors":[]}"#).is_err());
+}
+
 fn discover_mcp_servers(home_dir: &std::path::Path, cwd: &std::path::Path) -> Vec<Value> {
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
@@ -2387,47 +2433,112 @@ fn device_availability() -> Value {
     } else {
         json!({
             "kind": "unsupported-platform",
-            "platform": std::env::consts::OS,
+            "platform": node_platform(),
         })
     }
 }
 
-fn computer_status_snapshot(state: &AppState) -> Value {
-    let has_cua_socket = std::env::var("SAINT_CUA_HOST_SOCKET")
-        .ok()
-        .is_some_and(|s| !s.trim().is_empty() && Path::new(s.trim()).exists());
-    let availability = if has_cua_socket {
-        json!({ "kind": "available", "backend": "cua-host" })
+/// Computer surface methods that drive the desktop. This server only observes it (see
+/// `observation.rs`), so these fail with the TypeScript server's no-backend message instead of
+/// an unknown-method error.
+const COMPUTER_CONTROL_METHODS: &[&str] = &[
+    "computer.provision",
+    "computer.setControlEnabled",
+    "computer.launchApp",
+    "computer.click",
+    "computer.doubleClick",
+    "computer.rightClick",
+    "computer.moveCursor",
+    "computer.drag",
+    "computer.scroll",
+    "computer.typeText",
+    "computer.pressKey",
+    "computer.hotkey",
+    "computer.setValue",
+    "computer.selectText",
+    "computer.performAction",
+    "computer.input.click",
+    "computer.input.scroll",
+    "computer.input.key",
+];
+const COMPUTER_CONTROL_UNSUPPORTED: &str = "No computer backend is available on this server.";
+
+/// Device pane methods that drive a simulator; only listing and UI description are served.
+const DEVICE_CONTROL_METHODS: &[&str] = &[
+    "device.boot",
+    "device.shutdown",
+    "device.attach",
+    "device.detach",
+    "device.tap",
+    "device.swipe",
+    "device.typeText",
+    "device.keyEvent",
+    "device.pressButton",
+    "device.installApp",
+    "device.launchApp",
+    "device.openUrl",
+    "device.screenshot",
+    "device.scrollToElement",
+    "device.startRecording",
+    "device.stopRecording",
+];
+const DEVICE_CONTROL_UNSUPPORTED: &str =
+    "The device pane requires macOS with Xcode and an iOS simulator runtime.";
+
+async fn computer_status_snapshot(state: &AppState, method: &str) -> Value {
+    // A configured endpoint is not evidence of a live, authorized host.
+    let configured = std::env::var("SAINT_CUA_HOST_SOCKET").is_ok_and(|s| !s.trim().is_empty());
+    let mut observation = if configured {
+        tokio::time::timeout(std::time::Duration::from_secs(3),
+            super::observation::observe(state, method, &Value::Null))
+            .await.ok().and_then(Result::ok).unwrap_or(Value::Null)
+    } else {
+        Value::Null
+    };
+    let availability = if let Some(value) = observation.get("availability") {
+        value.clone()
+    } else if !configured && !cfg!(target_os = "macos") {
+        json!({ "kind": "unsupported-platform", "platform": node_platform() })
     } else {
         json!({
             "kind": "backend-unavailable",
             "message": "Computer control host helper is not connected.",
         })
     };
-    json!({
+    let connected = availability["kind"] == "available";
+    let mut status = json!({
         "provisionable": false,
-        "computerId": state.config.server_instance_id,
+        "computerId": "desktop",
         "availability": availability,
         "health": {
-            "status": if has_cua_socket { "connected" } else { "unavailable" },
+            "status": if connected { "connected" } else { "unavailable" },
             "consecutiveFailures": 0,
             "reconnects": 0,
-            "captureAvailable": has_cua_socket,
+            "captureAvailable": connected,
         },
+        // This server observes the desktop through the host helper but does not drive it:
+        // input, clipboard, focus and raise stay false so no surface offers control it cannot
+        // perform (see `COMPUTER_CONTROL_METHODS`).
         "capabilities": {
-            "windows": has_cua_socket,
-            "windowBounds": has_cua_socket,
+            "windows": connected,
+            "windowBounds": connected,
             "stacking": false,
-            "capture": has_cua_socket,
-            "input": has_cua_socket,
-            "clipboard": has_cua_socket,
-            "focus": has_cua_socket,
-            "raise": has_cua_socket,
+            "capture": connected,
+            "input": false,
+            "clipboard": false,
+            "focus": false,
+            "raise": false,
             "ghostCursor": false,
-            "visibleDesktop": has_cua_socket,
+            "visibleDesktop": connected,
         },
         "inputStopped": false,
-    })
+    });
+    if method == "computer.getThreadState" {
+        status["windows"] = observation.get_mut("windows").map(Value::take).unwrap_or_else(||json!([]));
+        status["screenSize"] = observation.get_mut("screenSize").map(Value::take)
+            .unwrap_or_else(||json!({"width":1,"height":1}));
+    }
+    status
 }
 
 fn default_economy_settings() -> Value {
@@ -2510,9 +2621,9 @@ async fn build_economy_status(state: &Arc<AppState>) -> Value {
     let mut active_seats: usize = running_turn_ids.len();
     if let Some(db_mutex) = &state.db {
         if let Ok(db) = db_mutex.lock() {
-            if let Ok(raw) = db.query_stats_raw_data() {
+            if let Ok(sessions) = db.economy_sessions() {
                 let mut seen = HashSet::new();
-                for s in raw.sessions {
+                for (s, persisted_cursor) in sessions {
                     seen.insert(s.thread_id.clone());
                     let is_active =
                         running_turn_ids.contains(&s.thread_id) || s.status == "running";
@@ -2532,7 +2643,7 @@ async fn build_economy_status(state: &Arc<AppState>) -> Value {
                         "state": agent_state,
                         "lastSeenAt": s.updated_at,
                         "hibernatedAt": if agent_state == "hibernated" { json!(s.updated_at) } else { Value::Null },
-                        "resumable": resumable_ids.contains(&s.thread_id) || true,
+                        "resumable": resumable_ids.contains(&s.thread_id) || persisted_cursor,
                         "rssMb": Value::Null,
                         "cpuPct": Value::Null,
                     }));
@@ -2867,12 +2978,7 @@ async fn build_profile_stats(state: &Arc<AppState>, utc_offset_minutes: i64) -> 
         .and_then(|s| s.to_str())
         .unwrap_or("user")
         .to_string();
-    let initials: String = home_basename
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .take(2)
-        .collect::<String>()
-        .to_uppercase();
+    let initials = derive_initials(&home_basename);
 
     let raw = state
         .db
@@ -3349,6 +3455,26 @@ fn build_provider_contributions(
     })
 }
 
+/// When a turn ran (TS `turnRunSpan`): from `started_at` to `completed_at`, or
+/// up to now while its state says it is still running. A turn that never started
+/// or never reported an end contributes no agent work.
+fn recap_turn_run_span(
+    turn: &saint_sqlite::repo::StatsTurnRow,
+) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
+    let start = DateTime::parse_from_rfc3339(turn.started_at.as_deref()?)
+        .ok()?
+        .with_timezone(&Utc);
+    match turn
+        .completed_at
+        .as_deref()
+        .and_then(|c| DateTime::parse_from_rfc3339(c).ok())
+    {
+        Some(end) => Some((start, end.with_timezone(&Utc))),
+        None if turn.state == "running" => Some((start, Utc::now())),
+        None => None,
+    }
+}
+
 fn build_recap(
     state: &Arc<AppState>,
     from: &str,
@@ -3413,19 +3539,18 @@ fn build_recap(
         let mut failed_turns = 0u64;
         let mut agent_work_ms = 0u64;
         for t in &raw.turns {
+            // TS turnRunSpan: work runs from startedAt to completedAt, or to now
+            // while the turn is still running; only the part inside this slot counts.
+            if let (Some(span), Some(f), Some(e)) = (recap_turn_run_span(t), from_dt, to_dt) {
+                let ms = (span.1.min(e) - span.0.max(f)).num_milliseconds();
+                if ms > 0 {
+                    agent_work_ms = agent_work_ms.saturating_add(ms as u64);
+                }
+            }
             if in_range(&t.requested_at) {
                 turns += 1;
                 if t.state == "error" {
                     failed_turns += 1;
-                }
-                if let (Ok(s), Some(Ok(e))) = (
-                    DateTime::parse_from_rfc3339(&t.requested_at),
-                    t.completed_at.as_deref().map(DateTime::parse_from_rfc3339),
-                ) {
-                    let ms = (e.with_timezone(&Utc) - s.with_timezone(&Utc))
-                        .num_milliseconds()
-                        .max(0) as u64;
-                    agent_work_ms = agent_work_ms.saturating_add(ms);
                 }
             }
         }
@@ -3434,7 +3559,7 @@ fn build_recap(
             "to": slot_to,
             "prompts": prompts,
             "chats": chats.len(),
-            "turns": turns.max(prompts),
+            "turns": turns,
             "failedTurns": failed_turns,
             "agentWorkMs": agent_work_ms,
             "tokens":{"user":counts[0],"automation":counts[1],"agent":counts[2]},
@@ -4154,45 +4279,81 @@ fn discover_provider_marketplaces(
     (marketplaces, load_errors, source_label)
 }
 
-fn handle_list_plugins(state: &AppState, payload: &Value) -> Value {
-    let provider = payload
-        .get("provider")
-        .and_then(Value::as_str)
-        .unwrap_or("claudeAgent");
+fn plugin_target(
+    state: &AppState,
+    payload: &Value,
+) -> Result<(String, String, bool, Option<String>), RpcError> {
+    let (provider, instance) = discovery_target(payload);
     let settings = load_settings(state);
-    let enabled = settings
-        .pointer(&format!("/providers/{provider}/enabled"))
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
+    let profile = &settings["providerInstances"][&instance];
+    let driver = if is_valid_provider_kind(&instance) || matches!(instance.as_str(), "pi" | "omp") {
+        instance.as_str()
+    } else {
+        profile["driver"].as_str()
+            .ok_or_else(|| RpcError::new(format!("Unknown provider instance '{instance}'.")))?
+    };
+    if driver != provider {
+        return Err(RpcError::new(format!(
+            "Requested provider '{provider}' does not match provider instance '{instance}' driver '{driver}'."
+        )));
+    }
+    let enabled = provider_instance_enabled(&settings, &provider, &instance);
+    let config = if profile["driver"].as_str().is_some_and(|kind| kind != provider) {
+        &Value::Null
+    } else {
+        &profile["config"]
+    };
+    // Explicit instances replace client launch options. Only the default instance
+    // inherits legacy settings, never another profile's marketplace.
+    let mut home = [&config["homePath"], &config["configDir"], &config["profileDir"]]
+        .into_iter()
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .find(|s| !s.is_empty());
+    if home.is_none() && provider == instance {
+        let legacy = &settings["providers"][&provider];
+        home = [&legacy["homePath"], &legacy["configDir"], &legacy["profileDir"]]
+            .into_iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .find(|s| !s.is_empty());
+    }
+    if home.is_none() && payload.get("instanceId").is_none() {
+        home = payload["homePath"].as_str();
+    }
+    Ok((provider, instance, enabled, home.map(str::to_owned)))
+}
+
+fn handle_list_plugins(state: &AppState, payload: &Value) -> Result<Value, RpcError> {
+    let (provider, _, enabled, home) = plugin_target(state, payload)?;
     if !enabled {
-        return json!({
+        return Ok(json!({
             "marketplaces": [],
             "marketplaceLoadErrors": [],
             "remoteSyncError": Value::Null,
             "featuredPluginIds": [],
             "source": "disabled",
             "cached": false,
-        });
+        }));
     }
-    let home_override = payload.get("homePath").and_then(Value::as_str);
     let cwd = payload
         .get("cwd")
         .and_then(Value::as_str)
         .map(PathBuf::from);
     let (marketplaces, load_errors, source) = discover_provider_marketplaces(
-        provider,
+        &provider,
         &state.config.home_dir,
-        home_override,
+        home.as_deref(),
         cwd.as_deref(),
     );
-    json!({
+    Ok(json!({
         "marketplaces": marketplaces,
         "marketplaceLoadErrors": load_errors,
         "remoteSyncError": Value::Null,
         "featuredPluginIds": [],
         "source": source,
         "cached": false,
-    })
+    }))
 }
 
 fn discover_plugin_skills(plugin_root: &Path) -> Vec<Value> {
@@ -4247,10 +4408,10 @@ fn discover_plugin_mcp_servers(plugin_root: &Path) -> Vec<String> {
 }
 
 fn handle_read_plugin(state: &AppState, payload: &Value) -> Result<Value, RpcError> {
-    let provider = payload
-        .get("provider")
-        .and_then(Value::as_str)
-        .unwrap_or("claudeAgent");
+    let (provider, instance, enabled, home) = plugin_target(state, payload)?;
+    if !enabled {
+        return Err(RpcError::new(format!("Provider instance '{instance}' is disabled in Saint settings.")));
+    }
     let marketplace_path = payload
         .get("marketplacePath")
         .and_then(Value::as_str)
@@ -4264,15 +4425,14 @@ fn handle_read_plugin(state: &AppState, payload: &Value) -> Result<Value, RpcErr
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| RpcError::with_code("pluginName is required", "INVALID_INPUT"))?;
-    let home_override = payload.get("homePath").and_then(Value::as_str);
     let cwd = payload
         .get("cwd")
         .and_then(Value::as_str)
         .map(PathBuf::from);
     let (marketplaces, _, source) = discover_provider_marketplaces(
-        provider,
+        &provider,
         &state.config.home_dir,
-        home_override,
+        home.as_deref(),
         cwd.as_deref(),
     );
 
@@ -4330,14 +4490,14 @@ fn handle_read_plugin(state: &AppState, payload: &Value) -> Result<Value, RpcErr
 /// `deriveProviderInstances(...).enabled`: an instance is off when either its own entry or,
 /// for a built-in default instance, the legacy `providers.<kind>` entry says so.
 fn provider_instance_enabled(settings: &Value, provider: &str, instance: &str) -> bool {
-    let inst = settings.pointer(&format!("/providerInstances/{instance}"));
+    let inst = settings["providerInstances"].get(instance);
     let off = |v: Option<&Value>| {
         v.and_then(|v| v.get("enabled")).and_then(Value::as_bool) == Some(false)
     };
     if off(inst) || off(inst.and_then(|i| i.get("config"))) {
         return false;
     }
-    !(instance == provider && off(settings.pointer(&format!("/providers/{provider}"))))
+    !(instance == provider && off(settings["providers"].get(provider)))
 }
 
 fn discovery_target(payload: &Value) -> (String, String) {
@@ -4361,7 +4521,7 @@ fn discovery_target(payload: &Value) -> (String, String) {
 /// Composer capabilities this server actually implements, per provider. Skill mentions and
 /// discovery come from the Saint skills catalog for every provider (as in TS). Native slash
 /// commands and runtime models are only claimed where live discovery exists; thread
-/// compaction is not claimed because `provider.compactThread` only drops the resume cursor.
+/// compaction is not advertised without a verified live provider.
 fn composer_capabilities(provider: &str, enabled: bool) -> Value {
     let on = |flag: bool| enabled && flag;
     json!({
@@ -4444,6 +4604,13 @@ async fn claude_initialize(
     let mut cmd = crate::provider_runtime::build_spawn_command(&bin);
     cmd.env_remove("CLAUDECODE")
         .args(saint_providers::claude_discovery::PROBE_ARGS);
+    // Chat sessions register Saint's subagents; discovery lists what a session will have.
+    if let Some(path) = crate::harness_policy::content_file(
+        "json",
+        &crate::harness_policy::claude_subagents().to_string(),
+    ) {
+        cmd.arg("--agents").arg(path);
+    }
     if cwd.is_dir() {
         cmd.current_dir(cwd);
     }
@@ -4624,6 +4791,89 @@ async fn handle_list_skills(
         "saint.catalog"
     };
     Ok(json!({ "skills": skills, "source": source, "cached": false }))
+}
+
+/// Node's `process.platform` name for this OS, which the old server reported.
+fn node_platform() -> &'static str {
+    match std::env::consts::OS {
+        "windows" => "win32",
+        "macos" => "darwin",
+        other => other,
+    }
+}
+
+fn cwd_base_name(state: &AppState) -> Option<String> {
+    state
+        .config
+        .cwd
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(str::to_string)
+}
+
+/// The machine's host name (TypeScript `os.hostname()`), read once.
+fn host_name() -> Option<&'static str> {
+    static HOST: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    HOST.get_or_init(|| {
+        let trimmed = |v: String| Some(v.trim().to_string()).filter(|v| !v.is_empty());
+        std::env::var("COMPUTERNAME")
+            .ok()
+            .and_then(trimmed)
+            .or_else(|| {
+                std::fs::read_to_string("/etc/hostname")
+                    .ok()
+                    .and_then(trimmed)
+            })
+            .or_else(|| std::env::var("HOSTNAME").ok().and_then(trimmed))
+            .or_else(|| {
+                if cfg!(windows) {
+                    return None;
+                }
+                std::process::Command::new("hostname")
+                    .output()
+                    .ok()
+                    .filter(|out| out.status.success())
+                    .and_then(|out| trimmed(String::from_utf8_lossy(&out.stdout).into_owned()))
+            })
+    })
+    .as_deref()
+}
+
+/// TypeScript `resolveServerEnvironmentLabel`: host name, else the folder the server runs in.
+fn server_environment_label(state: &AppState) -> String {
+    host_name()
+        .map(str::to_string)
+        .or_else(|| cwd_base_name(state).filter(|name| !name.trim().is_empty()))
+        .unwrap_or_else(|| "Saint".to_string())
+}
+
+/// TypeScript `deriveInitials`: first letters of the first two words, else the first two
+/// characters.
+fn derive_initials(name: &str) -> String {
+    let parts: Vec<&str> = name
+        .split(|c: char| c.is_whitespace() || matches!(c, '.' | '_' | '-'))
+        .filter(|part| !part.is_empty())
+        .collect();
+    let initials: String = if parts.len() >= 2 {
+        parts[..2]
+            .iter()
+            .filter_map(|part| part.chars().next())
+            .collect()
+    } else {
+        parts
+            .first()
+            .copied()
+            .unwrap_or(name)
+            .chars()
+            .take(2)
+            .collect()
+    };
+    let initials = initials.to_uppercase();
+    if initials.is_empty() {
+        "SY".to_string()
+    } else {
+        initials
+    }
 }
 
 #[cfg(test)]
@@ -4994,6 +5244,28 @@ pub(crate) mod tests {
         assert_eq!(read["plugin"]["marketplaceName"], "acme");
         assert_eq!(read["plugin"]["skills"].as_array().unwrap().len(), 1);
         assert_eq!(read["plugin"]["mcpServers"][0], "linter");
+
+        *state.settings_cache.write().unwrap() = Some(json!({
+            "providerInstances": {
+                "work": {"driver":"claudeAgent","config":{"configDir":claude_home}},
+                "disabled": {"driver":"claudeAgent","enabled":false},
+                "other": {"driver":"droid"}
+            }
+        }));
+        let mut input = json!({
+            "provider":"claudeAgent","instanceId":"work","homePath":tmp.join("wrong"),
+            "marketplacePath":mp_root,"pluginName":"lint-helper"
+        });
+        assert_eq!(handle_list_plugins(&state, &input).unwrap()["marketplaces"][0]["name"], "acme");
+        assert_eq!(handle_read_plugin(&state, &input).unwrap()["plugin"], read["plugin"]);
+        input["instanceId"] = json!("disabled");
+        assert_eq!(handle_list_plugins(&state, &input).unwrap()["source"], "disabled");
+        assert!(handle_read_plugin(&state, &input).unwrap_err().message.contains("disabled"));
+        for invalid in ["missing", "other", "codex"] {
+            input["instanceId"] = json!(invalid);
+            assert!(handle_list_plugins(&state, &input).is_err());
+            assert!(handle_read_plugin(&state, &input).is_err());
+        }
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

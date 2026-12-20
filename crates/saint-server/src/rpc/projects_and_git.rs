@@ -106,6 +106,19 @@ fn req_str<'a>(payload: &'a Value, key: &str) -> Result<&'a str, RpcError> {
         .ok_or_else(|| RpcError::new(format!("Missing required field: {key}")))
 }
 
+fn checkout_branch(cwd: &Path, branch: &str) -> Result<(), RpcError> {
+    saint_git::git_checkout(cwd, branch).map_err(|err| {
+        let reason = match err {
+            saint_git::GitError::CommandFailed { stderr, .. } => stderr,
+            other => other.to_string(),
+        };
+        RpcError::exception("Error", format!(
+            "Git command failed in GitCore.checkoutBranch.checkout: git checkout {branch} ({}) - {}",
+            cwd.display(), reason.trim()
+        ))
+    })
+}
+
 fn is_ignored_dir(name: &str) -> bool {
     matches!(
         name,
@@ -1540,7 +1553,7 @@ pub async fn handle_with_scope(
         "git.checkout" => {
             let cwd = Path::new(req_str(&payload, "cwd")?);
             let branch = req_str(&payload, "branch")?;
-            saint_git::git_checkout(cwd, branch).map_err(|e| RpcError::new(e.to_string()))?;
+            checkout_branch(cwd, branch)?;
             Ok(Value::Null)
         }
         "git.pull" => {
@@ -1548,25 +1561,24 @@ pub async fn handle_with_scope(
             let gitlab_env = state.gitlab_auth.child_env_for_scope(scope_ref).await;
             let res = tokio::task::spawn_blocking(move || {
                 let cwd_path = Path::new(&cwd);
-                let status_before = saint_git::git_status(cwd_path).ok();
-                let out = saint_git::git_pull_with_env(cwd_path, Some(&gitlab_env))?;
-                Ok::<_, saint_git::GitError>((status_before, out))
+                let status = saint_git::git_status(cwd_path)
+                    .map_err(|e| RpcError::exception("Error", e.to_string()))?;
+                let invalid = |reason: &str| RpcError::exception("Error", format!(
+                    "Git command failed in GitCore.pullCurrentBranch: git pull --ff-only ({cwd}) - {reason}"
+                ));
+                let branch = status.branch.ok_or_else(|| invalid("Cannot pull from detached HEAD."))?;
+                let upstream = status.upstream.ok_or_else(|| {
+                    invalid("Current branch has no upstream configured. Push with upstream first.")
+                })?;
+                let out = saint_git::git_pull_with_env(cwd_path, Some(&gitlab_env))
+                    .map_err(|e| RpcError::exception("Error", e.to_string()))?;
+                Ok::<_, RpcError>((branch, upstream, out))
             })
             .await
             .map_err(|e| RpcError::new(e.to_string()))?;
-            let (status_before, out) = match res {
-                Ok(v) => v,
-                Err(err) => {
-                    let msg = err.to_string();
-                    state.gitlab_auth.mark_expired_if_needed(scope_ref, &msg);
-                    return Err(RpcError::new(msg));
-                }
-            };
-            let branch = status_before
-                .as_ref()
-                .and_then(|s| s.branch.clone())
-                .unwrap_or_else(|| "HEAD".to_string());
-            let upstream = status_before.and_then(|s| s.upstream);
+            let (branch, upstream, out) = res.inspect_err(|err| {
+                state.gitlab_auth.mark_expired_if_needed(scope_ref, &err.message);
+            })?;
             let pull_status = if out.to_lowercase().contains("already up to date") {
                 "skipped_up_to_date"
             } else {
@@ -1829,8 +1841,29 @@ pub async fn handle_with_scope(
         "git.stashAndCheckout" => {
             let cwd = Path::new(req_str(&payload, "cwd")?);
             let branch = req_str(&payload, "branch")?;
-            let _ = saint_git::git_stash_push(cwd, Some("saint-auto-stash"));
-            saint_git::git_checkout(cwd, branch).map_err(|e| RpcError::new(e.to_string()))?;
+            if branch.starts_with('-') {
+                return Err(RpcError::new("Invalid branch name."));
+            }
+            let marker = format!("saint-auto-stash-{}", uuid::Uuid::new_v4());
+            saint_git::git_stash_push(cwd, Some(&marker))
+                .map_err(|e| RpcError::new(e.to_string()))?;
+            let stashes = || {
+                saint_git::run_git_with_env(cwd, &["stash", "list", "--format=%H %gs"], None)
+                    .map_err(|e| RpcError::new(e.to_string()))
+            };
+            let list = stashes()?;
+            let created = list.lines().find(|line| line.ends_with(&marker));
+            let checkout = checkout_branch(cwd, branch);
+            // Restore on either branch. Never apply or drop a pre-existing stash.
+            if let Some((hash, _)) = created.and_then(|line| line.split_once(' ')) {
+                saint_git::run_git_with_env(cwd, &["stash", "apply", hash], None)
+                    .map_err(|e| RpcError::new(format!("Could not restore changes. Stash {hash} retained: {e}")))?;
+                if stashes()?.lines().next() == created {
+                    saint_git::git_stash_drop(cwd, Some("stash@{0}"))
+                        .map_err(|e| RpcError::new(e.to_string()))?;
+                }
+            }
+            checkout?;
             Ok(Value::Null)
         }
         "git.createWorktree" => {
@@ -1913,7 +1946,11 @@ pub async fn handle_with_scope(
             let existing_wt = payload
                 .get("worktreePath")
                 .and_then(Value::as_str)
+                .filter(|path| !path.trim().is_empty())
                 .map(ToString::to_string);
+            if target_mode == "local" && existing_wt.is_none() {
+                return Err(RpcError::exception("Error", "Git manager failed in handoffThread: Cannot hand off to Local because this thread does not have a materialized worktree."));
+            }
             let assoc_wt = payload
                 .get("associatedWorktreePath")
                 .and_then(Value::as_str)
@@ -2197,57 +2234,12 @@ pub async fn handle_with_scope(
             let pr_ref = payload
                 .get("reference")
                 .or_else(|| payload.get("branch"))
-                .and_then(Value::as_str)
-                .map(ToString::to_string);
-            let mut args = vec![
-                "pr".to_string(),
-                "view".to_string(),
-                "--json".to_string(),
-                "number,title,url,baseRefName,headRefName,state,isDraft,mergeable,additions,deletions,changedFiles,statusCheckRollup".to_string(),
-            ];
-            if let Some(r) = pr_ref.filter(|s| !s.is_empty()) {
-                args.insert(2, r);
-            }
-            let out = tokio::time::timeout(
-                std::time::Duration::from_secs(10),
-                no_window_cmd("gh").args(&args).current_dir(&cwd).output(),
-            )
-            .await
-            .map_err(|_| RpcError::new("Timed out querying GitHub pull request."))?
-            .map_err(|e| RpcError::new(format!("Failed to execute gh CLI: {e}")))?;
-            if !out.status.success() {
-                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                return Err(RpcError::new(if stderr.is_empty() {
-                    "No pull request found for current branch.".to_string()
-                } else {
-                    stderr
-                }));
-            }
-            let raw: Value = serde_json::from_slice(&out.stdout)
-                .map_err(|e| RpcError::new(format!("Invalid gh pr view JSON: {e}")))?;
-            let state_str = match raw["state"].as_str().unwrap_or("OPEN") {
-                "MERGED" => "merged",
-                "CLOSED" => "closed",
-                _ => "open",
-            };
-            let mergeability = match raw["mergeable"].as_str().unwrap_or("UNKNOWN") {
-                "MERGEABLE" => "mergeable",
-                "CONFLICTING" => "conflicting",
-                _ => "unknown",
-            };
-            let pr_obj = json!({
-                "number": raw["number"].as_u64().unwrap_or(1),
-                "title": raw["title"].as_str().unwrap_or("Pull Request"),
-                "url": raw["url"].as_str().unwrap_or(""),
-                "baseBranch": raw["baseRefName"].as_str().unwrap_or("main"),
-                "headBranch": raw["headRefName"].as_str().unwrap_or("HEAD"),
-                "state": state_str,
-                "isDraft": raw["isDraft"].as_bool().unwrap_or(false),
-                "mergeability": mergeability,
-                "additions": raw["additions"].as_u64(),
-                "deletions": raw["deletions"].as_u64(),
-                "changedFiles": raw["changedFiles"].as_u64(),
-            });
+                .and_then(Value::as_str);
+            let gitlab_env = state.gitlab_auth.child_env_for_scope(scope_ref).await;
+            let raw = fetch_gh_pr_view(&cwd, pr_ref, &gitlab_env)
+                .await
+                .map_err(|err| RpcError::exception("Error", err.message))?;
+            let pr_obj = map_gh_resolved_pr(&raw);
             if method == "git.resolvePullRequest" {
                 Ok(json!({ "pullRequest": pr_obj }))
             } else {
@@ -2286,41 +2278,7 @@ pub async fn handle_with_scope(
                 }))
             }
         }
-        "git.summarizeDiff" => {
-            let cwd = req_str(&payload, "cwd")?.to_string();
-            let scope = payload
-                .get("scope")
-                .and_then(Value::as_str)
-                .unwrap_or("workingTree")
-                .to_string();
-            let summary = tokio::task::spawn_blocking(move || {
-                let path = Path::new(&cwd);
-                let stats = saint_git::git_working_tree_diff_stats_scoped(path, &scope, None)
-                    .unwrap_or(saint_git::GitDiffStats {
-                        files_changed: 0,
-                        insertions: 0,
-                        deletions: 0,
-                    });
-                let status = saint_git::git_status(path).ok();
-                let files: Vec<String> = status
-                    .map(|s| s.entries.into_iter().take(12).map(|e| e.path).collect())
-                    .unwrap_or_default();
-                if stats.files_changed == 0 && files.is_empty() {
-                    "Working tree is clean (no uncommitted changes).".to_string()
-                } else {
-                    format!(
-                        "{} file(s) changed (+{} / -{}): {}",
-                        stats.files_changed.max(files.len() as u32),
-                        stats.insertions,
-                        stats.deletions,
-                        files.join(", ")
-                    )
-                }
-            })
-            .await
-            .map_err(|e| RpcError::new(e.to_string()))?;
-            Ok(json!({ "summary": summary }))
-        }
+        "git.summarizeDiff" => super::text_generation::generate(&state, method, &payload).await,
 
         // --- GitLab Auth / GitHub Inbox / Pull Requests ---
         "gitLabAuth.status" => Ok(state.gitlab_auth.status(scope_ref).await),
@@ -2349,12 +2307,11 @@ pub async fn handle_with_scope(
         "githubInbox.issueDetail" => handle_github_issue_detail(&state, &payload).await,
         "githubInbox.issueComment" => handle_github_issue_comment(&state, &payload).await,
         "pullRequests.detail" => handle_pull_request_detail(&state, &payload).await,
-        "pullRequests.diff" => handle_pull_request_diff(&payload).await,
+        "pullRequests.diff" => handle_pull_request_diff(&state, &payload).await,
         "pullRequests.action" => handle_pull_request_action(&state, &payload).await,
         "pullRequests.comment" => handle_pull_request_comment(&state, &payload).await,
         "pullRequests.setPinned" => {
             let project_id = req_str(&payload, "projectId")?;
-            let repository = req_str(&payload, "repository")?;
             let number = payload
                 .get("number")
                 .and_then(Value::as_i64)
@@ -2365,13 +2322,16 @@ pub async fn handle_with_scope(
             let is_pinned = payload
                 .get("isPinned")
                 .and_then(Value::as_bool)
-                .unwrap_or(false);
-            if let Some(db_mutex) = &state.db {
-                if let Ok(db) = db_mutex.lock() {
-                    db.set_pull_request_pin(project_id, repository, number, is_pinned)
-                        .map_err(|e| RpcError::new(format!("Failed to persist pin: {e}")))?;
-                }
-            }
+                .ok_or_else(|| RpcError::with_code("Missing isPinned.", "INVALID_INPUT"))?;
+            let db = state
+                .db
+                .as_ref()
+                .ok_or_else(|| RpcError::new("Saint database unavailable."))?;
+            let repository = project_repository(&state, &payload, is_pinned).await?;
+            db.lock()
+                .map_err(|_| RpcError::new("Saint database unavailable."))?
+                .set_pull_request_pin(project_id, &repository, number, is_pinned)
+                .map_err(|e| RpcError::new(format!("Failed to persist pin: {e}")))?;
             Ok(json!({
                 "projectId": project_id,
                 "repository": repository,
@@ -3351,8 +3311,26 @@ async fn run_create_detached_worktree_stream(
     let ref_c = target_ref.clone();
     let nb_c = new_branch.clone();
     let env_c = gitlab_env.clone();
+    let copy_src_c = copy_changes_from.clone();
     let create_res = tokio::task::spawn_blocking(move || -> Result<String, String> {
         let root = Path::new(&cwd_c);
+        // TS GitCore.createDetachedWorktree: the ref is resolved to a commit first, and
+        // copied checkout edits only apply when that commit is the source's HEAD.
+        let resolve_commit = |dir: &Path, rev: &str| {
+            saint_git::run_git_with_env(
+                dir,
+                &["rev-parse", "--verify", "--end-of-options", &format!("{rev}^{{commit}}")],
+                None,
+            )
+            .map(|out| out.trim().to_string())
+            .map_err(|e| e.to_string())
+        };
+        let local_commit = resolve_commit(root, &ref_c)?;
+        if let Some(src) = copy_src_c.as_deref() {
+            if resolve_commit(Path::new(src), "HEAD")? != local_commit {
+                return Err("Cannot copy checkout changes because the selected ref is not that checkout's HEAD.".to_string());
+            }
+        }
         let mut effective_ref = ref_c.clone();
         if start_from_upstream {
             let _ = saint_git::run_git_with_env(root, &["fetch", "origin", &ref_c], Some(&env_c));
@@ -3374,7 +3352,11 @@ async fn run_create_detached_worktree_stream(
             Some(&env_c),
         )
         .map_err(|e| e.to_string())?;
-        Ok(effective_ref)
+        if effective_ref == ref_c {
+            Ok(local_commit)
+        } else {
+            resolve_commit(root, &effective_ref)
+        }
     })
     .await;
 
@@ -3732,6 +3714,11 @@ async fn fetch_gh_pr_view(
     reference: Option<&str>,
     extra_env: &HashMap<String, String>,
 ) -> Result<Value, RpcError> {
+    if !Path::new(cwd).is_dir() {
+        return Err(RpcError::exception("Error", format!(
+            "GitHub CLI failed in execute: GitHub CLI command failed: Working directory not found: {cwd}"
+        )));
+    }
     let mut args = vec![
         "pr".to_string(),
         "view".to_string(),
@@ -4359,9 +4346,64 @@ async fn handle_github_issue_comment(state: &AppState, payload: &Value) -> Resul
     }))
 }
 
+async fn project_repository(
+    state: &AppState,
+    payload: &Value,
+    require_remote: bool,
+) -> Result<String, RpcError> {
+    let project_id = req_str(payload, "projectId")?;
+    let repository = req_str(payload, "repository")?.trim();
+    if !crate::pr_auto_fix::is_valid_github_repo_name_with_owner(repository) {
+        return Err(RpcError::new("Invalid GitHub repository identity."));
+    }
+    let db = state
+        .db
+        .as_ref()
+        .ok_or_else(|| RpcError::new("Saint database unavailable."))?;
+    let project = db
+        .lock()
+        .map_err(|_| RpcError::new("Saint database unavailable."))?
+        .get_project_json(project_id)
+        .map_err(|e| RpcError::new(e.to_string()))?
+        .filter(|p| p["kind"] == "project")
+        .ok_or_else(|| RpcError::new("Project not found."))?;
+    // Clearing a pin remains possible after its remote was removed.
+    let repository = if require_remote {
+        let cwd = req_str(&project, "workspaceRoot")?;
+        let output = tokio::time::timeout(
+            Duration::from_secs(3),
+            no_window_cmd("git")
+                .args(["-C", cwd, "remote", "-v"])
+                .stdin(std::process::Stdio::null())
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .filter(|out| out.status.success())
+        .ok_or_else(|| RpcError::new("GitHub repository inventory is unavailable."))?;
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(|line| parse_github_remote(line.split_whitespace().nth(1)?))
+            .find_map(|remote| {
+                remote["nameWithOwner"]
+                    .as_str()
+                    .filter(|slug| slug.eq_ignore_ascii_case(repository))
+                    .map(str::to_string)
+            })
+            .ok_or_else(|| {
+                RpcError::exception("Error", "GitHub repository does not belong to the selected project.")
+            })?
+    } else {
+        repository.to_string()
+    };
+    Ok(repository)
+}
+
 async fn handle_pull_request_detail(state: &AppState, payload: &Value) -> Result<Value, RpcError> {
     let project_id = req_str(payload, "projectId")?;
-    let repository = req_str(payload, "repository")?;
+    let repository = &project_repository(state, payload, true).await?;
     let number = payload
         .get("number")
         .and_then(Value::as_u64)
@@ -4548,8 +4590,8 @@ async fn handle_pull_request_detail(state: &AppState, payload: &Value) -> Result
     }))
 }
 
-async fn handle_pull_request_diff(payload: &Value) -> Result<Value, RpcError> {
-    let repository = req_str(payload, "repository")?;
+async fn handle_pull_request_diff(state: &AppState, payload: &Value) -> Result<Value, RpcError> {
+    let repository = &project_repository(state, payload, true).await?;
     let number = payload
         .get("number")
         .and_then(Value::as_u64)
@@ -4590,7 +4632,7 @@ async fn handle_pull_request_diff(payload: &Value) -> Result<Value, RpcError> {
 
 async fn handle_pull_request_action(state: &AppState, payload: &Value) -> Result<Value, RpcError> {
     let project_id = req_str(payload, "projectId")?;
-    let repository = req_str(payload, "repository")?;
+    let repository = &project_repository(state, payload, true).await?;
     let action = req_str(payload, "action")?;
     let number = payload
         .get("number")
@@ -4661,7 +4703,7 @@ async fn handle_pull_request_action(state: &AppState, payload: &Value) -> Result
 
 async fn handle_pull_request_comment(state: &AppState, payload: &Value) -> Result<Value, RpcError> {
     let project_id = req_str(payload, "projectId")?;
-    let repository = req_str(payload, "repository")?;
+    let repository = &project_repository(state, payload, true).await?;
     let body = req_str(payload, "body")?;
     let number = payload
         .get("number")
@@ -4831,7 +4873,10 @@ mod github_inbox_scope_tests {
             ..ClientReadModel::default()
         };
         let scoped = scope_github_inbox_to_client(inbox(), &model, CLIENT_A);
-        assert_eq!(scoped["items"], json!([{ "id": "a1", "projectId": "proj-a" }]));
+        assert_eq!(
+            scoped["items"],
+            json!([{ "id": "a1", "projectId": "proj-a" }])
+        );
         assert_eq!(
             scoped["errors"],
             json!([{ "projectId": "proj-a", "message": "a failed" }])

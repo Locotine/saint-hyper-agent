@@ -5,9 +5,12 @@ pub mod editor_debug;
 pub mod features;
 mod schedule;
 mod observation;
+mod computer_audit;
 pub mod orchestration;
+mod project_import;
 pub mod projects_and_git;
 pub mod server_and_provider;
+mod text_generation;
 
 use std::sync::Arc;
 

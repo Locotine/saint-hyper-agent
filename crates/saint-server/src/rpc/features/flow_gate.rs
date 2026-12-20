@@ -517,9 +517,63 @@ impl Drop for InFlight {
     }
 }
 
-/// The folder a flow's steps work in: the project's workspace root, where flow node threads
-/// run in this server (they are created with `envMode: "local"`).
+/// Where a flow's own worktree lives (TypeScript `flowWorktreePath`).
+pub(super) fn flow_worktree_path(state: &AppState, flow_id: &str) -> PathBuf {
+    state.config.worktrees_dir.join(format!("flow-{flow_id}"))
+}
+
+/// The folder a flow's steps work in: its own worktree once one exists, else the project's
+/// workspace root.
 pub(super) fn flow_cwd(state: &AppState, run: &Value) -> Option<PathBuf> {
+    if let Some(flow_id) = run["id"].as_str() {
+        let worktree = flow_worktree_path(state, flow_id);
+        if worktree.is_dir() {
+            return Some(worktree);
+        }
+    }
+    flow_project_root(state, run)
+}
+
+/// The folder a flow's steps and gates run in, creating its worktree on first use (TypeScript
+/// `projectCwd`): every flow works on its own `saint/flow-<id>` branch so a kill can freeze
+/// it safely. A project that is not a git repository, or has no commit yet, falls back to the
+/// project folder. Returns the folder and whether it is the flow's own worktree.
+pub(super) async fn ensure_flow_cwd(state: &AppState, run: &Value) -> Option<(PathBuf, bool)> {
+    let root = flow_project_root(state, run)?;
+    let Some(flow_id) = run["id"].as_str() else {
+        return Some((root, false));
+    };
+    let worktree = flow_worktree_path(state, flow_id);
+    if worktree.is_dir() {
+        return Some((worktree, true));
+    }
+    let branch = format!("saint/flow-{flow_id}");
+    let target = worktree.clone();
+    let source = root.clone();
+    let created = tokio::task::spawn_blocking(move || {
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent).ok()?;
+        }
+        saint_git::git_create_detached_worktree(
+            &source,
+            &target.to_string_lossy(),
+            "HEAD",
+            Some(&branch),
+            None,
+        )
+        .ok()
+        .map(|_| target)
+    })
+    .await
+    .ok()
+    .flatten();
+    match created {
+        Some(path) if path.is_dir() => Some((path, true)),
+        _ => Some((root, false)),
+    }
+}
+
+fn flow_project_root(state: &AppState, run: &Value) -> Option<PathBuf> {
     let project_id = run["projectId"].as_str()?;
     let project = flow_db(state).ok()?.get_project_json(project_id).ok()??;
     let root = project["workspaceRoot"]

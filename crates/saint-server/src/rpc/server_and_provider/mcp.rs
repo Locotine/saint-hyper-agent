@@ -1,0 +1,927 @@
+use super::{mcp_connector_list, RpcError};
+use reqwest::{Client, Url};
+use serde_json::{json, Value};
+use std::{net::IpAddr, path::Path, time::Duration};
+
+fn invalid() -> RpcError {
+    RpcError::with_code("Expected a public HTTPS MCP server URL.", "INVALID_INPUT")
+}
+
+pub(crate) mod oauth;
+
+// Public preset targets from packages/shared/src/mcpConnectors.ts.
+const PRESETS: &[(&str, &str, &str)] = &[
+    ("supabase", "Supabase", "https://mcp.supabase.com/mcp"),
+    ("vercel", "Vercel", "https://mcp.vercel.com/"),
+    ("workos", "WorkOS", "https://mcp.workos.com/mcp"),
+    ("convex", "Convex", "https://mcp.convex.dev/mcp"),
+    (
+        "cloudflare",
+        "Cloudflare",
+        "https://bindings.mcp.cloudflare.com/mcp",
+    ),
+    ("slack", "Slack", "https://mcp.slack.com/mcp"),
+    ("linear", "Linear", "https://mcp.linear.app/mcp"),
+    ("notion", "Notion", "https://mcp.notion.com/mcp"),
+    ("sentry", "Sentry", "https://mcp.sentry.dev/mcp"),
+    ("stripe", "Stripe", "https://mcp.stripe.com/"),
+    ("neon", "Neon", "https://mcp.neon.tech/mcp"),
+    ("atlassian", "Atlassian", "https://mcp.atlassian.com/v1/mcp"),
+    ("todoist", "Todoist", "https://ai.todoist.net/mcp"),
+    ("posthog", "PostHog", "https://mcp.posthog.com/mcp"),
+    ("netlify", "Netlify", "https://netlify-mcp.netlify.app/mcp"),
+    ("railway", "Railway", "https://mcp.railway.com/"),
+    ("prisma", "Prisma", "https://mcp.prisma.io/mcp"),
+    ("huggingface", "Hugging Face", "https://huggingface.co/mcp"),
+];
+
+fn target(input: &Value) -> Result<(Url, String), RpcError> {
+    if let Some(id) = input.get("presetId") {
+        if input.get("url").is_some() {
+            return Err(invalid());
+        }
+        let (_, name, url) = PRESETS
+            .iter()
+            .find(|p| id == p.0)
+            .ok_or_else(|| RpcError::new("This connector is not available."))?;
+        return Ok((Url::parse(url).map_err(|_| invalid())?, name.to_string()));
+    }
+    let raw = input["url"]
+        .as_str()
+        .filter(|v| v.len() <= 2048)
+        .ok_or_else(invalid)?;
+    let mut url = Url::parse(raw.trim()).map_err(|_| invalid())?;
+    url.set_fragment(None);
+    if url.scheme() != "https" {
+        return Err(RpcError::new("The URL must start with https://."));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(RpcError::new(
+            "Remove the user name or password from the URL.",
+        ));
+    }
+    let host = url
+        .domain()
+        .filter(|h| h.contains('.') && !h.ends_with('.'))
+        .ok_or_else(invalid)?;
+    if let Some(p) = PRESETS.iter().find(|p| url.as_str() == p.2) {
+        return Ok((url, p.1.to_string()));
+    }
+    let fallback = ["api.", "www.", "mcp."]
+        .iter()
+        .find_map(|p| host.strip_prefix(p))
+        .unwrap_or(host);
+    let name = match input.get("name") {
+        None => fallback.chars().take(60).collect(),
+        Some(n) => n
+            .as_str()
+            .map(str::trim)
+            .filter(|n| !n.is_empty() && n.chars().count() <= 60)
+            .ok_or_else(|| RpcError::new("Invalid connector name."))?
+            .to_owned(),
+    };
+    Ok((url, name))
+}
+
+// Pin the validated addresses for the entire request, including session cleanup.
+fn public(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v) => {
+            let [a, b, c, _] = v.octets();
+            !v.is_private()
+                && !v.is_loopback()
+                && !v.is_link_local()
+                && !v.is_documentation()
+                && v.octets() != [168, 63, 129, 16]
+                && a != 0
+                && a < 224
+                && !matches!(
+                    (a, b, c),
+                    (100, 64..=127, _) | (192, 0, 0) | (192, 88, 99) | (198, 18..=19, _)
+                )
+        }
+        IpAddr::V6(v) => {
+            let [a, b, ..] = v.segments();
+            (0x2000..=0x3fff).contains(&a)
+                && !matches!(
+                    (a, b),
+                    (0x2001, 0..=0x1ff | 0xdb8) | (0x2002, _) | (0x3fff, 0..=0xfff)
+                )
+        }
+    }
+}
+
+fn initialized(answer: &Value) -> bool {
+    let r = &answer["result"];
+    answer["jsonrpc"] == "2.0"
+        && answer["id"] == 0
+        && answer.get("error").is_none()
+        && r["protocolVersion"].is_string()
+        && r["capabilities"].is_object()
+        && r["serverInfo"]["name"].is_string()
+        && r["serverInfo"]["version"].is_string()
+}
+
+async fn pinned_client(url: &Url) -> Result<Client, RpcError> {
+    let failed = || RpcError::new("Could not initialize the remote MCP server.");
+    let host = url.domain().ok_or_else(invalid)?;
+    let addresses: Vec<_> =
+        tokio::net::lookup_host((host, url.port_or_known_default().ok_or_else(invalid)?))
+            .await
+            .map_err(|_| failed())?
+            .collect();
+    if addresses.is_empty() || !addresses.iter().all(|a| public(a.ip())) {
+        return Err(invalid());
+    }
+    let client = Client::builder()
+        .no_proxy()
+        .https_only(true)
+        .redirect(reqwest::redirect::Policy::none())
+        .resolve_to_addrs(host, &addresses)
+        .timeout(Duration::from_secs(300))
+        .build()
+        .map_err(|_| failed())?;
+    Ok(client)
+}
+
+async fn probe(url: &Url) -> Result<Option<String>, RpcError> {
+    initialize(pinned_client(url).await?, url).await
+}
+
+async fn initialize(client: Client, url: &Url) -> Result<Option<String>, RpcError> {
+    let failed = || RpcError::new("The server did not return a valid MCP initialize response.");
+    let mut response = client
+        .post(url.clone())
+        .header("accept", "application/json, text/event-stream")
+        .json(
+            &json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{
+                "protocolVersion":"2025-06-18","capabilities":{},
+                "clientInfo":{"name":"Saint","version":env!("CARGO_PKG_VERSION")}
+            }}),
+        )
+        .send()
+        .await
+        .map_err(|_| failed())?;
+    if response.status() == 401 {
+        return Ok(Some(
+            response
+                .headers()
+                .get("www-authenticate")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default()
+                .to_owned(),
+        ));
+    }
+    if !response.status().is_success() {
+        return Err(failed());
+    }
+    if let Some(session) = response.headers().get("mcp-session-id").cloned() {
+        let cleanup = client
+            .delete(url.clone())
+            .header("mcp-session-id", session)
+            .header("mcp-protocol-version", "2025-06-18");
+        tokio::spawn(async move {
+            if cleanup.send().await.is_err() {
+                tracing::warn!("MCP probe session cleanup failed");
+            }
+        });
+    }
+    let sse = match response
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .map(str::trim)
+    {
+        Some("application/json") => false,
+        Some("text/event-stream") => true,
+        _ => return Err(failed()),
+    };
+    let mut data = Vec::new();
+    let mut scanned = 0;
+    let mut start = 0;
+    let mut event = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| failed())? {
+        if data.len() + chunk.len() > 1024 * 1024 {
+            return Err(failed());
+        }
+        data.extend_from_slice(&chunk);
+        if !sse {
+            continue;
+        }
+        while scanned < data.len() {
+            scanned += 1;
+            if data[scanned - 1] != b'\n' {
+                continue;
+            }
+            let line = &data[start..scanned - 1];
+            start = scanned;
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            if let Some(value) = line.strip_prefix(b"data:") {
+                event.extend_from_slice(value);
+                event.push(b'\n');
+            } else if line.is_empty() && !event.is_empty() {
+                if serde_json::from_slice(&event).is_ok_and(|v| initialized(&v)) {
+                    return Ok(None);
+                }
+                event.clear();
+            }
+        }
+    }
+    if serde_json::from_slice(if sse { &event } else { &data }).is_ok_and(|v| initialized(&v)) {
+        Ok(None)
+    } else {
+        Err(failed())
+    }
+}
+
+fn server_name(name: &str, entries: &[Value]) -> String {
+    let mut slug = name
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("_")
+        .to_ascii_lowercase();
+    if slug.starts_with("saint") {
+        slug.insert_str(0, "custom_");
+    }
+    if !slug.starts_with(|c: char| c.is_ascii_lowercase()) {
+        slug.insert_str(0, "mcp_");
+    }
+    slug.truncate(24);
+    let slug = slug.trim_end_matches('_');
+    let mut candidate = format!("{slug}_connector");
+    let mut n = 2;
+    while entries.iter().any(|c| c["serverName"] == candidate) {
+        candidate = format!("{slug}_{n}_connector");
+        n += 1;
+    }
+    candidate
+}
+
+enum Change {
+    Connect(Url, String, Option<Value>),
+    Tokens(String, Option<Value>),
+    Disconnect(String),
+}
+
+pub(super) async fn change(
+    state: &AppState,
+    method: &str,
+    input: &Value,
+) -> Result<Value, RpcError> {
+    let change = if method == "server.connectMcpConnector" {
+        let (url, name) = target(input)?;
+        let challenge = tokio::time::timeout(Duration::from_secs(20), probe(&url))
+            .await
+            .map_err(|_| RpcError::new("MCP server timed out."))??;
+        let existing = oauth::find(state, "url", url.as_str()).await?;
+        if challenge.is_some() || existing["authKind"] == "oauth" {
+            return oauth::begin(
+                state,
+                url,
+                name,
+                input,
+                challenge.as_deref().unwrap_or_default(),
+                existing,
+            )
+            .await;
+        }
+        Change::Connect(url, name, None)
+    } else {
+        let id = input["connectorId"]
+            .as_str()
+            .filter(|v| !v.trim().is_empty())
+            .ok_or_else(|| RpcError::with_code("Missing connectorId.", "INVALID_INPUT"))?;
+        return oauth::disconnect(state, id).await;
+    };
+    let _guard = state.mcp_oauth.updates.lock().await;
+    save(state, change).await
+}
+
+async fn save(state: &AppState, change: Change) -> Result<Value, RpcError> {
+    let dir = state.config.state_dir.join("secrets");
+    tokio::task::spawn_blocking(move || commit(&dir, change))
+        .await
+        .map_err(|_| RpcError::new("Connector store task failed."))?
+}
+
+fn commit(dir: &Path, change: Change) -> Result<Value, RpcError> {
+    static WRITES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let failed = || RpcError::new("Cannot update saved connectors.");
+    let _lock = WRITES.lock().map_err(|_| failed())?;
+    let path = dir.join("mcp-connectors.bin");
+    let bytes = match std::fs::read(&path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(_) => return Err(failed()),
+    };
+    let visible = mcp_connector_list(&bytes)?;
+    let visible = visible.as_array().ok_or_else(failed)?;
+    let mut doc: Value = if bytes.is_empty() {
+        json!({"version":1,"connectors":[]})
+    } else {
+        serde_json::from_slice(&bytes).map_err(|_| failed())?
+    };
+    let entries = doc["connectors"].as_array_mut().ok_or_else(failed)?;
+    let result = match change {
+        Change::Disconnect(id) => {
+            if !visible.iter().any(|v| v["connectorId"] == id) {
+                return Ok(json!({"disconnected":false}));
+            }
+            let index = entries
+                .iter()
+                .position(|v| v["connectorId"] == id)
+                .ok_or_else(failed)?;
+            entries.remove(index);
+            json!({"disconnected":true})
+        }
+        Change::Tokens(id, auth) => {
+            let entry = entries
+                .iter_mut()
+                .find(|v| v["connectorId"] == id && v["authKind"] == "oauth")
+                .ok_or_else(failed)?;
+            if let Some(auth) = auth {
+                entry["oauth"] = auth;
+                entry["status"] = json!("connected");
+            } else {
+                entry["status"] = json!("needs-auth");
+                entry["updatedAt"] =
+                    json!(chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
+            }
+            Value::Null
+        }
+        Change::Connect(url, name, auth) => {
+            let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+            let url = url.as_str();
+            let preset = PRESETS.iter().find(|p| p.2 == url).map(|p| p.0);
+            let index = if let Some(i) = entries.iter().position(|v| v["url"] == url) {
+                if !visible
+                    .iter()
+                    .any(|v| v["connectorId"] == entries[i]["connectorId"])
+                {
+                    return Err(failed());
+                }
+                if auth.is_none() && entries[i]["authKind"] != "none" {
+                    return Err(RpcError::new("Reconnect this connector with OAuth."));
+                }
+                i
+            } else {
+                if visible.len() >= 30 {
+                    return Err(RpcError::new("You can connect up to 30 connectors."));
+                }
+                entries.push(
+                    json!({"connectorId":format!("mcp_conn_{}",uuid::Uuid::new_v4()),
+                    "serverName":server_name(preset.unwrap_or(&name),entries),"presetId":preset,"createdAt":now,
+                    "authKind":"none","url":url,"oauth":null}),
+                );
+                entries.len() - 1
+            };
+            entries[index]["name"] = json!(name);
+            if let Some(auth) = auth {
+                entries[index]["authKind"] = json!("oauth");
+                entries[index]["oauth"] = auth;
+            }
+            entries[index]["updatedAt"] = json!(now);
+            entries[index]["status"] = json!("connected");
+            let id = entries[index]["connectorId"].clone();
+            let encoded = serde_json::to_vec(&doc).map_err(|_| failed())?;
+            let public = mcp_connector_list(&encoded)?;
+            let connector = public
+                .as_array()
+                .and_then(|a| a.iter().find(|v| v["connectorId"] == id))
+                .ok_or_else(failed)?;
+            json!({"authorizationUrl":null,"connector":connector})
+        }
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+            .map_err(|_| failed())?;
+        if std::fs::metadata(dir)
+            .map_err(|_| failed())?
+            .permissions()
+            .mode()
+            & 0o077
+            != 0
+        {
+            return Err(failed());
+        }
+    }
+    crate::keybindings::write_file_atomically(
+        &path,
+        &serde_json::to_vec(&doc).map_err(|_| failed())?,
+    )
+    .map_err(|_| failed())?;
+    Ok(result)
+}
+
+use crate::AppState;
+use axum::{
+    body::{Body, Bytes},
+    extract::{Path as RoutePath, State},
+    http::{HeaderMap, Method, StatusCode},
+    response::Response,
+};
+use std::sync::Arc;
+
+pub(super) fn available(state: &AppState) -> bool {
+    state.config.is_loopback() && state.config.public_url.is_none() && !state.config.client_scoped
+}
+
+fn registrations(state: &AppState) -> Vec<(String, String, Url)> {
+    if !available(state) {
+        return vec![];
+    }
+    let path = state
+        .config
+        .state_dir
+        .join("secrets")
+        .join("mcp-connectors.bin");
+    let Ok(bytes) = std::fs::read(path) else {
+        return vec![];
+    };
+    let Ok(list) = mcp_connector_list(&bytes) else {
+        return vec![];
+    };
+    list.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| {
+            if entry["status"] != "connected" {
+                return None;
+            }
+            let id = entry["connectorId"].as_str()?;
+            let name = entry["serverName"].as_str()?;
+            if !id
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+                || !name.ends_with("_connector")
+                || name.starts_with("saint")
+                || !name
+                    .bytes()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
+            {
+                return None;
+            }
+            let (url, _) = target(&json!({"url":entry["url"]})).ok()?;
+            Some((name.into(), id.into(), url))
+        })
+        .collect()
+}
+
+pub(crate) fn endpoints(state: &AppState) -> Vec<(String, String)> {
+    registrations(state)
+        .into_iter()
+        .map(|(name, id, _)| {
+            (
+                name,
+                format!(
+                    "http://127.0.0.1:{}/api/mcp/connectors/{id}",
+                    state.config.port
+                ),
+            )
+        })
+        .collect()
+}
+
+pub(crate) fn configure_codex(cmd: &mut tokio::process::Command, connectors: &[(String, String)]) {
+    for (name, url) in connectors {
+        cmd.args([
+            "-c",
+            &format!("mcp_servers.{name}.url=\"{url}\""),
+            "-c",
+            &format!("mcp_servers.{name}.bearer_token_env_var=\"SAINT_FAST_TOOLS_MCP_TOKEN\""),
+        ]);
+    }
+}
+
+pub(crate) async fn forward(
+    State(state): State<Arc<AppState>>,
+    RoutePath(id): RoutePath<String>,
+    method: Method,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, StatusCode> {
+    if headers.contains_key("origin") || !available(&state) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let authorize = || authorize_connector(&state, &id, &headers);
+    authorize()?;
+    let active = reserve_request().await?;
+    authorize()?;
+    let entry = oauth::find(&state, "connectorId", &id)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if entry.is_null() {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    if entry["status"] == "needs-auth" {
+        return reconnect(&body);
+    }
+    let (url, _) = target(&json!({"url":entry["url"]})).map_err(|_| StatusCode::BAD_GATEWAY)?;
+    let client = tokio::time::timeout(Duration::from_secs(15), pinned_client(&url))
+        .await
+        .map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
+        .map_err(|_| StatusCode::BAD_GATEWAY)?;
+    authorize()?;
+    let result = relay(
+        client,
+        url,
+        method,
+        headers.clone(),
+        body.clone(),
+        active,
+        Some((&state, &id)),
+    )
+    .await;
+    if matches!(result, Err(StatusCode::UNAUTHORIZED))
+        || result
+            .as_ref()
+            .is_ok_and(|r| r.status() == StatusCode::UNAUTHORIZED)
+    {
+        authorize()?;
+        return reconnect(&body);
+    }
+    result
+}
+
+// A remote 401 must not start OAuth against the local gateway.
+fn reconnect(body: &Bytes) -> Result<Response, StatusCode> {
+    use axum::response::IntoResponse;
+    if body.is_empty() {
+        return Ok(StatusCode::ACCEPTED.into_response());
+    }
+    let input: Value = serde_json::from_slice(body).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let requests = input
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(std::slice::from_ref(&input));
+    let mut errors:Vec<_>=requests.iter().filter(|v|v["method"].is_string() && !v["id"].is_null()).map(|v|
+        json!({"jsonrpc":"2.0","id":v["id"],"error":{"code":-32001,"message":"Reconnect this server in Saint under Settings → Connectors."}})).collect();
+    if errors.is_empty() {
+        return Ok(StatusCode::ACCEPTED.into_response());
+    }
+    Ok(axum::Json(if input.is_array() {
+        Value::Array(errors)
+    } else {
+        errors.remove(0)
+    })
+    .into_response())
+}
+
+fn authorize_connector(state: &AppState, id: &str, headers: &HeaderMap) -> Result<(), StatusCode> {
+    let endpoint = format!(
+        "http://127.0.0.1:{}/api/mcp/connectors/{id}",
+        state.config.port
+    );
+    let allowed = state
+        .fast_tools_grants
+        .lock()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .iter()
+        .any(|(token, grant)| {
+            grant.writable
+                && crate::fast_tools_mcp::authorize_request(headers, token)
+                && grant.connectors.iter().any(|(_, url)| url == &endpoint)
+        });
+    if !allowed {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    Ok(())
+}
+
+async fn reserve_request() -> Result<tokio::sync::SemaphorePermit<'static>, StatusCode> {
+    use tokio::sync::Semaphore;
+    // ponytail: shared across connectors; split per origin if busy servers starve others.
+    static WAITING: Semaphore = Semaphore::const_new(64);
+    static ACTIVE: Semaphore = Semaphore::const_new(8);
+    let queued = WAITING
+        .try_acquire()
+        .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
+    let active = tokio::time::timeout(Duration::from_secs(300), ACTIVE.acquire())
+        .await
+        .map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    drop(queued);
+    Ok(active)
+}
+
+async fn relay(
+    client: Client,
+    url: Url,
+    method: Method,
+    headers: HeaderMap,
+    body: Bytes,
+    active: tokio::sync::SemaphorePermit<'static>,
+    connector: Option<(&AppState, &str)>,
+) -> Result<Response, StatusCode> {
+    use futures_util::StreamExt;
+    let mut request = client
+        .request(method.clone(), url.clone())
+        .header("accept", "application/json, text/event-stream");
+    if method == Method::POST {
+        let payload: Value = serde_json::from_slice(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
+        if payload["jsonrpc"] != "2.0"
+            && !payload
+                .as_array()
+                .is_some_and(|a| !a.is_empty() && a.iter().all(|v| v["jsonrpc"] == "2.0"))
+        {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        request = request.json(&payload);
+    }
+    for key in ["mcp-session-id", "mcp-protocol-version"] {
+        if let Some(value) = headers.get(key) {
+            request = request.header(key, value);
+        }
+    }
+    let send = |token: Option<&str>| {
+        if let Some((state, id)) = connector {
+            authorize_connector(state, id, &headers)?;
+        }
+        let request = request
+            .try_clone()
+            .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
+        Ok::<_, StatusCode>(if let Some(token) = token {
+            request.bearer_auth(token)
+        } else {
+            request
+        })
+    };
+    let token = if let Some((state, id)) = connector {
+        oauth::access(state, id, &url, None).await?
+    } else {
+        None
+    };
+    let mut response = send(token.as_deref())?
+        .send()
+        .await
+        .map_err(|_| StatusCode::BAD_GATEWAY)?;
+    if response.status() == StatusCode::UNAUTHORIZED {
+        if let (Some((state, id)), Some(old)) = (connector, token) {
+            let fresh = oauth::access(state, id, &url, Some(&old))
+                .await?
+                .ok_or(StatusCode::UNAUTHORIZED)?;
+            response = send(Some(&fresh))?
+                .send()
+                .await
+                .map_err(|_| StatusCode::BAD_GATEWAY)?;
+            if response.status() == StatusCode::UNAUTHORIZED {
+                oauth::rejected(state, id, &fresh).await?;
+                return Err(StatusCode::UNAUTHORIZED);
+            }
+        }
+    }
+    if response.status().is_redirection() {
+        return Err(StatusCode::BAD_GATEWAY);
+    }
+    let mut output = Response::builder()
+        .status(response.status())
+        .header("x-content-type-options", "nosniff")
+        .header("cache-control", "no-store");
+    if let Some(value) = response.headers().get("mcp-session-id") {
+        output = output.header("mcp-session-id", value);
+    }
+    let mime = response
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .map(str::trim);
+    if matches!(mime, Some("application/json" | "text/event-stream")) {
+        output = output.header("content-type", mime.unwrap_or_default());
+    } else if !matches!(response.status().as_u16(), 202 | 204) && method == Method::POST {
+        return Err(StatusCode::BAD_GATEWAY);
+    } else {
+        return output
+            .body(Body::empty())
+            .map_err(|_| StatusCode::BAD_GATEWAY);
+    }
+    let mut remaining = 16 * 1024 * 1024usize;
+    if response
+        .content_length()
+        .is_some_and(|size| size > remaining as u64)
+    {
+        return Err(StatusCode::BAD_GATEWAY);
+    }
+    let chunks = response.bytes_stream().map(move |chunk| {
+        let _hold = &active;
+        let bytes = chunk.map_err(std::io::Error::other)?;
+        remaining = remaining
+            .checked_sub(bytes.len())
+            .ok_or_else(|| std::io::Error::other("MCP response too large"))?;
+        Ok::<_, std::io::Error>(bytes)
+    });
+    output
+        .body(Body::from_stream(chunks))
+        .map_err(|_| StatusCode::BAD_GATEWAY)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn remote_auth_failure_preserves_rpc_ids() {
+        let body = Bytes::from_static(
+            br#"[{"method":"tools/list","id":3},{"method":"notifications/initialized"}]"#,
+        );
+        let response = reconnect(&body).unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let errors: Vec<Value> = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0]["id"], 3);
+        assert_eq!(errors[0]["error"]["code"], -32001);
+    }
+
+    #[test]
+    fn management_requires_local_instance() {
+        let mut state = AppState::with_db(None, None);
+        let cfg = Arc::make_mut(&mut state.config);
+        cfg.host = "127.0.0.1".into();
+        cfg.client_scoped = false;
+        cfg.public_url = None;
+        assert!(available(&state));
+        Arc::make_mut(&mut state.config).public_url = Some("https://example.org".into());
+        assert!(!available(&state));
+        let cfg = Arc::make_mut(&mut state.config);
+        cfg.public_url = None;
+        cfg.host = "0.0.0.0".into();
+        assert!(!available(&state));
+    }
+
+    #[tokio::test]
+    async fn relay_only_sends_protocol_headers() {
+        use axum::{routing::post, Json, Router};
+        let app = Router::new().route(
+            "/",
+            post(|headers: HeaderMap, Json(body): Json<Value>| async move {
+                assert!(!headers.contains_key("authorization"));
+                assert!(!headers.contains_key("cookie"));
+                assert_eq!(headers["mcp-session-id"], "test");
+                (
+                    [("set-cookie", "remote=1"), ("mcp-session-id", "next")],
+                    Json(body),
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", "Bearer internal".parse().unwrap());
+        headers.insert("cookie", "private=1".parse().unwrap());
+        headers.insert("mcp-session-id", "test".parse().unwrap());
+        let body = Bytes::from_static(br#"{"jsonrpc":"2.0","method":"tools/list","id":1}"#);
+        let response = relay(
+            Client::builder().no_proxy().build().unwrap(),
+            url,
+            Method::POST,
+            headers,
+            body.clone(),
+            reserve_request().await.unwrap(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.headers()["mcp-session-id"], "next");
+        assert!(!response.headers().contains_key("set-cookie"));
+        let reply = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&reply).unwrap(),
+            serde_json::from_slice::<Value>(&body).unwrap()
+        );
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn probe_requires_an_initialize_result() {
+        use axum::{routing::post, Router};
+        let answer = json!({"jsonrpc":"2.0","id":0,"result":{
+            "protocolVersion":"2025-06-18","capabilities":{},
+            "serverInfo":{"name":"fixture","version":"1"}}});
+        let stream = format!(": hello\r\n\r\ndata: {answer}\r\n\r\n");
+        let app = Router::new()
+            .route(
+                "/json",
+                post(move |axum::Json(body): axum::Json<Value>| async move {
+                    assert_eq!(body["method"], "initialize");
+                    axum::Json(answer)
+                }),
+            )
+            .route(
+                "/stream",
+                post(move || async move { ([("content-type", "text/event-stream")], stream) }),
+            )
+            .route(
+                "/auth",
+                post(|| async { axum::http::StatusCode::UNAUTHORIZED }),
+            )
+            .route(
+                "/invalid",
+                post(|| async { axum::Json(json!({"jsonrpc":"2.0","id":0,"result":{}})) }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = Client::builder().no_proxy().build().unwrap();
+        for (route, ok) in [
+            ("json", true),
+            ("stream", true),
+            ("auth", false),
+            ("invalid", false),
+        ] {
+            let url = Url::parse(&format!("http://{addr}/{route}")).unwrap();
+            let outcome = initialize(client.clone(), &url).await;
+            assert_eq!(matches!(outcome, Ok(None)), ok);
+            assert_eq!(matches!(outcome, Ok(Some(_))), route == "auth");
+        }
+        server.abort();
+    }
+
+    #[test]
+    fn rejects_non_public_targets_and_untrusted_names() {
+        for ip in [
+            "127.0.0.1",
+            "169.254.169.254",
+            "::1",
+            "::ffff:127.0.0.1",
+            "fd00::1",
+            "10.1.2.3",
+            "100.64.0.1",
+        ] {
+            assert!(!public(ip.parse().unwrap()));
+        }
+        for url in [
+            "https://localhost",
+            "https://user:pass@example.org",
+            "http://example.org",
+            "https://127.0.0.1",
+        ] {
+            assert!(target(&json!({"url":url})).is_err());
+        }
+        assert_eq!(
+            server_name("Saint tool", &[]),
+            "custom_saint_tool_connector"
+        );
+        for (id, name, url) in PRESETS {
+            let pair = target(&json!({"presetId":id})).unwrap();
+            assert_eq!(pair.0.as_str(), *url);
+            assert_eq!(pair.1, *name);
+            assert_eq!(pair, target(&json!({"url":url})).unwrap());
+        }
+    }
+
+    #[test]
+    fn reconnect_keeps_identity_and_disconnect_preserves_other_records() {
+        let dir = std::env::temp_dir().join(format!("saint-connector-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("mcp-connectors.bin");
+        let connect = |name: &str| {
+            Change::Connect(
+                Url::parse("https://mcp.example.org/").unwrap(),
+                name.into(),
+                None,
+            )
+        };
+        let first = commit(&dir, connect("Example")).unwrap();
+        let id = first["connector"]["connectorId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let mut doc: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let other = json!({"connectorId":"other","authKind":"oauth","oauth":{"tokens":{"access_token":"private"}}});
+        doc["connectors"]
+            .as_array_mut()
+            .unwrap()
+            .push(other.clone());
+        std::fs::write(&path, doc.to_string()).unwrap();
+        let second = commit(&dir, connect("Renamed")).unwrap();
+        assert_eq!(second["connector"]["connectorId"], id);
+        assert_eq!(second["connector"]["serverName"], "example_connector");
+        assert_eq!(second["connector"]["name"], "Renamed");
+        assert!(!second.to_string().contains("private"));
+        for expected in [true, false] {
+            assert_eq!(
+                commit(&dir, Change::Disconnect(id.clone())).unwrap()["disconnected"],
+                expected
+            );
+        }
+        let after: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(after["connectors"], json!([other]));
+        std::fs::write(&path, b"malformed").unwrap();
+        assert!(commit(&dir, connect("Other")).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"malformed");
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+}

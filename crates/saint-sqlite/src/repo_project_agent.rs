@@ -106,6 +106,16 @@ pub struct ProjectAgentConfigRow {
     pub linked_project_ids: Vec<String>,
 }
 
+/// A thread reached by a hub lifecycle action.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectAgentGroupThread {
+    pub thread_id: String,
+    pub project_id: String,
+    pub archived: bool,
+    /// Its latest turn is running or its provider session is running or starting.
+    pub live: bool,
+}
+
 /// Content of the seeded `instructions.md`; a head with this hash is not "configured".
 pub const PROJECT_AGENT_SEED_INSTRUCTIONS: &str = "# Instructions\n\n";
 
@@ -542,99 +552,106 @@ impl SqliteStore {
         Ok(Ok(row))
     }
 
-    pub fn set_project_agent_paused(
+    /// Enabled, live automations of a project: what a hub pause or archive turns off
+    /// (TypeScript `disableGroupAutomations`).
+    pub fn list_enabled_project_automation_ids(
         &self,
         project_id: &str,
-        paused: bool,
-    ) -> Result<Option<ProjectAgentConfigRow>, SqliteStoreError> {
-        let Some(current) = self.get_project_agent_config_row(project_id)? else {
-            return Ok(None);
-        };
-        let now = now_iso();
-        let next_rev = current.revision + 1;
-        let paused_at: Option<&str> = if paused { Some(now.as_str()) } else { None };
-        let paused_ids_json: Option<String> = if paused {
-            let mut stmt = self.conn.prepare(
-                "SELECT automation_id FROM automation_definitions
-                 WHERE project_id = ?1 AND enabled = 1 AND archived_at IS NULL",
-            )?;
-            let ids = stmt
-                .query_map(params![project_id], |r| r.get::<_, String>(0))?
-                .collect::<Result<Vec<_>, _>>()?;
-            for id in &ids {
-                self.conn.execute(
-                    "UPDATE automation_definitions SET enabled = 0, updated_at = ?1 WHERE automation_id = ?2",
-                    params![now, id],
-                )?;
-            }
-            Some(serde_json::to_string(&ids).unwrap_or_else(|_| "[]".to_string()))
-        } else {
-            if let Some(ids) = &current.paused_automation_ids {
-                for id in ids {
-                    self.conn.execute(
-                        "UPDATE automation_definitions SET enabled = 1, updated_at = ?1
-                         WHERE automation_id = ?2 AND archived_at IS NULL",
-                        params![now, id],
-                    )?;
-                }
-            }
-            None
-        };
-        self.conn.execute(
-            "UPDATE project_agent_configs
-             SET paused_at = ?1, paused_automation_ids = ?2, revision = ?3, updated_at = ?4
-             WHERE project_id = ?5",
-            params![paused_at, paused_ids_json, next_rev, now, project_id],
+    ) -> Result<Vec<String>, SqliteStoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT automation_id FROM automation_definitions
+             WHERE project_id = ?1 AND enabled = 1 AND archived_at IS NULL
+             ORDER BY automation_id",
         )?;
-        self.get_project_agent_config_row(project_id)
+        let ids = stmt
+            .query_map(params![project_id], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(ids)
     }
 
-    pub fn set_project_agent_archived(
+    /// Saves a hub lifecycle change: the pause and archive stamps and the automations the
+    /// lifecycle turned off, so resume/unarchive restore only those.
+    pub fn save_project_agent_lifecycle(
         &self,
         project_id: &str,
-        archived: bool,
+        paused_at: Option<&str>,
+        archived_at: Option<&str>,
+        paused_automation_ids: &[String],
     ) -> Result<Option<ProjectAgentConfigRow>, SqliteStoreError> {
         let Some(current) = self.get_project_agent_config_row(project_id)? else {
             return Ok(None);
         };
-        let now = now_iso();
-        let next_rev = current.revision + 1;
-        let archived_at: Option<&str> = if archived { Some(now.as_str()) } else { None };
-        let enabled = !archived;
-        let disabled_at: Option<&str> = if archived { Some(now.as_str()) } else { None };
+        let ids_json =
+            serde_json::to_string(paused_automation_ids).unwrap_or_else(|_| "[]".to_string());
         self.conn.execute(
             "UPDATE project_agent_configs
-             SET archived_at = ?1, enabled = ?2, disabled_at = ?3, revision = ?4, updated_at = ?5
+             SET paused_at = ?1, archived_at = ?2, paused_automation_ids = ?3, revision = ?4,
+                 updated_at = ?5
              WHERE project_id = ?6",
             params![
+                paused_at,
                 archived_at,
-                i64::from(enabled),
-                disabled_at,
-                next_rev,
-                now,
-                project_id,
+                ids_json,
+                current.revision + 1,
+                now_iso(),
+                project_id
             ],
         )?;
         self.get_project_agent_config_row(project_id)
     }
 
-    pub fn replace_project_agent_coordinator_thread(
+    /// The threads a hub lifecycle action reaches (TypeScript `listGroupThreadShells`): the
+    /// hub's own threads, its indexed threads, task assignees and managed workers, without the
+    /// coordinator. Threads that no longer exist are left out.
+    pub fn list_project_agent_group_threads(
         &self,
         project_id: &str,
-        new_thread_id: &str,
-    ) -> Result<Option<ProjectAgentConfigRow>, SqliteStoreError> {
-        let Some(current) = self.get_project_agent_config_row(project_id)? else {
-            return Ok(None);
-        };
-        let now = now_iso();
-        let next_rev = current.revision + 1;
-        self.conn.execute(
-            "UPDATE project_agent_configs
-             SET coordinator_thread_id = ?1, revision = ?2, updated_at = ?3
-             WHERE project_id = ?4",
-            params![new_thread_id, next_rev, now, project_id],
+        coordinator_thread_id: Option<&str>,
+    ) -> Result<Vec<ProjectAgentGroupThread>, SqliteStoreError> {
+        let mut stmt = self.conn.prepare(
+            "WITH ids(thread_id) AS (
+                 SELECT thread_id FROM projection_threads
+                  WHERE project_id = ?1 AND deleted_at IS NULL
+                 UNION SELECT thread_id FROM project_agent_thread_index WHERE project_id = ?1
+                 UNION SELECT assigned_thread_id FROM project_agent_tasks
+                  WHERE project_id = ?1 AND assigned_thread_id IS NOT NULL
+                 UNION SELECT thread_id FROM project_agent_managed_workers WHERE project_id = ?1
+             )
+             SELECT t.thread_id, t.project_id, t.archived_at IS NOT NULL,
+                    EXISTS (SELECT 1 FROM projection_turns pt
+                             WHERE pt.thread_id = t.thread_id AND pt.turn_id = t.latest_turn_id
+                               AND pt.state = 'running')
+                    OR EXISTS (SELECT 1 FROM projection_thread_sessions s
+                                WHERE s.thread_id = t.thread_id
+                                  AND s.status IN ('running', 'starting'))
+             FROM ids JOIN projection_threads t ON t.thread_id = ids.thread_id
+             WHERE t.deleted_at IS NULL AND (?2 IS NULL OR t.thread_id <> ?2)
+             ORDER BY t.thread_id",
         )?;
-        self.get_project_agent_config_row(project_id)
+        let rows = stmt
+            .query_map(params![project_id, coordinator_thread_id], |r| {
+                Ok(ProjectAgentGroupThread {
+                    thread_id: r.get(0)?,
+                    project_id: r.get(1)?,
+                    archived: r.get(2)?,
+                    live: r.get(3)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Whether the thread's latest turn is still running.
+    pub fn thread_latest_turn_running(&self, thread_id: &str) -> Result<bool, SqliteStoreError> {
+        let running = self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM projection_threads t
+                             JOIN projection_turns pt
+                               ON pt.thread_id = t.thread_id AND pt.turn_id = t.latest_turn_id
+                             WHERE t.thread_id = ?1 AND pt.state = 'running')",
+            params![thread_id],
+            |r| r.get::<_, bool>(0),
+        )?;
+        Ok(running)
     }
 
     pub fn purge_project_agent_rows(&self, project_id: &str) -> Result<(), SqliteStoreError> {

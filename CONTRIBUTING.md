@@ -119,6 +119,30 @@ owner metadata, links, and unrecognized files. An unknown owner is not proof of
 another running server; the desktop lock dialog provides **Open logs** to inspect
 the underlying error. Never remove a populated lock to work around a startup block.
 
+### Testing Remote SSH with a disposable Linux host
+
+Use an isolated account or VM with OpenSSH, Bash, tar and tmux. The test installs
+and stops a real server and leaves its remote files in the disposable home.
+Set `SAINT_TEST_SSH_CONFIG` to an absolute OpenSSH config path defining the alias
+`saint-wsl-lab`. Use a dedicated key, a verified host key in a separate
+`UserKnownHostsFile`, and `BatchMode yes`. Allow local port forwarding.
+
+Set `SAINT_REMOTE_BINARIES_DIR` to a folder containing a Linux build named
+`saint-server-linux-x64` or `saint-server-linux-arm64` for the remote architecture.
+Build the desktop bridge and native sidecar first. For the full test, set both
+optional environment variables before running the commands below.
+
+- `SAINT_TEST_SSH_WORKSPACE` names an existing writable absolute directory on the
+  remote. The test creates a project over WebSocket, uploads a file, checks
+  client isolation, and downloads the file after the tunnel drops and reconnects.
+- `SAINT_TEST_FORWARD_PORT` names a remote loopback HTTP port serving the text
+  `saint-ssh-test` at `/`.
+
+```sh
+rtk bun run --cwd apps/desktop-rust build:remote-install
+rtk cargo test --manifest-path apps/desktop-rust/Cargo.toml --lib live_ssh_lifecycle -- --ignored --nocapture
+```
+
 ## Be Realistic
 
 Opening a PR does not create an obligation on our side.

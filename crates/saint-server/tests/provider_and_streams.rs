@@ -184,6 +184,15 @@ async fn server_subscriptions_emit_initial_snapshots_and_live_updates() {
     assert_eq!(codex["enabled"], false);
     let updated_ka = recv_chunk(&mut ka_rx).await;
     assert_eq!(updated_ka["keepAwake"]["mode"], "agent");
+    let repeated = rpc::dispatch(
+        state.clone(),
+        "server.updateSettings".into(),
+        json!({"keepAwakeMode":"agent"}),
+        "req-same-mode".into(),
+        noop_tx.clone(),
+    ).await;
+    assert!(matches!(repeated, RpcOutcome::Unary(Ok(_))));
+    assert!(tokio::time::timeout(std::time::Duration::from_millis(100), ka_rx.recv()).await.is_err());
 
     // 8. Runtime status & diagnostics satisfy contract fields.
     let rt = match rpc::dispatch(

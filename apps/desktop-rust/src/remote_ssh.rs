@@ -2271,6 +2271,10 @@ impl RemoteSshManager {
     fn ssh_program() -> Command {
         #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(unused_mut))]
         let mut cmd = Command::new(resolve_ssh_executable());
+        #[cfg(test)]
+        if let Some(config) = std::env::var_os("SAINT_TEST_SSH_CONFIG") {
+            cmd.arg("-F").arg(config);
+        }
         #[cfg(target_os = "macos")]
         if let Some(path) = hydrated_macos_ssh_path() {
             cmd.env("PATH", path);
@@ -4345,6 +4349,9 @@ fn foreign_forward_port(error: &str, local_port: u16, remote_port: u16) -> Optio
         .into_iter()
         .find(|port| *port != local_port && *port != remote_port)
 }
+
+#[cfg(test)]
+mod live_test;
 
 #[cfg(test)]
 mod tests {

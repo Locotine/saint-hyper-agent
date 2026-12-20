@@ -15,8 +15,10 @@ pub mod external_mcp_bridge;
 pub mod fast_tools_mcp;
 pub mod git_routes;
 pub mod gitlab_auth;
+pub mod harness_policy;
 pub mod http_native;
 pub mod keybindings;
+mod keep_awake;
 pub mod orchestration_routes;
 pub mod path_env;
 pub mod pr_auto_fix;
@@ -29,6 +31,7 @@ pub mod rpc;
 pub mod rpc_ws;
 pub mod runtime_monitor;
 pub mod thread_diagnostics;
+pub mod voice_transcription;
 pub mod workspace;
 pub mod ws_proxy;
 
@@ -66,7 +69,6 @@ pub struct EventBus {
     pub config: broadcast::Sender<serde_json::Value>,
     pub provider_statuses: broadcast::Sender<serde_json::Value>,
     pub settings: broadcast::Sender<serde_json::Value>,
-    pub keep_awake: broadcast::Sender<serde_json::Value>,
     pub lifecycle: broadcast::Sender<serde_json::Value>,
     pub ui_sync: broadcast::Sender<serde_json::Value>,
 }
@@ -88,7 +90,6 @@ impl Default for EventBus {
             config: broadcast::channel(64).0,
             provider_statuses: broadcast::channel(64).0,
             settings: broadcast::channel(64).0,
-            keep_awake: broadcast::channel(64).0,
             lifecycle: broadcast::channel(64).0,
             ui_sync: broadcast::channel(128).0,
         }
@@ -130,6 +131,7 @@ pub struct AppState {
     pub auth: Arc<AuthRuntime>,
     pub terminal: TerminalManager,
     pub events: EventBus,
+    pub(crate) keep_awake: keep_awake::Runtime,
     pub started_at: std::time::Instant,
     pub http_client: Client,
     pub orchestration: Arc<Mutex<OrchestrationSnapshot>>,
@@ -160,6 +162,7 @@ pub struct AppState {
     pub local_file_preview_grants:
         Arc<std::sync::Mutex<std::collections::HashMap<String, (PathBuf, std::time::Instant)>>>,
     fast_tools_grants: fast_tools_mcp::Grants,
+    mcp_oauth: Arc<rpc::server_and_provider::mcp::oauth::Runtime>,
 }
 
 pub struct UiSyncState {
@@ -327,6 +330,7 @@ impl AppState {
             auth: Arc::new(AuthRuntime::default()),
             terminal: TerminalManager::new(),
             events: EventBus::default(),
+            keep_awake: keep_awake::Runtime::default(),
             started_at: std::time::Instant::now(),
             http_client,
             orchestration: Arc::new(Mutex::new(initial_snapshot)),
@@ -354,6 +358,7 @@ impl AppState {
                 std::collections::HashMap::new(),
             )),
             fast_tools_grants: Default::default(),
+            mcp_oauth: Default::default(),
         }
     }
 
@@ -564,6 +569,16 @@ pub fn build_router(state: AppState) -> Router {
             .route(
                 "/api/mcp/fast-tools",
                 post(fast_tools_mcp::post_mcp_fast_tools),
+            )
+            .route(
+                "/api/mcp/connectors/{id}",
+                post(rpc::server_and_provider::mcp::forward)
+                    .delete(rpc::server_and_provider::mcp::forward)
+                    .layer(axum::extract::DefaultBodyLimit::max(1024 * 1024)),
+            )
+            .route(
+                "/oauth/mcp/callback",
+                get(rpc::server_and_provider::mcp::oauth::callback),
             )
             .route("/mcp", post(fast_tools_mcp::post_mcp_fast_tools))
             .route("/mcp/external", post(fast_tools_mcp::post_mcp_fast_tools));
@@ -780,7 +795,10 @@ mod tests {
 
         let mut token_state = AppState::new(None);
         Arc::make_mut(&mut token_state.config).auth_token = Some("secret-token".into());
-        for path in ["/api/rust/workspace/list?path=.", "/api/rust/orchestration/snapshot"] {
+        for path in [
+            "/api/rust/workspace/list?path=.",
+            "/api/rust/orchestration/snapshot",
+        ] {
             assert_eq!(status_for(token_state.clone(), path).await, 401, "{path}");
         }
 
@@ -789,7 +807,10 @@ mod tests {
         assert_eq!(status_for(shared_state, "/api/rust/db/projects").await, 403);
 
         // A plain loopback desktop server keeps them open.
-        assert_eq!(status_for(AppState::new(None), "/api/rust/health").await, 200);
+        assert_eq!(
+            status_for(AppState::new(None), "/api/rust/health").await,
+            200
+        );
     }
 
     #[tokio::test]

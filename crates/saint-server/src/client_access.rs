@@ -203,6 +203,15 @@ pub fn client_may_record_command_paths(
     command: &Value,
     model: &ClientReadModel,
 ) -> bool {
+    if let Some(folders) = command.get("additionalFolders").and_then(Value::as_array) {
+        if !folders.iter().all(|folder| {
+            folder.as_str().is_some_and(|path| {
+                client_may_use_path(model, scope, &state.config.worktrees_dir, path)
+            })
+        }) {
+            return false;
+        }
+    }
     COMMAND_PATH_FIELDS.iter().all(|field| {
         match command
             .get(*field)

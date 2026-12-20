@@ -10,6 +10,37 @@ use sha2::{Digest, Sha256};
 
 use crate::{SqliteStore, SqliteStoreError};
 
+pub(crate) fn flow_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
+    let raw = row.get::<_, String>(0)?;
+    serde_json::from_str::<serde_json::Map<String, Value>>(&raw)
+        .map(Value::Object)
+        .map_err(|error| rusqlite::Error::FromSqlConversionFailure(
+            0, rusqlite::types::Type::Text, Box::new(error),
+        ))
+}
+
+/// `projection_threads` columns [`SqliteStore::patch_thread_columns`] may write.
+pub const THREAD_METADATA_PATCH_COLUMNS: &[&str] = &[
+    "env_mode",
+    "associated_worktree_path",
+    "associated_worktree_branch",
+    "associated_worktree_ref",
+    "create_branch_flow_completed",
+    "last_known_pr_json",
+    "handoff_json",
+    "sidechat_source_thread_id",
+    "sidechat_context_json",
+    "sidechat_last_activity_at",
+    "sidechat_expired_at",
+    "settled_at",
+    "snooze_reminder_at",
+    "goal_started_at",
+    "goal_paused_at",
+    "goal_achievements_json",
+    "pinned_messages_json",
+    "claude_cache_review_json",
+];
+
 pub(crate) fn now_iso() -> String {
     Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
@@ -89,6 +120,8 @@ pub struct AuthSessionRow {
     pub last_connected_at: Option<String>,
     pub revoked_at: Option<String>,
 }
+
+pub type FlowThreadUsage = (String, Option<i64>, i64, i64);
 
 impl SqliteStore {
     pub fn insert_pairing_link(&self, row: &AuthPairingLinkRow) -> Result<(), SqliteStoreError> {
@@ -322,10 +355,40 @@ impl SqliteStore {
         created_at: &str,
         updated_at: &str,
     ) -> Result<(), SqliteStoreError> {
+        self.upsert_project_with_folders(
+            project_id,
+            kind,
+            title,
+            workspace_root,
+            default_model_selection_json,
+            scripts_json,
+            is_pinned,
+            space_id,
+            created_at,
+            updated_at,
+            None,
+        )
+    }
+
+    pub fn upsert_project_with_folders(
+        &self,
+        project_id: &str,
+        kind: &str,
+        title: &str,
+        workspace_root: &str,
+        default_model_selection_json: Option<&str>,
+        scripts_json: &str,
+        is_pinned: bool,
+        space_id: Option<&str>,
+        created_at: &str,
+        updated_at: &str,
+        folders_json: Option<&str>,
+    ) -> Result<(), SqliteStoreError> {
         self.conn.execute(
             "INSERT INTO projection_projects (project_id, kind, title, workspace_root, scripts_json, created_at, updated_at, deleted_at, default_model_selection_json, is_pinned, space_id, additional_folders_json)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8, ?9, ?10, '[]')
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8, ?9, ?10, COALESCE(?11, '[]'))
              ON CONFLICT(project_id) DO UPDATE SET
+               additional_folders_json = COALESCE(?11, projection_projects.additional_folders_json),
                kind = excluded.kind,
                title = excluded.title,
                workspace_root = excluded.workspace_root,
@@ -345,7 +408,8 @@ impl SqliteStore {
                 updated_at,
                 default_model_selection_json,
                 if is_pinned { 1 } else { 0 },
-                space_id
+                space_id,
+                folders_json
             ],
         )?;
         Ok(())
@@ -402,7 +466,7 @@ impl SqliteStore {
     pub fn list_projects_json(&self) -> Result<Vec<Value>, SqliteStoreError> {
         let mut stmt = self.conn.prepare(
             "SELECT project_id, kind, title, workspace_root, scripts_json, created_at, updated_at, default_model_selection_json, is_pinned, space_id, additional_folders_json, owner_client_id
-             FROM projection_projects WHERE deleted_at IS NULL ORDER BY is_pinned DESC, created_at ASC",
+             FROM projection_projects WHERE deleted_at IS NULL ORDER BY is_pinned DESC, created_at ASC, project_id ASC",
         )?;
         let rows = stmt
             .query_map([], |r| {
@@ -779,6 +843,18 @@ impl SqliteStore {
                 updated_at
             ],
         )?;
+        // Same projection as the TypeScript `thread.session-set` / turn start: session
+        // activity keeps an unexpired side chat's inactivity clock current (never backwards).
+        self.conn.execute(
+            "UPDATE projection_threads SET sidechat_last_activity_at = ?2
+             WHERE thread_id = ?1 AND deleted_at IS NULL AND sidechat_expired_at IS NULL
+               AND ((sidechat_source_thread_id IS NOT NULL AND sidechat_source_thread_id <> '')
+                    OR sidechat_context_json IS NOT NULL)
+               AND (sidechat_last_activity_at IS NULL
+                    OR julianday(sidechat_last_activity_at) IS NULL
+                    OR julianday(sidechat_last_activity_at) < julianday(?2))",
+            params![thread_id, updated_at],
+        )?;
         Ok(())
     }
 
@@ -976,8 +1052,17 @@ impl SqliteStore {
         thread_id: &str,
     ) -> Result<Vec<Value>, SqliteStoreError> {
         let mut stmt = self.conn.prepare(
-            "SELECT activity_id, tone, kind, summary, payload_json, turn_id, sequence, created_at
-             FROM projection_thread_activities
+            "SELECT activity_id, tone, kind, summary, payload_json, turn_id, sequence, created_at,
+                    -- Server-created activities store the orchestration event sequence of
+                    -- their own append event; provider activities keep the runtime sequence.
+                    CASE WHEN activity.sequence IS NOT NULL AND EXISTS (
+                      SELECT 1 FROM orchestration_events AS appended
+                      WHERE appended.sequence = activity.sequence
+                        AND appended.event_type = 'thread.activity-appended'
+                        AND json_extract(appended.payload_json, '$.activity.id') = activity.activity_id
+                        AND json_extract(appended.payload_json, '$.activity.sequence') IS NULL
+                    ) THEN 1 ELSE 0 END
+             FROM projection_thread_activities AS activity
              WHERE thread_id = ?1
              ORDER BY COALESCE(sequence, 0) ASC, rowid ASC",
         )?;
@@ -1001,6 +1086,9 @@ impl SqliteStore {
                 });
                 if let Some(seq) = r.get::<_, Option<i64>>(6)? {
                     obj["sequence"] = json!(seq.max(0));
+                    if r.get::<_, i64>(8)? != 0 {
+                        obj["sequenceSource"] = json!("orchestration");
+                    }
                 }
                 Ok(obj)
             })?
@@ -1157,7 +1245,9 @@ impl SqliteStore {
                     sidechat_context_json, sidechat_last_activity_at, sidechat_expired_at, last_known_pr_json,
                     latest_user_message_at, latest_human_message_at, pending_approval_count, pending_user_input_count,
                     has_actionable_proposed_plan, settled_at, snoozed_until, snooze_reminder_at, handoff_json,
-                    pinned_messages_json, notes, goal_started_at, goal_paused_at, goal_achievements_json
+                    pinned_messages_json, notes, goal_started_at, goal_paused_at, goal_achievements_json,
+                    gateway_operation_id, gateway_operation_index, subagent_agent_id, subagent_nickname,
+                    subagent_role, claude_cache_review_json
              FROM projection_threads WHERE thread_id = ?1 AND deleted_at IS NULL LIMIT 1",
         )?;
         let base_opt = stmt
@@ -1219,26 +1309,32 @@ impl SqliteStore {
                 if include_details {
                     obj["deletedAt"] = Value::Null;
                 }
+                obj["gatewayOperationId"] = json!(r.get::<_, Option<String>>(45)?);
+                obj["gatewayOperationIndex"] = json!(r.get::<_, Option<i64>>(46)?);
+                obj["subagentAgentId"] = json!(r.get::<_, Option<String>>(47)?);
+                obj["subagentNickname"] = json!(r.get::<_, Option<String>>(48)?);
+                obj["subagentRole"] = json!(r.get::<_, Option<String>>(49)?);
+                if let Some(review) = r
+                    .get::<_, Option<String>>(50)?
+                    .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                    .filter(|v| !v.is_null())
+                {
+                    obj["claudeCacheReview"] = review;
+                }
                 if let Some(fm) = r.get::<_, Option<String>>(25)? {
                     obj["forkSourceMessageId"] = Value::String(fm);
                 }
-                if let Some(lum) = r.get::<_, Option<String>>(31)? {
-                    obj["latestUserMessageAt"] = Value::String(lum);
+                obj["latestUserMessageAt"] = json!(r.get::<_, Option<String>>(31)?);
+                obj["latestHumanMessageAt"] = json!(r.get::<_, Option<String>>(32)?);
+                let goal = r.get::<_, Option<String>>(15)?;
+                if !include_details || goal.is_some() {
+                    obj["goal"] = Value::String(goal.unwrap_or_default());
                 }
-                if let Some(lhm) = r.get::<_, Option<String>>(32)? {
-                    obj["latestHumanMessageAt"] = Value::String(lhm);
-                }
-                if let Some(goal) = r
-                    .get::<_, Option<String>>(15)?
-                    .filter(|s| !s.trim().is_empty())
-                {
-                    obj["goal"] = Value::String(goal);
-                }
-                if let Some(gs) = r.get::<_, Option<String>>(42)? {
-                    obj["goalStartedAt"] = Value::String(gs);
-                }
-                if let Some(gp) = r.get::<_, Option<String>>(43)? {
-                    obj["goalPausedAt"] = Value::String(gp);
+                for (key, column) in [("goalStartedAt", 42), ("goalPausedAt", 43)] {
+                    let value = r.get::<_, Option<String>>(column)?;
+                    if !include_details || value.is_some() {
+                        obj[key] = json!(value);
+                    }
                 }
                 if include_details {
                     if let Some(notes) = r.get::<_, Option<String>>(41)? {
@@ -1270,25 +1366,75 @@ impl SqliteStore {
         if let Ok(Some(latest_turn)) = self.get_latest_turn_json(thread_id) {
             obj["latestTurn"] = latest_turn;
         }
+        // Provenance flag for threads created by a completed project import.
+        let is_project_import = self
+            .conn
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM project_import_origins
+                 WHERE thread_id = ?1 AND status = 'completed')",
+                params![thread_id],
+                |r| r.get::<_, bool>(0),
+            )
+            .unwrap_or(false);
+        if is_project_import {
+            obj["isProjectImport"] = Value::Bool(true);
+        }
         if include_details {
-            obj["messages"] = Value::Array(
-                self.list_thread_messages_json(thread_id)
-                    .unwrap_or_default(),
-            );
-            obj["activities"] = Value::Array(
-                self.list_thread_activities_json(thread_id)
-                    .unwrap_or_default(),
-            );
-            obj["proposedPlans"] = Value::Array(
-                self.list_thread_proposed_plans_json(thread_id)
-                    .unwrap_or_default(),
-            );
-            obj["checkpoints"] = Value::Array(
-                self.list_thread_checkpoints_json(thread_id)
-                    .unwrap_or_default(),
-            );
+            let mut statement = self.conn.prepare(
+                "SELECT interaction_kind, request_id, turn_id, lifecycle_generation, status,
+                        decision, response_command_id, response_requested_at, created_at, resolved_at
+                 FROM projection_pending_interactions WHERE thread_id = ?1 AND status <> 'confirmed'
+                 ORDER BY created_at, interaction_kind, request_id"
+            )?;
+            let interactions = statement
+                .query_map([thread_id], |row| {
+                    Ok(json!({
+                        "interactionKind": row.get::<_,String>(0)?,
+                        "requestId": row.get::<_,String>(1)?,
+                        "threadId": thread_id,
+                        "turnId": row.get::<_,Option<String>>(2)?,
+                        "lifecycleGeneration": row.get::<_,Option<String>>(3)?,
+                        "status": row.get::<_,String>(4)?,
+                        "decision": row.get::<_,Option<String>>(5)?,
+                        "responseCommandId": row.get::<_,Option<String>>(6)?,
+                        "responseRequestedAt": row.get::<_,Option<String>>(7)?,
+                        "createdAt": row.get::<_,String>(8)?,
+                        "resolvedAt": row.get::<_,Option<String>>(9)?,
+                    }))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let activities = self.list_thread_activities_json(thread_id)?;
+            // An absent field enables activity replay in clients with pre-settlement history.
+            if !interactions.is_empty() || !activities.iter().any(|activity| {
+                matches!(activity["kind"].as_str(), Some("approval.requested" | "user-input.requested"))
+            }) || self.conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM projection_pending_interactions WHERE thread_id=?1)",
+                [thread_id], |row| row.get::<_,bool>(0),
+            )? {
+                obj["pendingInteractions"] = Value::Array(interactions);
+            }
+            obj["messages"] = Value::Array(self.list_thread_messages_json(thread_id)?);
+            obj["activities"] = Value::Array(activities);
+            obj["proposedPlans"] = Value::Array(self.list_thread_proposed_plans_json(thread_id)?);
+            obj["checkpoints"] = Value::Array(self.list_thread_checkpoints_json(thread_id)?);
         }
         Ok(Some(obj))
+    }
+
+    pub fn has_live_project_event(&self) -> Result<bool, SqliteStoreError> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS (
+                SELECT 1 FROM orchestration_events AS created
+                WHERE created.aggregate_kind='project' AND created.event_type='project.created'
+                  AND NOT EXISTS (
+                    SELECT 1 FROM orchestration_events AS deleted
+                    WHERE deleted.aggregate_kind='project' AND deleted.stream_id=created.stream_id
+                      AND deleted.event_type='project.deleted' AND deleted.sequence > created.sequence
+                  )
+            )",
+            [],
+            |row| row.get(0),
+        )?)
     }
 
     pub fn list_threads_shell_json(&self) -> Result<Vec<Value>, SqliteStoreError> {
@@ -1507,6 +1653,47 @@ impl SqliteStore {
     }
 
     /// The provider and resume cursor bound to a thread's provider session, if one started.
+    pub fn set_session_hibernated(
+        &self,
+        thread_id: &str,
+        hibernate: bool,
+        now: &str,
+    ) -> Result<bool, SqliteStoreError> {
+        // Update only the binding. The resume cursor belongs to the next turn.
+        let changed = self.conn.execute(
+            "UPDATE provider_session_runtime SET status = ?2, last_seen_at = ?3
+             WHERE thread_id = ?1 AND
+               ((?2 = 'idle' AND status = 'hibernated') OR
+                (?2 = 'hibernated' AND status NOT IN ('stopped','hibernated','closed')
+                 AND NOT EXISTS (SELECT 1 FROM projection_thread_sessions
+                     WHERE thread_id = ?1 AND (status = 'running' OR active_turn_id IS NOT NULL))))",
+            params![thread_id, if hibernate { "hibernated" } else { "idle" }, now],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn economy_sessions(
+        &self,
+    ) -> Result<Vec<(StatsSessionRow, bool)>, SqliteStoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT p.thread_id, p.provider_name,
+                    CASE WHEN r.status = 'hibernated' THEN r.status ELSE p.status END,
+                    CASE WHEN r.status = 'hibernated' THEN r.last_seen_at ELSE p.updated_at END,
+                    COALESCE(r.resume_cursor_json NOT IN ('', 'null', '{}'), 0)
+             FROM projection_thread_sessions p
+             LEFT JOIN provider_session_runtime r ON p.thread_id = r.thread_id",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((StatsSessionRow {
+                thread_id: r.get(0)?,
+                provider_name: r.get(1)?,
+                status: r.get(2)?,
+                updated_at: r.get(3)?,
+            }, r.get(4)?))
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
     pub fn get_provider_session_binding(
         &self,
         thread_id: &str,
@@ -2288,20 +2475,77 @@ impl SqliteStore {
         Ok(rows)
     }
 
+    /// Spend of every thread a flow has run on: its nodes' current threads and every thread a
+    /// `node.started` ledger entry names. Per thread: the largest context-window token count,
+    /// the `tool.started` activities, and the threads started from it (sub-agents).
+    pub fn flow_thread_usage(
+        &self,
+        flow_id: &str,
+    ) -> Result<Vec<FlowThreadUsage>, SqliteStoreError> {
+        let mut stmt = self.conn.prepare(
+            "WITH flow_threads(thread_id) AS (
+               SELECT json_extract(payload_json, '$.threadId') FROM ledger_events
+                WHERE flow_id = ?1 AND kind = 'node.started'
+                  AND json_extract(payload_json, '$.threadId') IS NOT NULL
+               UNION
+               SELECT thread_id FROM flow_nodes WHERE flow_id = ?1 AND thread_id IS NOT NULL
+             ), turn_usage AS (
+               SELECT a.thread_id, a.turn_id,
+                      MAX(COALESCE(
+                        json_extract(a.payload_json, '$.totalProcessedTokens'),
+                        json_extract(a.payload_json, '$.tokenUsage.total.totalTokens'),
+                        json_extract(a.payload_json, '$.token_usage.total_token_usage.total_tokens'),
+                        json_extract(a.payload_json, '$.usedTokens'),
+                        json_extract(a.payload_json, '$.tokenUsage.last.totalTokens'),
+                        json_extract(a.payload_json, '$.used')
+                      )) AS snapshot,
+                      MAX(CASE WHEN json_type(a.payload_json, '$.usage.input_tokens') = 'integer'
+                          THEN json_extract(a.payload_json, '$.usage.input_tokens')
+                             + COALESCE(json_extract(a.payload_json, '$.usage.output_tokens'), 0)
+                             + COALESCE(json_extract(a.payload_json, '$.usage.cache_creation_input_tokens'), 0)
+                             + COALESCE(json_extract(a.payload_json, '$.usage.cache_read_input_tokens'), 0)
+                      END) AS claude_result
+                 FROM flow_threads f JOIN projection_thread_activities a ON a.thread_id=f.thread_id
+                WHERE a.kind='context-window.updated'
+                GROUP BY a.thread_id, a.turn_id
+             )
+             SELECT f.thread_id,
+               -- Claude reports per-turn spend. Codex totals and normalized snapshots
+               -- are already cumulative, so repeated updates must not be added.
+               (SELECT CASE WHEN SUM(claude_result) IS NULL THEN MAX(snapshot)
+                            ELSE MAX(SUM(claude_result), COALESCE(MAX(snapshot), 0)) END
+                  FROM turn_usage WHERE thread_id=f.thread_id),
+               (SELECT COUNT(*) FROM projection_thread_activities a
+                 WHERE a.thread_id = f.thread_id AND a.kind = 'tool.started'),
+               (SELECT COUNT(*) FROM projection_threads t
+                 WHERE COALESCE(t.source_thread_id, t.parent_thread_id) = f.thread_id)
+             FROM flow_threads f
+             WHERE f.thread_id LIKE 'flow-%'
+             ORDER BY f.thread_id",
+        )?;
+        let rows = stmt
+            .query_map(params![flow_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<f64>>(1)?.map(|v| v as i64),
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
     // -----------------------------------------------------------------------
     // Flows / Economy / SAP / Cyber Security / Project Agents / External MCP
     // -----------------------------------------------------------------------
 
     pub fn list_flow_runs_json(&self) -> Result<Vec<Value>, SqliteStoreError> {
         let mut stmt = self.conn.prepare(
-            "SELECT flow_id, project_id, status, revision, record_json, created_at, updated_at FROM flow_runs ORDER BY created_at DESC",
+            "SELECT record_json FROM flow_runs ORDER BY created_at DESC",
         )?;
         let rows = stmt
-            .query_map([], |r| {
-                let record: Value =
-                    serde_json::from_str(&r.get::<_, String>(4)?).unwrap_or_else(|_| json!({}));
-                Ok(record)
-            })?
+            .query_map([], flow_record)?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
     }
@@ -2831,7 +3075,10 @@ impl SqliteStore {
 
         let mut turns = Vec::new();
         if let Ok(mut stmt) = self.conn.prepare(
-            "SELECT turn_id, thread_id, state, requested_at, completed_at FROM projection_turns",
+            "SELECT pt.turn_id, pt.thread_id, pt.state, pt.requested_at, pt.completed_at, pt.started_at \
+             FROM projection_turns pt \
+             LEFT JOIN projection_threads th ON th.thread_id = pt.thread_id \
+             WHERE COALESCE(th.creation_source, '') != 'provider_native'",
         ) {
             if let Ok(rows) = stmt.query_map([], |r| {
                 Ok(StatsTurnRow {
@@ -2840,6 +3087,7 @@ impl SqliteStore {
                     state: r.get(2)?,
                     requested_at: r.get(3)?,
                     completed_at: r.get(4)?,
+                    started_at: r.get(5)?,
                 })
             }) {
                 turns = rows.flatten().collect();
@@ -2917,25 +3165,227 @@ impl SqliteStore {
         Ok(())
     }
 
-    pub fn update_thread_pending_counts(
+    /// Patches a thread's subagent identity and agent-gateway provenance; `None` keeps a field.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_thread_subagent_fields(
         &self,
         thread_id: &str,
-        pending_approvals: i64,
-        pending_user_inputs: i64,
+        subagent_agent_id: Option<&str>,
+        subagent_nickname: Option<&str>,
+        subagent_role: Option<&str>,
+        gateway_operation_id: Option<&str>,
+        gateway_operation_index: Option<i64>,
+        updated_at: &str,
     ) -> Result<(), SqliteStoreError> {
         self.conn.execute(
             "UPDATE projection_threads SET
-               pending_approval_count = ?1,
-               pending_user_input_count = ?2,
-               updated_at = ?3
-             WHERE thread_id = ?4",
+               subagent_agent_id = COALESCE(?1, subagent_agent_id),
+               subagent_nickname = COALESCE(?2, subagent_nickname),
+               subagent_role = COALESCE(?3, subagent_role),
+               gateway_operation_id = COALESCE(?4, gateway_operation_id),
+               gateway_operation_index = COALESCE(?5, gateway_operation_index),
+               updated_at = ?6
+             WHERE thread_id = ?7",
             params![
-                pending_approvals.max(0),
-                pending_user_inputs.max(0),
-                now_iso(),
+                subagent_agent_id,
+                subagent_nickname,
+                subagent_role,
+                gateway_operation_id,
+                gateway_operation_index,
+                updated_at,
                 thread_id
             ],
         )?;
+        Ok(())
+    }
+
+    /// Writes the given `projection_threads` columns of a live thread, and `updated_at` when
+    /// it is set. Only columns in [`THREAD_METADATA_PATCH_COLUMNS`] are accepted, so the
+    /// dynamic statement never names a column a caller supplied. Returns whether a row changed.
+    pub fn patch_thread_columns(
+        &self,
+        thread_id: &str,
+        patch: &[(&str, rusqlite::types::Value)],
+        updated_at: Option<&str>,
+    ) -> Result<bool, SqliteStoreError> {
+        if patch.is_empty() && updated_at.is_none() {
+            return Ok(false);
+        }
+        let mut assignments = Vec::with_capacity(patch.len() + 1);
+        let mut values: Vec<rusqlite::types::Value> = Vec::with_capacity(patch.len() + 2);
+        for (column, value) in patch {
+            let Some(column) = THREAD_METADATA_PATCH_COLUMNS
+                .iter()
+                .find(|allowed| **allowed == *column)
+            else {
+                return Err(rusqlite::Error::InvalidColumnName((*column).to_string()).into());
+            };
+            values.push(value.clone());
+            assignments.push(format!("{column} = ?{}", values.len()));
+        }
+        if let Some(at) = updated_at {
+            values.push(rusqlite::types::Value::Text(at.to_string()));
+            assignments.push(format!("updated_at = ?{}", values.len()));
+        }
+        values.push(rusqlite::types::Value::Text(thread_id.to_string()));
+        let sql = format!(
+            "UPDATE projection_threads SET {} WHERE thread_id = ?{} AND deleted_at IS NULL",
+            assignments.join(", "),
+            values.len()
+        );
+        let changed = self
+            .conn
+            .execute(&sql, rusqlite::params_from_iter(values.iter()))?;
+        Ok(changed > 0)
+    }
+
+    /// Projects `thread.sidechat-activity-recorded`: the side chat's inactivity clock and
+    /// `updated_at` move to `last_activity_at`.
+    pub fn record_thread_sidechat_activity(
+        &self,
+        thread_id: &str,
+        last_activity_at: &str,
+    ) -> Result<bool, SqliteStoreError> {
+        self.patch_thread_columns(
+            thread_id,
+            &[(
+                "sidechat_last_activity_at",
+                rusqlite::types::Value::Text(last_activity_at.to_string()),
+            )],
+            Some(last_activity_at),
+        )
+    }
+
+    /// Projects `thread.sidechat-expired`.
+    pub fn mark_thread_sidechat_expired(
+        &self,
+        thread_id: &str,
+        expired_at: &str,
+    ) -> Result<bool, SqliteStoreError> {
+        self.patch_thread_columns(
+            thread_id,
+            &[(
+                "sidechat_expired_at",
+                rusqlite::types::Value::Text(expired_at.to_string()),
+            )],
+            Some(expired_at),
+        )
+    }
+
+    /// Live, unarchived, unexpired side chats (forked or standalone): the threads the
+    /// side-chat expiry reactor watches.
+    pub fn list_active_sidechat_thread_ids(&self) -> Result<Vec<String>, SqliteStoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT thread_id FROM projection_threads
+             WHERE deleted_at IS NULL AND archived_at IS NULL AND sidechat_expired_at IS NULL
+               AND ((sidechat_source_thread_id IS NOT NULL AND sidechat_source_thread_id <> '')
+                    OR sidechat_context_json IS NOT NULL)",
+        )?;
+        let ids = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(ids)
+    }
+
+    /// Live child threads of `parent_thread_id` created from `source_turn_id` (`None`: from
+    /// no turn), the provider-native subagent budget of that turn.
+    pub fn list_child_thread_ids_by_parent(
+        &self,
+        parent_thread_id: &str,
+        source_turn_id: Option<&str>,
+    ) -> Result<Vec<String>, SqliteStoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT thread_id FROM projection_threads
+             WHERE parent_thread_id = ?1
+               AND ((?2 IS NULL AND source_turn_id IS NULL) OR source_turn_id = ?2)
+               AND deleted_at IS NULL
+             ORDER BY created_at, thread_id",
+        )?;
+        let ids = stmt
+            .query_map(params![parent_thread_id, source_turn_id], |r| {
+                r.get::<_, String>(0)
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(ids)
+    }
+
+    /// Whether a thread row exists, soft-deleted ones included.
+    pub fn thread_exists_including_deleted(
+        &self,
+        thread_id: &str,
+    ) -> Result<bool, SqliteStoreError> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM projection_threads WHERE thread_id = ?1)",
+            params![thread_id],
+            |r| r.get::<_, bool>(0),
+        )?)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_interaction(
+        &self,
+        thread: &str,
+        turn: &str,
+        kind: &str,
+        request: &str,
+        status: &str,
+        decision: Option<&str>,
+        command: Option<&str>,
+    ) -> Result<bool, SqliteStoreError> {
+        let tx = self.conn.unchecked_transaction()?;
+        let now = now_iso();
+        let changed = match status {
+            "pending" => tx.execute(
+                "INSERT INTO projection_pending_interactions
+                 (thread_id, turn_id, interaction_kind, request_id, status, created_at)
+                 VALUES (?1,?2,?3,?4,'pending',?5)",
+                params![thread, turn, kind, request, now],
+            )?,
+            "responding" => tx.execute(
+                "UPDATE projection_pending_interactions SET status='responding', decision=?5,
+                 response_command_id=?6, response_requested_at=?7
+                 WHERE thread_id=?1 AND turn_id=?2 AND interaction_kind=?3 AND request_id=?4
+                 AND status IN ('pending','retryable')",
+                params![thread, turn, kind, request, decision, command, now],
+            )?,
+            "confirmed" | "uncertain" => tx.execute(
+                "UPDATE projection_pending_interactions SET status=?5, resolved_at=?6
+                 WHERE thread_id=?1 AND turn_id=?2 AND interaction_kind=?3 AND request_id=?4
+                 AND status='responding'",
+                params![thread, turn, kind, request, status, now],
+            )?,
+            _ => return Err(rusqlite::Error::InvalidQuery.into()),
+        };
+        if changed > 0 && matches!(status, "pending" | "responding") {
+            tx.execute("UPDATE projection_threads SET
+              pending_approval_count = (SELECT COUNT(*) FROM projection_pending_interactions
+                WHERE thread_id=?1 AND interaction_kind='approval' AND status IN ('pending','retryable')),
+              pending_user_input_count = (SELECT COUNT(*) FROM projection_pending_interactions
+                WHERE thread_id=?1 AND interaction_kind='userInput' AND status IN ('pending','retryable')),
+              updated_at=?2 WHERE thread_id=?1", params![thread,now])?;
+        }
+        tx.commit()?;
+        Ok(changed > 0)
+    }
+
+    /// A lost provider pipe cannot answer any of its old requests. Never replay a decision.
+    pub fn close_interactions(&self, owner: Option<(&str, &str)>) -> Result<(), SqliteStoreError> {
+        let tx = self.conn.unchecked_transaction()?;
+        let (thread, turn) = owner.unzip();
+        tx.execute(
+            "UPDATE projection_pending_interactions SET
+            status=CASE WHEN status='responding' THEN 'uncertain' ELSE 'confirmed' END,
+            resolved_at=?3 WHERE (?1 IS NULL OR (thread_id=?1 AND turn_id=?2))
+            AND status IN ('pending','responding','retryable')",
+            params![thread, turn, now_iso()],
+        )?;
+        tx.execute("UPDATE projection_threads SET pending_approval_count=0,pending_user_input_count=0
+            WHERE (?1 IS NULL OR thread_id=?1) AND (pending_approval_count>0 OR pending_user_input_count>0)
+            AND EXISTS (SELECT 1 FROM projection_pending_interactions i
+                WHERE i.thread_id=projection_threads.thread_id AND (?2 IS NULL OR i.turn_id=?2))
+            AND NOT EXISTS (SELECT 1 FROM projection_pending_interactions i
+                WHERE i.thread_id=projection_threads.thread_id AND i.status IN ('pending','retryable'))", [thread,turn])?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -3372,6 +3822,7 @@ pub struct StatsTurnRow {
     pub state: String,
     pub requested_at: String,
     pub completed_at: Option<String>,
+    pub started_at: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -3380,4 +3831,165 @@ pub struct StatsSessionRow {
     pub provider_name: Option<String>,
     pub status: String,
     pub updated_at: String,
+}
+
+#[cfg(test)]
+mod subagent_thread_tests {
+    use crate::SqliteStore;
+
+    #[test]
+    fn snapshots_preserve_legacy_pending_requests_and_nullable_shell_clocks() {
+        let db = store_with_thread("t");
+        let shell = db.get_thread_shell_json("t").unwrap().unwrap();
+        for key in ["goalStartedAt", "goalPausedAt"] {
+            assert_eq!(shell.get(key), Some(&serde_json::Value::Null));
+        }
+        let detail = db.get_thread_json("t").unwrap().unwrap();
+        assert_eq!(detail["pendingInteractions"], serde_json::json!([]));
+        assert!(detail.get("goalStartedAt").is_none());
+        db.insert_thread_activity(
+            "a", "t", None, "approval", "approval.requested", "Confirm",
+            r#"{"requestId":"r"}"#, None, "2026-12-20T00:00:00Z",
+        ).unwrap();
+        let legacy = db.get_thread_json("t").unwrap().unwrap();
+        assert!(legacy.get("pendingInteractions").is_none());
+        assert_eq!(legacy["activities"][0]["payload"]["requestId"], "r");
+    }
+
+    #[test]
+    fn economy_preserves_resume_cursor_and_rejects_active_sessions() {
+        let db = store_with_thread("t");
+        let now = "2026-12-20T00:00:00Z";
+        assert!(!db.set_session_hibernated("t", true, now).unwrap());
+        db.upsert_provider_session_runtime("t", "codex", None, "read-only", "running",
+            Some(r#"{"sessionId":"saved"}"#), None, now).unwrap();
+        let before = db.get_provider_session_binding("t").unwrap();
+        for (status, expected) in [("running", false), ("idle", true)] {
+            db.upsert_thread_session("t", status, Some("codex"), None, "read-only", None, None, now).unwrap();
+            assert_eq!(db.set_session_hibernated("t", true, now).unwrap(), expected);
+        }
+        let rows = db.economy_sessions().unwrap();
+        assert_eq!(rows[0].0.status, "hibernated");
+        assert!(rows[0].1);
+        assert!(db.set_session_hibernated("t", false, now).unwrap());
+        assert_eq!(db.economy_sessions().unwrap()[0].0.status, "idle");
+        assert_eq!(db.get_provider_session_binding("t").unwrap(), before);
+    }
+
+    fn store_with_thread(thread_id: &str) -> SqliteStore {
+        let store = SqliteStore::open_in_memory().expect("open");
+        store.run_migrations().expect("migrate");
+        store
+            .upsert_thread(
+                thread_id,
+                "p-1",
+                "Child",
+                r#"{"provider":"codex","model":"gpt-5.4"}"#,
+                "full-access",
+                "default",
+                None,
+                None,
+                "local",
+                "2026-01-01T00:00:00.000Z",
+                "2026-01-01T00:00:00.000Z",
+            )
+            .expect("thread");
+        store
+    }
+
+    #[test]
+    fn thread_rows_return_subagent_and_gateway_columns() {
+        let store = store_with_thread("subagent:t-1:child");
+        let shell = store
+            .get_thread_shell_json("subagent:t-1:child")
+            .unwrap()
+            .unwrap();
+        for key in [
+            "gatewayOperationId",
+            "gatewayOperationIndex",
+            "subagentAgentId",
+            "subagentNickname",
+            "subagentRole",
+        ] {
+            assert!(shell[key].is_null(), "{key} defaults to null");
+        }
+        store
+            .update_thread_lineage(
+                "subagent:t-1:child",
+                None,
+                Some("t-1"),
+                None,
+                None,
+                None,
+                Some("provider_native"),
+                Some("t-1"),
+                Some("turn-1"),
+                "2026-01-01T00:00:01.000Z",
+            )
+            .unwrap();
+        store
+            .update_thread_subagent_fields(
+                "subagent:t-1:child",
+                Some("agent-1"),
+                Some("Locke"),
+                Some("explorer"),
+                Some("op-1"),
+                Some(2),
+                "2026-01-01T00:00:01.000Z",
+            )
+            .unwrap();
+        // `None` keeps what is stored.
+        store
+            .update_thread_subagent_fields(
+                "subagent:t-1:child",
+                None,
+                None,
+                Some("worker"),
+                None,
+                None,
+                "2026-01-01T00:00:02.000Z",
+            )
+            .unwrap();
+        let detail = store
+            .get_thread_json("subagent:t-1:child")
+            .unwrap()
+            .unwrap();
+        assert_eq!(detail["parentThreadId"], "t-1");
+        assert_eq!(detail["creationSource"], "provider_native");
+        assert_eq!(detail["sourceTurnId"], "turn-1");
+        assert_eq!(detail["subagentAgentId"], "agent-1");
+        assert_eq!(detail["subagentNickname"], "Locke");
+        assert_eq!(detail["subagentRole"], "worker");
+        assert_eq!(detail["gatewayOperationId"], "op-1");
+        assert_eq!(detail["gatewayOperationIndex"], 2);
+
+        assert_eq!(
+            store
+                .list_child_thread_ids_by_parent("t-1", Some("turn-1"))
+                .unwrap(),
+            vec!["subagent:t-1:child".to_string()]
+        );
+        assert!(store
+            .list_child_thread_ids_by_parent("t-1", Some("turn-2"))
+            .unwrap()
+            .is_empty());
+        assert!(store
+            .list_child_thread_ids_by_parent("t-1", None)
+            .unwrap()
+            .is_empty());
+
+        assert!(store.soft_delete_thread("subagent:t-1:child").unwrap());
+        assert!(store
+            .get_thread_shell_json("subagent:t-1:child")
+            .unwrap()
+            .is_none());
+        assert!(store
+            .thread_exists_including_deleted("subagent:t-1:child")
+            .unwrap());
+        assert!(!store.thread_exists_including_deleted("missing").unwrap());
+        assert!(store
+            .list_child_thread_ids_by_parent("t-1", Some("turn-1"))
+            .unwrap()
+            .is_empty());
+    }
 }

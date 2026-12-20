@@ -1,0 +1,323 @@
+//! The host policy Saint gives every provider session, and the Claude subagents it registers
+//! (TypeScript `agentGateway/harnessPolicy.ts`, `ClaudeAdapter.buildClaudeSdkSubagents` and
+//! `@saint/shared/agentMentions`).
+//!
+//! The policy is truthful about this server: the Rust server mounts the Saint Fast Tools MCP
+//! for workspace operations but no thread-scoped Saint gateway, so sessions are told they
+//! cannot create or change Saint threads, projects, or automations.
+
+use serde_json::{json, Map, Value};
+
+pub const SAINT_HARNESS_POLICY_VERSION: &str = "2026-12-12.1";
+
+const FOCUS_CONTRACT: &str = "Work directly: do not restate the request or re-summarize files you just read; when facts are missing, call a tool instead of speculating; batch independent reads and searches in one turn; once checks pass, stop and report.";
+
+/// One policy text for a provider session. `fast_tools` says whether the Saint Fast Tools MCP
+/// is mounted for this turn.
+pub fn render_saint_harness_policy(fast_tools: bool) -> String {
+    let mut lines = vec![
+        format!("[Saint harness policy {SAINT_HARNESS_POLICY_VERSION}]"),
+        "You are running inside Saint. Saint is the host and harness for this session.".to_string(),
+        "For known local files in user-facing Markdown, use readable labels and absolute file URLs, such as [config.ts](file:///absolute/path/config.ts). Relative links are only for the session working directory; otherwise use plain text and never invent a path.".to_string(),
+        "Saint collapses progress and tools under \"Worked for...\". Final responses must restate every needed scope, plan, decision, result, caveat, instruction, or question. Never request approval using \"this\", \"the above\", or another referent available only in collapsed content.".to_string(),
+        "When a structured user-input tool is available for a genuine decision, prefer it and include all decision context in its question or card.".to_string(),
+        "Think in the user's language.".to_string(),
+        FOCUS_CONTRACT.to_string(),
+    ];
+    if fast_tools {
+        lines.push("Start unfamiliar workspaces with saint_repo_map, then prefer saint_code_read (outline/symbol/lines), saint_code_search, saint_write_file (for new files), saint_patch_lines/saint_patch_json/saint_replace_in_files and saint_batch over native reads, oldText rewrites, or shell file writes.".to_string());
+    }
+    lines.push("Saint MCP control is unavailable in this provider session. Do not claim that Saint threads, projects, or automations were created or changed.".to_string());
+    lines.push("Provider-native subagent or Task tools do not create Saint threads. If the user explicitly requests Saint resource management, explain that this session cannot perform it.".to_string());
+    lines.join("\n")
+}
+
+/// The private host-context block a provider without a system-prompt option gets once, at the
+/// start of its session (TypeScript `takeSaintHarnessPolicyForSession`).
+pub fn saint_host_context(fast_tools: bool) -> String {
+    format!(
+        "<saint_host_context>\n{}\n</saint_host_context>",
+        render_saint_harness_policy(fast_tools)
+    )
+}
+
+/// Claude's `--append-system-prompt` (TypeScript `buildEmbeddedClaudeSystemPromptAppend`).
+pub fn claude_system_prompt_append(fast_tools: bool) -> String {
+    [
+        "You are running inside Saint, a coding app that embeds the Claude Agent SDK.",
+        "Do not present the host app as Claude Code unless the user is explicitly asking about Claude Code.",
+        "Treat the current working directory as the active workspace for the task.",
+        "When the user asks about the current project, codebase, or repository, proactively inspect files in the current working directory before asking the user where to look.",
+        "When spawning subagents, set the Agent tool's `model` parameter and pick reasoning effort by choosing a worker-<tier> subagent type (worker-low, worker-medium, worker-high, worker-xhigh).",
+        "Honor explicit user instructions about a subagent's model or effort verbatim; otherwise match task complexity: mechanical work → haiku or worker-low, standard work → sonnet or worker-medium, hard reasoning → opus or fable with worker-high and above.",
+        &render_saint_harness_policy(fast_tools),
+    ]
+    .join("\n")
+}
+
+struct ClaudeSubagent {
+    /// Every `@alias` that names this agent; the first is its agent name.
+    aliases: &'static [&'static str],
+    description: &'static str,
+    prompt: &'static str,
+    tools: &'static [&'static str],
+    model: &'static str,
+}
+
+const CLAUDE_SUBAGENTS: &[ClaudeSubagent] = &[
+    ClaudeSubagent {
+        aliases: &["explore"],
+        description: "Read-only codebase explorer. Use for file discovery, code search, and gathering context before implementation.",
+        prompt: "You are a focused codebase exploration specialist. Search broadly, gather the most relevant findings, and return a concise summary with the key files, evidence, and risks. Do not make code changes.",
+        tools: &["Read", "Grep", "Glob"],
+        model: "haiku",
+    },
+    ClaudeSubagent {
+        aliases: &["review", "reviewer"],
+        description: "Bug and risk reviewer. Use for code review, regression hunting, and edge-case analysis.",
+        prompt: "You are a senior code reviewer. Focus on behavioral regressions, correctness bugs, edge cases, and missing tests. Return findings first, then open questions, then a brief summary.",
+        tools: &["Read", "Grep", "Glob"],
+        model: "sonnet",
+    },
+    ClaudeSubagent {
+        aliases: &["build", "implement"],
+        description: "Implementation teammate. Use for scoped code changes, debugging, and hands-on execution tasks.",
+        prompt: "You are an implementation-focused coding teammate. Make targeted changes, validate assumptions with the available tools, and return a short implementation summary plus any remaining risks.",
+        tools: &["Read", "Grep", "Glob", "Bash", "Edit", "Write", "MultiEdit"],
+        model: "sonnet",
+    },
+    ClaudeSubagent {
+        aliases: &["plan", "planner"],
+        description: "Planning specialist. Use for breaking work into steps, evaluating approaches, and preparing execution plans.",
+        prompt: "You are a planning specialist. Clarify goals, evaluate tradeoffs, identify edge cases, and return a concrete ordered plan with the main risks called out explicitly.",
+        tools: &["Read", "Grep", "Glob", "TodoWrite"],
+        model: "sonnet",
+    },
+];
+
+const CLAUDE_WORKER_EFFORT_TIERS: [&str; 4] = ["low", "medium", "high", "xhigh"];
+const CLAUDE_WORKER_PROMPT: &str = "You are a general-purpose worker agent. Complete the assigned task end to end with the available tools, then return a concise report covering what you did, key findings, and any remaining risks.";
+
+/// Claude's `--agents` JSON: the Saint subagents plus one general worker per effort tier, since
+/// the Agent tool takes a `model` but no effort.
+pub fn claude_subagents() -> Value {
+    let mut agents = Map::new();
+    for agent in CLAUDE_SUBAGENTS {
+        agents.insert(
+            agent.aliases[0].to_string(),
+            json!({
+                "description": agent.description,
+                "prompt": agent.prompt,
+                "tools": agent.tools,
+                "model": agent.model,
+            }),
+        );
+    }
+    for tier in CLAUDE_WORKER_EFFORT_TIERS {
+        agents.insert(
+            format!("worker-{tier}"),
+            json!({
+                "description": format!("General-purpose worker at {tier} reasoning effort; choose per task complexity"),
+                "prompt": CLAUDE_WORKER_PROMPT,
+                "effort": tier,
+            }),
+        );
+    }
+    Value::Object(agents)
+}
+
+fn claude_subagent_for_alias(alias: &str) -> Option<&'static str> {
+    CLAUDE_SUBAGENTS
+        .iter()
+        .find(|agent| agent.aliases.contains(&alias))
+        .map(|agent| agent.aliases[0])
+}
+
+/// `/name` followed by whitespace or the end: a native slash command, which must start the
+/// payload. A path such as `/Users/me/x` continues with another slash and is model input.
+pub fn is_native_slash_command(text: &str) -> bool {
+    let Some(rest) = text.trim().strip_prefix('/') else {
+        return false;
+    };
+    let name: &str = rest.split(char::is_whitespace).next().unwrap_or_default();
+    !name.is_empty() && !name.contains('/')
+}
+
+/// Rewrites inline `@alias(task)` directives into explicit Agent-tool instructions
+/// (TypeScript `buildClaudeSubagentPrompt`). Text without directives comes back unchanged.
+pub fn claude_subagent_prompt(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let is_alias_char = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-');
+    let mut directives: Vec<(&'static str, String)> = Vec::new();
+    let mut index = 0;
+    while index < chars.len() {
+        if chars[index] != '@' || (index > 0 && !chars[index - 1].is_whitespace()) {
+            index += 1;
+            continue;
+        }
+        let mut alias_end = index + 1;
+        while alias_end < chars.len() && is_alias_char(chars[alias_end]) {
+            alias_end += 1;
+        }
+        let alias: String = chars[index + 1..alias_end].iter().collect();
+        let agent = claude_subagent_for_alias(&alias);
+        if alias.is_empty() || chars.get(alias_end) != Some(&'(') || agent.is_none() {
+            index += 1;
+            continue;
+        }
+        let (mut depth, mut cursor) = (1usize, alias_end + 1);
+        while cursor < chars.len() {
+            match chars[cursor] {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            cursor += 1;
+        }
+        if cursor >= chars.len() {
+            index += 1;
+            continue;
+        }
+        let task: String = chars[alias_end + 1..cursor].iter().collect();
+        let task = task.trim();
+        if !task.is_empty() {
+            directives.push((agent.unwrap_or_default(), task.to_string()));
+        }
+        index = cursor + 1;
+    }
+    if directives.is_empty() {
+        return text.to_string();
+    }
+    let directive_lines = directives
+        .iter()
+        .enumerate()
+        .map(|(i, (agent, task))| {
+            format!(
+                "{}. Use the \"{agent}\" agent for this task:\n{task}",
+                i + 1
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    [
+        "The user included inline subagent directives in the form @alias(task).",
+        "Execute each directive explicitly via the Agent tool using the named subagent below.",
+        "After the delegated work completes, continue with the overall request and synthesize the results.",
+        "Do not echo the literal @alias(task) syntax back to the user unless it is directly relevant.",
+        "",
+        "Inline directives:",
+        &directive_lines,
+        "",
+        "Original user prompt:",
+        text,
+    ]
+    .join("\n")
+}
+
+/// Writes `contents` once to a content-addressed file under the temp folder and returns its
+/// path, for CLI options that read a file. Same contents, same file, so nothing piles up.
+pub fn content_file(extension: &str, contents: &str) -> Option<std::path::PathBuf> {
+    use sha2::{Digest, Sha256};
+    let digest = hex::encode(Sha256::digest(contents.as_bytes()));
+    let dir = std::env::temp_dir().join("saint-provider-context");
+    let path = dir.join(format!("{}.{extension}", &digest[..24]));
+    if std::fs::read_to_string(&path).ok().as_deref() == Some(contents) {
+        return Some(path);
+    }
+    std::fs::create_dir_all(&dir).ok()?;
+    let partial = dir.join(format!(
+        "{}.{}.partial",
+        &digest[..24],
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::write(&partial, contents).ok()?;
+    if std::fs::rename(&partial, &path).is_err() {
+        let _ = std::fs::remove_file(&partial);
+        // Another turn wrote the same contents first.
+        if std::fs::read_to_string(&path).ok().as_deref() != Some(contents) {
+            return None;
+        }
+    }
+    Some(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn subagents_match_the_typescript_registry() {
+        let agents = claude_subagents();
+        let mut names: Vec<&str> = agents
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        names.sort_unstable();
+        assert_eq!(
+            names,
+            [
+                "build",
+                "explore",
+                "plan",
+                "review",
+                "worker-high",
+                "worker-low",
+                "worker-medium",
+                "worker-xhigh"
+            ]
+        );
+        assert_eq!(agents["explore"]["model"], "haiku");
+        assert_eq!(agents["worker-high"]["effort"], "high");
+        assert!(agents["worker-high"].get("model").is_none());
+    }
+
+    #[test]
+    fn inline_directives_become_agent_instructions() {
+        assert_eq!(claude_subagent_prompt("no directives"), "no directives");
+        assert_eq!(
+            claude_subagent_prompt("mail me@review(x)"),
+            "mail me@review(x)"
+        );
+        assert_eq!(claude_subagent_prompt("@unknown(x)"), "@unknown(x)");
+        let prompt =
+            claude_subagent_prompt("Do it @reviewer(check (nested) code) then @build( fix )");
+        assert!(prompt.contains("1. Use the \"review\" agent for this task:\ncheck (nested) code"));
+        assert!(prompt.contains("2. Use the \"build\" agent for this task:\nfix"));
+        assert!(prompt.ends_with(
+            "Original user prompt:\nDo it @reviewer(check (nested) code) then @build( fix )"
+        ));
+    }
+
+    #[test]
+    fn native_slash_commands_are_recognized() {
+        assert!(is_native_slash_command("/compact"));
+        assert!(is_native_slash_command("  /design now"));
+        assert!(!is_native_slash_command("/Users/me/x is odd"));
+        assert!(!is_native_slash_command("hello /compact"));
+    }
+
+    #[test]
+    fn content_files_are_reused() {
+        let a = content_file("txt", "saint test contents").unwrap();
+        let b = content_file("txt", "saint test contents").unwrap();
+        assert_eq!(a, b);
+        assert_eq!(std::fs::read_to_string(a).unwrap(), "saint test contents");
+    }
+
+    #[test]
+    fn policy_is_truthful_about_gateway_control() {
+        let policy = render_saint_harness_policy(true);
+        assert!(policy.starts_with("[Saint harness policy 2026-12-12.1]"));
+        assert!(policy.contains("Saint MCP control is unavailable"));
+        assert!(policy.contains("saint_repo_map"));
+        assert!(!render_saint_harness_policy(false).contains("saint_repo_map"));
+        assert!(saint_host_context(false).starts_with("<saint_host_context>\n"));
+    }
+}

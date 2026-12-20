@@ -141,7 +141,7 @@ fn screenshot(result: &Value, id: Option<&str>) -> Result<Value, RpcError> {
     Ok(image)
 }
 
-async fn computer(state: &AppState, method: &str, payload: &Value) -> Result<Value, RpcError> {
+async fn computer(method: &str, payload: &Value) -> Result<Value, RpcError> {
     let permissions = call("check_permissions", json!({"prompt":false})).await?;
     let grants = &permissions["structuredContent"];
     let access = if cfg!(target_os = "linux") {
@@ -156,13 +156,25 @@ async fn computer(state: &AppState, method: &str, payload: &Value) -> Result<Val
             && (grants["x11"] == true
                 || (grants["wayland"] == true && grants["wayland_enabled"] == true)),
     );
-    if !access || !capture || (cfg!(target_os = "macos") && grants["input_monitoring"] == false) {
+    let mut missing = Vec::new();
+    if !access { missing.push("accessibility"); }
+    if !capture { missing.push("screenRecording"); }
+    if cfg!(target_os = "macos") && grants["input_monitoring"] == false {
+        missing.push("inputMonitoring");
+    }
+    if !missing.is_empty() {
+        if matches!(method, "computer.getStatus" | "computer.getThreadState") {
+            return Ok(json!({"availability":{
+                "kind":"permission-required", "missing":missing, "buildSignature":"unknown",
+                "message":"Desktop observation permissions missing."
+            }}));
+        }
         return Err(RpcError::with_code(
             "Desktop observation permissions missing.",
             "PERMISSION_DENIED",
         ));
     }
-    let mut out = json!({"computerId":state.config.server_instance_id,"availability":{"kind":"available","backend":"cua"}});
+    let mut out = json!({"computerId":"desktop","availability":{"kind":"available","backend":"cua"}});
     if method != "computer.listWindows" {
         let screen = call("get_screen_size", json!({})).await?;
         let g = &screen["structuredContent"];
@@ -171,7 +183,7 @@ async fn computer(state: &AppState, method: &str, payload: &Value) -> Result<Val
         if let Some(scale) = g["scale_factor"].as_f64().filter(|s| *s > 0.) {
             out["screenSize"]["scale"] = json!(scale);
         }
-        if method == "computer.getScreenSize" {
+        if matches!(method, "computer.getScreenSize" | "computer.getStatus") {
             return Ok(out);
         }
     }
@@ -457,7 +469,7 @@ fn simulator_list(raw: &Value, include_shutdown: bool) -> Result<Value, RpcError
 }
 
 pub(super) async fn observe(
-    state: &AppState,
+    _state: &AppState,
     method: &str,
     payload: &Value,
 ) -> Result<Value, RpcError> {
@@ -497,12 +509,12 @@ pub(super) async fn observe(
                             .all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b))
                 })
                 .ok_or_else(|| RpcError::with_code("Invalid simulator UDID.", "INVALID_INPUT"))?;
-            return timeout(Duration::from_secs(120), device(state, udid))
+            return timeout(Duration::from_secs(120), device(_state, udid))
                 .await
                 .map_err(|_| RpcError::new("Simulator request timed out."))?;
         }
     }
-    timeout(Duration::from_secs(12), computer(state, method, payload))
+    timeout(Duration::from_secs(12), computer(method, payload))
         .await
         .map_err(|_| unavailable())?
 }

@@ -6,10 +6,15 @@ use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
 async fn main() {
-    if let Some(command) = saint_server::external_mcp_bridge::parse_cli(&std::env::args().skip(1).collect::<Vec<_>>()) {
+    if let Some(command) =
+        saint_server::external_mcp_bridge::parse_cli(&std::env::args().skip(1).collect::<Vec<_>>())
+    {
         let status = match command {
             Ok(cmd) => saint_server::external_mcp_bridge::run(cmd).await,
-            Err(err) => { eprintln!("{err}"); 2 }
+            Err(err) => {
+                eprintln!("{err}");
+                2
+            }
         };
         std::process::exit(status);
     }
@@ -22,15 +27,21 @@ async fn main() {
     // Every process the server starts dies with it, however it exits, so provider CLIs never
     // keep holding a workspace directory (EPERM on delete in Windows).
     if cfg!(windows) && !saint_providers::process_tree::contain_current_process() {
-        tracing::warn!("Could not contain child processes in a job; orphans may outlive the server");
+        tracing::warn!(
+            "Could not contain child processes in a job; orphans may outlive the server"
+        );
     }
 
-    let config = ServerConfig::from_env_and_args();
-    let addr: SocketAddr = format!("{}:{}", config.host, config.port)
-        .parse()
+    let mut config = ServerConfig::from_env_and_args();
+    let addr = config
+        .host
+        .trim_matches(['[', ']'])
+        .parse::<std::net::IpAddr>()
+        .map(|ip| SocketAddr::new(ip, config.port))
         .unwrap_or_else(|_| SocketAddr::from(([127, 0, 0, 1], config.port)));
     let listener = TcpListener::bind(addr).await.expect("bind tcp listener");
     let local_addr = listener.local_addr().unwrap_or(addr);
+    config.port = local_addr.port();
 
     let mode_label = if config.upstream_url.is_some() {
         "proxy"
@@ -45,11 +56,19 @@ async fn main() {
     let terminal_for_shutdown = state.terminal.clone();
     let gitlab_auth_for_shutdown = state.gitlab_auth.clone();
     if config.upstream_url.is_none() {
+        if let Some(db) = &state.db {
+            db.lock()
+                .expect("database lock poisoned")
+                .close_interactions(None)
+                .expect("failed to recover provider interactions");
+        }
+        state.start_keep_awake();
         saint_server::rpc::orchestration::resume_after_quit(&state).await;
         state.start_keybindings_runtime();
         state.warm_config_caches();
         saint_server::pr_auto_fix::spawn_pr_auto_fix_watcher(state.clone());
         saint_server::rpc::features::spawn_automation_scheduler(state.clone());
+        saint_server::rpc::orchestration::sidechat::spawn_sidechat_expiry_reactor(state.clone());
         saint_server::runtime_monitor::ensure_started();
     }
 

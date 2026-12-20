@@ -83,6 +83,10 @@ decoration pauses while its chat is hidden.
   to-dos: add one due today, or select it to edit and delegate through the same card as Tasks.
   **All tasks** opens the complete backlog in both Stable and Beta.
 - **Conversation** — user messages, agent responses, plans, tools, approvals, and subagent activity.
+  The standalone Rust server keeps approvals and questions tied to the turn that requested
+  them. Reconnecting shows outstanding requests. Restarting closes requests whose provider
+  connection was lost. Responses interrupted during delivery remain uncertain and are never
+  replayed automatically.
   The composer strip shows the live turn's subagents. The Environment panel's **Subagents** row
   summarizes all of them (running, queued, and done); clicking it opens the full list in the right dock,
   where finished subagents stay one click away after the strip hides. In split view, the list
@@ -162,8 +166,8 @@ Multi-folder projects have two limits for now:
 
 - Chats run in Local mode. Worktree mode would isolate only the primary folder while the others
   are edited live, so Saint refuses it.
-- Only Codex and Claude can be granted the extra folders. Other providers refuse the chat instead
-  of silently working without them.
+- Codex, Claude, and Antigravity support additional folders. Antigravity requires an ACP session.
+  Other providers refuse the chat if the project has additional folders.
 
 The folder set is fixed when the project is created. Git actions, checkpoint diffs, and file undo
 cover only the primary folder. Edits in additional folders must be reviewed and
@@ -419,6 +423,23 @@ Saint supplies the shared workspace around it:
 
 Each task owns a provider session. Available models and controls can differ because Saint discovers
 capabilities from the installed runtime and account.
+
+### Remote MCP connectors on the standalone Rust server
+
+The server checks a public HTTPS endpoint with an MCP initialization request. When sign-in
+is required, Saint uses OAuth with PKCE. It registers a client when possible or uses the
+owner's OAuth app. Sign-in expires after ten minutes and can complete only once.
+The browser confirms the connection or explains how to retry. After a successful
+sign-in, close the tab and return to Saint.
+Claude, Codex and ACP receive local proxy URLs on new full-access
+turns outside plan mode. Disconnecting blocks new requests through the proxy. A turn's
+access expires when the turn ends.
+
+Only the owner can manage connectors on a loopback-only server without a public URL.
+Client-scoped servers do not share connectors. Only the local proxy reads access tokens
+from the app's secret store. It refreshes expiring tokens and retries once after a 401.
+A rejected grant requires signing in again. Disconnect removes the local entry first,
+then requests revocation if the issuer advertises a revocation endpoint.
 
 ## Handoffs
 
