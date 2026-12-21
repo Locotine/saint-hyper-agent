@@ -2,19 +2,59 @@
 
 Cập nhật ngày 21/12/2026. Mục tiêu là Rust hỗ trợ toàn bộ hành vi TypeScript mà ứng dụng cần, giữ các tính năng Rust đã có và tuân thủ [hợp đồng hiện tại](../../packages/contracts/src/rpc.ts).
 
+## Remote SSH và khôi phục Flow ngày 21/12/2026
+
+- Shim GitLab Rust lọc thư mục shim Saint kế thừa, bỏ qua runner Node cũ và chặn vòng lặp `exec` trong cùng PID. Kiểm tra trên Linux với `git`, `glab`, `gitlab-login`, đường dẫn có khoảng trắng, alias và trường hợp thiếu chương trình thật.
+- Nếu wrapper ngoài tạo PID mới, shim Rust giới hạn chuỗi ở 8 lần gọi lồng nhau và thoát mã 126 trước khi truy vấn token. Nếu không có binary thật, shim thoát mã 127. Chưa kiểm tra trên Remote SSH thực tế.
+- Khi khởi động, Rust đối soát node còn chạy của Flow đã kết thúc nếu lượt cuối đã có kết quả. Kiểm tra đọc lại `flow.get` và `flow.list` sau lần đối soát thứ hai. Trong phép đo trước sửa, TypeScript nhận 20.247 token ngữ cảnh khi huỷ, Rust không nhận usage và revision tương ứng là 5 và 4. Chưa đạt tương đương ở tình huống này.
+- Khi huỷ lượt Claude, Rust gửi control request `get_context_usage` (`detail: "summary"`) qua stdin đang mở, chờ tối đa 1 giây như `CLAUDE_CONTEXT_USAGE_TIMEOUT_MS`, ghi `context-window.updated` với `usedTokens` rồi mới dừng tiến trình. Flow tính usage từ activity này. Test đơn vị kiểm tra phản hồi khớp, bỏ qua dòng khác, lỗi và timeout. Đã xác nhận Claude CLI thật trả lời request này khi chưa có prompt. Chưa chạy lại phép đo 318 ca để xác nhận revision và `tokensByThread` của Flow đã khớp. Lượt hoàn tất bình thường vẫn chỉ dùng `result.usage`, chưa đọc context usage như TypeScript.
+
 ## Bắt đầu phiên tiếp theo
 
 1. Dùng checkout TypeScript `5061638e784b2e0ffceea2946bc30e7baaf32e84` (ngay trước khi xóa `apps/server`) để tái hiện mốc Linux. Ghi lại SHA và thay đổi chưa commit của cả hai checkout. Mốc Windows cũ chưa lưu SHA tham chiếu.
-2. Kiểm tra ngắt WebSocket thật trong lúc dừng nhiều worker, bao gồm lượt đang chờ. Đối chiếu thứ tự sự kiện khi đọc `recentOutcomes` ngay sau `restartCoordinator` riêng với tổng sự kiện sau `stopGoal`.
-3. Tiếp tục so sánh dữ liệu archive có token và nhiều phiên, giới hạn Codex, TTL khi đổi tài khoản và sự kiện config. Khi được phép dùng quota, xác minh digest với provider thật.
+2. Khi so sánh restart, ghi riêng snapshot RPC và overview sau khi reactor xử lý hai sự kiện dừng phiên. Khi có quyền dùng provider thật, kiểm tra lượt cũ kết thúc và heartbeat mới chạy đúng một lần.
+3. Đối chiếu số phiên và định dạng các cửa sổ token của Codex, Claude và Antigravity. Kiểm tra thời điểm stream config nhận trạng thái provider đầu tiên. Kiểm tra đổi tài khoản qua keychain và khi tệp đăng nhập giữ nguyên metadata. Khi được phép dùng quota, xác minh digest với provider thật.
 4. Trên macOS có Xcode, kiểm tra `device.screenshot` với simulator đang chạy và đã tắt, cả khi lưu ảnh và khi chỉ lấy dữ liệu.
+5. Đối chiếu phép đo RAM khi máy chịu tải, đặc biệt khác biệt giữa `MemAvailable` trên Linux và `os.freemem()` của bản TypeScript. Kiểm tra nhiều Flow cùng giành chỗ với các phiên provider thật.
+
+## Điều kiện khởi chạy bước Flow
+
+Đo lại trên Linux với cùng hai SHA và backend giả lập như mục bên dưới, bổ sung thay đổi chưa commit về Flow, Economy và E2E. Kết quả giữ nguyên 166/318 ca khớp, 18 cùng lỗi, 106 khác dữ liệu hoặc lỗi, 19 khác loại kết quả, 6 thiếu sự kiện và 3 khác đầu vào. Không có phản hồi Rust sai schema. Cả hai server đều cho bước đầu chạy trong lần đo này. `flow.get` và `flow.list` vẫn khác dữ liệu.
+
+- Khi bộ lập lịch chọn bước để chạy, Rust dùng cùng ngưỡng với `economy.status`. Mặc định cảnh báo ở 85% RAM và mức nghiêm trọng ở 95%. Trên Linux, chỉ số chờ bộ nhớ PSI `some avg10` từ 10% hoặc 40% cũng kích hoạt hai mức này. Mỗi lần lập lịch chỉ lấy một mẫu RAM khi có bước cần chạy.
+- Khi RAM chịu áp lực hoặc đã đạt `seatCap`, bước giữ trạng thái `ready` và lý do chờ. Không tạo worktree, thread hay tăng số lần thử. Đồng hồ Flow hiện có xét lại mỗi phút đối với run đang chạy. Nếu lý do chờ không đổi, server giữ nguyên revision của bước. Luồng này áp dụng cho quyết định `Spawn` tự động.
+- Server kiểm tra lại chỗ trống giữa các bước. Một thread chỉ tính một lần dù có mặt trong runtime và SQLite. Phiên idle còn gắn với provider vẫn giữ chỗ. Hibernate hoặc dừng phiên giải phóng chỗ. `seatCap: 0` chặn mọi bước mới, `null` bỏ giới hạn số chỗ.
+- Test Rust dùng mẫu RAM kiểm soát được, gọi trực tiếp bộ lập lịch sau khi tài nguyên phục hồi và kiểm tra bước chỉ khởi chạy một lần. Test WebSocket trên server độc lập đặt giới hạn 0, xác nhận bước chưa tạo thread, huỷ Flow rồi khôi phục giới hạn ban đầu. Chưa kiểm tra áp lực RAM thật kéo dài qua một chu kỳ đồng hồ.
+
+## Đối chiếu Flow và config trên Linux ngày 21/12/2026
+
+Rust ở `7abc1d987` kèm các thay đổi chưa commit về Project Agent, usage, config và script đối chiếu. Checkout TypeScript nêu trên sạch. Mỗi lần chạy dùng `SAINT_COMPUTER_BACKEND=fake`, 318 ca trên 264/278 RPC. Không dùng kết quả này để xác nhận provider thật.
+
+Trước sửa có 160 ca khớp. Hai lần cuối cùng có 166 ca khớp, 18 cùng lỗi, 106 khác dữ liệu hoặc lỗi, 19 khác loại kết quả, 6 thiếu sự kiện và 3 khác đầu vào. Lần cuối chạy riêng, Rust có 267 ca thành công, 51 lỗi RPC và 0 ca sai hợp đồng. Lệnh so sánh trả mã 1 khi còn sai lệch hoặc RPC chưa kiểm thử.
+
+- **Flow.** Hai server sinh UUID riêng cho mỗi run. Script chỉ chuẩn hoá `threadId` khi ID khớp công thức của run, node và số lần thử trong phản hồi gốc. Test giữ lại ID sai, tham chiếu nhầm run, sai node, sai số lần thử và giá trị null. Khi cùng khởi chạy bước đầu, bốn ca start, pause, resume và cancel khớp nhờ thay đổi cách đo. `flow.get` và `flow.list` vẫn có thể lệch revision và usage.
+- **Áp lực bộ nhớ.** Lần chạy song song với bộ kiểm tra repo ghi nhận 158 ca khớp. TypeScript để bước `reproduce` ở trạng thái `ready` vì áp lực RAM, Rust chuyển sang `running`. `tick_flow` lúc đó chưa kiểm tra điều kiện tài nguyên tương ứng với `currentFlowAdmission` trước khi khởi chạy. Lần sau khi tải giảm có 166 ca khớp, gồm hai ca Project Agent từng dao động.
+- **Config.** Khi chỉ đổi keybinding, Rust giữ cảnh báo hợp lệ và không gọi CLI để lấy trạng thái provider. Sự kiện `configUpdated` có danh sách thay đổi provider rỗng như TypeScript. Snapshot ban đầu vẫn khác nội dung cảnh báo và thời điểm có dữ liệu provider. Trong lần đo thứ hai, TypeScript phát thêm `providerStatuses` sau snapshot.
+
+## Archive Claude, Antigravity và cập nhật cấu hình
+
+- **Transcript.** Rust đọc từng dòng JSONL tối đa 1 MiB, bỏ qua dòng lỗi và giữ timestamp tới mili giây. Trong mỗi tệp, Claude loại bản ghi lặp theo phiên, loại mẫu và ID, tính cả `toolUseResult`. Antigravity phân biệt conversation và step, tính token cache và suy luận, dùng thư mục tuỳ chọn cho archive. Test dùng transcript tổng hợp, không đọc lịch sử tài khoản thật.
+- **Quota.** Cache live của Claude, Codex và Antigravity kiểm tra metadata các tệp đăng nhập trước khi dùng lại kết quả. Thay đổi đường dẫn, kích thước, thời điểm sửa hoặc tạo, hay inode trên Unix sẽ làm mất hiệu lực kết quả cũ. Nếu không đọc được metadata vì lỗi quyền, không dùng lại cache. Test kiểm tra thay đổi và xoá tệp trong TTL. Chưa xác minh keychain, thay đổi giữ nguyên metadata hoặc quota qua mạng.
+- **Cấu hình.** Khi bật hoặc tắt provider qua `server.updateProvider`, lỗi lưu trả về client và không phát cập nhật. Sau khi lưu, server làm mất hiệu lực cache, gửi settings đã lọc thông tin nhạy cảm và cập nhật trạng thái provider. `server.updateSettings` dùng chung đường phát sự kiện này. Không phát danh sách rỗng khi tác vụ kiểm tra trạng thái lỗi.
+
+## Archive Codex và restart khi đang chạy
+
+- **Codex.** Đọc JSONL từ cuối theo khối 64 KiB, bỏ qua dòng quá 1 MiB. Xét tối đa 2.000 tệp JSONL mới sửa trong 30 ngày. Mỗi tệp đóng góp tổng tích luỹ gần nhất và các lượt tăng thêm sau tổng đó. Với log cũ chỉ có `last_token_usage`, Rust vẫn cộng các lượt. Lấy giới hạn 5 giờ và tuần từ phiên có timestamp mới nhất. Không dùng giới hạn archive để thay quota live.
+- **Cache.** Test nhiều phiên dùng dữ liệu tổng hợp cho 24 giờ, 7 ngày và 30 ngày, gồm dòng hỏng, dòng quá dài, phiên quá hạn và hai thư mục Codex. Đổi thư mục dùng cache riêng. Sau TTL 30 giây, đọc lại dữ liệu trong thư mục cũ. Chưa kiểm chứng đổi tài khoản live trong cùng thư mục.
+- **Coordinator đang chạy.** Test đăng ký lượt trong runtime, gọi restart và kiểm tra tín hiệu huỷ. Chỉ có `thread.session-stop-requested` trước khi provider kết thúc lượt. Không tự phát `thread.session-set`. Gửi lại request ID không phát thêm sự kiện hay tạo thêm heartbeat. Heartbeat được mô phỏng, chưa xác minh thời điểm tiến trình provider thật dừng.
 
 ## Project Agent ngày 21/12/2026
 
 - **Đối chiếu Linux.** Rust `c5d9b14bb90a60e3383f3df964716c1142f1228f` kèm các sửa đổi chưa commit, gồm hai thay đổi dưới đây. Checkout TypeScript ở mục trên chỉ bổ sung `revision` vào `RETURNING` của `updateTask` và ghi ba số để chẩn đoán, giữ nguyên điều kiện xử lý. Với backend Computer giả lập, phân nhóm 318 ca giữ nguyên như lần đo 160 ca khớp ngay dưới. TypeScript nhận `expectedRevision = 1`, SQLite trả `revision = 2` và `changed = 0` ngay trong câu UPDATE. Bản tham chiếu báo nhầm xung đột vì dựa vào `changes()`. Danh sách activity sau đó thiếu đúng một mục `task-updated` so với Rust. Không suy ra giao dịch TypeScript đã commit từ hàng RETURNING. Subscription ghi 5 lần `wake-skipped` bên TypeScript và 4 bên Rust.
 - **Cập nhật task.** Rust kiểm tra số hàng SQLite đã cập nhật và ghi task, phụ thuộc, activity cùng biên nhận trong một giao dịch. Chỉ phát sự kiện sau commit. Test ép SQLite bỏ qua UPDATE hoặc từ chối ghi activity và biên nhận, rồi kiểm tra rollback, revision cũ, gửi lại cùng yêu cầu và dùng lại request ID ở project khác.
-- **Dừng goal.** Server tiếp tục xử lý `stopGoal` khi tác vụ RPC bị huỷ. Test giữ khoá trước bước huỷ lượt, đợi trạng thái goal đổi rồi huỷ tác vụ gọi. Coordinator và hai worker nhận tín hiệu, phiên rảnh, task đã xong và phiên không liên quan không có sự kiện ngắt. Gửi lại yêu cầu không tạo thêm activity. Đây là test trong tiến trình với kênh huỷ, chưa kiểm chứng provider thật hay khôi phục sau khi tiến trình server chết.
-- **Wake.** Trong `ProjectAgentService.ts` ở SHA tham chiếu, `updateGoalStatus` gửi lệnh ngắt coordinator ngay cả khi phiên rảnh. Đây là một nguồn chênh lệch một sự kiện sau `stopGoal`. Test Rust `stop_goal_audits_only_real_coordinator_interrupts_even_on_replay` chuyển các sự kiện thực từ hai lần gọi cùng request ID qua reactor theo thứ tự. Coordinator rảnh không có lệnh ngắt hay `wake-skipped`. Coordinator có lượt đang chạy nhận đúng một lệnh ngắt và một `wake-skipped`. Giữ hành vi này để tránh ghi trạng thái interrupted cho phiên rảnh. Test không đo thứ tự chạy bất đồng bộ của reactor khi restart.
+- **Dừng goal khi mất kết nối.** Test `stop_goal_survives_ws_disconnect_and_clears_only_goal_queues` dùng WebSocket thật trên cổng loopback tạm. Test ngắt socket sau khi có activity `goal-stopped`, đợi server xác nhận mất kết nối rồi mới cho phép hoàn tất huỷ lượt. Coordinator và hai worker nhận tín hiệu huỷ. Server xoá bốn lượt chờ ở một worker đang chạy và một worker chỉ có hàng đợi. Hai lượt ngoài goal vẫn giữ nguyên thứ tự. Kết nối lại và gửi cùng request ID trả đúng kết quả đã lưu, không lặp activity hay lệnh ngắt. Đã qua 20/20 lần chạy lặp trên Linux. Test đăng ký lượt trực tiếp trong runtime, chưa kiểm chứng provider thật hoặc khôi phục sau khi tiến trình server chết.
+- **Wake.** Trong `ProjectAgentService.ts` ở SHA tham chiếu, `updateGoalStatus` gửi lệnh ngắt coordinator ngay cả khi phiên rảnh. Đây là một nguồn chênh lệch một sự kiện sau `stopGoal`. Test Rust `stop_goal_audits_only_real_coordinator_interrupts_even_on_replay` chuyển các sự kiện thực từ hai lần gọi cùng request ID qua reactor theo thứ tự. Coordinator rảnh không có lệnh ngắt hay `wake-skipped`. Coordinator có lượt đang chạy nhận đúng một lệnh ngắt và một `wake-skipped`. Giữ hành vi này để tránh ghi trạng thái interrupted cho phiên rảnh.
+- **Restart khi coordinator rảnh.** Test vòng đời hub chủ động giữ lại sự kiện tới khi RPC trả kết quả, rồi chuyển lần lượt `thread.session-stop-requested` và `thread.session-set` cho reactor. Số `wake-skipped` trong `recentOutcomes` tăng từ 0 lên 1 rồi 2. Gửi lại cùng request ID trả snapshot gốc, không dừng phiên hoặc chạy heartbeat lần nữa. Đây là một lịch xử lý có thể xảy ra. Số mục trong snapshot đầu phụ thuộc thời điểm reactor xử lý sự kiện.
 
 ## Cập nhật sau đợt P0–P5 ngày 21/12/2026
 

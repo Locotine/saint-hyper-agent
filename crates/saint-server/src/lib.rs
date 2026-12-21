@@ -158,6 +158,8 @@ pub struct AppState {
     pub active_turn_cancels:
         Arc<Mutex<std::collections::HashMap<String, tokio::sync::oneshot::Sender<()>>>>,
     pub turn_runtime: Arc<provider_runtime::ThreadTurnRuntime>,
+    #[cfg(test)]
+    pub(crate) test_host_memory: Option<(u64, u64, Option<f64>)>,
     pub html_preview_grants:
         Arc<std::sync::Mutex<std::collections::HashMap<String, (PathBuf, String)>>>,
     pub local_file_preview_grants:
@@ -355,6 +357,8 @@ impl AppState {
             last_ws_activity_at: Arc::new(std::sync::Mutex::new(std::time::Instant::now())),
             active_turn_cancels: Arc::new(Mutex::new(std::collections::HashMap::new())),
             turn_runtime: Arc::new(provider_runtime::ThreadTurnRuntime::new()),
+            #[cfg(test)]
+            test_host_memory: None,
             html_preview_grants: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             local_file_preview_grants: Arc::new(std::sync::Mutex::new(
                 std::collections::HashMap::new(),

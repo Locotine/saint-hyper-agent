@@ -752,6 +752,41 @@ async function runCoreSuite() {
       await ws.call("automation.delete", { id: auto.id });
     });
 
+    const flowInput = {
+      template: "bugfix",
+      goal: "Check the isolated test project",
+      projectId: "proj-1",
+      defaultModelSelection: {
+        provider: "claudeAgent",
+        model: "claude-opus-4-8",
+        options: { effort: "auto" },
+      },
+    };
+
+    await check(
+      "WS economy seat cap holds Flow before dispatch and allows cancellation",
+      async () => {
+        const previous = await ws.call("economy.status");
+        try {
+          const capped = await ws.call("economy.update", { seatCap: 0 });
+          assert.equal(capped.settings.seatCap, 0);
+          assert.ok(capped.admission);
+          const queued = await ws.call("flow.start", flowInput);
+          const ready = queued.nodes.find((node) => node.status === "ready");
+          assert.ok(ready?.statusReason);
+          assert.equal(ready.attempts, 0);
+          assert.equal(ready.threadId, null);
+          const cancelled = await ws.call("flow.action", {
+            flowId: queued.run.id,
+            action: "cancel",
+          });
+          assert.equal(cancelled.view.run.status, "cancelled");
+        } finally {
+          await ws.call("economy.update", { seatCap: previous.settings.seatCap });
+        }
+      },
+    );
+
     await check(
       "WS flow.* templates, saveSpec, specs, start (effort) & ledger.verify",
       async () => {
@@ -763,16 +798,7 @@ async function runCoreSuite() {
         });
         const specs = await ws.call("flow.specs", { projectId: "proj-1" });
         if (specs.specs.length !== 1) throw new Error("Flow spec missing");
-        const started = await ws.call("flow.start", {
-          template: "bugfix",
-          goal: "Check the isolated test project",
-          projectId: "proj-1",
-          defaultModelSelection: {
-            provider: "claudeAgent",
-            model: "claude-opus-4-8",
-            options: { effort: "auto" },
-          },
-        });
+        const started = await ws.call("flow.start", flowInput);
         if (!started.run?.id) throw new Error("Flow did not start");
         const ledger = await ws.call("ledger.verify");
         if (!ledger.intact || ledger.count < 1) throw new Error(JSON.stringify(ledger));

@@ -29,6 +29,8 @@ import * as Contracts from "@saint/contracts";
 import { Exit, Schema } from "effect";
 import { Rpc, RpcSchema } from "effect/unstable/rpc";
 
+import { comparableFlowExit } from "./lib/flow-comparison.ts";
+
 const ROOT = path.resolve(import.meta.dir, "..");
 const args = process.argv.slice(2);
 const SKIP_BUILD = args.includes("--skip-build");
@@ -851,7 +853,7 @@ async function run(samples: Sample[], entry?: string, terminalOnly = false): Pro
           reply?.value?.redirectUrl === base + "/oauth/mcp/callback"
             ? { ...reply, value: { ...reply.value, redirectUrl: "<listener>/oauth/mcp/callback" } }
             : exit;
-        const output = { exit: comparedExit, items: chunks.flat() };
+        const output = { exit: comparableFlowExit(method, comparedExit), items: chunks.flat() };
         samples.push({
           name,
           method,

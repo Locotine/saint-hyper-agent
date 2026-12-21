@@ -481,10 +481,11 @@ async fn config_payload_blocking(state: &AppState) -> Value {
 
 /// Tells config subscribers the keybindings changed; clients refetch `server.getConfig`.
 pub fn publish_keybindings_changed(state: &AppState, snapshot: &KeybindingsState) {
-    let providers = cached_provider_statuses(state, false);
+    // A keybinding edit has no provider changes. Provider snapshots and
+    // providerStatuses own discovery, which can launch external CLIs.
     let _ = state.events.config.send(json!({
         "type": "configUpdated",
-        "payload": { "issues": snapshot.issues_json(), "providers": providers },
+        "payload": { "issues": snapshot.issues_json(), "providers": [] },
     }));
 }
 
@@ -535,6 +536,25 @@ fn deep_merge(base: &mut Value, patch: Value) {
         }
         (b, p) => *b = p,
     }
+}
+
+fn broadcast_settings(state: &AppState, settings: Value) -> Value {
+    let view = redact_settings_for_client(settings);
+    let _ = state.events.settings.send(json!({"settings":view}));
+    let _ = state
+        .events
+        .config
+        .send(json!({"type":"settingsUpdated","payload":{"settings":view}}));
+    view
+}
+
+async fn refresh_provider_statuses(state: &Arc<AppState>) -> Result<Value, RpcError> {
+    let shared = state.clone();
+    let providers = tokio::task::spawn_blocking(move || cached_provider_statuses(&shared, true))
+        .await
+        .map_err(|e| RpcError::new(format!("Provider status refresh failed: {e}")))?;
+    broadcast_provider_statuses(state, &providers);
+    Ok(providers)
 }
 
 fn broadcast_provider_statuses(state: &AppState, providers: &Value) {
@@ -708,21 +728,14 @@ pub async fn handle(
             }
             match save_settings(&state, &current) {
                 Ok(()) => {
-                    let view = redact_settings_for_client(current.clone());
-                    let _ = state.events.settings.send(json!({ "settings": view }));
-                    let _ = state.events.config.send(json!({
-                        "type": "settingsUpdated",
-                        "payload": { "settings": view },
-                    }));
                     if providers_changed {
                         state.provider_usage.invalidate_all().await;
-                        let state_c = state.clone();
-                        let providers = tokio::task::spawn_blocking(move || {
-                            cached_provider_statuses(&state_c, true)
-                        })
-                        .await
-                        .unwrap_or_else(|_| Value::Array(Vec::new()));
-                        broadcast_provider_statuses(&state, &providers);
+                    }
+                    let view = broadcast_settings(&state, current);
+                    if providers_changed {
+                        if let Err(err) = refresh_provider_statuses(&state).await {
+                            tracing::warn!(error = %err.message,"Saved settings but failed to refresh provider statuses");
+                        }
                     }
                     RpcOutcome::Unary(Ok(view))
                 }
@@ -802,17 +815,28 @@ pub async fn handle(
                 .to_string();
             let mut settings = load_settings(&state);
             if let Some(enabled) = payload.get("enabled").and_then(Value::as_bool) {
-                if let Some(obj) = settings.get_mut("providers").and_then(Value::as_object_mut) {
-                    let entry = obj.entry(&provider).or_insert_with(|| json!({}));
-                    if let Some(eobj) = entry.as_object_mut() {
-                        eobj.insert("enabled".into(), json!(enabled));
-                    }
+                let Some(providers) = settings.get_mut("providers").and_then(Value::as_object_mut)
+                else {
+                    return RpcOutcome::Unary(Err(RpcError::new("Invalid provider settings.")));
+                };
+                let Some(entry) = providers
+                    .entry(&provider)
+                    .or_insert_with(|| json!({}))
+                    .as_object_mut()
+                else {
+                    return RpcOutcome::Unary(Err(RpcError::new("Invalid provider settings.")));
+                };
+                entry.insert("enabled".into(), json!(enabled));
+                if let Err(error) = save_settings(&state, &settings) {
+                    return RpcOutcome::Unary(Err(error));
                 }
-                let _ = save_settings(&state, &settings);
                 state.provider_usage.invalidate_provider(&provider).await;
-                let providers = cached_provider_statuses(&state, true);
-                broadcast_provider_statuses(&state, &providers);
-                return RpcOutcome::Unary(Ok(json!({ "providers": providers })));
+                broadcast_settings(&state, settings);
+                return RpcOutcome::Unary(
+                    refresh_provider_statuses(&state)
+                        .await
+                        .map(|providers| json!({"providers":providers})),
+                );
             }
             // Real provider CLI self-update path (when invoked without `enabled` toggle).
             let update_res = tokio::task::spawn_blocking({
@@ -1571,7 +1595,7 @@ pub async fn handle(
             }
             RpcOutcome::Unary(Ok(json!({ "entries": entries })))
         }
-        "economy.status" => RpcOutcome::Unary(Ok(build_economy_status(&state).await)),
+        "economy.status" => RpcOutcome::Unary(build_economy_status(&state).await),
         "economy.update" => {
             let mut settings_val = load_settings(&state);
             let mut eco = settings_val
@@ -1579,11 +1603,21 @@ pub async fn handle(
                 .cloned()
                 .unwrap_or_else(default_economy_settings);
             deep_merge(&mut eco, payload);
+            if eco["warnUsedPct"].as_f64().unwrap_or(85.0)
+                > eco["criticalUsedPct"].as_f64().unwrap_or(95.0)
+            {
+                return RpcOutcome::Unary(Err(RpcError::exception(
+                    "EconomyError",
+                    "The warn threshold must not exceed critical.",
+                )));
+            }
             if let Some(obj) = settings_val.as_object_mut() {
                 obj.insert("economy".to_string(), eco);
             }
-            let _ = save_settings(&state, &settings_val);
-            RpcOutcome::Unary(Ok(build_economy_status(&state).await))
+            if let Err(e) = save_settings(&state, &settings_val) {
+                return RpcOutcome::Unary(Err(e));
+            }
+            RpcOutcome::Unary(build_economy_status(&state).await)
         }
         "economy.agent" => {
             let thread_id = payload
@@ -1618,7 +1652,7 @@ pub async fn handle(
                 Some(Err(e)) => return RpcOutcome::Unary(Err(RpcError::new(e.to_string()))),
                 None => return RpcOutcome::Unary(Err(RpcError::new("Session database unavailable."))),
             }
-            RpcOutcome::Unary(Ok(build_economy_status(&state).await))
+            RpcOutcome::Unary(build_economy_status(&state).await)
         }
 
         // --- Editor / UI Sync / Device / Computer ---
@@ -2551,17 +2585,91 @@ fn default_economy_settings() -> Value {
     })
 }
 
-async fn build_economy_status(state: &Arc<AppState>) -> Value {
-    let settings_val = load_settings(state);
-    let eco = settings_val
-        .get("economy")
-        .cloned()
-        .unwrap_or_else(default_economy_settings);
-    let warn_pct = eco["warnUsedPct"].as_f64().unwrap_or(85.0);
-    let crit_pct = eco["criticalUsedPct"].as_f64().unwrap_or(95.0);
-    let seat_cap = eco["seatCap"].as_u64();
+type MemoryReading = (u64, u64, Option<f64>);
 
-    let (total_mb, used_mb, stall_pct) = read_host_memory_metrics();
+pub(super) async fn host_memory_sample(_state: &AppState) -> Result<MemoryReading, RpcError> {
+    #[cfg(test)]
+    if let Some(sample) = _state.test_host_memory {
+        return Ok(sample);
+    }
+    tokio::task::spawn_blocking(read_host_memory_metrics)
+        .await
+        .map_err(|e| RpcError::new(format!("Host memory sampling failed: {e}")))
+}
+
+fn economy_admission(
+    eco: &Value,
+    (total, used, stall): MemoryReading,
+    seats: usize,
+) -> (&'static str, Option<String>) {
+    let percent = if total > 0 {
+        100.0 * used as f64 / total as f64
+    } else {
+        0.0
+    };
+    let stall = stall.unwrap_or_default();
+    let level = if percent >= eco["criticalUsedPct"].as_f64().unwrap_or(95.0) || stall >= 40.0 {
+        "critical"
+    } else if percent >= eco["warnUsedPct"].as_f64().unwrap_or(85.0) || stall >= 10.0 {
+        "warn"
+    } else {
+        "ok"
+    };
+    let reason = if level == "critical" {
+        Some("Host memory is critical; new flow steps are refused until it recovers.".into())
+    } else if let Some(cap) = eco["seatCap"].as_u64().filter(|cap| seats as u64 >= *cap) {
+        Some(format!(
+            "All {cap} agent seats are in use; this step starts when one frees up."
+        ))
+    } else if level == "warn" {
+        Some("Host memory is under pressure; this step is queued.".into())
+    } else {
+        None
+    };
+    (level, reason)
+}
+
+async fn running_threads(state: &AppState) -> HashSet<String> {
+    let mut ids = state.turn_runtime.active_thread_ids().await;
+    ids.extend(state.active_turn_cancels.lock().await.keys().cloned());
+    ids
+}
+
+fn seat_count(state: &AppState, mut ids: HashSet<String>) -> Result<usize, RpcError> {
+    if let Some(db) = &state.db {
+        ids.extend(
+            db.lock()
+                .map_err(|_| RpcError::new("Session database lock poisoned"))?
+                .economy_seat_ids()
+                .map_err(|e| RpcError::new(e.to_string()))?,
+        );
+    }
+    Ok(ids.len())
+}
+
+pub(super) async fn flow_admission(
+    state: &AppState,
+    memory: MemoryReading,
+) -> Result<Option<String>, RpcError> {
+    let settings = load_settings(state);
+    let eco = &settings["economy"];
+    let seats = if eco["seatCap"].is_u64() {
+        seat_count(state, running_threads(state).await)?
+    } else {
+        0
+    };
+    Ok(economy_admission(eco, memory, seats).1)
+}
+
+async fn build_economy_status(state: &Arc<AppState>) -> Result<Value, RpcError> {
+    let mut eco = default_economy_settings();
+    if let Some(saved) = load_settings(state)
+        .get("economy")
+        .filter(|v| v.is_object())
+    {
+        deep_merge(&mut eco, saved.clone());
+    }
+    let (total_mb, used_mb, stall_pct) = host_memory_sample(state).await?;
     let self_pid = std::process::id();
     let self_rss_mb = read_pid_rss_mb(self_pid);
 
@@ -2604,13 +2712,7 @@ async fn build_economy_status(state: &Arc<AppState>) -> Value {
         }
     }
 
-    let running_turn_ids: HashSet<String> = state
-        .active_turn_cancels
-        .lock()
-        .await
-        .keys()
-        .cloned()
-        .collect();
+    let running_turn_ids = running_threads(state).await;
     let resumable_ids: HashSet<String> = state
         .claude_sessions
         .lock()
@@ -2618,7 +2720,6 @@ async fn build_economy_status(state: &Arc<AppState>) -> Value {
         .unwrap_or_default();
 
     let mut agents: Vec<Value> = Vec::new();
-    let mut active_seats: usize = running_turn_ids.len();
     if let Some(db_mutex) = &state.db {
         if let Ok(db) = db_mutex.lock() {
             if let Ok(sessions) = db.economy_sessions() {
@@ -2627,9 +2728,6 @@ async fn build_economy_status(state: &Arc<AppState>) -> Value {
                     seen.insert(s.thread_id.clone());
                     let is_active =
                         running_turn_ids.contains(&s.thread_id) || s.status == "running";
-                    if is_active && !running_turn_ids.contains(&s.thread_id) {
-                        active_seats += 1;
-                    }
                     let agent_state = if is_active {
                         "active"
                     } else if s.status == "closed" || s.status == "hibernated" {
@@ -2666,30 +2764,8 @@ async fn build_economy_status(state: &Arc<AppState>) -> Value {
         }
     }
 
-    let used_pct = if total_mb > 0 {
-        (used_mb as f64 / total_mb as f64) * 100.0
-    } else {
-        0.0
-    };
-    let level = if used_pct >= crit_pct {
-        "critical"
-    } else if used_pct >= warn_pct {
-        "warn"
-    } else {
-        "ok"
-    };
-    let admission = if level == "critical" {
-        Some(format!("Host memory usage is critical ({used_pct:.0}%)."))
-    } else if let Some(cap) = seat_cap {
-        if active_seats as u64 >= cap {
-            Some(format!("All {cap} active agent seats are in use."))
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-
+    let active_seats = seat_count(state, running_turn_ids)?;
+    let (level, admission) = economy_admission(&eco, (total_mb, used_mb, stall_pct), active_seats);
     let sample = json!({
         "at": Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
         "totalMb": total_mb,
@@ -2699,7 +2775,7 @@ async fn build_economy_status(state: &Arc<AppState>) -> Value {
         "level": level,
     });
 
-    json!({
+    Ok(json!({
         "settings": eco,
         "latest": sample,
         "samples": [sample],
@@ -2708,7 +2784,7 @@ async fn build_economy_status(state: &Arc<AppState>) -> Value {
         "agents": agents,
         "processes": processes,
         "hub": [],
-    })
+    }))
 }
 
 fn read_host_memory_metrics() -> (u64, u64, Option<f64>) {
@@ -4932,6 +5008,171 @@ pub(crate) mod tests {
         cfg.logs_dir = cfg.state_dir.join("logs");
         cfg.upstream_url = None;
         (Arc::new(AppState::from_config(cfg)), tmp)
+    }
+
+    #[tokio::test]
+    async fn economy_checks_memory_stalls_and_counts_each_live_seat_once() {
+        let settings = default_economy_settings();
+        for (used, stall, level) in [
+            (84, 9.9, "ok"),
+            (85, 0.0, "warn"),
+            (95, 0.0, "critical"),
+            (10, 10.0, "warn"),
+            (10, 40.0, "critical"),
+        ] {
+            let (actual, wait) = economy_admission(&settings, (100, used, Some(stall)), 0);
+            assert_eq!(actual, level);
+            assert_eq!(wait.is_some(), level != "ok");
+        }
+        let (state, tmp) = isolated_state();
+        let mut state = (*state).clone();
+        state.test_host_memory = Some((100, 20, None));
+        let state = Arc::new(state);
+        let (tx, _rx) = mpsc::channel(8);
+        let update = |payload| {
+            handle(
+                state.clone(),
+                "economy.update",
+                payload,
+                "economy".to_string(),
+                tx.clone(),
+            )
+        };
+        assert!(matches!(
+            update(json!({"warnUsedPct":99,"criticalUsedPct":90})).await,
+            RpcOutcome::Unary(Err(_))
+        ));
+        assert!(matches!(
+            update(json!({"seatCap":1})).await,
+            RpcOutcome::Unary(Ok(_))
+        ));
+        let (cancel, _) = tokio::sync::oneshot::channel();
+        state
+            .turn_runtime
+            .register_active_turn(&state, "a", "turn", cancel, None)
+            .await;
+        state
+            .active_turn_cancels
+            .lock()
+            .await
+            .insert("a".into(), tokio::sync::oneshot::channel().0);
+        let status = build_economy_status(&state).await.unwrap();
+        assert_eq!(status["seatsUsed"], 1);
+        assert_eq!(
+            status["admission"],
+            "All 1 agent seats are in use; this step starts when one frees up."
+        );
+        assert_eq!(
+            flow_admission(&state, (100, 20, None))
+                .await
+                .unwrap()
+                .as_deref(),
+            status["admission"].as_str()
+        );
+        state.active_turn_cancels.lock().await.clear();
+        state
+            .turn_runtime
+            .finish_active_turn(&state, "a", "turn")
+            .await;
+        assert!(flow_admission(&state, (100, 20, None))
+            .await
+            .unwrap()
+            .is_none());
+        assert!(matches!(
+            update(json!({"seatCap":0})).await,
+            RpcOutcome::Unary(Ok(_))
+        ));
+        assert!(flow_admission(&state, (100, 20, None))
+            .await
+            .unwrap()
+            .is_some());
+        assert!(matches!(
+            update(json!({"seatCap":null})).await,
+            RpcOutcome::Unary(Ok(_))
+        ));
+        assert!(flow_admission(&state, (100, 20, None))
+            .await
+            .unwrap()
+            .is_none());
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[tokio::test]
+    async fn keybinding_update_preserves_issues_without_probing_providers() {
+        let (state, tmp) = isolated_state();
+        let mut events = state.events.config.subscribe();
+        std::fs::write(
+            &state.config.keybindings_path,
+            r#"[{"key":"a+b","command":"diff.toggle"}]"#,
+        )
+        .unwrap();
+        let snapshot = state.keybindings.snapshot();
+        publish_keybindings_changed(&state, &snapshot);
+        let event = events.try_recv().unwrap();
+        assert_eq!(event["type"], "configUpdated");
+        assert_eq!(event["payload"]["issues"], snapshot.issues_json());
+        assert_eq!(
+            event["payload"]["issues"][0]["kind"],
+            "keybindings.invalid-entry"
+        );
+        assert_eq!(event["payload"]["providers"], json!([]));
+        assert!(state.provider_statuses_cache.read().unwrap().is_none());
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[tokio::test]
+    async fn config_and_settings_streams_receive_the_same_redacted_update() {
+        let (state, tmp) = isolated_state();
+        let mut config = state.events.config.subscribe();
+        let mut settings = state.events.settings.subscribe();
+        let mut initial = load_settings(&state);
+        initial["providers"]["opencode"]["serverPassword"] = json!("test-only");
+        save_settings(&state, &initial).unwrap();
+        let (tx, _rx) = mpsc::channel(1);
+        let result = handle(
+            state.clone(),
+            "server.updateSettings",
+            json!({"keepAwakeMode":"off"}),
+            "settings".into(),
+            tx,
+        )
+        .await;
+        let RpcOutcome::Unary(Ok(view)) = result else {
+            panic!("settings update failed")
+        };
+        assert!(view.pointer("/providers/opencode/serverPassword").is_none());
+        assert_eq!(
+            view["providers"]["opencode"]["serverPasswordConfigured"],
+            true
+        );
+        assert_eq!(settings.try_recv().unwrap(), json!({"settings":view}));
+        assert_eq!(
+            config.try_recv().unwrap(),
+            json!({"type":"settingsUpdated","payload":{"settings":view}})
+        );
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[tokio::test]
+    async fn provider_toggle_reports_failed_save_without_publishing_settings() {
+        let (state, tmp) = isolated_state();
+        let mut config = state.events.config.subscribe();
+        let mut settings = state.events.settings.subscribe();
+        let (tx, _rx) = mpsc::channel(1);
+        let blocked = state.config.settings_path.with_extension("json.tmp");
+        std::fs::create_dir_all(&blocked).unwrap();
+        let result = handle(
+            state.clone(),
+            "server.updateProvider",
+            json!({"provider":"codex","enabled":false}),
+            "toggle".into(),
+            tx,
+        )
+        .await;
+        assert!(matches!(result, RpcOutcome::Unary(Err(_))));
+        assert!(config.try_recv().is_err());
+        assert!(settings.try_recv().is_err());
+        std::fs::remove_dir_all(tmp).unwrap();
     }
 
     #[test]

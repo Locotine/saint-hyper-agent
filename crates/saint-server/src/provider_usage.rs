@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime};
 
 use base64::Engine as _;
 use chrono::{DateTime, TimeZone, Utc};
@@ -45,6 +45,7 @@ struct CachedSnapshot {
     snapshot: Option<Value>,
     fetched_at: Instant,
     ttl: Duration,
+    credentials: Vec<CredentialStamp>,
 }
 
 #[derive(Clone)]
@@ -459,35 +460,96 @@ pub async fn get_provider_usage_snapshot(
     let home_dir = state.config.home_dir.clone();
     let provider_owned = provider.to_string();
     let home_override = home_path;
-    let (lines, latest) = tokio::task::spawn_blocking(move || match provider_owned.as_str() {
-        "claudeAgent" => {
-            let dir = home_override
-                .as_deref()
-                .map(|h| expand_tilde(h, &home_dir))
-                .unwrap_or_else(|| home_dir.join(".claude"));
-            scan_claude_local_usage_lines(&dir)
-        }
-        "codex" => {
-            let dir = home_override
-                .as_deref()
-                .map(|h| expand_tilde(h, &home_dir))
-                .unwrap_or_else(|| home_dir.join(".codex"));
-            scan_codex_local_usage_lines(&dir)
-        }
-        "antigravity" => scan_antigravity_local_usage_lines(&home_dir),
-        _ => unreachable!(),
+    let (lines, latest, limits) = tokio::task::spawn_blocking(move || {
+        let (lines, latest) = match provider_owned.as_str() {
+            "claudeAgent" => {
+                let dir = home_override
+                    .as_deref()
+                    .map(|h| expand_tilde(h, &home_dir))
+                    .unwrap_or_else(|| home_dir.join(".claude"));
+                scan_claude_local_usage_lines(&dir)
+            }
+            "codex" => {
+                let dir = home_override
+                    .as_deref()
+                    .map(|h| expand_tilde(h, &home_dir))
+                    .unwrap_or_else(|| home_dir.join(".codex"));
+                return scan_codex_local_usage_lines(&dir);
+            }
+            "antigravity" => {
+                let dir = home_override
+                    .as_deref()
+                    .map(|h| expand_tilde(h, &home_dir))
+                    .unwrap_or_else(|| home_dir.join(".gemini"));
+                scan_antigravity_local_usage_lines(&dir)
+            }
+            _ => unreachable!(),
+        };
+        (
+            lines,
+            latest
+                .and_then(DateTime::from_timestamp_millis)
+                .map(|dt| dt.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)),
+            Vec::new(),
+        )
     })
     .await
     .ok()?;
-    let snapshot = latest.and_then(|ts| iso_from_unix_seconds(ts as f64)).map(|updated_at| json!({
-        "provider":provider,"source":source,"updatedAt":updated_at,"usageLines":lines,"limits":[]
+    let snapshot = latest.map(|updated_at| json!({
+        "provider":provider,"source":source,"updatedAt":updated_at,"usageLines":lines,"limits":limits
     }));
     *cached = Some(CachedSnapshot {
         snapshot: snapshot.clone(),
         fetched_at: Instant::now(),
         ttl: LOCAL_ARCHIVE_CACHE_TTL,
+        credentials: Vec::new(),
     });
     snapshot
+}
+
+// Detect replacement of file-backed accounts within the live quota TTL.
+// Inspect metadata only; never retain file contents in the cache.
+#[derive(Clone, PartialEq, Eq)]
+struct CredentialStamp {
+    path: PathBuf,
+    modified: Option<SystemTime>,
+    created: Option<SystemTime>,
+    len: u64,
+    #[cfg(unix)]
+    inode: u64,
+}
+
+impl CachedSnapshot {
+    fn can_reuse(
+        &self,
+        credentials: Option<&[CredentialStamp]>,
+        requested_at: Instant,
+        force_refresh: bool,
+    ) -> bool {
+        credentials == Some(self.credentials.as_slice())
+            && (self.fetched_at >= requested_at
+                || (!force_refresh && self.fetched_at.elapsed() < self.ttl))
+    }
+}
+
+async fn credential_stamps(paths: Vec<PathBuf>) -> std::io::Result<Vec<CredentialStamp>> {
+    let mut stamps = Vec::new();
+    for path in paths {
+        let meta = match tokio::fs::metadata(&path).await {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        stamps.push(CredentialStamp {
+            path,
+            modified: meta.modified().ok(),
+            created: meta.created().ok(),
+            len: meta.len(),
+            #[cfg(unix)]
+            inode: std::os::unix::fs::MetadataExt::ino(&meta),
+        });
+    }
+    Ok(stamps)
 }
 
 async fn fetch_target_usage_cached(
@@ -516,10 +578,20 @@ async fn fetch_target_usage_cached(
     let requested_at = Instant::now();
     let slot = snapshot_slot(&state.provider_usage.cache, cache_key).await;
     let mut cached = slot.lock().await;
+    let home = &state.config.home_dir;
+    let paths = match target.provider.as_str() {
+        "codex" => codex_credential_paths(home, target.home_path.as_deref()),
+        "claudeAgent" => claude_credential_paths(home, target.home_path.as_deref()),
+        "antigravity" => {
+            let (mut agy, cli) = gemini_credential_paths(&state);
+            agy.extend(cli);
+            agy
+        }
+        _ => Vec::new(),
+    };
+    let credentials = credential_stamps(paths).await.ok();
     if let Some(entry) = cached.as_ref() {
-        if entry.fetched_at >= requested_at
-            || (!force_refresh && entry.fetched_at.elapsed() < entry.ttl)
-        {
+        if entry.can_reuse(credentials.as_deref(), requested_at, force_refresh) {
             return entry.snapshot.clone();
         }
     }
@@ -558,7 +630,8 @@ async fn fetch_target_usage_cached(
         CACHE_TTL_OK
     };
 
-    *cached = Some(CachedSnapshot {
+    *cached = credentials.map(|credentials| CachedSnapshot {
+        credentials,
         snapshot: Some(snapshot.clone()),
         fetched_at: Instant::now(),
         ttl,
@@ -683,8 +756,7 @@ async fn read_macos_keychain_json(service: &str) -> Option<Value> {
     }
 }
 
-async fn resolve_claude_creds(home_dir: &Path, custom_home: Option<&str>) -> Vec<ClaudeCreds> {
-    let mut candidates = Vec::new();
+fn claude_credential_paths(home_dir: &Path, custom_home: Option<&str>) -> Vec<PathBuf> {
     let mut paths = Vec::new();
 
     if let Some(h) = custom_home.map(str::trim).filter(|s| !s.is_empty()) {
@@ -705,6 +777,12 @@ async fn resolve_claude_creds(home_dir: &Path, custom_home: Option<&str>) -> Vec
     }
     paths.push(home_dir.join(".claude/.credentials.json"));
 
+    paths
+}
+
+async fn resolve_claude_creds(home_dir: &Path, custom_home: Option<&str>) -> Vec<ClaudeCreds> {
+    let mut candidates = Vec::new();
+    let paths = claude_credential_paths(home_dir, custom_home);
     let mut seen_paths = std::collections::HashSet::new();
     for path in paths {
         if !seen_paths.insert(path.clone()) {
@@ -1417,7 +1495,7 @@ fn read_windows_generic_credential(target: &str) -> Option<String> {
     result
 }
 
-async fn resolve_gemini_creds(state: &AppState) -> Option<GeminiOAuthCreds> {
+fn gemini_credential_paths(state: &AppState) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let default_gemini_home = state.config.home_dir.join(".gemini");
     let gemini_home = std::env::var("GEMINI_CONFIG_DIR")
         .ok()
@@ -1433,6 +1511,21 @@ async fn resolve_gemini_creds(state: &AppState) -> Option<GeminiOAuthCreds> {
         agy_files.push(default_gemini_home.join("antigravity-cli/antigravity-oauth-token"));
         agy_files.push(default_gemini_home.join("antigravity-cli/oauth_creds.json"));
     }
+    let mut gemini_cli_paths = vec![gemini_home.join("oauth_creds.json")];
+    if gemini_home != default_gemini_home {
+        gemini_cli_paths.push(default_gemini_home.join("oauth_creds.json"));
+    }
+    gemini_cli_paths.push(
+        state
+            .config
+            .home_dir
+            .join(".config/gemini/oauth_creds.json"),
+    );
+    (agy_files, gemini_cli_paths)
+}
+
+async fn resolve_gemini_creds(state: &AppState) -> Option<GeminiOAuthCreds> {
+    let (agy_files, gemini_cli_paths) = gemini_credential_paths(state);
     for p in &agy_files {
         if let Ok(raw) = tokio::fs::read_to_string(p).await {
             if let Ok(val) = serde_json::from_str::<Value>(&raw) {
@@ -1456,16 +1549,6 @@ async fn resolve_gemini_creds(state: &AppState) -> Option<GeminiOAuthCreds> {
         }
     }
 
-    let mut gemini_cli_paths = vec![gemini_home.join("oauth_creds.json")];
-    if gemini_home != default_gemini_home {
-        gemini_cli_paths.push(default_gemini_home.join("oauth_creds.json"));
-    }
-    gemini_cli_paths.push(
-        state
-            .config
-            .home_dir
-            .join(".config/gemini/oauth_creds.json"),
-    );
     for gemini_cli_path in gemini_cli_paths {
         if let Ok(raw) = tokio::fs::read_to_string(&gemini_cli_path).await {
             if let Ok(val) = serde_json::from_str::<Value>(&raw) {
@@ -1778,7 +1861,11 @@ fn parse_agy_legacy_quota(quota: &Value) -> Vec<Value> {
 
 async fn fetch_antigravity_usage(state: &AppState, target: &UsageTarget) -> Value {
     let source = "antigravity-cloudcode";
-    let home_for_scan = state.config.home_dir.clone();
+    let home_for_scan = target
+        .home_path
+        .as_deref()
+        .map(|h| expand_tilde(h, &state.config.home_dir))
+        .unwrap_or_else(|| state.config.home_dir.join(".gemini"));
     let local_lines =
         tokio::task::spawn_blocking(move || scan_antigravity_local_usage_lines(&home_for_scan).0)
             .await
@@ -2169,7 +2256,7 @@ fn decode_jwt_exp_ms(token: &str) -> Option<i64> {
         .map(|s| (s * 1000.0) as i64)
 }
 
-async fn resolve_codex_auth(home_dir: &Path, custom_home: Option<&str>) -> Option<CodexAuth> {
+fn codex_credential_paths(home_dir: &Path, custom_home: Option<&str>) -> Vec<PathBuf> {
     let mut paths = Vec::new();
     if let Some(h) = custom_home.map(str::trim).filter(|s| !s.is_empty()) {
         paths.push(expand_tilde(h, home_dir).join("auth.json"));
@@ -2187,6 +2274,11 @@ async fn resolve_codex_auth(home_dir: &Path, custom_home: Option<&str>) -> Optio
     paths.push(home_dir.join(".config/codex/auth.json"));
     paths.push(home_dir.join(".codex/auth.json"));
 
+    paths
+}
+
+async fn resolve_codex_auth(home_dir: &Path, custom_home: Option<&str>) -> Option<CodexAuth> {
+    let paths = codex_credential_paths(home_dir, custom_home);
     let mut api_key_seen = false;
     for p in paths {
         if let Ok(raw) = tokio::fs::read_to_string(&p).await {
@@ -3559,284 +3651,370 @@ async fn fetch_pi_usage(state: &AppState, target: &UsageTarget) -> Value {
     }
 }
 
-fn scan_antigravity_local_usage_lines(home_dir: &Path) -> (Vec<Value>, Option<u64>) {
-    let candidates = [
-        home_dir.join(".gemini/antigravity-cli/brain"),
-        home_dir.join(".gemini/antigravity/brain"),
-    ];
-    let now_secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let cutoff_30d = now_secs.saturating_sub(30 * 86_400);
-    let cutoff_7d = now_secs.saturating_sub(7 * 86_400);
-    let cutoff_24h = now_secs.saturating_sub(86_400);
+fn scan_antigravity_local_usage_lines(gemini_home: &Path) -> (Vec<Value>, Option<i64>) {
+    scan_transcripts(
+        &[
+            gemini_home.join("antigravity-cli/brain"),
+            gemini_home.join("antigravity/brain"),
+        ],
+        true,
+    )
+}
 
+fn scan_claude_local_usage_lines(claude_home: &Path) -> (Vec<Value>, Option<i64>) {
+    scan_transcripts(&[claude_home.join("projects")], false)
+}
+
+fn claude_tokens(usage: &Value) -> u64 {
+    usage["total_tokens"].as_u64().unwrap_or_else(|| {
+        [
+            "input_tokens",
+            "output_tokens",
+            "cache_creation_input_tokens",
+            "cache_read_input_tokens",
+        ]
+        .iter()
+        .filter_map(|key| usage[*key].as_u64())
+        .fold(0, u64::saturating_add)
+    })
+}
+
+fn antigravity_tokens(record: &Value) -> u64 {
+    let field = |names: &[&str]| {
+        [
+            record,
+            &record["usage"],
+            &record["usageMetadata"],
+            &record["metadata"]["usage"],
+        ]
+        .into_iter()
+        .find_map(|value| names.iter().find_map(|key| value[*key].as_u64()))
+        .unwrap_or(0)
+    };
+    let components = [
+        field(&["input_tokens", "inputTokens", "promptTokenCount"]),
+        field(&["output_tokens", "outputTokens", "candidatesTokenCount"]),
+        field(&["cache_read_tokens", "cachedReadTokens"]),
+        field(&["cache_write_tokens", "cachedWriteTokens"]),
+        field(&["thinking_tokens", "thoughtTokens", "thoughtsTokenCount"]),
+    ]
+    .into_iter()
+    .fold(0, u64::saturating_add);
+    if components > 0 {
+        components
+    } else {
+        field(&["total_tokens", "totalTokens", "totalTokenCount"])
+    }
+}
+
+fn scan_transcripts(roots: &[PathBuf], antigravity: bool) -> (Vec<Value>, Option<i64>) {
+    use std::io::{BufRead, Read};
+    const MAX_LINE: usize = 1024 * 1024;
+    let now = now_ms();
     let mut latest = None;
-    let mut total_24h: u64 = 0;
-    let mut total_7d: u64 = 0;
-    let mut total_30d: u64 = 0;
-
-    for brain_dir in candidates {
-        if !brain_dir.is_dir() {
-            continue;
-        }
-        for entry in walkdir::WalkDir::new(&brain_dir)
+    let mut totals = [0u64; 3];
+    for root in roots {
+        for entry in walkdir::WalkDir::new(root)
             .max_depth(4)
             .into_iter()
             .flatten()
         {
             let path = entry.path();
-            if path.file_name().and_then(|n| n.to_str()) != Some("transcript.jsonl") {
+            if !entry.file_type().is_file()
+                || !path.extension().is_some_and(|ext| ext == "jsonl")
+                || (antigravity && entry.file_name() != "transcript.jsonl")
+            {
                 continue;
             }
-            let mtime = entry
+            if entry
                 .metadata()
                 .ok()
                 .and_then(|m| m.modified().ok())
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            if mtime < cutoff_30d {
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|age| age > Duration::from_secs(30 * 86400))
+            {
                 continue;
             }
-            let Ok(raw) = std::fs::read_to_string(path) else {
+            let Ok(file) = std::fs::File::open(path) else {
                 continue;
             };
-            for line in raw.lines() {
-                if !line.contains("token") && !line.contains("usage") {
+            let mut reader = std::io::BufReader::new(file);
+            let mut buf = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            // Bound each read even for a corrupt transcript without newlines.
+            let mut skipping = false;
+            loop {
+                buf.clear();
+                let Ok(len) = reader
+                    .by_ref()
+                    .take((MAX_LINE + 1) as u64)
+                    .read_until(b'\n', &mut buf)
+                else {
+                    break;
+                };
+                if len == 0 {
+                    break;
+                }
+                let terminated = buf.last() == Some(&b'\n');
+                if skipping || (!terminated && len > MAX_LINE) {
+                    skipping = !terminated;
                     continue;
                 }
-                let Ok(val) = serde_json::from_str::<Value>(line) else {
+                let Ok(record) = serde_json::from_slice::<Value>(&buf) else {
                     continue;
                 };
-                let usage = val
-                    .pointer("/usageMetadata")
-                    .or_else(|| val.pointer("/usage"))
-                    .or_else(|| val.pointer("/metadata/usage"))
-                    .and_then(Value::as_object);
-                let Some(u) = usage else {
+                let ts = if antigravity {
+                    record["created_at"].as_str()
+                } else {
+                    None
+                }
+                .or_else(|| record["timestamp"].as_str());
+                let Some(ts) = ts
+                    .and_then(|v| DateTime::parse_from_rfc3339(v).ok())
+                    .map(|v| v.timestamp_millis())
+                else {
                     continue;
                 };
-                let tokens = u
-                    .get("totalTokenCount")
-                    .or_else(|| u.get("total_tokens"))
-                    .and_then(Value::as_u64)
-                    .unwrap_or_else(|| {
-                        u.get("promptTokenCount")
-                            .or_else(|| u.get("input_tokens"))
-                            .and_then(Value::as_u64)
-                            .unwrap_or(0)
-                            + u.get("candidatesTokenCount")
-                                .or_else(|| u.get("output_tokens"))
-                                .and_then(Value::as_u64)
-                                .unwrap_or(0)
-                    });
-                if tokens == 0 {
+                if ts < now - 30 * 86_400_000 {
                     continue;
                 }
-                let ts = val
-                    .get("timestamp")
-                    .and_then(Value::as_str)
-                    .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-                    .map(|dt| dt.timestamp().max(0) as u64)
-                    .unwrap_or(mtime);
-                if ts >= cutoff_30d {
+                let mut add = |tokens: u64, kind: u8, session: &str, id: Option<&str>| {
+                    if tokens == 0 {
+                        return;
+                    }
+                    if let Some(id) = id.filter(|s| !s.is_empty()) {
+                        if !seen.insert((kind, session.to_owned(), id.to_owned())) {
+                            return;
+                        }
+                    }
                     latest = latest.max(Some(ts));
-                    total_30d = total_30d.saturating_add(tokens);
-                }
-                if ts >= cutoff_7d {
-                    total_7d = total_7d.saturating_add(tokens);
-                }
-                if ts >= cutoff_24h {
-                    total_24h = total_24h.saturating_add(tokens);
+                    for (total, days) in totals.iter_mut().zip([1, 7, 30]) {
+                        if ts >= now - days * 86_400_000 {
+                            *total = total.saturating_add(tokens);
+                        }
+                    }
+                };
+                if antigravity {
+                    let session = record["conversation_id"]
+                        .as_str()
+                        .or_else(|| record["conversationId"].as_str())
+                        .unwrap_or_default();
+                    let step = record["step_index"].as_u64().map(|n| n.to_string());
+                    add(antigravity_tokens(&record), 0, session, step.as_deref());
+                } else {
+                    let session = record["sessionId"].as_str().unwrap_or_default();
+                    let message = &record["message"];
+                    if record["type"] == "assistant" || record.get("type").is_none() {
+                        let id = record["requestId"]
+                            .as_str()
+                            .or_else(|| message["id"].as_str())
+                            .or_else(|| record["uuid"].as_str());
+                        add(
+                            claude_tokens(message.get("usage").unwrap_or(&record["usage"])),
+                            0,
+                            session,
+                            id,
+                        );
+                    }
+                    let tool = &record["toolUseResult"];
+                    let id = record["uuid"]
+                        .as_str()
+                        .or_else(|| tool["agentId"].as_str())
+                        .or_else(|| record["requestId"].as_str());
+                    add(claude_tokens(&tool["usage"]), 1, session, id);
                 }
             }
         }
     }
-
-    (build_token_lines(total_24h, total_7d, total_30d), latest)
+    (build_token_lines(totals[0], totals[1], totals[2]), latest)
 }
 
-// ---------------------------------------------------------------------------
-// Local archive token-total scanners (24h / 7d / 30d usage lines)
-// ---------------------------------------------------------------------------
+struct CodexSessionSummary {
+    timestamp_ms: i64,
+    tokens: u64,
+    limits: Vec<Value>,
+}
 
-fn scan_claude_local_usage_lines(claude_home: &Path) -> (Vec<Value>, Option<u64>) {
-    let projects_dir = claude_home.join("projects");
-    if !projects_dir.is_dir() {
-        return (Vec::new(), None);
+fn codex_session_summary(line: &[u8]) -> Option<(CodexSessionSummary, bool)> {
+    let record: Value = serde_json::from_slice(line).ok()?;
+    let payload = &record["payload"];
+    if record["type"] != "event_msg" || payload["type"] != "token_count" {
+        return None;
     }
-    let now_secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let cutoff_30d = now_secs.saturating_sub(30 * 86_400);
-    let cutoff_7d = now_secs.saturating_sub(7 * 86_400);
-    let cutoff_24h = now_secs.saturating_sub(86_400);
-
-    let mut latest = None;
-    let mut total_24h: u64 = 0;
-    let mut total_7d: u64 = 0;
-    let mut total_30d: u64 = 0;
-
-    for entry in walkdir::WalkDir::new(&projects_dir)
-        .max_depth(4)
+    let timestamp_ms = DateTime::parse_from_rfc3339(
+        record["timestamp"]
+            .as_str()
+            .or_else(|| payload["timestamp"].as_str())?,
+    )
+    .ok()?
+    .timestamp_millis();
+    let info = &payload["info"];
+    let totals = |v: &Value| {
+        v["total_tokens"]
+            .as_u64()
+            .or_else(|| v["totalTokens"].as_u64())
+    };
+    let tokens = [info, payload]
         .into_iter()
-        .flatten()
-    {
-        let path = entry.path();
-        if !entry.file_type().is_file()
-            || path.extension().and_then(|e| e.to_str()) != Some("jsonl")
+        .find_map(|v| {
+            ["total_token_usage", "totalTokenUsage", "total"]
+                .into_iter()
+                .find_map(|key| totals(&v[key]))
+        })
+        .or_else(|| totals(info))
+        .or_else(|| totals(payload));
+    let cumulative = tokens.is_some();
+    let tokens = tokens.unwrap_or_else(|| {
+        let last = &info["last_token_usage"];
+        totals(last).unwrap_or_else(|| {
+            last["input_tokens"]
+                .as_u64()
+                .unwrap_or_default()
+                .saturating_add(last["output_tokens"].as_u64().unwrap_or_default())
+        })
+    });
+    let rates = payload.get("rate_limits").unwrap_or(&payload["rateLimits"]);
+    let mut limits = Vec::new();
+    for (key, label) in [("primary", "5h"), ("secondary", "Weekly")] {
+        let source = &rates[key];
+        let mut limit = json!({"window":label});
+        if let Some(percent) = clamp_percent(
+            source["used_percent"]
+                .as_f64()
+                .or_else(|| source["usedPercent"].as_f64())
+                .filter(|v| *v >= 0.0),
+        ) {
+            limit["usedPercent"] = json!(percent);
+        }
+        if let Some(minutes) = source["window_minutes"]
+            .as_u64()
+            .or_else(|| source["windowMinutes"].as_u64())
         {
-            continue;
+            limit["windowDurationMins"] = json!(minutes);
         }
-        let mtime = entry
-            .metadata()
-            .ok()
-            .and_then(|m| m.modified().ok())
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        if mtime < cutoff_30d {
-            continue;
+        if let Some(reset) = ["resets_at", "resetsAt", "next_reset_at", "nextResetAt"]
+            .into_iter()
+            .find_map(|k| iso_from_str(source.get(k)))
+        {
+            limit["resetsAt"] = json!(reset);
         }
-        let Ok(raw) = std::fs::read_to_string(path) else {
-            continue;
-        };
-        for line in raw.lines() {
-            if !line.contains("\"usage\"") {
-                continue;
-            }
-            let Ok(val) = serde_json::from_str::<Value>(line) else {
-                continue;
-            };
-            let usage = val
-                .pointer("/message/usage")
-                .or_else(|| val.get("usage"))
-                .and_then(Value::as_object);
-            let Some(u) = usage else {
-                continue;
-            };
-            let tokens = u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0)
-                + u.get("output_tokens").and_then(Value::as_u64).unwrap_or(0)
-                + u.get("cache_creation_input_tokens")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0)
-                + u.get("cache_read_input_tokens")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
-            if tokens == 0 {
-                continue;
-            }
-            let ts = val
-                .get("timestamp")
-                .and_then(Value::as_str)
-                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-                .map(|dt| dt.timestamp().max(0) as u64)
-                .unwrap_or(mtime);
-            if ts >= cutoff_30d {
-                latest = latest.max(Some(ts));
-                total_30d = total_30d.saturating_add(tokens);
-            }
-            if ts >= cutoff_7d {
-                total_7d = total_7d.saturating_add(tokens);
-            }
-            if ts >= cutoff_24h {
-                total_24h = total_24h.saturating_add(tokens);
-            }
+        if limit.as_object()?.len() > 1 {
+            limits.push(limit);
         }
     }
-
-    (build_token_lines(total_24h, total_7d, total_30d), latest)
+    Some((
+        CodexSessionSummary {
+            timestamp_ms,
+            tokens,
+            limits,
+        },
+        cumulative,
+    ))
 }
 
-fn scan_codex_local_usage_lines(codex_home: &Path) -> (Vec<Value>, Option<u64>) {
-    let sessions_dir = codex_home.join("sessions");
-    if !sessions_dir.is_dir() {
-        return (Vec::new(), None);
+// Read backwards: a session's final token_count already includes earlier turns.
+// Skip large transcript records without holding the whole file in memory.
+fn read_codex_session_summary(path: &Path) -> Option<CodexSessionSummary> {
+    use std::io::{Read, Seek, SeekFrom};
+    const MAX_LINE: usize = 1024 * 1024;
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut offset = file.metadata().ok()?.len();
+    let mut chunk = vec![0; 64 * 1024];
+    let mut line = Vec::new();
+    let mut oversized = false;
+    // Some older logs only have per-turn deltas. Stop at the first cumulative
+    // total and add only newer deltas, retaining the latest limits and timestamp.
+    let mut latest: Option<CodexSessionSummary> = None;
+    let mut consume = |line: &mut [u8]| {
+        line.reverse();
+        let Some((entry, cumulative)) = codex_session_summary(line) else {
+            return false;
+        };
+        if let Some(summary) = &mut latest {
+            summary.tokens = summary.tokens.saturating_add(entry.tokens);
+        } else {
+            latest = Some(entry);
+        }
+        cumulative
+    };
+    while offset > 0 {
+        let len = offset.min(chunk.len() as u64) as usize;
+        offset -= len as u64;
+        file.seek(SeekFrom::Start(offset)).ok()?;
+        file.read_exact(&mut chunk[..len]).ok()?;
+        for &byte in chunk[..len].iter().rev() {
+            if byte == b'\n' {
+                if !oversized && !line.is_empty() && consume(&mut line) {
+                    return latest;
+                }
+                line.clear();
+                oversized = false;
+            } else if line.len() < MAX_LINE {
+                line.push(byte);
+            } else {
+                oversized = true;
+            }
+        }
     }
-    let now_secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let cutoff_30d = now_secs.saturating_sub(30 * 86_400);
-    let cutoff_7d = now_secs.saturating_sub(7 * 86_400);
-    let cutoff_24h = now_secs.saturating_sub(86_400);
+    if !oversized && !line.is_empty() {
+        consume(&mut line);
+    }
+    latest
+}
 
-    let mut latest = None;
-    let mut total_24h: u64 = 0;
-    let mut total_7d: u64 = 0;
-    let mut total_30d: u64 = 0;
-
-    for entry in walkdir::WalkDir::new(&sessions_dir)
+fn scan_codex_local_usage_lines(codex_home: &Path) -> (Vec<Value>, Option<String>, Vec<Value>) {
+    let mut files = Vec::new();
+    let cutoff = SystemTime::now() - Duration::from_secs(30 * 86_400);
+    for entry in walkdir::WalkDir::new(codex_home.join("sessions"))
         .max_depth(5)
         .into_iter()
         .flatten()
     {
-        let path = entry.path();
-        if !entry.file_type().is_file()
-            || path.extension().and_then(|e| e.to_str()) != Some("jsonl")
+        if entry.file_type().is_file() && entry.path().extension().is_some_and(|ext| ext == "jsonl")
         {
-            continue;
-        }
-        let mtime = entry
-            .metadata()
-            .ok()
-            .and_then(|m| m.modified().ok())
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        if mtime < cutoff_30d {
-            continue;
-        }
-        let Ok(raw) = std::fs::read_to_string(path) else {
-            continue;
-        };
-        for line in raw.lines() {
-            if !line.contains("token_count") && !line.contains("total_token_usage") {
-                continue;
-            }
-            let Ok(val) = serde_json::from_str::<Value>(line) else {
-                continue;
-            };
-            let usage = val
-                .pointer("/payload/info/last_token_usage")
-                .or_else(|| val.pointer("/info/last_token_usage"))
-                .and_then(Value::as_object);
-            let Some(u) = usage else {
-                continue;
-            };
-            let tokens = u
-                .get("total_tokens")
-                .and_then(Value::as_u64)
-                .unwrap_or_else(|| {
-                    u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0)
-                        + u.get("output_tokens").and_then(Value::as_u64).unwrap_or(0)
-                });
-            if tokens == 0 {
-                continue;
-            }
-            let ts = val
-                .get("timestamp")
-                .and_then(Value::as_str)
-                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-                .map(|dt| dt.timestamp().max(0) as u64)
-                .unwrap_or(mtime);
-            if ts >= cutoff_30d {
-                latest = latest.max(Some(ts));
-                total_30d = total_30d.saturating_add(tokens);
-            }
-            if ts >= cutoff_7d {
-                total_7d = total_7d.saturating_add(tokens);
-            }
-            if ts >= cutoff_24h {
-                total_24h = total_24h.saturating_add(tokens);
+            if let Some(modified) = entry
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .filter(|t| *t >= cutoff)
+            {
+                files.push((modified, entry.into_path()));
             }
         }
     }
-
-    (build_token_lines(total_24h, total_7d, total_30d), latest)
+    files.sort_unstable_by(|a, b| b.cmp(a));
+    let now = now_ms();
+    let mut totals = [0u64; 3];
+    let mut latest: Option<CodexSessionSummary> = None;
+    for (_, path) in files.into_iter().take(2000) {
+        let Some(summary) = read_codex_session_summary(&path) else {
+            continue;
+        };
+        if summary.timestamp_ms < now - 30 * 86_400_000 {
+            continue;
+        }
+        for (total, days) in totals.iter_mut().zip([1, 7, 30]) {
+            if summary.timestamp_ms >= now - days * 86_400_000 {
+                *total = total.saturating_add(summary.tokens);
+            }
+        }
+        if latest
+            .as_ref()
+            .map_or(true, |prev| summary.timestamp_ms > prev.timestamp_ms)
+        {
+            latest = Some(summary);
+        }
+    }
+    let Some(latest) = latest else {
+        return (vec![], None, vec![]);
+    };
+    let stamp = DateTime::from_timestamp_millis(latest.timestamp_ms)
+        .map(|dt| dt.to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
+    (
+        build_token_lines(totals[0], totals[1], totals[2]),
+        stamp,
+        latest.limits,
+    )
 }
 
 fn build_token_lines(t24: u64, t7: u64, t30: u64) -> Vec<Value> {
@@ -3870,6 +4048,157 @@ mod tests {
         let fresh = snapshot_slot(&runtime.cache, "codex:first".into()).await;
         assert!(!Arc::ptr_eq(&old, &fresh));
         assert!(fresh.try_lock().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn transcript_usage_deduplicates_requests_and_steps_per_session() {
+        let (state, tmp) = crate::rpc::server_and_provider::tests::isolated_state();
+        let now = Utc::now() - chrono::Duration::minutes(1);
+        let stamp = |days| {
+            (now - chrono::Duration::days(days))
+                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+        };
+        let dir = tmp.join(".claude/projects/sample");
+        std::fs::create_dir_all(&dir).unwrap();
+        let assistant = json!({"type":"assistant","timestamp":stamp(0),"sessionId":"one","requestId":"req","message":{"usage":{"input_tokens":1,"output_tokens":2,"cache_creation_input_tokens":3,"cache_read_input_tokens":4}}});
+        let tool = json!({"type":"user","timestamp":stamp(3),"sessionId":"one","uuid":"req","toolUseResult":{"usage":{"total_tokens":20,"input_tokens":1}}});
+        let mut second = assistant.clone();
+        second["sessionId"] = json!("two");
+        second["timestamp"] = json!(stamp(15));
+        std::fs::write(
+            dir.join("sample.jsonl"),
+            format!(
+                "{assistant}\n{assistant}\n{tool}\n{tool}\n{{bad\n{}\n{second}",
+                "x".repeat(1024 * 1024 + 2)
+            ),
+        )
+        .unwrap();
+        let claude = get_provider_usage_snapshot(state.clone(), "claudeAgent", None)
+            .await
+            .unwrap();
+        assert_eq!(claude["usageLines"], json!(build_token_lines(10, 30, 40)));
+        assert_eq!(claude["updatedAt"], stamp(0));
+        let home = tmp.join("other");
+        let logs = home.join("antigravity-cli/brain/sample/.system_generated/logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        let step = json!({"created_at":stamp(0),"step_index":0,"conversation_id":"one","input_tokens":1,"usage":{"outputTokens":2,"cachedReadTokens":3,"cache_write_tokens":4,"thoughtTokens":5,"totalTokens":999}});
+        let other =
+            json!({"created_at":stamp(2),"step_index":0,"conversationId":"two","totalTokens":30});
+        let old = json!({"timestamp":stamp(31),"total_tokens":80});
+        std::fs::write(
+            logs.join("transcript.jsonl"),
+            format!("{step}\n{step}\n{other}\n{old}"),
+        )
+        .unwrap();
+        assert!(
+            get_provider_usage_snapshot(state.clone(), "antigravity", None)
+                .await
+                .is_none()
+        );
+        let agy =
+            get_provider_usage_snapshot(state, "antigravity", Some(home.to_str().unwrap().into()))
+                .await
+                .unwrap();
+        assert_eq!(agy["usageLines"], json!(build_token_lines(15, 45, 45)));
+        assert_eq!(agy["updatedAt"], stamp(0));
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[tokio::test]
+    async fn live_cache_detects_file_account_changes_before_expiry() {
+        let (_state, tmp) = crate::rpc::server_and_provider::tests::isolated_state();
+        let path = tmp.join("auth.json");
+        let stamps = || credential_stamps(vec![path.clone()]);
+        std::fs::write(&path, "{}").unwrap();
+        let cached = CachedSnapshot {
+            snapshot: None,
+            fetched_at: Instant::now(),
+            ttl: CACHE_TTL_OK,
+            credentials: stamps().await.unwrap(),
+        };
+        let now = Instant::now();
+        assert!(cached.can_reuse(stamps().await.ok().as_deref(), now, false));
+        assert!(!cached.can_reuse(None, now, false));
+        std::fs::write(&path, "{ \"account\": 2 }").unwrap();
+        assert!(!cached.can_reuse(stamps().await.ok().as_deref(), now, false));
+        std::fs::remove_file(&path).unwrap();
+        assert!(!cached.can_reuse(stamps().await.ok().as_deref(), now, false));
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[tokio::test]
+    async fn codex_archive_uses_final_totals_latest_limits_and_separate_home_ttls() {
+        let (state, tmp) = crate::rpc::server_and_provider::tests::isolated_state();
+        let home = tmp.join(".codex");
+        let sessions = home.join("sessions/2026/01/01");
+        std::fs::create_dir_all(&sessions).unwrap();
+        let now = Utc::now() - chrono::Duration::minutes(1);
+        let stamp = |days| {
+            (now - chrono::Duration::days(days))
+                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+        };
+        let entry = |days, tokens: u64| {
+            json!({
+                "type":"event_msg","timestamp":stamp(days),"payload":{"type":"token_count",
+                "info":{"total_token_usage":{"total_tokens":tokens},"last_token_usage":{"total_tokens":3}},
+                "rate_limits":{"primary":{"used_percent":25.5,"window_minutes":300,"resets_at":stamp(-1)},
+                "secondary":{"usedPercent":40,"windowMinutes":10080}}}
+            })
+        };
+        let first = sessions.join("one.jsonl");
+        std::fs::write(
+            &first,
+            format!(
+                "{}\n{}\n{}\n{{bad\n{}\n",
+                entry(0, 7),
+                entry(0, 20),
+                "x".repeat(1024 * 1024 + 1),
+                json!({"type":"event_msg","payload":{"type":"token_count"}})
+            ),
+        )
+        .unwrap();
+        std::fs::write(sessions.join("two.jsonl"),json!({"type":"event_msg","payload":{
+            "type":"token_count","timestamp":stamp(2),"info":{"totalTokenUsage":{"totalTokens":30}}
+        }}).to_string()).unwrap();
+        std::fs::write(sessions.join("three.jsonl"), entry(14, 11).to_string()).unwrap();
+        std::fs::write(sessions.join("old.jsonl"), entry(40, 100).to_string()).unwrap();
+        let snapshot = || get_provider_usage_snapshot(state.clone(), "codex", None);
+        let cached = snapshot().await.unwrap();
+        assert_eq!(cached["updatedAt"], stamp(0));
+        assert_eq!(
+            cached["limits"],
+            json!([
+                {"window":"5h","usedPercent":25.5,"windowDurationMins":300,"resetsAt":stamp(-1)},
+                {"window":"Weekly","usedPercent":40.0,"windowDurationMins":10080}
+            ])
+        );
+        assert_eq!(cached["usageLines"], json!(build_token_lines(20, 50, 61)));
+        std::fs::write(&first, entry(0, 42).to_string()).unwrap();
+        let other = tmp.join("other");
+        std::fs::create_dir_all(other.join("sessions")).unwrap();
+        let mut delta = entry(0, 9);
+        delta["payload"]["info"]["total_token_usage"] = Value::Null;
+        std::fs::write(
+            other.join("sessions/other.jsonl"),
+            format!("{delta}\n{delta}\n{delta}"),
+        )
+        .unwrap();
+        let alternate = get_provider_usage_snapshot(
+            state.clone(),
+            "codex",
+            Some(other.to_str().unwrap().into()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(alternate["usageLines"][0]["value"], "9 tokens");
+        assert_eq!(snapshot().await.unwrap(), cached);
+        let slot = snapshot_slot(&state.provider_usage.local_archive_cache, "codex:".into()).await;
+        slot.lock().await.as_mut().unwrap().fetched_at -= LOCAL_ARCHIVE_CACHE_TTL;
+        assert_eq!(
+            snapshot().await.unwrap()["usageLines"],
+            json!(build_token_lines(42, 72, 83))
+        );
+        std::fs::remove_dir_all(tmp).unwrap();
     }
 
     #[tokio::test]

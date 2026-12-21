@@ -754,25 +754,20 @@ impl GitLabAuthRuntime {
         existing_path: Option<&str>,
     ) -> HashMap<String, String> {
         let meta = self.inner.shim_meta.lock().ok().and_then(|g| g.clone());
-        let Some(meta) = meta else {
-            return HashMap::new();
-        };
-        let bin_str = meta.bin_dir.to_string_lossy().to_string();
         let cur_path = existing_path
             .map(str::to_string)
             .or_else(|| std::env::var("PATH").ok())
             .unwrap_or_default();
-        let sep = if cfg!(windows) { ';' } else { ':' };
-        let already_present = cur_path
-            .split(sep)
-            .any(|p| p == bin_str || p.trim_end_matches('/') == bin_str.trim_end_matches('/'));
-        let next_path = if already_present {
-            cur_path
-        } else if cur_path.is_empty() {
-            bin_str.clone()
-        } else {
-            format!("{bin_str}{sep}{cur_path}")
+        let Some(meta) = meta else {
+            let clean = shim_path(None, &cur_path);
+            return if clean == cur_path {
+                HashMap::new()
+            } else {
+                HashMap::from([("PATH".to_string(), clean)])
+            };
         };
+        let bin_str = meta.bin_dir.to_string_lossy().into_owned();
+        let next_path = shim_path(Some(&bin_str), &cur_path);
         let mut out = HashMap::new();
         out.insert("PATH".to_string(), next_path);
         out.insert(SAINT_GITLAB_SHIM_URL_ENV.to_string(), meta.url);
@@ -1244,6 +1239,22 @@ fi
 exit "$_rc"
 "#;
 
+fn is_saint_shim_dir(dir: &Path) -> bool {
+    dir.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with("saint-gitlab-git-shim-"))
+}
+
+fn shim_path(bin: Option<&str>, inherited: &str) -> String {
+    let sep = if cfg!(windows) { ";" } else { ":" };
+    let entries = inherited.split(sep).filter(|entry| {
+        !inherited.is_empty()
+            && !is_saint_shim_dir(Path::new(entry))
+            && !bin.is_some_and(|active| Path::new(entry) == Path::new(active))
+    });
+    bin.into_iter().chain(entries).collect::<Vec<_>>().join(sep)
+}
+
 fn build_posix_shim_wrapper(bin_dir: &Path, command_name: &str) -> String {
     let dir_q = shell_quote(&bin_dir.to_string_lossy());
     let cmd_q = shell_quote(command_name);
@@ -1251,6 +1262,18 @@ fn build_posix_shim_wrapper(bin_dir: &Path, command_name: &str) -> String {
         r#"#!/bin/sh
 _shim_dir={dir_q}
 _cmd={cmd_q}
+# exec preserves the PID. A real git hook runs in a new process.
+if [ "$SAINT_GITLAB_SHIM_EXEC_PID" = "$$" ]; then
+  echo "$_cmd: recursive Saint shim" >&2
+  exit 126
+fi
+export SAINT_GITLAB_SHIM_EXEC_PID=$$
+# External wrappers can spawn a child instead of exec. Allow nested git hooks
+# but bound the chain even when every invocation gets a fresh PID.
+case "${{SAINT_GITLAB_SHIM_DEPTH:-0}}" in
+  [0-7]) export SAINT_GITLAB_SHIM_DEPTH=$((${{SAINT_GITLAB_SHIM_DEPTH:-0}} + 1)) ;;
+  *) echo "$_cmd: Saint shim recursion limit reached" >&2; exit 126 ;;
+esac
 if [ -n "$SAINT_GITLAB_SHIM_URL" ] && [ -n "$SAINT_GITLAB_SHIM_TOKEN" ]; then
   _shell_url="${{SAINT_GITLAB_SHIM_URL%/env}}/shell-env"
   _exports=''
@@ -1269,13 +1292,18 @@ if [ -n "$SAINT_GITLAB_SHIM_URL" ] && [ -n "$SAINT_GITLAB_SHIM_TOKEN" ]; then
 fi
 _old_ifs="$IFS"
 IFS=':'
+set -f
 _real=''
 for _d in $PATH; do
   [ -z "$_d" ] && continue
-  case "$_d" in
-    "$_shim_dir"|"$_shim_dir"/) continue ;;
+  case "/$_d/" in
+    */saint-gitlab-git-shim-*/*) continue ;;
   esac
   if [ -x "$_d/$_cmd" ] && [ ! -d "$_d/$_cmd" ]; then
+    # Skip directory aliases, legacy Node runners and links back to this wrapper.
+    [ "$_d" -ef "$_shim_dir" ] && continue
+    [ -f "$_d/git-shim.mjs" ] && continue
+    [ "$_d/$_cmd" -ef "$0" ] && continue
     _real="$_d/$_cmd"
     break
   fi
@@ -1462,6 +1490,9 @@ fn find_executable(command: &str) -> Option<PathBuf> {
     }
     if let Some(path_var) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path_var) {
+            if is_saint_shim_dir(&dir) {
+                continue;
+            }
             let candidate = dir.join(trimmed);
             if is_executable_file(&candidate) {
                 return Some(candidate);
@@ -1702,6 +1733,85 @@ pub fn parse_gitlab_device_prompt(raw: &str) -> (Option<String>, Option<String>)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn shim_skips_inherited_runners_and_aliases() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let tmp = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir(&tmp).unwrap();
+        let active = tmp.join("saint-gitlab-git-shim-1-abcd");
+        let stale = tmp.join("saint-gitlab-git-shim-2-abcd");
+        let alias = tmp.join("legacy");
+        let real = tmp.join("real bin");
+        for dir in [&active, &stale, &real] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        symlink(&stale, &alias).unwrap();
+        std::fs::write(stale.join("git-shim.mjs"), "").unwrap();
+        let inherited = format!(
+            "{}//:{}:{}",
+            stale.display(),
+            active.display(),
+            real.display()
+        );
+        assert_eq!(
+            shim_path(active.to_str(), &inherited),
+            format!("{}:{}", active.display(), real.display())
+        );
+        assert_eq!(shim_path(None, &inherited), real.to_str().unwrap());
+        assert_eq!(shim_path(None, "/bin::/usr/bin"), "/bin::/usr/bin");
+        for name in ["git", "gitlab-login", "glab"] {
+            for (dir, script) in [
+                (&active, build_posix_shim_wrapper(&active, name)),
+                (&stale, "#!/bin/sh\nexit 99".to_owned()),
+                (&real, "#!/bin/sh\nprintf '%s' \"$1\"".to_owned()),
+            ] {
+                let file = dir.join(name);
+                std::fs::write(&file, script).unwrap();
+                std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            let mut cmd = std::process::Command::new(active.join(name));
+            cmd.env_clear().arg("two words");
+            let bad = format!("{}:{}", alias.display(), inherited);
+            let result = cmd.env("PATH", bad).output().unwrap();
+            assert!(result.status.success());
+            assert_eq!(result.stdout, b"two words");
+            let result = cmd.env("PATH", &stale).output().unwrap();
+            assert_eq!(result.status.code(), Some(127));
+            let result = std::process::Command::new("/bin/sh")
+                .env_clear()
+                .args([
+                    "-c",
+                    "export SAINT_GITLAB_SHIM_EXEC_PID=$$; exec \"$1\"",
+                    "test",
+                ])
+                .arg(active.join(name))
+                .output()
+                .unwrap();
+            assert_eq!(result.status.code(), Some(126));
+            // Independent fuse keeps the test bounded even if the shim regresses.
+            std::fs::write(
+                real.join(name),
+                r#"#!/bin/sh
+[ "$1" -lt 12 ] || exit 99
+"$TEST_SHIM" "$(($1 + 1))"
+exit $?
+"#,
+            )
+            .unwrap();
+            let result = std::process::Command::new(active.join(name))
+                .env_clear()
+                .env("TEST_SHIM", active.join(name))
+                .env("PATH", &real)
+                .arg("0")
+                .output()
+                .unwrap();
+            assert_eq!(result.status.code(), Some(126));
+            assert!(String::from_utf8_lossy(&result.stderr).contains("recursion limit"));
+        }
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
 
     #[test]
     fn normalizes_valid_and_rejects_invalid_gitlab_urls() {

@@ -2889,6 +2889,9 @@ mod tests {
         // Keeps a deleted hub's library out of the real user's trash.
         cfg.home_dir = tmp.join("home");
         cfg.upstream_url = None;
+        cfg.host = "127.0.0.1".into();
+        cfg.public_url = None;
+        cfg.auth_token = None;
         (AppState::from_config(cfg), tmp)
     }
 
@@ -2939,6 +2942,17 @@ mod tests {
                 .expect("automation")
                 .to_string(),
         )
+    }
+
+    fn simulate_heartbeat_on_store(db: &saint_sqlite::SqliteStore, automation_id: &str) {
+        db.update_automation_full(
+            automation_id,
+            &AutomationUpdateParams {
+                prompt: Some(String::new()),
+                ..AutomationUpdateParams::default()
+            },
+        )
+        .unwrap();
     }
 
     fn heartbeat_runs(state: &AppState, automation_id: &str) -> Vec<Value> {
@@ -3013,14 +3027,7 @@ mod tests {
             let db = state.db.as_ref().unwrap().lock().unwrap();
             // An empty prompt records runs without starting provider turns, so the test
             // drives the coordinator's turn state itself.
-            db.update_automation_full(
-                &automation_id,
-                &AutomationUpdateParams {
-                    prompt: Some(String::new()),
-                    ..AutomationUpdateParams::default()
-                },
-            )
-            .unwrap();
+            simulate_heartbeat_on_store(&db, &automation_id);
             db.upsert_thread(
                 "worker-1",
                 "hub-1",
@@ -3416,21 +3423,41 @@ mod tests {
 
         // Restarting keeps the coordinator's thread and runs its heartbeat now. An empty
         // prompt records the run without starting a provider turn.
-        state
-            .db
-            .as_ref()
-            .unwrap()
-            .lock()
-            .unwrap()
-            .update_automation_full(
-                &automation_id,
-                &AutomationUpdateParams {
-                    prompt: Some(String::new()),
-                    ..AutomationUpdateParams::default()
-                },
-            )
-            .unwrap();
+        simulate_heartbeat_on_store(&state.db.as_ref().unwrap().lock().unwrap(), &automation_id);
+        // Hold reactor delivery until the restart snapshot and receipt are complete.
+        let mut events = state.events.orchestration.subscribe();
         let restarted = call("projectAgent.restartCoordinator", "req-rc1").await;
+        let skipped = |overview: &Value| {
+            overview["recentOutcomes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|entry| entry["kind"] == "wake-skipped")
+                .count()
+        };
+        assert_eq!(skipped(&restarted), 0);
+        let shared = std::sync::Arc::new(state.clone());
+        for (index, kind) in ["thread.session-stop-requested", "thread.session-set"]
+            .iter()
+            .enumerate()
+        {
+            let event = events.try_recv().unwrap();
+            assert_eq!(event["type"], *kind);
+            assert_eq!(event["aggregateId"], coordinator);
+            wake::handle_orchestration_event(&shared, &event).await;
+            assert_eq!(
+                skipped(&build_overview(&state, "hub-1").unwrap()),
+                index + 1
+            );
+        }
+        assert_eq!(
+            call("projectAgent.restartCoordinator", "req-rc1").await,
+            restarted
+        );
+        assert!(matches!(
+            events.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
         assert_eq!(restarted["config"]["coordinatorThreadId"], coordinator);
         assert_eq!(heartbeat_runs(&state, &automation_id).len(), 1);
         assert_eq!(
@@ -3569,7 +3596,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stop_goal_survives_rpc_abort_and_interrupts_only_live_goal_workers() {
+    async fn stop_goal_survives_ws_disconnect_and_clears_only_goal_queues() {
+        use crate::http_native::{WS_PROTOCOL_EPOCH, WS_PROTOCOL_MAX_REVISION};
+        use futures_util::{SinkExt, StreamExt};
+        use std::sync::atomic::Ordering;
+        use tokio_tungstenite::{connect_async, tungstenite::Message};
         let (state, tmp) = isolated_state();
         let (coordinator, _) = configured_hub(&state, &tmp).await;
         let goal = handle_start_goal(
@@ -3577,7 +3608,7 @@ mod tests {
             json!({"requestId":"goal","projectId":"hub-1","objective":"Ship"}),
         )
         .unwrap();
-        for worker in ["worker-a", "worker-b", "finished", "idle"] {
+        for worker in ["worker-a", "worker-b", "queued", "finished", "idle"] {
             let task = handle_create_task(
                 &state,
                 json!({"requestId":worker,"projectId":"hub-1","goalId":goal["id"],"title":worker}),
@@ -3588,28 +3619,62 @@ mod tests {
                 [worker,if worker=="finished" {"done"} else {"running"},task["id"].as_str().unwrap()]
             ).unwrap();
         }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url=format!("ws://{}/ws?x-saint-protocol-epoch={WS_PROTOCOL_EPOCH}&x-saint-protocol-revision={WS_PROTOCOL_MAX_REVISION}&x-saint-server-instance={}",listener.local_addr().unwrap(),state.config.server_instance_id);
+        let app = crate::build_router(state.clone());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (mut client, _) = connect_async(&url).await.unwrap();
+        for id in ["worker-a", "queued", "unrelated"] {
+            for n in 0..2 {
+                state
+                    .turn_runtime
+                    .enqueue_turn(
+                        id,
+                        crate::provider_runtime::QueuedTurnItem {
+                            additional_directories: vec![],
+                            command_id: None,
+                            message_id: format!("msg-{n}"),
+                            turn_id: format!("turn-{n}"),
+                            model_selection: json!({"provider":"codex","model":"gpt-5.4"}),
+                            runtime_mode: "read-only".into(),
+                            interaction_mode: "default".into(),
+                            prompt: "queued".into(),
+                            image_attachments: vec![],
+                            all_attachment_paths: vec![],
+                            cwd: None,
+                        },
+                    )
+                    .await;
+            }
+        }
         let mut events = state.events.orchestration.subscribe();
-        let mut cancels = state.active_turn_cancels.lock().await;
         let mut live = Vec::new();
-        for id in [coordinator.as_str(), "worker-a", "worker-b"] {
+        for id in ["worker-a", "worker-b"] {
             let (tx, rx) = tokio::sync::oneshot::channel();
-            cancels.insert(id.into(), tx);
+            state
+                .turn_runtime
+                .register_active_turn(&state, id, "active", tx, None)
+                .await;
             live.push(rx);
         }
+        // Hold the legacy cancellation map until the connection guard has dropped.
+        let mut cancels = state.active_turn_cancels.lock().await;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        cancels.insert(coordinator.clone(), tx);
+        live.push(rx);
         for id in ["finished", "unrelated"] {
             let (tx, _rx) = tokio::sync::oneshot::channel();
             cancels.insert(id.into(), tx);
         }
         let stop = json!({"requestId":"stop","projectId":"hub-1","goalId":goal["id"],"expectedRevision":1});
-        let client = tokio::spawn({
-            let state = state.clone();
-            let stop = stop.clone();
-            async move { handle(&state, "projectAgent.stopGoal", stop).await }
-        });
-        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        let request=Message::Text(json!({"_tag":"Request","id":"1","tag":"projectAgent.stopGoal","payload":stop,"headers":[]}).to_string().into());
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            client.send(request.clone()).await.unwrap();
             wait_for(|| !activity_summaries(&state, "goal-stopped").is_empty()).await;
-            client.abort();
-            assert!(client.await.unwrap_err().is_cancelled());
+            assert_eq!(state.active_ws_connections.load(Ordering::SeqCst), 1);
+            drop(client);
+            wait_for(|| state.active_ws_connections.load(Ordering::SeqCst) == 0).await;
+            assert!(replay_receipt(&state, "stop").unwrap().is_none());
             drop(cancels);
             for rx in live {
                 rx.await.unwrap();
@@ -3621,10 +3686,37 @@ mod tests {
         let remaining = state.active_turn_cancels.lock().await;
         assert!(remaining.contains_key("finished") && remaining.contains_key("unrelated"));
         drop(remaining);
+        for id in ["worker-a", "queued"] {
+            assert!(!state.turn_runtime.has_queued_turns(id).await);
+        }
+        for n in 0..2 {
+            assert_eq!(
+                state
+                    .turn_runtime
+                    .pop_next_queued_turn("unrelated")
+                    .await
+                    .unwrap()
+                    .turn_id,
+                format!("turn-{n}")
+            );
+        }
+        let (mut replacement, _) = connect_async(&url).await.unwrap();
+        replacement.send(request).await.unwrap();
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(5), replacement.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let frame: Value = serde_json::from_str(reply.to_text().unwrap()).unwrap();
         assert_eq!(
-            handle(&state, "projectAgent.stopGoal", stop).await.unwrap()["status"],
-            "stopped"
+            frame["exit"]["value"],
+            replay_receipt(&state, "stop").unwrap().unwrap()
         );
+        assert_eq!(frame["exit"]["value"]["status"], "stopped");
+        replacement.close(None).await.unwrap();
+        wait_for(|| state.active_ws_connections.load(Ordering::SeqCst) == 0).await;
+        server.abort();
+        let _ = server.await;
         assert_eq!(activity_summaries(&state, "goal-stopped").len(), 1);
         let mut interrupted = Vec::new();
         while let Ok(event) = events.try_recv() {
@@ -3633,9 +3725,49 @@ mod tests {
             }
         }
         interrupted.sort();
-        let mut expected = vec![coordinator, "worker-a".into(), "worker-b".into()];
+        let mut expected = vec![
+            coordinator,
+            "worker-a".into(),
+            "worker-b".into(),
+            "queued".into(),
+        ];
         expected.sort();
         assert_eq!(interrupted, expected);
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[tokio::test]
+    async fn restart_cancels_active_coordinator_without_settling_the_provider_turn_twice() {
+        let (state, tmp) = isolated_state();
+        let (coordinator, automation_id) = configured_hub(&state, &tmp).await;
+        // Record the heartbeat without starting an external provider.
+        simulate_heartbeat_on_store(&state.db.as_ref().unwrap().lock().unwrap(), &automation_id);
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        state
+            .turn_runtime
+            .register_active_turn(&state, &coordinator, "running", tx, None)
+            .await;
+        let mut events = state.events.orchestration.subscribe();
+        let request = json!({"projectId":"hub-1","requestId":"restart-running"});
+        let result = handle_restart_coordinator(&state, request.clone())
+            .await
+            .unwrap();
+        rx.try_recv().unwrap();
+        assert!(!state.turn_runtime.has_active_turn(&coordinator).await);
+        let event = events.try_recv().unwrap();
+        assert_eq!(event["aggregateId"], coordinator);
+        assert_eq!(event["type"], "thread.session-stop-requested");
+        wake::handle_orchestration_event(&std::sync::Arc::new(state.clone()), &event).await;
+        assert_eq!(activity_summaries(&state, "wake-skipped").len(), 1);
+        assert_eq!(
+            handle_restart_coordinator(&state, request).await.unwrap(),
+            result
+        );
+        assert_eq!(heartbeat_runs(&state, &automation_id).len(), 1);
+        assert!(matches!(
+            events.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
         std::fs::remove_dir_all(tmp).unwrap();
     }
 
@@ -3689,14 +3821,7 @@ mod tests {
         let now = now_iso();
         {
             let db = state.db.as_ref().unwrap().lock().unwrap();
-            db.update_automation_full(
-                &automation_id,
-                &AutomationUpdateParams {
-                    prompt: Some(String::new()),
-                    ..AutomationUpdateParams::default()
-                },
-            )
-            .unwrap();
+            simulate_heartbeat_on_store(&db, &automation_id);
             db.upsert_thread_message_full(
                 &coordinator,
                 "m-u",

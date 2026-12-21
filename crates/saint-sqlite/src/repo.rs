@@ -1672,6 +1672,23 @@ impl SqliteStore {
         Ok(changed > 0)
     }
 
+    /// Count a thread only once while a turn is moving from dispatch to the
+    /// provider runtime. Idle bindings occupy a seat until stopped or hibernated.
+    pub fn economy_seat_ids(&self) -> Result<Vec<String>, SqliteStoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT thread_id FROM projection_thread_sessions WHERE status = 'running'
+             UNION
+             SELECT r.thread_id FROM provider_session_runtime r
+             LEFT JOIN projection_thread_sessions p ON p.thread_id = r.thread_id
+             WHERE r.status NOT IN ('stopped', 'closed', 'hibernated')
+               AND COALESCE(p.status, 'idle') NOT IN ('stopped', 'closed', 'hibernated')",
+        )?;
+        let ids = stmt
+            .query_map([], |r| r.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(ids)
+    }
+
     pub fn economy_sessions(
         &self,
     ) -> Result<Vec<(StatsSessionRow, bool)>, SqliteStoreError> {
@@ -2539,6 +2556,21 @@ impl SqliteStore {
     // -----------------------------------------------------------------------
     // Flows / Economy / SAP / Cyber Security / Project Agents / External MCP
     // -----------------------------------------------------------------------
+
+    pub fn ended_flow_running_nodes(
+        &self,
+    ) -> Result<Vec<(String, String, String)>, SqliteStoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT n.flow_id, n.node_id, n.thread_id FROM flow_nodes n
+             JOIN flow_runs r ON r.flow_id = n.flow_id
+             WHERE r.status IN ('completed', 'failed', 'cancelled')
+               AND n.status = 'running' AND n.thread_id IS NOT NULL",
+        )?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
 
     pub fn list_flow_runs_json(&self) -> Result<Vec<Value>, SqliteStoreError> {
         let mut stmt = self.conn.prepare(
@@ -3863,6 +3895,7 @@ mod subagent_thread_tests {
         assert!(!db.set_session_hibernated("t", true, now).unwrap());
         db.upsert_provider_session_runtime("t", "codex", None, "read-only", "running",
             Some(r#"{"sessionId":"saved"}"#), None, now).unwrap();
+        assert_eq!(db.economy_seat_ids().unwrap(), ["t"]);
         let before = db.get_provider_session_binding("t").unwrap();
         for (status, expected) in [("running", false), ("idle", true)] {
             db.upsert_thread_session("t", status, Some("codex"), None, "read-only", None, None, now).unwrap();
@@ -3870,9 +3903,11 @@ mod subagent_thread_tests {
         }
         let rows = db.economy_sessions().unwrap();
         assert_eq!(rows[0].0.status, "hibernated");
+        assert!(db.economy_seat_ids().unwrap().is_empty());
         assert!(rows[0].1);
         assert!(db.set_session_hibernated("t", false, now).unwrap());
         assert_eq!(db.economy_sessions().unwrap()[0].0.status, "idle");
+        assert_eq!(db.economy_seat_ids().unwrap(), ["t"]);
         assert_eq!(db.get_provider_session_binding("t").unwrap(), before);
     }
 

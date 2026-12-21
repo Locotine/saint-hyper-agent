@@ -142,6 +142,10 @@ impl ThreadTurnRuntime {
         Self::default()
     }
 
+    pub(crate) async fn active_thread_ids(&self) -> std::collections::HashSet<String> {
+        self.active_turns.lock().await.keys().cloned().collect()
+    }
+
     pub async fn has_active_turn(&self, thread_id: &str) -> bool {
         self.active_turns.lock().await.contains_key(thread_id)
     }

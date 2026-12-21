@@ -3239,6 +3239,9 @@ async fn tick_flow(state: &Arc<AppState>, flow_id: &str) -> Result<(), RpcError>
     if let Err(err) = refresh_flow_usage(state, flow_id) {
         tracing::warn!(error = %err.message, %flow_id, "flow usage refresh failed");
     }
+    // Sample once per tick, only when a step can launch. Recheck seats
+    // between steps because the preceding dispatch may have used the last one.
+    let mut memory = None;
     loop {
         let fs = load_flow(state, flow_id)?;
         let mut changed = false;
@@ -3251,13 +3254,29 @@ async fn tick_flow(state: &Arc<AppState>, flow_id: &str) -> Result<(), RpcError>
                     }
                 }
                 FlowStep::Spawn(node_id) => {
-                    let ready = load_flow(state, flow_id)?
-                        .node(&node_id)
-                        .is_some_and(|n| n["status"].as_str() == Some("ready"));
-                    if ready {
-                        spawn_flow_node(state, flow_id, &node_id, None).await?;
-                        changed = true;
+                    let fresh = load_flow(state, flow_id)?;
+                    let Some(node) = fresh.node(&node_id).filter(|n| n["status"] == "ready") else {
+                        continue;
+                    };
+                    let sample = match memory {
+                        Some(value) => value,
+                        None => {
+                            let value =
+                                super::server_and_provider::host_memory_sample(state).await?;
+                            memory = Some(value);
+                            value
+                        }
+                    };
+                    if let Some(wait) =
+                        super::server_and_provider::flow_admission(state, sample).await?
+                    {
+                        if node["statusReason"] != wait {
+                            save_flow_node(state, node, json!({"statusReason":wait}))?;
+                        }
+                        continue;
                     }
+                    spawn_flow_node(state, flow_id, &node_id, None).await?;
+                    changed = true;
                 }
                 FlowStep::AwaitEdge { from, to } => {
                     let fresh = load_flow(state, flow_id)?;
@@ -3358,6 +3377,8 @@ async fn reconcile_flow_node(
     }
     let spec_node = fs.spec_node(node_id);
     if run_ended {
+        // Keep the node recoverable if persisting usage fails.
+        refresh_flow_usage(state, flow_id)?;
         let decision = match turn_state {
             "completed" if !spec_node["gate"].is_object() => NodeDecision::Settle,
             "completed" => NodeDecision::Fail {
@@ -3378,8 +3399,6 @@ async fn reconcile_flow_node(
             json!({ "lastTurnId": turn_id }),
         )
         .await?;
-        // The watcher exits here without another scheduler tick.
-        refresh_flow_usage(state, flow_id)?;
         return Ok(false);
     }
     if turn_state != "completed" {
@@ -3473,9 +3492,25 @@ fn watch_flow_node(
     })
 }
 
+// A shutdown can interrupt the final watcher poll after cancellation.
+async fn recover_ended_flow_nodes(state: &Arc<AppState>) -> Result<(), RpcError> {
+    let nodes = flow_db(state)?
+        .ended_flow_running_nodes()
+        .map_err(|e| RpcError::new(e.to_string()))?;
+    for (flow_id, node_id, thread_id) in nodes {
+        if let Err(error) = reconcile_flow_node(state, &flow_id, &node_id, &thread_id).await {
+            tracing::warn!(?error, %flow_id, %node_id, "Failed to recover ended flow node");
+        }
+    }
+    Ok(())
+}
+
 /// Resumes watching node threads of running flows after a restart (TypeScript `recover`).
 pub fn spawn_flow_recovery(state: Arc<AppState>) {
     tokio::spawn(async move {
+        if let Err(error) = recover_ended_flow_nodes(&state).await {
+            tracing::warn!(?error, "Failed to find pending nodes of ended flows");
+        }
         let runs = state
             .db
             .as_ref()
@@ -3982,6 +4017,74 @@ mod tests {
                 counts_as_failure: false
             }
         );
+    }
+
+    #[tokio::test]
+    async fn flow_waits_without_claiming_a_turn_and_retries_only_running_flows() {
+        let (state, tmp) = test_state();
+        gate_project(&state, &tmp);
+        let mut pressured = (*state).clone();
+        pressured.test_host_memory = Some((100, 85, None));
+        let pressured = Arc::new(pressured);
+        let request = json!({
+            "projectId":"p-1","template":"bugfix","goal":"Verify admission",
+            "modelSelection":{"provider":"codex","model":"gpt-5.4","options":{"reasoningEffort":"medium"}}
+        });
+        let start = start_flow(&pressured, &request).await.unwrap();
+        let id = start["run"]["id"].as_str().unwrap();
+        let read_node = |id: &str| {
+            load_flow(&state, id)
+                .unwrap()
+                .require_node("reproduce")
+                .unwrap()
+                .clone()
+        };
+        let waiting = read_node(id);
+        assert_eq!(waiting["status"], "ready");
+        assert_eq!(waiting["attempts"], 0);
+        assert!(waiting["threadId"].is_null());
+        assert_eq!(
+            waiting["statusReason"],
+            "Host memory is under pressure; this step is queued."
+        );
+        assert!(!state
+            .config
+            .worktrees_dir
+            .join(format!("flow-{id}"))
+            .exists());
+        {
+            let _guard = FLOW_MUTATIONS.lock().await;
+            tick_flow(&pressured, id).await.unwrap();
+        }
+        assert_eq!(read_node(id), waiting);
+        let cancelled = start_flow(&pressured, &request).await.unwrap();
+        let other = cancelled["run"]["id"].as_str().unwrap();
+        apply_flow_action(&pressured, &json!({"flowId":other,"action":"cancel"}))
+            .await
+            .unwrap();
+        {
+            let _guard = FLOW_MUTATIONS.lock().await;
+            tick_flow(&state, other).await.unwrap();
+            tick_flow(&state, id).await.unwrap();
+            tick_flow(&state, id).await.unwrap();
+        }
+        assert_eq!(read_node(other)["attempts"], 0);
+        assert!(!ledger_kinds(&state, other).contains(&"node.started".into()));
+        let running = read_node(id);
+        assert_eq!(running["attempts"], 1);
+        assert!(running["statusReason"].is_null());
+        assert_eq!(running["threadId"], flow_node_thread_id(id, "reproduce", 1));
+        assert_eq!(
+            ledger_kinds(&state, id)
+                .iter()
+                .filter(|kind| kind.as_str() == "node.started")
+                .count(),
+            1
+        );
+        apply_flow_action(&state, &json!({"flowId":id,"action":"cancel"}))
+            .await
+            .unwrap();
+        let _ = std::fs::remove_dir_all(tmp);
     }
 
     #[tokio::test]
@@ -4625,10 +4728,24 @@ mod tests {
                     &now,
                 ).unwrap();
             }
+            if turn_state == "interrupted" {
+                recover_ended_flow_nodes(&state).await.unwrap();
+            } else {
             let keep_watching = reconcile_flow_node(&state, flow_id, "build", &thread_id)
                 .await
                 .expect("reconcile");
             assert!(!keep_watching, "{flow_id}: the watcher stops");
+            }
+            let view = call_unary(&state, "flow.get", json!({"flowId": flow_id})).await.unwrap();
+            recover_ended_flow_nodes(&state).await.unwrap();
+            let list = call_unary(&state, "flow.list", json!({})).await.unwrap();
+            let listed = list["runs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["id"] == flow_id)
+                .unwrap();
+            assert_eq!(listed, &view["view"]["run"]);
             let fs = load_flow(&state, flow_id).unwrap();
             let node = fs.node("build").unwrap();
             assert_eq!(fs.run["status"], "cancelled", "{flow_id}");
@@ -5002,7 +5119,9 @@ mod tests {
         cfg.worktrees_dir = tmp.join("worktrees");
         cfg.logs_dir = tmp.join("userdata").join("logs");
         cfg.upstream_url = None;
-        (Arc::new(AppState::from_config(cfg)), tmp)
+        let mut state = AppState::from_config(cfg);
+        state.test_host_memory = Some((100, 20, None));
+        (Arc::new(state), tmp)
     }
 
     #[tokio::test]

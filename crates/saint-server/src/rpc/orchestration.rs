@@ -4456,6 +4456,83 @@ async fn write_claude_steer(pipe: &mut tokio::process::ChildStdin, text: &str) -
     pipe.write_all(frame.as_bytes()).await.is_ok() && pipe.flush().await.is_ok()
 }
 
+/// TypeScript `CLAUDE_CONTEXT_USAGE_TIMEOUT_MS`.
+const CLAUDE_CONTEXT_USAGE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1_000);
+
+/// Asks a live Claude process for its context usage (TypeScript `readClaudeContextUsage` with
+/// `detail: "summary"`) and returns the `context-window.updated` payload. An interrupted turn
+/// gets no `result`, so this is the only spend it reports. Other stdout lines that arrive
+/// meanwhile are dropped: the caller is about to stop the process. `None` on any failure or
+/// after the timeout, which never blocks cancellation for longer than that.
+async fn read_claude_context_usage<W, R>(
+    pipe: &mut W,
+    lines: &mut tokio::io::Lines<R>,
+    timeout: std::time::Duration,
+) -> Option<Value>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+    R: tokio::io::AsyncBufRead + Unpin,
+{
+    use tokio::io::AsyncWriteExt;
+    let request_id = format!("context-usage-{}", Uuid::new_v4());
+    let mut frame = json!({
+        "type": "control_request",
+        "request_id": request_id,
+        "request": { "subtype": "get_context_usage", "detail": "summary" },
+    })
+    .to_string();
+    frame.push('\n');
+    let deadline = tokio::time::Instant::now() + timeout;
+    let exchange = async {
+        pipe.write_all(frame.as_bytes()).await.ok()?;
+        pipe.flush().await.ok()?;
+        loop {
+            let line = lines.next_line().await.ok()??;
+            let Ok(val) = serde_json::from_str::<Value>(line.trim()) else {
+                continue;
+            };
+            if val["type"].as_str() != Some("control_response")
+                || val.pointer("/response/request_id").and_then(Value::as_str)
+                    != Some(request_id.as_str())
+            {
+                continue;
+            }
+            if val.pointer("/response/subtype").and_then(Value::as_str) != Some("success") {
+                return None;
+            }
+            return val
+                .pointer("/response/response")
+                .and_then(claude_context_usage_snapshot);
+        }
+    };
+    tokio::time::timeout_at(deadline, exchange).await.ok().flatten()
+}
+
+/// TypeScript `snapshotFromClaudeContextUsage` without a processed-token total.
+fn claude_context_usage_snapshot(usage: &Value) -> Option<Value> {
+    let positive = |key: &str| usage[key].as_f64().filter(|v| v.is_finite() && *v > 0.0);
+    let total = usage["totalTokens"].as_f64().filter(|v| v.is_finite())?;
+    let used = total.round().max(0.0);
+    let raw_max = positive("rawMaxTokens");
+    let auto_compact = positive("autoCompactThreshold");
+    let effective_max = auto_compact.or_else(|| positive("maxTokens")).or(raw_max);
+    let mut out = json!({
+        "usedTokens": effective_max.map_or(used, |max| used.min(max)) as i64,
+        "lastUsedTokens": used as i64,
+    });
+    if let Some(max) = effective_max {
+        out["maxTokens"] = json!(max.round() as i64);
+        out["usedPercent"] = json!((used / max * 100.0).min(100.0));
+    }
+    if let Some(raw) = raw_max {
+        out["rawMaxTokens"] = json!(raw.round() as i64);
+    }
+    if let Some(threshold) = auto_compact {
+        out["autoCompactThreshold"] = json!(threshold.round() as i64);
+    }
+    Some(out)
+}
+
 /// Persists a finished assistant answer mid-turn (before a steered follow-up starts).
 fn seal_assistant_message(
     state: &AppState,
@@ -5447,7 +5524,20 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
                 tokio::select! {
                     _ = &mut cancel_rx => {
                         interrupted = true;
-                        drop(claude_live_stdin.take());
+                        if let Some(mut pipe) = claude_live_stdin.take() {
+                            if let Some(snapshot) = read_claude_context_usage(
+                                &mut pipe,
+                                &mut lines,
+                                CLAUDE_CONTEXT_USAGE_TIMEOUT,
+                            )
+                            .await
+                            {
+                                emit_activity(
+                                    &req.state, &req.thread_id, &req.turn_id, "info",
+                                    "context-window.updated", "Claude usage updated", snapshot,
+                                );
+                            }
+                        }
                         let _ = child.kill().await;
                         break;
                     }
@@ -7181,5 +7271,114 @@ mod ts_parity_tests {
         assert_eq!(events[0]["type"], "project.created");
         assert_eq!(events[0]["payload"]["additionalFolders"], json!([]));
         let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod claude_context_usage_tests {
+    use super::*;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    /// Answers the request with `reply(request_id)` and keeps stdout open afterwards, so a
+    /// missing answer waits for the timeout.
+    async fn exchange(reply: impl FnOnce(&str) -> String + Send + 'static, timeout_ms: u64) -> Option<Value> {
+        let (mut stdin, claude_in) = tokio::io::duplex(4096);
+        let (mut claude_out, stdout) = tokio::io::duplex(4096);
+        let mut lines = BufReader::new(stdout).lines();
+        let claude = tokio::spawn(async move {
+            let mut requests = BufReader::new(claude_in).lines();
+            let request: Value =
+                serde_json::from_str(&requests.next_line().await.unwrap().unwrap()).unwrap();
+            let id = request["request_id"].as_str().unwrap().to_string();
+            claude_out.write_all(reply(&id).as_bytes()).await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        let snapshot = read_claude_context_usage(
+            &mut stdin,
+            &mut lines,
+            std::time::Duration::from_millis(timeout_ms),
+        )
+        .await;
+        claude.abort();
+        snapshot
+    }
+
+    #[tokio::test]
+    async fn matching_success_response_becomes_a_snapshot_and_other_lines_are_skipped() {
+        let snapshot = exchange(
+            |id| {
+                format!(
+                    "{}\nnot json\n{}\n{}\n",
+                    json!({"type":"stream_event","event":{"type":"message_start"}}),
+                    json!({"type":"control_response","response":{"subtype":"success","request_id":"other","response":{"totalTokens":1}}}),
+                    json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":{
+                        "totalTokens": 20247.4, "maxTokens": 200000, "rawMaxTokens": 200000,
+                        "autoCompactThreshold": 167000, "categories": []
+                    }}}),
+                )
+            },
+            1_000,
+        )
+        .await;
+        assert_eq!(
+            snapshot,
+            Some(json!({
+                "usedTokens": 20247,
+                "lastUsedTokens": 20247,
+                "maxTokens": 167000,
+                "usedPercent": 20247.0 / 167000.0 * 100.0,
+                "rawMaxTokens": 200000,
+                "autoCompactThreshold": 167000,
+            }))
+        );
+    }
+
+    #[tokio::test]
+    async fn sends_a_summary_context_usage_control_request() {
+        let (mut stdin, claude_in) = tokio::io::duplex(4096);
+        let (_claude_out, stdout) = tokio::io::duplex(4096);
+        let mut lines = BufReader::new(stdout).lines();
+        let snapshot = read_claude_context_usage(
+            &mut stdin,
+            &mut lines,
+            std::time::Duration::from_millis(50),
+        )
+        .await;
+        assert_eq!(snapshot, None);
+        let mut sent = BufReader::new(claude_in).lines();
+        let frame: Value = serde_json::from_str(&sent.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(frame["type"], "control_request");
+        assert!(frame["request_id"].as_str().unwrap().starts_with("context-usage-"));
+        assert_eq!(
+            frame["request"],
+            json!({ "subtype": "get_context_usage", "detail": "summary" })
+        );
+    }
+
+    #[tokio::test]
+    async fn error_response_and_silence_return_none_within_the_timeout() {
+        let snapshot = exchange(
+            |id| format!("{}\n", json!({"type":"control_response","response":{"subtype":"error","request_id":id,"error":"unsupported"}})),
+            1_000,
+        )
+        .await;
+        assert_eq!(snapshot, None);
+        let started = std::time::Instant::now();
+        let snapshot = exchange(|_| String::new(), 100).await;
+        assert_eq!(snapshot, None);
+        assert!(started.elapsed() < std::time::Duration::from_millis(900));
+    }
+
+    #[test]
+    fn snapshot_caps_used_tokens_at_the_effective_window() {
+        assert_eq!(
+            claude_context_usage_snapshot(&json!({ "totalTokens": 300, "maxTokens": 200 })),
+            Some(json!({ "usedTokens": 200, "lastUsedTokens": 300, "maxTokens": 200, "usedPercent": 100.0 }))
+        );
+        assert_eq!(
+            claude_context_usage_snapshot(&json!({ "totalTokens": 5, "maxTokens": 0 })),
+            Some(json!({ "usedTokens": 5, "lastUsedTokens": 5 }))
+        );
+        assert_eq!(claude_context_usage_snapshot(&json!({ "maxTokens": 5 })), None);
     }
 }
