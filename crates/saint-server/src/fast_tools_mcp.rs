@@ -1,18 +1,38 @@
 //! In-process MCP Streamable HTTP endpoint serving the agent gateway tools, the fast file
-//! tools among them (`agent_gateway::fast_file_tools`), to local and remote provider CLIs.
+//! tools among them (`agent_gateway::fast_file_tools`), to local and remote provider CLIs
+//! (TypeScript `agentGateway/httpRoute.ts`, `mcpTransport.ts` and `protocol.ts`).
+//!
+//! Every POST gets one JSON response, so no session or stream state is kept here. A body may
+//! be a JSON-RPC batch; its requests run concurrently, and `notifications/cancelled` (in the
+//! same batch or a later POST) aborts a running request, as does the end of the turn that
+//! minted the token.
 
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
 
+use axum::body::Body;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::{json, Value};
+use tokio::task::AbortHandle;
 
 use crate::AppState;
 
-const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
+const MCP_DEFAULT_PROTOCOL_VERSION: &str = "2025-06-18";
+const MCP_SUPPORTED_PROTOCOL_VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
+const MCP_MAX_BODY_BYTES: usize = 1024 * 1024;
+const MCP_MAX_BATCH_MESSAGES: usize = 50;
+const JSON_RPC_PARSE_ERROR: i64 = -32700;
+const JSON_RPC_INVALID_REQUEST: i64 = -32600;
+const JSON_RPC_METHOD_NOT_FOUND: i64 = -32601;
+const JSON_RPC_INVALID_PARAMS: i64 = -32602;
+/// TypeScript `AGENT_GATEWAY_INSTRUCTIONS`, without its `browser_*` sentence: this server
+/// serves no browser tools.
+const MCP_INSTRUCTIONS: &str =
+    "Saint tools are thread-scoped. Follow the provider-delivered <saint_host_context> for full policy.";
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     let mut diff = a.len() ^ b.len();
@@ -25,17 +45,24 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+/// TypeScript `extractBearerToken`: `Bearer <token>`, scheme case-insensitive.
+fn bearer_token(headers: &HeaderMap) -> Option<&str> {
+    let raw = headers
+        .get(axum::http::header::AUTHORIZATION)?
+        .to_str()
+        .ok()?
+        .trim();
+    let scheme = raw.get(..6)?;
+    let rest = &raw[6..];
+    if !scheme.eq_ignore_ascii_case("bearer") || !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    Some(rest.trim()).filter(|token| !token.is_empty())
+}
+
 pub(crate) fn authorize_request(headers: &HeaderMap, expected_token: &str) -> bool {
-    let Some(raw) = headers
-        .get(axum::http::header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-    else {
-        return false;
-    };
-    let Some(token) = raw.strip_prefix("Bearer ").map(str::trim) else {
-        return false;
-    };
-    !token.is_empty() && constant_time_eq(expected_token.as_bytes(), token.as_bytes())
+    bearer_token(headers)
+        .is_some_and(|token| constant_time_eq(expected_token.as_bytes(), token.as_bytes()))
 }
 
 pub(crate) type Grants = Arc<std::sync::Mutex<HashMap<String, Grant>>>;
@@ -45,105 +72,603 @@ pub(crate) struct Grant {
     pub connectors: Vec<(String, String)>,
     /// The provider turn this token was minted for; agent gateway tools act as it.
     pub caller: Option<crate::agent_gateway::GatewayCaller>,
+    /// The provider whose session the token was minted for.
+    pub provider: Option<String>,
 }
+
+/// Running requests by token, so a cancellation or the end of the turn can abort them
+/// (TypeScript `inFlightRequestRegistry.ts`).
+struct InFlight {
+    request_key: String,
+    sequence: u64,
+    abort: AbortHandle,
+}
+static IN_FLIGHT: LazyLock<Mutex<HashMap<String, Vec<InFlight>>>> = LazyLock::new(Default::default);
+static IN_FLIGHT_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+fn register_in_flight(token: &str, request_key: String, abort: AbortHandle) -> u64 {
+    let sequence = IN_FLIGHT_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    if let Ok(mut map) = IN_FLIGHT.lock() {
+        map.entry(token.to_string()).or_default().push(InFlight {
+            request_key,
+            sequence,
+            abort,
+        });
+    }
+    sequence
+}
+
+fn unregister_in_flight(token: &str, sequence: u64) {
+    if let Ok(mut map) = IN_FLIGHT.lock() {
+        if let Some(entries) = map.get_mut(token) {
+            entries.retain(|entry| entry.sequence != sequence);
+            if entries.is_empty() {
+                map.remove(token);
+            }
+        }
+    }
+}
+
+fn cancel_in_flight_request(token: &str, request_key: &str) {
+    if let Ok(map) = IN_FLIGHT.lock() {
+        for entry in map.get(token).into_iter().flatten() {
+            if entry.request_key == request_key {
+                entry.abort.abort();
+            }
+        }
+    }
+}
+
+/// Aborts every running request made with this token (TypeScript `cancelTurn`). Called when
+/// the turn that minted the token ends.
+pub(crate) fn cancel_in_flight_requests(token: &str) {
+    let entries = IN_FLIGHT
+        .lock()
+        .ok()
+        .and_then(|mut map| map.remove(token))
+        .unwrap_or_default();
+    for entry in entries {
+        entry.abort.abort();
+    }
+}
+
+fn request_key(id: &Value) -> String {
+    // `1` and `"1"` are different ids.
+    id.to_string()
+}
+
+fn rpc_result(id: &Value, result: Value) -> Value {
+    json!({ "jsonrpc": "2.0", "id": id, "result": result })
+}
+
+fn rpc_error(id: &Value, code: i64, message: &str) -> Value {
+    json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
+}
+
+fn reply(status: StatusCode, body: Value) -> Response {
+    (status, Json(body)).into_response()
+}
+
+/// TypeScript `invalidSessionResponse`: the credential is unusable, so nothing runs.
+fn invalid_session(code: &str, message: &str, retry: &str) -> Response {
+    let mut body = rpc_error(&Value::Null, JSON_RPC_INVALID_REQUEST, message);
+    body["data"] = json!({ "code": code, "retry": retry });
+    reply(StatusCode::UNAUTHORIZED, body)
+}
+
+/// TypeScript's caller checks: the thread must still exist and still belong to the provider
+/// the token was minted for.
+fn authority_failure(state: &AppState, grant: &Grant) -> Option<Response> {
+    let caller = grant.caller.as_ref()?;
+    // Without a database nothing can be checked; the tools then report it themselves.
+    let db = state.db.as_ref()?.lock().ok()?;
+    let shell = db.get_thread_shell_json(&caller.thread_id).ok()?;
+    drop(db);
+    let Some(shell) = shell else {
+        return Some(invalid_session(
+            "thread-gone",
+            "Bearer token refers to a thread that no longer exists. Do not retry; the thread is gone.",
+            "do-not-retry",
+        ));
+    };
+    let provider = grant.provider.as_deref()?;
+    let live = shell["session"]["providerName"]
+        .as_str()
+        .or_else(|| shell["modelSelection"]["provider"].as_str());
+    (live != Some(provider)).then(|| {
+        invalid_session(
+            "provider-mismatch",
+            "caller_session_inactive: Provider session no longer owns this thread. Do not retry with this token; re-lease thread ownership before calling again.",
+            "re-lease",
+        )
+    })
+}
+
+/// TypeScript `parseMcpMessage`.
+enum Message {
+    Request {
+        id: Value,
+        method: String,
+        params: Value,
+    },
+    Notification {
+        method: String,
+        params: Value,
+    },
+    Response,
+    Invalid {
+        id: Value,
+    },
+}
+
+fn parse_message(raw: &Value) -> Message {
+    let Some(record) = raw.as_object() else {
+        return Message::Invalid { id: Value::Null };
+    };
+    let raw_id = record.get("id");
+    let id = match raw_id {
+        Some(v @ (Value::String(_) | Value::Number(_))) => v.clone(),
+        _ => Value::Null,
+    };
+    if record.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        return Message::Invalid { id };
+    }
+    let method = record
+        .get("method")
+        .and_then(Value::as_str)
+        .filter(|m| !m.is_empty());
+    let Some(method) = method else {
+        if record.contains_key("result") || record.contains_key("error") {
+            return Message::Response;
+        }
+        return Message::Invalid { id };
+    };
+    let params = record
+        .get("params")
+        .filter(|p| p.is_object())
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    match raw_id {
+        None => Message::Notification {
+            method: method.to_string(),
+            params,
+        },
+        Some(Value::String(_) | Value::Number(_) | Value::Null) => Message::Request {
+            id,
+            method: method.to_string(),
+            params,
+        },
+        Some(_) => Message::Invalid { id: Value::Null },
+    }
+}
+
+/// TypeScript `negotiateMcpProtocolVersion`.
+fn negotiate_protocol_version(requested: &Value) -> &'static str {
+    requested
+        .as_str()
+        .and_then(|v| {
+            MCP_SUPPORTED_PROTOCOL_VERSIONS
+                .into_iter()
+                .find(|s| *s == v)
+        })
+        .unwrap_or(MCP_DEFAULT_PROTOCOL_VERSION)
+}
+
+async fn handle_request(
+    state: &Arc<AppState>,
+    grant: &Grant,
+    id: &Value,
+    method: &str,
+    params: Value,
+) -> Value {
+    match method {
+        "initialize" => rpc_result(
+            id,
+            json!({
+                "protocolVersion": negotiate_protocol_version(&params["protocolVersion"]),
+                "capabilities": { "tools": { "listChanged": false } },
+                "serverInfo": { "name": "saint", "title": "Saint App Control", "version": "1.0.0" },
+                "instructions": MCP_INSTRUCTIONS,
+            }),
+        ),
+        "ping" => rpc_result(id, json!({})),
+        "tools/list" => rpc_result(
+            id,
+            json!({ "tools": crate::agent_gateway::definitions(state, grant.caller.as_ref()) }),
+        ),
+        "tools/call" => {
+            let Some(tool_name) = params.get("name").and_then(Value::as_str) else {
+                return rpc_error(id, JSON_RPC_INVALID_PARAMS, "Missing tool name.");
+            };
+            let arguments = params
+                .get("arguments")
+                .filter(|a| a.is_object())
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            match crate::agent_gateway::call(state, grant.caller.as_ref(), tool_name, arguments)
+                .await
+            {
+                Some(result) => rpc_result(id, result),
+                None => rpc_error(
+                    id,
+                    JSON_RPC_INVALID_PARAMS,
+                    &format!("Unknown tool \"{tool_name}\"."),
+                ),
+            }
+        }
+        other => rpc_error(
+            id,
+            JSON_RPC_METHOD_NOT_FOUND,
+            &format!("Method \"{other}\" is not supported."),
+        ),
+    }
+}
+
+/// Reads at most 1 MiB of body (TypeScript `readMcpJsonBody`).
+async fn read_json_body(headers: &HeaderMap, body: Body) -> Result<Value, Response> {
+    let too_large = || {
+        reply(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            rpc_error(
+                &Value::Null,
+                JSON_RPC_INVALID_REQUEST,
+                "Request body exceeds the 1 MiB limit.",
+            ),
+        )
+    };
+    let declared = headers
+        .get(axum::http::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<u64>().ok());
+    if declared.is_some_and(|n| n > MCP_MAX_BODY_BYTES as u64) {
+        return Err(too_large());
+    }
+    let invalid = || {
+        reply(
+            StatusCode::BAD_REQUEST,
+            rpc_error(&Value::Null, JSON_RPC_PARSE_ERROR, "Invalid JSON body."),
+        )
+    };
+    let bytes = match axum::body::to_bytes(body, MCP_MAX_BODY_BYTES).await {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            let mut source: Option<&dyn std::error::Error> = Some(&error);
+            while let Some(current) = source {
+                if current.to_string() == "length limit exceeded" {
+                    return Err(too_large());
+                }
+                source = current.source();
+            }
+            return Err(invalid());
+        }
+    };
+    serde_json::from_slice(&bytes).map_err(|_| invalid())
+}
+
 pub async fn post_mcp_fast_tools(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    Json(body): Json<Value>,
+    body: Body,
 ) -> Response {
-    let Some(grant) = state.fast_tools_grants.lock().ok().and_then(|g| {
+    let found = state.fast_tools_grants.lock().ok().and_then(|g| {
         g.iter()
             .find(|(key, _)| authorize_request(&headers, key))
-            .map(|(_, v)| v.clone())
-    }) else {
-        return (
+            .map(|(key, grant)| (key.clone(), grant.clone()))
+    });
+    let Some((token, grant)) = found else {
+        return reply(
             StatusCode::UNAUTHORIZED,
-            Json(json!({ "error": "Unauthorized" })),
-        )
-            .into_response();
+            rpc_error(
+                &Value::Null,
+                JSON_RPC_INVALID_REQUEST,
+                "caller_session_inactive: Missing, revoked, or invalid provider-session credential.",
+            ),
+        );
     };
-
-    let id = body.get("id").cloned();
-    let method = body
-        .get("method")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    let params = body.get("params").cloned().unwrap_or_else(|| json!({}));
-
-    // Notifications (no `id`) return 202 Accepted per MCP Streamable HTTP spec.
-    if id.is_none() || method.starts_with("notifications/") {
-        return StatusCode::ACCEPTED.into_response();
+    let body = match read_json_body(&headers, body).await {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    if let Some(response) = authority_failure(&state, &grant) {
+        return response;
     }
-    let id = id.unwrap();
 
-    match method {
-        "initialize" => Json(json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "result": {
-                "protocolVersion": MCP_PROTOCOL_VERSION,
-                "capabilities": {
-                    "tools": {}
-                },
-                "serverInfo": {
-                    "name": "saint-fast-tools",
-                    "version": env!("CARGO_PKG_VERSION")
+    let is_batch = body.is_array();
+    let raw_messages = match body {
+        Value::Array(items) => items,
+        single => vec![single],
+    };
+    let bad_request = |message: &str, id: &Value| {
+        reply(
+            StatusCode::BAD_REQUEST,
+            rpc_error(id, JSON_RPC_INVALID_REQUEST, message),
+        )
+    };
+    if raw_messages.is_empty() {
+        return bad_request("Empty JSON-RPC batch.", &Value::Null);
+    }
+    if raw_messages.len() > MCP_MAX_BATCH_MESSAGES {
+        return bad_request(
+            &format!("JSON-RPC batches may contain at most {MCP_MAX_BATCH_MESSAGES} messages."),
+            &Value::Null,
+        );
+    }
+    let messages: Vec<Message> = raw_messages.iter().map(parse_message).collect();
+    let mut request_ids = HashSet::new();
+    for message in &messages {
+        if let Message::Request { id, .. } = message {
+            if !request_ids.insert(request_key(id)) {
+                return bad_request(
+                    &format!("Duplicate JSON-RPC request id {id} in one batch."),
+                    id,
+                );
+            }
+        }
+    }
+
+    enum Slot {
+        None,
+        Immediate(Value),
+        Running {
+            id: Value,
+            sequence: u64,
+            handle: tokio::task::JoinHandle<Value>,
+        },
+    }
+    let grant = Arc::new(grant);
+    let mut slots = Vec::with_capacity(messages.len());
+    let mut cancelled = Vec::new();
+    // Start every request before awaiting any, so a cancellation anywhere in the batch can
+    // reach its target.
+    for message in messages {
+        match message {
+            Message::Request { id, method, params } => {
+                let (state, grant, task_id) = (state.clone(), grant.clone(), id.clone());
+                let handle = tokio::spawn(async move {
+                    handle_request(&state, &grant, &task_id, &method, params).await
+                });
+                let sequence = register_in_flight(&token, request_key(&id), handle.abort_handle());
+                slots.push(Slot::Running {
+                    id,
+                    sequence,
+                    handle,
+                });
+            }
+            Message::Notification { method, params } => {
+                if method == "notifications/cancelled" {
+                    if let Some(id @ (Value::String(_) | Value::Number(_))) =
+                        params.get("requestId")
+                    {
+                        cancelled.push(request_key(id));
+                    }
+                }
+                slots.push(Slot::None);
+            }
+            Message::Response => slots.push(Slot::None),
+            Message::Invalid { id } => slots.push(Slot::Immediate(rpc_error(
+                &id,
+                JSON_RPC_INVALID_REQUEST,
+                "Invalid JSON-RPC message.",
+            ))),
+        }
+    }
+    // The turn may have ended while these requests were being registered.
+    let revoked = state
+        .fast_tools_grants
+        .lock()
+        .map_or(true, |g| !g.contains_key(&token));
+    if revoked {
+        cancel_in_flight_requests(&token);
+    }
+    for key in &cancelled {
+        cancel_in_flight_request(&token, key);
+    }
+
+    let mut responses = Vec::new();
+    for slot in slots {
+        match slot {
+            Slot::None => {}
+            Slot::Immediate(response) => responses.push(response),
+            Slot::Running {
+                id,
+                sequence,
+                handle,
+            } => {
+                let outcome = handle.await;
+                unregister_in_flight(&token, sequence);
+                match outcome {
+                    Ok(response) => responses.push(response),
+                    // A cancelled request gets no response.
+                    Err(error) if error.is_cancelled() => {}
+                    Err(error) => responses.push(rpc_result(
+                        &id,
+                        json!({
+                            "content": [{ "type": "text", "text": format!("Tool call failed: {error}") }],
+                            "isError": true,
+                        }),
+                    )),
                 }
             }
-        }))
-        .into_response(),
-        "ping" => Json(json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "result": {}
-        }))
-        .into_response(),
-        "tools/list" => Json(json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "result": {
-                "tools": crate::agent_gateway::definitions(&state, grant.caller.as_ref())
-            }
-        }))
-        .into_response(),
-        "tools/call" => {
-            let tool_name = params
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string();
-            let arguments = params
-                .get("arguments")
-                .cloned()
-                .unwrap_or_else(|| json!({}));
-            if let Some(result) = crate::agent_gateway::call(
-                &state,
-                grant.caller.as_ref(),
-                &tool_name,
-                arguments.clone(),
-            )
-            .await
-            {
-                return Json(json!({ "jsonrpc": "2.0", "id": id, "result": result }))
-                    .into_response();
-            }
-
-            // TypeScript `mcpTransport.ts`: an unknown name is INVALID_PARAMS.
-            Json(json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "error": { "code": -32602, "message": format!("Unknown tool \"{tool_name}\".") }
-            }))
-            .into_response()
         }
-        other => Json(json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "error": {
-                "code": -32601,
-                "message": format!("Method not found: {other}")
-            }
-        }))
-        .into_response(),
+    }
+    match responses.len() {
+        0 => StatusCode::ACCEPTED.into_response(),
+        _ if is_batch => reply(StatusCode::OK, Value::Array(responses)),
+        _ => reply(StatusCode::OK, responses.swap_remove(0)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn post(state: &Arc<AppState>, token: &str, body: Value) -> (StatusCode, Value) {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {token}").parse().unwrap(),
+        );
+        let response =
+            post_mcp_fast_tools(State(state.clone()), headers, Body::from(body.to_string())).await;
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    #[tokio::test]
+    async fn batches_answer_like_typescript() {
+        let fixture = crate::rpc::features::tests::test_state();
+        let state = fixture.0.clone();
+        let grant = Grant {
+            writable: false,
+            connectors: Vec::new(),
+            caller: None,
+            provider: None,
+        };
+        state
+            .fast_tools_grants
+            .lock()
+            .unwrap()
+            .insert("tok".into(), grant);
+
+        let (status, body) = post(&state, "nope", json!({})).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(body["error"]["code"], JSON_RPC_INVALID_REQUEST);
+
+        let (status, body) = post(
+            &state,
+            "tok",
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["result"]["protocolVersion"], "2025-03-26");
+        assert_eq!(body["result"]["serverInfo"]["name"], "saint");
+
+        let (status, body) = post(
+            &state,
+            "tok",
+            json!([
+                {"jsonrpc":"2.0","method":"notifications/initialized"},
+                {"jsonrpc":"2.0","id":"a","method":"ping"},
+                {"id":2,"method":"ping"},
+                {"jsonrpc":"2.0","id":3,"method":"tools/call","params":{}},
+                {"jsonrpc":"2.0","id":4,"method":"nope"},
+            ]),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            body,
+            json!([
+                {"jsonrpc":"2.0","id":"a","result":{}},
+                {"jsonrpc":"2.0","id":2,"error":{"code":-32600,"message":"Invalid JSON-RPC message."}},
+                {"jsonrpc":"2.0","id":3,"error":{"code":-32602,"message":"Missing tool name."}},
+                {"jsonrpc":"2.0","id":4,"error":{"code":-32601,"message":"Method \"nope\" is not supported."}},
+            ])
+        );
+
+        let (status, _) = post(
+            &state,
+            "tok",
+            json!({"jsonrpc":"2.0","method":"notifications/x"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let (status, body) = post(&state, "tok", json!([])).await;
+        assert_eq!(
+            (status, body["error"]["message"].clone()),
+            (StatusCode::BAD_REQUEST, json!("Empty JSON-RPC batch."))
+        );
+        let ping = json!({"jsonrpc":"2.0","id":1,"method":"ping"});
+        let (status, body) = post(&state, "tok", json!([ping, ping])).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            body["error"]["message"],
+            "Duplicate JSON-RPC request id 1 in one batch."
+        );
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            "Bearer tok".parse().unwrap(),
+        );
+        let response =
+            post_mcp_fast_tools(State(state.clone()), headers.clone(), Body::from("{")).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let large = Body::from(vec![b' '; MCP_MAX_BODY_BYTES + 1]);
+        let response = post_mcp_fast_tools(State(state.clone()), headers, large).await;
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    #[tokio::test]
+    async fn cancellation_aborts_running_requests() {
+        let handle = tokio::spawn(async {
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            json!(null)
+        });
+        register_in_flight("cancel-tok", request_key(&json!(7)), handle.abort_handle());
+        cancel_in_flight_request("cancel-tok", &request_key(&json!("7")));
+        cancel_in_flight_request("cancel-tok", &request_key(&json!(7)));
+        assert!(handle.await.unwrap_err().is_cancelled());
+
+        let handle = tokio::spawn(async {
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            json!(null)
+        });
+        register_in_flight("turn-tok", request_key(&json!(1)), handle.abort_handle());
+        cancel_in_flight_requests("turn-tok");
+        assert!(handle.await.unwrap_err().is_cancelled());
+    }
+
+    #[test]
+    fn bearer_tokens_parse_like_typescript() {
+        let headers = |value: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(axum::http::header::AUTHORIZATION, value.parse().unwrap());
+            headers
+        };
+        assert_eq!(bearer_token(&headers("Bearer abc")), Some("abc"));
+        assert_eq!(bearer_token(&headers("  bearer \t abc  ")), Some("abc"));
+        assert_eq!(bearer_token(&headers("Bearerabc")), None);
+        assert_eq!(bearer_token(&headers("Bearer   ")), None);
+        assert_eq!(bearer_token(&headers("Basic abc")), None);
+    }
+
+    #[test]
+    fn messages_classify_like_typescript() {
+        assert!(matches!(
+            parse_message(&json!({"jsonrpc":"2.0","id":1,"method":"ping"})),
+            Message::Request { .. }
+        ));
+        assert!(matches!(
+            parse_message(&json!({"jsonrpc":"2.0","method":"notifications/initialized"})),
+            Message::Notification { .. }
+        ));
+        assert!(matches!(
+            parse_message(&json!({"jsonrpc":"2.0","id":1,"result":{}})),
+            Message::Response
+        ));
+        assert!(matches!(
+            parse_message(&json!({"id":1,"method":"ping"})),
+            Message::Invalid { id } if id == json!(1)
+        ));
+        assert!(matches!(
+            parse_message(&json!({"jsonrpc":"2.0","id":{},"method":"ping"})),
+            Message::Invalid { id } if id.is_null()
+        ));
+        assert_eq!(
+            negotiate_protocol_version(&json!("2024-11-05")),
+            "2024-11-05"
+        );
+        assert_eq!(
+            negotiate_protocol_version(&json!("1999")),
+            MCP_DEFAULT_PROTOCOL_VERSION
+        );
     }
 }

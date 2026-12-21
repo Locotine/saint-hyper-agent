@@ -4694,6 +4694,9 @@ impl Drop for FastToolsMcpTurnConfig {
         if let Ok(mut grants) = self.state.fast_tools_grants.lock() {
             grants.remove(&self.token);
         }
+        // Requests still running for the ended turn are cancelled, like TypeScript's
+        // terminal-turn cancellation.
+        crate::fast_tools_mcp::cancel_in_flight_requests(&self.token);
         if let Some(path) = self.temp_config_path.take() {
             let _ = std::fs::remove_file(path);
         }
@@ -4749,6 +4752,7 @@ fn prepare_fast_tools_mcp_config(
             writable,
             connectors: connectors.clone(),
             caller,
+            provider: Some(provider.to_string()),
         },
     );
     Some(FastToolsMcpTurnConfig {

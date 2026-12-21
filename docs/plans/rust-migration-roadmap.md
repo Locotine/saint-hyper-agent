@@ -121,15 +121,15 @@ Cập nhật ngày 21/12/2026. Mục tiêu là Rust hỗ trợ toàn bộ hành 
          - Test: `the_gateway_token_is_excluded_and_user_excludes_are_kept`.
       2. [x] `harness_policy.rs` render các dòng điều khiển gateway khi provider nằm trong `PROVIDERS_WITH_THREAD_SCOPED_SAINT_MCP` và gateway được mount. Dòng workspace dựa vào `workspace:write`, có thêm `saint_patch_symbol`/`saint_run_check`. Đã bỏ gợi ý riêng của Rust cho codex/antigravity.
          - Chỉ khác TS ở các dòng nhắc tới tool Rust chưa phục vụ: `saint_api_execute`, nhóm tool ẩn, `browser_*`, `device_*`, `saint_e2e_review`, phần `browser_screenshot` của dòng completion report. Thêm lại khi các tool đó được port (W2.6, mục 5 và 8 bên dưới).
-      3. Transport MCP (`fast_tools_mcp.rs`):
-         - Batch tối đa 50 thông điệp.
-         - `notifications/cancelled`.
-         - Chọn phiên bản giao thức (`2025-06-18`/`2025-03-26`/`2024-11-05`).
-         - `serverInfo`/`instructions`.
-         - 401 dạng JSON-RPC (`revoked-token`, `thread-gone`, `provider-mismatch`).
-         - Văn bản lỗi -32600/-32601/-32602.
-         - Bearer không phân biệt hoa thường.
-         - Giới hạn body 1 MiB và lỗi -32700.
+      3. [x] Transport MCP (`fast_tools_mcp.rs`) theo `httpRoute.ts`/`mcpTransport.ts`/`protocol.ts`:
+         - Batch tối đa 50 thông điệp, chạy đồng thời. Lỗi rỗng, quá 50 hoặc trùng id trả 400.
+         - Phân loại thông điệp như `parseMcpMessage`. Thông điệp sai: -32600 "Invalid JSON-RPC message.".
+         - `notifications/cancelled` huỷ request đang chạy (cùng batch hoặc POST sau). Lượt kết thúc thì huỷ mọi request của token.
+         - Chọn phiên bản giao thức. `serverInfo` `saint`/"Saint App Control"/`1.0.0`, `listChanged:false`, `instructions` (bỏ câu `browser_*`).
+         - 401 dạng JSON-RPC: thiếu hoặc sai token, `thread-gone`, `provider-mismatch` (`Grant.provider`).
+         - Lỗi -32601 `Method "x" is not supported.`, -32602 "Missing tool name.".
+         - Bearer không phân biệt hoa thường. Body tối đa 1 MiB (413), JSON hỏng trả 400 -32700.
+         - Chưa làm: hook Aegis `authorizeToolCall` và `onCapabilityDenied` (đi cùng computer tools ở W2.6).
       4. `contextPressure.ts`: trường `saint_context.contextPressure` và gợi ý fork-continue gắn vào kết quả tool (phụ thuộc chuẩn hoá payload usage ở W8).
       5. `toolDisclosure.ts`: ẩn nhóm tool, thêm `saint_tools`/`saint_tool_call`.
       6. Tên server `saint` tại `/mcp`. Rust đang dùng `saint-fast-tools`/`saint_fast_tools` tại `/api/mcp/fast-tools`, nên tên tool phía Claude khác. ACP còn thiếu fallback stdio và route bootstrap.

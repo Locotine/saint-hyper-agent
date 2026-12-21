@@ -947,6 +947,7 @@ mod tests {
             crate::fast_tools_mcp::Grant {
                 writable: true,
                 caller: None,
+                provider: None,
                 connectors: vec![(
                     "test_connector".into(),
                     format!(
