@@ -1,0 +1,138 @@
+[
+  {
+    "name": "saint_context",
+    "description": "Inspect the current Saint harness identity, caller thread/turn, and authorized coordination capabilities.",
+    "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
+    "annotations": {
+      "title": "Saint context",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    },
+    "requiredCapability": "thread:read",
+    "requiresActiveTurn": false
+  },
+  {
+    "name": "saint_list_projects",
+    "description": "List Saint projects (id, title, workspace root). System-managed containers (the Chats and Studio surfaces) are not projects and are excluded. Use before creating a thread in another project.",
+    "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
+    "annotations": {
+      "title": "List Saint projects",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    },
+    "requiredCapability": "thread:read",
+    "requiresActiveTurn": false
+  },
+  {
+    "name": "saint_list_threads",
+    "description": "Discover Saint threads by project, hierarchy, provider, model, status, title, creation source, or update window. Archived threads are hidden unless includeArchived is true.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "projectId": { "type": "string", "description": "Only threads of this project." },
+        "parentThreadId": {
+          "type": "string",
+          "description": "Only child threads of this thread (e.g. your own thread id)."
+        },
+        "provider": {
+          "type": "string",
+          "enum": [
+            "codex",
+            "claudeAgent",
+            "cursor",
+            "antigravity",
+            "grok",
+            "droid",
+            "opencode",
+            "pi",
+            "devin",
+            "omp"
+          ]
+        },
+        "model": { "type": "string", "description": "Exact model slug." },
+        "status": {
+          "type": "string",
+          "description": "Derived thread status such as working, idle, error, or waiting-for-approval."
+        },
+        "titleContains": { "type": "string", "description": "Case-insensitive title substring." },
+        "creationSource": { "type": "string", "description": "Exact thread creation source." },
+        "updatedAfter": {
+          "type": "string",
+          "description": "ISO timestamp lower bound (inclusive)."
+        },
+        "updatedBefore": {
+          "type": "string",
+          "description": "ISO timestamp upper bound (inclusive)."
+        },
+        "includeArchived": { "type": "boolean", "description": "Include archived threads." },
+        "limit": { "type": "number", "description": "Max results (default 50, max 200)." }
+      },
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "List Saint threads",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    },
+    "requiredCapability": "thread:read",
+    "requiresActiveTurn": false
+  },
+  {
+    "name": "saint_read_thread",
+    "description": "Read one Saint thread's status and recent messages (newest last). Pass nextCursor as cursor to page older messages. To read one settled long message losslessly, pass the summary's index, messageId, and messageVersion with messageOffsetChars 0, then follow messagePage.nextOffsetChars with the same identity and version.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "threadId": { "type": "string", "description": "Thread to read." },
+        "cursor": { "type": "string", "description": "Pagination cursor from a previous call." },
+        "messageLimit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100,
+          "description": "Messages per transcript page (default 20, max 100)."
+        },
+        "maxMessageChars": {
+          "type": "integer",
+          "minimum": 50,
+          "maximum": 20000,
+          "description": "Characters per message or single-message slice (default 1500, max 20000). The response reports the effective value."
+        },
+        "messageIndex": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Current transcript index of one message to read losslessly; messageId and messageVersion detect stale coordinates."
+        },
+        "messageOffsetChars": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Character offset within messageIndex (default 0); follow messagePage.nextOffsetChars until absent."
+        },
+        "messageId": {
+          "type": "string",
+          "description": "Message identity returned in each message summary; required with messageIndex."
+        },
+        "messageVersion": {
+          "type": "string",
+          "description": "Opaque version returned in each message summary; required with messageIndex so slices stay bound to one snapshot."
+        }
+      },
+      "required": ["threadId"],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Read a Saint thread",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    },
+    "requiredCapability": "thread:read",
+    "requiresActiveTurn": false
+  }
+]

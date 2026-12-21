@@ -11,6 +11,7 @@ use crate::AppState;
 pub(crate) mod automation_tools;
 mod flow_tools;
 mod target;
+mod thread_read_tools;
 mod tool_input;
 
 use automation_tools::require_thread_shell;
@@ -39,6 +40,7 @@ const PROVIDER_SESSION_CAPABILITIES: &[&str] = &[
 pub(crate) enum ToolGroup {
     Automation,
     Flow,
+    ThreadRead,
 }
 
 /// One gateway tool: its served definition and the rules checked before its handler runs.
@@ -188,6 +190,7 @@ fn tools() -> &'static [GatewayTool] {
     TOOLS.get_or_init(|| {
         let mut tools = automation_tools::tools();
         tools.extend(flow_tools::tools());
+        tools.extend(thread_read_tools::tools());
         tools
     })
 }
@@ -290,6 +293,7 @@ pub(crate) async fn call(
     let outcome = match tool.group {
         ToolGroup::Automation => automation_tools::call(state, caller, name, &args).await,
         ToolGroup::Flow => flow_tools::call(state, caller, name, &args).await,
+        ToolGroup::ThreadRead => thread_read_tools::call(state, caller, name, &args).await,
     };
     Some(match outcome {
         Ok(value) => tool_result_json(&value),

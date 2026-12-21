@@ -1235,7 +1235,7 @@ mod tests {
             turn_id: None,
         };
         let served = agent_gateway::definitions(&state, Some(&caller));
-        assert_eq!(served.len(), 12);
+        assert_eq!(served.len(), 16);
         assert_eq!(served[0]["name"], "saint_create_automation");
         assert_eq!(served[7]["name"], "saint_flow_templates");
         let _ = std::fs::remove_dir_all(tmp);

@@ -46,7 +46,7 @@ fn snapshot_error(error: impl std::fmt::Display) -> RpcError {
     RpcError::new("Failed to read orchestration snapshot.")
 }
 
-fn build_snapshot(state: &AppState, shell: bool) -> Result<Value, RpcError> {
+pub(crate) fn build_snapshot(state: &AppState, shell: bool) -> Result<Value, RpcError> {
     let db = snapshot_db(state)?;
     let mut projects = db.list_projects_json().map_err(snapshot_error)?;
     let mut spaces = db.list_spaces_json().map_err(snapshot_error)?;
