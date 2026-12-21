@@ -97,6 +97,39 @@ fn patch(
     Ok(())
 }
 
+/// The decider's checks and first event for `thread.delete`: the thread must exist and not
+/// be deleted, and a pending Claude cache review is cleared before `thread.deleted`.
+///
+/// TypeScript also refuses while a checkpoint revert is in progress. Rust reverts inside
+/// the dispatch call and records no `checkpoint.revert.started` activity, so there is no
+/// revert to wait for.
+pub(super) fn prepare_delete(
+    state: &AppState,
+    command_type: &str,
+    thread_id: &str,
+    command_id: Option<&str>,
+    now: &str,
+) -> Result<(), RpcError> {
+    let thread = require_thread(state, command_type, thread_id, false)?;
+    if thread.is_some_and(|t| !t["claudeCacheReview"].is_null()) {
+        patch(
+            state,
+            thread_id,
+            &[("claude_cache_review_json", SqlValue::Null)],
+            now,
+        )?;
+        emit_domain_event(
+            state,
+            "thread",
+            thread_id,
+            "thread.claude-cache-set",
+            command_id,
+            json!({ "threadId": thread_id, "review": null, "updatedAt": now }),
+        );
+    }
+    Ok(())
+}
+
 /// Handles `thread.archive` (`archived`) and `thread.unarchive`.
 pub(super) fn handle(
     state: &AppState,
@@ -228,7 +261,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn archive_cascades_to_subagents_and_restore_brings_them_back() {
+    async fn archive_cascades_to_subagents_restore_brings_them_back_and_delete_checks_the_thread() {
         let (state, tmp) = crate::rpc::server_and_provider::tests::isolated_state();
         let now = crate::rpc::features::now_iso();
         {
@@ -315,6 +348,31 @@ mod tests {
         assert!(again
             .message
             .contains("Thread 'root' is not archived for command 'thread.unarchive'."));
+
+        state
+            .db
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .connection()
+            .execute(
+                "UPDATE projection_threads SET claude_cache_review_json = '{}'
+                 WHERE thread_id = 'other'",
+                [],
+            )
+            .unwrap();
+        run("thread.delete", "other").await.unwrap();
+        assert!(column("other", "deleted_at").is_some());
+        assert!(column("other", "claude_cache_review_json").is_none());
+        let again = run("thread.delete", "other").await.unwrap_err();
+        assert!(again
+            .message
+            .contains("Thread 'other' was deleted and cannot handle command 'thread.delete'."));
+        let missing = run("thread.delete", "missing").await.unwrap_err();
+        assert!(missing
+            .message
+            .contains("Thread 'missing' does not exist for command 'thread.delete'."));
         drop(state);
         let _ = std::fs::remove_dir_all(&tmp);
     }

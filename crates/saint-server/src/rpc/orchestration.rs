@@ -1093,6 +1093,7 @@ pub(crate) async fn dispatch_command_scoped(
                 .get("threadId")
                 .and_then(Value::as_str)
                 .ok_or_else(|| RpcError::new("Missing threadId."))?;
+            thread_archive::prepare_delete(&state, cmd_type, thread_id, command_id, &now)?;
             state.turn_runtime.clear_queued_turns(thread_id).await;
             cancel_active_turn(&state, thread_id).await;
             if let Some(db) = &state.db {
