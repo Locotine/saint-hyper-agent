@@ -78,7 +78,7 @@ fn null_separated_paths(stdout: &str) -> Vec<String> {
 }
 
 /// TypeScript `listWorktreeTransferPaths`: untracked files plus `.worktreeinclude` matches.
-fn transfer_paths(cwd: &Path) -> Result<Vec<String>, String> {
+pub(crate) fn transfer_paths(cwd: &Path) -> Result<Vec<String>, String> {
     let mut paths = null_separated_paths(&git(
         cwd,
         &["ls-files", "--others", "--exclude-standard", "-z"],

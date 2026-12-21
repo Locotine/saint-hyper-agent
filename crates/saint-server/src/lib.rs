@@ -42,6 +42,8 @@ pub mod workspace;
 pub(crate) mod worktree_ownership;
 pub mod ws_proxy;
 
+pub(crate) mod managed_worktrees;
+
 use axum::{
     body::Body,
     extract::{ws::WebSocketUpgrade, FromRequestParts, Request, State},

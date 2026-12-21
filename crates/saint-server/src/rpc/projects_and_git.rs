@@ -1914,19 +1914,8 @@ pub async fn handle_with_scope(
                 .get("reclaimTemporaryBranch")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            let branch_before = if reclaim_temp {
-                saint_git::git_status(Path::new(wt_path))
-                    .ok()
-                    .and_then(|s| s.branch)
-                    .filter(|b| b.starts_with("saint/"))
-            } else {
-                None
-            };
-            saint_git::git_remove_worktree(cwd, wt_path, force)
-                .map_err(|e| RpcError::new(e.to_string()))?;
-            if let Some(temp_branch) = branch_before {
-                let _ = saint_git::run_git_with_env(cwd, &["branch", "-D", &temp_branch], None);
-            }
+            crate::managed_worktrees::remove_worktree(cwd, wt_path, force, reclaim_temp)
+                .map_err(RpcError::new)?;
             Ok(Value::Null)
         }
         "git.removeIndexLock" => {

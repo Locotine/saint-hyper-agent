@@ -1070,14 +1070,27 @@ pub async fn handle(
             mcp::change(&state, method, &payload).await,
         ),
         "server.listWorktrees" => {
-            let dir = state.config.worktrees_dir.clone();
-            let res = tokio::task::spawn_blocking(move || list_managed_worktrees(&dir))
-                .await
-                .map_err(|e| RpcError::new(format!("Failed to list managed worktrees: {e}")))
-                .and_then(|r| {
-                    r.map_err(|e| RpcError::new(format!("Failed to list managed worktrees: {e}")))
-                })
-                .map(|worktrees| json!({ "worktrees": worktrees }));
+            // TS lists through retention. A retention failure must not hide the real
+            // worktrees, so fall back to a plain scan.
+            let pruned = crate::managed_worktrees::prune_projected(&state).await;
+            let res = match pruned {
+                Ok(worktrees) => Ok(json!({ "worktrees": worktrees })),
+                Err(err) => {
+                    tracing::warn!(%err, "managed worktree retention failed");
+                    let dir = state.config.worktrees_dir.clone();
+                    tokio::task::spawn_blocking(move || list_managed_worktrees(&dir))
+                        .await
+                        .map_err(|e| {
+                            RpcError::new(format!("Failed to list managed worktrees: {e}"))
+                        })
+                        .and_then(|r| {
+                            r.map_err(|e| {
+                                RpcError::new(format!("Failed to list managed worktrees: {e}"))
+                            })
+                        })
+                        .map(|worktrees| json!({ "worktrees": worktrees }))
+                }
+            };
             RpcOutcome::Unary(res)
         }
         "server.listLocalServers" => {
@@ -3724,7 +3737,7 @@ fn parse_primary_worktree_path(stdout: &str) -> Option<String> {
 
 /// TS `listManagedWorktrees`: linked worktrees under the managed directory with their
 /// primary checkout, skipping entries git cannot resolve, sorted by path.
-fn list_managed_worktrees(worktrees_dir: &Path) -> std::io::Result<Vec<Value>> {
+pub(crate) fn list_managed_worktrees(worktrees_dir: &Path) -> std::io::Result<Vec<Value>> {
     let mut roots = Vec::new();
     find_linked_worktree_roots(worktrees_dir, 0, &mut roots)?;
     let mut entries: Vec<(String, String)> = roots

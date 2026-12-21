@@ -25,6 +25,16 @@ pub struct OwnedSpaceRow {
     pub owner_client_id: Option<String>,
 }
 
+/// The thread state managed-worktree retention reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManagedWorktreeThreadRow {
+    pub id: String,
+    pub archived_at: Option<String>,
+    pub deleted_at: Option<String>,
+    pub worktree_path: Option<String>,
+    pub associated_worktree_path: Option<String>,
+}
+
 /// A live thread as the ownership checks see it (its folders and project).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OwnedThreadRow {
@@ -87,6 +97,31 @@ impl SqliteStore {
                     project_id: r.get(1)?,
                     worktree_path: r.get(2)?,
                     working_directory: r.get(3)?,
+                    associated_worktree_path: r.get(4)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// TypeScript `listManagedWorktreeThreads`: every thread that records a worktree,
+    /// soft-deleted ones included, oldest first.
+    pub fn list_managed_worktree_threads(
+        &self,
+    ) -> Result<Vec<ManagedWorktreeThreadRow>, SqliteStoreError> {
+        let mut stmt = self.connection().prepare(
+            "SELECT thread_id, archived_at, deleted_at, worktree_path, associated_worktree_path
+             FROM projection_threads
+             WHERE worktree_path IS NOT NULL OR associated_worktree_path IS NOT NULL
+             ORDER BY created_at ASC, thread_id ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(ManagedWorktreeThreadRow {
+                    id: r.get(0)?,
+                    archived_at: r.get(1)?,
+                    deleted_at: r.get(2)?,
+                    worktree_path: r.get(3)?,
                     associated_worktree_path: r.get(4)?,
                 })
             })?

@@ -1931,6 +1931,9 @@ pub fn spawn_automation_scheduler(state: AppState) {
     // Hub coordinators wake on their workers' settled events through the heartbeat
     // automation (TypeScript `ProjectAgentReactor`).
     crate::project_agent::wake::spawn_wake_reactor(Arc::new(state.clone()));
+    // Managed worktree retention and snapshot expiry (TypeScript runs it with the
+    // thread retention sweep: five minutes after startup, then daily).
+    crate::managed_worktrees::spawn_retention_loop(&state);
     // Thread creations a restart interrupted are failed or compensated (TypeScript
     // `recoverInterruptedAgentGatewayOperations`).
     let recovery_state = Arc::new(state.clone());
