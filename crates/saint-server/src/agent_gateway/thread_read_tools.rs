@@ -153,7 +153,7 @@ pub(crate) fn is_ordinary_project(state: &AppState, project: &Value) -> bool {
     !legacy_home_chat
 }
 
-fn snapshot(state: &AppState) -> Result<Value, ToolFailure> {
+pub(super) fn snapshot(state: &AppState) -> Result<Value, ToolFailure> {
     crate::rpc::orchestration::build_snapshot(state, true)
         .map(super::scoped_snapshot)
         .map_err(|error| ToolFailure::Text(error.message))

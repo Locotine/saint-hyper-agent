@@ -1,0 +1,253 @@
+[
+  {
+    "name": "saint_read_kanban_board",
+    "description": "Read the durable Kanban board: projects and their columns (Draft, In Progress, Awaiting you, Done), each card with provider/model, branch/worktree, PR state, a thread summary, and its attention flags. Column and attention derive from the same shared model as the Saint board UI, so a card's column here matches what the board renders; client-only draft/optimistic overlays the UI shows are not included. Attention flags are awaiting-approval, awaiting-input, failed, stuck, needs-review — an Awaiting-you card is waiting on the human (approval or input) and cannot be moved by saint_move_kanban_card.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "projectId": {
+          "type": "string",
+          "description": "Only this project (any by default)."
+        }
+      },
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Read the Saint kanban board",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    },
+    "requiredCapability": "thread:read"
+  },
+  {
+    "name": "saint_read_kanban_card",
+    "description": "Read a single Kanban card by thread id: its column (Draft, In Progress, Awaiting you, Done), provider/model, branch/worktree, PR state, thread summary, and attention flags. Bounded and cheap — reads one thread shell rather than the whole board, so prefer it to check a single card's state without loading saint_read_kanban_board. Column and attention derive from the same shared model as the board UI.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "threadId": {
+          "type": "string",
+          "description": "Thread id of the card to read."
+        }
+      },
+      "required": ["threadId"],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Read a Saint kanban card",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    },
+    "requiredCapability": "thread:read"
+  },
+  {
+    "name": "saint_create_kanban_task",
+    "description": "Create a Kanban task from a title and optional description/prompt: starts a new Saint thread and immediately starts a turn, so the card renders In Progress while the turn is live. Reuse the returned threadId with saint_read_thread or saint_move_kanban_card. requestId is required and retries with the same requestId replay exactly-once.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "title": {
+          "type": "string",
+          "maxLength": 256,
+          "description": "Task title."
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 500000,
+          "description": "Optional task description; used as the first-turn prompt."
+        },
+        "projectId": {
+          "type": "string",
+          "description": "Project to attach the task to."
+        },
+        "model": {
+          "type": "string",
+          "description": "Model slug override (defaults to caller)."
+        },
+        "requestId": {
+          "type": "string",
+          "maxLength": 256,
+          "description": "Idempotency key."
+        }
+      },
+      "required": ["title", "requestId"],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Create a Kanban task",
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": true,
+      "openWorldHint": true
+    },
+    "requiredCapability": "thread:write",
+    "requiresActiveTurn": true
+  },
+  {
+    "name": "saint_move_kanban_card",
+    "description": "Move a Kanban card between the actionable columns. target \"inProgress\" starts (or resumes) work on the thread, optionally with a message; target \"done\" requests that a running turn settle (falls back to interrupting it). A card already in the requested column reports a no-op (alreadyInProgress / alreadyDone). Awaiting-you is a human-attention state: target \"inProgress\" reports a no-op with awaitingYou=true for pending approval/input or a stuck live turn (a failed card instead restarts through the settled-thread path), and target \"done\" is prohibited.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "threadId": {
+          "type": "string",
+          "description": "Thread id of the card to move."
+        },
+        "target": {
+          "type": "string",
+          "enum": ["inProgress", "done"]
+        },
+        "message": {
+          "type": "string",
+          "maxLength": 500000,
+          "description": "Prompt/message for the started turn. Required when restarting a settled thread (a card outside In Progress with a completed turn)."
+        }
+      },
+      "required": ["threadId", "target"],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Move a Kanban card",
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false
+    },
+    "requiredCapability": "thread:write",
+    "requiresActiveTurn": true
+  },
+  {
+    "name": "saint_create_kanban_draft",
+    "description": "Create a Kanban draft card from a local-checkout thread: starts a new Saint thread without starting a turn, so the card renders in Draft until saint_move_kanban_card starts its work with a message. Optional description is stored as the thread notes. requestId is required as the in-flight concurrency key but drafts are not idempotent: every call creates one thread, so never retry blindly — check the board first.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "title": {
+          "type": "string",
+          "maxLength": 256,
+          "description": "Task title."
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 16384,
+          "description": "Optional task description; stored as the thread notes."
+        },
+        "projectId": {
+          "type": "string",
+          "description": "Project to attach the draft to."
+        },
+        "model": {
+          "type": "string",
+          "description": "Model slug override (defaults to caller)."
+        },
+        "requestId": {
+          "type": "string",
+          "maxLength": 256,
+          "description": "Concurrency key for this draft request."
+        }
+      },
+      "required": ["title", "requestId"],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Create a Kanban draft",
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false
+    },
+    "requiredCapability": "thread:write",
+    "requiresActiveTurn": true
+  },
+  {
+    "name": "saint_delete_kanban_card",
+    "description": "Delete a Kanban card: permanently deletes the thread behind the card in your own project. Works from any column; archived threads and other projects are rejected. This cannot be undone.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "threadId": {
+          "type": "string",
+          "description": "Thread id of the card to delete."
+        }
+      },
+      "required": ["threadId"],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Delete a Kanban card",
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false
+    },
+    "requiredCapability": "thread:write",
+    "requiresActiveTurn": true
+  },
+  {
+    "name": "saint_update_kanban_card",
+    "description": "Edit a Kanban card's title and/or description (stored as the thread notes) in your own project. Provide at least one of title/description. Works from any column; archived threads and other projects are rejected. Starts and settles no work — use saint_move_kanban_card for that.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "threadId": {
+          "type": "string",
+          "description": "Thread id of the card to edit."
+        },
+        "title": {
+          "type": "string",
+          "maxLength": 256,
+          "description": "New title."
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 16384,
+          "description": "New description; stored as the thread notes."
+        }
+      },
+      "required": ["threadId"],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Update a Kanban card",
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false
+    },
+    "requiredCapability": "thread:write",
+    "requiresActiveTurn": true
+  },
+  {
+    "name": "saint_set_kanban_goal",
+    "description": "Set the persistent goal on a card's thread in your own project, from any column including live cards. Pass null or an empty string to clear the goal. Archived threads and other projects are rejected.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "threadId": {
+          "type": "string",
+          "description": "Thread id of the card whose goal to set."
+        },
+        "goal": {
+          "type": ["string", "null"],
+          "maxLength": 500000,
+          "description": "Persistent objective. Pass null or an empty string to clear it."
+        }
+      },
+      "required": ["threadId", "goal"],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Set a Kanban card goal",
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false
+    },
+    "requiredCapability": "thread:write",
+    "requiresActiveTurn": true
+  }
+]

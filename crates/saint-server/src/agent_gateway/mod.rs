@@ -24,6 +24,7 @@ mod flow_tools;
 mod hub_work;
 mod inline_visual_spec;
 mod inline_visual_tools;
+mod kanban_tools;
 mod model_capabilities;
 mod project_agent_tools;
 mod sap_tools;
@@ -113,6 +114,7 @@ pub(crate) enum ToolGroup {
     Diagnostics,
     Flow,
     InlineVisual,
+    Kanban,
     ProjectAgent,
     Sap,
     ThreadRead,
@@ -274,7 +276,9 @@ fn tools() -> &'static [GatewayTool] {
         tools.extend(automation_tools::tools());
         tools.extend(flow_tools::tools());
         tools.extend(sap_tools::tools());
-        // TypeScript serves the to-do tools after the kanban tools, near the end.
+        // TypeScript serves the kanban tools after the browser, editor and file tools, then
+        // the to-do tools.
+        tools.extend(kanban_tools::tools());
         tools.extend(todo_tools::tools());
         tools.extend(inline_visual_tools::tools());
         // TypeScript serves the project agent tools and then the Hub tools last.
@@ -408,6 +412,7 @@ async fn dispatch(
         ToolGroup::ThreadRead => thread_read_tools::call(state, caller, name, args).await,
         ToolGroup::ThreadWrite => thread_write_tools::call(state, caller, name, args).await,
         ToolGroup::InlineVisual => inline_visual_tools::call(state, caller, name, args).await,
+        ToolGroup::Kanban => kanban_tools::call(state, caller, name, args).await,
         ToolGroup::ProjectAgent => project_agent_tools::call(state, caller, name, args).await,
         ToolGroup::Sap => sap_tools::call(state, caller, name, args).await,
         ToolGroup::Todo => todo_tools::call(state, caller, name, args).await,
