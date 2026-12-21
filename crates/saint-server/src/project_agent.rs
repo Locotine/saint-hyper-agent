@@ -2469,6 +2469,7 @@ fn handle_exclude_thread(state: &AppState, params: Value) -> Result<Value, RpcEr
         entry
     };
     save_receipt(state, request_id, project_id, "excludeThread", &entry);
+    schedule_digest(state, project_id);
     Ok(entry)
 }
 
@@ -2567,26 +2568,25 @@ fn digest_profile_key(settings: &Value) -> String {
     )
 }
 
-async fn handle_refresh_digest(
-    state: &AppState,
-    params: Value,
-    backfill: bool,
-) -> Result<Value, RpcError> {
-    let request_id = req_str(&params, "requestId")?;
-    let project_id = req_str(&params, "projectId")?;
-    require_hub(state, project_id)?;
-    let lock = state
+/// The per-hub digest lock and its generation cache.
+async fn digest_lock(state: &AppState, project_id: &str) -> DigestLock {
+    state
         .digest_refreshes
         .lock()
         .await
         .entry(project_id.to_owned())
         .or_default()
-        .clone();
-    let mut cache = lock.lock().await;
-    if let Some(prev) = replay_receipt(state, request_id)? {
-        return Ok(prev);
-    }
-    require_hub(state, project_id)?;
+        .clone()
+}
+
+/// Indexes the hub's threads and regenerates its digest unless its input is unchanged.
+/// The caller holds the hub's [`digest_lock`].
+async fn regenerate_digest(
+    state: &AppState,
+    project_id: &str,
+    backfill: bool,
+    cache: &mut Option<(String, Option<std::time::Instant>)>,
+) -> Result<(), RpcError> {
     let settings = crate::rpc::server_and_provider::load_settings(state);
     let selection = &settings["textGenerationModelSelection"];
     let profile_key = digest_profile_key(&settings);
@@ -2707,6 +2707,97 @@ async fn handle_refresh_digest(
             Ok(())
         })?;
     }
+    Ok(())
+}
+
+/// TypeScript `PROJECT_AGENT_DIGEST_DEBOUNCE_MS`.
+const DIGEST_DEBOUNCE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Hubs with a scheduled digest pass pending, and hubs whose debounce timer is armed.
+#[derive(Default)]
+pub(crate) struct DigestSchedule {
+    pending: std::collections::HashSet<String>,
+    timers: std::collections::HashSet<String>,
+}
+
+fn digest_schedule(state: &AppState) -> std::sync::MutexGuard<'_, DigestSchedule> {
+    state
+        .digest_schedule
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// TypeScript `scheduleDigest`: hub state changed, so regenerate the digest once the burst
+/// settles. One debounce timer per hub; a schedule that lands while a generation runs
+/// queues one more pass instead of being dropped.
+pub(crate) fn schedule_digest(state: &AppState, project_id: &str) {
+    {
+        let mut schedule = digest_schedule(state);
+        schedule.pending.insert(project_id.to_string());
+        if !schedule.timers.insert(project_id.to_string()) {
+            return;
+        }
+    }
+    let state = state.clone();
+    let project_id = project_id.to_string();
+    tokio::spawn(async move {
+        tokio::time::sleep(DIGEST_DEBOUNCE).await;
+        drain_digest_queue(&state, &project_id).await;
+    });
+}
+
+/// Generates until the hub's pending flag stays clear, then releases its timer (TypeScript
+/// `runDigestQueue` plus the timer release).
+async fn drain_digest_queue(state: &AppState, project_id: &str) {
+    loop {
+        digest_schedule(state).pending.remove(project_id);
+        let lock = digest_lock(state, project_id).await;
+        let mut cache = lock.lock().await;
+        let hub = with_db(state, |guard| {
+            guard
+                .get_project_json(project_id)
+                .map_err(|e| RpcError::new(e.to_string()))
+        })
+        .ok()
+        .flatten()
+        .is_some_and(|p| p["kind"] == "group");
+        if !hub {
+            break;
+        }
+        if let Err(err) = regenerate_digest(state, project_id, false, &mut cache).await {
+            tracing::debug!(%project_id, err = %err.message, "scheduled digest skipped");
+        }
+        drop(cache);
+        if !digest_schedule(state).pending.contains(project_id) {
+            break;
+        }
+    }
+    let rearm = {
+        let mut schedule = digest_schedule(state);
+        schedule.timers.remove(project_id);
+        // A schedule that landed between the last pending check and the timer release.
+        schedule.pending.contains(project_id)
+    };
+    if rearm {
+        schedule_digest(state, project_id);
+    }
+}
+
+async fn handle_refresh_digest(
+    state: &AppState,
+    params: Value,
+    backfill: bool,
+) -> Result<Value, RpcError> {
+    let request_id = req_str(&params, "requestId")?;
+    let project_id = req_str(&params, "projectId")?;
+    require_hub(state, project_id)?;
+    let lock = digest_lock(state, project_id).await;
+    let mut cache = lock.lock().await;
+    if let Some(prev) = replay_receipt(state, request_id)? {
+        return Ok(prev);
+    }
+    require_hub(state, project_id)?;
+    regenerate_digest(state, project_id, backfill, &mut cache).await?;
     let overview = build_overview(state, project_id)?;
     save_receipt(
         state,
@@ -4137,6 +4228,37 @@ mod tests {
         assert!(!activity_summaries(&state, "config-updated")
             .iter()
             .any(|s| s == "Restarted coordinator."));
+        drop(state);
+        let _ = std::fs::remove_dir_all(tmp);
+    }
+
+    #[tokio::test]
+    async fn scheduled_digests_debounce_a_burst_into_one_generation() {
+        let (state, tmp) = isolated_state();
+        configured_hub(&state, &tmp).await;
+        let digest = |state: &AppState| {
+            state
+                .db
+                .as_ref()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .get_project_agent_digest("hub-1")
+                .unwrap()
+        };
+        let before = digest(&state);
+        schedule_digest(&state, "hub-1");
+        schedule_digest(&state, "hub-1");
+        assert!(digest_schedule(&state).timers.contains("hub-1"));
+        assert!(digest_schedule(&state).pending.contains("hub-1"));
+        assert_eq!(digest(&state), before);
+        // What the debounce timer runs once it fires.
+        drain_digest_queue(&state, "hub-1").await;
+        assert!(!digest_schedule(&state).timers.contains("hub-1"));
+        assert!(!digest_schedule(&state).pending.contains("hub-1"));
+        // No text generation provider in tests: the scheduled pass records a failed digest.
+        let after = digest(&state).expect("scheduled digest");
+        assert_ne!(Some(&after), before.as_ref());
         drop(state);
         let _ = std::fs::remove_dir_all(tmp);
     }

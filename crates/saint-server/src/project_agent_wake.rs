@@ -275,8 +275,13 @@ async fn ingest_and_follow(state: &Arc<AppState>, input: &SettledEvent<'_>) -> R
     let Some(ingested) = ingest_settled_thread_event(state, input)? else {
         return Ok(());
     };
+    let mut rewritten = false;
     if let Some(tracked) = &ingested.tracked {
-        super::worker_monitor::record_tracked_event(state, tracked).await;
+        rewritten = super::worker_monitor::record_tracked_event(state, tracked).await;
+    }
+    // Hub state changed: a new inbox row, a rewritten report, or a coordinator turn.
+    if ingested.inserted || rewritten || ingested.coordinator {
+        super::schedule_digest(state, &ingested.project_id);
     }
     if ingested.wake {
         let project_id = ingested.project_id;
@@ -311,6 +316,10 @@ pub(super) async fn ingest_health_event(
 /// What one recorded hub thread event still needs once the store is released.
 struct Ingested {
     project_id: String,
+    /// A new inbox row was recorded.
+    inserted: bool,
+    /// The event came from the hub's coordinator (nothing else to follow up).
+    coordinator: bool,
     /// A new wake-eligible inbox row was recorded.
     wake: bool,
     /// The event belongs to a tracked worker: settlement report and monitor rows.
@@ -380,7 +389,14 @@ fn ingest_settled_thread_event(
                 None,
                 &summary,
             )?;
-            return Ok(None);
+            // Coordinator turns still change what the digest should say.
+            return Ok(Some(Ingested {
+                project_id: route.project_id,
+                inserted: false,
+                coordinator: true,
+                wake: false,
+                tracked: None,
+            }));
         }
         let eligible = if route.managed_worker {
             WORKER_WAKE_EVENT_TYPES.contains(&event_type)
@@ -413,6 +429,8 @@ fn ingest_settled_thread_event(
             });
         Ok(Some(Ingested {
             project_id: route.project_id,
+            inserted,
+            coordinator: false,
             wake: inserted && eligible,
             tracked,
         }))
@@ -690,7 +708,7 @@ pub(crate) async fn process_pending_wakes(
                     run_id
                 }
             };
-            with_store(state, |store| {
+            let recorded = with_store(state, |store| {
                 let to_row = sql(store.get_project_agent_inbox_event(project_id, &to))?;
                 sql(store.save_project_agent_wake_cursor(
                     project_id,
@@ -712,7 +730,11 @@ pub(crate) async fn process_pending_wakes(
                     None,
                     &format!("Resumed interrupted coordinator continuation {run_id}."),
                 )
-            })
+            });
+            if recorded.is_ok() {
+                super::schedule_digest(state, project_id);
+            }
+            recorded
         }
         Plan::Dispatch {
             eligible,
@@ -770,7 +792,7 @@ pub(crate) async fn process_pending_wakes(
                     run_id
                 }
             };
-            with_store(state, |store| {
+            let recorded = with_store(state, |store| {
                 sql(store.save_project_agent_wake_cursor(
                     project_id,
                     &ProjectAgentWakeCursor {
@@ -791,7 +813,11 @@ pub(crate) async fn process_pending_wakes(
                         "Dispatched coordinator continuation {run_id}. Later events remain queued."
                     ),
                 )
-            })
+            });
+            if recorded.is_ok() {
+                super::schedule_digest(state, project_id);
+            }
+            recorded
         }
     }
 }

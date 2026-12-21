@@ -1121,6 +1121,9 @@ fn complete(
     if let Some(record) = attached {
         super::hub_work::notify_changed(state, &record);
     }
+    if let Some(project_id) = &hub {
+        crate::project_agent::schedule_digest(state, project_id);
+    }
     Ok(())
 }
 

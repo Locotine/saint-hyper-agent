@@ -332,23 +332,28 @@ pub(super) struct TrackedEvent {
 /// The settlement report, monitor row and roll-up for one tracked worker event (the tail of
 /// TypeScript `ingestSettledThreadEvent`). Failures are logged: the inbox row is already
 /// durable, so the wake still goes out.
-pub(super) async fn record_tracked_event(state: &Arc<AppState>, event: &TrackedEvent) {
+/// `true` when the settlement report was rewritten.
+pub(super) async fn record_tracked_event(state: &Arc<AppState>, event: &TrackedEvent) -> bool {
+    let mut rewritten = false;
     if should_materialize_report(&event.event_type) {
-        if let Err(err) = write_settlement_report(state, event) {
-            tracing::warn!(thread_id = %event.thread_id, %err, "worker settlement report failed");
+        match write_settlement_report(state, event) {
+            Ok(written) => rewritten = written,
+            Err(err) => {
+                tracing::warn!(thread_id = %event.thread_id, %err, "worker settlement report failed");
+            }
         }
     }
     if !event.inserted {
-        return;
+        return rewritten;
     }
     let worker = match read(state, |s| {
         s.find_project_agent_managed_worker_by_thread(&event.thread_id)
     }) {
         Ok(Some(worker)) => worker,
-        Ok(None) => return,
+        Ok(None) => return rewritten,
         Err(err) => {
             tracing::warn!(thread_id = %event.thread_id, %err, "managed worker lookup failed");
-            return;
+            return rewritten;
         }
     };
     let shell = read(state, |s| s.get_thread_shell_json(&event.thread_id))
@@ -372,9 +377,10 @@ pub(super) async fn record_tracked_event(state: &Arc<AppState>, event: &TrackedE
     if let Err(err) = record_worker_monitor_event(state, &input).await {
         tracing::warn!(thread_id = %event.thread_id, %err, "worker monitor row failed");
     }
+    rewritten
 }
 
-fn write_settlement_report(state: &AppState, event: &TrackedEvent) -> Result<(), String> {
+fn write_settlement_report(state: &AppState, event: &TrackedEvent) -> Result<bool, String> {
     let shell = read(state, |s| s.get_thread_shell_json(&event.thread_id))?;
     let messages = if shell.is_some() {
         read(state, |s| s.list_thread_messages_json(&event.thread_id))?
@@ -417,7 +423,7 @@ fn write_settlement_report(state: &AppState, event: &TrackedEvent) -> Result<(),
     )
     .unwrap_or(false);
     if !(event.inserted || rewritten) {
-        return Ok(());
+        return Ok(false);
     }
     let goal_id = match event.task_id.as_deref() {
         Some(task_id) => read(state, |s| {
@@ -462,7 +468,7 @@ fn write_settlement_report(state: &AppState, event: &TrackedEvent) -> Result<(),
             )
         });
     }
-    Ok(())
+    Ok(rewritten)
 }
 
 /// One settle or stuck event of a managed worker (TypeScript `recordWorkerMonitorEvent`).
