@@ -33,6 +33,7 @@ pub const THREAD_METADATA_PATCH_COLUMNS: &[&str] = &[
     "sidechat_last_activity_at",
     "sidechat_expired_at",
     "settled_at",
+    "snoozed_until",
     "snooze_reminder_at",
     "goal_started_at",
     "goal_paused_at",

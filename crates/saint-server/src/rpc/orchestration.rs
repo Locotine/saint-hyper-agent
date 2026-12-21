@@ -30,6 +30,7 @@ use crate::{
 pub(crate) mod client_thread_commands;
 pub(crate) mod native_subagents;
 pub mod sidechat;
+mod thread_archive;
 pub(crate) mod thread_metadata;
 
 fn now_iso() -> String {
@@ -430,7 +431,7 @@ fn slugify(input: &str) -> String {
     }
 }
 
-fn record_command_receipt(
+pub(super) fn record_command_receipt(
     state: &AppState,
     command_id: Option<&str>,
     aggregate_kind: &str,
@@ -1057,33 +1058,14 @@ pub(crate) async fn dispatch_command_scoped(
                 .get("threadId")
                 .and_then(Value::as_str)
                 .ok_or_else(|| RpcError::new("Missing threadId."))?;
-            let archived = cmd_type == "thread.archive";
-            if let Some(db) = &state.db {
-                // The projection keeps the event's time: archive cleanup compares them.
-                let _ = db
-                    .lock()
-                    .unwrap()
-                    .set_thread_archived_at(thread_id, archived, &now);
-            }
-            let (ev_type, ev_payload) = if archived {
-                (
-                    "thread.archived",
-                    json!({ "threadId": thread_id, "archivedAt": now, "updatedAt": now }),
-                )
-            } else {
-                (
-                    "thread.unarchived",
-                    json!({ "threadId": thread_id, "unarchivedAt": now, "updatedAt": now }),
-                )
-            };
-            let seq =
-                emit_domain_event(&state, "thread", thread_id, ev_type, command_id, ev_payload);
-            emit_shell_thread_upserted(&state, thread_id, seq);
-            record_command_receipt(&state, command_id, "thread", thread_id, seq);
-            if archived {
-                crate::thread_lifecycle::after_thread_archived(&state, thread_id, &now);
-            }
-            Ok(json!({ "sequence": seq }))
+            thread_archive::handle(
+                &state,
+                cmd_type,
+                thread_id,
+                command_id,
+                &now,
+                cmd_type == "thread.archive",
+            )
         }
         "thread.pin" | "thread.unpin" => {
             let thread_id = payload
