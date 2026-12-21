@@ -4685,6 +4685,8 @@ struct FastToolsMcpTurnConfig {
     url: String,
     token: String,
     temp_config_path: Option<PathBuf>,
+    /// The session may write workspace files through Saint tools (`workspace:write`).
+    writable: bool,
 }
 
 impl Drop for FastToolsMcpTurnConfig {
@@ -4755,6 +4757,7 @@ fn prepare_fast_tools_mcp_config(
         url,
         token: token.to_string(),
         temp_config_path,
+        writable,
     })
 }
 
@@ -4961,8 +4964,13 @@ fn build_provider_command(
             }
             // Saint's host policy and subagents, as the TypeScript adapter gave the SDK session.
             // Passed as files: a multi-line argument does not survive a `.cmd` shim on Windows.
-            let policy =
-                crate::harness_policy::claude_system_prompt_append(fast_tools_mcp.is_some());
+            let policy = crate::harness_policy::claude_system_prompt_append(
+                crate::harness_policy::HarnessCapabilities::for_provider(
+                    provider,
+                    fast_tools_mcp.is_some(),
+                    fast_tools_mcp.is_some_and(|mcp| mcp.writable),
+                ),
+            );
             if let Some(path) = crate::harness_policy::content_file("txt", &policy) {
                 cmd.arg("--append-system-prompt-file").arg(path);
             }
@@ -5332,22 +5340,20 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
         let prompt = if provider == "claudeAgent" || slash_command {
             req.prompt.clone()
         } else {
-            let fast_tools_hint = if fast_tools_mcp.is_some()
-                && matches!(provider.as_str(), "codex" | "antigravity")
-            {
-                "Use available Saint MCP tools for workspace operations. Prefer saint_repo_map for orientation, saint_code_search for matches, saint_code_read for targeted reads and saint_batch for independent calls. Use relative paths and respect approval requirements.\n\n"
-            } else {
-                ""
-            };
             let host_context = if current_resume_id.is_none() {
+                let capabilities = crate::harness_policy::HarnessCapabilities::for_provider(
+                    &provider,
+                    fast_tools_mcp.is_some(),
+                    writable,
+                );
                 format!(
                     "{}\n\n",
-                    crate::harness_policy::saint_host_context(fast_tools_mcp.is_some())
+                    crate::harness_policy::saint_host_context(capabilities)
                 )
             } else {
                 String::new()
             };
-            format!("{host_context}{fast_tools_hint}{}", req.prompt)
+            format!("{host_context}{}", req.prompt)
         };
         // 1. Unified ACP JSON-RPC path (`antigravity`, `cursor`, `devin`, `droid`, `grok`, `omp`).
         //    Default Antigravity & ACP providers to ACP first; fall back cleanly to CLI print mode if ACP cannot start.

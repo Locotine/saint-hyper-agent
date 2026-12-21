@@ -119,7 +119,8 @@ Cập nhật ngày 21/12/2026. Mục tiêu là Rust hỗ trợ toàn bộ hành 
          - Codex (exec và app-server) thêm `-c shell_environment_policy.exclude=[…]`, gộp với danh sách exclude của người dùng trong `config.toml` (TS bỏ qua nếu người dùng tự khai báo bảng này).
          - Bỏ việc gán `SAINT_FAST_TOOLS_MCP_URL`/`TOKEN` vào env của mọi provider. Claude vẫn nhận token qua header của `--mcp-config`.
          - Test: `the_gateway_token_is_excluded_and_user_excludes_are_kept`.
-      2. `harness_policy.rs` vẫn nói "Saint MCP control is unavailable" dù gateway đã chạy. Thiếu các dòng điều khiển gateway của `harnessPolicy.ts`. Dòng workspace còn thiếu `saint_patch_symbol` và `saint_run_check`.
+      2. [x] `harness_policy.rs` render các dòng điều khiển gateway khi provider nằm trong `PROVIDERS_WITH_THREAD_SCOPED_SAINT_MCP` và gateway được mount. Dòng workspace dựa vào `workspace:write`, có thêm `saint_patch_symbol`/`saint_run_check`. Đã bỏ gợi ý riêng của Rust cho codex/antigravity.
+         - Chỉ khác TS ở các dòng nhắc tới tool Rust chưa phục vụ: `saint_api_execute`, nhóm tool ẩn, `browser_*`, `device_*`, `saint_e2e_review`, phần `browser_screenshot` của dòng completion report. Thêm lại khi các tool đó được port (W2.6, mục 5 và 8 bên dưới).
       3. Transport MCP (`fast_tools_mcp.rs`):
          - Batch tối đa 50 thông điệp.
          - `notifications/cancelled`.

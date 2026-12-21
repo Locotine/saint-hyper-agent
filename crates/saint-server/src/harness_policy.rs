@@ -2,9 +2,10 @@
 //! (TypeScript `agentGateway/harnessPolicy.ts`, `ClaudeAdapter.buildClaudeSdkSubagents` and
 //! `@saint/shared/agentMentions`).
 //!
-//! The policy is truthful about this server: the Rust server mounts the Saint Fast Tools MCP
-//! for workspace operations but no thread-scoped Saint gateway, so sessions are told they
-//! cannot create or change Saint threads, projects, or automations.
+//! The policy is truthful about this server: sessions with the thread-scoped Saint gateway get
+//! the gateway-control rules, but only for tools this server serves (no Code Mode, browser,
+//! device, or E2E review tools, and no hidden tool groups yet). Sessions without it are told
+//! they cannot create or change Saint threads, projects, or automations.
 
 use serde_json::{json, Map, Value};
 
@@ -12,9 +13,69 @@ pub const SAINT_HARNESS_POLICY_VERSION: &str = "2026-12-12.1";
 
 const FOCUS_CONTRACT: &str = "Work directly: do not restate the request or re-summarize files you just read; when facts are missing, call a tool instead of speculating; batch independent reads and searches in one turn; once checks pass, stop and report.";
 
-/// One policy text for a provider session. `fast_tools` says whether the Saint Fast Tools MCP
-/// is mounted for this turn.
-pub fn render_saint_harness_policy(fast_tools: bool) -> String {
+/// What a provider session can reach (TypeScript `SaintHarnessCapabilities`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HarnessCapabilities {
+    /// The thread-scoped Saint gateway MCP is mounted for this session.
+    pub gateway_control: bool,
+    /// The session has `workspace:write`, so the Saint patch tools are advertised.
+    pub workspace_write: bool,
+}
+
+/// Providers whose Saint MCP connection is scoped to one thread (TypeScript
+/// `PROVIDERS_WITH_THREAD_SCOPED_SAINT_MCP`).
+const PROVIDERS_WITH_THREAD_SCOPED_SAINT_MCP: [&str; 10] = [
+    "codex",
+    "claudeAgent",
+    "antigravity",
+    "cursor",
+    "grok",
+    "droid",
+    "devin",
+    "opencode",
+    "pi",
+    "omp",
+];
+
+impl HarnessCapabilities {
+    /// TypeScript `providerHasSaintGatewayControl`.
+    pub fn for_provider(provider: &str, gateway_mounted: bool, workspace_write: bool) -> Self {
+        Self {
+            gateway_control: gateway_mounted
+                && PROVIDERS_WITH_THREAD_SCOPED_SAINT_MCP.contains(&provider),
+            workspace_write,
+        }
+    }
+}
+
+/// The gateway-control rules of TypeScript `renderSaintHarnessPolicy`, limited to the tools
+/// this server serves.
+fn gateway_control_lines(workspace_write: bool) -> Vec<&'static str> {
+    let mut lines = vec![
+        "Use the saint_* tools for Saint threads, projects, automations, and coordination. Detailed rules live in each tool description.",
+    ];
+    if workspace_write {
+        lines.push("Start unfamiliar workspaces with saint_repo_map, then prefer saint_code_read (outline/symbol/lines), saint_code_search, saint_write_file (for new files), saint_patch_lines/saint_patch_json/saint_patch_symbol/saint_replace_in_files, saint_batch, and saint_run_check over native reads, oldText rewrites, shell file writes, or raw test logs.");
+    }
+    lines.extend([
+        "Give a completion report: outcome, checks, limitations. No secrets or invented proof.",
+        "Diagnose threads with saint_list_threads, saint_read_thread, saint_read_thread_activity, saint_read_thread_events, saint_read_thread_runtime_events, and saint_diagnose_thread before SQLite or process logs.",
+        "After creating a pull request for the current thread's own deliverable, call saint_set_thread_pull_request; never for one the thread only reviews, references, or discusses.",
+        "Provider-native subagent or Task tools do not create Saint threads and must not substitute for an explicit request to create Saint threads.",
+        "Hub roles come from the server: the coordinator routes assigned hub work and owns hub automations; workers do their assigned work and cannot create threads or message other threads. Other conversations retain ordinary thread tools.",
+        "For a plural thread request, submit one exact saint_create_threads plan whose array length is the requested count. If it fails before returning an operationId, correct the plan and reuse its requestId; after an operationId, retry the same requestId and exact plan. No replacement threads without a new user request.",
+        "Select provider, model, and options only from saint_capabilities.targetConstruction; never guess a slug or silently substitute. Codex options.reasoningEffort and Claude Agent options.effort are not interchangeable.",
+        "For results, repeat saint_wait_for_threads with runIds until allTerminal, then synthesize. Await native subagents.",
+        // Inline visuals are not Beta-only (`BETA_ONLY_FEATURES` is empty), so always offered.
+        "When a chart, table, or comparison says more than prose, call saint_show_visual and place its block in your reply.",
+        "Prefer saint_create_automation with suggested: true unless the user explicitly asked to create one.",
+        "An automation-dispatched turn carries a run envelope in the current user message only, never in a later manual follow-up such as \"continue\". Such a turn saves durable context with saint_update_automation_memory and must finish with saint_report_automation_result (\"silent\" only for a successful run needing no attention). Never call this tool for a manual follow-up turn.",
+    ]);
+    lines
+}
+
+/// One policy text for a provider session (TypeScript `renderSaintHarnessPolicy`).
+pub fn render_saint_harness_policy(capabilities: HarnessCapabilities) -> String {
     let mut lines = vec![
         format!("[Saint harness policy {SAINT_HARNESS_POLICY_VERSION}]"),
         "You are running inside Saint. Saint is the host and harness for this session.".to_string(),
@@ -24,25 +85,30 @@ pub fn render_saint_harness_policy(fast_tools: bool) -> String {
         "Think in the user's language.".to_string(),
         FOCUS_CONTRACT.to_string(),
     ];
-    if fast_tools {
-        lines.push("Start unfamiliar workspaces with saint_repo_map, then prefer saint_code_read (outline/symbol/lines), saint_code_search, saint_write_file (for new files), saint_patch_lines/saint_patch_json/saint_replace_in_files and saint_batch over native reads, oldText rewrites, or shell file writes.".to_string());
+    if capabilities.gateway_control {
+        lines.extend(
+            gateway_control_lines(capabilities.workspace_write)
+                .into_iter()
+                .map(str::to_string),
+        );
+    } else {
+        lines.push("Saint MCP control is unavailable in this provider session. Do not claim that Saint threads, projects, or automations were created or changed.".to_string());
+        lines.push("Provider-native subagent or Task tools do not create Saint threads. If the user explicitly requests Saint resource management, explain that this session cannot perform it.".to_string());
     }
-    lines.push("Saint MCP control is unavailable in this provider session. Do not claim that Saint threads, projects, or automations were created or changed.".to_string());
-    lines.push("Provider-native subagent or Task tools do not create Saint threads. If the user explicitly requests Saint resource management, explain that this session cannot perform it.".to_string());
     lines.join("\n")
 }
 
 /// The private host-context block a provider without a system-prompt option gets once, at the
 /// start of its session (TypeScript `takeSaintHarnessPolicyForSession`).
-pub fn saint_host_context(fast_tools: bool) -> String {
+pub fn saint_host_context(capabilities: HarnessCapabilities) -> String {
     format!(
         "<saint_host_context>\n{}\n</saint_host_context>",
-        render_saint_harness_policy(fast_tools)
+        render_saint_harness_policy(capabilities)
     )
 }
 
 /// Claude's `--append-system-prompt` (TypeScript `buildEmbeddedClaudeSystemPromptAppend`).
-pub fn claude_system_prompt_append(fast_tools: bool) -> String {
+pub fn claude_system_prompt_append(capabilities: HarnessCapabilities) -> String {
     [
         "You are running inside Saint, a coding app that embeds the Claude Agent SDK.",
         "Do not present the host app as Claude Code unless the user is explicitly asking about Claude Code.",
@@ -50,7 +116,7 @@ pub fn claude_system_prompt_append(fast_tools: bool) -> String {
         "When the user asks about the current project, codebase, or repository, proactively inspect files in the current working directory before asking the user where to look.",
         "When spawning subagents, set the Agent tool's `model` parameter and pick reasoning effort by choosing a worker-<tier> subagent type (worker-low, worker-medium, worker-high, worker-xhigh).",
         "Honor explicit user instructions about a subagent's model or effort verbatim; otherwise match task complexity: mechanical work → haiku or worker-low, standard work → sonnet or worker-medium, hard reasoning → opus or fable with worker-high and above.",
-        &render_saint_harness_policy(fast_tools),
+        &render_saint_harness_policy(capabilities),
     ]
     .join("\n")
 }
@@ -313,11 +379,31 @@ mod tests {
 
     #[test]
     fn policy_is_truthful_about_gateway_control() {
-        let policy = render_saint_harness_policy(true);
-        assert!(policy.starts_with("[Saint harness policy 2026-12-12.1]"));
-        assert!(policy.contains("Saint MCP control is unavailable"));
-        assert!(policy.contains("saint_repo_map"));
-        assert!(!render_saint_harness_policy(false).contains("saint_repo_map"));
-        assert!(saint_host_context(false).starts_with("<saint_host_context>\n"));
+        let none = render_saint_harness_policy(HarnessCapabilities::default());
+        assert!(none.starts_with("[Saint harness policy 2026-12-12.1]"));
+        assert!(none.contains("Saint MCP control is unavailable"));
+        assert!(!none.contains("saint_repo_map"));
+
+        let read_only = HarnessCapabilities::for_provider("codex", true, false);
+        let policy = render_saint_harness_policy(read_only);
+        assert!(!policy.contains("Saint MCP control is unavailable"));
+        assert!(policy.contains("saint_create_threads plan"));
+        assert!(!policy.contains("saint_repo_map"));
+        // Tools this server does not serve are never advertised.
+        for missing in [
+            "saint_api_execute",
+            "saint_tool_call",
+            "browser_",
+            "device_",
+            "saint_e2e_review",
+        ] {
+            assert!(!policy.contains(missing), "{missing}");
+        }
+
+        let writable = HarnessCapabilities::for_provider("claudeAgent", true, true);
+        let policy = render_saint_harness_policy(writable);
+        assert!(policy.contains("saint_patch_symbol") && policy.contains("saint_run_check"));
+        assert!(!HarnessCapabilities::for_provider("gemini", true, true).gateway_control);
+        assert!(saint_host_context(writable).starts_with("<saint_host_context>\n"));
     }
 }
