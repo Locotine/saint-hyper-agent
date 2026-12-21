@@ -490,7 +490,11 @@ pub(crate) fn endpoints(state: &AppState) -> Vec<(String, String)> {
 }
 
 /// The environment variable that carries the gateway token to Codex.
-pub(crate) const CODEX_GATEWAY_TOKEN_ENV: &str = "SAINT_FAST_TOOLS_MCP_TOKEN";
+pub(crate) const CODEX_GATEWAY_TOKEN_ENV: &str = "SAINT_AGENT_GATEWAY_TOKEN";
+
+/// The Saint gateway's MCP server name in every provider's config (TypeScript
+/// `SAINT_MCP_SERVER_NAME`), so Claude names its tools `mcp__saint__*`.
+pub(crate) const SAINT_MCP_SERVER_NAME: &str = "saint";
 
 /// Keeps the gateway token out of the shell commands Codex runs (TypeScript
 /// `buildCodexMcpConfigToml` adds `[shell_environment_policy] exclude`). Codex defaults to
@@ -990,7 +994,7 @@ mod codex_shell_tests {
             args(&home),
             [
                 "-c",
-                "shell_environment_policy.exclude=[\"SAINT_FAST_TOOLS_MCP_TOKEN\"]"
+                "shell_environment_policy.exclude=[\"SAINT_AGENT_GATEWAY_TOKEN\"]"
             ]
         );
         std::fs::write(
@@ -1000,7 +1004,7 @@ mod codex_shell_tests {
         .unwrap();
         assert_eq!(
             args(&home)[1],
-            "shell_environment_policy.exclude=[\"AWS_*\",\"SAINT_FAST_TOOLS_MCP_TOKEN\"]"
+            "shell_environment_policy.exclude=[\"AWS_*\",\"SAINT_AGENT_GATEWAY_TOKEN\"]"
         );
         let _ = std::fs::remove_dir_all(home);
     }

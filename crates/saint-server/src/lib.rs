@@ -588,10 +588,6 @@ pub fn build_router(state: AppState) -> Router {
                 get(http_native::get_lan_relay_session),
             )
             .route(
-                "/api/mcp/fast-tools",
-                post(fast_tools_mcp::post_mcp_fast_tools),
-            )
-            .route(
                 "/api/mcp/connectors/{id}",
                 post(rpc::server_and_provider::mcp::forward)
                     .delete(rpc::server_and_provider::mcp::forward)

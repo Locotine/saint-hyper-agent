@@ -4717,7 +4717,7 @@ fn prepare_fast_tools_mcp_config(
     // A turn without an absolute workspace gets no Saint MCP server.
     cwd.filter(|v| std::path::Path::new(v).is_absolute())?;
     let token = Uuid::new_v4().to_string();
-    let url = format!("http://127.0.0.1:{port}/api/mcp/fast-tools");
+    let url = format!("http://127.0.0.1:{port}/mcp");
     let connectors = if writable {
         super::server_and_provider::mcp::endpoints(state)
     } else {
@@ -4728,7 +4728,7 @@ fn prepare_fast_tools_mcp_config(
             std::env::temp_dir().join(format!("saint-fast-tools-mcp-{}.json", Uuid::new_v4()));
         let mut cfg = json!({
             "mcpServers": {
-                "saint-fast-tools": {
+                "saint": {
                     "type": "http",
                     "url": url,
                     "headers": {
@@ -5088,13 +5088,13 @@ fn build_provider_command(
                 cmd.args([
                     "-c",
                     &format!(
-                        "mcp_servers.saint_fast_tools.url={}",
+                        "mcp_servers.saint.url={}",
                         serde_json::to_string(&mcp.url).unwrap_or_default()
                     ),
                     "-c",
-                    "mcp_servers.saint_fast_tools.bearer_token_env_var=\"SAINT_FAST_TOOLS_MCP_TOKEN\"",
+                    "mcp_servers.saint.bearer_token_env_var=\"SAINT_AGENT_GATEWAY_TOKEN\"",
                 ]);
-                cmd.env("SAINT_FAST_TOOLS_MCP_TOKEN", &mcp.token);
+                cmd.env(super::server_and_provider::mcp::CODEX_GATEWAY_TOKEN_ENV, &mcp.token);
                 super::server_and_provider::mcp::configure_codex(&mut cmd, &mcp.connectors);
                 let codex_home = super::server_and_provider::codex_home(settings, instance_id)
                     .ok()
@@ -6803,7 +6803,7 @@ mod search_tests {
                 let json: Value =
                     serde_json::from_slice(&std::fs::read(path.as_ref().unwrap()).unwrap())
                         .unwrap();
-                let server = &json["mcpServers"]["saint-fast-tools"];
+                let server = &json["mcpServers"]["saint"];
                 assert_eq!(server["url"], config.url);
                 assert_eq!(
                     server["headers"]["Authorization"],

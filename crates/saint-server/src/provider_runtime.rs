@@ -1294,7 +1294,7 @@ where
 
     let mut mcp_servers_val = match (params.fast_tools_mcp_url, params.fast_tools_mcp_token) {
         (Some(url), Some(token)) => json!([{
-            "name": "saint-fast-tools",
+            "name": crate::rpc::server_and_provider::mcp::SAINT_MCP_SERVER_NAME,
             "type": "http",
             "url": url,
             "headers": [{ "name": "Authorization", "value": format!("Bearer {token}") }],
@@ -1793,13 +1793,13 @@ where
         cmd.args([
             "-c",
             &format!(
-                "mcp_servers.saint_fast_tools.url={}",
+                "mcp_servers.saint.url={}",
                 serde_json::to_string(url).unwrap_or_default()
             ),
             "-c",
-            "mcp_servers.saint_fast_tools.bearer_token_env_var=\"SAINT_FAST_TOOLS_MCP_TOKEN\"",
+            "mcp_servers.saint.bearer_token_env_var=\"SAINT_AGENT_GATEWAY_TOKEN\"",
         ]);
-        cmd.env("SAINT_FAST_TOOLS_MCP_TOKEN", token);
+        cmd.env(crate::rpc::server_and_provider::mcp::CODEX_GATEWAY_TOKEN_ENV, token);
         crate::rpc::server_and_provider::mcp::configure_codex(&mut cmd, params.connectors);
         let codex_home = params
             .codex_home

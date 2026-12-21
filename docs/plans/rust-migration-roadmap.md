@@ -141,7 +141,10 @@ Cập nhật ngày 21/12/2026. Mục tiêu là Rust hỗ trợ toàn bộ hành 
          - Khi có tool bị ẩn thì thêm `saint_tools` và `saint_tool_call`. `saint_tool_call` chạy tool bên trong như lệnh gọi trực tiếp.
          - Harness policy có lại dòng "Hidden tool groups".
          - Gợi ý context pressure dùng dạng `saint_tool_call(...)` khi caller không phải Claude và không phải flow step.
-      6. Tên server `saint` tại `/mcp`. Rust đang dùng `saint-fast-tools`/`saint_fast_tools` tại `/api/mcp/fast-tools`, nên tên tool phía Claude khác. ACP còn thiếu fallback stdio và route bootstrap.
+      6. Tên server và URL:
+         - [x] Mọi provider đăng ký server `saint` tại `/mcp`, nên tool phía Claude tên `mcp__saint__*` khớp nhãn trên web. Token Codex đọc từ `SAINT_AGENT_GATEWAY_TOKEN`. Đã bỏ route `/api/mcp/fast-tools`.
+         - [ ] ACP: TS chỉ gửi HTTP khi agent khai báo `mcpCapabilities.http`, nếu không thì chạy proxy stdio (`SAINT_AGENT_GATEWAY_URL`/`TOKEN`) và đổi token qua `POST /mcp/bootstrap` (token dùng một lần, hạn 30 s). Rust luôn gửi HTTP. Cần một proxy stdio phía Rust (ví dụ subcommand của `saint-server`) cùng route bootstrap.
+         - [ ] Kiểm tra việc mount server cho OpenCode, Pi và plugin Antigravity CLI (TS `mcpInjection.ts`).
       7. `sessionLease.ts` và `inFlightRequestRegistry.ts`:
          - Token theo phiên provider, không theo lượt; write authority bị thu hồi khi lượt kết thúc.
          - Stop huỷ các lệnh gọi tool đang chạy.
