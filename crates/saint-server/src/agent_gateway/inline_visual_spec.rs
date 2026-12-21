@@ -36,6 +36,22 @@ pub(super) enum Js {
 }
 
 impl Js {
+    /// A JSON value as written (object keys in the order the value holds them).
+    pub(super) fn from_value(value: &Value) -> Js {
+        match value {
+            Value::Null => Js::Null,
+            Value::Bool(b) => Js::Bool(*b),
+            Value::Number(n) => Js::Num(n.as_f64().unwrap_or_default()),
+            Value::String(s) => Js::Str(s.clone()),
+            Value::Array(items) => Js::Arr(items.iter().map(Js::from_value).collect()),
+            Value::Object(map) => Js::Obj(
+                map.iter()
+                    .map(|(k, v)| (k.clone(), Js::from_value(v)))
+                    .collect(),
+            ),
+        }
+    }
+
     pub(super) fn stringify(&self, out: &mut String) {
         match self {
             Js::Null => out.push_str("null"),

@@ -209,7 +209,27 @@ impl SqliteStore {
         result_json: &str,
         now: &str,
     ) -> Result<(), SqliteStoreError> {
+        self.complete_gateway_operation_with(operation_id, result_json, now, |_| Ok(Ok(())))?
+            .map_err(|message| {
+                SqliteStoreError::Sqlite(rusqlite::Error::InvalidParameterName(message))
+            })
+    }
+
+    /// [`Self::complete_gateway_operation`] with tracking that belongs to the same transaction
+    /// (TypeScript `operationStore.complete(input, tracking)`): when `tracking` refuses, nothing
+    /// is completed and its message is returned.
+    pub fn complete_gateway_operation_with<T>(
+        &self,
+        operation_id: &str,
+        result_json: &str,
+        now: &str,
+        tracking: impl FnOnce(&Self) -> Result<Result<T, String>, SqliteStoreError>,
+    ) -> Result<Result<T, String>, SqliteStoreError> {
         let tx = self.conn.unchecked_transaction()?;
+        let tracked = match tracking(self)? {
+            Ok(tracked) => tracked,
+            Err(message) => return Ok(Err(message)),
+        };
         tx.execute(
             "UPDATE agent_gateway_operations
              SET status = 'completed', result_json = ?2, error_json = NULL, updated_at = ?3
@@ -232,7 +252,7 @@ impl SqliteStore {
             params![operation_id],
         )?;
         tx.commit()?;
-        Ok(())
+        Ok(Ok(tracked))
     }
 
     /// TypeScript `markCompensating`.

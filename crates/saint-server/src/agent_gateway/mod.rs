@@ -12,11 +12,14 @@ pub(crate) mod automation_tools;
 mod completion_delivery;
 mod create_threads;
 mod creation_input;
+mod delegated_attachments;
 pub(crate) use completion_delivery::{claim_creator_context, spawn_completion_delivery};
 pub(crate) use create_threads::recover_interrupted_operations as recover_interrupted_creations;
 pub(crate) use diagnostic_tools::read_owner_page as read_owner_thread_diagnostics;
+pub(crate) use hub_work::spawn_hub_work_queue;
 mod diagnostic_tools;
 mod flow_tools;
+mod hub_work;
 mod inline_visual_spec;
 mod inline_visual_tools;
 mod model_capabilities;
@@ -103,6 +106,7 @@ const PROVIDER_SESSION_CAPABILITIES: &[&str] = &[
 pub(crate) enum ToolGroup {
     Automation,
     Create,
+    HubWork,
     Diagnostics,
     Flow,
     InlineVisual,
@@ -269,6 +273,8 @@ fn tools() -> &'static [GatewayTool] {
         // TypeScript serves the to-do tools after the kanban tools, near the end.
         tools.extend(todo_tools::tools());
         tools.extend(inline_visual_tools::tools());
+        // TypeScript serves the Hub tools last.
+        tools.extend(hub_work::tools());
         tools
     })
 }
@@ -391,6 +397,7 @@ async fn dispatch(
     match group {
         ToolGroup::Automation => automation_tools::call(state, caller, name, args).await,
         ToolGroup::Create => create_threads::call(state, caller, name, args).await,
+        ToolGroup::HubWork => hub_work::call(state, caller, name, args).await,
         ToolGroup::Diagnostics => diagnostic_tools::call(state, caller, name, args).await,
         ToolGroup::Flow => flow_tools::call(state, caller, name, args).await,
         ToolGroup::ThreadRead => thread_read_tools::call(state, caller, name, args).await,

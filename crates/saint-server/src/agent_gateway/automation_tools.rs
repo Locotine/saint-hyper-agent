@@ -257,8 +257,8 @@ pub(super) fn privilege(runtime_mode: &str) -> u8 {
 pub(super) enum HubRole {
     /// Runs the coordinator of this hub project.
     Coordinator(String),
-    /// Works for a hub.
-    Worker,
+    /// Works for this hub project.
+    Worker(String),
     None,
 }
 
@@ -287,7 +287,7 @@ pub(super) fn hub_role(state: &AppState, caller: &Value) -> Result<HubRole, Tool
             _ => None,
         },
     );
-    Ok(worker.map_or(HubRole::None, |_| HubRole::Worker))
+    Ok(worker.map_or(HubRole::None, HubRole::Worker))
 }
 
 /// TypeScript `assertCallerMayDriveThread`: a caller may not drive a thread that runs with more
@@ -313,7 +313,9 @@ pub(super) fn assert_caller_may_drive_thread(
     }
     // TypeScript `ProjectAgentService.assertCallerMayDriveManagedThread`.
     let coordinator = match hub_role(state, caller)? {
-        HubRole::Worker => return Err("Workers cannot create further workers by default.".into()),
+        HubRole::Worker(_) => {
+            return Err("Workers cannot create further workers by default.".into())
+        }
         HubRole::Coordinator(hub) => Some(hub),
         HubRole::None => None,
     };
@@ -1255,8 +1257,10 @@ mod tests {
         };
         let served = agent_gateway::definitions(&state, Some(&caller));
         // TypeScript order: 6 thread reads, 4 diagnostics, 2 creations, 5 thread writes,
-        // 7 automations, then flows.
-        assert_eq!(served.len(), 38);
+        // 7 automations, flows and the rest, then the Hub tools.
+        assert_eq!(served.len(), 41);
+        assert_eq!(served[38]["name"], "saint_hub_list_work");
+        assert_eq!(served[40]["name"], "saint_hub_cancel_work");
         assert_eq!(served[37]["name"], "saint_show_visual");
         assert_eq!(served[29]["name"], "saint_ask");
         assert_eq!(served[36]["name"], "saint_update_todo");

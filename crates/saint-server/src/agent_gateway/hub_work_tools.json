@@ -1,0 +1,71 @@
+[
+  {
+    "name": "saint_hub_list_work",
+    "description": "Read durable Hub task cards, queue state and progress revisions for your Hub.",
+    "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
+    "annotations": {
+      "title": "Read Hub work",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    },
+    "requiredCapability": "thread:read"
+  },
+  {
+    "name": "saint_hub_update_progress",
+    "description": "Persist your own Hub task checklist. Pass the last progress revision (0 initially). Checklist completion does not finish the task or release its worker slot.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "workItemId": { "type": "string" },
+        "expectedRevision": { "type": "integer", "minimum": 0 },
+        "summary": { "type": "string", "maxLength": 2000 },
+        "steps": {
+          "type": "array",
+          "maxItems": 32,
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": { "type": "string" },
+              "text": { "type": "string" },
+              "status": { "type": "string", "enum": ["pending", "inProgress", "completed"] }
+            },
+            "required": ["id", "text", "status"],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": ["workItemId", "expectedRevision", "steps"],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Update Hub progress",
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false
+    },
+    "requiredCapability": "thread:write",
+    "requiresActiveTurn": true
+  },
+  {
+    "name": "saint_hub_cancel_work",
+    "description": "Cancel queued or idle Hub work. Stop active workers using the existing interrupt tool before cancelling.",
+    "inputSchema": {
+      "type": "object",
+      "properties": { "workItemId": { "type": "string" } },
+      "required": ["workItemId"],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Cancel Hub work",
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false
+    },
+    "requiredCapability": "thread:write",
+    "requiresActiveTurn": true
+  }
+]

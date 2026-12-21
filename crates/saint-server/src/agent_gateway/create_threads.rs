@@ -41,6 +41,73 @@ const OPERATION_FAILED_REPLAY: &str =
     "The original thread-creation operation failed; it will not create replacement threads.";
 const CREATION_PLAN_LOCKED: &str = "This caller turn already committed a different thread-creation plan. A new user turn is required for another plan.";
 
+/// Who a creation runs for (TypeScript `GatewayCreationContext`).
+pub(super) enum CreationContext {
+    /// A provider session's tool call, bound to its active turn.
+    Session(GatewayCaller),
+    /// The Hub queue starting one admitted work item for its coordinator.
+    HubWork {
+        coordinator_thread_id: String,
+        record: Value,
+        batch_id: String,
+        inherited_runtime_mode: Option<String>,
+    },
+}
+
+impl CreationContext {
+    fn caller_thread_id(&self) -> &str {
+        match self {
+            Self::Session(caller) => &caller.thread_id,
+            Self::HubWork {
+                coordinator_thread_id,
+                ..
+            } => coordinator_thread_id,
+        }
+    }
+
+    fn work_item_id(&self) -> Option<&str> {
+        match self {
+            Self::Session(_) => None,
+            Self::HubWork { record, .. } => record["id"].as_str(),
+        }
+    }
+
+    /// The operation's turn scope: the session's turn, or `hub-work:<id>`.
+    fn caller_turn_id(&self) -> Option<String> {
+        match self {
+            Self::Session(caller) => caller.turn_id.clone(),
+            Self::HubWork { .. } => self.work_item_id().map(|id| format!("hub-work:{id}")),
+        }
+    }
+
+    fn principal_kind(&self) -> &'static str {
+        match self {
+            Self::Session(_) => "provider-session",
+            Self::HubWork { .. } => "hub-work",
+        }
+    }
+
+    /// The turn created threads name as their source.
+    fn source_turn_id(&self) -> Option<String> {
+        match self {
+            Self::Session(caller) => caller.turn_id.clone(),
+            Self::HubWork { record, .. } => record["delegationTurnId"]
+                .as_str()
+                .or(record["sourceMessages"][0]["turnId"].as_str())
+                .map(ToString::to_string),
+        }
+    }
+
+    /// TypeScript `assertAuthority`: the session's turn is still running, or the Hub may
+    /// still start this item.
+    fn assert_authority(&self, state: &AppState) -> Result<(), ToolFailure> {
+        match self {
+            Self::Session(caller) => Ok(assert_caller_turn_active(state, caller)?),
+            Self::HubWork { record, .. } => super::hub_work::assert_work_authority(state, record),
+        }
+    }
+}
+
 pub(super) fn tools() -> Vec<GatewayTool> {
     load_tools(include_str!("create_thread_tools.json"), ToolGroup::Create)
 }
@@ -145,19 +212,21 @@ async fn create_with_hub_queue(
     input: Value,
 ) -> ToolResult {
     let caller_shell = require_thread_shell(state, &caller.thread_id)?;
-    if let HubRole::Coordinator(_) = hub_role(state, &caller_shell)? {
-        return Err(GatewayError::new(
-            "hub_work_unavailable",
-            "A hub coordinator creates workers through the Hub work queue, which this server does not run yet.",
-            None,
-        )
-        .into());
+    if let HubRole::Coordinator(hub) = hub_role(state, &caller_shell)? {
+        return super::hub_work::submit(state, caller, &caller_shell, &hub, &input).await;
     }
-    // The saga runs as its own task: a cancelled MCP request must not stop it halfway, so a
-    // claimed plan always completes or compensates.
+    run_detached(state, CreationContext::Session(caller.clone()), input).await
+}
+
+/// Runs the saga as its own task: a cancelled MCP request must not stop it halfway, so a
+/// claimed plan always completes or compensates.
+pub(super) async fn run_detached(
+    state: &Arc<AppState>,
+    context: CreationContext,
+    input: Value,
+) -> ToolResult {
     let task_state = state.clone();
-    let task_caller = caller.clone();
-    tokio::spawn(async move { run(&task_state, &task_caller, input).await })
+    tokio::spawn(async move { run(&task_state, &context, input).await })
         .await
         .map_err(|e| ToolFailure::Text(format!("Thread creation stopped unexpectedly: {e}")))?
 }
@@ -294,7 +363,11 @@ fn idempotency_conflict(request_id: &str, operation_id: &str) -> ToolFailure {
 }
 
 /// TypeScript `awaitCreationReplay`: waits for the request that owns the plan to finish.
-async fn await_replay(state: &AppState, caller: &GatewayCaller, operation_id: &str) -> ToolResult {
+async fn await_replay(
+    state: &AppState,
+    context: &CreationContext,
+    operation_id: &str,
+) -> ToolResult {
     let deadline =
         std::time::Instant::now() + std::time::Duration::from_millis(CREATION_REPLAY_WAIT_MS);
     let mut operation = db_read(state, |db| db.gateway_operation_by_id(operation_id))?;
@@ -303,11 +376,11 @@ async fn await_replay(state: &AppState, caller: &GatewayCaller, operation_id: &s
         .is_some_and(|op| op.status != "completed" && op.status != "failed")
         && std::time::Instant::now() < deadline
     {
-        assert_caller_turn_active(state, caller)?;
+        context.assert_authority(state)?;
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         operation = db_read(state, |db| db.gateway_operation_by_id(operation_id))?;
     }
-    assert_caller_turn_active(state, caller)?;
+    context.assert_authority(state)?;
     match operation {
         Some(op) if op.status == "completed" => Ok(stored_result(&op)),
         Some(op) if op.status == "failed" => Err(operation_failed(&op)),
@@ -347,7 +420,7 @@ fn pull_request_selector(reference: &str) -> Option<(u64, Option<String>)> {
     Some((number, Some(repository)))
 }
 
-fn git_stdout(cwd: &Path, args: &[&str]) -> Result<String, String> {
+pub(super) fn git_stdout(cwd: &Path, args: &[&str]) -> Result<String, String> {
     saint_git::run_git_with_env(cwd, args, None)
         .map(|out| out.trim().to_string())
         .map_err(|e| e.to_string())
@@ -392,15 +465,6 @@ async fn resolve_worktree_ref(
     })
 }
 
-/// TypeScript `ProjectAgentService.assertCallerMayCreateThreadInProject` for a caller that is
-/// not a coordinator: workers may not delegate.
-fn assert_may_create_in_project(state: &AppState, caller_shell: &Value) -> Result<(), ToolFailure> {
-    if matches!(hub_role(state, caller_shell)?, HubRole::Worker) {
-        return Err("Workers cannot create further workers by default.".into());
-    }
-    Ok(())
-}
-
 /// TypeScript `interactionModeForGatewayTarget`.
 fn interaction_mode(target: &Value) -> &'static str {
     if target["provider"] == "opencode" && target["options"]["agent"] == "plan" {
@@ -410,12 +474,26 @@ fn interaction_mode(target: &Value) -> &'static str {
     }
 }
 
+/// TypeScript `autoRuntimeModeSelectionIssue(...) !== null`: Auto runs only on Codex, Claude
+/// Code (models confirmed to support it) and Antigravity.
+fn auto_mode_unsupported(mode: &str, target: &Value) -> bool {
+    if mode != "auto" {
+        return false;
+    }
+    match target["provider"].as_str() {
+        Some("codex" | "antigravity") => false,
+        Some("claudeAgent") => target["supportsAutoMode"] != true,
+        _ => true,
+    }
+}
+
 /// Prepares one plan entry: project, target, environment, runtime mode and worktree source.
 async fn prepare(
     state: &Arc<AppState>,
     caller_shell: &Value,
     operation_id: &str,
     availabilities: &HashMap<&'static str, super::target::ProviderAvailability>,
+    inherited_runtime_mode: Option<&str>,
     index: usize,
     spec: &Value,
 ) -> Result<Prepared, ToolFailure> {
@@ -451,10 +529,19 @@ async fn prepare(
     let caller_mode = caller_shell["runtimeMode"]
         .as_str()
         .unwrap_or("approval-required");
-    let runtime_mode = match spec["runtimeMode"].as_str() {
-        Some(mode) => mode,
-        None if caller_mode == "auto" => "approval-required",
-        None => caller_mode,
+    // An inherited default may need a stricter mode on a different provider; explicit
+    // requests reach validation unchanged.
+    let inherited = inherited_runtime_mode.map(|mode| {
+        if auto_mode_unsupported(mode, &target) {
+            "approval-required"
+        } else {
+            mode
+        }
+    });
+    let runtime_mode = match (spec["runtimeMode"].as_str(), inherited) {
+        (Some(mode), _) | (None, Some(mode)) => mode,
+        (None, None) if caller_mode == "auto" => "approval-required",
+        (None, None) => caller_mode,
     }
     .to_string();
     if privilege(&runtime_mode) > privilege(caller_mode) {
@@ -619,14 +706,13 @@ fn record_worktree_in_plan(
 /// Creates one entry's worktree and records its ownership, then its thread and first turn.
 async fn dispatch_entry(
     state: &Arc<AppState>,
-    caller: &GatewayCaller,
-    caller_shell: &Value,
+    context: &CreationContext,
     operation_id: &str,
     entry: &Prepared,
     created_worktrees: &mut Vec<CreatedWorktree>,
     created_threads: &mut Vec<usize>,
 ) -> ToolResult {
-    assert_caller_turn_active(state, caller)?;
+    context.assert_authority(state)?;
     let mut branch = None;
     let mut worktree_path = None;
     let mut associated_ref = None;
@@ -695,8 +781,12 @@ async fn dispatch_entry(
     }
 
     let mode = interaction_mode(&entry.target);
-    assert_caller_turn_active(state, caller)?;
-    assert_may_create_in_project(state, caller_shell)?;
+    context.assert_authority(state)?;
+    super::hub_work::assert_caller_may_create_thread_in_project(
+        state,
+        context.caller_thread_id(),
+        &entry.project_id,
+    )?;
     let thread_id = entry.id("threadId");
     let mut create = json!({
         "type": "thread.create",
@@ -711,12 +801,12 @@ async fn dispatch_entry(
         "branch": branch,
         "worktreePath": worktree_path,
         "creationSource": "saint_mcp",
-        "sourceThreadId": caller.thread_id,
+        "sourceThreadId": context.caller_thread_id(),
         "gatewayOperationId": operation_id,
         "gatewayOperationIndex": entry.index,
         "createdAt": now(),
     });
-    if let Some(turn_id) = &caller.turn_id {
+    if let Some(turn_id) = context.source_turn_id() {
         create["sourceTurnId"] = json!(turn_id);
     }
     if worktree_path.is_some() {
@@ -727,7 +817,27 @@ async fn dispatch_entry(
     dispatch(state, create).await?;
     created_threads.push(entry.index);
 
-    assert_caller_turn_active(state, caller)?;
+    context.assert_authority(state)?;
+    let attachments = match context {
+        CreationContext::Session(_) => Vec::new(),
+        CreationContext::HubWork { record, .. } => {
+            let sources = record["sourceMessages"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            let state = state.clone();
+            let (thread, message) = (thread_id.clone(), entry.id("messageId"));
+            let key = record["id"].as_str().unwrap_or_default().to_string();
+            tokio::task::spawn_blocking(move || {
+                super::delegated_attachments::clone_delegated_attachments(
+                    &state, &sources, &thread, &message, &key,
+                )
+            })
+            .await
+            .map_err(|e| e.to_string())??
+        }
+    };
+    context.assert_authority(state)?;
     dispatch(
         state,
         json!({
@@ -738,7 +848,7 @@ async fn dispatch_entry(
                 "messageId": entry.id("messageId"),
                 "role": "user",
                 "text": entry.spec["prompt"],
-                "attachments": [],
+                "attachments": attachments,
             },
             "modelSelection": entry.target,
             "dispatchMode": "queue",
@@ -751,7 +861,7 @@ async fn dispatch_entry(
     .await?;
     // The dispatch can outlive the caller turn; a child started in that window is compensated
     // with the rest of the operation.
-    assert_caller_turn_active(state, caller)?;
+    context.assert_authority(state)?;
     Ok(json!({
         "index": entry.index,
         "threadId": thread_id,
@@ -942,9 +1052,82 @@ async fn append_recap(state: &Arc<AppState>, caller: &GatewayCaller, result: &Va
     }
 }
 
-/// TypeScript `run` for a provider session.
-async fn run(state: &Arc<AppState>, caller: &GatewayCaller, input: Value) -> ToolResult {
-    let Some(turn_id) = caller.turn_id.clone() else {
+/// TypeScript `operationStore.complete` with the Hub tracking that belongs to the same
+/// transaction: a coordinator's threads become managed workers, and a Hub work item gets its
+/// worker. A refused tracking step completes nothing, so the operation is compensated.
+fn complete(
+    state: &AppState,
+    context: &CreationContext,
+    operation_id: &str,
+    request_id: &str,
+    prepared: &[Prepared],
+    result: &Value,
+) -> Result<(), ToolFailure> {
+    let caller_thread_id = context.caller_thread_id();
+    let hub = super::hub_work::managed_worker_hub(state, caller_thread_id)?;
+    let threads: Vec<(String, String, Option<String>)> = result["threads"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|thread| {
+            let index = thread["index"].as_u64().unwrap_or_default() as usize;
+            (
+                thread["threadId"].as_str().unwrap_or_default().to_string(),
+                thread["title"].as_str().unwrap_or_default().to_string(),
+                prepared
+                    .iter()
+                    .find(|p| p.index == index)
+                    .and_then(|p| p.spec["prompt"].as_str())
+                    .map(ToString::to_string),
+            )
+        })
+        .collect();
+    let batch_id = match context {
+        CreationContext::HubWork { batch_id, .. } => batch_id.clone(),
+        CreationContext::Session(_) => operation_id.to_string(),
+    };
+    let work_item = context.work_item_id().map(ToString::to_string);
+    let now = now();
+    let (events, attached) = db_write(state, |db| {
+        db.complete_gateway_operation_with(operation_id, &result.to_string(), &now, |db| {
+            let mut events = Vec::new();
+            if let Some(project_id) = &hub {
+                match db.record_managed_workers(
+                    &saint_sqlite::repo_hub_work::ManagedWorkerBatch {
+                        project_id,
+                        coordinator_thread_id: caller_thread_id,
+                        request_id,
+                        batch_id: &batch_id,
+                        threads: &threads,
+                        now: &now,
+                    },
+                )? {
+                    Ok(recorded) => events = recorded,
+                    Err(message) => return Ok(Err(message)),
+                }
+            }
+            let mut attached = None;
+            if let (Some(work_item), Some((worker, _, _))) = (&work_item, threads.first()) {
+                match super::hub_work::attach_worker_in(db, work_item, worker)? {
+                    Ok(record) => attached = Some(record),
+                    Err(message) => return Ok(Err(message)),
+                }
+            }
+            Ok(Ok((events, attached)))
+        })
+    })?
+    .map_err(ToolFailure::Text)?;
+    super::hub_work::publish_project_events(state, events);
+    if let Some(record) = attached {
+        super::hub_work::notify_changed(state, &record);
+    }
+    Ok(())
+}
+
+/// TypeScript `run`.
+async fn run(state: &Arc<AppState>, context: &CreationContext, input: Value) -> ToolResult {
+    let caller_thread_id = context.caller_thread_id().to_string();
+    let Some(turn_id) = context.caller_turn_id() else {
         return Err(GatewayError::new(
             "caller_turn_inactive",
             "Thread creation requires an active caller turn.",
@@ -952,25 +1135,27 @@ async fn run(state: &Arc<AppState>, caller: &GatewayCaller, input: Value) -> Too
         )
         .into());
     };
-    let key = format!("{}\u{0}{turn_id}", caller.thread_id);
+    let key = format!("{caller_thread_id}\u{0}{turn_id}");
     with_plan_lock(key, async {
         // Host economy: an agent may not add threads while memory is critical or seats are full.
         // An unreadable host sample refuses nothing, as TypeScript before its first sample.
-        if let Some(reason) = crate::rpc::server_and_provider::spawn_refusal(state)
-            .await
-            .ok()
-            .flatten()
-        {
-            return Err(GatewayError::new("host_busy", reason, None).into());
+        if let CreationContext::Session(_) = context {
+            if let Some(reason) = crate::rpc::server_and_provider::spawn_refusal(state)
+                .await
+                .ok()
+                .flatten()
+            {
+                return Err(GatewayError::new("host_busy", reason, None).into());
+            }
         }
-        let caller_shell = require_thread_shell(state, &caller.thread_id)?;
+        let caller_shell = require_thread_shell(state, &caller_thread_id)?;
         let request_id = input["requestId"].as_str().unwrap_or_default().to_string();
         let operation_id = format!(
             "gateway:create:{}",
             stable_gateway_digest(
                 &json!({
-                    "principalKind": "provider-session",
-                    "principalId": caller.thread_id,
+                    "principalKind": context.principal_kind(),
+                    "principalId": caller_thread_id,
                     "callerTurnId": turn_id,
                     "requestId": request_id,
                 }),
@@ -988,10 +1173,10 @@ async fn run(state: &Arc<AppState>, caller: &GatewayCaller, input: Value) -> Too
         let fingerprint = stable_gateway_digest(&identity, 64);
 
         if let Some(existing) =
-            db_read(state, |db| db.gateway_operation_by_scope(&caller.thread_id, &turn_id))?
+            db_read(state, |db| db.gateway_operation_by_scope(&caller_thread_id, &turn_id))?
         {
-            assert_caller_turn_active(state, caller)?;
-            if existing.request_id != request_id {
+            context.assert_authority(state)?;
+            if matches!(context, CreationContext::Session(_)) && existing.request_id != request_id {
                 return Err(plan_locked(&existing));
             }
             if existing.fingerprint != fingerprint {
@@ -1000,11 +1185,20 @@ async fn run(state: &Arc<AppState>, caller: &GatewayCaller, input: Value) -> Too
             return match existing.status.as_str() {
                 "completed" => Ok(stored_result(&existing)),
                 "failed" => Err(operation_failed(&existing)),
-                _ => await_replay(state, caller, &existing.operation_id).await,
+                _ => await_replay(state, context, &existing.operation_id).await,
             };
         }
-        // TypeScript `authorizeManagedGoalCreation`: a hub worker does not delegate.
-        assert_may_create_in_project(state, &caller_shell)?;
+        let specs_count = input["threads"].as_array().map_or(0, Vec::len);
+        if let CreationContext::Session(_) = context {
+            super::hub_work::authorize_managed_goal_creation(state, &caller_thread_id, specs_count)?;
+        }
+        let inherited_runtime_mode = match context {
+            CreationContext::HubWork {
+                inherited_runtime_mode,
+                ..
+            } => inherited_runtime_mode.clone(),
+            CreationContext::Session(_) => None,
+        };
         let specs = input["threads"].as_array().cloned().unwrap_or_default();
         if specs.iter().any(|spec| spec.get("branchName").is_some()) {
             return Err("\"branchName\" is no longer supported for managed worktrees. Saint creates a managed temporary branch and renames it after the first prompt; create additional branches inside the new thread if needed.".into());
@@ -1013,7 +1207,16 @@ async fn run(state: &Arc<AppState>, caller: &GatewayCaller, input: Value) -> Too
         let mut prepared = Vec::with_capacity(specs.len());
         for (index, spec) in specs.iter().enumerate() {
             prepared.push(
-                prepare(state, &caller_shell, &operation_id, &availabilities, index, spec).await?,
+                prepare(
+                    state,
+                    &caller_shell,
+                    &operation_id,
+                    &availabilities,
+                    inherited_runtime_mode.as_deref(),
+                    index,
+                    spec,
+                )
+                .await?,
             );
         }
         let planned: Vec<&String> = prepared
@@ -1024,13 +1227,13 @@ async fn run(state: &Arc<AppState>, caller: &GatewayCaller, input: Value) -> Too
         if unique.len() != planned.len() {
             return Err("The creation plan resolves multiple entries to the same generated worktree path.".into());
         }
-        assert_caller_turn_active(state, caller)?;
+        context.assert_authority(state)?;
 
         let plan = plan_json(&prepared);
         let (reservation, operation) = db_write(state, |db| {
             db.reserve_gateway_operation(&NewGatewayOperation {
                 operation_id: &operation_id,
-                caller_thread_id: &caller.thread_id,
+                caller_thread_id: &caller_thread_id,
                 caller_turn_id: &turn_id,
                 request_id: &request_id,
                 fingerprint: &fingerprint,
@@ -1051,12 +1254,12 @@ async fn run(state: &Arc<AppState>, caller: &GatewayCaller, input: Value) -> Too
                 return Err(operation_failed(&operation));
             }
             GatewayReservation::Replay if operation.status != "reserved" => {
-                return await_replay(state, caller, &operation_id).await;
+                return await_replay(state, context, &operation_id).await;
             }
             _ => {}
         }
         if !db_write(state, |db| db.mark_gateway_operation_dispatching(&operation_id, &now()))? {
-            return await_replay(state, caller, &operation_id).await;
+            return await_replay(state, context, &operation_id).await;
         }
 
         let mut created_worktrees = Vec::new();
@@ -1066,8 +1269,7 @@ async fn run(state: &Arc<AppState>, caller: &GatewayCaller, input: Value) -> Too
         for entry in &prepared {
             match dispatch_entry(
                 state,
-                caller,
-                &caller_shell,
+                context,
                 &operation_id,
                 entry,
                 &mut created_worktrees,
@@ -1091,9 +1293,9 @@ async fn run(state: &Arc<AppState>, caller: &GatewayCaller, input: Value) -> Too
             "threads": results,
         });
         if failure.is_none() {
-            if let Err(error) = db_write(state, |db| {
-                db.complete_gateway_operation(&operation_id, &result.to_string(), &now())
-            }) {
+            if let Err(error) =
+                complete(state, context, &operation_id, &request_id, &prepared, &result)
+            {
                 failure = Some(error);
             }
         }
@@ -1108,7 +1310,9 @@ async fn run(state: &Arc<AppState>, caller: &GatewayCaller, input: Value) -> Too
             )
             .await);
         }
-        append_recap(state, caller, &result).await;
+        if let CreationContext::Session(caller) = context {
+            append_recap(state, caller, &result).await;
+        }
         Ok(result)
     })
     .await

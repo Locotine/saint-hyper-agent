@@ -13,6 +13,7 @@ pub mod repo;
 pub mod repo_agent_gateway;
 pub mod repo_client_ownership;
 pub mod repo_features;
+pub mod repo_hub_work;
 pub mod repo_project_agent;
 
 pub const CANONICAL_SCHEMA_SQL: &str = include_str!("schema.sql");

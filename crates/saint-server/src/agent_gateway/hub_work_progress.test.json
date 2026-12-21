@@ -1,0 +1,132 @@
+[
+  { "args": { "expectedRevision": 0, "steps": [] }, "ok": { "revision": 0, "steps": [] } },
+  {
+    "args": {
+      "expectedRevision": 2,
+      "steps": [{ "id": " a ", "text": " do it ", "status": "pending" }],
+      "summary": "s"
+    },
+    "ok": {
+      "revision": 2,
+      "steps": [{ "id": "a", "text": "do it", "status": "pending" }],
+      "summary": "s"
+    }
+  },
+  {
+    "args": { "steps": [] },
+    "error": "SchemaError(Expected number, got undefined\n  at [\"revision\"])"
+  },
+  {
+    "args": { "expectedRevision": -1, "steps": [] },
+    "error": "SchemaError(Expected a value greater than or equal to 0, got -1\n  at [\"revision\"])"
+  },
+  {
+    "args": { "expectedRevision": 1.5, "steps": [] },
+    "error": "SchemaError(Expected an integer, got 1.5\n  at [\"revision\"])"
+  },
+  {
+    "args": { "expectedRevision": "1", "steps": [] },
+    "error": "SchemaError(Expected number, got \"1\"\n  at [\"revision\"])"
+  },
+  {
+    "args": { "expectedRevision": 0 },
+    "error": "SchemaError(Expected array, got undefined\n  at [\"steps\"])"
+  },
+  {
+    "args": { "expectedRevision": 0, "steps": "x" },
+    "error": "SchemaError(Expected array, got \"x\"\n  at [\"steps\"])"
+  },
+  {
+    "args": { "expectedRevision": 0, "steps": [{ "id": "a", "text": "t", "status": "done" }] },
+    "error": "SchemaError(Expected \"pending\" | \"inProgress\" | \"completed\", got \"done\"\n  at [\"steps\"][0][\"status\"])"
+  },
+  {
+    "args": { "expectedRevision": 0, "steps": [{ "id": "", "text": "t", "status": "pending" }] },
+    "error": "SchemaError(Expected a value with a length of at least 1, got \"\"\n  at [\"steps\"][0][\"id\"])"
+  },
+  {
+    "args": { "expectedRevision": 0, "steps": [{ "id": "a", "text": "t" }] },
+    "error": "SchemaError(Missing key\n  at [\"steps\"][0][\"status\"])"
+  },
+  {
+    "args": {
+      "expectedRevision": 0,
+      "steps": [{ "id": "a", "text": "t", "status": "pending", "extra": 1 }]
+    },
+    "ok": { "revision": 0, "steps": [{ "id": "a", "text": "t", "status": "pending" }] }
+  },
+  {
+    "args": {
+      "expectedRevision": 0,
+      "steps": [
+        {
+          "id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "text": "t",
+          "status": "pending"
+        }
+      ]
+    },
+    "error": "SchemaError(Expected a value with a length of at most 128, got \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n  at [\"steps\"][0][\"id\"])"
+  },
+  {
+    "args": {
+      "expectedRevision": 0,
+      "steps": [
+        { "id": "s0", "text": "t", "status": "pending" },
+        { "id": "s1", "text": "t", "status": "pending" },
+        { "id": "s2", "text": "t", "status": "pending" },
+        { "id": "s3", "text": "t", "status": "pending" },
+        { "id": "s4", "text": "t", "status": "pending" },
+        { "id": "s5", "text": "t", "status": "pending" },
+        { "id": "s6", "text": "t", "status": "pending" },
+        { "id": "s7", "text": "t", "status": "pending" },
+        { "id": "s8", "text": "t", "status": "pending" },
+        { "id": "s9", "text": "t", "status": "pending" },
+        { "id": "s10", "text": "t", "status": "pending" },
+        { "id": "s11", "text": "t", "status": "pending" },
+        { "id": "s12", "text": "t", "status": "pending" },
+        { "id": "s13", "text": "t", "status": "pending" },
+        { "id": "s14", "text": "t", "status": "pending" },
+        { "id": "s15", "text": "t", "status": "pending" },
+        { "id": "s16", "text": "t", "status": "pending" },
+        { "id": "s17", "text": "t", "status": "pending" },
+        { "id": "s18", "text": "t", "status": "pending" },
+        { "id": "s19", "text": "t", "status": "pending" },
+        { "id": "s20", "text": "t", "status": "pending" },
+        { "id": "s21", "text": "t", "status": "pending" },
+        { "id": "s22", "text": "t", "status": "pending" },
+        { "id": "s23", "text": "t", "status": "pending" },
+        { "id": "s24", "text": "t", "status": "pending" },
+        { "id": "s25", "text": "t", "status": "pending" },
+        { "id": "s26", "text": "t", "status": "pending" },
+        { "id": "s27", "text": "t", "status": "pending" },
+        { "id": "s28", "text": "t", "status": "pending" },
+        { "id": "s29", "text": "t", "status": "pending" },
+        { "id": "s30", "text": "t", "status": "pending" },
+        { "id": "s31", "text": "t", "status": "pending" },
+        { "id": "s32", "text": "t", "status": "pending" }
+      ]
+    },
+    "error": "SchemaError(Expected a value with a length of at most 32, got [{\"id\":\"s0\",\"text\":\"t\",\"status\":\"pending\"},{\"id\":\"s1\",\"text\":\"t\",\"status\":\"pending\"},{\"id\":\"s2\",\"text\":\"t\",\"status\":\"pending\"},{\"id\":\"s3\",\"text\":\"t\",\"status\":\"pending\"},{\"id\":\"s4\",\"text\":\"t\",\"status\":\"pending\"},{\"id\":\"s5\",\"text\":\"t\",\"status\":\"pending\"},{\"id\":\"s6\",\"text\":\"t\",\"status\":\"pending\"},{\"id\":\"s7\",\"text\":\"t\",\"status\":\"pending\"},{\"id\":\"s8\",\"text\":\"t\",\"status\":\"pending\"},{\"id\":\"s9\",\"text\":\"t\",\"status\":\"pending\"},{\"id\":\"s10\",\"text\":\"t\",\"status\":\"pending\"},{\"id\":\"s11\",\"text\":\"t\",\"status\":\"pending\"},{\"id\":\"s12\",\"text\":\"t\",\"status\":\"pending\"},{\"id\":\"s13\",\"text\":\"t\",\"status\":\"pending\"},{\"id\":\"s14\",\"text\":\"t\",\"status\":\"pending\"},{\"id\":\"s15\",\"text\":\"t\",\"status\":\"pending\"},{\"id\":\"s16\",\"text\":\"t\",\"status\":\"pending\"},{\"id\":\"s17\",\"text\":\"t\",\"status\":\"pending\"},{\"id\":\"s18\",\"text\":\"t\",\"status\":\"pending\"},{\"id\":\"s19\",\"text\":\"t\",\"status\":\"pending\"},{\"id\":\"s20\",\"text\":\"t\",\"status\":\"pending\"},{\"id\":\"s21\",\"text\":\"t\",\"status\":\"pending\"},{\"id\":\"s22\",\"text\":\"t\",\"status\":\"pending\"},{\"id\":\"s23\",\"text\":\"t\",\"status\":\"pending\"},{\"id\":\"s24\",\"text\":\"t\",\"status\":\"pending\"},{\"id\":\"s25\",\"text\":\"t\",\"status\":\"pending\"},{\"id\":\"s26\",\"text\":\"t\",\"status\":\"pending\"},{\"id\":\"s27\",\"text\":\"t\",\"status\":\"pending\"},{\"id\":\"s28\",\"text\":\"t\",\"status\":\"pending\"},{\"id\":\"s29\",\"text\":\"t\",\"status\":\"pending\"},{\"id\":\"s30\",\"text\":\"t\",\"status\":\"pending\"},{\"id\":\"s31\",\"text\":\"t\",\"status\":\"pending\"},{\"id\":\"s32\",\"text\":\"t\",\"status\":\"pending\"}]\n  at [\"steps\"])"
+  },
+  {
+    "args": { "expectedRevision": 0, "steps": [], "summary": 5 },
+    "error": "SchemaError(Expected string | undefined, got 5\n  at [\"summary\"])"
+  },
+  {
+    "args": {
+      "expectedRevision": 0,
+      "steps": [],
+      "summary": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+    },
+    "error": "SchemaError(Expected a value with a length of at most 2000, got \"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"\n  at [\"summary\"])"
+  },
+  {
+    "args": { "expectedRevision": 0, "steps": [{ "id": 3, "text": "t", "status": "pending" }] },
+    "error": "SchemaError(Expected string, got 3\n  at [\"steps\"][0][\"id\"])"
+  },
+  {
+    "args": { "expectedRevision": 0, "steps": [null] },
+    "error": "SchemaError(Expected object, got null\n  at [\"steps\"][0])"
+  }
+]

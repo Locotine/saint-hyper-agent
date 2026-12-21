@@ -678,6 +678,103 @@ pub(super) fn decode_create_threads_input(args: &Value) -> Result<Value, String>
         .map_err(|issue| format!("Invalid Saint creation plan: {issue}"))
 }
 
+/// TypeScript `Schema.decodeUnknownEffect(HubWorkProgress)` on the `saint_hub_update_progress`
+/// arguments, failing with the `SchemaError(...)` text the tool returns. Unknown step keys are
+/// dropped, as the struct ignores excess properties.
+pub(super) fn decode_hub_work_progress(args: &Value) -> Result<Value, String> {
+    let mut progress = decode_progress(args)
+        .map(|js| js_to_value(&js))
+        .map_err(|issue| format!("SchemaError({issue})"))?;
+    // A whole number, as JavaScript prints it.
+    progress["revision"] = json!(progress["revision"].as_f64().unwrap_or_default() as u64);
+    Ok(progress)
+}
+
+fn decode_progress(args: &Value) -> Decoded<Js> {
+    let path = Path::default();
+    let revision_path = path.key("revision");
+    let revision = match args.get("expectedRevision") {
+        None => return Err(revision_path.issue("Expected number, got undefined")),
+        Some(Value::Number(n)) => {
+            let value = n.as_f64().unwrap_or_default();
+            if value.fract() != 0.0 {
+                return Err(revision_path.issue(format!(
+                    "Expected an integer, got {}",
+                    shown(&args["expectedRevision"])
+                )));
+            }
+            if value < 0.0 {
+                return Err(revision_path.issue(format!(
+                    "Expected a value greater than or equal to 0, got {}",
+                    shown(&args["expectedRevision"])
+                )));
+            }
+            value
+        }
+        Some(other) => {
+            return Err(revision_path.issue(format!("Expected number, got {}", shown(other))))
+        }
+    };
+    let steps_path = path.key("steps");
+    let items = match args.get("steps") {
+        None => return Err(steps_path.issue("Expected array, got undefined")),
+        Some(Value::Array(items)) => items,
+        Some(other) => {
+            return Err(steps_path.issue(format!("Expected array, got {}", shown(other))))
+        }
+    };
+    let mut steps = Vec::with_capacity(items.len());
+    for (i, item) in items.iter().enumerate() {
+        let item_path = steps_path.index(i);
+        let Some(map) = item.as_object() else {
+            return Err(item_path.issue(format!("Expected object, got {}", shown(item))));
+        };
+        let id = text_field(map, "id", &item_path, true, true, 1, Some(128))?.unwrap_or_default();
+        let text =
+            text_field(map, "text", &item_path, true, true, 1, Some(1_000))?.unwrap_or_default();
+        let status_path = item_path.key("status");
+        let allowed = ["pending", "inProgress", "completed"];
+        let status = match map.get("status") {
+            None => return Err(status_path.issue("Missing key")),
+            Some(Value::String(s)) if allowed.contains(&s.as_str()) => s.clone(),
+            Some(Value::String(s)) => {
+                return Err(status_path.issue(format!(
+                    "Expected {}, got {}",
+                    literal_union(&allowed),
+                    Value::from(s.as_str())
+                )))
+            }
+            Some(other) => {
+                return Err(status_path.issue(format!(
+                    "Expected {}, got {}",
+                    literal_union(&allowed),
+                    shown(other)
+                )))
+            }
+        };
+        steps.push(Js::Obj(vec![
+            ("id".into(), Js::Str(id)),
+            ("text".into(), Js::Str(text)),
+            ("status".into(), Js::Str(status)),
+        ]));
+    }
+    let steps = Js::Arr(steps);
+    if items.len() > 32 {
+        return Err(too_long(32, &steps, &steps_path));
+    }
+    let mut out = vec![
+        ("revision".to_string(), Js::Num(revision)),
+        ("steps".to_string(), steps),
+    ];
+    let summary = args.as_object().and_then(|map| {
+        text_field(map, "summary", &path, false, false, 0, Some(2_000)).transpose()
+    });
+    if let Some(summary) = summary {
+        out.push(("summary".to_string(), Js::Str(summary?)));
+    }
+    Ok(Js::Obj(out))
+}
+
 // ---------------------------------------------------------------------------------------------
 // creationUtils.ts
 // ---------------------------------------------------------------------------------------------
@@ -868,6 +965,24 @@ mod tests {
                 "{}",
                 case["prompt"]
             );
+        }
+    }
+
+    #[test]
+    fn hub_progress_decodes_like_typescript() {
+        let cases: Value =
+            serde_json::from_str(include_str!("hub_work_progress.test.json")).unwrap();
+        for case in cases.as_array().unwrap() {
+            let actual = decode_hub_work_progress(&case["args"]);
+            match case.get("ok") {
+                Some(ok) => assert_eq!(actual.as_ref(), Ok(ok), "{}", case["args"]),
+                None => assert_eq!(
+                    actual.as_ref().err().map(String::as_str),
+                    case["error"].as_str(),
+                    "{}",
+                    case["args"]
+                ),
+            }
         }
     }
 }

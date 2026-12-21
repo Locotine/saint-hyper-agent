@@ -3093,7 +3093,7 @@ fn handle_pinned_message_command(
     Ok(json!({ "sequence": seq }))
 }
 
-fn find_attachment_path(attachments_dir: &Path, id: &str) -> Option<PathBuf> {
+pub(crate) fn find_attachment_path(attachments_dir: &Path, id: &str) -> Option<PathBuf> {
     if id.is_empty() || id.contains('/') || id.contains('\\') || id.contains("..") {
         return None;
     }
