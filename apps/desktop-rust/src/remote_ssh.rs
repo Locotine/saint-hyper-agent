@@ -4886,7 +4886,18 @@ mod tests {
         let client = std::os::unix::net::UnixStream::connect(&socket).unwrap();
         drop(client);
         drop(listener);
-        let err = std::os::unix::net::UnixStream::connect(&socket).unwrap_err();
+        // A test that forks at the wrong moment can hold the listener open a little longer.
+        let mut refused = None;
+        for _ in 0..100 {
+            match std::os::unix::net::UnixStream::connect(&socket) {
+                Ok(_) => std::thread::sleep(std::time::Duration::from_millis(20)),
+                Err(err) => {
+                    refused = Some(err);
+                    break;
+                }
+            }
+        }
+        let err = refused.expect("the socket kept accepting connections");
         assert_eq!(err.kind(), std::io::ErrorKind::ConnectionRefused);
         let _ = std::fs::remove_dir_all(&dir);
     }
