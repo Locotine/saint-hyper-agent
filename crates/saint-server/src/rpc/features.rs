@@ -1936,6 +1936,7 @@ pub fn spawn_automation_scheduler(state: AppState) {
     let recovery_state = Arc::new(state.clone());
     tokio::spawn(async move {
         crate::agent_gateway::recover_interrupted_creations(&recovery_state).await;
+        crate::agent_gateway::spawn_completion_delivery(recovery_state);
     });
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));

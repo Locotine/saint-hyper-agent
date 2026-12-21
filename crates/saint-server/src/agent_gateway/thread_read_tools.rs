@@ -598,7 +598,7 @@ pub(super) fn summarize_thread_detail(thread: &Value, args: &Value) -> ToolResul
 }
 
 /// TypeScript `summarizeWaitThreadText`: at most 2,000 UTF-16 units, marker included.
-fn summarize_wait_text(text: Option<&str>) -> (Value, bool) {
+pub(super) fn summarize_wait_text(text: Option<&str>) -> (Value, bool) {
     let Some(text) = text else {
         return (Value::Null, false);
     };

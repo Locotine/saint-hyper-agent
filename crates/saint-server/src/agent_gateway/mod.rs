@@ -9,8 +9,10 @@ use serde_json::{json, Value};
 use crate::AppState;
 
 pub(crate) mod automation_tools;
+mod completion_delivery;
 mod create_threads;
 mod creation_input;
+pub(crate) use completion_delivery::{claim_creator_context, spawn_completion_delivery};
 pub(crate) use create_threads::recover_interrupted_operations as recover_interrupted_creations;
 pub(crate) use diagnostic_tools::read_owner_page as read_owner_thread_diagnostics;
 mod diagnostic_tools;

@@ -1805,6 +1805,16 @@ pub(crate) async fn dispatch_command_scoped(
                     command_id,
                     msg_payload,
                 );
+                let delegated = crate::agent_gateway::claim_creator_context(
+                    &state,
+                    thread_id,
+                    seq,
+                    message_text,
+                    &full_prompt,
+                    dispatch_origin,
+                    dispatch_mode,
+                );
+                let full_prompt = full_prompt + &delegated;
                 let queue_pos = state
                     .turn_runtime
                     .enqueue_turn(
@@ -2021,6 +2031,16 @@ pub(crate) async fn dispatch_command_scoped(
                 }
             }
 
+            let delegated = crate::agent_gateway::claim_creator_context(
+                &state,
+                thread_id,
+                seq,
+                message_text,
+                &full_prompt,
+                dispatch_origin,
+                dispatch_mode,
+            );
+            let full_prompt = full_prompt + &delegated;
             if !full_prompt.trim().is_empty() || !image_attachments.is_empty() {
                 let req = LiveTurnRequest {
                     state: state.clone(),
