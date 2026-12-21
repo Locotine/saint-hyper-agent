@@ -134,5 +134,43 @@
     },
     "requiredCapability": "thread:read",
     "requiresActiveTurn": false
+  },
+  {
+    "name": "saint_wait_for_threads",
+    "description": "Wait for the pinned turns of 1–20 Saint threads and return every outcome in input order. When results are required, keep calling until allTerminal is true, passing the returned runIds to each subsequent call. A timedOut response is progress, not completion; do not finish or ask the user to check again while required work is pending. Assistant summaries are capped at 2000 characters; use each result's readThread call to page the full transcript. Timeouts never retry, replace, cancel, or create work.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "threadIds": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 20,
+          "items": { "type": "string" }
+        },
+        "runIds": {
+          "type": "array",
+          "maxItems": 20,
+          "items": { "type": ["string", "null"] },
+          "description": "Optional pinned turn ids from a prior wait. Must match threadIds length."
+        },
+        "timeoutMs": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 60000,
+          "description": "Long-poll duration; defaults to 30000ms."
+        }
+      },
+      "required": ["threadIds"],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Wait for Saint threads",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    },
+    "requiredCapability": "thread:read",
+    "requiresActiveTurn": false
   }
 ]

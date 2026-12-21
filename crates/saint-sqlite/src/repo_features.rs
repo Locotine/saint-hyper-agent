@@ -1706,6 +1706,22 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// A turn's state, if the turn exists (TypeScript `getManyWaitSnapshot`).
+    pub fn projection_turn_state(
+        &self,
+        thread_id: &str,
+        turn_id: &str,
+    ) -> Result<Option<String>, SqliteStoreError> {
+        self.conn
+            .query_row(
+                "SELECT state FROM projection_turns WHERE thread_id = ?1 AND turn_id = ?2",
+                params![thread_id, turn_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
     /// The flow and step whose thread is `thread_id` (TypeScript `findNodeByThread`).
     pub fn flow_node_for_thread(
         &self,

@@ -16,6 +16,12 @@ const READ_THREAD_DEFAULT_MESSAGE_LIMIT: f64 = 20.0;
 const READ_THREAD_MAX_MESSAGE_LIMIT: f64 = 100.0;
 const READ_THREAD_DEFAULT_MESSAGE_CHARS: f64 = 1500.0;
 const READ_THREAD_MAX_MESSAGE_CHARS: f64 = 20_000.0;
+const WAIT_THREAD_SUMMARY_MAX_CHARS: usize = 2_000;
+/// TypeScript `SAINT_GATEWAY_MAX_THREADS_PER_OPERATION`.
+const MAX_THREADS_PER_OPERATION: usize = 20;
+/// TypeScript `SAINT_GATEWAY_MAX_WAIT_MS`.
+const MAX_WAIT_MS: u64 = 60_000;
+const DEFAULT_WAIT_MS: u64 = 30_000;
 type ToolResult = Result<Value, ToolFailure>;
 
 pub(super) fn tools() -> Vec<GatewayTool> {
@@ -33,6 +39,7 @@ pub(super) async fn call(
         "saint_list_projects" => list_projects(state),
         "saint_list_threads" => list_threads(state, caller, args),
         "saint_read_thread" => read_thread(state, args),
+        "saint_wait_for_threads" => wait_for_threads(state, caller, args).await,
         _ => Err(format!("Unknown tool \"{name}\".").into()),
     }
 }
@@ -540,6 +547,227 @@ fn read_thread(state: &Arc<AppState>, args: &Value) -> ToolResult {
     Ok(detail)
 }
 
+/// TypeScript `summarizeWaitThreadText`: at most 2,000 UTF-16 units, marker included.
+fn summarize_wait_text(text: Option<&str>) -> (Value, bool) {
+    let Some(text) = text else {
+        return (Value::Null, false);
+    };
+    let units = Utf16Text::new(text);
+    if units.len() <= WAIT_THREAD_SUMMARY_MAX_CHARS {
+        return (json!(text), false);
+    }
+    let mut retained = WAIT_THREAD_SUMMARY_MAX_CHARS;
+    for _ in 0..3 {
+        let marker = format!("\n[... truncated {} chars]", units.len() - retained);
+        retained = WAIT_THREAD_SUMMARY_MAX_CHARS.saturating_sub(marker.encode_utf16().count());
+    }
+    let marker = format!("\n[... truncated {} chars]", units.len() - retained);
+    (json!(format!("{}{marker}", units.slice(0, retained))), true)
+}
+
+/// Thread ids, optional pinned turn per thread, and timeout.
+type WaitInput = (Vec<String>, Option<Vec<Option<String>>>, Option<u64>);
+
+/// TypeScript `decodeWaitForThreadsInput` (`SaintWaitForThreadsInput`).
+fn decode_wait_input(args: &Value) -> Result<WaitInput, String> {
+    let invalid = |why: &str| format!("Invalid Saint wait request: {why}");
+    if let Some(extra) = args.as_object().and_then(|o| {
+        o.keys()
+            .find(|k| !matches!(k.as_str(), "threadIds" | "runIds" | "timeoutMs"))
+    }) {
+        return Err(invalid(&format!("[\"{extra}\"]: unexpected property")));
+    }
+    let ids = args["threadIds"]
+        .as_array()
+        .ok_or_else(|| invalid("[\"threadIds\"]: expected an array"))?;
+    if ids.is_empty() || ids.len() > MAX_THREADS_PER_OPERATION {
+        return Err(invalid(&format!(
+            "[\"threadIds\"]: expected 1 to {MAX_THREADS_PER_OPERATION} items"
+        )));
+    }
+    let thread_ids = ids
+        .iter()
+        .map(|id| {
+            id.as_str()
+                .filter(|s| !s.trim().is_empty())
+                .map(ToString::to_string)
+        })
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| invalid("[\"threadIds\"]: expected non-empty strings"))?;
+    let run_ids = match &args["runIds"] {
+        Value::Null => None,
+        Value::Array(items) if items.len() <= MAX_THREADS_PER_OPERATION => Some(
+            items
+                .iter()
+                .map(|item| match item {
+                    Value::Null => Ok(None),
+                    Value::String(s) if !s.trim().is_empty() => Ok(Some(s.clone())),
+                    _ => Err(invalid("[\"runIds\"]: expected non-empty strings or null")),
+                })
+                .collect::<Result<Vec<_>, _>>()?,
+        ),
+        _ => {
+            return Err(invalid(&format!(
+                "[\"runIds\"]: expected an array of at most {MAX_THREADS_PER_OPERATION} items"
+            )))
+        }
+    };
+    let timeout = match &args["timeoutMs"] {
+        Value::Null => None,
+        Value::Number(n) => match n.as_f64() {
+            Some(v) if v.fract() == 0.0 && (0.0..=MAX_WAIT_MS as f64).contains(&v) => {
+                Some(v as u64)
+            }
+            _ => {
+                return Err(invalid(&format!(
+                    "[\"timeoutMs\"]: expected an integer from 0 to {MAX_WAIT_MS}"
+                )))
+            }
+        },
+        _ => return Err(invalid("[\"timeoutMs\"]: expected an integer")),
+    };
+    Ok((thread_ids, run_ids, timeout))
+}
+
+fn db_value<T>(
+    state: &AppState,
+    read: impl FnOnce(&saint_sqlite::SqliteStore) -> Result<T, saint_sqlite::SqliteStoreError>,
+) -> Result<T, ToolFailure> {
+    let db = state
+        .db
+        .as_ref()
+        .ok_or_else(|| ToolFailure::Text("DB unavailable".into()))?
+        .lock()
+        .map_err(|_| ToolFailure::Text("Database lock poisoned".into()))?;
+    read(&db).map_err(|e| ToolFailure::Text(e.to_string()))
+}
+
+fn thread_not_found(thread_id: &str) -> ToolFailure {
+    ToolFailure::Gateway(super::GatewayError::new(
+        "thread_not_found",
+        format!("Thread \"{thread_id}\" was not found."),
+        None,
+    ))
+}
+
+/// One thread the caller waits on: the turn it pinned, and that turn's state when pinned.
+struct Pin {
+    thread_id: String,
+    run_id: Option<String>,
+    initial: String,
+}
+
+/// TypeScript `saint_wait_for_threads`: polls until every pinned turn settles or the time is up,
+/// then reports each turn with its last assistant message.
+async fn wait_for_threads(
+    state: &Arc<AppState>,
+    caller: &GatewayCaller,
+    args: &Value,
+) -> ToolResult {
+    let (thread_ids, run_ids, timeout) = decode_wait_input(args).map_err(ToolFailure::Text)?;
+    if run_ids
+        .as_ref()
+        .is_some_and(|ids| ids.len() != thread_ids.len())
+    {
+        return Err("Argument \"runIds\" must have the same length as \"threadIds\".".into());
+    }
+    let deadline = std::time::Instant::now()
+        + std::time::Duration::from_millis(timeout.unwrap_or(DEFAULT_WAIT_MS));
+    let mut pins = Vec::new();
+    for (index, thread_id) in thread_ids.iter().enumerate() {
+        let shell = db_value(state, |db| db.get_thread_shell_json(thread_id))?
+            .ok_or_else(|| thread_not_found(thread_id))?;
+        let latest = &shell["latestTurn"];
+        let run_id = run_ids
+            .as_ref()
+            .and_then(|ids| ids[index].clone())
+            .or_else(|| latest["turnId"].as_str().map(ToString::to_string));
+        let initial = match (&run_id, latest["turnId"].as_str()) {
+            (Some(run), Some(latest_id)) if run == latest_id => {
+                latest["state"].as_str().unwrap_or("pending").to_string()
+            }
+            _ => "pending".to_string(),
+        };
+        pins.push(Pin {
+            thread_id: thread_id.clone(),
+            run_id,
+            initial,
+        });
+    }
+    let read_states = || -> Result<Vec<(String, bool)>, ToolFailure> {
+        let mut states = Vec::new();
+        for pin in &pins {
+            if db_value(state, |db| db.get_thread_shell_json(&pin.thread_id))?.is_none() {
+                return Err(thread_not_found(&pin.thread_id));
+            }
+            let current = match &pin.run_id {
+                None => "idle".to_string(),
+                Some(run) => db_value(state, |db| db.projection_turn_state(&pin.thread_id, run))?
+                    .unwrap_or_else(|| pin.initial.clone()),
+            };
+            let terminal = matches!(
+                current.as_str(),
+                "idle" | "completed" | "error" | "interrupted"
+            );
+            states.push((current, terminal));
+        }
+        Ok(states)
+    };
+    let mut states = read_states()?;
+    let mut delay = 200u64;
+    while states.iter().any(|(_, terminal)| !terminal) && std::time::Instant::now() < deadline {
+        let left = deadline
+            .saturating_duration_since(std::time::Instant::now())
+            .as_millis() as u64;
+        tokio::time::sleep(std::time::Duration::from_millis(delay.min(left.max(1)))).await;
+        states = read_states()?;
+        delay = 1_000.min((delay as f64 * 1.5).ceil() as u64);
+    }
+    let timed_out = states.iter().any(|(_, terminal)| !terminal);
+    let mut threads = Vec::new();
+    for (pin, (current, terminal)) in pins.iter().zip(&states) {
+        let mut entry = json!({
+            "threadId": pin.thread_id,
+            "runId": pin.run_id,
+            "state": current,
+            "terminal": terminal,
+            "timedOut": !terminal && timed_out,
+            "summary": Value::Null,
+            "summaryTruncated": false,
+            "error": Value::Null,
+            "readThread": { "tool": "saint_read_thread", "arguments": { "threadId": pin.thread_id } },
+        });
+        if let (true, Some(run)) = (*terminal, pin.run_id.as_deref()) {
+            let detail = db_value(state, |db| db.get_thread_json(&pin.thread_id))?
+                .ok_or_else(|| thread_not_found(&pin.thread_id))?;
+            let assistant = detail["messages"].as_array().and_then(|messages| {
+                messages
+                    .iter()
+                    .rev()
+                    .find(|m| m["role"] == "assistant" && m["turnId"] == run)
+            });
+            let (summary, truncated) =
+                summarize_wait_text(assistant.and_then(|m| m["text"].as_str()));
+            entry["timedOut"] = json!(false);
+            entry["summary"] = summary;
+            entry["summaryTruncated"] = json!(truncated);
+            if current == "error" {
+                entry["error"] = json!(detail["session"]["lastError"]
+                    .as_str()
+                    .unwrap_or("Turn failed."));
+            }
+        }
+        threads.push(entry);
+    }
+    Ok(json!({
+        "callerThreadId": caller.thread_id,
+        "runIds": pins.iter().map(|pin| json!(pin.run_id)).collect::<Vec<_>>(),
+        "allTerminal": states.iter().all(|(_, terminal)| *terminal),
+        "timedOut": timed_out,
+        "threads": threads,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -697,7 +925,92 @@ mod tests {
             missing["content"][0]["text"],
             "Thread \"nope\" was not found."
         );
+        // Waiting: a settled turn reports its last assistant message; a running one times out.
+        {
+            let db = state.db.as_ref().unwrap().lock().unwrap();
+            db.upsert_projection_turn(
+                "t-2",
+                "turn-2",
+                None,
+                None,
+                "completed",
+                &now,
+                Some(&now),
+                Some(&now),
+                None,
+                None,
+                None,
+                "[]",
+            )
+            .unwrap();
+            db.update_thread_latest_turn("t-2", Some("turn-2"), &now)
+                .unwrap();
+            db.insert_thread_message(
+                "t-2",
+                "a-1",
+                Some("turn-2"),
+                "assistant",
+                "Done: 3 fixes",
+                false,
+                &now,
+            )
+            .unwrap();
+        }
+        let settled = call("saint_wait_for_threads", json!({ "threadIds": ["t-2"] })).await;
+        assert_eq!(settled["allTerminal"], true);
+        assert_eq!(settled["runIds"], json!(["turn-2"]));
+        assert_eq!(settled["threads"][0]["state"], "completed");
+        assert_eq!(settled["threads"][0]["summary"], "Done: 3 fixes");
+        assert_eq!(
+            settled["threads"][0]["readThread"]["tool"],
+            "saint_read_thread"
+        );
+        let started = std::time::Instant::now();
+        let pending = call(
+            "saint_wait_for_threads",
+            json!({ "threadIds": ["t-1", "t-2"], "timeoutMs": 0 }),
+        )
+        .await;
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        assert_eq!(pending["timedOut"], true);
+        assert_eq!(pending["allTerminal"], false);
+        assert_eq!(pending["threads"][0]["state"], "running");
+        assert_eq!(pending["threads"][0]["timedOut"], true);
+        assert_eq!(pending["threads"][1]["timedOut"], false);
+        let raw = |args: Value| {
+            let state = state.clone();
+            let caller = caller.clone();
+            async move {
+                agent_gateway::call(&state, Some(&caller), "saint_wait_for_threads", args)
+                    .await
+                    .unwrap()
+            }
+        };
+        let unknown = raw(json!({ "threadIds": ["nope"] })).await;
+        let error: Value =
+            serde_json::from_str(unknown["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(error["error"]["code"], "thread_not_found");
+        let mismatch = raw(json!({ "threadIds": ["t-1"], "runIds": [null, null] })).await;
+        assert_eq!(
+            mismatch["content"][0]["text"],
+            "Argument \"runIds\" must have the same length as \"threadIds\"."
+        );
+        let invalid = raw(json!({ "threadIds": ["t-1"], "timeoutMs": 60_001 })).await;
+        assert!(invalid["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("Invalid Saint wait request: "));
         let _ = std::fs::remove_dir_all(tmp);
+    }
+
+    #[test]
+    fn wait_summaries_keep_2000_units_marker_included() {
+        let (summary, truncated) = summarize_wait_text(Some(&"x".repeat(2_500)));
+        let summary = summary.as_str().unwrap();
+        assert!(truncated);
+        assert_eq!(summary.encode_utf16().count(), 2_000);
+        assert!(summary.ends_with("\n[... truncated 526 chars]"));
+        assert_eq!(summarize_wait_text(None), (Value::Null, false));
     }
 
     fn message(id: &str, text: &str) -> Value {
