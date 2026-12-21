@@ -50,7 +50,8 @@ struct SessionInner {
     var_refs: HashMap<u64, String>,
     next_var_ref: u64,
     breakpoint_ids_by_file: HashMap<String, Vec<String>>,
-    initial_breakpoints: Vec<(String, u64)>,
+    /// Launch breakpoints: path, 1-based line and CDP condition.
+    initial_breakpoints: Vec<(String, u64, Option<String>)>,
     stop_on_entry: bool,
     handled_entry_pause: bool,
     ready_for_auto_resume: bool,
@@ -180,7 +181,7 @@ impl SessionInner {
             return false;
         };
         let norm_r = r.replace('\\', "/");
-        self.initial_breakpoints.iter().any(|(br, bl)| {
+        self.initial_breakpoints.iter().any(|(br, bl, _)| {
             if *bl != line1 {
                 return false;
             }
@@ -263,11 +264,10 @@ impl EditorDebugRuntime {
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| RpcError::new("Missing debug cwd."))?;
-        let program = payload
+        let program_arg = payload
             .get("program")
             .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| RpcError::new("Missing debug program."))?;
+            .filter(|s| !s.is_empty());
         let stop_on_entry = payload
             .get("stopOnEntry")
             .and_then(Value::as_bool)
@@ -282,88 +282,39 @@ impl EditorDebugRuntime {
                     .collect()
             })
             .unwrap_or_default();
-        let breakpoints: Vec<(String, u64, Option<String>)> = payload
+        let mut breakpoints: Vec<(String, u64, Option<String>)> = Vec::new();
+        for bp in payload
             .get("breakpoints")
             .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|bp| {
-                        let rel = bp.get("relativePath")?.as_str()?.to_string();
-                        let line = bp.get("line")?.as_u64()?;
-                        let cond = bp
-                            .get("condition")
-                            .and_then(Value::as_str)
-                            .map(ToString::to_string);
-                        Some((rel, line, cond))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+            .into_iter()
+            .flatten()
+        {
+            let (Some(rel), Some(line)) = (
+                bp.get("relativePath").and_then(Value::as_str),
+                bp.get("line").and_then(Value::as_u64),
+            ) else {
+                continue;
+            };
+            let cond = breakpoint_condition(bp, &format!("{rel}:{line}"))?;
+            breakpoints.push((rel.to_string(), line, cond));
+        }
+        let attach = payload.get("request").and_then(Value::as_str) == Some("attach");
 
         let cwd = PathBuf::from(cwd_str);
-        if program.split(['/', '\\']).any(|s| s == ".git" || s == "..") {
-            return Err(RpcError::exception(
-                "Error",
-                "Expected a workspace-relative debug source.",
-            ));
-        }
-        let target_path = resolve_contained_path(&cwd, program).map_err(RpcError::new)?;
-        let metadata = target_path.metadata().map_err(|error| {
-            if error.kind() == std::io::ErrorKind::NotFound {
-                RpcError::exception(
-                    "Error",
-                    format!(
-                        "ENOENT: no such file or directory, realpath '{}'",
-                        cwd.join(program).display()
-                    ),
-                )
-            } else {
-                RpcError::exception("Error", error.to_string())
-            }
-        })?;
-        if !metadata.is_file() {
-            return Err(RpcError::new(format!(
-                "Debug program is not a file: {program}"
-            )));
-        }
-        let program_name = target_path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or(program)
-            .to_string();
-
-        let target_arg = SessionInner::normalize_path_str(&target_path);
-        let mut cmd = crate::provider_runtime::build_spawn_command(Path::new("node"));
-        cmd.arg("--inspect-brk=127.0.0.1:0")
-            .arg(&target_arg)
-            .args(&args)
-            .current_dir(&cwd)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        let (mut child, tree) = saint_providers::process_tree::spawn(&mut cmd)
-            .map_err(|e| RpcError::new(format!("Failed to launch Node debugger: {e}")))?;
-        let stdout = child.stdout.take();
-        let stderr = child
-            .stderr
-            .take()
-            .ok_or_else(|| RpcError::new("Failed to capture debugger stderr."))?;
-
-        let mut stderr_reader = BufReader::new(stderr).lines();
-        let ws_url = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            while let Ok(Some(line)) = stderr_reader.next_line().await {
-                if let Some(pos) = line.find("ws://127.0.0.1:") {
-                    return Ok(line[pos..].trim().to_string());
-                }
-            }
-            Err(RpcError::new(
-                "Node inspector did not report a WebSocket URL.",
-            ))
-        })
-        .await
-        .map_err(|_| RpcError::new("Timed out waiting for Node inspector URL."))??;
-
+        let (ws_url, program_name, launched) = if attach {
+            let port = payload
+                .get("port")
+                .and_then(Value::as_u64)
+                .filter(|p| (1..=65_535).contains(p))
+                .ok_or_else(|| RpcError::new("Missing debug attach port."))?;
+            let ws_url = inspector_websocket_url(port).await?;
+            (ws_url, program_arg.unwrap_or("attach").to_string(), None)
+        } else {
+            let program = program_arg.ok_or_else(|| RpcError::new("Missing debug program."))?;
+            let (ws_url, program_name, launched) =
+                launch_inspected_node(&cwd, program, &args).await?;
+            (ws_url, program_name, Some(launched))
+        };
         let (ws_stream, _) = tokio_tungstenite::connect_async(&ws_url)
             .await
             .map_err(|e| RpcError::new(format!("Failed to connect to Node inspector: {e}")))?;
@@ -371,10 +322,7 @@ impl EditorDebugRuntime {
         let (cdp_tx, mut cdp_rx) = mpsc::unbounded_channel::<CdpCommand>();
 
         let session_id = format!("dbg-{}", Uuid::new_v4());
-        let initial_bp_pairs: Vec<(String, u64)> = breakpoints
-            .iter()
-            .map(|(r, l, _)| (r.clone(), *l))
-            .collect();
+        let initial_bp_pairs = breakpoints.clone();
 
         let session = Arc::new(Mutex::new(SessionInner {
             cwd: cwd.clone(),
@@ -390,12 +338,13 @@ impl EditorDebugRuntime {
             breakpoint_ids_by_file: HashMap::new(),
             initial_breakpoints: initial_bp_pairs,
             stop_on_entry,
-            handled_entry_pause: false,
+            // An attached program is already running: every pause is the user's.
+            handled_entry_pause: attach,
             ready_for_auto_resume: false,
             pending_entry_pause: false,
             cdp_tx: cdp_tx.clone(),
             next_cdp_id: AtomicU64::new(0),
-            child: Some(child),
+            child: None,
         }));
 
         {
@@ -403,31 +352,40 @@ impl EditorDebugRuntime {
             s.push_event("ready", "Debugger attached", Some(1), None);
         }
 
-        // Stream child stdout into debug output events.
-        if let Some(child_out) = stdout {
-            let out_sess = session.clone();
-            tokio::spawn(async move {
-                let mut lines = BufReader::new(child_out).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    let mut s = out_sess.lock().await;
-                    s.push_event("output", &format!("{line}\n"), None, None);
+        let tree = match launched {
+            Some(LaunchedNode {
+                mut child,
+                tree,
+                stderr_lines: mut stderr_reader,
+            }) => {
+                // Stream child stdout into debug output events.
+                if let Some(child_out) = child.stdout.take() {
+                    let out_sess = session.clone();
+                    tokio::spawn(async move {
+                        let mut lines = BufReader::new(child_out).lines();
+                        while let Ok(Some(line)) = lines.next_line().await {
+                            let mut s = out_sess.lock().await;
+                            s.push_event("output", &format!("{line}\n"), None, None);
+                        }
+                    });
                 }
-            });
-        }
-        // Drain remaining stderr into output events.
-        {
-            let err_sess = session.clone();
-            tokio::spawn(async move {
-                while let Ok(Some(line)) = stderr_reader.next_line().await {
-                    if !line.contains("Debugger attached.")
-                        && !line.contains("Waiting for the debugger")
-                    {
-                        let mut s = err_sess.lock().await;
-                        s.push_event("output", &format!("{line}\n"), None, None);
+                // Drain remaining stderr into output events.
+                let err_sess = session.clone();
+                tokio::spawn(async move {
+                    while let Ok(Some(line)) = stderr_reader.next_line().await {
+                        if !line.contains("Debugger attached.")
+                            && !line.contains("Waiting for the debugger")
+                        {
+                            let mut s = err_sess.lock().await;
+                            s.push_event("output", &format!("{line}\n"), None, None);
+                        }
                     }
-                }
-            });
-        }
+                });
+                session.lock().await.child = Some(child);
+                Some(tree)
+            }
+            None => None,
+        };
 
         // CDP WebSocket pump task.
         let pump_sess = session.clone();
@@ -479,7 +437,7 @@ impl EditorDebugRuntime {
                                     params.get("url").and_then(Value::as_str),
                                 ) {
                                     if !url.is_empty() {
-                                        let to_bind: Vec<(u64, u64)> = {
+                                        let to_bind: Vec<(u64, u64, Option<String>)> = {
                                             let mut s = pump_sess.lock().await;
                                             s.scripts.insert(sid.to_string(), url.to_string());
                                             let (rel, _) = s.url_to_relative_and_name(url);
@@ -487,7 +445,11 @@ impl EditorDebugRuntime {
                                                 let norm_r = r.replace('\\', "/");
                                                 s.initial_breakpoints
                                                     .iter()
-                                                    .filter(|(br, _)| {
+                                                    // `setBreakpointByUrl` already bound breakpoints whose
+                                                    // URL matches exactly; binding them again would count
+                                                    // each hit twice.
+                                                    .filter(|(br, _, _)| s.file_url_for_rel(br) != url)
+                                                    .filter(|(br, _, _)| {
                                                         let norm_br = br.replace('\\', "/");
                                                         if cfg!(windows) {
                                                             norm_br.eq_ignore_ascii_case(&norm_r)
@@ -495,25 +457,29 @@ impl EditorDebugRuntime {
                                                             norm_br == norm_r
                                                         }
                                                     })
-                                                    .map(|(_, line)| {
+                                                    .map(|(_, line, condition)| {
                                                         let cdp_id = s.next_cdp_id.fetch_add(1, Ordering::Relaxed) + 1;
-                                                        (cdp_id, line.saturating_sub(1))
+                                                        (cdp_id, line.saturating_sub(1), condition.clone())
                                                     })
                                                     .collect()
                                             } else {
                                                 Vec::new()
                                             }
                                         };
-                                        for (cdp_id, line_zero) in to_bind {
+                                        for (cdp_id, line_zero, condition) in to_bind {
+                                            let mut params = json!({
+                                                "location": {
+                                                    "scriptId": sid,
+                                                    "lineNumber": line_zero,
+                                                }
+                                            });
+                                            if let Some(condition) = condition {
+                                                params["condition"] = json!(condition);
+                                            }
                                             let msg = json!({
                                                 "id": cdp_id,
                                                 "method": "Debugger.setBreakpoint",
-                                                "params": {
-                                                    "location": {
-                                                        "scriptId": sid,
-                                                        "lineNumber": line_zero,
-                                                    }
-                                                }
+                                                "params": params,
                                             })
                                             .to_string();
                                             let _ = ws_write.send(WsMsg::Text(msg.into())).await;
@@ -923,10 +889,8 @@ impl EditorDebugRuntime {
                             "lineNumber": line.saturating_sub(1),
                             "url": file_url,
                         });
-                        if let Some(cond) = bp.get("condition").and_then(Value::as_str) {
-                            if !cond.is_empty() {
-                                params["condition"] = json!(cond);
-                            }
+                        if let Some(cond) = breakpoint_condition(bp, &format!("{rel}:{line}"))? {
+                            params["condition"] = json!(cond);
                         }
                         match Self::send_cdp(&session, "Debugger.setBreakpointByUrl", params).await
                         {
@@ -993,6 +957,196 @@ impl EditorDebugRuntime {
             "events": events,
         }))
     }
+}
+
+/// A launched `node --inspect-brk` process and the stderr lines left after its inspector URL.
+struct LaunchedNode {
+    child: Child,
+    tree: saint_providers::process_tree::ChildTree,
+    stderr_lines: tokio::io::Lines<BufReader<tokio::process::ChildStderr>>,
+}
+
+/// Starts a workspace program under the inspector and returns its WebSocket URL.
+async fn launch_inspected_node(
+    cwd: &Path,
+    program: &str,
+    args: &[String],
+) -> Result<(String, String, LaunchedNode), RpcError> {
+    if program.split(['/', '\\']).any(|s| s == ".git" || s == "..") {
+        return Err(RpcError::exception(
+            "Error",
+            "Expected a workspace-relative debug source.",
+        ));
+    }
+    let target_path = resolve_contained_path(cwd, program).map_err(RpcError::new)?;
+    let metadata = target_path.metadata().map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            RpcError::exception(
+                "Error",
+                format!(
+                    "ENOENT: no such file or directory, realpath '{}'",
+                    cwd.join(program).display()
+                ),
+            )
+        } else {
+            RpcError::exception("Error", error.to_string())
+        }
+    })?;
+    if !metadata.is_file() {
+        return Err(RpcError::new(format!(
+            "Debug program is not a file: {program}"
+        )));
+    }
+    let program_name = target_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(program)
+        .to_string();
+
+    let target_arg = SessionInner::normalize_path_str(&target_path);
+    let mut cmd = crate::provider_runtime::build_spawn_command(Path::new("node"));
+    cmd.arg("--inspect-brk=127.0.0.1:0")
+        .arg(&target_arg)
+        .args(args)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let (mut child, tree) = saint_providers::process_tree::spawn(&mut cmd)
+        .map_err(|e| RpcError::new(format!("Failed to launch Node debugger: {e}")))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| RpcError::new("Failed to capture debugger stderr."))?;
+
+    let mut stderr_lines = BufReader::new(stderr).lines();
+    let ws_url = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while let Ok(Some(line)) = stderr_lines.next_line().await {
+            if let Some(pos) = line.find("ws://127.0.0.1:") {
+                return Ok(line[pos..].trim().to_string());
+            }
+        }
+        Err(RpcError::new(
+            "Node inspector did not report a WebSocket URL.",
+        ))
+    })
+    .await
+    .map_err(|_| RpcError::new("Timed out waiting for Node inspector URL."))??;
+    Ok((
+        ws_url,
+        program_name,
+        LaunchedNode {
+            child,
+            tree,
+            stderr_lines,
+        },
+    ))
+}
+
+/// The WebSocket URL of the Node inspector listening on a loopback port (`/json/list`). Only a
+/// loopback target is accepted, so an attach cannot reach another machine.
+async fn inspector_websocket_url(port: u64) -> Result<String, RpcError> {
+    let list_url = format!("http://127.0.0.1:{port}/json/list");
+    let targets: Value = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(5))
+        .no_proxy()
+        .build()
+        .map_err(|e| RpcError::new(e.to_string()))?
+        .get(&list_url)
+        .send()
+        .await
+        .map_err(|e| {
+            RpcError::new(format!(
+                "No Node inspector is listening on 127.0.0.1:{port}: {e}"
+            ))
+        })?
+        .json()
+        .await
+        .map_err(|e| RpcError::new(format!("Invalid Node inspector target list: {e}")))?;
+    targets
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|t| t.get("webSocketDebuggerUrl").and_then(Value::as_str))
+        .find(|url| {
+            url.strip_prefix("ws://")
+                .and_then(|rest| rest.split(['/', '?']).next())
+                .is_some_and(|host| {
+                    host == format!("127.0.0.1:{port}") || host == format!("localhost:{port}")
+                })
+        })
+        .map(str::to_string)
+        .ok_or_else(|| {
+            RpcError::new(format!(
+                "The Node inspector on 127.0.0.1:{port} has no debuggable target."
+            ))
+        })
+}
+
+/// A JavaScript string literal for `text`.
+fn js_string(text: &str) -> String {
+    serde_json::to_string(text).unwrap_or_else(|_| "\"\"".to_string())
+}
+
+/// The CDP condition for a breakpoint with the DAP `condition`, `hitCondition` and `logMessage`
+/// fields, as js-debug builds it: the condition gates the hit count, a hit condition compares
+/// the count (`>N`, `>=N`, `<N`, `<=N`, `==N`, `=N`, `%N` or `N`), and a logpoint prints its
+/// message (`{expression}` interpolated) without pausing.
+fn breakpoint_condition(bp: &Value, key: &str) -> Result<Option<String>, RpcError> {
+    let text = |name: &str| {
+        bp.get(name)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    };
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(condition) = text("condition") {
+        parts.push(format!("({condition})"));
+    }
+    if let Some(hit) = text("hitCondition") {
+        let (op, count) = [">=", "<=", "==", ">", "<", "=", "%"]
+            .iter()
+            .find_map(|op| hit.strip_prefix(op).map(|rest| (*op, rest.trim())))
+            .unwrap_or(("==", hit));
+        let count: u64 = count
+            .parse()
+            .map_err(|_| RpcError::new(format!("Invalid hit condition \"{hit}\".")))?;
+        let test = match op {
+            "%" if count == 0 => {
+                return Err(RpcError::new(format!("Invalid hit condition \"{hit}\".")));
+            }
+            "%" => format!("n % {count} === 0"),
+            "=" | "==" => format!("n === {count}"),
+            op => format!("n {op} {count}"),
+        };
+        parts.push(format!(
+            "(() => {{ const h = (globalThis.__saintBreakpointHits ??= {{}}); const n = (h[{key}] = (h[{key}] ?? 0) + 1); return {test}; }})()",
+            key = js_string(key),
+        ));
+    }
+    if let Some(message) = text("logMessage") {
+        let mut template = String::new();
+        let mut rest = message;
+        while let Some(open) = rest.find('{') {
+            let Some(close) = rest[open..].find('}') else {
+                break;
+            };
+            template.push_str(&escape_template(&rest[..open]));
+            template.push_str(&format!("${{{}}}", &rest[open + 1..open + close]));
+            rest = &rest[open + close + 1..];
+        }
+        template.push_str(&escape_template(rest));
+        parts.push(format!("(console.log(`{template}`), false)"));
+    }
+    Ok((!parts.is_empty()).then(|| parts.join(" && ")))
+}
+
+/// Escapes literal text for a JavaScript template literal.
+fn escape_template(text: &str) -> String {
+    text.replace('\\', "\\\\")
+        .replace('`', "\\`")
+        .replace("${", "\\${")
 }
 
 fn format_remote_object(obj: &Value) -> String {

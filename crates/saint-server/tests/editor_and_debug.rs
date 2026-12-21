@@ -381,6 +381,124 @@ async fn editor_debug_runs_node_breakpoint_stepin_watch_and_race_step_over() {
 }
 
 #[tokio::test]
+async fn editor_debug_attaches_and_honors_logpoints_and_hit_conditions() {
+    let dir = temp_workspace("editor-debug-points");
+    std::fs::write(
+        dir.join("points.js"),
+        "let total = 0;\nfor (let i = 1; i <= 5; i += 1) {\n  total += i;\n  globalThis.seen = i;\n}\nsetInterval(() => {}, 100);\n",
+    )
+    .unwrap();
+    let state = AppState::new(None);
+    let cwd = dir.to_string_lossy().to_string();
+
+    let invalid = state
+        .editor_debug
+        .start(json!({
+            "cwd": cwd,
+            "program": "points.js",
+            "breakpoints": [{ "relativePath": "points.js", "line": 4, "hitCondition": "often" }],
+        }))
+        .await
+        .expect_err("invalid hit condition");
+    assert!(invalid.message.contains("Invalid hit condition \"often\"."), "{}", invalid.message);
+
+    // A logpoint prints without pausing; the hit condition pauses on the fourth pass only.
+    let started = state
+        .editor_debug
+        .start(json!({
+            "cwd": cwd,
+            "request": "launch",
+            "program": "points.js",
+            "stopOnEntry": false,
+            "breakpoints": [
+                { "relativePath": "points.js", "line": 3, "logMessage": "i={i} `x`" },
+                { "relativePath": "points.js", "line": 4, "hitCondition": ">=4" },
+            ],
+        }))
+        .await
+        .expect("debug start");
+    let sid = started["sessionId"].as_str().expect("sessionId").to_string();
+    let mut seq = 0u64;
+    wait_for_event(&state, &sid, &mut seq, "stopped").await;
+    let eval = state
+        .editor_debug
+        .action(json!({ "sessionId": sid, "action": "evaluate", "frameId": 0, "expression": "i" }))
+        .await
+        .expect("evaluate");
+    assert_eq!(eval["evaluation"]["value"].as_str(), Some("4"));
+    let all = state
+        .editor_debug
+        .poll(json!({ "sessionId": sid, "after": 0 }))
+        .await
+        .expect("poll");
+    let output: String = all["events"]
+        .as_array()
+        .expect("events")
+        .iter()
+        .filter(|e| e["event"] == "output")
+        .filter_map(|e| e["message"].as_str().or_else(|| e["text"].as_str()))
+        .collect();
+    assert!(output.contains("i=1 `x`") && output.contains("i=4 `x`"), "{all}");
+    state
+        .editor_debug
+        .action(json!({ "sessionId": sid, "action": "disconnect" }))
+        .await
+        .expect("disconnect");
+
+    // Attach to a program already running under the inspector; disconnecting leaves it running.
+    let mut target = tokio::process::Command::new("node")
+        .arg("--inspect=127.0.0.1:0")
+        .arg("-e")
+        .arg("globalThis.marker = 7; setInterval(() => {}, 100);")
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn inspected node");
+    let mut lines =
+        tokio::io::AsyncBufReadExt::lines(tokio::io::BufReader::new(target.stderr.take().unwrap()));
+    let port: u64 = loop {
+        let line = lines.next_line().await.unwrap().expect("inspector line");
+        if let Some(rest) = line.split("ws://127.0.0.1:").nth(1) {
+            break rest.split('/').next().unwrap().parse().unwrap();
+        }
+    };
+    let attached = state
+        .editor_debug
+        .start(json!({ "cwd": cwd, "request": "attach", "port": port }))
+        .await
+        .expect("attach");
+    let aid = attached["sessionId"].as_str().expect("sessionId").to_string();
+    state
+        .editor_debug
+        .action(json!({ "sessionId": aid, "action": "pause" }))
+        .await
+        .expect("pause");
+    let mut aseq = 0u64;
+    wait_for_event(&state, &aid, &mut aseq, "stopped").await;
+    let marker = state
+        .editor_debug
+        .action(json!({ "sessionId": aid, "action": "evaluate", "frameId": 0, "expression": "globalThis.marker" }))
+        .await
+        .expect("evaluate marker");
+    assert_eq!(marker["evaluation"]["value"].as_str(), Some("7"));
+    state
+        .editor_debug
+        .action(json!({ "sessionId": aid, "action": "disconnect" }))
+        .await
+        .expect("detach");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(target.try_wait().unwrap().is_none(), "attach must not stop the program");
+    let missing = state
+        .editor_debug
+        .start(json!({ "cwd": cwd, "request": "attach" }))
+        .await
+        .expect_err("attach without port");
+    assert_eq!(missing.message, "Missing debug attach port.");
+    let _ = target.kill().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
 async fn projects_write_file_and_git_diff_match_contracts() {
     let dir = temp_workspace("proj-git");
     let cwd = dir.to_string_lossy().to_string();
