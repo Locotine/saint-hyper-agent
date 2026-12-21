@@ -10,7 +10,7 @@ use crate::AppState;
 
 pub(crate) mod automation_tools;
 mod completion_delivery;
-mod create_threads;
+pub(crate) mod create_threads;
 mod creation_input;
 mod delegated_attachments;
 mod project_agent_input;
@@ -29,7 +29,7 @@ mod project_agent_tools;
 mod sap_tools;
 mod target;
 mod thread_read_tools;
-mod thread_write_tools;
+pub(crate) mod thread_write_tools;
 mod todo_tools;
 mod tool_input;
 

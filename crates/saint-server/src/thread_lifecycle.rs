@@ -60,13 +60,13 @@ pub(crate) fn after_thread_archived(state: &AppState, thread_id: &str, archived_
 
 /// TypeScript `processThreadDeleted`: close every terminal, then reclaim the worktree while
 /// the soft-deleted row still names it.
-pub(crate) fn after_thread_deleted(state: &AppState, thread_id: &str) {
+pub(crate) fn after_thread_deleted(state: &AppState, thread_id: &str, command_id: Option<&str>) {
     for scope in terminal_scope_ids(thread_id) {
         if let Err(err) = state.terminal.close(&scope, None) {
             tracing::debug!(thread_id, %err, "thread lifecycle cleanup skipped terminal close");
         }
     }
-    crate::managed_worktrees::spawn_prune(state, "thread.deleted");
+    crate::thread_purge::spawn_after_delete(state, thread_id, command_id);
 }
 
 #[cfg(test)]

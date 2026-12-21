@@ -237,7 +237,7 @@ fn is_within(path: &str, root: &str) -> bool {
 }
 
 /// TypeScript `resolveThreadWorkspaceCwd` (`checkpointing/Utils.ts`).
-fn thread_workspace_cwd(thread: &Value, project: &Value) -> Option<String> {
+pub(crate) fn thread_workspace_cwd(thread: &Value, project: &Value) -> Option<String> {
     let text = |v: &Value| {
         v.as_str()
             .filter(|s| !s.is_empty())

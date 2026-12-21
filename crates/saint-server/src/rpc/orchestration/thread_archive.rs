@@ -232,6 +232,7 @@ pub(super) fn handle(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rusqlite::OptionalExtension;
 
     fn node(id: &str, parent: Option<&str>) -> ThreadNode {
         ThreadNode {
@@ -362,13 +363,39 @@ mod tests {
                 [],
             )
             .unwrap();
+        let review_before_delete = column("other", "claude_cache_review_json");
+        assert!(review_before_delete.is_some());
         run("thread.delete", "other").await.unwrap();
-        assert!(column("other", "deleted_at").is_some());
-        assert!(column("other", "claude_cache_review_json").is_none());
+        // A manual delete is purged in the background, so the row may already be gone.
+        let row = |column: &str| -> Option<Option<String>> {
+            state
+                .db
+                .as_ref()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .connection()
+                .query_row(
+                    &format!("SELECT {column} FROM projection_threads WHERE thread_id = 'other'"),
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()
+                .unwrap()
+        };
+        if let Some(deleted_at) = row("deleted_at") {
+            assert!(deleted_at.is_some());
+        }
+        assert!(row("claude_cache_review_json").flatten().is_none());
         let again = run("thread.delete", "other").await.unwrap_err();
-        assert!(again
-            .message
-            .contains("Thread 'other' was deleted and cannot handle command 'thread.delete'."));
+        assert!(
+            again
+                .message
+                .contains("Thread 'other' was deleted and cannot handle command 'thread.delete'.")
+                || again
+                    .message
+                    .contains("Thread 'other' does not exist for command 'thread.delete'.")
+        );
         let missing = run("thread.delete", "missing").await.unwrap_err();
         assert!(missing
             .message

@@ -1934,6 +1934,9 @@ pub fn spawn_automation_scheduler(state: AppState) {
     // Inactive threads are archived and managed worktrees pruned five minutes after
     // startup, then daily (TypeScript `startThreadRetentionJob`).
     crate::thread_retention::spawn_retention_job(&state);
+    // Deleted threads a crash or an older build left unpurged (TypeScript
+    // `ThreadDeletionReactor` startup sweep).
+    crate::thread_purge::spawn_startup_sweep(&state);
     // Thread creations a restart interrupted are failed or compensated (TypeScript
     // `recoverInterruptedAgentGatewayOperations`).
     let recovery_state = Arc::new(state.clone());

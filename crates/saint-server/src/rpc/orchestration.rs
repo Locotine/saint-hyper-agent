@@ -1117,8 +1117,9 @@ pub(crate) async fn dispatch_command_scoped(
                 }),
             );
             record_command_receipt(&state, command_id, "thread", thread_id, seq);
-            // TS `ThreadDeletionReactor`: terminals close and the worktree is reclaimed.
-            crate::thread_lifecycle::after_thread_deleted(&state, thread_id);
+            // TS `ThreadDeletionReactor`: terminals close, the worktree is reclaimed and a
+            // manual delete is purged.
+            crate::thread_lifecycle::after_thread_deleted(&state, thread_id, command_id);
             Ok(json!({ "sequence": seq }))
         }
         "thread.turn.interrupt" => {
@@ -3180,7 +3181,7 @@ fn resolve_thread_execution_context(
     )
 }
 
-async fn cancel_active_turn(state: &AppState, thread_id: &str) -> bool {
+pub(crate) async fn cancel_active_turn(state: &AppState, thread_id: &str) -> bool {
     let runtime_canceled = state
         .turn_runtime
         .cancel_matching_turn(state, thread_id, None)

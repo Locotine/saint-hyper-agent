@@ -1336,6 +1336,67 @@ struct RecoverableEntry {
     compensate_command_id: String,
 }
 
+/// TypeScript `redactCreationPlanForPurgedCaller`: what recovery of a purged caller's
+/// in-flight operation still needs, without the caller's prompts or local workspace.
+pub(crate) fn redact_plan_for_purged_caller(
+    plan_json: &str,
+    operation_id: &str,
+) -> Result<String, String> {
+    let entries = recoverable_plan(plan_json, operation_id)?;
+    let raw: Vec<Value> = serde_json::from_str(plan_json).map_err(|e| e.to_string())?;
+    let redacted: Vec<Value> = entries
+        .iter()
+        .zip(&raw)
+        .map(|(entry, value)| {
+            let mut out = serde_json::Map::new();
+            let workspace_root = if entry.environment == "worktree" {
+                entry.workspace_root.as_str()
+            } else {
+                ""
+            };
+            out.insert("workspaceRoot".into(), json!(workspace_root));
+            out.insert("environment".into(), json!(entry.environment));
+            if let Some(reference) = value["worktreeRef"].as_str().filter(|r| !r.is_empty()) {
+                out.insert("worktreeRef".into(), json!(reference));
+            }
+            out.insert("newBranch".into(), json!(entry.new_branch));
+            out.insert(
+                "plannedWorktreePath".into(),
+                json!(entry.planned_worktree_path),
+            );
+            out.insert(
+                "ownershipPreflightPassed".into(),
+                json!(value["ownershipPreflightPassed"] == true),
+            );
+            let owned = &value["worktreeOwnership"];
+            let ownership = entry.ownership.as_ref().map(|proof| {
+                let mut o = serde_json::Map::new();
+                o.insert("operationId".into(), json!(operation_id));
+                o.insert("path".into(), owned["path"].clone());
+                o.insert("branch".into(), json!(proof.branch));
+                o.insert("token".into(), json!(proof.token));
+                o.insert("gitDir".into(), json!(proof.git_dir));
+                o.insert("head".into(), json!(proof.head));
+                if let Some(hash) = &proof.state_hash {
+                    o.insert("stateHash".into(), json!(hash));
+                }
+                o.insert("recordedAt".into(), owned["recordedAt"].clone());
+                Value::Object(o)
+            });
+            out.insert("worktreeOwnership".into(), ownership.unwrap_or(Value::Null));
+            out.insert(
+                "ids".into(),
+                json!({
+                    "threadId": entry.thread_id,
+                    "compensateCommandId": entry.compensate_command_id,
+                }),
+            );
+            Value::Object(out)
+        })
+        .collect();
+    serde_json::to_string(&redacted).map_err(|e| e.to_string())
+}
+
 /// TypeScript `parseRecoverableCreationPlan`.
 fn recoverable_plan(plan_json: &str, operation_id: &str) -> Result<Vec<RecoverableEntry>, String> {
     let plan: Value = serde_json::from_str(plan_json).map_err(|e| e.to_string())?;
@@ -1860,5 +1921,49 @@ mod tests {
         );
         assert_eq!(pull_request_selector("main"), None);
         assert_eq!(pull_request_selector("#x"), None);
+    }
+
+    #[test]
+    fn a_purged_callers_plan_keeps_only_recovery_fields() {
+        let plan = json!([
+            {
+                "workspaceRoot": "/repo",
+                "environment": "local",
+                "worktreeRef": null,
+                "newBranch": null,
+                "plannedWorktreePath": null,
+                "prompt": "secret",
+                "ids": {"threadId": "c-1", "compensateCommandId": "k-1", "messageId": "m"}
+            },
+            {
+                "workspaceRoot": "/repo",
+                "environment": "worktree",
+                "worktreeRef": "main",
+                "newBranch": "saint/x",
+                "plannedWorktreePath": "/wt/x",
+                "ownershipPreflightPassed": true,
+                "worktreeOwnership": {
+                    "operationId": "op", "path": "/wt/x", "branch": "saint/x", "token": "t",
+                    "gitDir": "/repo/.git", "head": "abc", "recordedAt": "2026-01-01"
+                },
+                "ids": {"threadId": "c-2", "compensateCommandId": "k-2"}
+            }
+        ])
+        .to_string();
+        let redacted: Value =
+            serde_json::from_str(&redact_plan_for_purged_caller(&plan, "op").unwrap()).unwrap();
+        assert_eq!(redacted[0]["workspaceRoot"], "");
+        assert!(redacted[0].get("prompt").is_none());
+        assert!(redacted[0].get("worktreeRef").is_none());
+        assert_eq!(redacted[0]["ownershipPreflightPassed"], false);
+        assert_eq!(
+            redacted[0]["ids"],
+            json!({"threadId": "c-1", "compensateCommandId": "k-1"})
+        );
+        assert_eq!(redacted[1]["workspaceRoot"], "/repo");
+        assert_eq!(redacted[1]["worktreeRef"], "main");
+        assert_eq!(redacted[1]["worktreeOwnership"]["operationId"], "op");
+        assert_eq!(redacted[1]["worktreeOwnership"]["recordedAt"], "2026-01-01");
+        assert!(redact_plan_for_purged_caller("{}", "op").is_err());
     }
 }
