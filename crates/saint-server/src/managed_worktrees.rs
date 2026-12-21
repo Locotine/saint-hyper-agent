@@ -26,10 +26,6 @@ pub(crate) const RETENTION_COUNT: usize = 15;
 /// TypeScript `MANAGED_WORKTREE_SNAPSHOT_RETENTION_MS`.
 const SNAPSHOT_RETENTION: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 const SNAPSHOT_MANIFEST_FILENAME: &str = "snapshot.json";
-/// TypeScript `THREAD_RETENTION_INITIAL_SWEEP_DELAY_MS`.
-const INITIAL_SWEEP_DELAY: Duration = Duration::from_secs(5 * 60);
-/// TypeScript `THREAD_RETENTION_SWEEP_INTERVAL_MS`.
-const SWEEP_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// TypeScript `WORKTREE_BRANCH_PREFIX`.
 const WORKTREE_BRANCH_PREFIX: &str = "saint";
@@ -838,21 +834,6 @@ pub(crate) fn spawn_prune(state: &AppState, event: &'static str) {
     tokio::spawn(async move {
         if let Err(err) = prune_projected(&state).await {
             tracing::warn!(event, %err, "thread lifecycle cleanup skipped managed worktree prune");
-        }
-    });
-}
-
-/// The startup and daily pass TypeScript runs with its thread retention sweep, so
-/// snapshots expire on days without archived threads.
-pub(crate) fn spawn_retention_loop(state: &AppState) {
-    let state = state.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(INITIAL_SWEEP_DELAY).await;
-        loop {
-            if let Err(err) = prune_projected(&state).await {
-                tracing::warn!(%err, "managed worktree retention failed after thread retention sweep");
-            }
-            tokio::time::sleep(SWEEP_INTERVAL).await;
         }
     });
 }

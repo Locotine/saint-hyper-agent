@@ -44,6 +44,7 @@ pub mod ws_proxy;
 
 pub(crate) mod managed_worktrees;
 pub(crate) mod thread_lifecycle;
+pub(crate) mod thread_retention;
 
 use axum::{
     body::Body,
