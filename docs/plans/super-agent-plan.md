@@ -1,9 +1,11 @@
 # Plan: Super Hub (phương án A) cho Saint
 
 ## Context
+
 Mục tiêu: học cách DeepSeek làm "super agent" (dsh-superagent-prototype) để Hub của Saint tự nhận việc từ GitHub và GitLab. Người được phép @/gọi agent trên issue hoặc PR/MR thì Hub mở task, worker làm trong worktree riêng rồi trả lời ngay tại issue/PR. Người dùng chỉ phải để ý khi thật sự cần.
 
 Đã chốt với user:
+
 - Chọn phương án A, chia giai đoạn.
 - Source: cả GitHub và GitLab.
 - Được phép thay đổi UI.
@@ -12,21 +14,24 @@ Mục tiêu: học cách DeepSeek làm "super agent" (dsh-superagent-prototype) 
 **Phát hiện quan trọng khi dò code:** Rust server chưa có các tool gateway mà playbook của Hub nói tới (`saint_create_thread(s)`, `saint_send_message`, `saint_hub_list_work`, `saint_wait_for_threads`, `saint_project_remember`; xem `harness_policy.rs:5-7`). Rust cũng chưa có chỗ nào ghi `assigned_thread_id`, `work_items` hay `managed_workers`, và các event `worker.*` chưa được phát. Vì vậy phải làm **P0 (gateway)** trước, vì mọi giai đoạn sau đều dựa vào nó.
 
 ## Ánh xạ khái niệm DeepSeek sang Saint
-| DeepSeek | Saint |
-|---|---|
-| Main Session (orchestrator) | Coordinator thread của Hub |
-| Executor Session + thư mục | Worker thread + worktree (đã có, qua `createDetachedWorktree`) |
-| Ticket / Assignment | `project_agent_tasks` + `work_items` / `managed_workers` |
-| Source / Trigger / Thread | Bảng mới `hub_source_*` (poller), trong đó một issue/PR/MR là một thread |
-| Policy / Mandate / Eval gate | Bảng mới `hub_policies`, `hub_mandates`; gate là code Rust tất định |
-| Subscription | Bảng mới `hub_subscriptions` (task ↔ issue/PR) |
-| Report / Attention | Cột và bảng mới, cùng tool `saint_hub_report` |
-| Outbox / Channel | Bảng mới `hub_outbox`, gửi qua `gh` / `glab api` |
+
+| DeepSeek                     | Saint                                                                    |
+| ---------------------------- | ------------------------------------------------------------------------ |
+| Main Session (orchestrator)  | Coordinator thread của Hub                                               |
+| Executor Session + thư mục   | Worker thread + worktree (đã có, qua `createDetachedWorktree`)           |
+| Ticket / Assignment          | `project_agent_tasks` + `work_items` / `managed_workers`                 |
+| Source / Trigger / Thread    | Bảng mới `hub_source_*` (poller), trong đó một issue/PR/MR là một thread |
+| Policy / Mandate / Eval gate | Bảng mới `hub_policies`, `hub_mandates`; gate là code Rust tất định      |
+| Subscription                 | Bảng mới `hub_subscriptions` (task ↔ issue/PR)                           |
+| Report / Attention           | Cột và bảng mới, cùng tool `saint_hub_report`                            |
+| Outbox / Channel             | Bảng mới `hub_outbox`, gửi qua `gh` / `glab api`                         |
 
 ---
 
 ## P0: Rust Hub gateway
+
 Mục tiêu: coordinator và worker gọi được tool thật.
+
 - Thêm module mới `crates/saint-server/src/hub_gateway_mcp.rs`, mount cạnh `fast_tools_mcp.rs` (route kiểu `/mcp/hub`, token theo thread).
   - Tool của coordinator: `saint_create_threads`, `saint_send_message`, `saint_hub_list_work`, `saint_wait_for_threads`, `saint_project_remember`.
   - Tool của worker: `saint_hub_report` (P1).
@@ -40,6 +45,7 @@ Mục tiêu: coordinator và worker gọi được tool thật.
 - Đăng ký gateway vào MCP config của provider cho thread trong Hub (Claude/Codex), xem `harness_policy.rs` và `external_mcp_bridge.rs`. Cập nhật lại comment "no gateway" cho đúng.
 
 ## P1: Report và Attention có cấu trúc, cùng Inbox "Cần bạn"
+
 - Tool `saint_hub_report`, với input:
   - `state`: progress | waiting | ready | blocked | failed | dropped.
   - `summary`.
@@ -60,6 +66,7 @@ Mục tiêu: coordinator và worker gọi được tool thật.
 - Prompt: thêm vào playbook phần cho worker: "báo cáo qua `saint_hub_report`, im lặng khi đang làm, mỗi lần chỉ hỏi một câu". Đây là phần nối thêm có version, không sửa đoạn text TS cũ.
 
 ## P2: Source GitHub và GitLab, Policy và Gate, Outbox
+
 - Module mới:
   - `crates/saint-server/src/hub_sources/mod.rs`.
   - `github.rs`: dùng `gh api`, chạy qua `no_window_tokio_cmd` giống `pr_auto_fix.rs`.
@@ -94,6 +101,7 @@ Mục tiêu: coordinator và worker gọi được tool thật.
 - Hub settings: thêm section "Nguồn & quyền" vào `GroupSettingsDialog.tsx` (repo, cụm từ gọi agent, allowlist, accept mode, bot list), cùng RPC `projectAgent.getSources/setSources/getPolicy/setPolicy`.
 
 ## P3: Subscription, follow-up, resume, stop
+
 - Thêm bảng `hub_subscriptions` (task ↔ thread_key).
 - Comment mới trên issue/PR của task đi thẳng vào worker qua `saint_send_message`, không qua gate.
 - Task đã xong mà có người comment thì resume, sau khi kiểm tra lại Mandate với policy hiện tại.
@@ -102,6 +110,7 @@ Mục tiêu: coordinator và worker gọi được tool thật.
 - Worker có tool `saint_hub_handback` để trả lại message nằm ngoài scope.
 
 ## P4: Rule chủ động và review quyết định
+
 - Thêm rule kiểu "tự sửa issue có label X" vào policy.
 - Màn review các Decision "would accept" ở mode observe, có nút chuyển sang `auto`.
 - Thêm health entry cho Source vào runtime monitor.
@@ -109,6 +118,7 @@ Mục tiêu: coordinator và worker gọi được tool thật.
 ---
 
 ## Ràng buộc
+
 - Stable: thêm hằng `SUPER_HUB_FEATURE` cho nhất quán nhưng **không** đưa vào `BETA_ONLY_FEATURES`.
 - Migration chỉ thêm (schema.sql và ALTER list); không đụng `legacy.sql`.
 - Không có handler stub. Method chưa hỗ trợ thì trả lỗi rõ ràng.
@@ -118,6 +128,7 @@ Mục tiêu: coordinator và worker gọi được tool thật.
 - Mỗi giai đoạn là một batch review riêng (P0 → P1 → P2 → P3 → P4).
 
 ## Kiểm tra
+
 - Unit test Rust:
   - Gate và strength, theo bảng trong 002-authorization.
   - Dedupe trigger và cursor.
