@@ -24,13 +24,17 @@ Cập nhật ngày 21/12/2026. Mục tiêu là Rust hỗ trợ toàn bộ hành 
   - Bằng chứng: test `automation_environment_matches_typescript_for_each_worktree_mode` (`worktree`/`auto` ngoài repo, `auto` có và không có xác nhận, huỷ trước worktree, dọn branch), `automation_runs_get_their_own_worktree_and_need_consent_for_the_checkout` (`thread.created` có `envMode: "worktree"`, `associatedWorktree*`, thay đổi chưa commit được mang sang, `local` thiếu xác nhận bị từ chối, setup lỗi không để lại worktree), cùng ba test đơn vị trong module.
   - Khác TypeScript: lỗi Git trả nguyên văn thông báo của git sau tiền tố `Failed to create automation worktree:`, còn TypeScript đi qua `detailedErrorMessage`.
 
-- [ ] **W22. Git shim lồng nhau khi máy chưa cài `glab`.** Admin báo shim GitLab vẫn gọi lồng nhau trên máy không có `glab`. Bản sửa trước (lọc thư mục shim kế thừa khỏi PATH, chặn `exec` cùng PID, giới hạn 8 tầng, thoát 127 khi thiếu binary) mới kiểm tra trên Linux với `glab` có sẵn, nên trường hợp này chưa được phủ.
-  - Tái hiện trên máy chưa cài `glab`, có và không có `git` thật, cả local lẫn Remote SSH. Ghi lại PATH, biến `SAINT_GITLAB_SHIM_*` và chuỗi tiến trình khi xảy ra lồng nhau.
-  - Kiểm tra cách wrapper chọn binary thật khi tên được shim (`glab`, `gitlab-login`) không tồn tại ngoài thư mục shim: `find_executable`, `shim_path`, bộ lọc `saint-gitlab-git-shim-*`, alias và symlink trỏ ngược vào shim.
-  - So với TypeScript `git-shim.mjs` khi thiếu `glab`: shim có được tạo cho `glab` không, và lệnh trả lỗi gì.
-  - Rust: `crates/saint-server/src/gitlab_auth.rs`.
-  - Dấu vết đã thấy: test `gitlab_auth::tests::shim_skips_inherited_runners_and_aliases` có lần lỗi khi chạy cả bộ test song song (dòng 1777, sau khi đổi PATH sang alias và thư mục shim kế thừa), còn chạy riêng thì đạt 2/2. Cần xem test này có phụ thuộc biến môi trường hoặc thư mục tạm dùng chung không, vì đó có thể là cùng gốc với lỗi lồng nhau.
-  - Xong khi: trên máy thiếu `glab`, gọi `glab` trả lỗi "không tìm thấy" ngay (mã 127, không lồng nhau), `git` vẫn chạy qua shim bình thường, có test Rust cho trường hợp thiếu binary với PATH chứa thư mục shim kế thừa, và đã kiểm tra qua Remote SSH thật.
+- [ ] **W22. Git shim lồng nhau khi máy chưa cài `glab`.** Gốc lỗi đã rõ và bản Rust đã có test. Chỉ còn kiểm tra qua Remote SSH thật.
+  - Gốc lỗi, ở TypeScript: shim được cài khi máy có `gitlab-login` (không xét `glab`), và lần nào cũng ghi thêm wrapper `glab`. Thiếu `glab` thật thì `findRealBinary` trong `git-shim.mjs` trả về tên trần `"glab"`. `spawnSync` tra lại PATH, gặp chính wrapper của nó ở đầu PATH, và tự sinh tiến trình mới mãi không dừng.
+  - Tái hiện ngày 21/12/2026: chạy `GitLabLoginSessionStore.ensureShimReady()` của bản TS tham chiếu (`5061638e7`) với `gitlab-login` giả trên máy không có `glab`. Lệnh `glab --version` sinh 61 tiến trình lồng nhau trong 3 giây cho tới khi chạm giới hạn luồng, bun crash, lệnh thoát 124 do timeout.
+  - Rust (`crates/saint-server/src/gitlab_auth.rs`) không lặp:
+    - wrapper bỏ qua mọi thư mục `saint-gitlab-git-shim-*`, thư mục có `git-shim.mjs` và đường dẫn trỏ ngược về chính nó;
+    - thiếu binary thật thì in `glab: command not found` và thoát 127;
+    - chặn `exec` cùng PID (126) và giới hạn 8 tầng;
+    - `shim_path` gỡ các thư mục shim kế thừa khỏi PATH của tiến trình con.
+  - Test `glab_without_a_real_binary_fails_fast_instead_of_nesting` dựng bốn cách sắp PATH (shim Rust đứng trước thư mục shim TS cũ, server TS chạy dưới Saint đứng trước shim Rust, shim kiểu mise/asdf đứng trước hoặc sau). Cả bốn trả 127 ngay, shim Rust chạy tối đa 2 lần, và mọi script giả có cầu chì 20 lần gọi. Khi tạm đổi wrapper sang fallback kiểu TS, test fail.
+  - Test chập chờn `shim_skips_inherited_runners_and_aliases` là lỗi riêng của test: `ETXTBSY` khi một test khác fork đúng lúc script vừa ghi xong. Đã sửa bằng `output_of`, thử lại khi gặp `ETXTBSY`. Chạy cả bộ saint-server 3 lần liền: 255/255 mỗi lần.
+  - Còn lại: kiểm tra qua Remote SSH thật. Máy chủ từ xa chạy bundle Rust `saint-server`, cùng mã trên. Nếu admin vẫn gặp lỗi, cần biết họ dùng bản app nào: các bản còn server TypeScript vẫn mang lỗi này.
 
 ### P1. Tính năng còn thiếu
 

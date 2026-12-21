@@ -1734,6 +1734,25 @@ pub fn parse_gitlab_device_prompt(raw: &str) -> (Option<String>, Option<String>)
 mod tests {
     use super::*;
 
+    /// Runs a script the test just wrote. Another test forking at that moment can still hold
+    /// the file open for writing, and `exec` then fails with ETXTBSY; retry until it closes.
+    #[cfg(unix)]
+    fn output_of(cmd: &mut std::process::Command) -> std::process::Output {
+        for _ in 0..100 {
+            match cmd.output() {
+                Err(err) if err.raw_os_error() == Some(ETXTBSY) => {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                result => return result.unwrap(),
+            }
+        }
+        panic!("script stayed busy");
+    }
+
+    /// `ETXTBSY` on Linux and macOS.
+    #[cfg(unix)]
+    const ETXTBSY: i32 = 26;
+
     #[cfg(unix)]
     #[test]
     fn shim_skips_inherited_runners_and_aliases() {
@@ -1774,10 +1793,10 @@ mod tests {
             let mut cmd = std::process::Command::new(active.join(name));
             cmd.env_clear().arg("two words");
             let bad = format!("{}:{}", alias.display(), inherited);
-            let result = cmd.env("PATH", bad).output().unwrap();
+            let result = output_of(cmd.env("PATH", bad));
             assert!(result.status.success());
             assert_eq!(result.stdout, b"two words");
-            let result = cmd.env("PATH", &stale).output().unwrap();
+            let result = output_of(cmd.env("PATH", &stale));
             assert_eq!(result.status.code(), Some(127));
             let result = std::process::Command::new("/bin/sh")
                 .env_clear()
@@ -1800,15 +1819,120 @@ exit $?
 "#,
             )
             .unwrap();
-            let result = std::process::Command::new(active.join(name))
-                .env_clear()
-                .env("TEST_SHIM", active.join(name))
-                .env("PATH", &real)
-                .arg("0")
-                .output()
-                .unwrap();
+            let result = output_of(
+                std::process::Command::new(active.join(name))
+                    .env_clear()
+                    .env("TEST_SHIM", active.join(name))
+                    .env("PATH", &real)
+                    .arg("0"),
+            );
             assert_eq!(result.status.code(), Some(126));
             assert!(String::from_utf8_lossy(&result.stderr).contains("recursion limit"));
+        }
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
+
+    /// W22: with `gitlab-login` installed but no `glab`, the TypeScript runner fell back to the
+    /// bare name, found its own wrapper first on PATH and spawned itself without end. The Rust
+    /// wrapper must answer "not found" at once, also when an old TypeScript shim directory or a
+    /// version-manager shim that re-resolves `glab` through PATH sits next to it.
+    #[cfg(unix)]
+    #[test]
+    fn glab_without_a_real_binary_fails_fast_instead_of_nesting() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let active = tmp.join("saint-gitlab-git-shim-1-abcd");
+        let old_ts = tmp.join("saint-gitlab-git-shim-2-abcd");
+        let manager = tmp.join("manager shims");
+        let log = tmp.join("calls.log");
+        for dir in [&active, &old_ts, &manager] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let write = |file: PathBuf, script: String| {
+            std::fs::write(&file, script).unwrap();
+            std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o700)).unwrap();
+        };
+        let log_q = shell_quote(&log.to_string_lossy());
+        // Every script records its call and stops after 20, so a regression cannot hang.
+        let fuse =
+            format!("echo \"$_who\" >> {log_q}\n[ \"$(wc -l < {log_q})\" -lt 20 ] || exit 99\n");
+        let logged = build_posix_shim_wrapper(&active, "glab").replacen(
+            "#!/bin/sh\n",
+            &format!("#!/bin/sh\n_who=saint\n{fuse}"),
+            1,
+        );
+        write(active.join("glab"), logged);
+        // A TypeScript server started under Saint: its runner skips its own directory and runs
+        // the next `glab` on PATH.
+        std::fs::write(old_ts.join("git-shim.mjs"), "").unwrap();
+        let without = |dir: &Path| {
+            format!(
+                "PATH=$(printf %s \"$PATH\" | tr ':' '\\n' | grep -vxF {} | paste -sd: -)",
+                shell_quote(&dir.to_string_lossy())
+            )
+        };
+        write(
+            old_ts.join("glab"),
+            format!(
+                "#!/bin/sh\n_who=old-ts\n{fuse}{} exec glab \"$@\"\n",
+                without(&old_ts)
+            ),
+        );
+        // A version-manager shim: drops its own directory and re-resolves in a child.
+        write(
+            manager.join("glab"),
+            format!(
+                "#!/bin/sh\n_who=manager\n{fuse}{} glab \"$@\"\nexit $?\n",
+                without(&manager)
+            ),
+        );
+        let system = "/usr/bin:/bin";
+        for (label, path) in [
+            (
+                "shim first",
+                format!("{}:{}:{system}", active.display(), old_ts.display()),
+            ),
+            (
+                "ts server first",
+                format!("{}:{}:{system}", old_ts.display(), active.display()),
+            ),
+            (
+                "manager after",
+                format!("{}:{}:{system}", active.display(), manager.display()),
+            ),
+            (
+                "manager first",
+                format!("{}:{}:{system}", manager.display(), active.display()),
+            ),
+        ] {
+            let _ = std::fs::remove_file(&log);
+            let started = std::time::Instant::now();
+            let result = output_of(
+                std::process::Command::new("/bin/sh")
+                    .env_clear()
+                    .env("PATH", &path)
+                    .args(["-c", "glab --version"]),
+            );
+            let calls = std::fs::read_to_string(&log).unwrap_or_default();
+            let stderr = String::from_utf8_lossy(&result.stderr);
+            assert_eq!(
+                result.status.code(),
+                Some(127),
+                "{label}: {stderr} / {calls}"
+            );
+            assert!(
+                stderr.contains("glab: command not found"),
+                "{label}: {stderr}"
+            );
+            assert!(
+                calls.lines().filter(|line| *line == "saint").count() <= 2,
+                "{label}: nested {calls}"
+            );
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(5),
+                "{label}: took {:?}",
+                started.elapsed()
+            );
         }
         std::fs::remove_dir_all(tmp).unwrap();
     }
