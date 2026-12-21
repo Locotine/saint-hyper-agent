@@ -1608,6 +1608,7 @@ impl SqliteStore {
             author_kind,
             author_thread_id,
             None,
+            None,
             summary,
         )
     }
@@ -1624,6 +1625,7 @@ impl SqliteStore {
         author_kind: &str,
         author_thread_id: Option<&str>,
         source_thread_id: Option<&str>,
+        source_turn_id: Option<&str>,
         summary: &str,
     ) -> Result<Value, SqliteStoreError> {
         let evidence_id = format!("ev-{}", Uuid::new_v4());
@@ -1633,7 +1635,7 @@ impl SqliteStore {
                evidence_id, project_id, task_id, attempt_id, kind, classification,
                author_kind, author_thread_id, source_thread_id, source_message_id,
                source_turn_id, summary, created_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, NULL, ?10, ?11)",
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, ?12, ?10, ?11)",
             params![
                 evidence_id,
                 project_id,
@@ -1646,6 +1648,7 @@ impl SqliteStore {
                 source_thread_id,
                 summary,
                 now,
+                source_turn_id,
             ],
         )?;
         Ok(json!({
@@ -1659,7 +1662,7 @@ impl SqliteStore {
             "authorThreadId": author_thread_id,
             "sourceThreadId": source_thread_id,
             "sourceMessageId": Value::Null,
-            "sourceTurnId": Value::Null,
+            "sourceTurnId": source_turn_id,
             "summary": summary,
             "createdAt": now,
         }))
@@ -2450,18 +2453,50 @@ impl SqliteStore {
         &self,
         project_id: &str,
     ) -> Result<Vec<Value>, SqliteStoreError> {
-        let mut stmt = self.conn.prepare(
+        self.select_project_agent_managed_workers(
+            "WHERE project_id = ?1 ORDER BY created_at ASC, thread_id ASC",
+            &[&project_id],
+        )
+    }
+
+    /// One creation batch's workers (TypeScript `listManagedWorkersByBatch`).
+    pub fn list_project_agent_managed_workers_by_batch(
+        &self,
+        project_id: &str,
+        batch_id: &str,
+    ) -> Result<Vec<Value>, SqliteStoreError> {
+        self.select_project_agent_managed_workers(
+            "WHERE project_id = ?1 AND batch_id = ?2 ORDER BY created_at ASC, thread_id ASC",
+            &[&project_id, &batch_id],
+        )
+    }
+
+    /// TypeScript `findManagedWorkerByThread`.
+    pub fn find_project_agent_managed_worker_by_thread(
+        &self,
+        thread_id: &str,
+    ) -> Result<Option<Value>, SqliteStoreError> {
+        Ok(self
+            .select_project_agent_managed_workers("WHERE thread_id = ?1 LIMIT 1", &[&thread_id])?
+            .into_iter()
+            .next())
+    }
+
+    fn select_project_agent_managed_workers(
+        &self,
+        filter: &str,
+        args: &[&dyn rusqlite::ToSql],
+    ) -> Result<Vec<Value>, SqliteStoreError> {
+        let mut stmt = self.conn.prepare(&format!(
             "SELECT project_id, thread_id, batch_id, request_id, title, task_id,
                     settled_at, settle_outcome, waiting_since, stuck_kind, stuck_since,
                     task_prompt, recovery_episode, recovery_step, nudge_at, recoveries_used,
                     needs_you, needs_you_at, active_turn_origin, active_turn_command_id,
                     result_summary, result_at, created_at, updated_at
-             FROM project_agent_managed_workers
-             WHERE project_id = ?1
-             ORDER BY created_at DESC",
-        )?;
+             FROM project_agent_managed_workers {filter}"
+        ))?;
         let rows = stmt
-            .query_map(params![project_id], |r| {
+            .query_map(args, |r| {
                 Ok(json!({
                     "projectId": r.get::<_, String>(0)?,
                     "threadId": r.get::<_, String>(1)?,
@@ -2491,6 +2526,48 @@ impl SqliteStore {
             })?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
+    }
+
+    /// TypeScript `saveManagedWorkerMonitor`: writes the monitor-owned columns of `worker`
+    /// only when the row still carries `expected_updated_at`. `false` on a compare miss.
+    pub fn save_project_agent_managed_worker_monitor(
+        &self,
+        worker: &Value,
+        expected_updated_at: &str,
+    ) -> Result<bool, SqliteStoreError> {
+        let text = |key: &str| worker[key].as_str().map(ToString::to_string);
+        let changed = self.conn.execute(
+            "UPDATE project_agent_managed_workers SET
+               settled_at = ?1, settle_outcome = ?2, waiting_since = ?3, stuck_kind = ?4,
+               stuck_since = ?5, task_prompt = COALESCE(?6, task_prompt),
+               recovery_episode = ?7, recovery_step = ?8, nudge_at = ?9, recoveries_used = ?10,
+               needs_you = ?11, needs_you_at = ?12, active_turn_origin = ?13,
+               active_turn_command_id = ?14, result_summary = ?15, result_at = ?16,
+               updated_at = ?17
+             WHERE thread_id = ?18 AND updated_at = ?19",
+            params![
+                text("settledAt"),
+                text("settleOutcome"),
+                text("waitingSince"),
+                text("stuckKind"),
+                text("stuckSince"),
+                text("taskPrompt"),
+                text("recoveryEpisode"),
+                worker["recoveryStep"].as_i64().unwrap_or(0),
+                text("nudgeAt"),
+                worker["recoveriesUsed"].as_i64().unwrap_or(0),
+                i64::from(worker["needsYou"] == true),
+                text("needsYouAt"),
+                text("activeTurnOrigin"),
+                text("activeTurnCommandId"),
+                text("resultSummary"),
+                text("resultAt"),
+                text("updatedAt"),
+                text("threadId"),
+                expected_updated_at,
+            ],
+        )?;
+        Ok(changed > 0)
     }
 
     pub fn resolve_project_agent_managed_worker(

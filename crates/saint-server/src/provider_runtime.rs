@@ -47,6 +47,8 @@ pub struct QueuedTurnItem {
     pub image_attachments: Vec<(PathBuf, String)>,
     pub all_attachment_paths: Vec<PathBuf>,
     pub cwd: Option<String>,
+    /// Who sent the queued message; its promotion's `thread.turn-start-requested` carries it.
+    pub dispatch_origin: Option<String>,
 }
 
 pub struct ActiveTurnControl {

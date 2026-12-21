@@ -29,6 +29,8 @@ use saint_sqlite::SqliteStore;
 use serde_json::{json, Value};
 use tokio::sync::broadcast::error::RecvError;
 
+// The worker recovery ladder's own dispatches never settle a worker.
+use super::worker_monitor::WORKER_RECOVERY_COMMAND_PREFIX;
 use super::{now_iso, publish_event};
 use crate::AppState;
 
@@ -41,8 +43,6 @@ const SETTLE_EVENT_TYPES: [&str; 4] = [
 ];
 /// Thread activities that ask the user for something (TypeScript `REQUEST_ACTIVITY_KINDS`).
 const REQUEST_ACTIVITY_KINDS: [&str; 2] = ["approval.requested", "user-input.requested"];
-/// The worker recovery ladder's own dispatches never settle a worker.
-const WORKER_RECOVERY_COMMAND_PREFIX: &str = "agent-recovery:";
 
 /// Events that wake the coordinator for a managed worker (TypeScript `WORKER_WAKE_EVENT_TYPES`).
 const WORKER_WAKE_EVENT_TYPES: [&str; 12] = [
@@ -210,6 +210,18 @@ pub(crate) async fn handle_orchestration_event(state: &Arc<AppState>, event: &Va
     let Some(thread_id) = payload["threadId"].as_str() else {
         return;
     };
+    // Turn ownership (TypeScript `TURN_REQUEST_EVENT_TYPES`); a queued turn keeps the running
+    // turn's ownership until its promotion emits `thread.turn-start-requested`.
+    if event_type == "thread.turn-start-requested" {
+        super::worker_monitor::record_worker_turn_request(
+            state,
+            thread_id,
+            event["commandId"].as_str(),
+            payload["dispatchOrigin"].as_str(),
+            &now_iso(),
+        );
+        return;
+    }
     let input = if event_type == "thread.activity-appended" {
         let Some(kind) = payload
             .pointer("/activity/kind")
@@ -243,14 +255,29 @@ pub(crate) async fn handle_orchestration_event(state: &Arc<AppState>, event: &Va
         return;
     };
     match ingest_settled_thread_event(state, &input) {
-        Ok(Some(project_id)) => {
-            if let Err(err) = process_pending_wakes(state, &project_id).await {
-                tracing::warn!(%project_id, %err, "project coordinator wake failed");
+        Ok(Some(ingested)) => {
+            if let Some(tracked) = &ingested.tracked {
+                super::worker_monitor::record_tracked_event(state, tracked).await;
+            }
+            if ingested.wake {
+                let project_id = ingested.project_id;
+                if let Err(err) = process_pending_wakes(state, &project_id).await {
+                    tracing::warn!(%project_id, %err, "project coordinator wake failed");
+                }
             }
         }
         Ok(None) => {}
         Err(err) => tracing::warn!(%thread_id, %err, "failed to record hub thread event"),
     }
+}
+
+/// What one recorded hub thread event still needs once the store is released.
+struct Ingested {
+    project_id: String,
+    /// A new wake-eligible inbox row was recorded.
+    wake: bool,
+    /// The event belongs to a tracked worker: settlement report and monitor rows.
+    tracked: Option<super::worker_monitor::TrackedEvent>,
 }
 
 struct SettledEvent<'a> {
@@ -261,12 +288,12 @@ struct SettledEvent<'a> {
     turn_id: Option<&'a str>,
 }
 
-/// Records a settled hub thread event. Returns the hub to wake when a new wake-eligible
-/// row was recorded (TypeScript `ingestSettledThreadEvent`).
+/// Records a settled hub thread event (TypeScript `ingestSettledThreadEvent`). `None` when
+/// the event belongs to no enabled hub or to its coordinator.
 fn ingest_settled_thread_event(
     state: &AppState,
     input: &SettledEvent<'_>,
-) -> Result<Option<String>, String> {
+) -> Result<Option<Ingested>, String> {
     with_store(state, |store| {
         let Some(route) = sql(store.resolve_project_agent_wake_route(input.thread_id))? else {
             return Ok(None);
@@ -323,6 +350,7 @@ fn ingest_settled_thread_event(
         } else {
             WORKER_ALERT_EVENT_TYPES.contains(&event_type)
         };
+        let created_at = now_iso();
         let inserted = sql(store.insert_project_agent_inbox_event(
             &route.project_id,
             input.thread_id,
@@ -330,9 +358,27 @@ fn ingest_settled_thread_event(
             event_type,
             route.task_id.as_deref(),
             eligible,
-            &now_iso(),
+            &created_at,
         ))?;
-        Ok((inserted && eligible).then_some(route.project_id))
+        // Paused and archived hubs still record state; only coordinator rows are suppressed.
+        let tracked = route
+            .managed_worker
+            .then(|| super::worker_monitor::TrackedEvent {
+                project_id: route.project_id.clone(),
+                thread_id: input.thread_id.to_string(),
+                source_event_id: input.source_event_id.clone(),
+                event_type: event_type.to_string(),
+                task_id: route.task_id.clone(),
+                inserted,
+                coordinator_thread_id: config.coordinator_thread_id.clone(),
+                suppress_rows: config.paused_at.is_some() || config.archived_at.is_some(),
+                created_at,
+            });
+        Ok(Some(Ingested {
+            project_id: route.project_id,
+            wake: inserted && eligible,
+            tracked,
+        }))
     })
 }
 

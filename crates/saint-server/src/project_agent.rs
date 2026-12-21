@@ -22,6 +22,8 @@ use crate::AppState;
 
 #[path = "project_agent_wake.rs"]
 pub(crate) mod wake;
+#[path = "project_agent_worker_monitor.rs"]
+mod worker_monitor;
 
 #[path = "project_agent_playbook.rs"]
 pub(crate) mod playbook;
@@ -3966,6 +3968,7 @@ mod tests {
                             image_attachments: vec![],
                             all_attachment_paths: vec![],
                             cwd: None,
+                            dispatch_origin: None,
                         },
                     )
                     .await;
@@ -4134,6 +4137,161 @@ mod tests {
         assert!(!activity_summaries(&state, "config-updated")
             .iter()
             .any(|s| s == "Restarted coordinator."));
+        drop(state);
+        let _ = std::fs::remove_dir_all(tmp);
+    }
+
+    #[tokio::test]
+    async fn settled_workers_report_post_rows_and_roll_up_their_batch() {
+        let (state, tmp) = isolated_state();
+        let (coordinator, automation_id) = configured_hub(&state, &tmp).await;
+        let now = now_iso();
+        {
+            let db = state.db.as_ref().unwrap().lock().unwrap();
+            simulate_heartbeat_on_store(&db, &automation_id);
+            for (id, title) in [("w-1", "Docs"), ("w-2", "Tests")] {
+                db.upsert_thread(
+                    id,
+                    "hub-1",
+                    title,
+                    "{}",
+                    "full-access",
+                    "default",
+                    None,
+                    None,
+                    "local",
+                    &now,
+                    &now,
+                )
+                .unwrap();
+            }
+            db.insert_thread_message(
+                "w-1",
+                "m-1",
+                Some("t-1"),
+                "assistant",
+                "Docs done.",
+                false,
+                &now,
+            )
+            .unwrap();
+            db.record_managed_workers(&saint_sqlite::repo_hub_work::ManagedWorkerBatch {
+                project_id: "hub-1",
+                coordinator_thread_id: &coordinator,
+                request_id: "r",
+                batch_id: "b",
+                threads: &[
+                    ("w-1".into(), "Docs".into(), None),
+                    ("w-2".into(), "Tests".into(), None),
+                ],
+                now: &now,
+            })
+            .unwrap()
+            .unwrap();
+        }
+        let shared = std::sync::Arc::new(state.clone());
+        let event = |seq: i64, kind: &str, thread: &str| {
+            domain_event(
+                seq,
+                kind,
+                json!({ "threadId": thread, "turnId": "t-1", "status": "ready" }),
+            )
+        };
+        let rows = |state: &AppState| -> Vec<Value> {
+            state
+                .db
+                .as_ref()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .list_thread_activities_json(&coordinator)
+                .unwrap()
+                .into_iter()
+                .filter(|a| {
+                    a["kind"]
+                        .as_str()
+                        .is_some_and(|k| k.starts_with("saint.worker"))
+                })
+                .collect()
+        };
+        wake::handle_orchestration_event(&shared, &event(301, "thread.turn-diff-completed", "w-1"))
+            .await;
+        // A replay posts nothing new.
+        wake::handle_orchestration_event(&shared, &event(301, "thread.turn-diff-completed", "w-1"))
+            .await;
+        let posted = rows(&state);
+        assert_eq!(posted.len(), 1, "{posted:?}");
+        assert_eq!(posted[0]["kind"], "saint.worker.settled");
+        assert_eq!(
+            posted[0]["summary"],
+            "\u{2713} Docs finished \u{2014} no result filed"
+        );
+        assert_eq!(posted[0]["payload"]["thread"]["outcome"], "completed");
+        let report = state
+            .db
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .read_project_agent_document("hub-1", "inbox/w-1/report.md", None)
+            .unwrap()
+            .unwrap();
+        let content = report["document"]["content"].as_str().unwrap();
+        assert!(content.contains("- Outcome: completed"), "{content}");
+        assert!(
+            content.ends_with("## Last reply\n\nDocs done.\n"),
+            "{content}"
+        );
+        assert!(activity_summaries(&state, "document-written")
+            .contains(&"Worker Docs reported: completed.".to_string()));
+
+        // The second worker stops: its row and then the batch roll-up.
+        wake::handle_orchestration_event(
+            &shared,
+            &event(302, "thread.session-stop-requested", "w-2"),
+        )
+        .await;
+        let posted = rows(&state);
+        assert_eq!(posted.len(), 3, "{posted:?}");
+        assert_eq!(posted[1]["summary"], "\u{2713} Tests stopped");
+        assert_eq!(posted[2]["kind"], "saint.workers.settled");
+        assert_eq!(
+            posted[2]["summary"],
+            "All 2 threads finished: Docs \u{2713} \u{2014} no result filed, Tests \u{2713}"
+        );
+        let workers = state
+            .db
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .list_project_agent_managed_workers("hub-1")
+            .unwrap();
+        assert_eq!(workers[0]["settleOutcome"], "completed");
+        assert_eq!(workers[1]["settleOutcome"], "stopped");
+
+        // A user turn records ownership only; a coordinator turn re-arms monitoring.
+        let turn = |seq: i64, thread: &str, origin: &str| {
+            domain_event(
+                seq,
+                "thread.turn-start-requested",
+                json!({ "threadId": thread, "dispatchOrigin": origin }),
+            )
+        };
+        wake::handle_orchestration_event(&shared, &turn(303, "w-2", "user")).await;
+        wake::handle_orchestration_event(&shared, &turn(304, "w-1", "agent")).await;
+        let workers = state
+            .db
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .list_project_agent_managed_workers("hub-1")
+            .unwrap();
+        assert_eq!(workers[0]["activeTurnOrigin"], "coordinator");
+        assert!(workers[0]["settleOutcome"].is_null());
+        assert_eq!(workers[1]["activeTurnOrigin"], "user");
+        assert_eq!(workers[1]["settleOutcome"], "stopped");
         drop(state);
         let _ = std::fs::remove_dir_all(tmp);
     }

@@ -492,13 +492,39 @@ fn append_activity(
     source: Option<&Value>,
     summary: &str,
 ) -> Result<(), RpcError> {
+    append_activity_for_goal(
+        state,
+        project_id,
+        kind,
+        actor_kind,
+        actor_thread_id,
+        None,
+        task_id,
+        source,
+        summary,
+    )
+}
+
+/// [`append_activity`] tied to a goal.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn append_activity_for_goal(
+    state: &AppState,
+    project_id: &str,
+    kind: &str,
+    actor_kind: &str,
+    actor_thread_id: Option<&str>,
+    goal_id: Option<&str>,
+    task_id: Option<&str>,
+    source: Option<&Value>,
+    summary: &str,
+) -> Result<(), RpcError> {
     let activity = db(state, |s| {
         s.append_project_agent_activity(
             project_id,
             kind,
             actor_kind,
             actor_thread_id,
-            None,
+            goal_id,
             task_id,
             source,
             summary,
@@ -538,6 +564,26 @@ fn upsert_system_document(
     content: &str,
     author_thread_id: Option<&str>,
 ) -> Result<(), RpcError> {
+    upsert_system_document_from(
+        state,
+        project_id,
+        logical_path,
+        content,
+        author_thread_id,
+        &json!([]),
+    )
+    .map(|_| ())
+}
+
+/// [`upsert_system_document`] with revision sources; `true` when a new revision was written.
+pub(crate) fn upsert_system_document_from(
+    state: &AppState,
+    project_id: &str,
+    logical_path: &str,
+    content: &str,
+    author_thread_id: Option<&str>,
+    sources: &Value,
+) -> Result<bool, RpcError> {
     let head = db(state, |s| {
         s.get_project_agent_document_head(project_id, logical_path)
     })?;
@@ -546,7 +592,7 @@ fn upsert_system_document(
         .as_ref()
         .is_some_and(|h| h["contentHash"].as_str() == Some(content_hash.as_str()))
     {
-        return Ok(());
+        return Ok(false);
     }
     let current_revision = head
         .as_ref()
@@ -560,7 +606,7 @@ fn upsert_system_document(
             content,
             "system",
             author_thread_id,
-            &json!([]),
+            sources,
             Some(&content_hash),
         )
     })?
@@ -583,7 +629,7 @@ fn upsert_system_document(
             },
         }),
     );
-    Ok(())
+    Ok(true)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -591,7 +637,7 @@ fn upsert_system_document(
 // ---------------------------------------------------------------------------------------------
 
 /// JavaScript `String.prototype.slice(0, n)` in UTF-16 units, kept on a character boundary.
-fn js_slice(text: &str, max_units: usize) -> String {
+pub(crate) fn js_slice(text: &str, max_units: usize) -> String {
     let mut units = 0;
     let mut out = String::new();
     for c in text.chars() {
@@ -1039,6 +1085,7 @@ pub(crate) fn report_result(
             author_kind,
             actor.thread_id,
             actor.thread_id,
+            None,
             input.summary,
         )
     })?;

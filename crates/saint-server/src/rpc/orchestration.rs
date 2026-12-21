@@ -1831,6 +1831,7 @@ pub(crate) async fn dispatch_command_scoped(
                             all_attachment_paths,
                             cwd: effective_cwd,
                             additional_directories,
+                            dispatch_origin: dispatch_origin.map(ToString::to_string),
                         },
                     )
                     .await;
@@ -3261,6 +3262,7 @@ fn start_queued_turn_execution(
             "messageId": queued.message_id,
             "modelSelection": queued.model_selection,
             "dispatchMode": "queue",
+            "dispatchOrigin": queued.dispatch_origin.as_deref().unwrap_or("user"),
             "runtimeMode": queued.runtime_mode,
             "interactionMode": queued.interaction_mode,
             "createdAt": now,
