@@ -1141,6 +1141,24 @@ impl SqliteStore {
     }
 
     /// An automation's most recent runs (TypeScript `listRunsForDefinition`).
+    /// When the automation's latest finished run ended (TypeScript
+    /// `getLatestFinishedRunForDefinition`).
+    pub fn latest_finished_automation_run_at(
+        &self,
+        automation_id: &str,
+    ) -> Result<Option<String>, SqliteStoreError> {
+        self.conn
+            .query_row(
+                "SELECT COALESCE(finished_at, started_at) FROM automation_runs
+                 WHERE automation_id = ?1 AND finished_at IS NOT NULL
+                 ORDER BY finished_at DESC, run_id DESC LIMIT 1",
+                params![automation_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
     pub fn list_automation_runs_for_definition(
         &self,
         automation_id: &str,

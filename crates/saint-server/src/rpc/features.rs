@@ -1795,6 +1795,21 @@ fn start_automation(
     if skip || simulated_heartbeat {
         return Ok(json!({"run":run}));
     }
+    let memory = guard
+        .get_automation_memory_json(automation_id)
+        .map_err(|e| RpcError::new(format!("Failed to load automation memory. {e}")))?;
+    let last_run_at = guard
+        .latest_finished_automation_run_at(automation_id)
+        .map_err(|e| RpcError::new(format!("Failed to load automation run history. {e}")))?;
+    let auto_prompt = automation_envelope::build(
+        &def,
+        &run,
+        memory
+            .as_ref()
+            .and_then(|m| m["content"].as_str())
+            .unwrap_or_default(),
+        last_run_at.as_deref(),
+    );
     // Dispatch the real thread creation + turn start asynchronously.
     let state_exec = state.clone();
     let auto_name = def["name"].as_str().unwrap_or("Automation").to_string();
@@ -1807,7 +1822,6 @@ fn start_automation(
     } else {
         format!("{auto_name} - {}", now_iso())
     };
-    let auto_prompt = def["prompt"].as_str().unwrap_or("").to_string();
     let auto_model = def["modelSelection"].clone();
     let auto_runtime_mode = runtime_mode.to_string();
     let auto_interaction_mode = def["interactionMode"]
@@ -2032,6 +2046,7 @@ const FLOW_USAGE_POLLS: u32 = 4;
 const FLOW_ACTOR: &str = "saint";
 const FLOW_USER: &str = "user";
 
+mod automation_envelope;
 mod automation_environment;
 mod flow_gate;
 
@@ -5426,6 +5441,38 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(tmp);
     }
 
+    #[test]
+    fn automation_run_envelope_matches_typescript_byte_for_byte() {
+        // Expected texts come from TypeScript `buildAutomationRunEnvelope`.
+        let expected: Value = serde_json::from_str(r#"{"heartbeat": "Automation: Review build\nAutomation ID: auto-1\nRun: scheduled, scheduled for 2026-07-23T09:00:00.000Z (last run: 2026-07-22T09:00:12.000Z, iteration 3/10)\nTurn scope: this user message is the automation-dispatched turn. These automation-only completion duties do not carry into later manual follow-up turns.\nThread scope: this is the thread the automation drives; it may also carry the user's own turns.\nMemory (persistent across runs — replace it via saint_update_automation_memory {\"memory\": \"...\"} before finishing):\nLast build was green.\n\nBefore finishing, call saint_report_automation_result. Use decision \"silent\" when nothing needs the user's attention; otherwise use \"notify\". You may call saint_cancel_automation on this automation when it is no longer needed.\n\n---\n\nInspect the latest build.", "standalone": "Automation: Review build\nAutomation ID: auto-1\nRun: scheduled, scheduled for 2026-07-23T09:00:00.000Z (last run: never, iteration 3/∞)\nTurn scope: this user message is the automation-dispatched turn. These automation-only completion duties do not carry into later manual follow-up turns.\nMemory (persistent across runs — replace it via saint_update_automation_memory {\"memory\": \"...\"} before finishing):\nLast build was green.\n\nBefore finishing, call saint_report_automation_result with a concise title and summary. Use decision \"notify\" unless the successful run genuinely requires no user attention. You may call saint_cancel_automation on this automation when it is no longer needed.\n\n---\n\nInspect the latest build.", "dedicated": "Automation: Review build\nAutomation ID: auto-1\nRun: scheduled, scheduled for 2026-07-23T09:00:00.000Z (last run: never, iteration 3/10)\nTurn scope: this user message is the automation-dispatched turn. These automation-only completion duties do not carry into later manual follow-up turns.\nThread scope: this thread belongs to this automation and is reused by every run, so earlier runs are above and your work stays visible to the next one.\nMemory (persistent across runs — replace it via saint_update_automation_memory {\"memory\": \"...\"} before finishing):\n(empty)\n\nBefore finishing, call saint_report_automation_result. Use decision \"silent\" when nothing needs the user's attention; otherwise use \"notify\". You may call saint_cancel_automation on this automation when it is no longer needed.\n\n---\n\nInspect the latest build."}"#).unwrap();
+        for mode in ["heartbeat", "standalone", "dedicated"] {
+            let definition = json!({
+                "id": "auto-1",
+                "name": "Review build",
+                "mode": mode,
+                "prompt": "Inspect the latest build.",
+                "iterationCount": 2,
+                "maxIterations": if mode == "standalone" { Value::Null } else { json!(10) },
+            });
+            let run = json!({
+                "trigger": { "type": "scheduled" },
+                "scheduledFor": "2026-07-23T09:00:00.000Z",
+                "permissionSnapshot": { "iterationNumber": 3 },
+            });
+            let memory = if mode == "dedicated" {
+                ""
+            } else {
+                "Last build was green."
+            };
+            let last = (mode == "heartbeat").then_some("2026-07-22T09:00:12.000Z");
+            assert_eq!(
+                automation_envelope::build(&definition, &run, memory, last),
+                expected[mode].as_str().unwrap(),
+                "{mode}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn automation_runs_get_their_own_worktree_and_need_consent_for_the_checkout() {
         let (state, tmp) = test_state();
@@ -5465,6 +5512,33 @@ pub(crate) mod tests {
         assert_eq!(payload["associatedWorktreePath"], payload["worktreePath"]);
         assert_eq!(payload["associatedWorktreeBranch"], payload["branch"]);
         assert_eq!(payload["associatedWorktreeRef"].as_str().unwrap().len(), 40);
+        // The run's turn carries the automation envelope, not the bare prompt.
+        let mut sent = None;
+        for _ in 0..200 {
+            sent = state
+                .db
+                .as_ref()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .list_orchestration_events_by_stream("thread", &thread_id)
+                .unwrap()
+                .into_iter()
+                .find(|row| row.event_type == "thread.message-sent");
+            if sent.is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        }
+        let sent: Value = serde_json::from_str(&sent.expect("message sent").payload_json).unwrap();
+        let text = sent["text"].as_str().unwrap();
+        assert!(text.starts_with("Automation: "), "{text}");
+        assert!(
+            text.contains("call saint_report_automation_result"),
+            "{text}"
+        );
+        assert!(text.contains("Memory (persistent across runs"), "{text}");
+        assert!(text.contains("\n---\n\n"), "{text}");
         // The checkout's uncommitted edit is carried into the worktree, not changed in place.
         assert_eq!(
             std::fs::read_to_string(worktree.join("README.md")).unwrap(),
