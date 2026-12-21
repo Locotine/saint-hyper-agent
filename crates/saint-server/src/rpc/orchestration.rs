@@ -1059,7 +1059,11 @@ pub(crate) async fn dispatch_command_scoped(
                 .ok_or_else(|| RpcError::new("Missing threadId."))?;
             let archived = cmd_type == "thread.archive";
             if let Some(db) = &state.db {
-                let _ = db.lock().unwrap().set_thread_archived(thread_id, archived);
+                // The projection keeps the event's time: archive cleanup compares them.
+                let _ = db
+                    .lock()
+                    .unwrap()
+                    .set_thread_archived_at(thread_id, archived, &now);
             }
             let (ev_type, ev_payload) = if archived {
                 (

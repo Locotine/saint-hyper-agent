@@ -129,6 +129,43 @@ impl SqliteStore {
         Ok(rows)
     }
 
+    /// The `archivedAt` of the thread's `thread.archived` event at `sequence`, if that event
+    /// is one (TypeScript `validateArchiveWorktreeRemoval`).
+    pub fn thread_archive_event_at(
+        &self,
+        thread_id: &str,
+        sequence: i64,
+    ) -> Result<Option<String>, SqliteStoreError> {
+        let archived_at: Option<Option<String>> = self
+            .connection()
+            .query_row(
+                "SELECT json_extract(payload_json, '$.archivedAt') FROM orchestration_events
+                 WHERE sequence = ?1 AND aggregate_kind = 'thread' AND stream_id = ?2
+                   AND event_type = 'thread.archived'",
+                params![sequence, thread_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(archived_at.flatten().filter(|at| !at.is_empty()))
+    }
+
+    /// The thread's current `archived_at`, `None` when it is not archived or is gone.
+    pub fn live_thread_archived_at(
+        &self,
+        thread_id: &str,
+    ) -> Result<Option<String>, SqliteStoreError> {
+        let archived_at: Option<Option<String>> = self
+            .connection()
+            .query_row(
+                "SELECT archived_at FROM projection_threads
+                 WHERE thread_id = ?1 AND deleted_at IS NULL",
+                params![thread_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(archived_at.flatten())
+    }
+
     /// Records the client a project was created under. `None` leaves it unowned.
     pub fn set_project_owner_client_id(
         &self,

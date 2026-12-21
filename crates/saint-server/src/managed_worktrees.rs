@@ -259,7 +259,7 @@ pub(crate) fn classify_removal_candidates(
 
 /// TypeScript `snapshotOutputPath`: `<thread>-<sha256(path)[..12]>`.
 fn snapshot_output_path(snapshots_dir: &Path, thread_id: &str, worktree_path: &str) -> PathBuf {
-    let digest = hex::encode(Sha256::digest(worktree_path.as_bytes()));
+    let digest = snapshot_digest(worktree_path);
     let mut segment = String::new();
     let mut in_run = false;
     for c in thread_id.chars() {
@@ -277,7 +277,12 @@ fn snapshot_output_path(snapshots_dir: &Path, thread_id: &str, worktree_path: &s
     } else {
         &segment
     };
-    snapshots_dir.join(format!("{segment}-{}", &digest[..12]))
+    snapshots_dir.join(format!("{segment}-{digest}"))
+}
+
+/// TypeScript `snapshotDigestForWorktreePath`.
+fn snapshot_digest(worktree_path: &str) -> String {
+    hex::encode(Sha256::digest(worktree_path.as_bytes()))[..12].to_string()
 }
 
 #[cfg(unix)]
@@ -448,6 +453,244 @@ pub(crate) fn discard_empty_parent(worktrees_dir: &Path, worktree_path: &Path) {
     if let Err(err) = std::fs::remove_dir(parent) {
         tracing::warn!(worktree = %worktree_path.display(), %err, "managed worktree cleanup could not remove its empty parent folder");
     }
+}
+
+/// TypeScript `isManagedWorktreePathCanonical`: strictly inside the managed directory, with
+/// aliases resolved (a removed path through its parent).
+pub(crate) fn is_managed_worktree_path(worktrees_dir: &Path, worktree_path: &Path) -> bool {
+    let Ok(root) = std::fs::canonicalize(worktrees_dir) else {
+        return false;
+    };
+    let target = canonicalize_removed(worktree_path);
+    target != root && target.starts_with(&root)
+}
+
+/// TypeScript `archivedWorktreeHasNoOtherOwners`: only `thread_id` records the worktree.
+fn archived_worktree_has_no_other_owners(
+    worktree_path: &Path,
+    thread_id: &str,
+    threads: &[ManagedWorktreeThreadRow],
+) -> Result<bool, String> {
+    let target = std::fs::canonicalize(worktree_path).map_err(|e| e.to_string())?;
+    let mut owned = false;
+    for thread in threads {
+        for recorded in [&thread.worktree_path, &thread.associated_worktree_path]
+            .into_iter()
+            .flatten()
+        {
+            if canonicalize_removed(Path::new(recorded)) != target {
+                continue;
+            }
+            if thread.id != thread_id {
+                return Ok(false);
+            }
+            owned = true;
+        }
+    }
+    Ok(owned)
+}
+
+/// TypeScript `discardManagedWorktreeResidue`: after an explicit removal, the recovery
+/// snapshots taken for that path and its empty parent folder. Never fails.
+pub(crate) fn discard_residue(worktrees_dir: &Path, snapshots_dir: &Path, worktree_path: &Path) {
+    let raw = worktree_path.to_string_lossy().into_owned();
+    let forms: HashSet<String> = [
+        raw.clone(),
+        std::path::absolute(worktree_path)
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| raw.clone()),
+        canonicalize_removed(worktree_path)
+            .to_string_lossy()
+            .into_owned(),
+    ]
+    .into_iter()
+    .collect();
+    let suffixes: Vec<String> = forms
+        .iter()
+        .map(|form| format!("-{}", snapshot_digest(form)))
+        .collect();
+    let entries = match std::fs::read_dir(snapshots_dir) {
+        Ok(entries) => entries.flatten().collect::<Vec<_>>(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(err) => {
+            tracing::warn!(worktree = %raw, %err, "managed worktree cleanup could not discard recovery snapshots");
+            Vec::new()
+        }
+    };
+    for entry in entries {
+        if !entry
+            .file_type()
+            .is_ok_and(|t| t.is_dir() && !t.is_symlink())
+        {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let matches = suffixes.iter().any(|suffix| {
+            name.ends_with(suffix.as_str()) || name.contains(&format!("{suffix}.tmp-"))
+        }) || std::fs::read_to_string(entry.path().join(SNAPSHOT_MANIFEST_FILENAME))
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+            .and_then(|manifest| manifest["sourceWorktree"].as_str().map(str::to_string))
+            .is_some_and(|source| {
+                forms.contains(&source)
+                    || forms.contains(
+                        &canonicalize_removed(Path::new(&source))
+                            .to_string_lossy()
+                            .into_owned(),
+                    )
+            });
+        if matches {
+            if let Err(err) = std::fs::remove_dir_all(entry.path()) {
+                tracing::warn!(worktree = %raw, %err, "managed worktree cleanup could not discard recovery snapshots");
+            }
+        }
+    }
+    discard_empty_parent(worktrees_dir, worktree_path);
+}
+
+/// The archive the web's "delete worktree on archive" cleanup names.
+struct ArchiveCleanup {
+    thread_id: String,
+    archived_at: String,
+}
+
+const ARCHIVE_CLEANUP_UNSAFE: &str = "Archive cleanup is no longer safe for this task.";
+
+/// What the archive cleanup reads from the database.
+struct ArchiveState {
+    /// `archivedAt` of the named `thread.archived` event.
+    event_archived_at: Option<String>,
+    /// The thread's current `archived_at`.
+    archived_at: Option<String>,
+    session_status: Option<String>,
+}
+
+fn archive_state(state: &AppState, thread_id: &str, sequence: i64) -> Result<ArchiveState, String> {
+    let db = state.db.as_ref().ok_or("Database unavailable")?;
+    let guard = db.lock().map_err(|_| "Database lock poisoned")?;
+    let sql = |e: saint_sqlite::SqliteStoreError| e.to_string();
+    Ok(ArchiveState {
+        event_archived_at: guard
+            .thread_archive_event_at(thread_id, sequence)
+            .map_err(sql)?,
+        archived_at: guard.live_thread_archived_at(thread_id).map_err(sql)?,
+        session_status: guard.get_thread_session_status(thread_id).map_err(sql)?,
+    })
+}
+
+/// TypeScript `validateArchiveWorktreeRemoval`, first half: the archive event at the given
+/// sequence is still the thread's current archive and nothing runs in the thread.
+///
+/// Deviation: TypeScript also requires the session to be `stopped`. Rust runs a provider
+/// process per turn, so a settled session (`ready`, `interrupted`, `error`) holds nothing
+/// open in the worktree; only a running or starting turn blocks the cleanup.
+async fn check_archive_cleanup(
+    state: &AppState,
+    cleanup: &Value,
+) -> Result<ArchiveCleanup, String> {
+    let thread_id = cleanup["threadId"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .ok_or(ARCHIVE_CLEANUP_UNSAFE)?;
+    let sequence = cleanup["archiveSequence"]
+        .as_i64()
+        .ok_or(ARCHIVE_CLEANUP_UNSAFE)?;
+    let ArchiveState {
+        event_archived_at,
+        archived_at,
+        session_status: session,
+    } = archive_state(state, thread_id, sequence)?;
+    let running = crate::rpc::server_and_provider::running_threads(state)
+        .await
+        .contains(thread_id);
+    match event_archived_at {
+        Some(at)
+            if archived_at.as_deref() == Some(at.as_str())
+                && !running
+                && !matches!(session.as_deref(), Some("running" | "starting")) =>
+        {
+            Ok(ArchiveCleanup {
+                thread_id: thread_id.to_string(),
+                archived_at: at,
+            })
+        }
+        _ => Err(ARCHIVE_CLEANUP_UNSAFE.into()),
+    }
+}
+
+/// TypeScript `validateArchiveWorktreeRemoval`, second half, run under the retention lock.
+fn check_archive_worktree(
+    state: &AppState,
+    cleanup: &ArchiveCleanup,
+    worktree_path: &Path,
+) -> Result<(), String> {
+    if !is_managed_worktree_path(&state.config.worktrees_dir, worktree_path) {
+        return Err("Archive cleanup only removes managed worktrees.".into());
+    }
+    // A detached HEAD may hold commits no branch reaches: never drop them automatically.
+    let branch = git(
+        worktree_path,
+        &["symbolic-ref", "--quiet", "--short", "HEAD"],
+    )
+    .ok();
+    if branch.as_deref().map_or(true, |b| b.trim().is_empty()) {
+        return Err("Archive cleanup kept a worktree without a branch.".into());
+    }
+    let owners = {
+        let db = state.db.as_ref().ok_or("Database unavailable")?;
+        let guard = db.lock().map_err(|_| "Database lock poisoned")?;
+        guard
+            .list_managed_worktree_threads()
+            .map_err(|e| e.to_string())?
+    };
+    if !archived_worktree_has_no_other_owners(worktree_path, &cleanup.thread_id, &owners)? {
+        return Err("Another task still refers to this worktree.".into());
+    }
+    let archived_at = archive_state(state, &cleanup.thread_id, 0)?.archived_at;
+    if archived_at.as_deref() != Some(cleanup.archived_at.as_str()) {
+        return Err("The task was restored during archive cleanup.".into());
+    }
+    Ok(())
+}
+
+/// TypeScript `gitRemoveWorktree`. An `archiveCleanup` removal is validated first and never
+/// forced or reclaims a branch; it keeps recovery snapshots. An explicit removal of a
+/// managed worktree also discards its snapshots.
+pub(crate) async fn remove_worktree_for_rpc(
+    state: &AppState,
+    cwd: &Path,
+    worktree_path: &str,
+    force: bool,
+    reclaim_temporary_branch: bool,
+    archive_cleanup: Option<&Value>,
+) -> Result<(), String> {
+    let cleanup = match archive_cleanup {
+        Some(cleanup) => Some(check_archive_cleanup(state, cleanup).await?),
+        None => None,
+    };
+    let _serialized = PRUNE_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let path = Path::new(worktree_path);
+    if let Some(cleanup) = &cleanup {
+        check_archive_worktree(state, cleanup, path)?;
+    }
+    let archive = cleanup.is_some();
+    remove_worktree(
+        cwd,
+        worktree_path,
+        force && !archive,
+        reclaim_temporary_branch && !archive,
+    )?;
+    let worktrees_dir = &state.config.worktrees_dir;
+    if is_managed_worktree_path(worktrees_dir, path) {
+        if archive {
+            discard_empty_parent(worktrees_dir, path);
+        } else {
+            discard_residue(worktrees_dir, &snapshots_dir(&state.config.base_dir), path);
+        }
+    }
+    Ok(())
 }
 
 /// TypeScript `removeManagedWorktreeSafely`: snapshot, refuse dirty worktrees, then remove.
@@ -785,6 +1028,121 @@ mod tests {
         let later = SystemTime::now() + SNAPSHOT_RETENTION + Duration::from_secs(60);
         assert!(prune_expired_snapshots(&snapshots, SystemTime::now()).is_empty());
         assert_eq!(prune_expired_snapshots(&snapshots, later).len(), 2);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn archive_cleanup_checks_the_archive_and_explicit_removal_drops_snapshots() {
+        let (state, tmp) = crate::rpc::server_and_provider::tests::isolated_state();
+        let repo = tmp.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git_ok(&repo, &["init", "-q"]);
+        git_ok(
+            &repo,
+            &[
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "user.name=t",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "init",
+            ],
+        );
+        let add = |name: &str, branch: &str| {
+            let path = state.config.worktrees_dir.join(name).join("wt");
+            git_ok(
+                &repo,
+                &[
+                    "worktree",
+                    "add",
+                    "-q",
+                    "-b",
+                    branch,
+                    &path.to_string_lossy(),
+                ],
+            );
+            canonical_path(&path.to_string_lossy())
+        };
+        let wt_a = add("a", "saint/0123abcd");
+        let wt_b = add("b", "saint/89abcdef");
+        let now = crate::rpc::features::now_iso();
+        {
+            let db = state.db.as_ref().unwrap().lock().unwrap();
+            for (id, path) in [("a", &wt_a), ("b", &wt_b), ("c", &wt_b)] {
+                db.upsert_thread(
+                    id,
+                    "p-1",
+                    id,
+                    "{}",
+                    "full-access",
+                    "default",
+                    None,
+                    Some(path),
+                    "worktree",
+                    &now,
+                    &now,
+                )
+                .unwrap();
+            }
+        }
+        let archive = |id: &'static str| {
+            let state = state.clone();
+            async move {
+                crate::rpc::orchestration::dispatch_command(
+                    state,
+                    serde_json::json!({
+                        "type": "thread.archive",
+                        "commandId": format!("archive-{id}"),
+                        "threadId": id,
+                    }),
+                )
+                .await
+                .unwrap()["sequence"]
+                    .as_i64()
+                    .unwrap()
+            }
+        };
+        let seq_a = archive("a").await;
+        let seq_b = archive("b").await;
+        let remove = |path: String, cleanup: Option<Value>| {
+            let state = state.clone();
+            let repo = repo.clone();
+            async move {
+                remove_worktree_for_rpc(&state, &repo, &path, false, false, cleanup.as_ref()).await
+            }
+        };
+        let cleanup =
+            |id: &str, seq: i64| Some(serde_json::json!({"threadId": id, "archiveSequence": seq}));
+
+        assert_eq!(
+            remove(wt_a.clone(), cleanup("a", seq_b)).await,
+            Err(ARCHIVE_CLEANUP_UNSAFE.to_string())
+        );
+        assert_eq!(
+            remove(wt_b.clone(), cleanup("b", seq_b)).await,
+            Err("Another task still refers to this worktree.".to_string())
+        );
+        remove(wt_a.clone(), cleanup("a", seq_a)).await.unwrap();
+        assert!(!Path::new(&wt_a).exists());
+        assert!(!state.config.worktrees_dir.join("a").exists());
+        // Archive cleanup never reclaims the branch.
+        assert!(!git_ok(&repo, &["branch", "--list", "saint/0123abcd"])
+            .trim()
+            .is_empty());
+
+        // An explicit removal discards the worktree's recovery snapshots.
+        let snapshots = snapshots_dir(&state.config.base_dir);
+        let snapshot = snapshot_output_path(&snapshots, "b", &wt_b);
+        std::fs::create_dir_all(&snapshot).unwrap();
+        let unrelated = snapshot_output_path(&snapshots, "x", "/elsewhere");
+        std::fs::create_dir_all(&unrelated).unwrap();
+        remove(wt_b.clone(), None).await.unwrap();
+        assert!(!Path::new(&wt_b).exists() && !snapshot.exists());
+        assert!(unrelated.exists());
+        drop(state);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

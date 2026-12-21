@@ -777,10 +777,20 @@ impl SqliteStore {
         archived: bool,
     ) -> Result<bool, SqliteStoreError> {
         let now = now_iso();
-        let archived_at = if archived { Some(now.clone()) } else { None };
+        self.set_thread_archived_at(thread_id, archived, &now)
+    }
+
+    /// Archives (or restores) a thread at `at`, the time its event records.
+    pub fn set_thread_archived_at(
+        &self,
+        thread_id: &str,
+        archived: bool,
+        at: &str,
+    ) -> Result<bool, SqliteStoreError> {
+        let archived_at = if archived { Some(at) } else { None };
         let changed = self.conn.execute(
             "UPDATE projection_threads SET archived_at = ?1, updated_at = ?2 WHERE thread_id = ?3 AND deleted_at IS NULL",
-            params![archived_at, now, thread_id],
+            params![archived_at, at, thread_id],
         )?;
         Ok(changed > 0)
     }

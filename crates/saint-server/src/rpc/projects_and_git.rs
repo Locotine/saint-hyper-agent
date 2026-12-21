@@ -1914,8 +1914,16 @@ pub async fn handle_with_scope(
                 .get("reclaimTemporaryBranch")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            crate::managed_worktrees::remove_worktree(cwd, wt_path, force, reclaim_temp)
-                .map_err(RpcError::new)?;
+            crate::managed_worktrees::remove_worktree_for_rpc(
+                &state,
+                cwd,
+                wt_path,
+                force,
+                reclaim_temp,
+                payload.get("archiveCleanup").filter(|v| v.is_object()),
+            )
+            .await
+            .map_err(RpcError::new)?;
             Ok(Value::Null)
         }
         "git.removeIndexLock" => {
