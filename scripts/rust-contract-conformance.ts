@@ -29,6 +29,7 @@ import * as Contracts from "@saint/contracts";
 import { Exit, Schema } from "effect";
 import { Rpc, RpcSchema } from "effect/unstable/rpc";
 
+import { comparableExternalMcpExit } from "./lib/external-mcp-comparison.ts";
 import { comparableFlowExit } from "./lib/flow-comparison.ts";
 
 const ROOT = path.resolve(import.meta.dir, "..");
@@ -472,6 +473,9 @@ async function seedFixtures(
         GIT_AUTHOR_EMAIL: "t@example.invalid",
         GIT_COMMITTER_NAME: "t",
         GIT_COMMITTER_EMAIL: "t@example.invalid",
+        // Both servers then seed the same commit, so SHAs and dates compare directly.
+        GIT_AUTHOR_DATE: "2026-01-01T00:00:00Z",
+        GIT_COMMITTER_DATE: "2026-01-01T00:00:00Z",
       },
     });
   git("init", "-q", "-b", "main");
@@ -853,7 +857,15 @@ async function run(samples: Sample[], entry?: string, terminalOnly = false): Pro
           reply?.value?.redirectUrl === base + "/oauth/mcp/callback"
             ? { ...reply, value: { ...reply.value, redirectUrl: "<listener>/oauth/mcp/callback" } }
             : exit;
-        const output = { exit: comparableFlowExit(method, comparedExit), items: chunks.flat() };
+        const launcher = entry ? [process.execPath, entry] : [BIN];
+        const output = {
+          exit: comparableExternalMcpExit(
+            method,
+            comparableFlowExit(method, comparedExit),
+            launcher,
+          ),
+          items: chunks.flat(),
+        };
         samples.push({
           name,
           method,

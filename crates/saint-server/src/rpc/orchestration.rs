@@ -1453,7 +1453,8 @@ pub(crate) async fn dispatch_command_scoped(
                 .and_then(Value::as_str)
                 .map(ToString::to_string)
                 .unwrap_or_else(|| format!("msg-{}", Uuid::new_v4()));
-            let turn_id = format!("turn-{}", Uuid::new_v4());
+            // A bare UUID, as TypeScript `TurnId.makeUnsafe(crypto.randomUUID())`.
+            let turn_id = Uuid::new_v4().to_string();
 
             let attachments = payload
                 .pointer("/message/attachments")

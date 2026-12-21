@@ -695,6 +695,89 @@ fn run_cli_probe_sync(
     })
 }
 
+/// How long a Claude account probe may take. TypeScript allows 20 s for the whole health
+/// check; this probe only starts the CLI and waits for its `initialize` answer.
+const CLAUDE_ACCOUNT_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Reads the account from a Claude stream-json session's `initialize` answer (TypeScript
+/// `probeClaudeAccount`), with the discovery session's arguments: plan mode and nothing
+/// persisted. It sends no prompt. `claude auth status` is avoided on purpose: it
+/// can redeem a single-use refresh token that a running session still needs.
+fn probe_claude_account_sync(
+    binary: &Path,
+    config_dir: Option<&Path>,
+    timeout: Duration,
+) -> Option<Value> {
+    use std::io::{BufRead, Write};
+
+    let mut cmd = std::process::Command::new(binary);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    cmd.args(crate::claude_discovery::PROBE_ARGS)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    if let Some(dir) = config_dir {
+        cmd.env("CLAUDE_CONFIG_DIR", dir);
+    }
+    let mut child = cmd.spawn().ok()?;
+    let mut stdin = child.stdin.take()?;
+    let frame = crate::claude_discovery::initialize_request_line();
+    if stdin
+        .write_all(frame.as_bytes())
+        .and_then(|()| stdin.flush())
+        .is_err()
+    {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    }
+    let stdout = child.stdout.take()?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    // Not joined: a process the CLI started can keep stdout open after the kill below.
+    // The thread ends when that pipe closes and its send then goes nowhere.
+    std::thread::spawn(move || {
+        for line in std::io::BufReader::new(stdout).lines() {
+            let Ok(line) = line else { break };
+            if let Some(outcome) = crate::claude_discovery::parse_control_response(&line) {
+                let _ = tx.send(outcome.ok().and_then(|r| r.get("account").cloned()));
+                return;
+            }
+        }
+        let _ = tx.send(None);
+    });
+    let account = rx.recv_timeout(timeout).ok().flatten();
+    drop(stdin);
+    let _ = child.kill();
+    let _ = child.wait();
+    account.filter(Value::is_object)
+}
+
+/// TypeScript `claudeAuthStatusFromSessionAccount`.
+fn claude_auth_status_from_account(account: &Value) -> &'static str {
+    let text = |key: &str| {
+        account[key]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    };
+    if text("apiProvider").is_some_and(|p| p != "firstParty") {
+        return "authenticated";
+    }
+    if account["tokenSource"].as_str() != Some("none") {
+        return "authenticated";
+    }
+    let has_api_key = text("apiKeySource").is_some_and(|source| source != "none");
+    if has_api_key || text("email").is_some() || text("subscriptionType").is_some() {
+        "authenticated"
+    } else {
+        "unauthenticated"
+    }
+}
+
 fn probe_antigravity_models_and_auth_sync(binary: &Path) -> (Vec<ProviderModelInfo>, Option<bool>) {
     let Some(out) = run_cli_probe_sync(
         binary,
@@ -834,7 +917,25 @@ fn probe_auth_status_fast(
                 );
             }
             #[cfg(not(target_os = "macos"))]
-            ("unknown".to_string(), None, None)
+            {
+                // An inherited CLAUDE_CONFIG_DIR reaches the CLI as is. Setting it to the
+                // default would move the CLI's `.claude.json` lookup into `~/.claude`.
+                let config_dir = home_override
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(expand_tilde);
+                let account = binary.and_then(|bin| {
+                    probe_claude_account_sync(
+                        bin,
+                        config_dir.as_deref(),
+                        CLAUDE_ACCOUNT_PROBE_TIMEOUT,
+                    )
+                });
+                match account.as_ref().map(claude_auth_status_from_account) {
+                    Some(status) => (status.to_string(), None, None),
+                    None => ("unknown".to_string(), None, None),
+                }
+            }
         }
         ProviderKind::Codex => {
             if std::env::var("OPENAI_API_KEY")
@@ -1521,5 +1622,67 @@ Fetching models...
         assert!(!claude.enabled);
         assert!(!claude.available);
         assert_eq!(claude.message, None);
+    }
+
+    #[test]
+    fn claude_auth_status_follows_the_session_account() {
+        use serde_json::json;
+        for (account, expected) in [
+            (json!({ "tokenSource": "none", "apiProvider": "firstParty" }), "unauthenticated"),
+            (json!({ "tokenSource": "none", "apiKeySource": "none" }), "unauthenticated"),
+            (json!({ "tokenSource": "none", "apiKeySource": "ANTHROPIC_API_KEY" }), "authenticated"),
+            (json!({ "tokenSource": "none", "apiProvider": "bedrock" }), "authenticated"),
+            (json!({ "tokenSource": "none", "subscriptionType": "max" }), "authenticated"),
+            (json!({ "apiProvider": "firstParty", "email": "a@b.c" }), "authenticated"),
+            (json!({ "tokenSource": "claude.ai" }), "authenticated"),
+        ] {
+            assert_eq!(claude_auth_status_from_account(&account), expected, "{account}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn claude_account_probe_reads_the_initialize_answer_and_times_out() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("saint-claude-probe-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let write = |name: &str, body: &str| {
+            let path = dir.join(name);
+            std::fs::write(&path, body).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+            path
+        };
+        // Echoes the config dir it got, so the test sees the override reach the CLI.
+        let answer = write(
+            "claude-ok",
+            r#"#!/bin/sh
+read -r _line
+echo 'not json'
+echo '{"type":"control_response","response":{"subtype":"success","request_id":"other","response":{}}}'
+printf '{"type":"control_response","response":{"subtype":"success","request_id":"saint-discovery-initialize","response":{"account":{"tokenSource":"none","dir":"%s"}}}}\n' "$CLAUDE_CONFIG_DIR"
+sleep 30
+"#,
+        );
+        let account = probe_claude_account_sync(
+            &answer,
+            Some(Path::new("/tmp/probe-home")),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert_eq!(account["tokenSource"], "none");
+        assert_eq!(account["dir"], "/tmp/probe-home");
+        let silent = write("claude-silent", "#!/bin/sh\nsleep 30\n");
+        let started = Instant::now();
+        assert!(probe_claude_account_sync(&silent, None, Duration::from_millis(200)).is_none());
+        assert!(started.elapsed() < Duration::from_secs(5));
+        let error = write(
+            "claude-error",
+            r#"#!/bin/sh
+read -r _line
+echo '{"type":"control_response","response":{"subtype":"error","request_id":"saint-discovery-initialize","error":"boom"}}'
+"#,
+        );
+        assert!(probe_claude_account_sync(&error, None, Duration::from_secs(5)).is_none());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

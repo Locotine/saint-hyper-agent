@@ -436,7 +436,8 @@ pub fn cached_provider_statuses(state: &AppState, force_refresh: bool) -> Value 
         }
     }
     let settings = load_settings(state);
-    let now = Utc::now().to_rfc3339();
+    // JavaScript `toISOString()` form, as TypeScript `checkedAt`.
+    let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     let providers = serde_json::to_value(all_provider_statuses_with_instances(
         settings.get("providers").and_then(Value::as_object),
         settings.get("providerInstances").and_then(Value::as_object),

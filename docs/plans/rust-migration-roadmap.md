@@ -2,12 +2,34 @@
 
 Cập nhật ngày 21/12/2026. Mục tiêu là Rust hỗ trợ toàn bộ hành vi TypeScript mà ứng dụng cần, giữ các tính năng Rust đã có và tuân thủ [hợp đồng hiện tại](../../packages/contracts/src/rpc.ts).
 
+## Đối chiếu Linux sau đợt Flow, Provider, Config và Git ngày 21/12/2026
+
+Rust ở `62d3cccb9` kèm các thay đổi chưa commit dưới đây. Checkout TypeScript `5061638e7` sạch. Mỗi lần chạy dùng `SAINT_COMPUTER_BACKEND=fake`, 318 ca trên 264/278 RPC.
+
+| Kết quả               | Trước đợt | Sau đợt |
+| --------------------- | --------: | ------: |
+| Khớp hoàn toàn        |       164 | **175** |
+| Cùng lỗi              |        18 |      18 |
+| Khác dữ liệu hoặc lỗi |       107 |      97 |
+| Khác loại kết quả     |        20 |      19 |
+| Thiếu sự kiện         |         6 |       6 |
+| Khác đầu vào          |         3 |       3 |
+
+Hai lần đo đầu cho cùng kết quả 164 ca khớp, không có ca nào đổi trạng thái. Không còn dữ liệu từng ca của lần đo 166 trước đó để xác định hai ca đã đổi.
+
+- **Flow.** `flow.get` và `flow.list` khớp. Revision là 5 ở cả hai server, usage có khi huỷ. Turn ID là UUID trơn như `TurnId.makeUnsafe(crypto.randomUUID())` của TypeScript, thay cho `turn-<uuid>`. ID cũ trong SQLite vẫn đọc được. Script chỉ thay khoá `tokensByThread` khi khoá khớp công thức thread của node và lần thử trong spec, rồi so số token theo có hoặc không, vì Claude thật trả số khác nhau mỗi lần.
+- **Provider.** Khi không có API key hay tệp credentials, Rust đọc `account` từ phản hồi `initialize` của Claude CLI với tham số phiên khám phá (plan mode, không lưu phiên) và phân loại như `claudeAuthStatusFromSessionAccount`. Không gọi `claude auth status`, vì lệnh này có thể dùng mất refresh token một lần. Tài khoản chưa đăng nhập giờ báo `unauthenticated` và `error` như TypeScript. macOS vẫn giả định Keychain đã đăng nhập, chưa kiểm tra. `checkedAt` dùng dạng `toISOString()`.
+- **Giữ khác biệt.** Effort mặc định `auto` và khám phá plugin Claude là tính năng Rust có thêm. Mã lỗi có kiểu (`code`, `retryable`) không được client đọc. Phản hồi `upsertKeybinding`/`editKeybindings` trả issue thực tế, còn TypeScript gán cứng `issues: []`.
+- **Cần quyết định UI.** Câu thông báo đăng nhập trong `server.listProviderUsage`, thông báo và `displayName` trong `refreshProviders`, thông báo issue keybinding và thứ tự provider khác TypeScript. Đây là chữ hiển thị, chưa đổi.
+- **Script.** Repo mẫu dùng ngày commit cố định nên SHA của hai server trùng nhau. Launcher MCP chỉ được thay khi đúng là server đang đo, pairing code được thay bằng nhãn.
+- **Chưa xác minh.** `versionAdvisory` cần gọi mạng. `stats.getRecap` và `subscribeProviderStatuses` lệch theo thời điểm đo. Browser CI của `verify:fast-harness` chưa chạy vì máy thiếu Chromium của Playwright.
+
 ## Remote SSH và khôi phục Flow ngày 21/12/2026
 
 - Shim GitLab Rust lọc thư mục shim Saint kế thừa, bỏ qua runner Node cũ và chặn vòng lặp `exec` trong cùng PID. Kiểm tra trên Linux với `git`, `glab`, `gitlab-login`, đường dẫn có khoảng trắng, alias và trường hợp thiếu chương trình thật.
 - Nếu wrapper ngoài tạo PID mới, shim Rust giới hạn chuỗi ở 8 lần gọi lồng nhau và thoát mã 126 trước khi truy vấn token. Nếu không có binary thật, shim thoát mã 127. Chưa kiểm tra trên Remote SSH thực tế.
 - Khi khởi động, Rust đối soát node còn chạy của Flow đã kết thúc nếu lượt cuối đã có kết quả. Kiểm tra đọc lại `flow.get` và `flow.list` sau lần đối soát thứ hai. Trong phép đo trước sửa, TypeScript nhận 20.247 token ngữ cảnh khi huỷ, Rust không nhận usage và revision tương ứng là 5 và 4. Chưa đạt tương đương ở tình huống này.
-- Khi huỷ lượt Claude, Rust gửi control request `get_context_usage` (`detail: "summary"`) qua stdin đang mở, chờ tối đa 1 giây như `CLAUDE_CONTEXT_USAGE_TIMEOUT_MS`, ghi `context-window.updated` với `usedTokens` rồi mới dừng tiến trình. Flow tính usage từ activity này. Test đơn vị kiểm tra phản hồi khớp, bỏ qua dòng khác, lỗi và timeout. Đã xác nhận Claude CLI thật trả lời request này khi chưa có prompt. Chưa chạy lại phép đo 318 ca để xác nhận revision và `tokensByThread` của Flow đã khớp. Lượt hoàn tất bình thường vẫn chỉ dùng `result.usage`, chưa đọc context usage như TypeScript.
+- Khi huỷ lượt Claude, Rust gửi control request `get_context_usage` (`detail: "summary"`) qua stdin đang mở, chờ tối đa 1 giây như `CLAUDE_CONTEXT_USAGE_TIMEOUT_MS`, ghi `context-window.updated` với `usedTokens` rồi mới dừng tiến trình. Flow tính usage từ activity này. Test đơn vị kiểm tra phản hồi khớp, bỏ qua dòng khác, lỗi và timeout. Đã xác nhận Claude CLI thật trả lời request này khi chưa có prompt. Lần đo 318 ca sau đó xác nhận revision và usage của Flow khớp. Lượt hoàn tất bình thường vẫn chỉ dùng `result.usage`, chưa đọc context usage như TypeScript.
 
 ## Bắt đầu phiên tiếp theo
 

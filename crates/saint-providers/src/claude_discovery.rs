@@ -66,13 +66,7 @@ pub async fn run_initialize_probe(
             tail
         });
 
-        let request = json!({
-            "type": "control_request",
-            "request_id": INITIALIZE_REQUEST_ID,
-            "request": { "subtype": "initialize" },
-        });
-        let mut line = request.to_string();
-        line.push('\n');
+        let line = initialize_request_line();
         stdin
             .write_all(line.as_bytes())
             .await
@@ -115,6 +109,18 @@ pub async fn run_initialize_probe(
     let _ = child.start_kill();
     let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
     result
+}
+
+/// The `initialize` control request frame, newline-terminated.
+pub fn initialize_request_line() -> String {
+    let mut line = json!({
+        "type": "control_request",
+        "request_id": INITIALIZE_REQUEST_ID,
+        "request": { "subtype": "initialize" },
+    })
+    .to_string();
+    line.push('\n');
+    line
 }
 
 /// Returns the initialize outcome when `line` is the matching control response.

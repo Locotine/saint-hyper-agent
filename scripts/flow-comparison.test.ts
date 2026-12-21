@@ -38,4 +38,52 @@ describe("flow conformance", () => {
       assert.deepEqual(comparableFlowExit("flow.start", reply), reply);
     }
   });
+  it("compares usage by verified thread owner and recorded spend", () => {
+    const run = {
+      id: flowId,
+      spec: { nodes: [{ id: "plan" }, { id: "fix" }] },
+      usage: {
+        tokensByThread: {
+          [node.threadId]: 38218,
+          "flow-00000000000000000000000000000000": 5,
+        },
+        toolCalls: 0,
+      },
+    };
+    const usage = {
+      tokensByThread: {
+        "<verified-flow-thread:plan#1>": "<positive-token-count>",
+        "flow-00000000000000000000000000000000": 5,
+      },
+      toolCalls: 0,
+    };
+    const list = { _tag: "Success", value: { runs: [run] } };
+    assert.deepEqual(comparableFlowExit("flow.list", list), {
+      ...list,
+      value: { runs: [{ ...run, usage }] },
+    });
+    const zero = { ...run, usage: { tokensByThread: { [node.threadId]: 0 } } };
+    assert.deepEqual(
+      comparableFlowExit("flow.list", { _tag: "Success", value: { runs: [zero] } }),
+      {
+        _tag: "Success",
+        value: {
+          runs: [{ ...zero, usage: { tokensByThread: { "<verified-flow-thread:plan#1>": 0 } } }],
+        },
+      },
+    );
+    const other = { ...run, spec: { nodes: [{ id: "fix" }] } };
+    const kept = { _tag: "Success", value: { runs: [other] } };
+    assert.deepEqual(comparableFlowExit("flow.list", kept), {
+      ...kept,
+      value: {
+        runs: [
+          {
+            ...other,
+            usage: { ...run.usage, tokensByThread: { ...run.usage.tokensByThread } },
+          },
+        ],
+      },
+    });
+  });
 });
