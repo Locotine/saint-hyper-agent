@@ -472,5 +472,76 @@
     },
     "requiredCapability": "workspace:write",
     "requiresActiveTurn": true
+  },
+  {
+    "name": "saint_run_check",
+    "description": "Run a workspace test, typecheck, lint, or build command (allowlisted dev toolchains only, no shell) and return a compact ANSI-stripped failure summary instead of raw log walls. Full output is stored under fullLogHandle when available so you can page lines with saint_get.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "command": {
+          "type": "string",
+          "enum": [
+            "bun",
+            "bunx",
+            "node",
+            "cargo",
+            "rustc",
+            "npm",
+            "npx",
+            "pnpm",
+            "vitest",
+            "tsc",
+            "tsgo",
+            "oxlint"
+          ],
+          "description": "Allowlisted toolchain executable (no shell interpolation)."
+        },
+        "args": {
+          "type": "array",
+          "maxItems": 40,
+          "items": {
+            "type": "string",
+            "maxLength": 1024
+          },
+          "description": "Explicit argv arguments passed directly to the executable."
+        },
+        "cwdSubdir": {
+          "type": "string",
+          "description": "Optional workspace-relative subdirectory to run the command in."
+        },
+        "runner": {
+          "type": "string",
+          "enum": ["auto", "vitest", "node-test", "tsc", "cargo", "oxlint", "bun", "generic"],
+          "description": "Log parser preset (default: auto-detect from output and command)."
+        },
+        "timeoutMs": {
+          "type": "integer",
+          "minimum": 1000,
+          "maximum": 300000,
+          "description": "Command timeout in milliseconds (default: 60000, max: 300000)."
+        },
+        "maxFailures": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100,
+          "description": "Maximum failure entries returned in the summary (default: 30)."
+        }
+      },
+      "required": ["command"],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Run filtered check",
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
+    },
+    "_meta": {
+      "anthropic/alwaysLoad": true
+    },
+    "requiredCapability": "workspace:write",
+    "requiresActiveTurn": true
   }
 ]

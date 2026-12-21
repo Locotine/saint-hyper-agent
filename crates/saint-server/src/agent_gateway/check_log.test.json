@@ -1,0 +1,504 @@
+[
+  {
+    "input": {
+      "command": "bunx",
+      "args": ["vitest", "run"],
+      "stdout": " RUN  v4.0.0 F:/repo\n\u001b[32m ✓ \u001b[39msrc/suite-0.test.ts (15 tests) 42ms\nstdout | applying migration 000_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-1.test.ts (15 tests) 42ms\nstdout | applying migration 001_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-2.test.ts (15 tests) 42ms\nstdout | applying migration 002_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-3.test.ts (15 tests) 42ms\nstdout | applying migration 003_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-4.test.ts (15 tests) 42ms\nstdout | applying migration 004_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-5.test.ts (15 tests) 42ms\nstdout | applying migration 005_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-6.test.ts (15 tests) 42ms\nstdout | applying migration 006_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-7.test.ts (15 tests) 42ms\nstdout | applying migration 007_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-8.test.ts (15 tests) 42ms\nstdout | applying migration 008_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-9.test.ts (15 tests) 42ms\nstdout | applying migration 009_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-10.test.ts (15 tests) 42ms\nstdout | applying migration 0010_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-11.test.ts (15 tests) 42ms\nstdout | applying migration 0011_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-12.test.ts (15 tests) 42ms\nstdout | applying migration 0012_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-13.test.ts (15 tests) 42ms\nstdout | applying migration 0013_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-14.test.ts (15 tests) 42ms\nstdout | applying migration 0014_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-15.test.ts (15 tests) 42ms\nstdout | applying migration 0015_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-16.test.ts (15 tests) 42ms\nstdout | applying migration 0016_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-17.test.ts (15 tests) 42ms\nstdout | applying migration 0017_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-18.test.ts (15 tests) 42ms\nstdout | applying migration 0018_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-19.test.ts (15 tests) 42ms\nstdout | applying migration 0019_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-20.test.ts (15 tests) 42ms\nstdout | applying migration 0020_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-21.test.ts (15 tests) 42ms\nstdout | applying migration 0021_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-22.test.ts (15 tests) 42ms\nstdout | applying migration 0022_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-23.test.ts (15 tests) 42ms\nstdout | applying migration 0023_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-24.test.ts (15 tests) 42ms\nstdout | applying migration 0024_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-25.test.ts (15 tests) 42ms\nstdout | applying migration 0025_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-26.test.ts (15 tests) 42ms\nstdout | applying migration 0026_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-27.test.ts (15 tests) 42ms\nstdout | applying migration 0027_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-28.test.ts (15 tests) 42ms\nstdout | applying migration 0028_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-29.test.ts (15 tests) 42ms\nstdout | applying migration 0029_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-30.test.ts (15 tests) 42ms\nstdout | applying migration 0030_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-31.test.ts (15 tests) 42ms\nstdout | applying migration 0031_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-32.test.ts (15 tests) 42ms\nstdout | applying migration 0032_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-33.test.ts (15 tests) 42ms\nstdout | applying migration 0033_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-34.test.ts (15 tests) 42ms\nstdout | applying migration 0034_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-35.test.ts (15 tests) 42ms\nstdout | applying migration 0035_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-36.test.ts (15 tests) 42ms\nstdout | applying migration 0036_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-37.test.ts (15 tests) 42ms\nstdout | applying migration 0037_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-38.test.ts (15 tests) 42ms\nstdout | applying migration 0038_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-39.test.ts (15 tests) 42ms\nstdout | applying migration 0039_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-40.test.ts (15 tests) 42ms\nstdout | applying migration 0040_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-41.test.ts (15 tests) 42ms\nstdout | applying migration 0041_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-42.test.ts (15 tests) 42ms\nstdout | applying migration 0042_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-43.test.ts (15 tests) 42ms\nstdout | applying migration 0043_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-44.test.ts (15 tests) 42ms\nstdout | applying migration 0044_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-45.test.ts (15 tests) 42ms\nstdout | applying migration 0045_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-46.test.ts (15 tests) 42ms\nstdout | applying migration 0046_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-47.test.ts (15 tests) 42ms\nstdout | applying migration 0047_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-48.test.ts (15 tests) 42ms\nstdout | applying migration 0048_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-49.test.ts (15 tests) 42ms\nstdout | applying migration 0049_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-50.test.ts (15 tests) 42ms\nstdout | applying migration 0050_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-51.test.ts (15 tests) 42ms\nstdout | applying migration 0051_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-52.test.ts (15 tests) 42ms\nstdout | applying migration 0052_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-53.test.ts (15 tests) 42ms\nstdout | applying migration 0053_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-54.test.ts (15 tests) 42ms\nstdout | applying migration 0054_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-55.test.ts (15 tests) 42ms\nstdout | applying migration 0055_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-56.test.ts (15 tests) 42ms\nstdout | applying migration 0056_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-57.test.ts (15 tests) 42ms\nstdout | applying migration 0057_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-58.test.ts (15 tests) 42ms\nstdout | applying migration 0058_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-59.test.ts (15 tests) 42ms\nstdout | applying migration 0059_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-60.test.ts (15 tests) 42ms\nstdout | applying migration 0060_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-61.test.ts (15 tests) 42ms\nstdout | applying migration 0061_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-62.test.ts (15 tests) 42ms\nstdout | applying migration 0062_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-63.test.ts (15 tests) 42ms\nstdout | applying migration 0063_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-64.test.ts (15 tests) 42ms\nstdout | applying migration 0064_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-65.test.ts (15 tests) 42ms\nstdout | applying migration 0065_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-66.test.ts (15 tests) 42ms\nstdout | applying migration 0066_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-67.test.ts (15 tests) 42ms\nstdout | applying migration 0067_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-68.test.ts (15 tests) 42ms\nstdout | applying migration 0068_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-69.test.ts (15 tests) 42ms\nstdout | applying migration 0069_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-70.test.ts (15 tests) 42ms\nstdout | applying migration 0070_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-71.test.ts (15 tests) 42ms\nstdout | applying migration 0071_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-72.test.ts (15 tests) 42ms\nstdout | applying migration 0072_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-73.test.ts (15 tests) 42ms\nstdout | applying migration 0073_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-74.test.ts (15 tests) 42ms\nstdout | applying migration 0074_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-75.test.ts (15 tests) 42ms\nstdout | applying migration 0075_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-76.test.ts (15 tests) 42ms\nstdout | applying migration 0076_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-77.test.ts (15 tests) 42ms\nstdout | applying migration 0077_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-78.test.ts (15 tests) 42ms\nstdout | applying migration 0078_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-79.test.ts (15 tests) 42ms\nstdout | applying migration 0079_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-80.test.ts (15 tests) 42ms\nstdout | applying migration 0080_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-81.test.ts (15 tests) 42ms\nstdout | applying migration 0081_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-82.test.ts (15 tests) 42ms\nstdout | applying migration 0082_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-83.test.ts (15 tests) 42ms\nstdout | applying migration 0083_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-84.test.ts (15 tests) 42ms\nstdout | applying migration 0084_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-85.test.ts (15 tests) 42ms\nstdout | applying migration 0085_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-86.test.ts (15 tests) 42ms\nstdout | applying migration 0086_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-87.test.ts (15 tests) 42ms\nstdout | applying migration 0087_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-88.test.ts (15 tests) 42ms\nstdout | applying migration 0088_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-89.test.ts (15 tests) 42ms\nstdout | applying migration 0089_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-90.test.ts (15 tests) 42ms\nstdout | applying migration 0090_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-91.test.ts (15 tests) 42ms\nstdout | applying migration 0091_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-92.test.ts (15 tests) 42ms\nstdout | applying migration 0092_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-93.test.ts (15 tests) 42ms\nstdout | applying migration 0093_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-94.test.ts (15 tests) 42ms\nstdout | applying migration 0094_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-95.test.ts (15 tests) 42ms\nstdout | applying migration 0095_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-96.test.ts (15 tests) 42ms\nstdout | applying migration 0096_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-97.test.ts (15 tests) 42ms\nstdout | applying migration 0097_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-98.test.ts (15 tests) 42ms\nstdout | applying migration 0098_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-99.test.ts (15 tests) 42ms\nstdout | applying migration 0099_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-100.test.ts (15 tests) 42ms\nstdout | applying migration 00100_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-101.test.ts (15 tests) 42ms\nstdout | applying migration 00101_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-102.test.ts (15 tests) 42ms\nstdout | applying migration 00102_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-103.test.ts (15 tests) 42ms\nstdout | applying migration 00103_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-104.test.ts (15 tests) 42ms\nstdout | applying migration 00104_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-105.test.ts (15 tests) 42ms\nstdout | applying migration 00105_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-106.test.ts (15 tests) 42ms\nstdout | applying migration 00106_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-107.test.ts (15 tests) 42ms\nstdout | applying migration 00107_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-108.test.ts (15 tests) 42ms\nstdout | applying migration 00108_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-109.test.ts (15 tests) 42ms\nstdout | applying migration 00109_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-110.test.ts (15 tests) 42ms\nstdout | applying migration 00110_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-111.test.ts (15 tests) 42ms\nstdout | applying migration 00111_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-112.test.ts (15 tests) 42ms\nstdout | applying migration 00112_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-113.test.ts (15 tests) 42ms\nstdout | applying migration 00113_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-114.test.ts (15 tests) 42ms\nstdout | applying migration 00114_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-115.test.ts (15 tests) 42ms\nstdout | applying migration 00115_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-116.test.ts (15 tests) 42ms\nstdout | applying migration 00116_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-117.test.ts (15 tests) 42ms\nstdout | applying migration 00117_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-118.test.ts (15 tests) 42ms\nstdout | applying migration 00118_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-119.test.ts (15 tests) 42ms\nstdout | applying migration 00119_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-120.test.ts (15 tests) 42ms\nstdout | applying migration 00120_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-121.test.ts (15 tests) 42ms\nstdout | applying migration 00121_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-122.test.ts (15 tests) 42ms\nstdout | applying migration 00122_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-123.test.ts (15 tests) 42ms\nstdout | applying migration 00123_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-124.test.ts (15 tests) 42ms\nstdout | applying migration 00124_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-125.test.ts (15 tests) 42ms\nstdout | applying migration 00125_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-126.test.ts (15 tests) 42ms\nstdout | applying migration 00126_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-127.test.ts (15 tests) 42ms\nstdout | applying migration 00127_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-128.test.ts (15 tests) 42ms\nstdout | applying migration 00128_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-129.test.ts (15 tests) 42ms\nstdout | applying migration 00129_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-130.test.ts (15 tests) 42ms\nstdout | applying migration 00130_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-131.test.ts (15 tests) 42ms\nstdout | applying migration 00131_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-132.test.ts (15 tests) 42ms\nstdout | applying migration 00132_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-133.test.ts (15 tests) 42ms\nstdout | applying migration 00133_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-134.test.ts (15 tests) 42ms\nstdout | applying migration 00134_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-135.test.ts (15 tests) 42ms\nstdout | applying migration 00135_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-136.test.ts (15 tests) 42ms\nstdout | applying migration 00136_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-137.test.ts (15 tests) 42ms\nstdout | applying migration 00137_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-138.test.ts (15 tests) 42ms\nstdout | applying migration 00138_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-139.test.ts (15 tests) 42ms\nstdout | applying migration 00139_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-140.test.ts (15 tests) 42ms\nstdout | applying migration 00140_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-141.test.ts (15 tests) 42ms\nstdout | applying migration 00141_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-142.test.ts (15 tests) 42ms\nstdout | applying migration 00142_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-143.test.ts (15 tests) 42ms\nstdout | applying migration 00143_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-144.test.ts (15 tests) 42ms\nstdout | applying migration 00144_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-145.test.ts (15 tests) 42ms\nstdout | applying migration 00145_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-146.test.ts (15 tests) 42ms\nstdout | applying migration 00146_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-147.test.ts (15 tests) 42ms\nstdout | applying migration 00147_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-148.test.ts (15 tests) 42ms\nstdout | applying migration 00148_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-149.test.ts (15 tests) 42ms\nstdout | applying migration 00149_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-150.test.ts (15 tests) 42ms\nstdout | applying migration 00150_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-151.test.ts (15 tests) 42ms\nstdout | applying migration 00151_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-152.test.ts (15 tests) 42ms\nstdout | applying migration 00152_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-153.test.ts (15 tests) 42ms\nstdout | applying migration 00153_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-154.test.ts (15 tests) 42ms\nstdout | applying migration 00154_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-155.test.ts (15 tests) 42ms\nstdout | applying migration 00155_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-156.test.ts (15 tests) 42ms\nstdout | applying migration 00156_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-157.test.ts (15 tests) 42ms\nstdout | applying migration 00157_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-158.test.ts (15 tests) 42ms\nstdout | applying migration 00158_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-159.test.ts (15 tests) 42ms\nstdout | applying migration 00159_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-160.test.ts (15 tests) 42ms\nstdout | applying migration 00160_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-161.test.ts (15 tests) 42ms\nstdout | applying migration 00161_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-162.test.ts (15 tests) 42ms\nstdout | applying migration 00162_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-163.test.ts (15 tests) 42ms\nstdout | applying migration 00163_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-164.test.ts (15 tests) 42ms\nstdout | applying migration 00164_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-165.test.ts (15 tests) 42ms\nstdout | applying migration 00165_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-166.test.ts (15 tests) 42ms\nstdout | applying migration 00166_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-167.test.ts (15 tests) 42ms\nstdout | applying migration 00167_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-168.test.ts (15 tests) 42ms\nstdout | applying migration 00168_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-169.test.ts (15 tests) 42ms\nstdout | applying migration 00169_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-170.test.ts (15 tests) 42ms\nstdout | applying migration 00170_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-171.test.ts (15 tests) 42ms\nstdout | applying migration 00171_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-172.test.ts (15 tests) 42ms\nstdout | applying migration 00172_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-173.test.ts (15 tests) 42ms\nstdout | applying migration 00173_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-174.test.ts (15 tests) 42ms\nstdout | applying migration 00174_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-175.test.ts (15 tests) 42ms\nstdout | applying migration 00175_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-176.test.ts (15 tests) 42ms\nstdout | applying migration 00176_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-177.test.ts (15 tests) 42ms\nstdout | applying migration 00177_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-178.test.ts (15 tests) 42ms\nstdout | applying migration 00178_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-179.test.ts (15 tests) 42ms\nstdout | applying migration 00179_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-180.test.ts (15 tests) 42ms\nstdout | applying migration 00180_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-181.test.ts (15 tests) 42ms\nstdout | applying migration 00181_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-182.test.ts (15 tests) 42ms\nstdout | applying migration 00182_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-183.test.ts (15 tests) 42ms\nstdout | applying migration 00183_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-184.test.ts (15 tests) 42ms\nstdout | applying migration 00184_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-185.test.ts (15 tests) 42ms\nstdout | applying migration 00185_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-186.test.ts (15 tests) 42ms\nstdout | applying migration 00186_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-187.test.ts (15 tests) 42ms\nstdout | applying migration 00187_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-188.test.ts (15 tests) 42ms\nstdout | applying migration 00188_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-189.test.ts (15 tests) 42ms\nstdout | applying migration 00189_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-190.test.ts (15 tests) 42ms\nstdout | applying migration 00190_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-191.test.ts (15 tests) 42ms\nstdout | applying migration 00191_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-192.test.ts (15 tests) 42ms\nstdout | applying migration 00192_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-193.test.ts (15 tests) 42ms\nstdout | applying migration 00193_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-194.test.ts (15 tests) 42ms\nstdout | applying migration 00194_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-195.test.ts (15 tests) 42ms\nstdout | applying migration 00195_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-196.test.ts (15 tests) 42ms\nstdout | applying migration 00196_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-197.test.ts (15 tests) 42ms\nstdout | applying migration 00197_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-198.test.ts (15 tests) 42ms\nstdout | applying migration 00198_init.sql ... done\n\u001b[32m ✓ \u001b[39msrc/suite-199.test.ts (15 tests) 42ms\nstdout | applying migration 00199_init.sql ... done\n Test Files  200 passed (200)\n      Tests  3000 passed (3000)\n   Duration  4.12s",
+      "stderr": "",
+      "exitCode": 0
+    },
+    "output": {
+      "ok": true,
+      "exitCode": 0,
+      "timedOut": false,
+      "runner": "vitest",
+      "summary": "Test Files 200 passed (200) | Tests 3000 passed (3000) | Duration 4.12s",
+      "rawChars": 20481,
+      "filteredChars": 99,
+      "reductionPct": 99.5,
+      "totalFailures": 0,
+      "truncatedFailures": false,
+      "failures": []
+    }
+  },
+  {
+    "input": {
+      "command": "bun",
+      "args": ["run", "test"],
+      "stdout": " ✓ src/ok-0.test.ts (5 tests) 10ms\nstdout | sqlite seed row 0\n ✓ src/ok-1.test.ts (5 tests) 10ms\nstdout | sqlite seed row 1\n ✓ src/ok-2.test.ts (5 tests) 10ms\nstdout | sqlite seed row 2\n ✓ src/ok-3.test.ts (5 tests) 10ms\nstdout | sqlite seed row 3\n ✓ src/ok-4.test.ts (5 tests) 10ms\nstdout | sqlite seed row 4\n ✓ src/ok-5.test.ts (5 tests) 10ms\nstdout | sqlite seed row 5\n ✓ src/ok-6.test.ts (5 tests) 10ms\nstdout | sqlite seed row 6\n ✓ src/ok-7.test.ts (5 tests) 10ms\nstdout | sqlite seed row 7\n ✓ src/ok-8.test.ts (5 tests) 10ms\nstdout | sqlite seed row 8\n ✓ src/ok-9.test.ts (5 tests) 10ms\nstdout | sqlite seed row 9\n ✓ src/ok-10.test.ts (5 tests) 10ms\nstdout | sqlite seed row 10\n ✓ src/ok-11.test.ts (5 tests) 10ms\nstdout | sqlite seed row 11\n ✓ src/ok-12.test.ts (5 tests) 10ms\nstdout | sqlite seed row 12\n ✓ src/ok-13.test.ts (5 tests) 10ms\nstdout | sqlite seed row 13\n ✓ src/ok-14.test.ts (5 tests) 10ms\nstdout | sqlite seed row 14\n ✓ src/ok-15.test.ts (5 tests) 10ms\nstdout | sqlite seed row 15\n ✓ src/ok-16.test.ts (5 tests) 10ms\nstdout | sqlite seed row 16\n ✓ src/ok-17.test.ts (5 tests) 10ms\nstdout | sqlite seed row 17\n ✓ src/ok-18.test.ts (5 tests) 10ms\nstdout | sqlite seed row 18\n ✓ src/ok-19.test.ts (5 tests) 10ms\nstdout | sqlite seed row 19\n ✓ src/ok-20.test.ts (5 tests) 10ms\nstdout | sqlite seed row 20\n ✓ src/ok-21.test.ts (5 tests) 10ms\nstdout | sqlite seed row 21\n ✓ src/ok-22.test.ts (5 tests) 10ms\nstdout | sqlite seed row 22\n ✓ src/ok-23.test.ts (5 tests) 10ms\nstdout | sqlite seed row 23\n ✓ src/ok-24.test.ts (5 tests) 10ms\nstdout | sqlite seed row 24\n ✓ src/ok-25.test.ts (5 tests) 10ms\nstdout | sqlite seed row 25\n ✓ src/ok-26.test.ts (5 tests) 10ms\nstdout | sqlite seed row 26\n ✓ src/ok-27.test.ts (5 tests) 10ms\nstdout | sqlite seed row 27\n ✓ src/ok-28.test.ts (5 tests) 10ms\nstdout | sqlite seed row 28\n ✓ src/ok-29.test.ts (5 tests) 10ms\nstdout | sqlite seed row 29\n ✓ src/ok-30.test.ts (5 tests) 10ms\nstdout | sqlite seed row 30\n ✓ src/ok-31.test.ts (5 tests) 10ms\nstdout | sqlite seed row 31\n ✓ src/ok-32.test.ts (5 tests) 10ms\nstdout | sqlite seed row 32\n ✓ src/ok-33.test.ts (5 tests) 10ms\nstdout | sqlite seed row 33\n ✓ src/ok-34.test.ts (5 tests) 10ms\nstdout | sqlite seed row 34\n ✓ src/ok-35.test.ts (5 tests) 10ms\nstdout | sqlite seed row 35\n ✓ src/ok-36.test.ts (5 tests) 10ms\nstdout | sqlite seed row 36\n ✓ src/ok-37.test.ts (5 tests) 10ms\nstdout | sqlite seed row 37\n ✓ src/ok-38.test.ts (5 tests) 10ms\nstdout | sqlite seed row 38\n ✓ src/ok-39.test.ts (5 tests) 10ms\nstdout | sqlite seed row 39\n ✓ src/ok-40.test.ts (5 tests) 10ms\nstdout | sqlite seed row 40\n ✓ src/ok-41.test.ts (5 tests) 10ms\nstdout | sqlite seed row 41\n ✓ src/ok-42.test.ts (5 tests) 10ms\nstdout | sqlite seed row 42\n ✓ src/ok-43.test.ts (5 tests) 10ms\nstdout | sqlite seed row 43\n ✓ src/ok-44.test.ts (5 tests) 10ms\nstdout | sqlite seed row 44\n ✓ src/ok-45.test.ts (5 tests) 10ms\nstdout | sqlite seed row 45\n ✓ src/ok-46.test.ts (5 tests) 10ms\nstdout | sqlite seed row 46\n ✓ src/ok-47.test.ts (5 tests) 10ms\nstdout | sqlite seed row 47\n ✓ src/ok-48.test.ts (5 tests) 10ms\nstdout | sqlite seed row 48\n ✓ src/ok-49.test.ts (5 tests) 10ms\nstdout | sqlite seed row 49\n ✓ src/ok-50.test.ts (5 tests) 10ms\nstdout | sqlite seed row 50\n ✓ src/ok-51.test.ts (5 tests) 10ms\nstdout | sqlite seed row 51\n ✓ src/ok-52.test.ts (5 tests) 10ms\nstdout | sqlite seed row 52\n ✓ src/ok-53.test.ts (5 tests) 10ms\nstdout | sqlite seed row 53\n ✓ src/ok-54.test.ts (5 tests) 10ms\nstdout | sqlite seed row 54\n ✓ src/ok-55.test.ts (5 tests) 10ms\nstdout | sqlite seed row 55\n ✓ src/ok-56.test.ts (5 tests) 10ms\nstdout | sqlite seed row 56\n ✓ src/ok-57.test.ts (5 tests) 10ms\nstdout | sqlite seed row 57\n ✓ src/ok-58.test.ts (5 tests) 10ms\nstdout | sqlite seed row 58\n ✓ src/ok-59.test.ts (5 tests) 10ms\nstdout | sqlite seed row 59\n ✓ src/ok-60.test.ts (5 tests) 10ms\nstdout | sqlite seed row 60\n ✓ src/ok-61.test.ts (5 tests) 10ms\nstdout | sqlite seed row 61\n ✓ src/ok-62.test.ts (5 tests) 10ms\nstdout | sqlite seed row 62\n ✓ src/ok-63.test.ts (5 tests) 10ms\nstdout | sqlite seed row 63\n ✓ src/ok-64.test.ts (5 tests) 10ms\nstdout | sqlite seed row 64\n ✓ src/ok-65.test.ts (5 tests) 10ms\nstdout | sqlite seed row 65\n ✓ src/ok-66.test.ts (5 tests) 10ms\nstdout | sqlite seed row 66\n ✓ src/ok-67.test.ts (5 tests) 10ms\nstdout | sqlite seed row 67\n ✓ src/ok-68.test.ts (5 tests) 10ms\nstdout | sqlite seed row 68\n ✓ src/ok-69.test.ts (5 tests) 10ms\nstdout | sqlite seed row 69\n ✓ src/ok-70.test.ts (5 tests) 10ms\nstdout | sqlite seed row 70\n ✓ src/ok-71.test.ts (5 tests) 10ms\nstdout | sqlite seed row 71\n ✓ src/ok-72.test.ts (5 tests) 10ms\nstdout | sqlite seed row 72\n ✓ src/ok-73.test.ts (5 tests) 10ms\nstdout | sqlite seed row 73\n ✓ src/ok-74.test.ts (5 tests) 10ms\nstdout | sqlite seed row 74\n ✓ src/ok-75.test.ts (5 tests) 10ms\nstdout | sqlite seed row 75\n ✓ src/ok-76.test.ts (5 tests) 10ms\nstdout | sqlite seed row 76\n ✓ src/ok-77.test.ts (5 tests) 10ms\nstdout | sqlite seed row 77\n ✓ src/ok-78.test.ts (5 tests) 10ms\nstdout | sqlite seed row 78\n ✓ src/ok-79.test.ts (5 tests) 10ms\nstdout | sqlite seed row 79\n ✓ src/ok-80.test.ts (5 tests) 10ms\nstdout | sqlite seed row 80\n ✓ src/ok-81.test.ts (5 tests) 10ms\nstdout | sqlite seed row 81\n ✓ src/ok-82.test.ts (5 tests) 10ms\nstdout | sqlite seed row 82\n ✓ src/ok-83.test.ts (5 tests) 10ms\nstdout | sqlite seed row 83\n ✓ src/ok-84.test.ts (5 tests) 10ms\nstdout | sqlite seed row 84\n ✓ src/ok-85.test.ts (5 tests) 10ms\nstdout | sqlite seed row 85\n ✓ src/ok-86.test.ts (5 tests) 10ms\nstdout | sqlite seed row 86\n ✓ src/ok-87.test.ts (5 tests) 10ms\nstdout | sqlite seed row 87\n ✓ src/ok-88.test.ts (5 tests) 10ms\nstdout | sqlite seed row 88\n ✓ src/ok-89.test.ts (5 tests) 10ms\nstdout | sqlite seed row 89\n ✓ src/ok-90.test.ts (5 tests) 10ms\nstdout | sqlite seed row 90\n ✓ src/ok-91.test.ts (5 tests) 10ms\nstdout | sqlite seed row 91\n ✓ src/ok-92.test.ts (5 tests) 10ms\nstdout | sqlite seed row 92\n ✓ src/ok-93.test.ts (5 tests) 10ms\nstdout | sqlite seed row 93\n ✓ src/ok-94.test.ts (5 tests) 10ms\nstdout | sqlite seed row 94\n ✓ src/ok-95.test.ts (5 tests) 10ms\nstdout | sqlite seed row 95\n ✓ src/ok-96.test.ts (5 tests) 10ms\nstdout | sqlite seed row 96\n ✓ src/ok-97.test.ts (5 tests) 10ms\nstdout | sqlite seed row 97\n ✓ src/ok-98.test.ts (5 tests) 10ms\nstdout | sqlite seed row 98\n ✓ src/ok-99.test.ts (5 tests) 10ms\nstdout | sqlite seed row 99\n ✓ src/ok-100.test.ts (5 tests) 10ms\nstdout | sqlite seed row 100\n ✓ src/ok-101.test.ts (5 tests) 10ms\nstdout | sqlite seed row 101\n ✓ src/ok-102.test.ts (5 tests) 10ms\nstdout | sqlite seed row 102\n ✓ src/ok-103.test.ts (5 tests) 10ms\nstdout | sqlite seed row 103\n ✓ src/ok-104.test.ts (5 tests) 10ms\nstdout | sqlite seed row 104\n ✓ src/ok-105.test.ts (5 tests) 10ms\nstdout | sqlite seed row 105\n ✓ src/ok-106.test.ts (5 tests) 10ms\nstdout | sqlite seed row 106\n ✓ src/ok-107.test.ts (5 tests) 10ms\nstdout | sqlite seed row 107\n ✓ src/ok-108.test.ts (5 tests) 10ms\nstdout | sqlite seed row 108\n ✓ src/ok-109.test.ts (5 tests) 10ms\nstdout | sqlite seed row 109\n ✓ src/ok-110.test.ts (5 tests) 10ms\nstdout | sqlite seed row 110\n ✓ src/ok-111.test.ts (5 tests) 10ms\nstdout | sqlite seed row 111\n ✓ src/ok-112.test.ts (5 tests) 10ms\nstdout | sqlite seed row 112\n ✓ src/ok-113.test.ts (5 tests) 10ms\nstdout | sqlite seed row 113\n ✓ src/ok-114.test.ts (5 tests) 10ms\nstdout | sqlite seed row 114\n ✓ src/ok-115.test.ts (5 tests) 10ms\nstdout | sqlite seed row 115\n ✓ src/ok-116.test.ts (5 tests) 10ms\nstdout | sqlite seed row 116\n ✓ src/ok-117.test.ts (5 tests) 10ms\nstdout | sqlite seed row 117\n ✓ src/ok-118.test.ts (5 tests) 10ms\nstdout | sqlite seed row 118\n ✓ src/ok-119.test.ts (5 tests) 10ms\nstdout | sqlite seed row 119\n⎯⎯⎯⎯⎯⎯⎯ Failed Tests 1 ⎯⎯⎯⎯⎯⎯⎯\n \u001b[31mFAIL\u001b[39m  src/math.test.ts > add > sums positive numbers\nAssertionError: expected 5 to be 4\n- Expected: 4\n+ Received: 5\n ❯ src/math.test.ts:14:20\n ❯ node_modules/vitest/dist/runner.js:99:12\n⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯\n Test Files  1 failed | 120 passed (121)\n      Tests  1 failed | 600 passed (601)",
+      "stderr": "",
+      "exitCode": 1
+    },
+    "output": {
+      "ok": false,
+      "exitCode": 1,
+      "timedOut": false,
+      "runner": "vitest",
+      "summary": "Test Files 1 failed | 120 passed (121) | Tests 1 failed | 600 passed (601)",
+      "rawChars": 8038,
+      "filteredChars": 304,
+      "reductionPct": 96.2,
+      "totalFailures": 1,
+      "truncatedFailures": false,
+      "failures": [
+        {
+          "title": "src/math.test.ts > add > sums positive numbers",
+          "location": "src/math.test.ts:14:20",
+          "detail": [
+            "AssertionError: expected 5 to be 4",
+            "- Expected: 4",
+            "+ Received: 5",
+            "at src/math.test.ts:14:20"
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "input": {
+      "command": "bun",
+      "args": ["run", "typecheck"],
+      "stdout": "apps/server/src/a.ts(10,3): error TS2322: Type 'string' is not assignable to type 'number'.\napps/server/src/b.ts:22:14 - error TS2345: Argument of type 'Foo' is not assignable to parameter of type 'Bar'.\n  Property 'id' is missing in type 'Foo' but required in type 'Bar'.\napps/server/src/c.ts(5,1): warning TS6133: 'unused' is declared but its value is never read.",
+      "stderr": "",
+      "exitCode": 2
+    },
+    "output": {
+      "ok": false,
+      "exitCode": 2,
+      "timedOut": false,
+      "runner": "tsc",
+      "summary": "tsc: 2 error(s) across 2 file(s), 1 warning(s)",
+      "rawChars": 365,
+      "filteredChars": 403,
+      "reductionPct": 0,
+      "totalFailures": 2,
+      "truncatedFailures": false,
+      "failures": [
+        {
+          "title": "TS2322: Type 'string' is not assignable to type 'number'.",
+          "location": "apps/server/src/a.ts:10:3",
+          "detail": []
+        },
+        {
+          "title": "TS2345: Argument of type 'Foo' is not assignable to parameter of type 'Bar'.",
+          "location": "apps/server/src/b.ts:22:14",
+          "detail": ["Property 'id' is missing in type 'Foo' but required in type 'Bar'."]
+        }
+      ]
+    }
+  },
+  {
+    "input": {
+      "command": "cargo",
+      "args": ["check"],
+      "stdout": "",
+      "stderr": "   Compiling dep_crate_0 v0.1.0\n   Compiling dep_crate_1 v0.1.1\n   Compiling dep_crate_2 v0.1.2\n   Compiling dep_crate_3 v0.1.3\n   Compiling dep_crate_4 v0.1.4\n   Compiling dep_crate_5 v0.1.5\n   Compiling dep_crate_6 v0.1.6\n   Compiling dep_crate_7 v0.1.7\n   Compiling dep_crate_8 v0.1.8\n   Compiling dep_crate_9 v0.1.9\n   Compiling dep_crate_10 v0.1.10\n   Compiling dep_crate_11 v0.1.11\n   Compiling dep_crate_12 v0.1.12\n   Compiling dep_crate_13 v0.1.13\n   Compiling dep_crate_14 v0.1.14\n   Compiling dep_crate_15 v0.1.15\n   Compiling dep_crate_16 v0.1.16\n   Compiling dep_crate_17 v0.1.17\n   Compiling dep_crate_18 v0.1.18\n   Compiling dep_crate_19 v0.1.19\n   Compiling dep_crate_20 v0.1.20\n   Compiling dep_crate_21 v0.1.21\n   Compiling dep_crate_22 v0.1.22\n   Compiling dep_crate_23 v0.1.23\n   Compiling dep_crate_24 v0.1.24\n   Compiling dep_crate_25 v0.1.25\n   Compiling dep_crate_26 v0.1.26\n   Compiling dep_crate_27 v0.1.27\n   Compiling dep_crate_28 v0.1.28\n   Compiling dep_crate_29 v0.1.29\n   Compiling dep_crate_30 v0.1.30\n   Compiling dep_crate_31 v0.1.31\n   Compiling dep_crate_32 v0.1.32\n   Compiling dep_crate_33 v0.1.33\n   Compiling dep_crate_34 v0.1.34\n   Compiling dep_crate_35 v0.1.35\n   Compiling dep_crate_36 v0.1.36\n   Compiling dep_crate_37 v0.1.37\n   Compiling dep_crate_38 v0.1.38\n   Compiling dep_crate_39 v0.1.39\n   Compiling dep_crate_40 v0.1.40\n   Compiling dep_crate_41 v0.1.41\n   Compiling dep_crate_42 v0.1.42\n   Compiling dep_crate_43 v0.1.43\n   Compiling dep_crate_44 v0.1.44\n   Compiling dep_crate_45 v0.1.45\n   Compiling dep_crate_46 v0.1.46\n   Compiling dep_crate_47 v0.1.47\n   Compiling dep_crate_48 v0.1.48\n   Compiling dep_crate_49 v0.1.49\n   Compiling dep_crate_50 v0.1.50\n   Compiling dep_crate_51 v0.1.51\n   Compiling dep_crate_52 v0.1.52\n   Compiling dep_crate_53 v0.1.53\n   Compiling dep_crate_54 v0.1.54\n   Compiling dep_crate_55 v0.1.55\n   Compiling dep_crate_56 v0.1.56\n   Compiling dep_crate_57 v0.1.57\n   Compiling dep_crate_58 v0.1.58\n   Compiling dep_crate_59 v0.1.59\n   Compiling dep_crate_60 v0.1.60\n   Compiling dep_crate_61 v0.1.61\n   Compiling dep_crate_62 v0.1.62\n   Compiling dep_crate_63 v0.1.63\n   Compiling dep_crate_64 v0.1.64\n   Compiling dep_crate_65 v0.1.65\n   Compiling dep_crate_66 v0.1.66\n   Compiling dep_crate_67 v0.1.67\n   Compiling dep_crate_68 v0.1.68\n   Compiling dep_crate_69 v0.1.69\n   Compiling dep_crate_70 v0.1.70\n   Compiling dep_crate_71 v0.1.71\n   Compiling dep_crate_72 v0.1.72\n   Compiling dep_crate_73 v0.1.73\n   Compiling dep_crate_74 v0.1.74\n   Compiling dep_crate_75 v0.1.75\n   Compiling dep_crate_76 v0.1.76\n   Compiling dep_crate_77 v0.1.77\n   Compiling dep_crate_78 v0.1.78\n   Compiling dep_crate_79 v0.1.79\nwarning: unused variable: `tmp`\nerror[E0308]: mismatched types\n  --> src/fast_tools/read.rs:42:12\n   |\n42 |     return \"nope\";\n   |            ^^^^^^ expected `usize`, found `&str`\n\nerror: could not compile `saint-desktop` (bin \"saint-desktop\") due to 1 previous error",
+      "exitCode": 101
+    },
+    "output": {
+      "ok": false,
+      "exitCode": 101,
+      "timedOut": false,
+      "runner": "cargo",
+      "summary": "cargo: 1 error(s) (1 warning(s))",
+      "rawChars": 2968,
+      "filteredChars": 236,
+      "reductionPct": 92,
+      "totalFailures": 1,
+      "truncatedFailures": false,
+      "failures": [
+        {
+          "title": "error[E0308]: mismatched types",
+          "location": "src/fast_tools/read.rs:42:12",
+          "detail": [
+            "42 |     return \"nope\";",
+            "|            ^^^^^^ expected `usize`, found `&str`"
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "input": {
+      "command": "cargo",
+      "args": ["test"],
+      "stdout": "running 3 tests\ntest fast_tools::read::ok_one ... ok\ntest fast_tools::read::ok_two ... ok\ntest fast_tools::patch::stale_check ... FAILED\ntest fast_tools::patch::other ... FAILED\n\nfailures:\n\n---- fast_tools::patch::stale_check stdout ----\nthread 'fast_tools::patch::stale_check' panicked at src/fast_tools/patch.rs:88:9:\nassertion `left == right` failed\n  left: 1\n right: 2\n\ntest result: FAILED. 2 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out",
+      "stderr": "",
+      "exitCode": 101
+    },
+    "output": {
+      "ok": false,
+      "exitCode": 101,
+      "timedOut": false,
+      "runner": "cargo",
+      "summary": "test result: FAILED. 2 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out",
+      "rawChars": 452,
+      "filteredChars": 414,
+      "reductionPct": 8.4,
+      "totalFailures": 2,
+      "truncatedFailures": false,
+      "failures": [
+        {
+          "title": "test fast_tools::patch::stale_check FAILED",
+          "location": "src/fast_tools/patch.rs:88:9",
+          "detail": [
+            "thread 'fast_tools::patch::stale_check' panicked at src/fast_tools/patch.rs:88:9:",
+            "assertion `left == right` failed",
+            "left: 1",
+            "right: 2"
+          ]
+        },
+        {
+          "title": "test fast_tools::patch::other FAILED",
+          "detail": []
+        }
+      ]
+    }
+  },
+  {
+    "input": {
+      "command": "cargo",
+      "args": ["test"],
+      "stdout": "test result: ok. 95 passed; 0 failed; 0 ignored;\n",
+      "stderr": "warning: unused import\nwarning[unused]: x",
+      "exitCode": 0
+    },
+    "output": {
+      "ok": true,
+      "exitCode": 0,
+      "timedOut": false,
+      "runner": "cargo",
+      "summary": "test result: ok. 95 passed; 0 failed; 0 ignored; (2 warning(s))",
+      "rawChars": 91,
+      "filteredChars": 91,
+      "reductionPct": 0,
+      "totalFailures": 0,
+      "truncatedFailures": false,
+      "failures": []
+    }
+  },
+  {
+    "input": {
+      "command": "bun",
+      "args": ["run", "lint"],
+      "stdout": "  ! eslint(no-console): Unexpected console statement.\n   ╭─[apps/server/src/warn.ts:3:1]\n   ╰────\n\n  × typescript-eslint(no-floating-promises): Promises must be awaited.\n   ╭─[apps/server/src/bad.ts:18:5]\n 18 │     doAsyncThing();\n   ╰────\n  help: Add `await` or handle the returned promise.\n\nFound 1 warning and 1 error.",
+      "stderr": "",
+      "exitCode": 1
+    },
+    "output": {
+      "ok": false,
+      "exitCode": 1,
+      "timedOut": false,
+      "runner": "oxlint",
+      "summary": "Found 1 warning and 1 error.",
+      "rawChars": 321,
+      "filteredChars": 265,
+      "reductionPct": 17.4,
+      "totalFailures": 1,
+      "truncatedFailures": false,
+      "failures": [
+        {
+          "title": "typescript-eslint(no-floating-promises): Promises must be awaited.",
+          "location": "apps/server/src/bad.ts:18:5",
+          "detail": [
+            "18 │     doAsyncThing();",
+            "help: Add `await` or handle the returned promise."
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "input": {
+      "command": "tsc",
+      "args": ["--noEmit"],
+      "stdout": "src/f0.ts(1,1): error TS2304: Cannot find name 'x0'.\nsrc/f1.ts(1,1): error TS2304: Cannot find name 'x1'.\nsrc/f2.ts(1,1): error TS2304: Cannot find name 'x2'.\nsrc/f3.ts(1,1): error TS2304: Cannot find name 'x3'.\nsrc/f4.ts(1,1): error TS2304: Cannot find name 'x4'.\nsrc/f5.ts(1,1): error TS2304: Cannot find name 'x5'.\nsrc/f6.ts(1,1): error TS2304: Cannot find name 'x6'.\nsrc/f7.ts(1,1): error TS2304: Cannot find name 'x7'.\nsrc/f8.ts(1,1): error TS2304: Cannot find name 'x8'.\nsrc/f9.ts(1,1): error TS2304: Cannot find name 'x9'.\nsrc/f10.ts(1,1): error TS2304: Cannot find name 'x10'.\nsrc/f11.ts(1,1): error TS2304: Cannot find name 'x11'.",
+      "stderr": "",
+      "exitCode": null,
+      "timedOut": true,
+      "maxFailures": 5
+    },
+    "output": {
+      "ok": false,
+      "exitCode": null,
+      "timedOut": true,
+      "runner": "tsc",
+      "summary": "timed out: tsc: 12 error(s) across 12 file(s)",
+      "rawChars": 639,
+      "filteredChars": 482,
+      "reductionPct": 24.6,
+      "totalFailures": 12,
+      "truncatedFailures": true,
+      "failures": [
+        {
+          "title": "TS2304: Cannot find name 'x0'.",
+          "location": "src/f0.ts:1:1",
+          "detail": []
+        },
+        {
+          "title": "TS2304: Cannot find name 'x1'.",
+          "location": "src/f1.ts:1:1",
+          "detail": []
+        },
+        {
+          "title": "TS2304: Cannot find name 'x2'.",
+          "location": "src/f2.ts:1:1",
+          "detail": []
+        },
+        {
+          "title": "TS2304: Cannot find name 'x3'.",
+          "location": "src/f3.ts:1:1",
+          "detail": []
+        },
+        {
+          "title": "TS2304: Cannot find name 'x4'.",
+          "location": "src/f4.ts:1:1",
+          "detail": []
+        }
+      ]
+    }
+  },
+  {
+    "input": {
+      "command": "node",
+      "args": ["--test"],
+      "stdout": "✔ adds two numbers (1.2ms)\n✖ multiplies negative numbers (2.1ms)\n  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:\n  -6 !== 6\n      at TestContext.<anonymous> (src/math.test.mjs:18:10)\n      at node:internal/test_runner/test:900:12\nℹ tests 20\nℹ pass 19\nℹ fail 1",
+      "stderr": "",
+      "exitCode": 1
+    },
+    "output": {
+      "ok": false,
+      "exitCode": 1,
+      "timedOut": false,
+      "runner": "node-test",
+      "summary": "node --test: tests 20 | pass 19 | fail 1",
+      "rawChars": 283,
+      "filteredChars": 301,
+      "reductionPct": 0,
+      "totalFailures": 1,
+      "truncatedFailures": false,
+      "failures": [
+        {
+          "title": "multiplies negative numbers (2.1ms)",
+          "location": "src/math.test.mjs:18:10",
+          "detail": [
+            "AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:",
+            "-6 !== 6",
+            "at TestContext.<anonymous> (src/math.test.mjs:18:10)"
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "input": {
+      "command": "node",
+      "args": ["--test"],
+      "stdout": "ℹ tests 3\nℹ pass 3\nℹ fail 0\nℹ duration_ms 12.5",
+      "stderr": "",
+      "exitCode": 0
+    },
+    "output": {
+      "ok": true,
+      "exitCode": 0,
+      "timedOut": false,
+      "runner": "node-test",
+      "summary": "node --test: tests 3 | pass 3 | fail 0 | duration_ms 12.5",
+      "rawChars": 46,
+      "filteredChars": 85,
+      "reductionPct": 0,
+      "totalFailures": 0,
+      "truncatedFailures": false,
+      "failures": []
+    }
+  },
+  {
+    "input": {
+      "command": "npm",
+      "args": ["run", "build"],
+      "stdout": "Downloading 10%\rDownloading 50%\rDownloading 100%\nwarn: retry\nwarn: retry\nwarn: retry\nbuilding\nError: ENOENT: no such file\n    at open (fs.js:1:1)\nnext step\nTypeError: x is not a function\né😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀",
+      "stderr": "fatal",
+      "exitCode": 1
+    },
+    "output": {
+      "ok": false,
+      "exitCode": 1,
+      "timedOut": false,
+      "runner": "generic",
+      "summary": "Error: ENOENT: no such file",
+      "rawChars": 643,
+      "filteredChars": 823,
+      "reductionPct": 0,
+      "totalFailures": 2,
+      "truncatedFailures": false,
+      "failures": [
+        {
+          "title": "Error: ENOENT: no such file",
+          "detail": ["at open (fs.js:1:1)", "next step"]
+        },
+        {
+          "title": "TypeError: x is not a function",
+          "detail": [
+            "é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀…",
+            "fatal"
+          ]
+        }
+      ],
+      "tail": [
+        "Downloading 100%",
+        "warn: retry [repeated ×3]",
+        "building",
+        "Error: ENOENT: no such file",
+        "    at open (fs.js:1:1)",
+        "next step",
+        "TypeError: x is not a function",
+        "é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀é😀…",
+        "fatal"
+      ]
+    }
+  },
+  {
+    "input": {
+      "command": "npm",
+      "args": ["run", "build"],
+      "stdout": "line a\nline b\n\n  done in 2s  ",
+      "stderr": "",
+      "exitCode": 0
+    },
+    "output": {
+      "ok": true,
+      "exitCode": 0,
+      "timedOut": false,
+      "runner": "generic",
+      "summary": "  done in 2s",
+      "rawChars": 29,
+      "filteredChars": 82,
+      "reductionPct": 0,
+      "totalFailures": 0,
+      "truncatedFailures": false,
+      "failures": [],
+      "tail": ["line a", "line b", "  done in 2s"]
+    }
+  },
+  {
+    "input": {
+      "command": "bun",
+      "args": [],
+      "stdout": "",
+      "stderr": "",
+      "exitCode": 0
+    },
+    "output": {
+      "ok": true,
+      "exitCode": 0,
+      "timedOut": false,
+      "runner": "bun",
+      "summary": "ok (no output)",
+      "rawChars": 0,
+      "filteredChars": 42,
+      "reductionPct": 0,
+      "totalFailures": 0,
+      "truncatedFailures": false,
+      "failures": []
+    }
+  },
+  {
+    "input": {
+      "command": "bun",
+      "args": [],
+      "stdout": "",
+      "stderr": "",
+      "exitCode": 3
+    },
+    "output": {
+      "ok": false,
+      "exitCode": 3,
+      "timedOut": false,
+      "runner": "bun",
+      "summary": "command failed (no output)",
+      "rawChars": 0,
+      "filteredChars": 54,
+      "reductionPct": 0,
+      "totalFailures": 0,
+      "truncatedFailures": false,
+      "failures": []
+    }
+  },
+  {
+    "input": {
+      "command": "vitest",
+      "args": [],
+      "stdout": "Error: Failed to load config\n  at loader.ts:1:1",
+      "stderr": "",
+      "exitCode": 1,
+      "runner": "vitest"
+    },
+    "output": {
+      "ok": false,
+      "exitCode": 1,
+      "timedOut": false,
+      "runner": "vitest",
+      "summary": "Error: Failed to load config",
+      "rawChars": 47,
+      "filteredChars": 187,
+      "reductionPct": 0,
+      "totalFailures": 1,
+      "truncatedFailures": false,
+      "failures": [
+        {
+          "title": "Error: Failed to load config",
+          "detail": ["at loader.ts:1:1"]
+        }
+      ],
+      "tail": ["Error: Failed to load config", "  at loader.ts:1:1"]
+    }
+  },
+  {
+    "input": {
+      "command": "oxlint",
+      "args": [],
+      "stdout": "something broke badly",
+      "stderr": "",
+      "exitCode": 1
+    },
+    "output": {
+      "ok": false,
+      "exitCode": 1,
+      "timedOut": false,
+      "runner": "oxlint",
+      "summary": "something broke badly",
+      "rawChars": 21,
+      "filteredChars": 82,
+      "reductionPct": 0,
+      "totalFailures": 0,
+      "truncatedFailures": false,
+      "failures": [],
+      "tail": ["something broke badly"]
+    }
+  },
+  {
+    "input": {
+      "command": "bun",
+      "args": ["x"],
+      "stdout": "plain output",
+      "stderr": "",
+      "exitCode": 1,
+      "runner": "generic",
+      "maxFailures": 500
+    },
+    "output": {
+      "ok": false,
+      "exitCode": 1,
+      "timedOut": false,
+      "runner": "generic",
+      "summary": "plain output",
+      "rawChars": 12,
+      "filteredChars": 64,
+      "reductionPct": 0,
+      "totalFailures": 0,
+      "truncatedFailures": false,
+      "failures": [],
+      "tail": ["plain output"]
+    }
+  }
+]

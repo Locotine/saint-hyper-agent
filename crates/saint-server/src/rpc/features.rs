@@ -2025,7 +2025,7 @@ const FLOW_USER: &str = "user";
 
 mod automation_envelope;
 pub(crate) mod automation_environment;
-mod flow_gate;
+pub(crate) mod flow_gate;
 
 /// One lock for every flow mutation, as in the TypeScript service.
 static FLOW_MUTATIONS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());

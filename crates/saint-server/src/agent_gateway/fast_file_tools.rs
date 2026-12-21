@@ -67,6 +67,7 @@ async fn run_base(
         "saint_patch_symbol" => patch_symbol(state, caller, args).await,
         "saint_replace_in_files" => replace_in_files(state, caller, args).await,
         "saint_patch_json" => patch_json(state, caller, args).await,
+        "saint_run_check" => run_check(state, caller, args).await,
         other => Err(format!("Unknown Saint tool \"{other}\".").into()),
     }
 }
@@ -1125,6 +1126,298 @@ async fn patch_json(state: &Arc<AppState>, caller: &GatewayCaller, args: &Value)
     .await
 }
 
+// ---------------------------------------------------------------------------------------------
+// saint_run_check
+// ---------------------------------------------------------------------------------------------
+
+const ALLOWED_CHECK_COMMANDS: [&str; 12] = [
+    "bun", "bunx", "node", "cargo", "rustc", "npm", "npx", "pnpm", "vitest", "tsc", "tsgo",
+    "oxlint",
+];
+const ALLOWED_CHECK_RUNNERS: [&str; 8] = [
+    "auto",
+    "vitest",
+    "node-test",
+    "tsc",
+    "cargo",
+    "oxlint",
+    "bun",
+    "generic",
+];
+const RUN_CHECK_MAX_ARGS: usize = 40;
+const RUN_CHECK_MAX_ARG_CHARS: usize = 1_024;
+const RUN_CHECK_DEFAULT_TIMEOUT_MS: i64 = 60_000;
+const RUN_CHECK_MAX_TIMEOUT_MS: i64 = 300_000;
+const RUN_CHECK_MAX_BUFFER_BYTES: usize = 4 * 1024 * 1024;
+/// How long a killed check may keep its pipes open before its output is collected anyway.
+const RUN_CHECK_KILL_DRAIN_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// TypeScript `resolveWorkspaceDirectory`: the real directory and its workspace-relative name.
+fn resolve_workspace_directory(
+    root: &str,
+    subdir: Option<&str>,
+) -> Result<(std::path::PathBuf, String), ToolFailure> {
+    let canonical_root = std::fs::canonicalize(root).map_err(|_| {
+        fast_failure(FastToolsError::new(
+            "not_found",
+            format!("Workspace root \"{root}\" does not exist."),
+        ))
+    })?;
+    let subdir = match subdir {
+        None | Some("" | "." | "./") => return Ok((canonical_root, ".".to_string())),
+        Some(subdir) => normalize(subdir)?,
+    };
+    let candidate = canonical_root.join(&subdir);
+    let real = match std::fs::canonicalize(&candidate) {
+        Ok(real) => real,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(fast_failure(FastToolsError::new(
+                "not_found",
+                format!("Directory \"{subdir}\" does not exist."),
+            )));
+        }
+        Err(e) => {
+            return Err(fast_failure(FastToolsError::new(
+                "internal",
+                format!("Unable to resolve \"{subdir}\": {e}"),
+            )));
+        }
+    };
+    if !saint_fast_tools::paths::is_contained_path(&canonical_root, &real) {
+        return Err(fast_failure(FastToolsError::new(
+            "escapes_workspace",
+            format!("Directory \"{subdir}\" resolves outside the thread workspace."),
+        )));
+    }
+    if !real.is_dir() {
+        return Err(fast_failure(FastToolsError::new(
+            "invalid_input",
+            format!("Path \"{subdir}\" is not a directory."),
+        )));
+    }
+    Ok((real, subdir))
+}
+
+/// Reads a pipe to the end, keeping at most `RUN_CHECK_MAX_BUFFER_BYTES` (TypeScript
+/// `outputMode: "truncate"`). Returns the kept bytes and whether any were dropped.
+async fn read_capped<R: tokio::io::AsyncRead + Unpin>(mut pipe: R) -> (Vec<u8>, bool) {
+    use tokio::io::AsyncReadExt;
+    let mut kept = Vec::new();
+    let mut truncated = false;
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        match pipe.read(&mut buf).await {
+            Ok(0) | Err(_) => return (kept, truncated),
+            Ok(n) => {
+                let room = RUN_CHECK_MAX_BUFFER_BYTES.saturating_sub(kept.len());
+                truncated |= n > room;
+                kept.extend_from_slice(&buf[..n.min(room)]);
+            }
+        }
+    }
+}
+
+struct CheckRun {
+    stdout: String,
+    stderr: String,
+    code: Option<i32>,
+    timed_out: bool,
+    truncated: bool,
+}
+
+/// TypeScript `runProcess` with `allowNonZeroExit` and `outputMode: "truncate"`: argv only, no
+/// shell, and the whole process tree is stopped on timeout.
+async fn run_check_process(
+    command: &str,
+    args: &[String],
+    cwd: &std::path::Path,
+    timeout_ms: u64,
+) -> Result<CheckRun, ToolFailure> {
+    let label = std::iter::once(command)
+        .chain(args.iter().map(String::as_str))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let bin = saint_providers::generic_cli::resolve_binary_path(command)
+        .ok_or_else(|| ToolFailure::from(format!("Command not found: {command}")))?;
+    let mut cmd = crate::provider_runtime::build_spawn_command(&bin);
+    cmd.args(args)
+        .current_dir(cwd)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    // Its own process group, so a timeout kill reaches every process the check started.
+    #[cfg(unix)]
+    cmd.process_group(0);
+    let (mut child, tree) = saint_providers::process_tree::spawn(&mut cmd).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            ToolFailure::from(format!("Command not found: {command}"))
+        } else {
+            ToolFailure::from(format!("Failed to run {label}: {e}"))
+        }
+    })?;
+    let stdout = child.stdout.take().map(|p| tokio::spawn(read_capped(p)));
+    let stderr = child.stderr.take().map(|p| tokio::spawn(read_capped(p)));
+    let (status, timed_out) = tokio::select! {
+        status = child.wait() => (status.ok(), false),
+        () = tokio::time::sleep(std::time::Duration::from_millis(timeout_ms)) => {
+            crate::rpc::features::flow_gate::kill_gate_tree(&mut child, &tree);
+            (child.wait().await.ok(), true)
+        }
+    };
+    let collect = |handle: Option<tokio::task::JoinHandle<(Vec<u8>, bool)>>| async move {
+        let Some(handle) = handle else {
+            return (String::new(), false);
+        };
+        let abort = handle.abort_handle();
+        let (bytes, truncated) = if timed_out {
+            // A grandchild outside the tree could keep the pipe open; do not wait on it forever.
+            match tokio::time::timeout(RUN_CHECK_KILL_DRAIN_GRACE, handle).await {
+                Ok(joined) => joined.unwrap_or_default(),
+                Err(_) => {
+                    abort.abort();
+                    (Vec::new(), false)
+                }
+            }
+        } else {
+            handle.await.unwrap_or_default()
+        };
+        (String::from_utf8_lossy(&bytes).into_owned(), truncated)
+    };
+    let ((stdout, out_cut), (stderr, err_cut)) = tokio::join!(collect(stdout), collect(stderr));
+    Ok(CheckRun {
+        stdout,
+        stderr,
+        // A process stopped by a signal has no exit code, as in Node.
+        code: status.and_then(|s| s.code()),
+        timed_out,
+        truncated: out_cut || err_cut,
+    })
+}
+
+/// The first `max` UTF-16 units of `text`, like JavaScript `slice(0, max)`.
+fn utf16_prefix(text: &str, max: usize) -> String {
+    let units: Vec<u16> = text.encode_utf16().take(max).collect();
+    String::from_utf16_lossy(&units)
+}
+
+/// TypeScript `saint_run_check`.
+async fn run_check(state: &Arc<AppState>, caller: &GatewayCaller, args: &Value) -> ToolResult {
+    let command = read_string(args, "command", true)?
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if !ALLOWED_CHECK_COMMANDS.contains(&command.as_str()) {
+        return Err(format!(
+            "Unsupported check command \"{command}\". Allowed: {}.",
+            ALLOWED_CHECK_COMMANDS.join(", ")
+        )
+        .into());
+    }
+    let mut argv: Vec<String> = Vec::new();
+    match &args["args"] {
+        Value::Null => {}
+        Value::Array(items) if items.len() <= RUN_CHECK_MAX_ARGS => {
+            for (index, item) in items.iter().enumerate() {
+                let Some(item) = item.as_str() else {
+                    return Err(format!("Argument \"args[{index}]\" must be a string.").into());
+                };
+                if item.contains('\0') || item.encode_utf16().count() > RUN_CHECK_MAX_ARG_CHARS {
+                    return Err(format!(
+                        "Argument \"args[{index}]\" must not contain NUL bytes and must be <= {RUN_CHECK_MAX_ARG_CHARS} chars."
+                    )
+                    .into());
+                }
+                argv.push(item.to_string());
+            }
+        }
+        _ => {
+            return Err(format!(
+                "Argument \"args\" must be an array of at most {RUN_CHECK_MAX_ARGS} strings."
+            )
+            .into());
+        }
+    }
+    let cwd_subdir = read_string(args, "cwdSubdir", false)?;
+    let runner = read_string(args, "runner", false)?.unwrap_or_else(|| "auto".to_string());
+    if !ALLOWED_CHECK_RUNNERS.contains(&runner.as_str()) {
+        return Err(format!(
+            "Argument \"runner\" must be one of: {}.",
+            ALLOWED_CHECK_RUNNERS.join(", ")
+        )
+        .into());
+    }
+    let timeout_ms = read_int(
+        args,
+        "timeoutMs",
+        false,
+        Some(1_000),
+        Some(RUN_CHECK_MAX_TIMEOUT_MS),
+    )?
+    .unwrap_or(RUN_CHECK_DEFAULT_TIMEOUT_MS);
+    let max_failures = read_int(args, "maxFailures", false, Some(1), Some(100))?;
+
+    let root = require_workspace_cwd(state, caller)?;
+    let (cwd, relative_dir) = resolve_workspace_directory(&root, cwd_subdir.as_deref())?;
+    let started = std::time::Instant::now();
+    let run = run_check_process(&command, &argv, &cwd, timeout_ms as u64).await?;
+    let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+
+    let mut result = super::check_log::filter_check_log(&super::check_log::CheckLogInput {
+        command: &command,
+        args: &argv,
+        stdout: &run.stdout,
+        stderr: &run.stderr,
+        exit_code: run.code,
+        timed_out: run.timed_out,
+        runner: &runner,
+        max_failures,
+    });
+    let raw = match (run.stdout.is_empty(), run.stderr.is_empty()) {
+        (false, false) => format!("{}\n{}", run.stdout, run.stderr),
+        (false, true) => run.stdout.clone(),
+        _ => run.stderr.clone(),
+    };
+    let full_log_lines = if raw.is_empty() {
+        0
+    } else {
+        raw.replace("\r\n", "\n").split('\n').count()
+    };
+    // The handle is optional: a ledger failure leaves the summary without it, as in TypeScript.
+    let handle = if raw.is_empty() {
+        None
+    } else {
+        let provenance = if argv.is_empty() {
+            format!("saint_run_check:{command}")
+        } else {
+            format!("saint_run_check:{command} {}", argv.join(" "))
+        };
+        let created_by = format!("thread:{}", caller.thread_id);
+        super::automation_tools::db_read(state, |db| {
+            db.put_ledger_handle(
+                "log",
+                &raw,
+                "text/plain",
+                &utf16_prefix(&provenance, 200),
+                "untrusted",
+                &created_by,
+            )
+        })
+        .ok()
+    };
+    result["command"] = json!(command);
+    result["cwd"] = json!(relative_dir);
+    result["durationMs"] = json!(duration_ms);
+    if run.truncated {
+        result["outputTruncated"] = json!(true);
+    }
+    if let Some(handle) = handle {
+        result["fullLogHandle"] = json!(handle);
+        result["fullLogLines"] = json!(full_log_lines);
+    }
+    Ok(result)
+}
+
 /// The capability a batched tool needs and whether it needs a live turn.
 fn batch_rules(name: &str) -> (&'static str, bool) {
     match name {
@@ -1649,6 +1942,82 @@ mod tests {
             "Expression expected."
         );
         assert!(written["newDiagnostics"].is_array(), "{written}");
+        let _ = std::fs::remove_dir_all(tmp);
+    }
+
+    #[tokio::test]
+    async fn run_check_runs_allowlisted_commands_and_stores_the_full_log() {
+        let (state, tmp, _root) = setup();
+        let check = |args: Value| call_with(&state, "t-1", true, "saint_run_check", args);
+        assert_eq!(
+            text_of(&check(json!({ "command": "sh", "args": ["-c", "true"] })).await),
+            "Unsupported check command \"sh\". Allowed: bun, bunx, node, cargo, rustc, npm, npx, pnpm, vitest, tsc, tsgo, oxlint."
+        );
+        assert_eq!(
+            text_of(&check(json!({ "command": "cargo", "cwdSubdir": "missing" })).await),
+            "[not_found] Directory \"missing\" does not exist."
+        );
+        assert!(
+            text_of(&check(json!({ "command": "cargo", "cwdSubdir": "../x" })).await)
+                .starts_with("[escapes_workspace]")
+        );
+        let denied = call_with(
+            &state,
+            "t-ro",
+            false,
+            "saint_run_check",
+            json!({ "command": "cargo" }),
+        )
+        .await;
+        assert!(text_of(&denied).contains("capability_denied"), "{denied}");
+
+        let ok = body_of(&check(json!({ "command": "cargo", "args": ["--version"] })).await);
+        assert_eq!(ok["ok"], true, "{ok}");
+        assert_eq!(ok["runner"], "cargo");
+        assert_eq!(ok["summary"], "cargo: ok");
+        assert_eq!(ok["cwd"], ".");
+        assert_eq!(ok["fullLogLines"], 2, "{ok}");
+        let handle = ok["fullLogHandle"]
+            .as_str()
+            .expect("log handle")
+            .to_string();
+        assert!(handle.starts_with("log:"));
+        let stored = state
+            .db
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .get_ledger_handle(&handle, None, None)
+            .unwrap()
+            .expect("stored log");
+        assert_eq!(stored["provenance"], "saint_run_check:cargo --version");
+        assert_eq!(stored["taint"], "untrusted");
+
+        if saint_providers::generic_cli::resolve_binary_path("node").is_some() {
+            let failed = body_of(
+                &check(json!({
+                    "command": "node",
+                    "args": ["-e", "console.error('Error: boom'); process.exit(3)"],
+                }))
+                .await,
+            );
+            assert_eq!(failed["ok"], false, "{failed}");
+            assert_eq!(failed["exitCode"], 3);
+            assert_eq!(failed["runner"], "generic");
+            assert_eq!(failed["summary"], "Error: boom");
+            let slow = body_of(
+                &check(json!({
+                    "command": "node",
+                    "args": ["-e", "setInterval(() => {}, 1000)"],
+                    "timeoutMs": 1000,
+                }))
+                .await,
+            );
+            assert_eq!(slow["timedOut"], true, "{slow}");
+            assert_eq!(slow["exitCode"], Value::Null);
+            assert_eq!(slow["summary"], "timed out: command failed (no output)");
+        }
         let _ = std::fs::remove_dir_all(tmp);
     }
 

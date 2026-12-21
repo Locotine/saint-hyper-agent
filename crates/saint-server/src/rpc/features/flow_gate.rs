@@ -349,7 +349,7 @@ pub(super) fn gate_command(cmd_text: &str) -> tokio::process::Command {
 }
 
 /// Stops the gate's whole process tree.
-pub(super) fn kill_gate_tree(
+pub(crate) fn kill_gate_tree(
     child: &mut tokio::process::Child,
     tree: &saint_providers::process_tree::ChildTree,
 ) {
