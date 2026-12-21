@@ -40,19 +40,24 @@ pub(super) async fn call(
     }
 }
 
-/// Who is acting on Hub work (TypeScript `ProjectAgentPrincipal`; the gateway never acts as
-/// the `user` principal).
+/// Who a gateway caller is to the Hubs (TypeScript `ProjectAgentPrincipal`; the gateway never
+/// acts as the `user` principal). Each carries the project it acts in.
 pub(super) enum Principal {
     Coordinator(String),
     Worker(String),
-    Unmanaged,
+    /// A thread that lives in a Hub, or that a Hub's thread index records.
+    GroupMember(String),
+    /// Any other thread, in its own project.
+    Unmanaged(String),
 }
 
 impl Principal {
-    fn project_id(&self) -> Option<&str> {
+    pub(super) fn project_id(&self) -> &str {
         match self {
-            Self::Coordinator(project) | Self::Worker(project) => Some(project),
-            Self::Unmanaged => None,
+            Self::Coordinator(project)
+            | Self::Worker(project)
+            | Self::GroupMember(project)
+            | Self::Unmanaged(project) => project,
         }
     }
 }
@@ -60,11 +65,27 @@ impl Principal {
 /// TypeScript `resolvePrincipalForThread` for a gateway caller.
 pub(super) fn principal_for(state: &AppState, thread_id: &str) -> Result<Principal, ToolFailure> {
     let shell = require_thread_shell(state, thread_id)?;
-    Ok(match hub_role(state, &shell)? {
-        HubRole::Coordinator(project) => Principal::Coordinator(project),
-        HubRole::Worker(project) => Principal::Worker(project),
-        HubRole::None => Principal::Unmanaged,
-    })
+    match hub_role(state, &shell)? {
+        HubRole::Coordinator(project) => return Ok(Principal::Coordinator(project)),
+        HubRole::Worker(project) => return Ok(Principal::Worker(project)),
+        HubRole::None => {}
+    }
+    let project_id = shell["projectId"].as_str().unwrap_or_default().to_string();
+    let in_hub = db_read(state, |db| db.get_project_json(&project_id))?
+        .is_some_and(|project| project["kind"] == "group")
+        && db_read(state, |db| db.get_project_agent_config_row(&project_id))?.is_some();
+    if in_hub {
+        return Ok(Principal::GroupMember(project_id));
+    }
+    // Threads a Hub created outside its own project still belong to it when its thread index
+    // recorded them.
+    for hub in db_read(state, |db| db.list_hub_project_ids())? {
+        let index = db_read(state, |db| db.list_project_agent_thread_index(&hub))?;
+        if index.iter().any(|entry| entry["threadId"] == thread_id) {
+            return Ok(Principal::GroupMember(hub));
+        }
+    }
+    Ok(Principal::Unmanaged(project_id))
 }
 
 fn storage(error: HubWorkError) -> ToolFailure {
@@ -149,7 +170,7 @@ pub(super) fn save(state: &AppState, record: &Value, update: Value) -> Result<Va
 
 /// TypeScript `assertProject`.
 fn assert_project(project_id: &str, principal: &Principal) -> Result<(), ToolFailure> {
-    if principal.project_id() != Some(project_id) {
+    if principal.project_id() != project_id {
         return Err("Cross-hub access is blocked.".into());
     }
     Ok(())
@@ -199,9 +220,10 @@ fn list(state: &AppState, project_id: &str, principal: &Principal) -> ToolResult
 
 fn list_work(state: &AppState, caller: &GatewayCaller) -> ToolResult {
     let principal = principal_for(state, &caller.thread_id)?;
-    let Some(project_id) = principal.project_id().map(ToString::to_string) else {
+    if let Principal::Unmanaged(_) = principal {
         return Err("This thread does not belong to a Hub.".into());
-    };
+    }
+    let project_id = principal.project_id().to_string();
     Ok(json!({ "workItems": list(state, &project_id, &principal)? }))
 }
 
@@ -288,7 +310,7 @@ pub(super) fn assert_caller_may_create_thread_in_project(
         Principal::Worker(_) => {
             return Err("Workers cannot create further workers by default.".into())
         }
-        Principal::Unmanaged => return Ok(()),
+        Principal::GroupMember(_) | Principal::Unmanaged(_) => return Ok(()),
         Principal::Coordinator(project_id) => project_id,
     };
     let config = require_config(state, &project_id)?;
@@ -328,7 +350,7 @@ pub(super) fn authorize_managed_goal_creation(
         Principal::Worker(_) => {
             return Err("Workers cannot create further workers by default.".into())
         }
-        Principal::Unmanaged => return Ok(()),
+        Principal::GroupMember(_) | Principal::Unmanaged(_) => return Ok(()),
         Principal::Coordinator(project_id) => project_id,
     };
     let config = require_config(state, &project_id)?;
@@ -354,7 +376,7 @@ pub(super) fn managed_worker_hub(
 ) -> Result<Option<String>, ToolFailure> {
     Ok(match principal_for(state, caller_thread_id)? {
         Principal::Coordinator(project_id) => Some(project_id),
-        Principal::Worker(_) | Principal::Unmanaged => None,
+        Principal::Worker(_) | Principal::GroupMember(_) | Principal::Unmanaged(_) => None,
     })
 }
 
@@ -1439,6 +1461,27 @@ pub(super) mod tests {
             text_of(&call_as(&state, "outsider", "saint_hub_list_work", json!({})).await),
             "This thread does not belong to a Hub."
         );
+        // A thread living in the Hub is a group member and reads its work too.
+        {
+            let db = state.db.as_ref().unwrap().lock().unwrap();
+            let now = crate::rpc::features::now_iso();
+            db.upsert_thread(
+                "member",
+                "hub",
+                "Member",
+                r#"{"provider":"codex","model":"gpt-5.4"}"#,
+                "approval-required",
+                "default",
+                None,
+                None,
+                "local",
+                &now,
+                &now,
+            )
+            .unwrap();
+        }
+        let seen = body_of(&call_as(&state, "member", "saint_hub_list_work", json!({})).await);
+        assert_eq!(seen["workItems"][0]["id"], "w-1");
         let listed = body_of(&call_as(&state, "coord", "saint_hub_list_work", json!({})).await);
         assert_eq!(listed["workItems"][0]["id"], "w-1");
         assert_eq!(listed["workItems"][0]["taskKey"], "docs");
