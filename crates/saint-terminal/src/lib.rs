@@ -276,6 +276,8 @@ struct SessionState {
     child: Option<Box<dyn Child + Send + Sync>>,
     temp_dirs: Vec<PathBuf>,
     flow: Arc<OutputFlowControl>,
+    /// TypeScript `lastOpenedAt`: archive cleanup keeps sessions opened after the archive.
+    last_opened_at: std::time::SystemTime,
 }
 
 impl SessionState {
@@ -338,6 +340,7 @@ impl TerminalManager {
                 .cloned();
             if let Some(existing) = existing {
                 let mut st = existing.lock().unwrap_or_else(|e| e.into_inner());
+                st.last_opened_at = std::time::SystemTime::now();
                 if st.snapshot.status == "running" {
                     if opts.cols > 0
                         && opts.rows > 0
@@ -469,6 +472,7 @@ impl TerminalManager {
             child: Some(child),
             temp_dirs,
             flow: flow.clone(),
+            last_opened_at: std::time::SystemTime::now(),
         }));
 
         let replaced_teardown = {
@@ -943,6 +947,46 @@ impl TerminalManager {
         Ok(())
     }
 
+    /// TypeScript `closeSessionsOpenedAtOrBefore`: closes the thread's sessions last opened
+    /// at or before `cutoff`, so a session a restore opened since survives. Returns how many
+    /// sessions closed.
+    pub fn close_sessions_opened_at_or_before(
+        &self,
+        thread_id: &str,
+        cutoff: std::time::SystemTime,
+    ) -> usize {
+        let prefix = format!("{thread_id}\0");
+        let teardowns: Vec<SessionTeardown> = {
+            let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            let keys: Vec<String> = guard
+                .iter()
+                .filter(|(key, session)| {
+                    key.starts_with(&prefix)
+                        && session
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .last_opened_at
+                            <= cutoff
+                })
+                .map(|(key, _)| key.clone())
+                .collect();
+            keys.iter()
+                .filter_map(|key| guard.remove(key))
+                .map(|session| {
+                    session
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .detach_for_teardown()
+                })
+                .collect()
+        };
+        let closed = teardowns.len();
+        for td in teardowns {
+            std::thread::spawn(move || td.execute());
+        }
+        closed
+    }
+
     pub fn close_all(&self) {
         let teardowns: Vec<SessionTeardown> = {
             let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
@@ -1246,6 +1290,39 @@ mod tests {
         mgr.ack_output("t-pty", "default", 128).expect("ack output");
         mgr.clear("t-pty", "default").expect("clear");
         mgr.close("t-pty", Some("default")).expect("close");
+    }
+
+    #[test]
+    fn archive_cleanup_closes_only_sessions_opened_before_the_cutoff() {
+        let mgr = TerminalManager::new();
+        let open = |terminal_id: &str| {
+            mgr.open(TerminalOpenOptions {
+                thread_id: "t-arch".to_string(),
+                terminal_id: terminal_id.to_string(),
+                cwd: std::env::temp_dir().to_string_lossy().to_string(),
+                shell: None,
+                cols: 80,
+                rows: 24,
+                env: None,
+                initial_command: None,
+                stream_output: false,
+            })
+            .expect("open pty");
+        };
+        open("old");
+        std::thread::sleep(Duration::from_millis(20));
+        let cutoff = std::time::SystemTime::now();
+        std::thread::sleep(Duration::from_millis(20));
+        open("new");
+        assert_eq!(mgr.close_sessions_opened_at_or_before("t-arch", cutoff), 1);
+        let left: Vec<String> = mgr
+            .list_snapshots()
+            .into_iter()
+            .filter(|s| s.thread_id == "t-arch")
+            .map(|s| s.terminal_id)
+            .collect();
+        assert_eq!(left, vec!["new".to_string()]);
+        mgr.close("t-arch", None).expect("close");
     }
 
     #[test]

@@ -1081,7 +1081,7 @@ pub(crate) async fn dispatch_command_scoped(
             emit_shell_thread_upserted(&state, thread_id, seq);
             record_command_receipt(&state, command_id, "thread", thread_id, seq);
             if archived {
-                crate::managed_worktrees::spawn_prune(&state, "thread.archived");
+                crate::thread_lifecycle::after_thread_archived(&state, thread_id, &now);
             }
             Ok(json!({ "sequence": seq }))
         }
@@ -1134,8 +1134,8 @@ pub(crate) async fn dispatch_command_scoped(
                 }),
             );
             record_command_receipt(&state, command_id, "thread", thread_id, seq);
-            // TS `ThreadDeletionReactor`: a deleted thread's worktree is reclaimed.
-            crate::managed_worktrees::spawn_prune(&state, "thread.deleted");
+            // TS `ThreadDeletionReactor`: terminals close and the worktree is reclaimed.
+            crate::thread_lifecycle::after_thread_deleted(&state, thread_id);
             Ok(json!({ "sequence": seq }))
         }
         "thread.turn.interrupt" => {

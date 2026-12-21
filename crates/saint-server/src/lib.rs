@@ -43,6 +43,7 @@ pub(crate) mod worktree_ownership;
 pub mod ws_proxy;
 
 pub(crate) mod managed_worktrees;
+pub(crate) mod thread_lifecycle;
 
 use axum::{
     body::Body,

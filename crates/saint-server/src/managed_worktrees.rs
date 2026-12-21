@@ -646,6 +646,13 @@ fn check_archive_worktree(
     if !archived_worktree_has_no_other_owners(worktree_path, &cleanup.thread_id, &owners)? {
         return Err("Another task still refers to this worktree.".into());
     }
+    // The archive's terminal cleanup may not have run yet. Close only sessions opened
+    // before this archive, keeping one a restore opened since.
+    crate::thread_lifecycle::close_terminals_opened_before(
+        state,
+        &cleanup.thread_id,
+        &cleanup.archived_at,
+    )?;
     let archived_at = archive_state(state, &cleanup.thread_id, 0)?.archived_at;
     if archived_at.as_deref() != Some(cleanup.archived_at.as_str()) {
         return Err("The task was restored during archive cleanup.".into());
