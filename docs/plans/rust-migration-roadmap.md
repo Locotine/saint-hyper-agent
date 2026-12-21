@@ -144,8 +144,9 @@ Cập nhật ngày 21/12/2026. Mục tiêu là Rust hỗ trợ toàn bộ hành 
       6. Tên server và URL:
          - [x] Mọi provider đăng ký server `saint` tại `/mcp`, nên tool phía Claude tên `mcp__saint__*` khớp nhãn trên web. Token Codex đọc từ `SAINT_AGENT_GATEWAY_TOKEN`. Đã bỏ route `/api/mcp/fast-tools`.
          - [x] ACP chọn transport theo `agentCapabilities.mcpCapabilities.http` như `buildAcpSaintMcpServers`. Agent không hỗ trợ HTTP dùng `saint-server mcp gateway-proxy` (`gateway_stdio_proxy.rs`, port `stdioProxyScript.ts`), URL và token nằm trong env của proxy. Connector chỉ có khi dùng HTTP.
-         - [ ] Route `POST /mcp/bootstrap` (token dùng một lần, hạn 30 s) chỉ phục vụ plugin Antigravity CLI toàn cục; làm cùng mục kiểm tra bên dưới.
-         - [ ] Kiểm tra việc mount server cho OpenCode, Pi và plugin Antigravity CLI (TS `mcpInjection.ts`).
+         - [x] Chỉ cấp token gateway cho Claude, Codex và provider ACP (những đường thật sự gửi server). Các CLI khác không có token, nên harness policy nói đúng là không có quyền điều khiển Saint.
+         - [ ] OpenCode: TS thêm server qua `mcp.add` của OpenCode server; Rust chạy `opencode run` nên không có gateway. Pi: TS nạp tool gateway dạng native (`listAgentGatewayMcpTools`/`callAgentGatewayMcpTool`); Rust chưa có. Cursor/Antigravity khi rơi về CLI print mode cũng không có gateway, và prompt đã dựng với policy có gateway.
+         - [ ] Route `POST /mcp/bootstrap` (token dùng một lần, hạn 30 s) chỉ phục vụ plugin Antigravity CLI toàn cục.
       7. [x] `sessionLease.ts` và `inFlightRequestRegistry.ts`:
          - Rust chạy một process provider cho mỗi lượt (`kill_on_drop`), nên token theo lượt sống đúng bằng process. TS cần lease theo phiên vì process của nó sống qua nhiều lượt.
          - Lượt kết thúc (kể cả Stop) thì grant bị xoá và mọi request đang chạy của token bị huỷ (`cancel_in_flight_requests`), như cancel-turn barrier của TS.

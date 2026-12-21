@@ -4714,6 +4714,13 @@ fn prepare_fast_tools_mcp_config(
     if port == 0 {
         return None;
     }
+    // Only Claude, Codex, and ACP sessions are handed the server; the other CLIs run without it,
+    // so they get no credential and their host policy says Saint control is unavailable.
+    if !matches!(provider, "claudeAgent" | "codex")
+        && !crate::provider_runtime::provider_supports_acp(provider)
+    {
+        return None;
+    }
     // A turn without an absolute workspace gets no Saint MCP server.
     cwd.filter(|v| std::path::Path::new(v).is_absolute())?;
     let token = Uuid::new_v4().to_string();
@@ -6789,6 +6796,13 @@ mod search_tests {
         Arc::make_mut(&mut app.config).port = 45987;
         let state = Arc::new(app);
         let root = std::env::temp_dir();
+        // CLIs that are not handed the server get no credential.
+        for provider in ["opencode", "pi"] {
+            assert!(
+                prepare_fast_tools_mcp_config(provider, &state, false, root.to_str(), None)
+                    .is_none()
+            );
+        }
         for provider in ["claudeAgent", "codex", "antigravity"] {
             let config =
                 prepare_fast_tools_mcp_config(provider, &state, false, root.to_str(), None)
