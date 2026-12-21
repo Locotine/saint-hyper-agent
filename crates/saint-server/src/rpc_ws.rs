@@ -327,7 +327,10 @@ pub async fn handle_native_ws_feature(
 
     let session_registration = if let Some(ref sess) = auth_session {
         if let Some(db) = state.db.as_ref().and_then(|m| m.lock().ok()) {
-            let _ = db.touch_auth_session_connected(&sess.session_id, &Utc::now().to_rfc3339());
+            let _ = db.touch_auth_session_connected(
+                &sess.session_id,
+                &Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            );
         }
         match state.auth.register_ws_session(&sess.session_id) {
             Some((conn_id, close_rx)) => Some((sess.session_id.clone(), conn_id, close_rx)),

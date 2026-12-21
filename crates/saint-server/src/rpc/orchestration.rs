@@ -168,8 +168,34 @@ pub(super) fn emit_domain_event_with_metadata(
     payload: Value,
     metadata: Value,
 ) -> i64 {
+    emit_caused_domain_event(
+        state,
+        aggregate_kind,
+        stream_id,
+        event_type,
+        command_id,
+        payload,
+        metadata,
+        None,
+    )
+    .0
+}
+
+/// Appends and publishes one domain event caused by another (TypeScript
+/// `causationEventId`), returning its sequence and event ID.
+#[allow(clippy::too_many_arguments)]
+fn emit_caused_domain_event(
+    state: &AppState,
+    aggregate_kind: &str,
+    stream_id: &str,
+    event_type: &str,
+    command_id: Option<&str>,
+    payload: Value,
+    metadata: Value,
+    causation_event_id: Option<&str>,
+) -> (i64, String) {
     let occurred_at = now_iso();
-    let event_id = format!("ev-{}", Uuid::new_v4());
+    let event_id = Uuid::new_v4().to_string();
     let seq = if let Some(db_mutex) = &state.db {
         let db = db_mutex.lock().unwrap();
         let mut new_ev = NewOrchestrationEvent {
@@ -180,7 +206,7 @@ pub(super) fn emit_domain_event_with_metadata(
             event_type: event_type.to_string(),
             occurred_at: occurred_at.clone(),
             command_id: command_id.map(ToString::to_string),
-            causation_event_id: None,
+            causation_event_id: causation_event_id.map(ToString::to_string),
             correlation_id: command_id.map(ToString::to_string),
             actor_kind: "client".to_string(),
             payload_json: payload.to_string(),
@@ -208,13 +234,13 @@ pub(super) fn emit_domain_event_with_metadata(
         "type": event_type,
         "occurredAt": occurred_at,
         "commandId": command_id,
-        "causationEventId": Value::Null,
+        "causationEventId": causation_event_id,
         "correlationId": command_id,
         "metadata": metadata,
         "payload": payload,
     });
     let _ = state.events.orchestration.send(envelope);
-    seq
+    (seq, event_id)
 }
 
 fn event_row_to_json(r: saint_sqlite::OrchestrationEventRow) -> Value {
@@ -1476,10 +1502,20 @@ pub(crate) async fn dispatch_command_scoped(
                 .and_then(Value::as_str)
                 .filter(|s| matches!(*s, "queue" | "steer"))
                 .unwrap_or("queue");
-            let dispatch_origin = payload
-                .get("dispatchOrigin")
+            // TypeScript records an explicit "user" origin so a human resend overwrites the
+            // origin of an automation-dispatched message instead of inheriting it.
+            let dispatch_origin = Some(
+                payload
+                    .get("dispatchOrigin")
+                    .and_then(Value::as_str)
+                    .filter(|s| matches!(*s, "user" | "automation" | "agent"))
+                    .unwrap_or("user"),
+            );
+            let assistant_delivery_mode = payload
+                .get("assistantDeliveryMode")
                 .and_then(Value::as_str)
-                .filter(|s| matches!(*s, "user" | "automation" | "agent"));
+                .filter(|s| matches!(*s, "streaming" | "buffered"))
+                .unwrap_or("streaming");
 
             let provider_instance_id = effective_model_selection
                 .get("instanceId")
@@ -1702,7 +1738,10 @@ pub(crate) async fn dispatch_command_scoped(
                         "turnId": Value::Null,
                         "streaming": false,
                         "source": "native",
+                        "attachments": [],
                         "dispatchMode": "steer",
+                        "dispatchOrigin": dispatch_origin,
+                        "startsNewTurn": false,
                         "createdAt": now,
                         "updatedAt": now,
                     }),
@@ -1742,7 +1781,7 @@ pub(crate) async fn dispatch_command_scoped(
                         &now,
                     );
                 }
-                let mut msg_payload = json!({
+                let msg_payload = json!({
                     "threadId": thread_id,
                     "messageId": message_id,
                     "role": "user",
@@ -1750,13 +1789,13 @@ pub(crate) async fn dispatch_command_scoped(
                     "turnId": turn_id,
                     "streaming": false,
                     "source": "native",
+                    "attachments": attachments,
                     "dispatchMode": dispatch_mode,
+                    "dispatchOrigin": dispatch_origin,
+                    "startsNewTurn": true,
                     "createdAt": now,
                     "updatedAt": now,
                 });
-                if !attachments.is_empty() {
-                    msg_payload["attachments"] = Value::Array(attachments);
-                }
                 let seq = emit_domain_event(
                     &state,
                     "thread",
@@ -1886,32 +1925,31 @@ pub(crate) async fn dispatch_command_scoped(
                 "turnId": turn_id,
                 "streaming": false,
                 "source": "native",
+                "attachments": attachments,
                 "dispatchMode": dispatch_mode,
+                "dispatchOrigin": dispatch_origin,
+                "startsNewTurn": true,
                 "createdAt": now,
                 "updatedAt": now,
             });
-            if !attachments.is_empty() {
-                msg_payload["attachments"] = Value::Array(attachments);
-            }
             if !skills.is_empty() {
                 msg_payload["skills"] = Value::Array(skills);
             }
             if !mentions.is_empty() {
                 msg_payload["mentions"] = Value::Array(mentions);
             }
-            if let Some(orig) = dispatch_origin {
-                msg_payload["dispatchOrigin"] = Value::String(orig.to_string());
-            }
-            let seq = emit_domain_event(
+            let (seq, message_event_id) = emit_caused_domain_event(
                 &state,
                 "thread",
                 thread_id,
                 "thread.message-sent",
                 command_id,
                 msg_payload,
+                json!({}),
+                None,
             );
 
-            let _ = emit_domain_event(
+            let _ = emit_caused_domain_event(
                 &state,
                 "thread",
                 thread_id,
@@ -1921,11 +1959,15 @@ pub(crate) async fn dispatch_command_scoped(
                     "threadId": thread_id,
                     "messageId": message_id,
                     "modelSelection": effective_model_selection,
+                    "assistantDeliveryMode": assistant_delivery_mode,
                     "dispatchMode": dispatch_mode,
+                    "dispatchOrigin": dispatch_origin,
                     "runtimeMode": effective_runtime_mode,
                     "interactionMode": effective_interaction_mode,
                     "createdAt": now,
                 }),
+                json!({}),
+                Some(&message_event_id),
             );
 
             let session_seq = emit_domain_event(
@@ -2554,6 +2596,23 @@ pub(super) fn apply_thread_create(
                 obj.insert("sidechatExpiredAt".into(), Value::Null);
             }
             _ => {}
+        }
+        // The TypeScript event schema decodes absent sidechat fields to null and keeps an
+        // absent fork message absent, so both servers publish the same payload.
+        for key in [
+            "sidechatSourceThreadId",
+            "sidechatContext",
+            "sidechatLastActivityAt",
+            "sidechatExpiredAt",
+        ] {
+            obj.entry(key).or_insert(Value::Null);
+        }
+        if obj.get("forkSourceMessageId").is_some_and(Value::is_null) {
+            obj.remove("forkSourceMessageId");
+        }
+        // TypeScript `ModelSelection` decoding fills `instanceId` from the provider.
+        if let Some(selection) = obj.get_mut("modelSelection") {
+            saint_sqlite::SqliteStore::normalize_model_selection(selection);
         }
     }
     let mut seq = emit_domain_event(
@@ -4293,7 +4352,7 @@ fn emit_activity(
     summary: &str,
     payload_val: Value,
 ) {
-    let act_id = format!("act-{}", Uuid::new_v4());
+    let act_id = Uuid::new_v4().to_string();
     let created_at = now_iso();
     emit_activity_record(
         state,
@@ -6263,25 +6322,17 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
         }
     }
 
-    {
-        emit_domain_event(
-            &req.state,
-            "thread",
-            &req.thread_id,
-            "thread.turn-diff-completed",
-            req.command_id.as_deref(),
-            json!({
-                "threadId": req.thread_id,
-                "turnId": req.turn_id,
-                "checkpointTurnCount": checkpoint_count,
-                "checkpointRef": checkpoint_ref,
-                "status": checkpoint_status,
-                "files": checkpoint_files,
-                "assistantMessageId": assistant_id_opt,
-                "completedAt": completed_at,
-            }),
-        );
-    }
+    // TypeScript order: the session settles and the turn completes, then the
+    // CheckpointReactor publishes the diff and its `checkpoint.captured` row.
+    settle_thread_session(
+        &req.state,
+        &req.thread_id,
+        session_status,
+        Some(&provider),
+        Some(&instance_id),
+        Some(&req.runtime_mode),
+        last_error.as_deref(),
+    );
 
     emit_turn_completed_activity(
         &req.state,
@@ -6293,14 +6344,31 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
         last_error.as_deref(),
     );
 
-    settle_thread_session(
+    emit_domain_event(
+        &req.state,
+        "thread",
+        &req.thread_id,
+        "thread.turn-diff-completed",
+        req.command_id.as_deref(),
+        json!({
+            "threadId": req.thread_id,
+            "turnId": req.turn_id,
+            "checkpointTurnCount": checkpoint_count,
+            "checkpointRef": checkpoint_ref,
+            "status": checkpoint_status,
+            "files": checkpoint_files,
+            "assistantMessageId": assistant_id_opt,
+            "completedAt": completed_at,
+        }),
+    );
+    emit_activity(
         &req.state,
         &req.thread_id,
-        session_status,
-        Some(&provider),
-        Some(&instance_id),
-        Some(&req.runtime_mode),
-        last_error.as_deref(),
+        &req.turn_id,
+        "info",
+        "checkpoint.captured",
+        "Checkpoint captured",
+        json!({ "turnCount": checkpoint_count, "status": checkpoint_status }),
     );
 
     // Drain the next queued turn sequentially — including steer-queued turns that requested

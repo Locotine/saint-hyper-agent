@@ -4,7 +4,7 @@
 //! - Codex `app-server` JSON-RPC stdio client (live streaming, `turn/steer`, `turn/interrupt`,
 //!   approvals, user-input, and `account/rateLimits/read`)
 //! - Claude process environment sanitization (`claudeProcessEnv.ts` parity)
-//! - Non-destructive git turn checkpoints (`refs/saint/checkpoints/<thread>/<n>`)
+//! - Non-destructive git turn checkpoints (`refs/saint/checkpoints/<base64url thread>/turn/<n>`)
 //! - Fork/Handoff bootstrap context & local CLI project import discovery
 
 use std::{
@@ -669,7 +669,7 @@ pub fn enrich_prompt_with_skills_mentions_and_mode(
 }
 
 // ---------------------------------------------------------------------------
-// Non-Destructive Git Turn Checkpoints (`refs/saint/checkpoints/<thread>/<n>`)
+// Non-Destructive Git Turn Checkpoints (`refs/saint/checkpoints/<base64url thread>/turn/<n>`)
 // ---------------------------------------------------------------------------
 
 fn git_cmd_no_window(cwd: &Path) -> std::process::Command {
@@ -686,8 +686,18 @@ fn git_cmd_no_window(cwd: &Path) -> std::process::Command {
     cmd
 }
 
-fn sanitize_ref_segment(raw: &str) -> String {
-    raw.chars()
+/// TypeScript `checkpointRefForThreadTurn`: the thread ID as unpadded base64url, so refs
+/// made by either server for one thread share a family and stay valid ref names.
+fn checkpoint_ref_for_thread_turn(thread_id: &str, turn_count: i64) -> String {
+    use base64::Engine as _;
+    let token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(thread_id);
+    format!("refs/saint/checkpoints/{token}/turn/{turn_count}")
+}
+
+/// Layout used before [`checkpoint_ref_for_thread_turn`]; read only, never written.
+fn legacy_checkpoint_ref_for_thread_turn(thread_id: &str, turn_count: i64) -> String {
+    let segment: String = thread_id
+        .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
                 c
@@ -695,7 +705,8 @@ fn sanitize_ref_segment(raw: &str) -> String {
                 '_'
             }
         })
-        .collect()
+        .collect();
+    format!("refs/saint/checkpoints/{segment}/{turn_count}")
 }
 
 pub fn capture_git_checkpoint(
@@ -768,8 +779,7 @@ pub fn capture_git_checkpoint(
         return None;
     }
 
-    let safe_tid = sanitize_ref_segment(thread_id);
-    let ref_name = format!("refs/saint/checkpoints/{safe_tid}/{turn_count}");
+    let ref_name = checkpoint_ref_for_thread_turn(thread_id, turn_count);
     let upd = git_cmd_no_window(cwd)
         .args(["update-ref", &ref_name, &commit_sha])
         .output()
@@ -780,7 +790,21 @@ pub fn capture_git_checkpoint(
 
     // Collect changed file summary relative to HEAD (or previous checkpoint).
     let prev_ref = if turn_count > 1 {
-        format!("refs/saint/checkpoints/{safe_tid}/{}", turn_count - 1)
+        let current = checkpoint_ref_for_thread_turn(thread_id, turn_count - 1);
+        // A thread checkpointed before refs followed the TypeScript layout keeps its
+        // earlier turns under `<sanitized thread>/<n>`.
+        let legacy = legacy_checkpoint_ref_for_thread_turn(thread_id, turn_count - 1);
+        let exists = |name: &str| {
+            git_cmd_no_window(cwd)
+                .args(["rev-parse", "--verify", "--quiet", name])
+                .output()
+                .is_ok_and(|o| o.status.success())
+        };
+        if !exists(&current) && exists(&legacy) {
+            legacy
+        } else {
+            current
+        }
     } else {
         head_sha.unwrap_or_else(|| "4b825dc642cb6eb9a060e54bf8d69288fbee4904".to_string())
     };
@@ -2448,6 +2472,56 @@ pub async fn query_codex_catalog_or_limits(
 
     let _ = child.kill().await;
     res
+}
+
+#[cfg(test)]
+mod checkpoint_ref_tests {
+    use super::*;
+
+    #[test]
+    fn first_turn_after_the_layout_change_diffs_against_the_legacy_ref() {
+        let dir = std::env::temp_dir().join(format!("saint-ckpt-legacy-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = |args: &[&str]| {
+            let out = git_cmd_no_window(&dir)
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        git(&["init", "-q"]);
+        std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-qm", "base"]);
+        let head = git(&["rev-parse", "HEAD"]);
+        git(&["update-ref", &legacy_checkpoint_ref_for_thread_turn("thread-1", 1), &head]);
+        std::fs::write(dir.join("a.txt"), "one\ntwo\n").unwrap();
+
+        let (name, files) = capture_git_checkpoint(&dir, "thread-1", 2, "turn").unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(name, checkpoint_ref_for_thread_turn("thread-1", 2));
+        assert_eq!(files.len(), 1, "{files:?}");
+        assert_eq!(files[0]["path"], "a.txt");
+    }
+
+    #[test]
+    fn checkpoint_refs_match_the_typescript_layout() {
+        // Taken from a TypeScript turn-diff payload for the same thread.
+        assert_eq!(
+            checkpoint_ref_for_thread_turn("flow-b3e3a39d49d2eb4b150ea23099feca50", 1),
+            "refs/saint/checkpoints/Zmxvdy1iM2UzYTM5ZDQ5ZDJlYjRiMTUwZWEyMzA5OWZlY2E1MA/turn/1"
+        );
+        assert_eq!(
+            checkpoint_ref_for_thread_turn("a/b c", 12),
+            "refs/saint/checkpoints/YS9iIGM/turn/12"
+        );
+        assert_eq!(
+            legacy_checkpoint_ref_for_thread_turn("a/b c", 12),
+            "refs/saint/checkpoints/a_b_c/12"
+        );
+    }
 }
 
 #[cfg(test)]

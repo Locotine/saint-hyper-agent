@@ -1362,35 +1362,40 @@ pub async fn handle_with_scope(
                     ))
                 })
                 .unwrap_or((None, vec![]));
-            let scanners: Vec<Value> = [
-                ("gitleaks", "Secrets"),
-                ("osv-scanner", "Dependencies"),
-                ("trivy", "Containers & IaC"),
-                ("hadolint", "Dockerfile"),
-                ("nuclei", "Templates"),
-            ]
-            .into_iter()
-            .map(|(bin, category)| {
-                let path = saint_providers::generic_cli::resolve_binary_path(bin);
-                let available = path.is_some();
-                json!({
-                    "id": bin,
-                    "label": format!("{bin} ({category})"),
-                    "status": if available { "pending" } else { "unavailable" },
-                    "summary": if let Some(p) = path {
-                        format!("Ready at {}", p.display())
-                    } else {
-                        format!("Install `{bin}` on PATH to enable {category} scanning.")
-                    },
-                    "findings": 0,
-                    "attention": if available {
-                        Value::Null
-                    } else {
-                        json!(format!("Install `{bin}` on PATH to run {category} checks."))
-                    },
+            // Like TypeScript, a project that was never assessed has no scanner rows.
+            let scanners: Vec<Value> = if assessment.is_none() {
+                Vec::new()
+            } else {
+                [
+                    ("gitleaks", "Secrets"),
+                    ("osv-scanner", "Dependencies"),
+                    ("trivy", "Containers & IaC"),
+                    ("hadolint", "Dockerfile"),
+                    ("nuclei", "Templates"),
+                ]
+                .into_iter()
+                .map(|(bin, category)| {
+                    let path = saint_providers::generic_cli::resolve_binary_path(bin);
+                    let available = path.is_some();
+                    json!({
+                        "id": bin,
+                        "label": format!("{bin} ({category})"),
+                        "status": if available { "pending" } else { "unavailable" },
+                        "summary": if let Some(p) = path {
+                            format!("Ready at {}", p.display())
+                        } else {
+                            format!("Install `{bin}` on PATH to enable {category} scanning.")
+                        },
+                        "findings": 0,
+                        "attention": if available {
+                            Value::Null
+                        } else {
+                            json!(format!("Install `{bin}` on PATH to run {category} checks."))
+                        },
+                    })
                 })
-            })
-            .collect();
+                .collect()
+            };
             RpcOutcome::Unary(Ok(json!({
                 "assessment": assessment,
                 "findings": findings,
@@ -1781,6 +1786,15 @@ fn start_automation(
     // Dispatch the real thread creation + turn start asynchronously.
     let state_exec = state.clone();
     let auto_name = def["name"].as_str().unwrap_or("Automation").to_string();
+    // TypeScript `AutomationService`: a dedicated thread outlives the run and keeps the
+    // automation's name; a per-run thread is titled for its occurrence and marked so the
+    // sidebar can hide it.
+    let owns_thread = mode == "dedicated";
+    let auto_title = if owns_thread {
+        auto_name.clone()
+    } else {
+        format!("{auto_name} - {}", now_iso())
+    };
     let auto_prompt = def["prompt"].as_str().unwrap_or("").to_string();
     let auto_model = def["modelSelection"].clone();
     let auto_runtime_mode = runtime_mode.to_string();
@@ -1815,7 +1829,8 @@ fn start_automation(
                     "commandId": create_cmd_owned,
                     "threadId": auto_thread_id,
                     "projectId": auto_project_id,
-                    "title": auto_name,
+                    "title": auto_title,
+                    "creationSource": (!owns_thread).then_some("automation_run"),
                     "modelSelection": auto_model,
                     "runtimeMode": auto_runtime_mode,
                     "interactionMode": auto_interaction_mode,
@@ -5127,7 +5142,7 @@ mod tests {
     #[tokio::test]
     async fn lagged_project_agent_subscription_resnapshots_and_filters_other_hubs() {
         let (state, tmp) = test_state();
-        let now = Utc::now().to_rfc3339();
+        let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         state
             .db
             .as_ref()

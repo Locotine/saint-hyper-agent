@@ -2067,7 +2067,7 @@ pub async fn post_library_upload(
             "relativePath": relative,
             "kind": "file",
             "sizeBytes": body.len(),
-            "modifiedAt": chrono::Utc::now().to_rfc3339(),
+            "modifiedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
         })),
     )
         .into_response();
@@ -2355,7 +2355,7 @@ pub async fn post_computer_emergency_stop(
     }
     let _ = state.events.computer.send(json!({
         "type": "emergencyStop",
-        "stoppedAt": chrono::Utc::now().to_rfc3339(),
+        "stoppedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
     }));
     let mut resp = (StatusCode::ACCEPTED, Json(json!({ "accepted": true }))).into_response();
     attach_dev_cors_headers(&mut resp, &headers);

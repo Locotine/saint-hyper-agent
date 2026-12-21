@@ -108,7 +108,7 @@ fn is_sensitive_env_name(name: &str) -> bool {
 /// Process-argument style redaction: a sensitive environment assignment hides the rest of the
 /// string (its true boundary is unknowable once quotes are flattened), credentials in URLs and
 /// secret-bearing flags are replaced.
-fn redact_process_args(value: &str) -> String {
+pub(crate) fn redact_process_args(value: &str) -> String {
     let p = patterns();
     let mut text = value.to_string();
     if let Some(caps) = p.env_assignment.captures_iter(value).find(|c| {

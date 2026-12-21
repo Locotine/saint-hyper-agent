@@ -77,7 +77,10 @@ impl AuthRuntime {
                 expires_at,
             },
         );
-        (token, expires_at.to_rfc3339())
+        (
+            token,
+            expires_at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        )
     }
 
     pub fn consume_or_verify_ws_ticket(&self, token: &str) -> Option<String> {
@@ -365,7 +368,7 @@ pub fn percent_decode_query_component(input: &str) -> String {
 }
 
 pub fn authenticate_headers(state: &AppState, headers: &HeaderMap) -> Option<AuthenticatedSession> {
-    let now = Utc::now().to_rfc3339();
+    let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     let (token, source) = if let Some(b) = parse_bearer(headers) {
         if allows_desktop_bootstrap(&state.config) {
             if let Some(expected) = &state.config.auth_token {
@@ -477,7 +480,7 @@ pub fn authenticate_ws_upgrade(
                                 expires_at: None,
                             }));
                         }
-                        let now = Utc::now().to_rfc3339();
+                        let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
                         if let Some(db) = state.db.as_ref().and_then(|m| m.lock().ok()) {
                             if let Ok(Some(row)) = db.get_active_auth_session(&session_id, &now) {
                                 return Ok(Some(AuthenticatedSession {
@@ -525,8 +528,8 @@ pub fn issue_startup_pairing_url(state: &AppState) -> Option<String> {
         role: "owner".to_string(),
         subject: "owner-bootstrap".to_string(),
         label: Some("Startup owner pairing".to_string()),
-        created_at: now.to_rfc3339(),
-        expires_at: expires.to_rfc3339(),
+        created_at: now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        expires_at: expires.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
         consumed_at: None,
         revoked_at: None,
     };
@@ -704,9 +707,9 @@ fn post_bootstrap_inner(
             .into_response();
     };
     let now = Utc::now();
-    let now_str = now.to_rfc3339();
+    let now_str = now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     let expires = now + Duration::days(30);
-    let expires_str = expires.to_rfc3339();
+    let expires_str = expires.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
 
     let (role, subject, label) = match consume_bootstrap_grant(state, credential, &now_str) {
         Ok(grant) => grant,
@@ -849,8 +852,8 @@ pub async fn post_pairing_token(
         role,
         subject: "one-time-token".to_string(),
         label: clean_label.clone(),
-        created_at: now.to_rfc3339(),
-        expires_at: expires.to_rfc3339(),
+        created_at: now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        expires_at: expires.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
         consumed_at: None,
         revoked_at: None,
     };
@@ -866,7 +869,7 @@ pub async fn post_pairing_token(
     let mut payload = json!({
         "id": id,
         "credential": credential,
-        "expiresAt": expires.to_rfc3339(),
+        "expiresAt": expires.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
     });
     if let Some(label) = clean_label {
         payload["label"] = Value::String(label);
@@ -950,7 +953,7 @@ pub async fn get_pairing_links(State(state): State<Arc<AppState>>, headers: Head
             );
         }
     }
-    let now = Utc::now().to_rfc3339();
+    let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     let rows = state
         .db
         .as_ref()
@@ -1039,7 +1042,7 @@ pub async fn get_clients(State(state): State<Arc<AppState>>, headers: HeaderMap)
         }
     }
     let current_id = current_session.as_ref().map(|s| s.session_id.as_str());
-    let now = Utc::now().to_rfc3339();
+    let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     let rows = state
         .db
         .as_ref()

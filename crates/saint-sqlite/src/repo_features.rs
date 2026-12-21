@@ -1329,12 +1329,12 @@ impl SqliteStore {
         signer: &LedgerSigner,
     ) -> Result<String, SqliteStoreError> {
         let jsonl = self.export_ledger_jsonl()?;
-        let header = json!({
-            "kind": "ledger.header",
-            "algorithm": "sha256+ed25519",
-            "publicKeyPem": signer.public_key_pem(),
+        let header = serde_json::to_string(&LedgerExportHeader {
+            kind: "ledger.header",
+            algorithm: "sha256+ed25519",
+            public_key_pem: Some(signer.public_key_pem()),
         })
-        .to_string();
+        .unwrap_or_else(|_| r#"{"kind":"ledger.header","algorithm":"sha256+ed25519"}"#.to_string());
         Ok(match jsonl.split_once('\n') {
             Some((_, events)) => format!("{header}\n{events}"),
             None => header,
@@ -1346,35 +1346,61 @@ impl SqliteStore {
 // Ledger export & content-addressed handles
 // ---------------------------------------------------------------------------
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LedgerExportHeader {
+    kind: &'static str,
+    algorithm: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    public_key_pem: Option<String>,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LedgerExportLine {
+    seq: i64,
+    ts: String,
+    kind: String,
+    actor: String,
+    flow_id: Option<String>,
+    node_id: Option<String>,
+    payload: Value,
+    prev_hash: String,
+    hash: String,
+    sig: String,
+}
+
 impl SqliteStore {
     pub fn export_ledger_jsonl(&self) -> Result<String, SqliteStoreError> {
         let mut stmt = self.conn.prepare(
             "SELECT seq, ts, kind, actor, flow_id, node_id, payload_json, prev_hash, hash, sig
              FROM ledger_events ORDER BY seq ASC",
         )?;
-        let header = serde_json::to_string(&json!({
-            "kind": "ledger.header",
-            "algorithm": "sha256",
-        }))
+        // Structs keep TypeScript's key order (`Ledger.exportJsonl`), which a JSON map would sort.
+        let header = serde_json::to_string(&LedgerExportHeader {
+            kind: "ledger.header",
+            algorithm: "sha256",
+            public_key_pem: None,
+        })
         .unwrap_or_else(|_| r#"{"kind":"ledger.header","algorithm":"sha256"}"#.to_string());
         let mut lines = vec![header];
         let rows = stmt.query_map([], |r| {
-            Ok(json!({
-                "seq": r.get::<_, i64>(0)?,
-                "ts": r.get::<_, String>(1)?,
-                "kind": r.get::<_, String>(2)?,
-                "actor": r.get::<_, String>(3)?,
-                "flowId": r.get::<_, Option<String>>(4)?,
-                "nodeId": r.get::<_, Option<String>>(5)?,
-                "payload": serde_json::from_str::<Value>(&r.get::<_, String>(6)?).unwrap_or(Value::Null),
-                "prevHash": r.get::<_, String>(7)?,
-                "hash": r.get::<_, String>(8)?,
-                "sig": r.get::<_, String>(9)?,
-            }))
+            Ok(LedgerExportLine {
+                seq: r.get(0)?,
+                ts: r.get(1)?,
+                kind: r.get(2)?,
+                actor: r.get(3)?,
+                flow_id: r.get(4)?,
+                node_id: r.get(5)?,
+                payload: serde_json::from_str::<Value>(&r.get::<_, String>(6)?)
+                    .unwrap_or(Value::Null),
+                prev_hash: r.get(7)?,
+                hash: r.get(8)?,
+                sig: r.get(9)?,
+            })
         })?;
         for row in rows {
-            let val = row?;
-            if let Ok(line) = serde_json::to_string(&val) {
+            if let Ok(line) = serde_json::to_string(&row?) {
                 lines.push(line);
             }
         }
@@ -2431,6 +2457,12 @@ mod tests {
         );
 
         let jsonl = store.export_signed_ledger_jsonl(&signer).unwrap();
+        // Same key order as the TypeScript export.
+        assert!(jsonl.starts_with(
+            r#"{"kind":"ledger.header","algorithm":"sha256+ed25519","publicKeyPem":"#
+        ));
+        let first_event = jsonl.lines().nth(1).unwrap();
+        assert!(first_event.starts_with(r#"{"seq":1,"ts":""#));
         let header: Value = serde_json::from_str(jsonl.lines().next().unwrap()).unwrap();
         assert_eq!(header["algorithm"], "sha256+ed25519");
         let pem = header["publicKeyPem"].as_str().unwrap();

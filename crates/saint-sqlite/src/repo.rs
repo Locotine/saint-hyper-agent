@@ -1439,7 +1439,7 @@ impl SqliteStore {
 
     pub fn list_threads_shell_json(&self) -> Result<Vec<Value>, SqliteStoreError> {
         let mut stmt = self.conn.prepare(
-            "SELECT thread_id FROM projection_threads WHERE deleted_at IS NULL ORDER BY updated_at DESC",
+            "SELECT thread_id FROM projection_threads WHERE deleted_at IS NULL ORDER BY created_at ASC, thread_id ASC",
         )?;
         let ids: Vec<String> = stmt
             .query_map([], |r| r.get::<_, String>(0))?
@@ -1455,7 +1455,7 @@ impl SqliteStore {
 
     pub fn list_threads_json(&self) -> Result<Vec<Value>, SqliteStoreError> {
         let mut stmt = self.conn.prepare(
-            "SELECT thread_id FROM projection_threads WHERE deleted_at IS NULL ORDER BY updated_at DESC",
+            "SELECT thread_id FROM projection_threads WHERE deleted_at IS NULL ORDER BY created_at ASC, thread_id ASC",
         )?;
         let ids: Vec<String> = stmt
             .query_map([], |r| r.get::<_, String>(0))?

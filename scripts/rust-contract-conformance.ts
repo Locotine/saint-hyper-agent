@@ -31,6 +31,8 @@ import { Rpc, RpcSchema } from "effect/unstable/rpc";
 
 import { comparableExternalMcpExit } from "./lib/external-mcp-comparison.ts";
 import { comparableFlowExit } from "./lib/flow-comparison.ts";
+import { comparableRuntimeValues } from "./lib/runtime-comparison.ts";
+import { comparableProjectOrder } from "./lib/snapshot-comparison.ts";
 
 const ROOT = path.resolve(import.meta.dir, "..");
 const args = process.argv.slice(2);
@@ -717,11 +719,15 @@ function normalize(home: string, value: unknown): unknown {
           .map(([k, item]) => [k, canonical(item)]),
       );
     if (typeof v !== "string") return v;
-    return v
-      .replaceAll(home, "<home>")
-      .replaceAll(home.replaceAll("\\", "/"), "<home>")
-      .replace(/(?<=\b|mcp_int_)[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}\b/gi, "<uuid>")
-      .replace(/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z/g, "<timestamp>");
+    return (
+      v
+        .replaceAll(home, "<home>")
+        .replaceAll(home.replaceAll("\\", "/"), "<home>")
+        .replace(/(?<=\b|mcp_int_)[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}\b/gi, "<uuid>")
+        .replace(/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z/g, "<timestamp>")
+        // Flow node threads are named from a random run ID on both servers.
+        .replace(/\bflow-[\da-f]{32}\b/g, "flow-<id>")
+    );
   };
   return canonical(value);
 }
@@ -809,7 +815,9 @@ async function run(samples: Sample[], entry?: string, terminalOnly = false): Pro
       const [name, method, , stream] = args;
       const result = checkStreamChunks(...args);
       if (reference) {
-        const output = { exit: stream.getExit(), items: stream.items };
+        const output = comparableRuntimeValues(
+          comparableProjectOrder({ exit: stream.getExit(), items: stream.items }),
+        );
         samples.push({
           name,
           method,
@@ -858,14 +866,16 @@ async function run(samples: Sample[], entry?: string, terminalOnly = false): Pro
             ? { ...reply, value: { ...reply.value, redirectUrl: "<listener>/oauth/mcp/callback" } }
             : exit;
         const launcher = entry ? [process.execPath, entry] : [BIN];
-        const output = {
-          exit: comparableExternalMcpExit(
-            method,
-            comparableFlowExit(method, comparedExit),
-            launcher,
-          ),
-          items: chunks.flat(),
-        };
+        const output = comparableRuntimeValues(
+          comparableProjectOrder({
+            exit: comparableExternalMcpExit(
+              method,
+              comparableFlowExit(method, comparedExit),
+              launcher,
+            ),
+            items: chunks.flat(),
+          }),
+        );
         samples.push({
           name,
           method,

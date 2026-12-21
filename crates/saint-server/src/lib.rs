@@ -22,6 +22,7 @@ mod keep_awake;
 pub mod orchestration_routes;
 pub mod path_env;
 pub mod pr_auto_fix;
+pub mod process_diagnostics;
 pub mod project_agent;
 pub mod project_agent_library;
 pub mod provider_runtime;

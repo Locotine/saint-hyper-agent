@@ -628,7 +628,7 @@ pub async fn handle(
             let ready = json!({
                 "type": "ready",
                 "payload": {
-                    "at": Utc::now().to_rfc3339(),
+                    "at": Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
                 }
             });
             let handle = tokio::spawn(async move {
@@ -781,8 +781,11 @@ pub async fn handle(
                     )
                 })
                 .unwrap_or((0, 0));
+            let children =
+                crate::process_diagnostics::read_descendant_processes(std::process::id()).await;
+            let child_rss: u64 = children.iter().map(|row| row.rss_bytes).sum();
             RpcOutcome::Unary(Ok(json!({
-                "generatedAt": Utc::now().to_rfc3339(),
+                "generatedAt": Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
                 "process": {
                     "pid": std::process::id(),
                     "uptimeSeconds": state.started_at.elapsed().as_secs(),
@@ -794,9 +797,14 @@ pub async fn handle(
                         "arrayBuffersBytes": 0,
                     },
                 },
-                "childProcesses": [],
-                "childProcessTotalCount": 0,
-                "childProcessTotalRssBytes": 0,
+                // TypeScript `MAX_DIAGNOSTIC_CHILD_PROCESSES`.
+                "childProcesses": children
+                    .iter()
+                    .take(80)
+                    .map(crate::process_diagnostics::ProcessRow::to_json)
+                    .collect::<Vec<_>>(),
+                "childProcessTotalCount": children.len(),
+                "childProcessTotalRssBytes": child_rss,
                 "projection": {
                     "projectCount": project_count,
                     "threadCount": thread_count,
@@ -1583,7 +1591,7 @@ pub async fn handle(
                                 .ok()
                                 .map(chrono::DateTime::<Utc>::from)
                                 .unwrap_or_else(Utc::now)
-                                .to_rfc3339();
+                                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
                             entries.push(json!({
                                 "name": entry.file_name().to_string_lossy(),
                                 "relativePath": rel,
@@ -1640,7 +1648,7 @@ pub async fn handle(
                 return RpcOutcome::Unary(Err(RpcError::new("Unknown economy action.")));
             }
             let changed = state.db.as_ref().and_then(|db| db.lock().ok()).map(|db| {
-                db.set_session_hibernated(thread_id, action == "hibernate", &Utc::now().to_rfc3339())
+                db.set_session_hibernated(thread_id, action == "hibernate", &Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
             });
             match changed {
                 Some(Ok(false)) if action == "hibernate" => {
@@ -1672,7 +1680,7 @@ pub async fn handle(
         "uiSync.seedIfEmpty" => {
             let mut guard = state.ui_sync_state.lock().await;
             if !guard.seeded {
-                let now = Utc::now().to_rfc3339();
+                let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
                 guard.seeded = true;
                 guard.revision += 1;
                 let rev = guard.revision;
@@ -1703,7 +1711,7 @@ pub async fn handle(
             })))
         }
         "uiSync.applyOps" => {
-            let now = Utc::now().to_rfc3339();
+            let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
             let client_id = payload
                 .get("clientId")
                 .and_then(Value::as_str)

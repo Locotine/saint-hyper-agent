@@ -967,7 +967,7 @@ fn import_coordinator_greeting(
         "createdAt": now,
         "updatedAt": now,
     });
-    let event_id = format!("ev-{}", Uuid::new_v4());
+    let event_id = Uuid::new_v4().to_string();
     let sequence = with_db(state, |guard| {
         let already = guard
             .list_thread_messages_json(thread_id)
