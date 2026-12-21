@@ -1,0 +1,1119 @@
+{
+  "options": [
+    {
+      "target": { "provider": "codex", "model": "m", "options": { "reasoningEffort": "high" } },
+      "descriptor": null,
+      "error": null
+    },
+    {
+      "target": { "provider": "codex", "model": "m", "options": { "reasoningEffort": "ultra" } },
+      "descriptor": null,
+      "error": "Option \"ultra\" is not available for codex/m. Available values: low, medium, high, xhigh."
+    },
+    {
+      "target": { "provider": "codex", "model": "m", "options": { "reasoningEffort": "auto" } },
+      "descriptor": null,
+      "error": null
+    },
+    {
+      "target": { "provider": "grok", "model": "m", "options": { "reasoningEffort": "auto" } },
+      "descriptor": null,
+      "error": "Option \"auto\" is not available for grok/m. Available values: none, low, medium, high, xhigh."
+    },
+    {
+      "target": { "provider": "codex", "model": "m", "options": { "reasoningEffort": 5 } },
+      "descriptor": null,
+      "error": "Option \"5\" is not available for codex/m. Available values: low, medium, high, xhigh."
+    },
+    {
+      "target": { "provider": "codex", "model": "m", "options": { "reasoningEffort": true } },
+      "descriptor": null,
+      "error": "Option \"reasoningEffort\" is not available for codex/m. Available values: low, medium, high, xhigh."
+    },
+    {
+      "target": { "provider": "codex", "model": "m", "options": { "fastMode": false } },
+      "descriptor": null,
+      "error": null
+    },
+    {
+      "target": { "provider": "codex", "model": "m", "options": { "fastMode": true } },
+      "descriptor": null,
+      "error": "Option \"fastMode\" is not available for codex/m."
+    },
+    {
+      "target": { "provider": "codex", "model": "m", "options": { "bogus": 1 } },
+      "descriptor": null,
+      "error": "Option \"bogus\" is not available for codex/m."
+    },
+    {
+      "target": { "provider": "claudeAgent", "model": "m", "options": { "contextWindow": "1m" } },
+      "descriptor": null,
+      "error": "Option \"contextWindow\" is not available for claudeAgent/m."
+    },
+    {
+      "target": { "provider": "opencode", "model": "m", "options": { "agent": " " } },
+      "descriptor": null,
+      "error": "Option \"agent\" is not available for opencode/m."
+    },
+    {
+      "target": {
+        "provider": "opencode",
+        "model": "m",
+        "options": { "agent": "plan", "variant": "x" }
+      },
+      "descriptor": null,
+      "error": "Option \"x\" is not available for opencode/m."
+    },
+    {
+      "target": {
+        "provider": "codex",
+        "model": "gpt-6-astra",
+        "options": { "reasoningEffort": "high" }
+      },
+      "descriptor": {
+        "slug": "gpt-6-astra",
+        "name": "x",
+        "supportedReasoningEfforts": [
+          { "value": "low" },
+          { "value": "medium" },
+          { "value": "high" }
+        ],
+        "supportsFastMode": true
+      },
+      "error": null
+    },
+    {
+      "target": {
+        "provider": "codex",
+        "model": "gpt-6-astra",
+        "options": { "reasoningEffort": "xhigh" }
+      },
+      "descriptor": {
+        "slug": "gpt-6-astra",
+        "name": "x",
+        "supportedReasoningEfforts": [
+          { "value": "low" },
+          { "value": "medium" },
+          { "value": "high" }
+        ],
+        "supportsFastMode": true
+      },
+      "error": "Option \"xhigh\" is not available for codex/gpt-6-astra. Available values: low, medium, high."
+    },
+    {
+      "target": {
+        "provider": "codex",
+        "model": "gpt-6-astra",
+        "options": { "reasoningEffort": "auto" }
+      },
+      "descriptor": {
+        "slug": "gpt-6-astra",
+        "name": "x",
+        "supportedReasoningEfforts": [
+          { "value": "low" },
+          { "value": "medium" },
+          { "value": "high" }
+        ],
+        "supportsFastMode": true
+      },
+      "error": null
+    },
+    {
+      "target": { "provider": "codex", "model": "gpt-6-astra", "options": { "fastMode": true } },
+      "descriptor": {
+        "slug": "gpt-6-astra",
+        "name": "x",
+        "supportedReasoningEfforts": [
+          { "value": "low" },
+          { "value": "medium" },
+          { "value": "high" }
+        ],
+        "supportsFastMode": true
+      },
+      "error": null
+    },
+    {
+      "target": { "provider": "codex", "model": "gpt-6-astra", "options": { "fastMode": "yes" } },
+      "descriptor": {
+        "slug": "gpt-6-astra",
+        "name": "x",
+        "supportedReasoningEfforts": [
+          { "value": "low" },
+          { "value": "medium" },
+          { "value": "high" }
+        ],
+        "supportsFastMode": true
+      },
+      "error": "Option \"fastMode\" is not available for codex/gpt-6-astra."
+    },
+    {
+      "target": { "provider": "codex", "model": "gpt-6-astra", "options": { "unknown": "x" } },
+      "descriptor": {
+        "slug": "gpt-6-astra",
+        "name": "x",
+        "supportedReasoningEfforts": [
+          { "value": "low" },
+          { "value": "medium" },
+          { "value": "high" }
+        ],
+        "supportsFastMode": true
+      },
+      "error": "Option \"unknown\" is not available for codex/gpt-6-astra."
+    },
+    {
+      "target": { "provider": "claudeAgent", "model": "opus", "options": { "effort": "auto" } },
+      "descriptor": {
+        "slug": "opus",
+        "name": "x",
+        "resolvedModel": "claude-opus-5-5",
+        "supportedReasoningEfforts": [{ "value": "low" }, { "value": "high" }],
+        "optionDescriptors": [
+          {
+            "id": "effort",
+            "label": "E",
+            "type": "select",
+            "options": [
+              { "id": "low", "label": "l" },
+              { "id": "high", "label": "h" }
+            ]
+          },
+          {
+            "id": "autoCompactWindow",
+            "label": "A",
+            "type": "select",
+            "options": [{ "id": "200k", "label": "a" }]
+          },
+          { "id": "thinking", "label": "T", "type": "boolean" }
+        ],
+        "contextWindowOptions": [{ "value": "1m", "label": "1M" }]
+      },
+      "error": null
+    },
+    {
+      "target": { "provider": "claudeAgent", "model": "opus", "options": { "effort": "max" } },
+      "descriptor": {
+        "slug": "opus",
+        "name": "x",
+        "resolvedModel": "claude-opus-5-5",
+        "supportedReasoningEfforts": [{ "value": "low" }, { "value": "high" }],
+        "optionDescriptors": [
+          {
+            "id": "effort",
+            "label": "E",
+            "type": "select",
+            "options": [
+              { "id": "low", "label": "l" },
+              { "id": "high", "label": "h" }
+            ]
+          },
+          {
+            "id": "autoCompactWindow",
+            "label": "A",
+            "type": "select",
+            "options": [{ "id": "200k", "label": "a" }]
+          },
+          { "id": "thinking", "label": "T", "type": "boolean" }
+        ],
+        "contextWindowOptions": [{ "value": "1m", "label": "1M" }]
+      },
+      "error": "Option \"max\" is not available for claudeAgent/opus. Available values: low, high."
+    },
+    {
+      "target": { "provider": "claudeAgent", "model": "opus", "options": { "thinking": true } },
+      "descriptor": {
+        "slug": "opus",
+        "name": "x",
+        "resolvedModel": "claude-opus-5-5",
+        "supportedReasoningEfforts": [{ "value": "low" }, { "value": "high" }],
+        "optionDescriptors": [
+          {
+            "id": "effort",
+            "label": "E",
+            "type": "select",
+            "options": [
+              { "id": "low", "label": "l" },
+              { "id": "high", "label": "h" }
+            ]
+          },
+          {
+            "id": "autoCompactWindow",
+            "label": "A",
+            "type": "select",
+            "options": [{ "id": "200k", "label": "a" }]
+          },
+          { "id": "thinking", "label": "T", "type": "boolean" }
+        ],
+        "contextWindowOptions": [{ "value": "1m", "label": "1M" }]
+      },
+      "error": "Option \"thinking\" is not available for claudeAgent/opus."
+    },
+    {
+      "target": {
+        "provider": "claudeAgent",
+        "model": "opus",
+        "options": { "contextWindow": "1m" }
+      },
+      "descriptor": {
+        "slug": "opus",
+        "name": "x",
+        "resolvedModel": "claude-opus-5-5",
+        "supportedReasoningEfforts": [{ "value": "low" }, { "value": "high" }],
+        "optionDescriptors": [
+          {
+            "id": "effort",
+            "label": "E",
+            "type": "select",
+            "options": [
+              { "id": "low", "label": "l" },
+              { "id": "high", "label": "h" }
+            ]
+          },
+          {
+            "id": "autoCompactWindow",
+            "label": "A",
+            "type": "select",
+            "options": [{ "id": "200k", "label": "a" }]
+          },
+          { "id": "thinking", "label": "T", "type": "boolean" }
+        ],
+        "contextWindowOptions": [{ "value": "1m", "label": "1M" }]
+      },
+      "error": null
+    },
+    {
+      "target": {
+        "provider": "claudeAgent",
+        "model": "opus",
+        "options": { "contextWindow": "2m" }
+      },
+      "descriptor": {
+        "slug": "opus",
+        "name": "x",
+        "resolvedModel": "claude-opus-5-5",
+        "supportedReasoningEfforts": [{ "value": "low" }, { "value": "high" }],
+        "optionDescriptors": [
+          {
+            "id": "effort",
+            "label": "E",
+            "type": "select",
+            "options": [
+              { "id": "low", "label": "l" },
+              { "id": "high", "label": "h" }
+            ]
+          },
+          {
+            "id": "autoCompactWindow",
+            "label": "A",
+            "type": "select",
+            "options": [{ "id": "200k", "label": "a" }]
+          },
+          { "id": "thinking", "label": "T", "type": "boolean" }
+        ],
+        "contextWindowOptions": [{ "value": "1m", "label": "1M" }]
+      },
+      "error": "Option \"2m\" is not available for claudeAgent/opus. Available values: 200k."
+    },
+    {
+      "target": {
+        "provider": "claudeAgent",
+        "model": "opus",
+        "options": { "autoCompactWindow": "200k" }
+      },
+      "descriptor": {
+        "slug": "opus",
+        "name": "x",
+        "resolvedModel": "claude-opus-5-5",
+        "supportedReasoningEfforts": [{ "value": "low" }, { "value": "high" }],
+        "optionDescriptors": [
+          {
+            "id": "effort",
+            "label": "E",
+            "type": "select",
+            "options": [
+              { "id": "low", "label": "l" },
+              { "id": "high", "label": "h" }
+            ]
+          },
+          {
+            "id": "autoCompactWindow",
+            "label": "A",
+            "type": "select",
+            "options": [{ "id": "200k", "label": "a" }]
+          },
+          { "id": "thinking", "label": "T", "type": "boolean" }
+        ],
+        "contextWindowOptions": [{ "value": "1m", "label": "1M" }]
+      },
+      "error": null
+    },
+    {
+      "target": {
+        "provider": "claudeAgent",
+        "model": "opus",
+        "options": { "autoCompactWindow": "300k" }
+      },
+      "descriptor": {
+        "slug": "opus",
+        "name": "x",
+        "resolvedModel": "claude-opus-5-5",
+        "supportedReasoningEfforts": [{ "value": "low" }, { "value": "high" }],
+        "optionDescriptors": [
+          {
+            "id": "effort",
+            "label": "E",
+            "type": "select",
+            "options": [
+              { "id": "low", "label": "l" },
+              { "id": "high", "label": "h" }
+            ]
+          },
+          {
+            "id": "autoCompactWindow",
+            "label": "A",
+            "type": "select",
+            "options": [{ "id": "200k", "label": "a" }]
+          },
+          { "id": "thinking", "label": "T", "type": "boolean" }
+        ],
+        "contextWindowOptions": [{ "value": "1m", "label": "1M" }]
+      },
+      "error": "Option \"300k\" is not available for claudeAgent/opus. Available values: 200k."
+    },
+    {
+      "target": {
+        "provider": "opencode",
+        "model": "openai/gpt-5",
+        "options": { "agent": "plan", "variant": "fast" }
+      },
+      "descriptor": {
+        "slug": "openai/gpt-5",
+        "name": "x",
+        "optionDescriptors": [
+          {
+            "id": "variant",
+            "label": "V",
+            "type": "select",
+            "options": [{ "id": "fast", "label": "f" }]
+          },
+          {
+            "id": "agent",
+            "label": "A",
+            "type": "select",
+            "options": [
+              { "id": "plan", "label": "p" },
+              { "id": "build", "label": "b" }
+            ]
+          }
+        ]
+      },
+      "error": null
+    },
+    {
+      "target": {
+        "provider": "opencode",
+        "model": "openai/gpt-5",
+        "options": { "agent": "debug" }
+      },
+      "descriptor": {
+        "slug": "openai/gpt-5",
+        "name": "x",
+        "optionDescriptors": [
+          {
+            "id": "variant",
+            "label": "V",
+            "type": "select",
+            "options": [{ "id": "fast", "label": "f" }]
+          },
+          {
+            "id": "agent",
+            "label": "A",
+            "type": "select",
+            "options": [
+              { "id": "plan", "label": "p" },
+              { "id": "build", "label": "b" }
+            ]
+          }
+        ]
+      },
+      "error": "Option \"debug\" is not available for opencode/openai/gpt-5. Available values: plan, build."
+    },
+    {
+      "target": {
+        "provider": "opencode",
+        "model": "openai/gpt-5",
+        "options": { "variant": "slow" }
+      },
+      "descriptor": {
+        "slug": "openai/gpt-5",
+        "name": "x",
+        "optionDescriptors": [
+          {
+            "id": "variant",
+            "label": "V",
+            "type": "select",
+            "options": [{ "id": "fast", "label": "f" }]
+          },
+          {
+            "id": "agent",
+            "label": "A",
+            "type": "select",
+            "options": [
+              { "id": "plan", "label": "p" },
+              { "id": "build", "label": "b" }
+            ]
+          }
+        ]
+      },
+      "error": "Option \"slow\" is not available for opencode/openai/gpt-5. Available values: fast."
+    },
+    {
+      "target": { "provider": "devin", "model": "adaptive", "options": { "modelVariant": "v2" } },
+      "descriptor": {
+        "slug": "adaptive",
+        "name": "x",
+        "supportedReasoningEfforts": [{ "value": "low" }],
+        "optionDescriptors": [
+          {
+            "id": "modelVariant",
+            "label": "M",
+            "type": "select",
+            "options": [{ "id": "v1", "label": "v" }]
+          }
+        ]
+      },
+      "error": "Option \"v2\" is not available for devin/adaptive. Available values: v1."
+    },
+    {
+      "target": {
+        "provider": "devin",
+        "model": "adaptive",
+        "options": { "reasoningEffort": "high" }
+      },
+      "descriptor": {
+        "slug": "adaptive",
+        "name": "x",
+        "supportedReasoningEfforts": [{ "value": "low" }],
+        "optionDescriptors": [
+          {
+            "id": "modelVariant",
+            "label": "M",
+            "type": "select",
+            "options": [{ "id": "v1", "label": "v" }]
+          }
+        ]
+      },
+      "error": "Option \"high\" is not available for devin/adaptive. Available values: low."
+    },
+    {
+      "target": {
+        "provider": "antigravity",
+        "model": "g",
+        "options": { "reasoningEffort": "auto" }
+      },
+      "descriptor": {
+        "slug": "g",
+        "name": "x",
+        "supportedReasoningEfforts": [{ "value": "low" }, { "value": "medium" }],
+        "optionDescriptors": [
+          {
+            "id": "reasoningEffort",
+            "label": "R",
+            "type": "select",
+            "options": [{ "id": "low", "label": "l" }]
+          }
+        ]
+      },
+      "error": null
+    },
+    {
+      "target": {
+        "provider": "antigravity",
+        "model": "g",
+        "options": { "reasoningEffort": "medium" }
+      },
+      "descriptor": {
+        "slug": "g",
+        "name": "x",
+        "supportedReasoningEfforts": [{ "value": "low" }, { "value": "medium" }],
+        "optionDescriptors": [
+          {
+            "id": "reasoningEffort",
+            "label": "R",
+            "type": "select",
+            "options": [{ "id": "low", "label": "l" }]
+          }
+        ]
+      },
+      "error": "Option \"medium\" is not available for antigravity/g. Available values: low."
+    },
+    {
+      "target": { "provider": "pi", "model": "x", "options": { "thinkingLevel": "LOW" } },
+      "descriptor": { "slug": "x", "name": "x" },
+      "error": "Option \"LOW\" is not available for pi/x. Available values: off, minimal, low, medium, high, xhigh, max."
+    },
+    {
+      "target": { "provider": "pi", "model": "x", "options": { "thinkingLevel": "low" } },
+      "descriptor": { "slug": "x", "name": "x" },
+      "error": null
+    }
+  ],
+  "rules": [
+    {
+      "provider": "codex",
+      "model": {
+        "slug": "gpt-6-astra",
+        "name": "x",
+        "supportedReasoningEfforts": [
+          { "value": "low" },
+          { "value": "medium" },
+          { "value": "high" }
+        ],
+        "supportsFastMode": true
+      },
+      "rules": [
+        {
+          "key": "reasoningEffort",
+          "valueType": "string",
+          "allowedValues": ["low", "medium", "high"],
+          "allowedValuesSource": "model-discovery"
+        }
+      ]
+    },
+    {
+      "provider": "claudeAgent",
+      "model": {
+        "slug": "opus",
+        "name": "x",
+        "resolvedModel": "claude-opus-5-5",
+        "supportedReasoningEfforts": [{ "value": "low" }, { "value": "high" }],
+        "optionDescriptors": [
+          {
+            "id": "effort",
+            "label": "E",
+            "type": "select",
+            "options": [
+              { "id": "low", "label": "l" },
+              { "id": "high", "label": "h" }
+            ]
+          },
+          {
+            "id": "autoCompactWindow",
+            "label": "A",
+            "type": "select",
+            "options": [{ "id": "200k", "label": "a" }]
+          },
+          { "id": "thinking", "label": "T", "type": "boolean" }
+        ],
+        "contextWindowOptions": [{ "value": "1m", "label": "1M" }]
+      },
+      "rules": [
+        {
+          "key": "effort",
+          "valueType": "string",
+          "allowedValues": ["low", "high"],
+          "allowedValuesSource": "model-discovery"
+        },
+        {
+          "key": "autoCompactWindow",
+          "valueType": "string",
+          "allowedValues": ["200k"],
+          "allowedValuesSource": "model-discovery"
+        }
+      ]
+    },
+    {
+      "provider": "opencode",
+      "model": {
+        "slug": "openai/gpt-5",
+        "name": "x",
+        "optionDescriptors": [
+          {
+            "id": "variant",
+            "label": "V",
+            "type": "select",
+            "options": [{ "id": "fast", "label": "f" }]
+          },
+          {
+            "id": "agent",
+            "label": "A",
+            "type": "select",
+            "options": [
+              { "id": "plan", "label": "p" },
+              { "id": "build", "label": "b" }
+            ]
+          }
+        ]
+      },
+      "rules": [
+        {
+          "key": "variant",
+          "valueType": "string",
+          "allowedValues": ["fast"],
+          "allowedValuesSource": "model-discovery"
+        },
+        {
+          "key": "agent",
+          "valueType": "string",
+          "allowedValues": ["plan", "build"],
+          "allowedValuesSource": "model-discovery",
+          "allowsCustomValue": false
+        }
+      ]
+    },
+    {
+      "provider": "devin",
+      "model": {
+        "slug": "adaptive",
+        "name": "x",
+        "supportedReasoningEfforts": [{ "value": "low" }],
+        "optionDescriptors": [
+          {
+            "id": "modelVariant",
+            "label": "M",
+            "type": "select",
+            "options": [{ "id": "v1", "label": "v" }]
+          }
+        ]
+      },
+      "rules": [
+        {
+          "key": "reasoningEffort",
+          "valueType": "string",
+          "allowedValues": [],
+          "allowedValuesSource": "model-discovery"
+        },
+        {
+          "key": "modelVariant",
+          "valueType": "string",
+          "allowedValues": ["v1"],
+          "allowedValuesSource": "model-discovery",
+          "allowsCustomValue": false
+        }
+      ]
+    },
+    {
+      "provider": "antigravity",
+      "model": {
+        "slug": "g",
+        "name": "x",
+        "supportedReasoningEfforts": [{ "value": "low" }, { "value": "medium" }],
+        "optionDescriptors": [
+          {
+            "id": "reasoningEffort",
+            "label": "R",
+            "type": "select",
+            "options": [{ "id": "low", "label": "l" }]
+          }
+        ]
+      },
+      "rules": [
+        {
+          "key": "reasoningEffort",
+          "valueType": "string",
+          "allowedValues": ["low"],
+          "allowedValuesSource": "model-discovery"
+        }
+      ]
+    },
+    {
+      "provider": "pi",
+      "model": { "slug": "x", "name": "x" },
+      "rules": [
+        {
+          "key": "thinkingLevel",
+          "valueType": "string",
+          "allowedValues": ["off", "minimal", "low", "medium", "high", "xhigh", "max"],
+          "allowedValuesSource": "provider-contract"
+        }
+      ]
+    },
+    {
+      "provider": "cursor",
+      "model": { "slug": "auto", "name": "x" },
+      "rules": [
+        {
+          "key": "reasoningEffort",
+          "valueType": "string",
+          "allowedValues": ["low", "medium", "high", "xhigh"],
+          "allowedValuesSource": "provider-contract"
+        }
+      ]
+    },
+    {
+      "provider": "grok",
+      "model": { "slug": "g", "name": "x", "supportedReasoningEfforts": [] },
+      "rules": [
+        {
+          "key": "reasoningEffort",
+          "valueType": "string",
+          "allowedValues": ["none", "low", "medium", "high", "xhigh"],
+          "allowedValuesSource": "provider-contract"
+        }
+      ]
+    }
+  ],
+  "guidance": [
+    {
+      "provider": "codex",
+      "models": [
+        {
+          "slug": "gpt-6-astra",
+          "name": "x",
+          "supportedReasoningEfforts": [
+            { "value": "low" },
+            { "value": "medium" },
+            { "value": "high" }
+          ],
+          "supportsFastMode": true
+        }
+      ],
+      "available": true,
+      "guidance": {
+        "primaryOptionKey": "reasoningEffort",
+        "alternativeOptionKeys": [],
+        "optionSelectionRule": "Use optionsByModel[model] when present. Its keys and valueType are authoritative. Choose from allowedValues unless allowsCustomValue is true; otherwise use providerOptions.",
+        "providerOptions": [
+          {
+            "key": "reasoningEffort",
+            "valueType": "string",
+            "allowedValues": ["low", "medium", "high", "xhigh"],
+            "allowedValuesSource": "provider-contract"
+          }
+        ],
+        "optionsByModel": {
+          "gpt-6-astra": [
+            {
+              "key": "reasoningEffort",
+              "valueType": "string",
+              "allowedValues": ["low", "medium", "high"],
+              "allowedValuesSource": "model-discovery"
+            }
+          ]
+        },
+        "exampleTarget": {
+          "provider": "codex",
+          "instanceId": "codex",
+          "model": "gpt-6-astra",
+          "options": { "reasoningEffort": "medium" }
+        }
+      }
+    },
+    {
+      "provider": "claudeAgent",
+      "models": [
+        {
+          "slug": "opus",
+          "name": "x",
+          "resolvedModel": "claude-opus-5-5",
+          "supportedReasoningEfforts": [{ "value": "low" }, { "value": "high" }],
+          "optionDescriptors": [
+            {
+              "id": "effort",
+              "label": "E",
+              "type": "select",
+              "options": [
+                { "id": "low", "label": "l" },
+                { "id": "high", "label": "h" }
+              ]
+            },
+            {
+              "id": "autoCompactWindow",
+              "label": "A",
+              "type": "select",
+              "options": [{ "id": "200k", "label": "a" }]
+            },
+            { "id": "thinking", "label": "T", "type": "boolean" }
+          ],
+          "contextWindowOptions": [{ "value": "1m", "label": "1M" }]
+        }
+      ],
+      "available": true,
+      "guidance": {
+        "primaryOptionKey": "effort",
+        "alternativeOptionKeys": [],
+        "optionSelectionRule": "Use optionsByModel[model] when present. Its keys and valueType are authoritative. Choose from allowedValues unless allowsCustomValue is true; otherwise use providerOptions.",
+        "providerOptions": [
+          {
+            "key": "effort",
+            "valueType": "string",
+            "allowedValues": ["low", "medium", "high", "xhigh", "max", "ultrathink", "ultracode"],
+            "allowedValuesSource": "provider-contract"
+          }
+        ],
+        "optionsByModel": {
+          "opus": [
+            {
+              "key": "effort",
+              "valueType": "string",
+              "allowedValues": ["low", "high"],
+              "allowedValuesSource": "model-discovery"
+            },
+            {
+              "key": "autoCompactWindow",
+              "valueType": "string",
+              "allowedValues": ["200k"],
+              "allowedValuesSource": "model-discovery"
+            }
+          ]
+        },
+        "exampleTarget": {
+          "provider": "claudeAgent",
+          "instanceId": "claudeAgent",
+          "model": "opus",
+          "options": { "effort": "low" }
+        }
+      }
+    },
+    {
+      "provider": "pi",
+      "models": [],
+      "available": true,
+      "guidance": {
+        "primaryOptionKey": "thinkingLevel",
+        "alternativeOptionKeys": [],
+        "optionSelectionRule": "Use optionsByModel[model] when present. Its keys and valueType are authoritative. Choose from allowedValues unless allowsCustomValue is true; otherwise use providerOptions.",
+        "providerOptions": [
+          {
+            "key": "thinkingLevel",
+            "valueType": "string",
+            "allowedValues": ["off", "minimal", "low", "medium", "high", "xhigh", "max"],
+            "allowedValuesSource": "provider-contract"
+          }
+        ],
+        "optionsByModel": {},
+        "exampleTarget": null
+      }
+    },
+    {
+      "provider": "pi",
+      "models": [{ "slug": "x", "name": "x" }],
+      "available": true,
+      "guidance": {
+        "primaryOptionKey": "thinkingLevel",
+        "alternativeOptionKeys": [],
+        "optionSelectionRule": "Use optionsByModel[model] when present. Its keys and valueType are authoritative. Choose from allowedValues unless allowsCustomValue is true; otherwise use providerOptions.",
+        "providerOptions": [
+          {
+            "key": "thinkingLevel",
+            "valueType": "string",
+            "allowedValues": ["off", "minimal", "low", "medium", "high", "xhigh", "max"],
+            "allowedValuesSource": "provider-contract"
+          }
+        ],
+        "optionsByModel": {
+          "x": [
+            {
+              "key": "thinkingLevel",
+              "valueType": "string",
+              "allowedValues": ["off", "minimal", "low", "medium", "high", "xhigh", "max"],
+              "allowedValuesSource": "provider-contract"
+            }
+          ]
+        },
+        "exampleTarget": {
+          "provider": "pi",
+          "instanceId": "pi",
+          "model": "x",
+          "options": { "thinkingLevel": "low" }
+        }
+      }
+    },
+    {
+      "provider": "opencode",
+      "models": [
+        {
+          "slug": "openai/gpt-5",
+          "name": "x",
+          "optionDescriptors": [
+            {
+              "id": "variant",
+              "label": "V",
+              "type": "select",
+              "options": [{ "id": "fast", "label": "f" }]
+            },
+            {
+              "id": "agent",
+              "label": "A",
+              "type": "select",
+              "options": [
+                { "id": "plan", "label": "p" },
+                { "id": "build", "label": "b" }
+              ]
+            }
+          ]
+        }
+      ],
+      "available": true,
+      "guidance": {
+        "primaryOptionKey": "variant",
+        "alternativeOptionKeys": ["agent"],
+        "optionSelectionRule": "Use optionsByModel[model] when present. Its keys and valueType are authoritative. Choose from allowedValues unless allowsCustomValue is true; otherwise use providerOptions.",
+        "providerOptions": [
+          {
+            "key": "variant",
+            "valueType": "string",
+            "allowedValues": [],
+            "allowedValuesSource": "model-discovery"
+          },
+          {
+            "key": "agent",
+            "valueType": "string",
+            "allowedValues": [],
+            "allowedValuesSource": "model-discovery",
+            "allowsCustomValue": true
+          }
+        ],
+        "optionsByModel": {
+          "openai/gpt-5": [
+            {
+              "key": "variant",
+              "valueType": "string",
+              "allowedValues": ["fast"],
+              "allowedValuesSource": "model-discovery"
+            },
+            {
+              "key": "agent",
+              "valueType": "string",
+              "allowedValues": ["plan", "build"],
+              "allowedValuesSource": "model-discovery",
+              "allowsCustomValue": false
+            }
+          ]
+        },
+        "exampleTarget": {
+          "provider": "opencode",
+          "instanceId": "opencode",
+          "model": "openai/gpt-5",
+          "options": { "variant": "fast" }
+        }
+      }
+    },
+    {
+      "provider": "devin",
+      "models": [
+        {
+          "slug": "adaptive",
+          "name": "x",
+          "supportedReasoningEfforts": [{ "value": "low" }],
+          "optionDescriptors": [
+            {
+              "id": "modelVariant",
+              "label": "M",
+              "type": "select",
+              "options": [{ "id": "v1", "label": "v" }]
+            }
+          ]
+        }
+      ],
+      "available": true,
+      "guidance": {
+        "primaryOptionKey": "modelVariant",
+        "alternativeOptionKeys": ["reasoningEffort"],
+        "optionSelectionRule": "Use optionsByModel[model] when present. Its keys and valueType are authoritative. Choose from allowedValues unless allowsCustomValue is true; otherwise use providerOptions.",
+        "providerOptions": [
+          {
+            "key": "reasoningEffort",
+            "valueType": "string",
+            "allowedValues": [],
+            "allowedValuesSource": "model-discovery"
+          },
+          {
+            "key": "modelVariant",
+            "valueType": "string",
+            "allowedValues": [],
+            "allowedValuesSource": "model-discovery",
+            "allowsCustomValue": true
+          }
+        ],
+        "optionsByModel": {
+          "adaptive": [
+            {
+              "key": "reasoningEffort",
+              "valueType": "string",
+              "allowedValues": [],
+              "allowedValuesSource": "model-discovery"
+            },
+            {
+              "key": "modelVariant",
+              "valueType": "string",
+              "allowedValues": ["v1"],
+              "allowedValuesSource": "model-discovery",
+              "allowsCustomValue": false
+            }
+          ]
+        },
+        "exampleTarget": {
+          "provider": "devin",
+          "instanceId": "devin",
+          "model": "adaptive",
+          "options": { "modelVariant": "v1" }
+        }
+      }
+    },
+    {
+      "provider": "droid",
+      "models": [],
+      "available": true,
+      "guidance": {
+        "primaryOptionKey": "reasoningEffort",
+        "alternativeOptionKeys": [],
+        "optionSelectionRule": "Use optionsByModel[model] when present. Its keys and valueType are authoritative. Choose from allowedValues unless allowsCustomValue is true; otherwise use providerOptions.",
+        "providerOptions": [
+          {
+            "key": "reasoningEffort",
+            "valueType": "string",
+            "allowedValues": ["off", "none", "minimal", "low", "medium", "high", "xhigh", "max"],
+            "allowedValuesSource": "provider-contract"
+          }
+        ],
+        "optionsByModel": {},
+        "exampleTarget": {
+          "provider": "droid",
+          "instanceId": "droid",
+          "model": "claude-opus-4-8",
+          "options": { "reasoningEffort": "medium" }
+        }
+      }
+    },
+    {
+      "provider": "codex",
+      "models": [],
+      "available": false,
+      "guidance": {
+        "primaryOptionKey": "reasoningEffort",
+        "alternativeOptionKeys": [],
+        "optionSelectionRule": "Use optionsByModel[model] when present. Its keys and valueType are authoritative. Choose from allowedValues unless allowsCustomValue is true; otherwise use providerOptions.",
+        "providerOptions": [
+          {
+            "key": "reasoningEffort",
+            "valueType": "string",
+            "allowedValues": ["low", "medium", "high", "xhigh"],
+            "allowedValuesSource": "provider-contract"
+          }
+        ],
+        "optionsByModel": {},
+        "exampleTarget": null
+      }
+    },
+    {
+      "provider": "omp",
+      "models": [],
+      "available": true,
+      "guidance": {
+        "primaryOptionKey": "thinkingLevel",
+        "alternativeOptionKeys": [],
+        "optionSelectionRule": "Use optionsByModel[model] when present. Its keys and valueType are authoritative. Choose from allowedValues unless allowsCustomValue is true; otherwise use providerOptions.",
+        "providerOptions": [
+          {
+            "key": "thinkingLevel",
+            "valueType": "string",
+            "allowedValues": ["off", "auto", "minimal", "low", "medium", "high", "xhigh", "max"],
+            "allowedValuesSource": "provider-contract"
+          }
+        ],
+        "optionsByModel": {},
+        "exampleTarget": null
+      }
+    }
+  ]
+}

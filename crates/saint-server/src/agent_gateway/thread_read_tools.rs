@@ -37,6 +37,7 @@ pub(super) async fn call(
 ) -> ToolResult {
     match name {
         "saint_context" => context(state, caller),
+        "saint_capabilities" => capabilities(state, caller).await,
         "saint_list_projects" => list_projects(state),
         "saint_list_threads" => list_threads(state, caller, args),
         "saint_read_thread" => read_thread(state, args),
@@ -156,6 +157,46 @@ fn snapshot(state: &AppState) -> Result<Value, ToolFailure> {
     crate::rpc::orchestration::build_snapshot(state, true)
         .map(super::scoped_snapshot)
         .map_err(|error| ToolFailure::Text(error.message))
+}
+
+/// TypeScript `saint_capabilities`: every provider's live catalog with target construction
+/// guidance, read in the caller's workspace.
+async fn capabilities(state: &Arc<AppState>, caller: &GatewayCaller) -> ToolResult {
+    let shell = super::require_thread_shell(state, &caller.thread_id)?;
+    let project_id = shell["projectId"].as_str().unwrap_or_default();
+    let project = super::visible_project(state, project_id)?
+        .ok_or_else(|| ToolFailure::from(format!("Project \"{project_id}\" was not found.")))?;
+    let cwd = project["workspaceRoot"].as_str();
+    let availabilities = super::target::load_provider_availabilities(state).await;
+    let catalogs =
+        futures_util::future::join_all(crate::provider_instances::PROVIDER_KINDS.iter().map(
+            |provider| {
+                super::target::load_provider_catalog(
+                    state,
+                    provider,
+                    availabilities.get(provider),
+                    None,
+                    cwd,
+                )
+            },
+        ))
+        .await;
+    let mut construction = serde_json::Map::new();
+    for catalog in &catalogs {
+        construction.insert(
+            catalog.provider.clone(),
+            super::target::target_option_guidance(catalog),
+        );
+    }
+    Ok(json!({
+        "targetConstruction": construction,
+        "providers": catalogs.iter().map(super::target::ProviderCatalog::to_json).collect::<Vec<_>>(),
+        "limits": {
+            "maxThreadsPerOperation": MAX_THREADS_PER_OPERATION,
+            "maxWaitMs": MAX_WAIT_MS,
+            "oneCreationPlanPerActiveTurn": true,
+        },
+    }))
 }
 
 fn list_projects(state: &Arc<AppState>) -> ToolResult {

@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use serde_json::{json, Value};
 
-use super::automation_tools::{assert_caller_may_drive_thread, db_read, require_thread_shell};
+use super::automation_tools::{assert_caller_may_drive_thread, require_thread_shell};
 use super::tool_input::read_string;
 use super::{load_tools, GatewayCaller, GatewayTool, ToolFailure, ToolGroup};
 use crate::AppState;
@@ -160,11 +160,9 @@ async fn set_thread_pull_request(
     let target = drivable_target(state, caller, &thread_id)?;
     let project_id = target["projectId"].as_str().unwrap_or_default().to_string();
     let scope = super::caller_scope();
-    let project = db_read(state, |db| db.get_project_json(&project_id))?
-        .filter(|p| scope.is_none() || p["ownerClientId"].as_str() == scope.as_deref())
-        .ok_or_else(|| {
-            ToolFailure::from(format!("Project for thread \"{thread_id}\" was not found."))
-        })?;
+    let project = super::visible_project(state, &project_id)?.ok_or_else(|| {
+        ToolFailure::from(format!("Project for thread \"{thread_id}\" was not found."))
+    })?;
     let cwd = thread_workspace_cwd(&target, &project).ok_or_else(|| {
         ToolFailure::from(format!(
             "Git workspace for thread \"{thread_id}\" is unavailable."

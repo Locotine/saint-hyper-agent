@@ -1236,18 +1236,19 @@ mod tests {
             turn_id: None,
         };
         let served = agent_gateway::definitions(&state, Some(&caller));
-        // TypeScript order: 5 thread reads, 4 diagnostics, 5 thread writes, 7 automations, then flows.
-        assert_eq!(served.len(), 35);
-        assert_eq!(served[34]["name"], "saint_show_visual");
-        assert_eq!(served[26]["name"], "saint_ask");
-        assert_eq!(served[33]["name"], "saint_update_todo");
+        // TypeScript order: 6 thread reads, 4 diagnostics, 5 thread writes, 7 automations, then flows.
+        assert_eq!(served.len(), 36);
+        assert_eq!(served[35]["name"], "saint_show_visual");
+        assert_eq!(served[27]["name"], "saint_ask");
+        assert_eq!(served[34]["name"], "saint_update_todo");
         assert_eq!(served[0]["name"], "saint_context");
-        assert_eq!(served[5]["name"], "saint_read_thread_activity");
-        assert_eq!(served[8]["name"], "saint_diagnose_thread");
-        assert_eq!(served[9]["name"], "saint_interrupt_thread");
-        assert_eq!(served[13]["name"], "saint_set_thread_goal");
-        assert_eq!(served[14]["name"], "saint_create_automation");
-        assert_eq!(served[21]["name"], "saint_flow_templates");
+        assert_eq!(served[1]["name"], "saint_capabilities");
+        assert_eq!(served[6]["name"], "saint_read_thread_activity");
+        assert_eq!(served[9]["name"], "saint_diagnose_thread");
+        assert_eq!(served[10]["name"], "saint_interrupt_thread");
+        assert_eq!(served[14]["name"], "saint_set_thread_goal");
+        assert_eq!(served[15]["name"], "saint_create_automation");
+        assert_eq!(served[22]["name"], "saint_flow_templates");
         let _ = std::fs::remove_dir_all(tmp);
     }
 

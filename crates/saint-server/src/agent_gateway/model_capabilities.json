@@ -1,0 +1,1439 @@
+{
+  "index": {
+    "codex": {
+      "gpt-6-astra": {
+        "reasoningEffortLevels": [
+          { "value": "low", "label": "Low" },
+          { "value": "medium", "label": "Medium", "isDefault": true },
+          { "value": "high", "label": "High" },
+          { "value": "xhigh", "label": "Extra High" },
+          { "value": "max", "label": "Max" },
+          { "value": "ultra", "label": "Ultra" }
+        ],
+        "supportsFastMode": true,
+        "supportsThinkingToggle": false,
+        "promptInjectedEffortLevels": [],
+        "contextWindowOptions": []
+      },
+      "gpt-6-sol": {
+        "reasoningEffortLevels": [
+          { "value": "low", "label": "Low" },
+          { "value": "medium", "label": "Medium", "isDefault": true },
+          { "value": "high", "label": "High" },
+          { "value": "xhigh", "label": "Extra High" },
+          { "value": "max", "label": "Max" },
+          { "value": "ultra", "label": "Ultra" }
+        ],
+        "supportsFastMode": true,
+        "supportsThinkingToggle": false,
+        "promptInjectedEffortLevels": [],
+        "contextWindowOptions": []
+      },
+      "gpt-6-luna": {
+        "reasoningEffortLevels": [
+          { "value": "low", "label": "Low" },
+          { "value": "medium", "label": "Medium", "isDefault": true },
+          { "value": "high", "label": "High" },
+          { "value": "xhigh", "label": "Extra High" },
+          { "value": "max", "label": "Max" }
+        ],
+        "supportsFastMode": true,
+        "supportsThinkingToggle": false,
+        "promptInjectedEffortLevels": [],
+        "contextWindowOptions": []
+      },
+      "gpt-5.5": {
+        "reasoningEffortLevels": [
+          { "value": "low", "label": "Low" },
+          { "value": "medium", "label": "Medium", "isDefault": true },
+          { "value": "high", "label": "High" },
+          { "value": "xhigh", "label": "Extra High" }
+        ],
+        "supportsFastMode": true,
+        "supportsThinkingToggle": false,
+        "promptInjectedEffortLevels": [],
+        "contextWindowOptions": []
+      },
+      "gpt-5.4": {
+        "reasoningEffortLevels": [
+          { "value": "low", "label": "Low" },
+          { "value": "medium", "label": "Medium" },
+          { "value": "high", "label": "High", "isDefault": true },
+          { "value": "xhigh", "label": "Extra High" }
+        ],
+        "supportsFastMode": true,
+        "supportsThinkingToggle": false,
+        "promptInjectedEffortLevels": [],
+        "contextWindowOptions": []
+      },
+      "gpt-5.4-mini": {
+        "reasoningEffortLevels": [
+          { "value": "low", "label": "Low" },
+          { "value": "medium", "label": "Medium" },
+          { "value": "high", "label": "High", "isDefault": true },
+          { "value": "xhigh", "label": "Extra High" }
+        ],
+        "supportsFastMode": true,
+        "supportsThinkingToggle": false,
+        "promptInjectedEffortLevels": [],
+        "contextWindowOptions": []
+      },
+      "gpt-5.3-codex": {
+        "reasoningEffortLevels": [
+          { "value": "low", "label": "Low" },
+          { "value": "medium", "label": "Medium" },
+          { "value": "high", "label": "High", "isDefault": true },
+          { "value": "xhigh", "label": "Extra High" }
+        ],
+        "supportsFastMode": true,
+        "supportsThinkingToggle": false,
+        "promptInjectedEffortLevels": [],
+        "contextWindowOptions": []
+      },
+      "gpt-5.3-codex-spark": {
+        "reasoningEffortLevels": [
+          { "value": "low", "label": "Low" },
+          { "value": "medium", "label": "Medium" },
+          { "value": "high", "label": "High", "isDefault": true },
+          { "value": "xhigh", "label": "Extra High" }
+        ],
+        "supportsFastMode": true,
+        "supportsThinkingToggle": false,
+        "promptInjectedEffortLevels": [],
+        "contextWindowOptions": []
+      },
+      "gpt-5.2-codex": {
+        "reasoningEffortLevels": [
+          { "value": "low", "label": "Low" },
+          { "value": "medium", "label": "Medium" },
+          { "value": "high", "label": "High", "isDefault": true },
+          { "value": "xhigh", "label": "Extra High" }
+        ],
+        "supportsFastMode": true,
+        "supportsThinkingToggle": false,
+        "promptInjectedEffortLevels": [],
+        "contextWindowOptions": []
+      },
+      "gpt-5.2": {
+        "reasoningEffortLevels": [
+          { "value": "low", "label": "Low" },
+          { "value": "medium", "label": "Medium" },
+          { "value": "high", "label": "High", "isDefault": true },
+          { "value": "xhigh", "label": "Extra High" }
+        ],
+        "supportsFastMode": true,
+        "supportsThinkingToggle": false,
+        "promptInjectedEffortLevels": [],
+        "contextWindowOptions": []
+      }
+    },
+    "claudeAgent": {
+      "claude-fable-5-1": {
+        "reasoningEffortLevels": [
+          { "value": "low", "label": "Low", "controlSource": "api-effort" },
+          { "value": "medium", "label": "Medium", "controlSource": "api-effort" },
+          { "value": "high", "label": "High", "controlSource": "api-effort", "isDefault": true },
+          { "value": "xhigh", "label": "Extra High", "controlSource": "api-effort" },
+          { "value": "max", "label": "Max", "controlSource": "api-effort" },
+          {
+            "value": "ultracode",
+            "label": "Ultracode",
+            "description": "xhigh + workflows",
+            "apiEffortValue": "xhigh",
+            "controlSource": "provider-setting"
+          }
+        ],
+        "supportsFastMode": false,
+        "supportsThinkingToggle": false,
+        "promptInjectedEffortLevels": [],
+        "contextWindowOptions": [],
+        "autoCompactWindowOptions": [
+          { "value": "auto", "label": "Auto (Claude Code)", "isDefault": true },
+          { "value": "200k", "label": "200k" },
+          { "value": "1m", "label": "1M" }
+        ],
+        "contextWindowTokens": 1000000
+      },
+      "claude-fable-5": {
+        "reasoningEffortLevels": [
+          { "value": "low", "label": "Low", "controlSource": "api-effort" },
+          { "value": "medium", "label": "Medium", "controlSource": "api-effort" },
+          { "value": "high", "label": "High", "controlSource": "api-effort", "isDefault": true },
+          { "value": "xhigh", "label": "Extra High", "controlSource": "api-effort" },
+          { "value": "max", "label": "Max", "controlSource": "api-effort" },
+          {
+            "value": "ultracode",
+            "label": "Ultracode",
+            "description": "xhigh + workflows",
+            "apiEffortValue": "xhigh",
+            "controlSource": "provider-setting"
+          }
+        ],
+        "supportsFastMode": false,
+        "supportsThinkingToggle": false,
+        "promptInjectedEffortLevels": [],
+        "contextWindowOptions": [],
+        "autoCompactWindowOptions": [
+          { "value": "auto", "label": "Auto (Claude Code)", "isDefault": true },
+          { "value": "200k", "label": "200k" },
+          { "value": "1m", "label": "1M" }
+        ],
+        "contextWindowTokens": 1000000
+      },
+      "claude-opus-5-5": {
+        "reasoningEffortLevels": [
+          { "value": "low", "label": "Low", "controlSource": "api-effort" },
+          { "value": "medium", "label": "Medium", "controlSource": "api-effort" },
+          { "value": "high", "label": "High", "controlSource": "api-effort", "isDefault": true },
+          { "value": "xhigh", "label": "Extra High", "controlSource": "api-effort" },
+          { "value": "max", "label": "Max", "controlSource": "api-effort" },
+          {
+            "value": "ultracode",
+            "label": "Ultracode",
+            "description": "xhigh + workflows",
+            "apiEffortValue": "xhigh",
+            "controlSource": "provider-setting"
+          }
+        ],
+        "supportsFastMode": false,
+        "supportsThinkingToggle": false,
+        "promptInjectedEffortLevels": [],
+        "contextWindowOptions": [],
+        "autoCompactWindowOptions": [
+          { "value": "auto", "label": "Auto (Claude Code)", "isDefault": true },
+          { "value": "200k", "label": "200k" },
+          { "value": "1m", "label": "1M" }
+        ],
+        "contextWindowTokens": 1000000
+      },
+      "claude-opus-5": {
+        "reasoningEffortLevels": [
+          { "value": "low", "label": "Low", "controlSource": "api-effort" },
+          { "value": "medium", "label": "Medium", "controlSource": "api-effort" },
+          { "value": "high", "label": "High", "controlSource": "api-effort", "isDefault": true },
+          { "value": "xhigh", "label": "Extra High", "controlSource": "api-effort" },
+          { "value": "max", "label": "Max", "controlSource": "api-effort" },
+          {
+            "value": "ultracode",
+            "label": "Ultracode",
+            "description": "xhigh + workflows",
+            "apiEffortValue": "xhigh",
+            "controlSource": "provider-setting"
+          }
+        ],
+        "supportsFastMode": false,
+        "supportsThinkingToggle": false,
+        "promptInjectedEffortLevels": [],
+        "contextWindowOptions": [],
+        "autoCompactWindowOptions": [
+          { "value": "auto", "label": "Auto (Claude Code)", "isDefault": true },
+          { "value": "200k", "label": "200k" },
+          { "value": "1m", "label": "1M" }
+        ],
+        "contextWindowTokens": 1000000
+      },
+      "claude-opus-4-8": {
+        "reasoningEffortLevels": [
+          { "value": "low", "label": "Low", "controlSource": "api-effort" },
+          { "value": "medium", "label": "Medium", "controlSource": "api-effort" },
+          { "value": "high", "label": "High", "controlSource": "api-effort", "isDefault": true },
+          { "value": "xhigh", "label": "Extra High", "controlSource": "api-effort" },
+          { "value": "max", "label": "Max", "controlSource": "api-effort" },
+          { "value": "ultrathink", "label": "Ultrathink", "controlSource": "prompt-prefix" },
+          {
+            "value": "ultracode",
+            "label": "Ultracode",
+            "description": "xhigh + workflows",
+            "apiEffortValue": "xhigh",
+            "controlSource": "provider-setting"
+          }
+        ],
+        "supportsFastMode": false,
+        "supportsThinkingToggle": false,
+        "promptInjectedEffortLevels": ["ultrathink"],
+        "contextWindowOptions": [],
+        "autoCompactWindowOptions": [
+          { "value": "auto", "label": "Auto (Claude Code)", "isDefault": true },
+          { "value": "200k", "label": "200k" },
+          { "value": "1m", "label": "1M" }
+        ],
+        "contextWindowTokens": 1000000
+      },
+      "claude-opus-4-7": {
+        "reasoningEffortLevels": [
+          { "value": "low", "label": "Low", "controlSource": "api-effort" },
+          { "value": "medium", "label": "Medium", "controlSource": "api-effort" },
+          { "value": "high", "label": "High", "controlSource": "api-effort", "isDefault": true },
+          { "value": "xhigh", "label": "Extra High", "controlSource": "api-effort" },
+          { "value": "max", "label": "Max", "controlSource": "api-effort" },
+          { "value": "ultrathink", "label": "Ultrathink", "controlSource": "prompt-prefix" },
+          {
+            "value": "ultracode",
+            "label": "Ultracode",
+            "description": "xhigh + workflows",
+            "apiEffortValue": "xhigh",
+            "controlSource": "provider-setting"
+          }
+        ],
+        "supportsFastMode": false,
+        "supportsThinkingToggle": false,
+        "promptInjectedEffortLevels": ["ultrathink"],
+        "contextWindowOptions": [],
+        "autoCompactWindowOptions": [
+          { "value": "auto", "label": "Auto (Claude Code)", "isDefault": true },
+          { "value": "200k", "label": "200k" },
+          { "value": "1m", "label": "1M" }
+        ],
+        "contextWindowTokens": 1000000
+      },
+      "claude-opus-4-6": {
+        "reasoningEffortLevels": [
+          { "value": "low", "label": "Low", "controlSource": "api-effort" },
+          { "value": "medium", "label": "Medium", "controlSource": "api-effort" },
+          { "value": "high", "label": "High", "controlSource": "api-effort", "isDefault": true },
+          { "value": "max", "label": "Max", "controlSource": "api-effort" },
+          { "value": "ultrathink", "label": "Ultrathink", "controlSource": "prompt-prefix" }
+        ],
+        "supportsFastMode": false,
+        "supportsThinkingToggle": false,
+        "promptInjectedEffortLevels": ["ultrathink"],
+        "contextWindowOptions": [],
+        "autoCompactWindowOptions": [
+          { "value": "auto", "label": "Auto (Claude Code)", "isDefault": true },
+          { "value": "200k", "label": "200k" },
+          { "value": "1m", "label": "1M" }
+        ],
+        "contextWindowTokens": 1000000
+      },
+      "claude-opus-4-5": {
+        "reasoningEffortLevels": [
+          { "value": "low", "label": "Low" },
+          { "value": "medium", "label": "Medium" },
+          { "value": "high", "label": "High", "isDefault": true }
+        ],
+        "supportsFastMode": false,
+        "supportsThinkingToggle": false,
+        "promptInjectedEffortLevels": [],
+        "contextWindowOptions": [],
+        "contextWindowTokens": 200000
+      },
+      "claude-sonnet-5": {
+        "reasoningEffortLevels": [
+          { "value": "low", "label": "Low", "controlSource": "api-effort" },
+          { "value": "medium", "label": "Medium", "controlSource": "api-effort" },
+          { "value": "high", "label": "High", "controlSource": "api-effort", "isDefault": true },
+          { "value": "xhigh", "label": "Extra High", "controlSource": "api-effort" },
+          { "value": "max", "label": "Max", "controlSource": "api-effort" },
+          {
+            "value": "ultracode",
+            "label": "Ultracode",
+            "description": "xhigh + workflows",
+            "apiEffortValue": "xhigh",
+            "controlSource": "provider-setting"
+          }
+        ],
+        "supportsFastMode": false,
+        "supportsThinkingToggle": false,
+        "promptInjectedEffortLevels": [],
+        "contextWindowOptions": [],
+        "autoCompactWindowOptions": [
+          { "value": "auto", "label": "Auto (Claude Code)", "isDefault": true },
+          { "value": "200k", "label": "200k" },
+          { "value": "1m", "label": "1M" }
+        ],
+        "contextWindowTokens": 1000000
+      },
+      "claude-sonnet-4-6": {
+        "reasoningEffortLevels": [
+          { "value": "low", "label": "Low", "controlSource": "api-effort" },
+          { "value": "medium", "label": "Medium", "controlSource": "api-effort" },
+          { "value": "high", "label": "High", "controlSource": "api-effort", "isDefault": true },
+          { "value": "max", "label": "Max", "controlSource": "api-effort" },
+          { "value": "ultrathink", "label": "Ultrathink", "controlSource": "prompt-prefix" }
+        ],
+        "supportsFastMode": false,
+        "supportsThinkingToggle": false,
+        "promptInjectedEffortLevels": ["ultrathink"],
+        "contextWindowOptions": [],
+        "autoCompactWindowOptions": [
+          { "value": "auto", "label": "Auto (Claude Code)", "isDefault": true },
+          { "value": "200k", "label": "200k" },
+          { "value": "1m", "label": "1M" }
+        ],
+        "contextWindowTokens": 1000000
+      },
+      "claude-haiku-4-5": {
+        "reasoningEffortLevels": [],
+        "supportsFastMode": false,
+        "supportsThinkingToggle": true,
+        "promptInjectedEffortLevels": [],
+        "contextWindowOptions": [],
+        "contextWindowTokens": 200000
+      }
+    },
+    "antigravity": {},
+    "grok": {
+      "grok-4.6": {
+        "reasoningEffortLevels": [
+          { "value": "low", "label": "Low", "description": "Quick, fast implementations" },
+          {
+            "value": "medium",
+            "label": "Medium",
+            "description": "Balanced effort with standard implementation and testing"
+          },
+          {
+            "value": "high",
+            "label": "High",
+            "description": "Higher implementation quality with extensive reasoning",
+            "isDefault": true
+          },
+          {
+            "value": "xhigh",
+            "label": "Extra High",
+            "description": "Highest effort and reasoning level"
+          }
+        ],
+        "supportsFastMode": false,
+        "supportsThinkingToggle": false,
+        "promptInjectedEffortLevels": [],
+        "contextWindowOptions": []
+      },
+      "grok-build-0.1": {
+        "reasoningEffortLevels": [
+          { "value": "none", "label": "None" },
+          { "value": "low", "label": "Low", "isDefault": true },
+          { "value": "medium", "label": "Medium" },
+          { "value": "high", "label": "High" }
+        ],
+        "supportsFastMode": false,
+        "supportsThinkingToggle": false,
+        "promptInjectedEffortLevels": [],
+        "contextWindowOptions": []
+      },
+      "grok-build": {
+        "reasoningEffortLevels": [
+          { "value": "none", "label": "None" },
+          { "value": "low", "label": "Low", "isDefault": true },
+          { "value": "medium", "label": "Medium" },
+          { "value": "high", "label": "High" }
+        ],
+        "supportsFastMode": false,
+        "supportsThinkingToggle": false,
+        "promptInjectedEffortLevels": [],
+        "contextWindowOptions": []
+      },
+      "grok-4.5": {
+        "reasoningEffortLevels": [
+          { "value": "low", "label": "Low", "description": "Quick, fast implementations" },
+          {
+            "value": "medium",
+            "label": "Medium",
+            "description": "Balanced effort with standard implementation and testing"
+          },
+          {
+            "value": "high",
+            "label": "High",
+            "description": "Higher implementation quality with extensive reasoning",
+            "isDefault": true
+          }
+        ],
+        "supportsFastMode": false,
+        "supportsThinkingToggle": false,
+        "promptInjectedEffortLevels": [],
+        "contextWindowOptions": []
+      }
+    },
+    "droid": {
+      "auto": {
+        "reasoningEffortLevels": [],
+        "supportsFastMode": false,
+        "supportsThinkingToggle": false,
+        "promptInjectedEffortLevels": [],
+        "contextWindowOptions": []
+      },
+      "claude-fable-5": {
+        "reasoningEffortLevels": [
+          { "value": "off", "label": "Off" },
+          { "value": "low", "label": "Low" },
+          { "value": "medium", "label": "Medium" },
+          { "value": "high", "label": "High", "isDefault": true },
+          { "value": "xhigh", "label": "Extra High" },
+          { "value": "max", "label": "Max" }
+        ],
+        "supportsFastMode": false,
+        "supportsThinkingToggle": false,
+        "promptInjectedEffortLevels": [],
+        "contextWindowOptions": []
+      },
+      "claude-opus-4-8": {
+        "reasoningEffortLevels": [
+          { "value": "off", "label": "Off" },
+          { "value": "low", "label": "Low" },
+          { "value": "medium", "label": "Medium" },
+          { "value": "high", "label": "High", "isDefault": true },
+          { "value": "xhigh", "label": "Extra High" },
+          { "value": "max", "label": "Max" }
+        ],
+        "supportsFastMode": false,
+        "supportsThinkingToggle": false,
+        "promptInjectedEffortLevels": [],
+        "contextWindowOptions": []
+      },
+      "claude-opus-4-8-fast": {
+        "reasoningEffortLevels": [
+          { "value": "off", "label": "Off" },
+          { "value": "low", "label": "Low" },
+          { "value": "medium", "label": "Medium" },
+          { "value": "high", "label": "High", "isDefault": true },
+          { "value": "xhigh", "label": "Extra High" },
+          { "value": "max", "label": "Max" }
+        ],
+        "supportsFastMode": false,
+        "supportsThinkingToggle": false,
+        "promptInjectedEffortLevels": [],
+        "contextWindowOptions": []
+      },
+      "claude-opus-4-7": {
+        "reasoningEffortLevels": [
+          { "value": "off", "label": "Off" },
+          { "value": "low", "label": "Low" },
+          { "value": "medium", "label": "Medium" },
+          { "value": "high", "label": "High", "isDefault": true },
+          { "value": "max", "label": "Max" }
+        ],
+        "supportsFastMode": false,
+        "supportsThinkingToggle": false,
+        "promptInjectedEffortLevels": [],
+        "contextWindowOptions": []
+      },
+      "claude-opus-4-7-fast": {
+        "reasoningEffortLevels": [
+          { "value": "off", "label": "Off" },
+          { "value": "low", "label": "Low" },
+          { "value": "medium", "label": "Medium" },
+          { "value": "high", "label": "High", "isDefault": true },
+          { "value": "max", "label": "Max" }
+        ],
+        "supportsFastMode": false,
+        "supportsThinkingToggle": false,
+        "promptInjectedEffortLevels": [],
+        "contextWindowOptions": []
+      },
+      "claude-opus-4-6": {
+        "reasoningEffortLevels": [
+          { "value": "off", "label": "Off" },
+          { "value": "low", "label": "Low" },
+          { "value": "medium", "label": "Medium" },
+          { "value": "high", "label": "High", "isDefault": true },
+          { "value": "max", "label": "Max" }
+        ],
+        "supportsFastMode": false,
+        "supportsThinkingToggle": false,
+        "promptInjectedEffortLevels": [],
+        "contextWindowOptions": []
+      },
+      "claude-sonnet-5": {
+        "reasoningEffortLevels": [
+          { "value": "off", "label": "Off" },
+          { "value": "low", "label": "Low" },
+          { "value": "medium", "label": "Medium" },
+          { "value": "high", "label": "High", "isDefault": true },
+          { "value": "xhigh", "label": "Extra High" },
+          { "value": "max", "label": "Max" }
+        ],
+        "supportsFastMode": false,
+        "supportsThinkingToggle": false,
+        "promptInjectedEffortLevels": [],
+        "contextWindowOptions": []
+      },
+      "claude-sonnet-4-6": {
+        "reasoningEffortLevels": [
+          { "value": "off", "label": "Off" },
+          { "value": "low", "label": "Low" },
+          { "value": "medium", "label": "Medium" },
+          { "value": "high", "label": "High", "isDefault": true },
+          { "value": "max", "label": "Max" }
+        ],
+        "supportsFastMode": false,
+        "supportsThinkingToggle": false,
+        "promptInjectedEffortLevels": [],
+        "contextWindowOptions": []
+      },
+      "claude-opus-4-5-20251101": {
+        "reasoningEffortLevels": [
+          { "value": "off", "label": "Off", "isDefault": true },
+          { "value": "low", "label": "Low" },
+          { "value": "medium", "label": "Medium" },
+          { "value": "high", "label": "High" }
+        ],
+        "supportsFastMode": false,
+        "supportsThinkingToggle": false,
+        "promptInjectedEffortLevels": [],
+        "contextWindowOptions": []
+      },
+      "claude-sonnet-4-5-20250929": {
+        "reasoningEffortLevels": [
+          { "value": "off", "label": "Off", "isDefault": true },
+          { "value": "low", "label": "Low" },
+          { "value": "medium", "label": "Medium" },
+          { "value": "high", "label": "High" }
+        ],
+        "supportsFastMode": false,
+        "supportsThinkingToggle": false,
+        "promptInjectedEffortLevels": [],
+        "contextWindowOptions": []
+      },
+      "claude-haiku-4-5-20251001": {
+        "reasoningEffortLevels": [
+          { "value": "off", "label": "Off", "isDefault": true },
+          { "value": "low", "label": "Low" },
+          { "value": "medium", "label": "Medium" },
+          { "value": "high", "label": "High" }
+        ],
+        "supportsFastMode": false,
+        "supportsThinkingToggle": false,
+        "promptInjectedEffortLevels": [],
+        "contextWindowOptions": []
+      },
+      "gpt-5.6-sol": {
+        "reasoningEffortLevels": [
+          { "value": "none", "label": "None" },
+          { "value": "low", "label": "Low" },
+          { "value": "medium", "label": "Medium", "isDefault": true },
+          { "value": "high", "label": "High" },
+          { "value": "xhigh", "label": "Extra High" },
+          { "value": "max", "label": "Maximum" }
+        ],
+        "supportsFastMode": false,
+        "supportsThinkingToggle": false,
+        "promptInjectedEffortLevels": [],
+        "contextWindowOptions": []
+      },
+      "gpt-5.6-terra": {
+        "reasoningEffortLevels": [
+          { "value": "none", "label": "None" },
+          { "value": "low", "label": "Low" },
+          { "value": "medium", "label": "Medium", "isDefault": true },
+          { "value": "high", "label": "High" },
+          { "value": "xhigh", "label": "Extra High" },
+          { "value": "max", "label": "Maximum" }
+        ],
+        "supportsFastMode": false,
+        "supportsThinkingToggle": false,
+        "promptInjectedEffortLevels": [],
+        "contextWindowOptions": []
+      },
+      "gpt-5.6-luna": {
+        "reasoningEffortLevels": [
+          { "value": "none", "label": "None" },
+          { "value": "low", "label": "Low" },
+          { "value": "medium", "label": "Medium", "isDefault": true },
+          { "value": "high", "label": "High" },
+          { "value": "xhigh", "label": "Extra High" },
+          { "value": "max", "label": "Maximum" }
+        ],
+        "supportsFastMode": false,
+        "supportsThinkingToggle": false,
+        "promptInjectedEffortLevels": [],
+        "contextWindowOptions": []
+      },
+      "gpt-5.5": {
+        "reasoningEffortLevels": [
+          { "value": "low", "label": "Low" },
+          { "value": "medium", "label": "Medium", "isDefault": true },
+          { "value": "high", "label": "High" },
+          { "value": "xhigh", "label": "Extra High" }
+        ],
+        "supportsFastMode": false,
+        "supportsThinkingToggle": false,
+        "promptInjectedEffortLevels": [],
+        "contextWindowOptions": []
+      },
+      "gpt-5.5-fast": {
+        "reasoningEffortLevels": [
+          { "value": "low", "label": "Low" },
+          { "value": "medium", "label": "Medium", "isDefault": true },
+          { "value": "high", "label": "High" },
+          { "value": "xhigh", "label": "Extra High" }
+        ],
+        "supportsFastMode": false,
+        "supportsThinkingToggle": false,
+        "promptInjectedEffortLevels": [],
+        "contextWindowOptions": []
+      },
+      "gpt-5.5-pro": {
+        "reasoningEffortLevels": [
+          { "value": "medium", "label": "Medium", "isDefault": true },
+          { "value": "high", "label": "High" },
+          { "value": "xhigh", "label": "Extra High" }
+        ],
+        "supportsFastMode": false,
+        "supportsThinkingToggle": false,
+        "promptInjectedEffortLevels": [],
+        "contextWindowOptions": []
+      },
+      "gpt-5.4": {
+        "reasoningEffortLevels": [
+          { "value": "low", "label": "Low" },
+          { "value": "medium", "label": "Medium", "isDefault": true },
+          { "value": "high", "label": "High" },
+          { "value": "xhigh", "label": "Extra High" }
+        ],
+        "supportsFastMode": false,
+        "supportsThinkingToggle": false,
+        "promptInjectedEffortLevels": [],
+        "contextWindowOptions": []
+      },
+      "gpt-5.4-fast": {
+        "reasoningEffortLevels": [
+          { "value": "low", "label": "Low" },
+          { "value": "medium", "label": "Medium", "isDefault": true },
+          { "value": "high", "label": "High" },
+          { "value": "xhigh", "label": "Extra High" }
+        ],
+        "supportsFastMode": false,
+        "supportsThinkingToggle": false,
+        "promptInjectedEffortLevels": [],
+        "contextWindowOptions": []
+      },
+      "gpt-5.4-mini": {
+        "reasoningEffortLevels": [
+          { "value": "none", "label": "None" },
+          { "value": "low", "label": "Low" },
+          { "value": "medium", "label": "Medium" },
+          { "value": "high", "label": "High", "isDefault": true },
+          { "value": "xhigh", "label": "Extra High" }
+        ],
+        "supportsFastMode": false,
+        "supportsThinkingToggle": false,
+        "promptInjectedEffortLevels": [],
+        "contextWindowOptions": []
+      },
+      "gpt-5.3-codex": {
+        "reasoningEffortLevels": [
+          { "value": "low", "label": "Low" },
+          { "value": "medium", "label": "Medium", "isDefault": true },
+          { "value": "high", "label": "High" },
+          { "value": "xhigh", "label": "Extra High" }
+        ],
+        "supportsFastMode": false,
+        "supportsThinkingToggle": false,
+        "promptInjectedEffortLevels": [],
+        "contextWindowOptions": []
+      },
+      "gpt-5.3-codex-fast": {
+        "reasoningEffortLevels": [
+          { "value": "low", "label": "Low" },
+          { "value": "medium", "label": "Medium", "isDefault": true },
+          { "value": "high", "label": "High" },
+          { "value": "xhigh", "label": "Extra High" }
+        ],
+        "supportsFastMode": false,
+        "supportsThinkingToggle": false,
+        "promptInjectedEffortLevels": [],
+        "contextWindowOptions": []
+      },
+      "gpt-5.2": {
+        "reasoningEffortLevels": [
+          { "value": "off", "label": "Off" },
+          { "value": "low", "label": "Low", "isDefault": true },
+          { "value": "medium", "label": "Medium" },
+          { "value": "high", "label": "High" },
+          { "value": "xhigh", "label": "Extra High" }
+        ],
+        "supportsFastMode": false,
+        "supportsThinkingToggle": false,
+        "promptInjectedEffortLevels": [],
+        "contextWindowOptions": []
+      },
+      "gemini-3.1-pro-preview": {
+        "reasoningEffortLevels": [
+          { "value": "low", "label": "Low" },
+          { "value": "medium", "label": "Medium" },
+          { "value": "high", "label": "High", "isDefault": true }
+        ],
+        "supportsFastMode": false,
+        "supportsThinkingToggle": false,
+        "promptInjectedEffortLevels": [],
+        "contextWindowOptions": []
+      },
+      "gemini-3.5-flash": {
+        "reasoningEffortLevels": [
+          { "value": "minimal", "label": "Minimal" },
+          { "value": "low", "label": "Low" },
+          { "value": "medium", "label": "Medium" },
+          { "value": "high", "label": "High", "isDefault": true }
+        ],
+        "supportsFastMode": false,
+        "supportsThinkingToggle": false,
+        "promptInjectedEffortLevels": [],
+        "contextWindowOptions": []
+      },
+      "gemini-3-flash-preview": {
+        "reasoningEffortLevels": [
+          { "value": "minimal", "label": "Minimal" },
+          { "value": "low", "label": "Low" },
+          { "value": "medium", "label": "Medium" },
+          { "value": "high", "label": "High", "isDefault": true }
+        ],
+        "supportsFastMode": false,
+        "supportsThinkingToggle": false,
+        "promptInjectedEffortLevels": [],
+        "contextWindowOptions": []
+      },
+      "glm-5.2": {
+        "reasoningEffortLevels": [
+          { "value": "off", "label": "Off" },
+          { "value": "high", "label": "High", "isDefault": true }
+        ],
+        "supportsFastMode": false,
+        "supportsThinkingToggle": false,
+        "promptInjectedEffortLevels": [],
+        "contextWindowOptions": []
+      },
+      "glm-5.2-fast": {
+        "reasoningEffortLevels": [
+          { "value": "off", "label": "Off" },
+          { "value": "high", "label": "High", "isDefault": true }
+        ],
+        "supportsFastMode": false,
+        "supportsThinkingToggle": false,
+        "promptInjectedEffortLevels": [],
+        "contextWindowOptions": []
+      },
+      "glm-5.1": {
+        "reasoningEffortLevels": [
+          { "value": "off", "label": "Off" },
+          { "value": "high", "label": "High", "isDefault": true }
+        ],
+        "supportsFastMode": false,
+        "supportsThinkingToggle": false,
+        "promptInjectedEffortLevels": [],
+        "contextWindowOptions": []
+      },
+      "nemotron-3-ultra": {
+        "reasoningEffortLevels": [
+          { "value": "off", "label": "Off" },
+          { "value": "high", "label": "High", "isDefault": true }
+        ],
+        "supportsFastMode": false,
+        "supportsThinkingToggle": false,
+        "promptInjectedEffortLevels": [],
+        "contextWindowOptions": []
+      },
+      "kimi-k2.7-code": {
+        "reasoningEffortLevels": [
+          { "value": "off", "label": "Off" },
+          { "value": "high", "label": "High", "isDefault": true }
+        ],
+        "supportsFastMode": false,
+        "supportsThinkingToggle": false,
+        "promptInjectedEffortLevels": [],
+        "contextWindowOptions": []
+      },
+      "kimi-k2.6": {
+        "reasoningEffortLevels": [
+          { "value": "off", "label": "Off" },
+          { "value": "high", "label": "High", "isDefault": true }
+        ],
+        "supportsFastMode": false,
+        "supportsThinkingToggle": false,
+        "promptInjectedEffortLevels": [],
+        "contextWindowOptions": []
+      },
+      "deepseek-v4-pro": {
+        "reasoningEffortLevels": [
+          { "value": "off", "label": "Off" },
+          { "value": "low", "label": "Low" },
+          { "value": "high", "label": "High", "isDefault": true },
+          { "value": "max", "label": "Max" }
+        ],
+        "supportsFastMode": false,
+        "supportsThinkingToggle": false,
+        "promptInjectedEffortLevels": [],
+        "contextWindowOptions": []
+      },
+      "deepseek-v4-flash-0731": {
+        "reasoningEffortLevels": [
+          { "value": "off", "label": "Off" },
+          { "value": "low", "label": "Low" },
+          { "value": "high", "label": "High", "isDefault": true },
+          { "value": "max", "label": "Max" }
+        ],
+        "supportsFastMode": false,
+        "supportsThinkingToggle": false,
+        "promptInjectedEffortLevels": [],
+        "contextWindowOptions": []
+      },
+      "minimax-m3": {
+        "reasoningEffortLevels": [{ "value": "high", "label": "High", "isDefault": true }],
+        "supportsFastMode": false,
+        "supportsThinkingToggle": false,
+        "promptInjectedEffortLevels": [],
+        "contextWindowOptions": []
+      },
+      "minimax-m2.7": {
+        "reasoningEffortLevels": [{ "value": "high", "label": "High", "isDefault": true }],
+        "supportsFastMode": false,
+        "supportsThinkingToggle": false,
+        "promptInjectedEffortLevels": [],
+        "contextWindowOptions": []
+      }
+    },
+    "opencode": {
+      "openai/gpt-5": {
+        "reasoningEffortLevels": [],
+        "supportsFastMode": false,
+        "supportsThinkingToggle": false,
+        "promptInjectedEffortLevels": [],
+        "contextWindowOptions": []
+      }
+    },
+    "pi": {},
+    "cursor": {
+      "auto": {
+        "reasoningEffortLevels": [],
+        "supportsFastMode": false,
+        "supportsThinkingToggle": false,
+        "promptInjectedEffortLevels": [],
+        "contextWindowOptions": []
+      },
+      "composer-2.5": {
+        "reasoningEffortLevels": [],
+        "supportsFastMode": true,
+        "supportsThinkingToggle": false,
+        "promptInjectedEffortLevels": [],
+        "contextWindowOptions": []
+      },
+      "claude-opus-5": {
+        "reasoningEffortLevels": [
+          { "value": "low", "label": "Low" },
+          { "value": "medium", "label": "Medium" },
+          { "value": "high", "label": "High", "isDefault": true },
+          { "value": "xhigh", "label": "Extra High" },
+          { "value": "max", "label": "Max" }
+        ],
+        "supportsFastMode": true,
+        "supportsThinkingToggle": true,
+        "promptInjectedEffortLevels": [],
+        "contextWindowOptions": []
+      },
+      "claude-opus-4-8": {
+        "reasoningEffortLevels": [
+          { "value": "low", "label": "Low" },
+          { "value": "medium", "label": "Medium" },
+          { "value": "high", "label": "High", "isDefault": true },
+          { "value": "xhigh", "label": "Extra High" },
+          { "value": "max", "label": "Max" }
+        ],
+        "supportsFastMode": true,
+        "supportsThinkingToggle": true,
+        "promptInjectedEffortLevels": [],
+        "contextWindowOptions": []
+      },
+      "claude-opus-4-7": {
+        "reasoningEffortLevels": [
+          { "value": "low", "label": "Low" },
+          { "value": "medium", "label": "Medium" },
+          { "value": "high", "label": "High", "isDefault": true },
+          { "value": "xhigh", "label": "Extra High" },
+          { "value": "max", "label": "Max" }
+        ],
+        "supportsFastMode": true,
+        "supportsThinkingToggle": true,
+        "promptInjectedEffortLevels": [],
+        "contextWindowOptions": []
+      },
+      "claude-opus-4-6": {
+        "reasoningEffortLevels": [
+          { "value": "high", "label": "High", "isDefault": true },
+          { "value": "max", "label": "Max" }
+        ],
+        "supportsFastMode": false,
+        "supportsThinkingToggle": true,
+        "promptInjectedEffortLevels": [],
+        "contextWindowOptions": []
+      },
+      "claude-opus-4-5": {
+        "reasoningEffortLevels": [{ "value": "high", "label": "High", "isDefault": true }],
+        "supportsFastMode": false,
+        "supportsThinkingToggle": true,
+        "promptInjectedEffortLevels": [],
+        "contextWindowOptions": []
+      },
+      "claude-fable-5": {
+        "reasoningEffortLevels": [
+          { "value": "low", "label": "Low" },
+          { "value": "medium", "label": "Medium" },
+          { "value": "high", "label": "High", "isDefault": true },
+          { "value": "xhigh", "label": "Extra High" },
+          { "value": "max", "label": "Max" }
+        ],
+        "supportsFastMode": false,
+        "supportsThinkingToggle": true,
+        "promptInjectedEffortLevels": [],
+        "contextWindowOptions": []
+      },
+      "claude-sonnet-5": {
+        "reasoningEffortLevels": [
+          { "value": "low", "label": "Low" },
+          { "value": "medium", "label": "Medium" },
+          { "value": "high", "label": "High", "isDefault": true },
+          { "value": "xhigh", "label": "Extra High" },
+          { "value": "max", "label": "Max" }
+        ],
+        "supportsFastMode": false,
+        "supportsThinkingToggle": true,
+        "promptInjectedEffortLevels": [],
+        "contextWindowOptions": []
+      },
+      "claude-sonnet-4-6": {
+        "reasoningEffortLevels": [{ "value": "medium", "label": "Medium", "isDefault": true }],
+        "supportsFastMode": false,
+        "supportsThinkingToggle": true,
+        "promptInjectedEffortLevels": [],
+        "contextWindowOptions": []
+      },
+      "claude-sonnet-4-5": {
+        "reasoningEffortLevels": [],
+        "supportsFastMode": false,
+        "supportsThinkingToggle": true,
+        "promptInjectedEffortLevels": [],
+        "contextWindowOptions": []
+      },
+      "claude-sonnet-4": {
+        "reasoningEffortLevels": [],
+        "supportsFastMode": false,
+        "supportsThinkingToggle": true,
+        "promptInjectedEffortLevels": [],
+        "contextWindowOptions": []
+      },
+      "claude-haiku-4-5": {
+        "reasoningEffortLevels": [],
+        "supportsFastMode": false,
+        "supportsThinkingToggle": false,
+        "promptInjectedEffortLevels": [],
+        "contextWindowOptions": []
+      },
+      "gpt-5.6-sol": {
+        "reasoningEffortLevels": [
+          { "value": "none", "label": "None" },
+          { "value": "low", "label": "Low" },
+          { "value": "medium", "label": "Medium", "isDefault": true },
+          { "value": "high", "label": "High" },
+          { "value": "xhigh", "label": "Extra High" },
+          { "value": "max", "label": "Max" }
+        ],
+        "supportsFastMode": true,
+        "supportsThinkingToggle": false,
+        "promptInjectedEffortLevels": [],
+        "contextWindowOptions": []
+      },
+      "gpt-5.6-terra": {
+        "reasoningEffortLevels": [
+          { "value": "none", "label": "None" },
+          { "value": "low", "label": "Low" },
+          { "value": "medium", "label": "Medium", "isDefault": true },
+          { "value": "high", "label": "High" },
+          { "value": "xhigh", "label": "Extra High" },
+          { "value": "max", "label": "Max" }
+        ],
+        "supportsFastMode": true,
+        "supportsThinkingToggle": false,
+        "promptInjectedEffortLevels": [],
+        "contextWindowOptions": []
+      },
+      "gpt-5.6-luna": {
+        "reasoningEffortLevels": [
+          { "value": "none", "label": "None" },
+          { "value": "low", "label": "Low" },
+          { "value": "medium", "label": "Medium", "isDefault": true },
+          { "value": "high", "label": "High" },
+          { "value": "xhigh", "label": "Extra High" },
+          { "value": "max", "label": "Max" }
+        ],
+        "supportsFastMode": true,
+        "supportsThinkingToggle": false,
+        "promptInjectedEffortLevels": [],
+        "contextWindowOptions": []
+      },
+      "gpt-5.5": {
+        "reasoningEffortLevels": [
+          { "value": "none", "label": "None" },
+          { "value": "low", "label": "Low" },
+          { "value": "medium", "label": "Medium", "isDefault": true },
+          { "value": "high", "label": "High" },
+          { "value": "xhigh", "label": "Extra High" }
+        ],
+        "supportsFastMode": true,
+        "supportsThinkingToggle": false,
+        "promptInjectedEffortLevels": [],
+        "contextWindowOptions": []
+      },
+      "gpt-5.4": {
+        "reasoningEffortLevels": [
+          { "value": "none", "label": "None" },
+          { "value": "low", "label": "Low" },
+          { "value": "medium", "label": "Medium", "isDefault": true },
+          { "value": "high", "label": "High" },
+          { "value": "xhigh", "label": "Extra High" }
+        ],
+        "supportsFastMode": true,
+        "supportsThinkingToggle": false,
+        "promptInjectedEffortLevels": [],
+        "contextWindowOptions": []
+      },
+      "gpt-5.4-mini": {
+        "reasoningEffortLevels": [
+          { "value": "none", "label": "None" },
+          { "value": "low", "label": "Low" },
+          { "value": "medium", "label": "Medium", "isDefault": true },
+          { "value": "high", "label": "High" },
+          { "value": "xhigh", "label": "Extra High" }
+        ],
+        "supportsFastMode": false,
+        "supportsThinkingToggle": false,
+        "promptInjectedEffortLevels": [],
+        "contextWindowOptions": []
+      },
+      "gpt-5.4-nano": {
+        "reasoningEffortLevels": [
+          { "value": "none", "label": "None" },
+          { "value": "low", "label": "Low" },
+          { "value": "medium", "label": "Medium", "isDefault": true },
+          { "value": "high", "label": "High" },
+          { "value": "xhigh", "label": "Extra High" }
+        ],
+        "supportsFastMode": false,
+        "supportsThinkingToggle": false,
+        "promptInjectedEffortLevels": [],
+        "contextWindowOptions": []
+      },
+      "gpt-5.3-codex": {
+        "reasoningEffortLevels": [
+          { "value": "low", "label": "Low" },
+          { "value": "medium", "label": "Medium" },
+          { "value": "high", "label": "High", "isDefault": true },
+          { "value": "xhigh", "label": "Extra High" }
+        ],
+        "supportsFastMode": true,
+        "supportsThinkingToggle": false,
+        "promptInjectedEffortLevels": [],
+        "contextWindowOptions": []
+      },
+      "gpt-5.2": {
+        "reasoningEffortLevels": [
+          { "value": "low", "label": "Low" },
+          { "value": "medium", "label": "Medium" },
+          { "value": "high", "label": "High", "isDefault": true },
+          { "value": "xhigh", "label": "Extra High" }
+        ],
+        "supportsFastMode": true,
+        "supportsThinkingToggle": false,
+        "promptInjectedEffortLevels": [],
+        "contextWindowOptions": []
+      },
+      "gpt-5.1": {
+        "reasoningEffortLevels": [
+          { "value": "low", "label": "Low" },
+          { "value": "medium", "label": "Medium" },
+          { "value": "high", "label": "High", "isDefault": true }
+        ],
+        "supportsFastMode": false,
+        "supportsThinkingToggle": false,
+        "promptInjectedEffortLevels": [],
+        "contextWindowOptions": []
+      },
+      "gpt-5-mini": {
+        "reasoningEffortLevels": [],
+        "supportsFastMode": false,
+        "supportsThinkingToggle": false,
+        "promptInjectedEffortLevels": [],
+        "contextWindowOptions": []
+      },
+      "grok-4.5": {
+        "reasoningEffortLevels": [
+          { "value": "low", "label": "Low" },
+          { "value": "medium", "label": "Medium" },
+          { "value": "high", "label": "High", "isDefault": true }
+        ],
+        "supportsFastMode": true,
+        "supportsThinkingToggle": false,
+        "promptInjectedEffortLevels": [],
+        "contextWindowOptions": []
+      },
+      "grok-4.6": {
+        "reasoningEffortLevels": [
+          { "value": "low", "label": "Low" },
+          { "value": "medium", "label": "Medium" },
+          { "value": "high", "label": "High", "isDefault": true },
+          { "value": "xhigh", "label": "Extra High" }
+        ],
+        "supportsFastMode": true,
+        "supportsThinkingToggle": false,
+        "promptInjectedEffortLevels": [],
+        "contextWindowOptions": []
+      },
+      "gemini-3.1-pro": {
+        "reasoningEffortLevels": [],
+        "supportsFastMode": false,
+        "supportsThinkingToggle": false,
+        "promptInjectedEffortLevels": [],
+        "contextWindowOptions": []
+      },
+      "gemini-3.6-flash": {
+        "reasoningEffortLevels": [
+          { "value": "minimal", "label": "Minimal" },
+          { "value": "low", "label": "Low" },
+          { "value": "medium", "label": "Medium" },
+          { "value": "high", "label": "High", "isDefault": true }
+        ],
+        "supportsFastMode": false,
+        "supportsThinkingToggle": false,
+        "promptInjectedEffortLevels": [],
+        "contextWindowOptions": []
+      },
+      "gemini-3.5-flash": {
+        "reasoningEffortLevels": [],
+        "supportsFastMode": false,
+        "supportsThinkingToggle": false,
+        "promptInjectedEffortLevels": [],
+        "contextWindowOptions": []
+      },
+      "gemini-3-flash": {
+        "reasoningEffortLevels": [],
+        "supportsFastMode": false,
+        "supportsThinkingToggle": false,
+        "promptInjectedEffortLevels": [],
+        "contextWindowOptions": []
+      },
+      "gemini-2.5-flash": {
+        "reasoningEffortLevels": [],
+        "supportsFastMode": false,
+        "supportsThinkingToggle": false,
+        "promptInjectedEffortLevels": [],
+        "contextWindowOptions": []
+      },
+      "kimi-k2.7-code": {
+        "reasoningEffortLevels": [],
+        "supportsFastMode": false,
+        "supportsThinkingToggle": false,
+        "promptInjectedEffortLevels": [],
+        "contextWindowOptions": []
+      },
+      "glm-5.2": {
+        "reasoningEffortLevels": [
+          { "value": "high", "label": "High", "isDefault": true },
+          { "value": "max", "label": "Max" }
+        ],
+        "supportsFastMode": false,
+        "supportsThinkingToggle": false,
+        "promptInjectedEffortLevels": [],
+        "contextWindowOptions": []
+      }
+    },
+    "devin": {
+      "adaptive": {
+        "reasoningEffortLevels": [],
+        "supportsFastMode": false,
+        "supportsThinkingToggle": false,
+        "promptInjectedEffortLevels": [],
+        "contextWindowOptions": []
+      },
+      "swe-1-6": {
+        "reasoningEffortLevels": [],
+        "supportsFastMode": true,
+        "supportsThinkingToggle": false,
+        "promptInjectedEffortLevels": [],
+        "contextWindowOptions": []
+      },
+      "swe-1-7": {
+        "reasoningEffortLevels": [],
+        "supportsFastMode": true,
+        "supportsThinkingToggle": false,
+        "promptInjectedEffortLevels": [],
+        "contextWindowOptions": []
+      }
+    },
+    "omp": {}
+  },
+  "aliases": {
+    "codex": {
+      "6": "gpt-6-astra",
+      "sol": "gpt-6-sol",
+      "luna": "gpt-6-luna",
+      "astra": "gpt-6-astra",
+      "gpt-6": "gpt-6-astra",
+      "5.5": "gpt-5.5",
+      "5.4": "gpt-5.4",
+      "5.3": "gpt-5.3-codex",
+      "gpt-5.3": "gpt-5.3-codex",
+      "5.3-spark": "gpt-5.3-codex-spark",
+      "gpt-5.3-spark": "gpt-5.3-codex-spark"
+    },
+    "claudeAgent": {
+      "fable": "claude-fable-5-1",
+      "fable-5.1": "claude-fable-5-1",
+      "claude-fable-5.1": "claude-fable-5-1",
+      "claude-fable-5-1": "claude-fable-5-1",
+      "fable-5": "claude-fable-5",
+      "claude-fable-5": "claude-fable-5",
+      "opus": "claude-opus-5-5",
+      "opus-5.5": "claude-opus-5-5",
+      "claude-opus-5.5": "claude-opus-5-5",
+      "claude-opus-5-5": "claude-opus-5-5",
+      "opus-5": "claude-opus-5",
+      "claude-opus-5": "claude-opus-5",
+      "opus-4.8": "claude-opus-4-8",
+      "claude-opus-4.8": "claude-opus-4-8",
+      "claude-opus-4-8-20260528": "claude-opus-4-8",
+      "opus-4.7": "claude-opus-4-7",
+      "claude-opus-4.7": "claude-opus-4-7",
+      "claude-opus-4-7-20260416": "claude-opus-4-7",
+      "opus-4.6": "claude-opus-4-6",
+      "claude-opus-4.6": "claude-opus-4-6",
+      "claude-opus-4-6-20251117": "claude-opus-4-6",
+      "opus-4.5": "claude-opus-4-5",
+      "claude-opus-4.5": "claude-opus-4-5",
+      "claude-opus-4-5-20250120": "claude-opus-4-5",
+      "sonnet": "claude-sonnet-5",
+      "sonnet-5": "claude-sonnet-5",
+      "claude-sonnet-5": "claude-sonnet-5",
+      "sonnet-4.6": "claude-sonnet-4-6",
+      "claude-sonnet-4.6": "claude-sonnet-4-6",
+      "claude-sonnet-4-6-20251117": "claude-sonnet-4-6",
+      "haiku": "claude-haiku-4-5",
+      "haiku-4.5": "claude-haiku-4-5",
+      "claude-haiku-4.5": "claude-haiku-4-5",
+      "claude-haiku-4-5-20251001": "claude-haiku-4-5"
+    },
+    "cursor": {
+      "auto": "auto",
+      "default": "auto",
+      "composer": "composer-2.5",
+      "composer-2.5": "composer-2.5",
+      "composer-2": "composer-2.5",
+      "opus": "claude-opus-5",
+      "opus-5": "claude-opus-5",
+      "opus-4.8": "claude-opus-4-8",
+      "opus-4.7": "claude-opus-4-7",
+      "opus-4.6": "claude-opus-4-6",
+      "opus-4.6-thinking": "claude-opus-4-6",
+      "sonnet": "claude-sonnet-5",
+      "sonnet-5": "claude-sonnet-5",
+      "sonnet-4.6": "claude-sonnet-4-6",
+      "fable": "claude-fable-5",
+      "fable-5": "claude-fable-5",
+      "sol": "gpt-5.6-sol",
+      "5.6": "gpt-5.6-sol",
+      "gpt-5.3": "gpt-5.3-codex",
+      "codex-5.3": "gpt-5.3-codex",
+      "grok": "grok-4.6",
+      "grok-4.5": "grok-4.5",
+      "grok-4.6": "grok-4.6",
+      "cursor-grok-4.5": "grok-4.5",
+      "cursor-grok-4.6": "grok-4.6",
+      "gemini": "gemini-3.1-pro",
+      "gemini-3": "gemini-3.1-pro",
+      "gemini-3-pro": "gemini-3.1-pro",
+      "gemini-3.1-pro-preview": "gemini-3.1-pro",
+      "glm": "glm-5.2",
+      "kimi": "kimi-k2.7-code"
+    },
+    "antigravity": {},
+    "droid": {
+      "droid": "claude-opus-4-8",
+      "factory": "claude-opus-4-8",
+      "opus": "claude-opus-4-8",
+      "opus-4.8": "claude-opus-4-8",
+      "opus-fast": "claude-opus-4-8-fast",
+      "opus-4.8-fast": "claude-opus-4-8-fast",
+      "opus-4.7": "claude-opus-4-7",
+      "opus-4.7-fast": "claude-opus-4-7-fast",
+      "opus-4.6": "claude-opus-4-6",
+      "sonnet": "claude-sonnet-5",
+      "sonnet-5": "claude-sonnet-5",
+      "sonnet-4.6": "claude-sonnet-4-6",
+      "sonnet-4.5": "claude-sonnet-4-5-20250929",
+      "fable": "claude-fable-5",
+      "haiku": "claude-haiku-4-5-20251001",
+      "5.5": "gpt-5.5",
+      "5.5-fast": "gpt-5.5-fast",
+      "5.5-pro": "gpt-5.5-pro",
+      "5.4": "gpt-5.4",
+      "5.4-fast": "gpt-5.4-fast",
+      "5.4-mini": "gpt-5.4-mini",
+      "5.3": "gpt-5.3-codex",
+      "5.3-fast": "gpt-5.3-codex-fast",
+      "gpt-5.3": "gpt-5.3-codex",
+      "gemini-3-pro": "gemini-3.1-pro-preview",
+      "gemini-3.1-pro": "gemini-3.1-pro-preview",
+      "gemini-3.5-flash": "gemini-3.5-flash",
+      "gemini-3-flash": "gemini-3-flash-preview",
+      "glm": "glm-5.2",
+      "glm-5.2": "glm-5.2",
+      "glm-5.1": "glm-5.1",
+      "nemotron": "nemotron-3-ultra",
+      "kimi": "kimi-k2.7-code",
+      "kimi-code": "kimi-k2.7-code",
+      "deepseek": "deepseek-v4-pro",
+      "minimax": "minimax-m3"
+    },
+    "grok": {
+      "grok": "grok-build-0.1",
+      "build": "grok-build-0.1",
+      "grok-build-0.1": "grok-build-0.1",
+      "grok-build": "grok-build",
+      "4.3": "grok-build",
+      "grok-4": "grok-build",
+      "grok-4.3": "grok-build",
+      "grok-latest": "grok-build",
+      "grok-code-fast": "grok-build-0.1",
+      "grok-code-fast-1": "grok-build-0.1",
+      "grok-code-fast-1-0825": "grok-build-0.1",
+      "code-fast": "grok-build-0.1",
+      "4.5": "grok-4.5",
+      "grok-4.5": "grok-4.5",
+      "4.6": "grok-4.6",
+      "grok-4.6": "grok-4.6"
+    },
+    "opencode": {},
+    "pi": {},
+    "devin": {
+      "adaptive": "adaptive",
+      "auto": "adaptive",
+      "fast": "swe-1-6",
+      "swe-1.6-fast": "swe-1-6",
+      "swe-1.6": "swe-1-6",
+      "swe-1.7": "swe-1-7",
+      "swe": "swe-1-6",
+      "swe-1-6": "swe-1-6",
+      "swe-1-7": "swe-1-7",
+      "opus": "claude-opus-4-8",
+      "sonnet": "claude-sonnet-5",
+      "fable": "claude-fable-5"
+    },
+    "omp": {}
+  },
+  "claudeCatalog": [
+    "claude-fable-5-1",
+    "claude-fable-5",
+    "claude-opus-5-5",
+    "claude-opus-5",
+    "claude-opus-4-8",
+    "claude-opus-4-7",
+    "claude-opus-4-6",
+    "claude-opus-4-5",
+    "claude-sonnet-5",
+    "claude-sonnet-4-6",
+    "claude-haiku-4-5"
+  ],
+  "efforts": {
+    "codex": ["low", "medium", "high", "xhigh"],
+    "claudeAgent": ["low", "medium", "high", "xhigh", "max", "ultrathink", "ultracode"],
+    "grok": ["none", "low", "medium", "high", "xhigh"],
+    "droid": ["off", "none", "minimal", "low", "medium", "high", "xhigh", "max"],
+    "pi": ["off", "minimal", "low", "medium", "high", "xhigh", "max"],
+    "omp": ["off", "auto", "minimal", "low", "medium", "high", "xhigh", "max"]
+  }
+}

@@ -6,7 +6,7 @@ use std::sync::Arc;
 use serde_json::{json, Map, Value};
 use sha2::Digest as _;
 
-use super::automation_tools::{db_read, require_thread_shell};
+use super::automation_tools::require_thread_shell;
 use super::thread_read_tools::is_ordinary_project;
 use super::tool_input::{read_bool, read_string, required_string};
 use super::{load_tools, GatewayCaller, GatewayTool, ToolFailure, ToolGroup};
@@ -97,10 +97,7 @@ fn find_ordinary_project(
     state: &AppState,
     project_id: &str,
 ) -> Result<Option<String>, ToolFailure> {
-    let project = db_read(state, |db| db.get_project_json(project_id))?;
-    let scope = super::caller_scope();
-    Ok(project
-        .filter(|p| scope.is_none() || p["ownerClientId"].as_str() == scope.as_deref())
+    Ok(super::visible_project(state, project_id)?
         .filter(|p| is_ordinary_project(state, p))
         .and_then(|p| p["id"].as_str().map(ToString::to_string)))
 }

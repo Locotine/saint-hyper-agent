@@ -14,6 +14,20 @@
     "requiresActiveTurn": false
   },
   {
+    "name": "saint_capabilities",
+    "description": "List canonical Saint provider/model targets, exact provider option keys, examples, and gateway limits used to validate thread creation. Provider-specific target options. Use targetConstruction[provider].optionsByModel[model] when present; otherwise use providerOptions. Preserve each option's exact key and valueType. allowedValues are authoritative unless allowsCustomValue is true.",
+    "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
+    "annotations": {
+      "title": "Saint capabilities",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    },
+    "requiredCapability": "thread:read",
+    "requiresActiveTurn": false
+  },
+  {
     "name": "saint_list_projects",
     "description": "List Saint projects (id, title, workspace root). System-managed containers (the Chats and Studio surfaces) are not projects and are excluded. Use before creating a thread in another project.",
     "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
@@ -137,7 +151,7 @@
   },
   {
     "name": "saint_wait_for_threads",
-    "description": "Wait for the pinned turns of 1–20 Saint threads and return every outcome in input order. When results are required, keep calling until allTerminal is true, passing the returned runIds to each subsequent call. A timedOut response is progress, not completion; do not finish or ask the user to check again while required work is pending. Assistant summaries are capped at 2000 characters; use each result's readThread call to page the full transcript. Timeouts never retry, replace, cancel, or create work.",
+    "description": "Wait for the pinned turns of 1\u201320 Saint threads and return every outcome in input order. When results are required, keep calling until allTerminal is true, passing the returned runIds to each subsequent call. A timedOut response is progress, not completion; do not finish or ask the user to check again while required work is pending. Assistant summaries are capped at 2000 characters; use each result's readThread call to page the full transcript. Timeouts never retry, replace, cancel, or create work.",
     "inputSchema": {
       "type": "object",
       "properties": {

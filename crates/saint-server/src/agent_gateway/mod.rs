@@ -14,6 +14,7 @@ mod diagnostic_tools;
 mod flow_tools;
 mod inline_visual_spec;
 mod inline_visual_tools;
+mod model_capabilities;
 mod sap_tools;
 mod target;
 mod thread_read_tools;
@@ -58,6 +59,18 @@ pub(super) fn thread_visible(state: &AppState, thread_id: &str) -> bool {
     caller_scope().map_or(true, |scope| {
         crate::client_access::ClientReadModel::load(state).owns_thread(&scope, thread_id)
     })
+}
+
+/// The project row, when it exists for the running tool's desktop.
+pub(super) fn visible_project(
+    state: &AppState,
+    project_id: &str,
+) -> Result<Option<Value>, ToolFailure> {
+    let scope = caller_scope();
+    Ok(
+        automation_tools::db_read(state, |db| db.get_project_json(project_id))?
+            .filter(|p| scope.is_none() || p["ownerClientId"].as_str() == scope.as_deref()),
+    )
 }
 
 /// A snapshot narrowed to the running tool's desktop.

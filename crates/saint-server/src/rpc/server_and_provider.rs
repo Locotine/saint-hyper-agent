@@ -461,7 +461,7 @@ fn fresh_provider_statuses(state: &AppState) -> Option<Value> {
 }
 
 /// Provider probes spawn CLIs; keep them off the async workers.
-async fn provider_statuses_blocking(state: &AppState) -> Value {
+pub(crate) async fn provider_statuses_blocking(state: &AppState) -> Value {
     if let Some(val) = fresh_provider_statuses(state) {
         return val;
     }
