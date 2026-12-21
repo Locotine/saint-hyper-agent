@@ -115,6 +115,15 @@ fn dimension(v: &Value) -> Result<u64, RpcError> {
         .ok_or_else(unavailable)
 }
 
+fn png_dimensions(bytes: &[u8], limit: u32) -> Option<(u32, u32)> {
+    if !bytes.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR") {
+        return None;
+    }
+    let width = u32::from_be_bytes(bytes.get(16..20)?.try_into().ok()?);
+    let height = u32::from_be_bytes(bytes.get(20..24)?.try_into().ok()?);
+    ((1..=limit).contains(&width) && (1..=limit).contains(&height)).then_some((width, height))
+}
+
 fn screenshot(result: &Value, id: Option<&str>) -> Result<Value, RpcError> {
     let data = result["content"]
         .as_array()
@@ -122,17 +131,11 @@ fn screenshot(result: &Value, id: Option<&str>) -> Result<Value, RpcError> {
         .and_then(|v| v["data"].as_str())
         .ok_or_else(unavailable)?;
     let bytes = STANDARD.decode(data).map_err(|_| unavailable())?;
-    if bytes.len() > 64 * 1024 * 1024
-        || bytes.len() < 24
-        || !bytes.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR")
-    {
-        return Err(RpcError::new(
-            "Expected a PNG screenshot from the desktop driver.",
-        ));
-    }
+    let (width, height) = png_dimensions(&bytes, 32768)
+        .filter(|_| bytes.len() <= 64 * 1024 * 1024)
+        .ok_or_else(|| RpcError::new("Expected a PNG screenshot from the desktop driver."))?;
     let mut image = json!({
-        "width":dimension(&json!(u32::from_be_bytes(bytes[16..20].try_into().unwrap())))?,
-        "height":dimension(&json!(u32::from_be_bytes(bytes[20..24].try_into().unwrap())))?,
+        "width":width, "height":height,
         "mimeType":"image/png", "sizeBytes":bytes.len(), "bytesBase64":data, "capturedAt":chrono::Utc::now()
     });
     if let Some(id) = id {
@@ -468,12 +471,140 @@ fn simulator_list(raw: &Value, include_shutdown: bool) -> Result<Value, RpcError
     Ok(json!({"devices":devices,"availability":{"kind":"available"}}))
 }
 
+#[cfg(any(target_os = "macos", all(unix, test)))]
+async fn simulator_screenshot(
+    xcrun: &std::path::Path,
+    home: &std::path::Path,
+    payload: &Value,
+) -> Result<Value, RpcError> {
+    use std::process::Stdio;
+    use tokio::io::AsyncReadExt;
+
+    // Never accept simctl selectors like "booted" that can resolve to another device.
+    let udid = payload["udid"]
+        .as_str()
+        .filter(|id| id.len() == 36 && uuid::Uuid::parse_str(id).is_ok())
+        .ok_or_else(|| {
+            RpcError::with_code("Expected a specific simulator UDID.", "INVALID_INPUT")
+        })?;
+    let save = match payload.get("save") {
+        None => false,
+        Some(Value::Bool(save)) => *save,
+        _ => {
+            return Err(RpcError::with_code(
+                "Invalid screenshot save option.",
+                "INVALID_INPUT",
+            ))
+        }
+    };
+    const MAX_BYTES: u64 = 32 * 1024 * 1024;
+    let scratch = super::Scratch::create("device")
+        .map_err(|_| RpcError::new("Could not prepare simulator capture."))?;
+    let file = scratch.0.join("screenshot.png");
+    let mut command = crate::provider_runtime::build_spawn_command(xcrun);
+    command
+        .args(["simctl", "io", udid, "screenshot"])
+        .arg(&file)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let (mut child, _tree) = saint_providers::process_tree::spawn(&mut command)
+        .map_err(|_| RpcError::new("Unable to launch xcrun."))?;
+    let status = timeout(Duration::from_secs(30), child.wait())
+        .await
+        .map_err(|_| RpcError::new("Simulator screenshot timed out."))?
+        .map_err(|_| RpcError::new("Could not wait for simulator screenshot."))?;
+    if !status.success() {
+        return Err(RpcError::new(
+            "Simulator capture failed. Check the device is booted.",
+        ));
+    }
+    let invalid = || RpcError::new("Invalid or oversized simulator PNG.");
+    let meta = tokio::fs::symlink_metadata(&file)
+        .await
+        .map_err(|_| invalid())?;
+    if !meta.is_file() || meta.len() > MAX_BYTES {
+        return Err(invalid());
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    tokio::fs::File::open(file)
+        .await
+        .map_err(|_| invalid())?
+        .take(MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(|_| invalid())?;
+    if bytes.len() as u64 != meta.len() || !bytes.ends_with(b"\0\0\0\0IEND\xaeB\x60\x82") {
+        return Err(invalid());
+    }
+    let (width, height) = png_dimensions(&bytes, 16_384).ok_or_else(invalid)?;
+    let captured_at = chrono::Utc::now();
+    let home = home.to_owned();
+    let udid = udid.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let mut result = json!({
+            "udid":udid,"name":format!("simulator-{udid}.png"),"mimeType":"image/png",
+            "width":width,"height":height,"sizeBytes":bytes.len(),
+            "bytesBase64":STANDARD.encode(&bytes),"capturedAt":captured_at
+        });
+        if save {
+            result["path"] = json!(save_simulator_png(&home, &bytes)?);
+        }
+        Ok(result)
+    })
+    .await
+    .map_err(|_| RpcError::new("Simulator screenshot processing failed."))?
+}
+
+#[cfg(any(target_os = "macos", all(unix, test)))]
+fn save_simulator_png(home: &std::path::Path, bytes: &[u8]) -> Result<String, RpcError> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let name = format!("simulator-{}.png", uuid::Uuid::new_v4());
+    for directory in [
+        home.join("Desktop"),
+        home.join("Downloads"),
+        std::env::temp_dir(),
+    ] {
+        let path = directory.join(&name);
+        let Some(label) = path
+            .to_str()
+            .filter(|s| path.is_absolute() && s.encode_utf16().count() <= 1024)
+        else {
+            continue;
+        };
+        let Ok(mut output) = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&path)
+        else {
+            continue;
+        };
+        if output
+            .write_all(bytes)
+            .and_then(|_| output.sync_all())
+            .is_ok()
+        {
+            return Ok(label.to_owned());
+        }
+        drop(output);
+        let _ = std::fs::remove_file(path);
+        return Err(RpcError::new("Failed to write simulator screenshot."));
+    }
+    Err(RpcError::new("No writable screenshot directory."))
+}
+
 pub(super) async fn observe(
     _state: &AppState,
     method: &str,
     payload: &Value,
 ) -> Result<Value, RpcError> {
-    if matches!(method, "device.describeUi" | "device.list") {
+    if matches!(
+        method,
+        "device.describeUi" | "device.list" | "device.screenshot"
+    ) {
         #[cfg(not(target_os = "macos"))]
         return Err(RpcError::with_code(
             "iOS Simulator requires macOS and Xcode.",
@@ -481,6 +612,14 @@ pub(super) async fn observe(
         ));
         #[cfg(target_os = "macos")]
         {
+            if method == "device.screenshot" {
+                return simulator_screenshot(
+                    std::path::Path::new("/usr/bin/xcrun"),
+                    &saint_providers::generic_cli::resolve_user_home(),
+                    payload,
+                )
+                .await;
+            }
             if method == "device.list" {
                 let mut cmd = crate::provider_runtime::build_spawn_command(std::path::Path::new(
                     "/usr/bin/xcrun",
@@ -522,6 +661,63 @@ pub(super) async fn observe(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn simulator_capture_targets_one_device_and_only_saves_on_request() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = super::super::Scratch::create("sim test").unwrap();
+        let bin = home.0.join("xcrun");
+        let downloads = home.0.join("Downloads");
+        std::fs::create_dir(&downloads).unwrap();
+        let udid = "CAFEBABE-0000-0000-0000-000000000001";
+        let png = STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=").unwrap();
+        let source = home.0.join("frame.png");
+        std::fs::write(&source, &png).unwrap();
+        std::fs::write(
+            &bin,
+            r#"#!/bin/sh
+set -eu
+test "$#" = 5
+test "$1 $2 $3 $4" = "simctl io CAFEBABE-0000-0000-0000-000000000001 screenshot"
+printf '%s' "$5" > "$0.path"
+cp "${0%/*}/frame.png" "$5"
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        for bad in [json!({"udid":"booted"}), json!({"udid":udid,"save":"yes"})] {
+            let error = simulator_screenshot(&bin, &home.0, &bad).await.unwrap_err();
+            assert_eq!(error.code.as_deref(), Some("INVALID_INPUT"));
+        }
+        assert!(!home.0.join("xcrun.path").exists());
+        let capture = simulator_screenshot(&bin, &home.0, &json!({"udid":udid}))
+            .await
+            .unwrap();
+        assert_eq!(capture["width"], 1);
+        assert_eq!(capture["height"], 1);
+        assert_eq!(capture["sizeBytes"], png.len());
+        assert_eq!(capture["bytesBase64"], STANDARD.encode(&png));
+        assert!(capture.get("path").is_none());
+        assert!(downloads.read_dir().unwrap().next().is_none());
+        let transient = std::fs::read_to_string(home.0.join("xcrun.path")).unwrap();
+        assert!(!std::path::Path::new(&transient).exists());
+        let save = json!({"udid":udid,"save":true});
+        let saved = simulator_screenshot(&bin, &home.0, &save).await.unwrap();
+        let path = std::path::Path::new(saved["path"].as_str().unwrap());
+        assert_eq!(path.parent(), Some(downloads.as_path()));
+        assert_eq!(std::fs::read(path).unwrap(), png);
+        assert_eq!(path.metadata().unwrap().permissions().mode() & 0o077, 0);
+        let mut too_wide = png.clone();
+        too_wide[16..20].copy_from_slice(&16385u32.to_be_bytes());
+        for invalid in [too_wide, png[..24].to_vec(), vec![]] {
+            std::fs::write(&source, invalid).unwrap();
+            assert!(simulator_screenshot(&bin, &home.0, &save).await.is_err());
+        }
+        std::fs::remove_file(&source).unwrap();
+        assert!(simulator_screenshot(&bin, &home.0, &save).await.is_err());
+        assert_eq!(downloads.read_dir().unwrap().count(), 1);
+    }
 
     #[test]
     fn simulator_inventory_filters_unavailable_and_shutdown_devices() {

@@ -1463,7 +1463,7 @@ impl SqliteStore {
             Some(false) => None,
             None => current["archivedAt"].as_str().map(ToString::to_string),
         };
-        self.conn.execute(
+        let changed = self.conn.execute(
             "UPDATE project_agent_tasks
              SET title = ?1, description = ?2, acceptance_criteria = ?3, status = ?4,
                  archived_at = ?5, revision = ?6, updated_at = ?7
@@ -1481,6 +1481,11 @@ impl SqliteStore {
                 expected_revision,
             ],
         )?;
+        if changed != 1 {
+            return Ok(Err(
+                "Project task changed before the update could be applied.".to_string(),
+            ));
+        }
         if let Some(deps) = depends_on_task_ids {
             self.conn.execute(
                 "DELETE FROM project_agent_task_dependencies WHERE task_id = ?1",
@@ -2058,51 +2063,24 @@ impl SqliteStore {
     pub fn backfill_project_agent_thread_index(
         &self,
         project_id: &str,
-        coordinator_thread_id: Option<&str>,
     ) -> Result<Vec<Value>, SqliteStoreError> {
-        let mut stmt = self.conn.prepare(
-            "SELECT thread_id, archived_at, updated_at
-             FROM projection_threads
-             WHERE project_id = ?1 AND deleted_at IS NULL
-             ORDER BY updated_at DESC",
-        )?;
-        let threads = stmt
-            .query_map(params![project_id], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, Option<String>>(1)?,
-                    r.get::<_, String>(2)?,
-                ))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
+        let now = now_iso();
         let mut upserted = Vec::new();
-        for (tid, archived_at, updated_at) in threads {
-            if coordinator_thread_id.is_some_and(|cid| cid == tid) {
-                continue;
-            }
-            let existing_excluded: Option<(i64, String, Option<String>)> = self
-                .conn
-                .query_row(
-                    "SELECT excluded, summary_status, last_summarized_at
-                     FROM project_agent_thread_index WHERE project_id = ?1 AND thread_id = ?2",
-                    params![project_id, tid],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                )
-                .optional()?;
-            let (excluded, status, last_sum) = match existing_excluded {
-                Some((ex, st, ls)) => (ex != 0, st, ls),
-                None => (false, "pending".to_string(), None),
-            };
-            let entry = self.upsert_project_agent_thread_index(
+        for entry in self
+            .list_project_agent_thread_index(project_id)?
+            .iter()
+            .filter(|row| row["excluded"] == false && row["summaryStatus"] == "pending")
+            .take(PROJECT_AGENT_INITIAL_SUMMARY_THREAD_COUNT)
+        {
+            upserted.push(self.upsert_project_agent_thread_index(
                 project_id,
-                &tid,
-                excluded,
-                archived_at.is_some(),
-                &status,
-                Some(&updated_at),
-                last_sum.as_deref(),
-            )?;
-            upserted.push(entry);
+                entry["threadId"].as_str().expect("thread index id"),
+                false,
+                entry["archived"] == true,
+                "covered",
+                entry["lastUpdatedAt"].as_str(),
+                Some(&now),
+            )?);
         }
         Ok(upserted)
     }
@@ -2124,10 +2102,13 @@ impl SqliteStore {
                 params![project_id],
                 |r| {
                     let focus_raw: String = r.get(2)?;
+                    let focus = serde_json::from_str::<Vec<Value>>(&focus_raw).map_err(|error| {
+                        rusqlite::Error::FromSqlConversionFailure(2, rusqlite::types::Type::Text, Box::new(error))
+                    })?;
                     Ok(json!({
                         "projectId": r.get::<_, String>(0)?,
                         "summary": r.get::<_, String>(1)?,
-                        "focusItems": serde_json::from_str::<Value>(&focus_raw).unwrap_or_else(|_| json!([])),
+                        "focusItems": focus,
                         "coverageFromSequence": r.get::<_, i64>(3)?.max(0),
                         "coverageToSequence": r.get::<_, i64>(4)?.max(0),
                         "historicalCoverage": r.get::<_, String>(5)?,
@@ -2147,84 +2128,111 @@ impl SqliteStore {
     pub fn refresh_project_agent_digest(
         &self,
         project_id: &str,
+        summarized_count: i64,
+        pending_count: i64,
+        generation: Result<(String, Vec<Value>), String>,
     ) -> Result<Value, SqliteStoreError> {
         let now = now_iso();
-        let thread_entries = self.list_project_agent_thread_index(project_id)?;
-        let summarized_count = thread_entries
-            .iter()
-            .filter(|e| e["summaryStatus"].as_str() == Some("covered"))
-            .count() as i64;
-        let pending_count = thread_entries
-            .iter()
-            .filter(|e| {
-                !e["excluded"].as_bool().unwrap_or(false)
-                    && e["summaryStatus"].as_str() == Some("pending")
-            })
-            .count() as i64;
-        let historical_coverage = if summarized_count == 0 && pending_count == 0 {
-            "none"
-        } else if pending_count == 0 {
+        let historical_coverage = if pending_count == 0 {
             "complete"
         } else {
             "partial"
         };
-        let (tasks, _) = self.list_project_agent_tasks(project_id, None, None, 20, false)?;
-        let mut focus_items = Vec::new();
-        for task in tasks.iter().take(5) {
-            if let (Some(tid), Some(title), Some(status)) = (
-                task["id"].as_str(),
-                task["title"].as_str(),
-                task["status"].as_str(),
-            ) {
-                if status != "done" && status != "cancelled" {
-                    let kind = if status == "blocked" {
-                        "blocker"
-                    } else {
-                        "task"
-                    };
-                    focus_items.push(json!({
-                        "id": format!("focus-{tid}"),
-                        "title": title,
-                        "kind": kind,
-                        "pinned": false,
-                        "taskId": tid,
-                    }));
-                }
-            }
-        }
+        let previous = self.get_project_agent_digest(project_id)?;
+        let mut focus_items: Vec<Value> = previous
+            .iter()
+            .filter_map(|digest| digest["focusItems"].as_array())
+            .flatten()
+            .filter(|item| item["pinned"] == true)
+            .cloned()
+            .collect();
+        let pinned_json = json!(focus_items).to_string();
         let latest_seq: i64 = self.conn.query_row(
-            "SELECT COALESCE(MAX(sequence), 0) FROM project_agent_activity WHERE project_id = ?1",
+            "SELECT COALESCE(MAX(sequence), 0) FROM project_agent_activity WHERE project_id = ?1 AND kind != 'wake-skipped'",
             params![project_id],
             |r| r.get(0),
         )?;
-        let summary = if focus_items.is_empty() {
-            format!(
-                "Project state refreshed ({summarized_count} covered, {pending_count} pending threads)."
-            )
-        } else {
-            format!(
-                "{} active focus item(s); {summarized_count} covered and {pending_count} pending thread(s).",
-                focus_items.len()
-            )
+        let error = generation.as_ref().err().cloned();
+        let summary = match generation {
+            Ok((summary, generated)) => {
+                for item in generated {
+                    if !focus_items.iter().any(|pin| pin["id"] == item["id"]) {
+                        focus_items.push(item);
+                    }
+                }
+                summary
+            }
+            Err(_)
+                if previous
+                    .as_ref()
+                    .is_some_and(|row| !row["lastGoodAt"].is_null()) =>
+            {
+                let previous = previous.as_ref().unwrap();
+                focus_items = previous["focusItems"].as_array().unwrap().clone();
+                previous["summary"].as_str().unwrap().to_owned()
+            }
+            Err(_) => {
+                // No successful digest yet. Show local task coverage while retaining the failure.
+                let (tasks, _) =
+                    self.list_project_agent_tasks(project_id, None, None, 20, false)?;
+                for task in tasks.iter().take(5) {
+                    if let (Some(tid), Some(title), Some(status)) = (
+                        task["id"].as_str(),
+                        task["title"].as_str(),
+                        task["status"].as_str(),
+                    ) {
+                        let id = format!("focus-{tid}");
+                        if status != "done"
+                            && status != "cancelled"
+                            && !focus_items.iter().any(|item| item["id"] == id)
+                        {
+                            let kind = if status == "blocked" {
+                                "blocker"
+                            } else {
+                                "task"
+                            };
+                            focus_items.push(json!({
+                                "id": id,
+                                "title": title,
+                                "kind": kind,
+                                "pinned": false,
+                                "taskId": tid,
+                            }));
+                        }
+                    }
+                }
+                if focus_items.is_empty() {
+                    format!(
+                        "Project state refreshed ({summarized_count} covered, {pending_count} pending threads)."
+                    )
+                } else {
+                    format!(
+                        "{} active focus item(s); {summarized_count} covered and {pending_count} pending thread(s).",
+                        focus_items.len()
+                    )
+                }
+            }
         };
-        let focus_json = serde_json::to_string(&focus_items).unwrap_or_else(|_| "[]".to_string());
+        let focus_json = Value::Array(focus_items).to_string();
+        let state = if error.is_some() { "failed" } else { "idle" };
         self.conn.execute(
             "INSERT INTO project_agent_digests (
                project_id, summary, focus_items_json, coverage_from_sequence, coverage_to_sequence,
                historical_coverage, summarized_thread_count, pending_thread_count, generation_state,
                generated_at, last_good_at, last_error, pinned_focus_json
-             ) VALUES (?1, ?2, ?3, 0, ?4, ?5, ?6, ?7, 'idle', ?8, ?8, NULL, '[]')
+             ) VALUES (?1, ?2, ?3, 0, ?4, ?5, ?6, ?7, ?10, ?8, ?8, ?11, ?9)
              ON CONFLICT(project_id) DO UPDATE SET
                summary = excluded.summary,
                focus_items_json = excluded.focus_items_json,
+               pinned_focus_json = excluded.pinned_focus_json,
                coverage_to_sequence = excluded.coverage_to_sequence,
                historical_coverage = excluded.historical_coverage,
                summarized_thread_count = excluded.summarized_thread_count,
                pending_thread_count = excluded.pending_thread_count,
-               generation_state = 'idle',
-               generated_at = excluded.generated_at,
-               last_good_at = excluded.last_good_at,
-               last_error = NULL",
+               generation_state = excluded.generation_state,
+               generated_at = COALESCE(excluded.generated_at, project_agent_digests.generated_at),
+               last_good_at = COALESCE(excluded.last_good_at, project_agent_digests.last_good_at),
+               last_error = excluded.last_error",
             params![
                 project_id,
                 summary,
@@ -2233,7 +2241,10 @@ impl SqliteStore {
                 historical_coverage,
                 summarized_count,
                 pending_count,
-                now,
+                error.is_none().then_some(now),
+                pinned_json,
+                state,
+                error,
             ],
         )?;
         self.get_project_agent_digest(project_id)?
@@ -2994,7 +3005,92 @@ mod tests {
                 .len(),
             1
         );
-        let digest = store.refresh_project_agent_digest("grp-1").expect("digest");
+        store
+            .append_project_agent_activity(
+                "grp-1",
+                "wake-skipped",
+                "system",
+                None,
+                None,
+                None,
+                None,
+                "Skipped",
+            )
+            .unwrap();
+        let (_, covered, pending) = store.index_project_agent_threads("grp-1").unwrap();
+        let digest = store
+            .refresh_project_agent_digest("grp-1", covered, pending, Err("Offline".into()))
+            .expect("digest");
+        assert_eq!(digest["coverageToSequence"], 1);
         assert_eq!(digest["pendingThreadCount"], 1);
+        let pin = json!({"id":"focus-manual","kind":"message","title":"Keep","pinned":true});
+        store
+            .conn
+            .execute(
+                "UPDATE project_agent_digests SET focus_items_json = ?1 WHERE project_id = 'grp-1'",
+                params![json!([pin]).to_string()],
+            )
+            .unwrap();
+        let refreshed = store
+            .refresh_project_agent_digest(
+                "grp-1",
+                covered,
+                pending,
+                Ok((
+                    "Generated".into(),
+                    vec![
+                        json!({"id":"focus-manual"}),
+                        json!({"id":"fresh","title":"Review","pinned":false,"kind":"task"}),
+                    ],
+                )),
+            )
+            .unwrap();
+        assert!(digest["lastGoodAt"].is_null());
+        assert_eq!(refreshed["focusItems"][0], pin);
+        assert_eq!(refreshed["focusItems"].as_array().unwrap().len(), 2);
+        assert_eq!(refreshed["generationState"], "idle");
+        assert!(refreshed["lastError"].is_null());
+        let failed = store
+            .refresh_project_agent_digest("grp-1", covered, pending, Err("Offline".into()))
+            .unwrap();
+        for field in ["summary", "focusItems", "generatedAt", "lastGoodAt"] {
+            assert_eq!(failed[field], refreshed[field]);
+        }
+        assert_eq!(failed["lastError"], "Offline");
+        assert_eq!(failed["generationState"], "failed");
+        for n in 0..21 {
+            store
+                .upsert_project_agent_thread_index(
+                    "grp-1",
+                    &format!("pending-{n}"),
+                    false,
+                    true,
+                    "pending",
+                    None,
+                    None,
+                )
+                .unwrap();
+        }
+        store
+            .upsert_project_agent_thread_index(
+                "grp-1", "excluded", true, false, "pending", None, None,
+            )
+            .unwrap();
+        let batch = store.backfill_project_agent_thread_index("grp-1").unwrap();
+        assert_eq!(batch.len(), PROJECT_AGENT_INITIAL_SUMMARY_THREAD_COUNT);
+        assert!(batch.iter().all(|row| row["summaryStatus"] == "covered"
+            && row["lastSummarizedAt"].is_string()
+            && row["threadId"] != "excluded"));
+        assert_eq!(
+            store
+                .backfill_project_agent_thread_index("grp-1")
+                .unwrap()
+                .len(),
+            2
+        );
+        assert!(store
+            .backfill_project_agent_thread_index("grp-1")
+            .unwrap()
+            .is_empty());
     }
 }

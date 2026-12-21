@@ -431,8 +431,10 @@ pub fn git_create_detached_worktree(
     run_git_with_env(cwd, &args, extra_env)
 }
 
+pub const STATUS_ARGS: &[&str] = &["status", "--porcelain=2", "--branch", "-z"];
+
 pub fn git_status(cwd: &Path) -> Result<GitStatusSummary, GitError> {
-    let stdout = run_git(cwd, &["status", "--porcelain=v2", "--branch", "-z"])?;
+    let stdout = run_git(cwd, STATUS_ARGS)?;
     let mut branch = None;
     let mut upstream = None;
     let mut ahead = 0u32;

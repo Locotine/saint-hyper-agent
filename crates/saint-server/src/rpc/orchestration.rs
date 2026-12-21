@@ -1148,9 +1148,20 @@ pub(crate) async fn dispatch_command_scoped(
             if let Ok(mut map) = state.claude_sessions.lock() {
                 map.remove(thread_id);
             }
-            if let Some(db) = &state.db {
-                let _ = db.lock().unwrap().clear_provider_session_runtime(thread_id);
-            }
+            // Still settle the cancelled turn if persistence fails, but don't issue
+            // a successful receipt that would allow a restart with stale resume state.
+            let cleared = state
+                .db
+                .as_ref()
+                .map(|db| {
+                    db.lock()
+                        .map_err(|_| RpcError::new("Database lock poisoned"))?
+                        .clear_provider_session_runtime(thread_id)
+                        .map_err(|e| {
+                            RpcError::new(format!("Failed to clear provider session: {e}"))
+                        })
+                })
+                .transpose();
             let seq = emit_domain_event(
                 &state,
                 "thread",
@@ -1171,6 +1182,7 @@ pub(crate) async fn dispatch_command_scoped(
                     None,
                 );
             }
+            cleared?;
             record_command_receipt(&state, command_id, "thread", thread_id, seq);
             Ok(json!({ "sequence": seq }))
         }

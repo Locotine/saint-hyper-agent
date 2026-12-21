@@ -13,8 +13,8 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
-use tokio::process::Command;
 
+use crate::rpc::projects_and_git::no_window_cmd;
 use crate::rpc_ws::RpcError;
 use crate::AppState;
 
@@ -316,17 +316,10 @@ pub fn build_pull_request_auto_fix_prompt(
     }
 }
 
-fn no_window_tokio_cmd(program: &str) -> Command {
-    let mut cmd = Command::new(program);
-    #[cfg(windows)]
-    cmd.creation_flags(0x0800_0000);
-    cmd
-}
-
 async fn fetch_pr_observation(cwd: &str, pr_url: &str) -> Result<PullRequestObservation, String> {
     let output = tokio::time::timeout(
         Duration::from_secs(20),
-        no_window_tokio_cmd("gh")
+        no_window_cmd("gh")
             .current_dir(cwd)
             .args([
                 "pr",
@@ -335,7 +328,6 @@ async fn fetch_pr_observation(cwd: &str, pr_url: &str) -> Result<PullRequestObse
                 "--json",
                 "state,url,headRefName,headRefOid,statusCheckRollup",
             ])
-            .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .output(),
@@ -534,10 +526,9 @@ pub async fn set_auto_fix(state: &AppState, params: Value) -> Result<Value, RpcE
 }
 
 async fn inspect_checkout(cwd: &str) -> Option<(CheckoutSnapshot, String)> {
-    let branch_out = no_window_tokio_cmd("git")
+    let branch_out = no_window_cmd("git")
         .current_dir(cwd)
         .args(["symbolic-ref", "--quiet", "--short", "HEAD"])
-        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .output()
@@ -551,20 +542,18 @@ async fn inspect_checkout(cwd: &str) -> Option<(CheckoutSnapshot, String)> {
     } else {
         None
     };
-    let head_out = no_window_tokio_cmd("git")
+    let head_out = no_window_cmd("git")
         .current_dir(cwd)
         .args(["rev-parse", "HEAD"])
-        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .output()
         .await
         .ok()?;
     let head_sha = String::from_utf8_lossy(&head_out.stdout).trim().to_string();
-    let status_out = no_window_tokio_cmd("git")
+    let status_out = no_window_cmd("git")
         .current_dir(cwd)
         .args(["status", "--porcelain"])
-        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .output()

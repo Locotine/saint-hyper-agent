@@ -125,6 +125,7 @@ fn build_flow_spec_for_start(payload: &Value) -> Result<Value, RpcError> {
 }
 
 fn spawn_filtered_project_agent_stream(
+    state: Arc<AppState>,
     project_id: String,
     initial: Value,
     mut rx: broadcast::Receiver<Value>,
@@ -140,7 +141,11 @@ fn spawn_filtered_project_agent_stream(
             return;
         }
         loop {
-            match rx.recv().await {
+            let event = tokio::select! {
+                _ = out_tx.closed() => break,
+                event = rx.recv() => event,
+            };
+            match event {
                 Ok(item) => {
                     let event_project_id = item
                         .get("projectId")
@@ -152,14 +157,33 @@ fn spawn_filtered_project_agent_stream(
                         .or_else(|| item.pointer("/digest/projectId").and_then(Value::as_str))
                         .or_else(|| item.pointer("/head/projectId").and_then(Value::as_str))
                         .or_else(|| item.pointer("/overview/projectId").and_then(Value::as_str));
-                    if event_project_id.is_some_and(|pid| pid != project_id) {
+                    if event_project_id != Some(project_id.as_str()) {
                         continue;
                     }
                     if out_tx.send(encode_chunk(&request_id, item)).await.is_err() {
                         break;
                     }
                 }
-                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    match crate::project_agent::subscribe_with_snapshot(&state, &project_id) {
+                        Ok((snapshot, fresh)) => {
+                            rx = fresh;
+                            if out_tx
+                                .send(encode_chunk(&request_id, snapshot))
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        Err(error) => {
+                            let _ = out_tx
+                                .send(crate::rpc_ws::encode_exit_err(&request_id, &error))
+                                .await;
+                            break;
+                        }
+                    }
+                }
                 Err(broadcast::error::RecvError::Closed) => break,
             }
         }
@@ -238,11 +262,12 @@ pub async fn handle_with_scope(
                 Ok(id) => id.to_string(),
                 Err(err) => return RpcOutcome::Unary(Err(err)),
             };
-            match crate::project_agent::initial_snapshot_event(&state, &project_id) {
-                Ok(initial) => spawn_filtered_project_agent_stream(
+            match crate::project_agent::subscribe_with_snapshot(&state, &project_id) {
+                Ok((initial, rx)) => spawn_filtered_project_agent_stream(
+                    state,
                     project_id,
                     initial,
-                    state.events.project_agent.subscribe(),
+                    rx,
                     request_id,
                     out_tx,
                 ),
@@ -4978,6 +5003,77 @@ mod tests {
         cfg.logs_dir = tmp.join("userdata").join("logs");
         cfg.upstream_url = None;
         (Arc::new(AppState::from_config(cfg)), tmp)
+    }
+
+    #[tokio::test]
+    async fn lagged_project_agent_subscription_resnapshots_and_filters_other_hubs() {
+        let (state, tmp) = test_state();
+        let now = Utc::now().to_rfc3339();
+        state
+            .db
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .upsert_project(
+                "hub",
+                "group",
+                "Test",
+                tmp.to_str().unwrap(),
+                None,
+                "[]",
+                false,
+                None,
+                &now,
+                &now,
+            )
+            .unwrap();
+        let (initial, rx) = crate::project_agent::subscribe_with_snapshot(&state, "hub").unwrap();
+        for _ in 0..256 {
+            state
+                .events
+                .project_agent
+                .send(json!({"projectId":"other"}))
+                .unwrap();
+        }
+        let (tx, mut output) = mpsc::channel(8);
+        let RpcOutcome::Stream(handle) = spawn_filtered_project_agent_stream(
+            state.clone(),
+            "hub".into(),
+            initial,
+            rx,
+            "test".into(),
+            tx,
+        ) else {
+            panic!("stream expected")
+        };
+        let next = |raw: String| serde_json::from_str::<Value>(&raw).unwrap()["values"][0].clone();
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            for _ in 0..2 {
+                let event = next(output.recv().await.unwrap());
+                assert_eq!(event["type"], "snapshot");
+                assert_eq!(event["overview"]["projectId"], "hub");
+            }
+            for project_id in [None, Some("other"), Some("hub")] {
+                state
+                    .events
+                    .project_agent
+                    .send(
+                        json!({"type":"thread-index-upserted","projectId":project_id,"threads":[]}),
+                    )
+                    .unwrap();
+            }
+            assert_eq!(next(output.recv().await.unwrap())["projectId"], "hub");
+        })
+        .await
+        .unwrap();
+        drop(output);
+        tokio::time::timeout(std::time::Duration::from_secs(3), handle)
+            .await
+            .expect("closed socket should release the receiver")
+            .unwrap();
+        assert_eq!(state.events.project_agent.receiver_count(), 0);
+        let _ = std::fs::remove_dir_all(tmp);
     }
 
     async fn call_unary(

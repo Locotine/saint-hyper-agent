@@ -1824,6 +1824,7 @@ pub async fn handle(
         | "computer.getState"
         | "computer.listWindows"
         | "device.list"
+        | "device.screenshot"
         | "device.describeUi" => {
             RpcOutcome::Unary(super::observation::observe(&state, method, &payload).await)
         }
@@ -2463,7 +2464,7 @@ const COMPUTER_CONTROL_METHODS: &[&str] = &[
 ];
 const COMPUTER_CONTROL_UNSUPPORTED: &str = "No computer backend is available on this server.";
 
-/// Device pane methods that drive a simulator; only listing and UI description are served.
+/// Device pane methods that drive a simulator; observation methods are handled separately.
 const DEVICE_CONTROL_METHODS: &[&str] = &[
     "device.boot",
     "device.shutdown",
@@ -2477,7 +2478,6 @@ const DEVICE_CONTROL_METHODS: &[&str] = &[
     "device.installApp",
     "device.launchApp",
     "device.openUrl",
-    "device.screenshot",
     "device.scrollToElement",
     "device.startRecording",
     "device.stopRecording",

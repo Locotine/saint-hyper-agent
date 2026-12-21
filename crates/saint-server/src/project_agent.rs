@@ -55,13 +55,10 @@ fn publish_event(state: &AppState, event: Value) {
 const OVERVIEW_RECENT_OUTCOMES: usize = 8;
 
 fn build_overview(state: &AppState, project_id: &str) -> Result<Value, RpcError> {
-    let db = state
-        .db
-        .as_ref()
-        .ok_or_else(|| RpcError::new("Database unavailable"))?;
-    let guard = db
-        .lock()
-        .map_err(|_| RpcError::new("Database lock poisoned"))?;
+    with_db(state, |guard| read_overview(guard, project_id))
+}
+
+fn read_overview(guard: &saint_sqlite::SqliteStore, project_id: &str) -> Result<Value, RpcError> {
     let cfg = guard
         .get_project_agent_config_row(project_id)
         .map_err(|e| RpcError::new(e.to_string()))?;
@@ -113,14 +110,18 @@ fn build_overview(state: &AppState, project_id: &str) -> Result<Value, RpcError>
     }))
 }
 
-/// Builds the initial `snapshot` event for `projectAgent.subscribe`.
-pub fn initial_snapshot_event(state: &AppState, project_id: &str) -> Result<Value, RpcError> {
+/// Subscribe under the same SQLite lock as the snapshot so that a concurrent
+/// writer cannot publish between the initial read and receiver registration.
+pub(crate) fn subscribe_with_snapshot(
+    state: &AppState,
+    project_id: &str,
+) -> Result<(Value, tokio::sync::broadcast::Receiver<Value>), RpcError> {
     require_hub(state, project_id)?;
-    let overview = build_overview(state, project_id)?;
-    Ok(json!({
-        "type": "snapshot",
-        "overview": overview,
-    }))
+    with_db(state, |guard| {
+        let overview = read_overview(guard, project_id)?;
+        let rx = state.events.project_agent.subscribe();
+        Ok((json!({"type":"snapshot","overview":overview}), rx))
+    })
 }
 
 fn require_project_exists(state: &AppState, project_id: &str) -> Result<Value, RpcError> {
@@ -273,9 +274,22 @@ pub async fn handle(state: &AppState, method: &str, params: Value) -> Result<Val
         // Goals
         "projectAgent.startGoal" => handle_start_goal(state, params),
         "projectAgent.updateGoal" => handle_update_goal(state, params),
-        "projectAgent.pauseGoal" => handle_goal_status(state, params, "paused", "goal-paused"),
-        "projectAgent.resumeGoal" => handle_goal_status(state, params, "active", "goal-resumed"),
-        "projectAgent.stopGoal" => handle_goal_status(state, params, "stopped", "goal-stopped"),
+        "projectAgent.pauseGoal" => {
+            handle_goal_status(state, params, "paused", "goal-paused").await
+        }
+        "projectAgent.resumeGoal" => {
+            handle_goal_status(state, params, "active", "goal-resumed").await
+        }
+        "projectAgent.stopGoal" => {
+            // A disconnected WebSocket aborts its RPC task. Keep the goal transition,
+            // worker interrupts and replay receipt together under server ownership.
+            let state = state.clone();
+            tokio::spawn(async move {
+                handle_goal_status(&state, params, "stopped", "goal-stopped").await
+            })
+            .await
+            .map_err(|e| RpcError::new(format!("Goal stop task failed: {e}")))?
+        }
 
         // Tasks & Evidence
         "projectAgent.listTasks" => {
@@ -397,8 +411,8 @@ pub async fn handle(state: &AppState, method: &str, params: Value) -> Result<Val
             Ok(json!({ "threads": threads }))
         }
         "projectAgent.excludeThread" => handle_exclude_thread(state, params),
-        "projectAgent.backfillSummaries" => handle_backfill_summaries(state, params),
-        "projectAgent.refreshDigest" => handle_refresh_digest(state, params),
+        "projectAgent.backfillSummaries" => handle_refresh_digest(state, params, true).await,
+        "projectAgent.refreshDigest" => handle_refresh_digest(state, params, false).await,
         "projectAgent.resolveWorker" => handle_resolve_worker(state, params),
 
         // Git-versioned Library
@@ -1413,6 +1427,7 @@ async fn handle_delete(state: &AppState, params: Value) -> Result<Value, RpcErro
             .map_err(|e| RpcError::new(format!("Failed to delete hub coordinator data: {e}")))
     })?;
 
+    state.digest_refreshes.lock().await.remove(project_id);
     let library_left = if custom_lib.is_some() {
         // A user-chosen library folder is never moved or deleted.
         lib_root.exists().then_some(lib_root.clone())
@@ -1771,7 +1786,7 @@ async fn handle_restart_coordinator(state: &AppState, params: Value) -> Result<V
         ));
     }
     let shared = std::sync::Arc::new(state.clone());
-    let _ = crate::rpc::orchestration::dispatch_command(
+    crate::rpc::orchestration::dispatch_command(
         shared.clone(),
         json!({
             "type": "thread.session.stop",
@@ -1780,7 +1795,7 @@ async fn handle_restart_coordinator(state: &AppState, params: Value) -> Result<V
             "createdAt": now_iso(),
         }),
     )
-    .await;
+    .await?;
     if let Some(automation_id) = cfg.automation_id.as_deref().filter(|_| cfg.enabled) {
         crate::rpc::features::run_automation_now(&shared, automation_id).map_err(|e| {
             RpcError::new(format!("Failed to restart the coordinator: {}", e.message))
@@ -1932,7 +1947,7 @@ fn handle_update_goal(state: &AppState, params: Value) -> Result<Value, RpcError
     Ok(goal)
 }
 
-fn handle_goal_status(
+async fn handle_goal_status(
     state: &AppState,
     params: Value,
     status: &str,
@@ -1948,14 +1963,50 @@ fn handle_goal_status(
     if let Some(prev) = replay_receipt(state, request_id)? {
         return Ok(prev);
     }
-    let db = state
-        .db
-        .as_ref()
-        .ok_or_else(|| RpcError::new("Database unavailable"))?;
-    let goal = {
-        let guard = db
-            .lock()
-            .map_err(|_| RpcError::new("Database lock poisoned"))?;
+    require_hub(state, project_id)?;
+    let (goal, targets) = with_db(state, |guard| {
+        let current = guard
+            .get_project_agent_goal(project_id, goal_id)
+            .map_err(|e| RpcError::new(e.to_string()))?
+            .ok_or_else(|| RpcError::with_code("Project goal was not found.", "NOT_FOUND"))?;
+        if current["status"] == "stopped" && status != "stopped" {
+            return Err(RpcError::with_code(
+                "A stopped goal cannot be reopened.",
+                "INVALID_INPUT",
+            ));
+        }
+        let mut targets = std::collections::BTreeSet::new();
+        if status == "stopped" && current["status"] != "stopped" {
+            if let Some(cfg) = guard
+                .get_project_agent_config_row(project_id)
+                .map_err(|e| RpcError::new(e.to_string()))?
+            {
+                targets.insert(cfg.coordinator_thread_id);
+            }
+            let mut cursor = None;
+            loop {
+                let (tasks, next) = guard
+                    .list_project_agent_tasks(
+                        project_id,
+                        Some(goal_id),
+                        cursor.as_deref(),
+                        100,
+                        false,
+                    )
+                    .map_err(|e| RpcError::new(e.to_string()))?;
+                for task in tasks {
+                    if !matches!(task["status"].as_str(), Some("done" | "cancelled")) {
+                        if let Some(id) = task["assignedThreadId"].as_str() {
+                            targets.insert(id.to_owned());
+                        }
+                    }
+                }
+                cursor = next;
+                if cursor.is_none() {
+                    break;
+                }
+            }
+        }
         let goal = guard
             .update_project_agent_goal(
                 project_id,
@@ -1985,8 +2036,31 @@ fn handle_goal_status(
             state,
             json!({ "type": "activity-appended", "activity": act }),
         );
-        goal
-    };
+        Ok((goal, targets))
+    })?;
+    if !targets.is_empty() {
+        let shared = std::sync::Arc::new(state.clone());
+        for thread_id in targets {
+            // Dispatching an interrupt for an idle thread would fabricate an interrupted session.
+            if state.turn_runtime.has_active_turn(&thread_id).await
+                || state.turn_runtime.has_queued_turns(&thread_id).await
+                || state
+                    .active_turn_cancels
+                    .lock()
+                    .await
+                    .contains_key(&thread_id)
+            {
+                crate::rpc::orchestration::dispatch_command(
+                    shared.clone(),
+                    json!({
+                        "type":"thread.turn.interrupt", "threadId":thread_id,
+                        "commandId":Uuid::new_v4().to_string(), "createdAt":now_iso()
+                    }),
+                )
+                .await?;
+            }
+        }
+    }
     save_receipt(state, request_id, project_id, activity_kind, &goal);
     Ok(goal)
 }
@@ -2063,9 +2137,6 @@ fn handle_update_task(state: &AppState, params: Value) -> Result<Value, RpcError
         .get("expectedRevision")
         .and_then(Value::as_i64)
         .ok_or_else(|| RpcError::with_code("expectedRevision is required", "INVALID_INPUT"))?;
-    if let Some(prev) = replay_receipt(state, request_id)? {
-        return Ok(prev);
-    }
     let title = opt_str(&params, "title");
     let description = match params.get("description") {
         Some(Value::String(s)) => Some(Some(s.as_str())),
@@ -2099,6 +2170,23 @@ fn handle_update_task(state: &AppState, params: Value) -> Result<Value, RpcError
         let guard = db
             .lock()
             .map_err(|_| RpcError::new("Database lock poisoned"))?;
+        let tx = guard
+            .connection()
+            .unchecked_transaction()
+            .map_err(|e| RpcError::new(e.to_string()))?;
+        if let Some((operation, prev)) = guard
+            .get_project_agent_receipt(request_id)
+            .map_err(|e| RpcError::new(e.to_string()))?
+        {
+            if operation != "updateTask" || prev["projectId"] != project_id || prev["id"] != task_id
+            {
+                return Err(RpcError::with_code(
+                    "Request ID already used for another operation or task.",
+                    "CONFLICT",
+                ));
+            }
+            return Ok(prev);
+        }
         let task = guard
             .update_project_agent_task(
                 project_id,
@@ -2134,6 +2222,10 @@ fn handle_update_task(state: &AppState, params: Value) -> Result<Value, RpcError
                 ),
             )
             .map_err(|e| RpcError::new(e.to_string()))?;
+        guard
+            .put_project_agent_receipt(request_id, project_id, "updateTask", &task)
+            .map_err(|e| RpcError::new(e.to_string()))?;
+        tx.commit().map_err(|e| RpcError::new(e.to_string()))?;
         publish_event(state, json!({ "type": "task-upserted", "task": task }));
         publish_event(
             state,
@@ -2141,7 +2233,6 @@ fn handle_update_task(state: &AppState, params: Value) -> Result<Value, RpcError
         );
         task
     };
-    save_receipt(state, request_id, project_id, "updateTask", &task);
     Ok(task)
 }
 
@@ -2330,28 +2421,143 @@ fn handle_exclude_thread(state: &AppState, params: Value) -> Result<Value, RpcEr
     Ok(entry)
 }
 
-fn handle_backfill_summaries(state: &AppState, params: Value) -> Result<Value, RpcError> {
+type DigestLock = std::sync::Arc<tokio::sync::Mutex<Option<(String, Option<std::time::Instant>)>>>;
+pub(crate) type DigestRefreshes = tokio::sync::Mutex<std::collections::HashMap<String, DigestLock>>;
+
+// Only project the fields needed for generation. Activity source metadata and document
+// contents must not be forwarded to a provider.
+fn digest_input(
+    db: &saint_sqlite::SqliteStore,
+    id: &str,
+) -> Result<Value, saint_sqlite::SqliteStoreError> {
+    let (activity, _) = db.list_project_agent_activity(id, None, 40)?;
+    let activity: Vec<_> = activity
+        .iter()
+        .filter(|a| a["kind"] != "wake-skipped")
+        .map(|a| json!({"id":a["id"],"sequence":a["sequence"],"summary":a["summary"]}))
+        .collect();
+    let (tasks, _) = db.list_project_agent_tasks(id, None, None, 100, false)?;
+    let tasks: Vec<_> = tasks
+        .iter()
+        .map(|t| json!({"id":t["id"],"revision":t["revision"],"status":t["status"]}))
+        .collect();
+    let documents: Vec<_> = db
+        .list_project_agent_documents(id, None)?
+        .iter()
+        .map(|d| json!({"path":d["logicalPath"],"revision":d["revision"],"hash":d["contentHash"]}))
+        .collect();
+    let mut threads = db.list_project_agent_thread_index(id)?;
+    threads.retain(|row| row["excluded"] == false);
+    Ok(json!({"activity":activity,"tasks":tasks,"documents":documents,"threads":threads}))
+}
+
+fn digest_output(result: Value, data: &Value) -> (String, Vec<Value>) {
+    let mut items = Vec::new();
+    for (index, item) in result["focusItems"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
+        let Some(source) = item["source"].as_str() else {
+            continue;
+        };
+        let known = |list: &str, key: &str| {
+            data[list]
+                .as_array()
+                .is_some_and(|rows| rows.iter().any(|row| row[key] == source))
+        };
+        let field = match item["kind"].as_str() {
+            Some("task") if known("tasks", "id") => Some("taskId"),
+            Some("artifact") if known("documents", "path") => Some("artifactPath"),
+            Some("message") if known("threads", "threadId") => Some("sourceThreadId"),
+            Some("blocker")
+                if known("activity", "id")
+                    || known("tasks", "id")
+                    || known("documents", "path")
+                    || known("threads", "threadId") =>
+            {
+                None
+            }
+            _ => continue,
+        };
+        let id = format!("focus-{index}-{source}");
+        let id = if id.encode_utf16().count() > 128 {
+            format!("focus-{index}-{}", content_sha256(source))
+        } else {
+            id
+        };
+        let mut focus = json!({"id":id,"title":item["title"],"kind":item["kind"],"pinned":false});
+        if let Some(field) = field {
+            focus[field] = json!(source);
+        }
+        items.push(focus);
+    }
+    (
+        result["summary"]
+            .as_str()
+            .expect("validated digest summary")
+            .trim()
+            .to_owned(),
+        items,
+    )
+}
+
+fn digest_profile_key(settings: &Value) -> String {
+    let selection = &settings["textGenerationModelSelection"];
+    let (provider, instance) = crate::rpc::text_generation::selected_profile(settings, selection);
+    content_sha256(
+        &json!([
+            selection,
+            settings["providerInstances"][instance],
+            settings["providers"][provider]
+        ])
+        .to_string(),
+    )
+}
+
+async fn handle_refresh_digest(
+    state: &AppState,
+    params: Value,
+    backfill: bool,
+) -> Result<Value, RpcError> {
     let request_id = req_str(&params, "requestId")?;
     let project_id = req_str(&params, "projectId")?;
+    require_hub(state, project_id)?;
+    let lock = state
+        .digest_refreshes
+        .lock()
+        .await
+        .entry(project_id.to_owned())
+        .or_default()
+        .clone();
+    let mut cache = lock.lock().await;
     if let Some(prev) = replay_receipt(state, request_id)? {
         return Ok(prev);
     }
-    let _ = require_project_exists(state, project_id)?;
-    {
-        let db = state
-            .db
-            .as_ref()
-            .ok_or_else(|| RpcError::new("Database unavailable"))?;
-        let guard = db
-            .lock()
-            .map_err(|_| RpcError::new("Database lock poisoned"))?;
-        let coord_tid = guard
-            .get_project_agent_config_row(project_id)
-            .map_err(|e| RpcError::new(e.to_string()))?
-            .map(|c| c.coordinator_thread_id);
-        let upserted = guard
-            .backfill_project_agent_thread_index(project_id, coord_tid.as_deref())
-            .map_err(|e| RpcError::new(e.to_string()))?;
+    require_hub(state, project_id)?;
+    let settings = crate::rpc::server_and_provider::load_settings(state);
+    let selection = &settings["textGenerationModelSelection"];
+    let profile_key = digest_profile_key(&settings);
+    let db_error = |e: saint_sqlite::SqliteStoreError| RpcError::new(e.to_string());
+    let (input, previous, summarized, pending) = with_db(state, |guard| {
+        let mut upserted = if backfill {
+            guard
+                .backfill_project_agent_thread_index(project_id)
+                .map_err(db_error)?
+        } else {
+            Vec::new()
+        };
+        let (changed, summarized, pending) = guard
+            .index_project_agent_threads(project_id)
+            .map_err(db_error)?;
+        // A reindexed thread supersedes its backfill row. Only scan the bounded batch.
+        upserted.retain(|row| {
+            !changed
+                .iter()
+                .any(|entry| row["threadId"] == entry["threadId"])
+        });
+        upserted.extend(changed);
         if !upserted.is_empty() {
             publish_event(
                 state,
@@ -2362,66 +2568,106 @@ fn handle_backfill_summaries(state: &AppState, params: Value) -> Result<Value, R
                 }),
             );
         }
-        let digest = guard
-            .refresh_project_agent_digest(project_id)
-            .map_err(|e| RpcError::new(e.to_string()))?;
-        publish_event(
-            state,
-            json!({ "type": "digest-upserted", "digest": digest }),
+        Ok((
+            digest_input(guard, project_id).map_err(db_error)?,
+            guard
+                .get_project_agent_digest(project_id)
+                .map_err(db_error)?
+                .unwrap_or(Value::Null),
+            summarized,
+            pending,
+        ))
+    })?;
+    let signature =
+        |digest: &Value| content_sha256(&json!([profile_key, input, digest]).to_string());
+    let unchanged = cache.as_ref().is_some_and(|(key, retry)| {
+        *key == signature(&previous) && retry.map_or(true, |time| std::time::Instant::now() < time)
+    });
+    if !unchanged {
+        // Document metadata and thread state invalidate the cache, but only send
+        // recent activity and bounded task/thread references to the provider.
+        let mut data = json!({
+            "activity": input["activity"],
+            "tasks": input["tasks"],
+            "threadIds": input["threads"].as_array().into_iter().flatten()
+                .take(100)
+                .map(|row| &row["threadId"]).collect::<Vec<_>>(),
+        });
+        data["previousSummary"] = previous["summary"].clone();
+        data["pinnedFocus"] = Value::Array(
+            previous["focusItems"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|i| i["pinned"] == true)
+                .map(|i| i["title"].clone())
+                .collect(),
         );
+        data["coverage"] = json!({"summarized":summarized,"pending":pending});
+        let generation = crate::rpc::text_generation::generate(
+            state,
+            "projectAgent.refreshDigest",
+            &json!({"textGenerationModelSelection":selection,"data":data}),
+        )
+        .await
+        .map(|result| digest_output(result, &input))
+        .map_err(|e| e.message.chars().take(1000).collect::<String>());
+        if digest_profile_key(&crate::rpc::server_and_provider::load_settings(state)) != profile_key
+        {
+            return Err(RpcError::with_code(
+                "Text generation settings changed during refresh.",
+                "CONFLICT",
+            ));
+        }
+        // Never hold SQLite across provider I/O. Reject a stale response, including
+        // when the hub was deleted or a different digest replaced the previous row.
+        with_db(state, |guard| {
+            if !guard
+                .get_project_json(project_id)
+                .map_err(db_error)?
+                .is_some_and(|p| p["kind"] == "group")
+                || guard
+                    .get_project_agent_digest(project_id)
+                    .map_err(db_error)?
+                    .unwrap_or(Value::Null)
+                    != previous
+                || digest_input(guard, project_id).map_err(db_error)? != input
+            {
+                return Err(RpcError::with_code(
+                    "Project changed during digest generation. Refresh again.",
+                    "CONFLICT",
+                ));
+            }
+            let failed = generation.is_err();
+            let digest = guard
+                .refresh_project_agent_digest(project_id, summarized, pending, generation)
+                .map_err(db_error)?;
+            // Collapse rapid backfill/refresh pairs but allow recovery after transient errors.
+            *cache = Some((
+                signature(&digest),
+                failed.then(|| std::time::Instant::now() + std::time::Duration::from_secs(30)),
+            ));
+            if previous != digest {
+                publish_event(
+                    state,
+                    json!({ "type": "digest-upserted", "digest": digest }),
+                );
+            }
+            Ok(())
+        })?;
     }
     let overview = build_overview(state, project_id)?;
     save_receipt(
         state,
         request_id,
         project_id,
-        "backfillSummaries",
+        if backfill {
+            "backfillSummaries"
+        } else {
+            "refreshDigest"
+        },
         &overview,
     );
-    Ok(overview)
-}
-
-fn handle_refresh_digest(state: &AppState, params: Value) -> Result<Value, RpcError> {
-    let request_id = req_str(&params, "requestId")?;
-    let project_id = req_str(&params, "projectId")?;
-    if let Some(prev) = replay_receipt(state, request_id)? {
-        return Ok(prev);
-    }
-    let _ = require_project_exists(state, project_id)?;
-    {
-        let db = state
-            .db
-            .as_ref()
-            .ok_or_else(|| RpcError::new("Database unavailable"))?;
-        let guard = db
-            .lock()
-            .map_err(|_| RpcError::new("Database lock poisoned"))?;
-        let digest = guard
-            .refresh_project_agent_digest(project_id)
-            .map_err(|e| RpcError::new(e.to_string()))?;
-        let act = guard
-            .append_project_agent_activity(
-                project_id,
-                "digest-updated",
-                "system",
-                None,
-                None,
-                None,
-                None,
-                "Refreshed project digest.",
-            )
-            .map_err(|e| RpcError::new(e.to_string()))?;
-        publish_event(
-            state,
-            json!({ "type": "digest-upserted", "digest": digest }),
-        );
-        publish_event(
-            state,
-            json!({ "type": "activity-appended", "activity": act }),
-        );
-    }
-    let overview = build_overview(state, project_id)?;
-    save_receipt(state, request_id, project_id, "refreshDigest", &overview);
     Ok(overview)
 }
 
@@ -3201,6 +3447,242 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn task_update_commits_activity_and_receipt_only_with_the_revision() {
+        let (state, tmp) = isolated_state();
+        configured_hub(&state, &tmp).await;
+        let goal = handle_start_goal(
+            &state,
+            json!({"requestId":"goal","projectId":"hub-1","objective":"Ship"}),
+        )
+        .unwrap();
+        let task = handle_create_task(
+            &state,
+            json!({"requestId":"task","projectId":"hub-1","goalId":goal["id"],"title":"Before"}),
+        )
+        .unwrap();
+        let update = json!({"requestId":"edit","projectId":"hub-1","taskId":task["id"],"expectedRevision":1,"title":"After"});
+        for (table, action) in [
+            ("project_agent_tasks", "UPDATE"),
+            ("project_agent_activity", "INSERT"),
+            ("project_agent_receipts", "INSERT"),
+        ] {
+            let sql = if action == "UPDATE" {
+                "RAISE(IGNORE)"
+            } else {
+                "RAISE(ABORT, 'write failed')"
+            };
+            state
+                .db
+                .as_ref()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .connection()
+                .execute_batch(&format!(
+                "CREATE TEMP TRIGGER deny_write BEFORE {action} ON {table} BEGIN SELECT {sql}; END;"
+            ))
+                .unwrap();
+            let err = handle_update_task(&state, update.clone()).unwrap_err();
+            if action == "UPDATE" {
+                assert_eq!(err.code.as_deref(), Some("CONFLICT"));
+            }
+            assert!(replay_receipt(&state, "edit").unwrap().is_none());
+            assert!(activity_summaries(&state, "task-updated").is_empty());
+            let db = state.db.as_ref().unwrap().lock().unwrap();
+            db.connection()
+                .execute_batch("DROP TRIGGER deny_write")
+                .unwrap();
+            assert_eq!(
+                db.get_project_agent_task("hub-1", task["id"].as_str().unwrap())
+                    .unwrap()
+                    .unwrap(),
+                task
+            );
+        }
+        let saved = handle_update_task(&state, update.clone()).unwrap();
+        assert_eq!(saved["revision"], 2);
+        assert_eq!(handle_update_task(&state, update.clone()).unwrap(), saved);
+        let mut other = update.clone();
+        other["projectId"] = json!("other");
+        assert_eq!(
+            handle_update_task(&state, other)
+                .unwrap_err()
+                .code
+                .as_deref(),
+            Some("CONFLICT")
+        );
+        let mut stale = update;
+        stale["requestId"] = json!("stale");
+        assert_eq!(
+            handle_update_task(&state, stale)
+                .unwrap_err()
+                .code
+                .as_deref(),
+            Some("CONFLICT")
+        );
+        assert_eq!(activity_summaries(&state, "task-updated").len(), 1);
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[tokio::test]
+    async fn stop_goal_audits_only_real_coordinator_interrupts_even_on_replay() {
+        for live in [false, true] {
+            let (state, tmp) = isolated_state();
+            let state = std::sync::Arc::new(state);
+            let (coordinator, _) = configured_hub(&state, &tmp).await;
+            let goal = handle_start_goal(
+                &state,
+                json!({"requestId":"goal","projectId":"hub-1","objective":"Ship"}),
+            )
+            .unwrap();
+            let (tx, mut rx) = tokio::sync::oneshot::channel();
+            if live {
+                state
+                    .active_turn_cancels
+                    .lock()
+                    .await
+                    .insert(coordinator.clone(), tx);
+            }
+            let mut events = state.events.orchestration.subscribe();
+            let stop = json!({"requestId":"stop","projectId":"hub-1","goalId":goal["id"],"expectedRevision":1});
+            for _ in 0..2 {
+                handle(&state, "projectAgent.stopGoal", stop.clone())
+                    .await
+                    .unwrap();
+            }
+            if live {
+                rx.try_recv().unwrap();
+            }
+            // Drain the actual events synchronously so reactor scheduling cannot skew the count.
+            let mut interrupts = 0;
+            while let Ok(event) = events.try_recv() {
+                if event["aggregateId"] == coordinator {
+                    assert_eq!(event["type"], "thread.turn-interrupt-requested");
+                    interrupts += 1;
+                    wake::handle_orchestration_event(&state, &event).await;
+                }
+            }
+            assert_eq!(interrupts, usize::from(live));
+            assert_eq!(activity_summaries(&state, "wake-skipped").len(), interrupts);
+            std::fs::remove_dir_all(tmp).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn stop_goal_survives_rpc_abort_and_interrupts_only_live_goal_workers() {
+        let (state, tmp) = isolated_state();
+        let (coordinator, _) = configured_hub(&state, &tmp).await;
+        let goal = handle_start_goal(
+            &state,
+            json!({"requestId":"goal","projectId":"hub-1","objective":"Ship"}),
+        )
+        .unwrap();
+        for worker in ["worker-a", "worker-b", "finished", "idle"] {
+            let task = handle_create_task(
+                &state,
+                json!({"requestId":worker,"projectId":"hub-1","goalId":goal["id"],"title":worker}),
+            )
+            .unwrap();
+            state.db.as_ref().unwrap().lock().unwrap().connection().execute(
+                "UPDATE project_agent_tasks SET assigned_thread_id=?1,status=?2 WHERE task_id=?3",
+                [worker,if worker=="finished" {"done"} else {"running"},task["id"].as_str().unwrap()]
+            ).unwrap();
+        }
+        let mut events = state.events.orchestration.subscribe();
+        let mut cancels = state.active_turn_cancels.lock().await;
+        let mut live = Vec::new();
+        for id in [coordinator.as_str(), "worker-a", "worker-b"] {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            cancels.insert(id.into(), tx);
+            live.push(rx);
+        }
+        for id in ["finished", "unrelated"] {
+            let (tx, _rx) = tokio::sync::oneshot::channel();
+            cancels.insert(id.into(), tx);
+        }
+        let stop = json!({"requestId":"stop","projectId":"hub-1","goalId":goal["id"],"expectedRevision":1});
+        let client = tokio::spawn({
+            let state = state.clone();
+            let stop = stop.clone();
+            async move { handle(&state, "projectAgent.stopGoal", stop).await }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            wait_for(|| !activity_summaries(&state, "goal-stopped").is_empty()).await;
+            client.abort();
+            assert!(client.await.unwrap_err().is_cancelled());
+            drop(cancels);
+            for rx in live {
+                rx.await.unwrap();
+            }
+            wait_for(|| replay_receipt(&state, "stop").unwrap().is_some()).await;
+        })
+        .await
+        .unwrap();
+        let remaining = state.active_turn_cancels.lock().await;
+        assert!(remaining.contains_key("finished") && remaining.contains_key("unrelated"));
+        drop(remaining);
+        assert_eq!(
+            handle(&state, "projectAgent.stopGoal", stop).await.unwrap()["status"],
+            "stopped"
+        );
+        assert_eq!(activity_summaries(&state, "goal-stopped").len(), 1);
+        let mut interrupted = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if event["type"] == "thread.turn-interrupt-requested" {
+                interrupted.push(event["aggregateId"].as_str().unwrap().to_owned());
+            }
+        }
+        interrupted.sort();
+        let mut expected = vec![coordinator, "worker-a".into(), "worker-b".into()];
+        expected.sort();
+        assert_eq!(interrupted, expected);
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[tokio::test]
+    async fn restart_does_not_run_heartbeat_or_record_success_when_session_clear_fails() {
+        let (state, tmp) = isolated_state();
+        let (coordinator, automation) = configured_hub(&state, &tmp).await;
+        {
+            let db = state.db.as_ref().unwrap().lock().unwrap();
+            db.upsert_provider_session_runtime(
+                &coordinator,
+                "codex",
+                None,
+                "read-only",
+                "idle",
+                None,
+                None,
+                &now_iso(),
+            )
+            .unwrap();
+            db.connection()
+                .execute_batch(
+                    "CREATE TEMP TRIGGER deny_clear BEFORE DELETE ON provider_session_runtime
+                 BEGIN SELECT RAISE(ABORT, 'simulated write failure'); END;",
+                )
+                .unwrap();
+        }
+        let result = handle(
+            &state,
+            "projectAgent.restartCoordinator",
+            json!({"projectId":"hub-1","requestId":"failed-restart"}),
+        )
+        .await;
+        assert!(result
+            .unwrap_err()
+            .message
+            .contains("Failed to clear provider session"));
+        assert!(heartbeat_runs(&state, &automation).is_empty());
+        assert!(replay_receipt(&state, "failed-restart").unwrap().is_none());
+        assert!(!activity_summaries(&state, "config-updated")
+            .iter()
+            .any(|s| s == "Restarted coordinator."));
+        drop(state);
+        let _ = std::fs::remove_dir_all(tmp);
+    }
+
+    #[tokio::test]
     async fn coordinator_checkins_are_logged_and_model_changes_run_the_heartbeat() {
         let (state, tmp) = isolated_state();
         let (coordinator, automation_id) = configured_hub(&state, &tmp).await;
@@ -3360,7 +3842,7 @@ mod tests {
                 .await
                 .is_err());
         }
-        assert!(initial_snapshot_event(&state, "repo-1").is_err());
+        assert!(subscribe_with_snapshot(&state, "repo-1").is_err());
 
         // Configure rejects non-group projects and accepts group hubs.
         let non_group = handle(
@@ -3406,6 +3888,107 @@ mod tests {
         assert_eq!(
             configured["recentOutcomes"][0]["summary"],
             "Configured Project Coordinator."
+        );
+        let mut settings = crate::rpc::server_and_provider::load_settings(&state);
+        settings["providers"]["codex"]["enabled"] = json!(false);
+        *state.settings_cache.write().unwrap() = Some(settings);
+        let mut events = state.events.project_agent.subscribe();
+        let refreshed = handle(
+            &state,
+            "projectAgent.refreshDigest",
+            json!({
+                "projectId": "hub-1", "requestId": "req-refresh"
+            }),
+        )
+        .await
+        .expect("refresh digest");
+        assert_eq!(refreshed["recentOutcomes"], configured["recentOutcomes"]);
+        assert_eq!(refreshed["digest"]["generationState"], "failed");
+        assert_eq!(refreshed["digest"]["lastError"], "Codex is disabled.");
+        assert_eq!(
+            refreshed["digest"]["summary"],
+            configured["digest"]["summary"]
+        );
+        assert_eq!(events.try_recv().unwrap()["type"], "digest-upserted");
+        let repeated = handle(
+            &state,
+            "projectAgent.refreshDigest",
+            json!({"projectId":"hub-1","requestId":"repeat"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(repeated["digest"], refreshed["digest"]);
+        assert!(events.try_recv().is_err());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let bin = tmp.join("digest-fixture");
+            let home = tmp.join("digest-home");
+            std::fs::create_dir_all(&home).unwrap();
+            std::fs::write(home.join("auth.json"), "{}").unwrap();
+            std::fs::write(&bin, r#"#!/bin/sh
+set -eu
+test "$5" = read-only
+test "$7" = fixture
+grep -q 'Coordinator is ready.'
+printf '%s' '{"summary":"Updated","focusItems":[{"kind":"task","title":"Unknown","source":"missing"},{"kind":"artifact","title":"Instructions","source":"instructions.md"}]}' > "$9"
+"#).unwrap();
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let mut settings = crate::rpc::server_and_provider::load_settings(&state);
+            settings["providers"]["codex"] =
+                json!({"enabled":true,"binaryPath":bin,"homePath":home});
+            settings["textGenerationModelSelection"]["model"] = json!("fixture");
+            *state.settings_cache.write().unwrap() = Some(settings);
+            // Poll until the fixture has started, then mutate the snapshot while the
+            // request is suspended. The old result must never be saved or published.
+            let stale = handle(
+                &state,
+                "projectAgent.refreshDigest",
+                json!({"projectId":"hub-1","requestId":"stale"}),
+            );
+            tokio::pin!(stale);
+            tokio::select! {
+                biased;
+                result = &mut stale => panic!("expected provider I/O, got {result:?}"),
+                _ = std::future::ready(()) => {}
+            }
+            state
+                .db
+                .as_ref()
+                .unwrap()
+                .try_lock()
+                .unwrap()
+                .append_project_agent_activity(
+                    "hub-1",
+                    "config-updated",
+                    "user",
+                    None,
+                    None,
+                    None,
+                    None,
+                    "Changed",
+                )
+                .unwrap();
+            assert_eq!(stale.await.unwrap_err().code.as_deref(), Some("CONFLICT"));
+            assert!(events.try_recv().is_err());
+            let recovered = handle(
+                &state,
+                "projectAgent.refreshDigest",
+                json!({"projectId":"hub-1","requestId":"retry"}),
+            )
+            .await
+            .unwrap();
+            let digest = &recovered["digest"];
+            assert_eq!(digest["summary"], "Updated", "{digest}");
+            assert!(digest["lastError"].is_null());
+            assert_eq!(digest["focusItems"].as_array().unwrap().len(), 1);
+            assert_eq!(digest["focusItems"][0]["artifactPath"], "instructions.md");
+            assert_eq!(events.try_recv().unwrap()["type"], "digest-upserted");
+        }
+        *state.settings_cache.write().unwrap() = None;
+        assert_eq!(
+            refreshed["digest"]["coverageToSequence"],
+            configured["recentOutcomes"][0]["sequence"]
         );
         let automation_id = configured["config"]["automationId"]
             .as_str()
@@ -3620,6 +4203,27 @@ mod tests {
         assert_eq!(threads["threads"].as_array().unwrap().len(), 1);
         assert_eq!(threads["threads"][0]["summaryStatus"], "covered");
 
+        let (cancel, mut cancelled) = tokio::sync::oneshot::channel();
+        state
+            .active_turn_cancels
+            .lock()
+            .await
+            .insert(coordinator_thread_id.to_owned(), cancel);
+        let stop =
+            json!({"projectId":"hub-1","goalId":goal_id,"requestId":"stop","expectedRevision":1});
+        let stopped = handle(&state, "projectAgent.stopGoal", stop.clone())
+            .await
+            .unwrap();
+        cancelled.try_recv().unwrap();
+        assert_eq!(stopped["status"], "stopped");
+        assert_eq!(
+            handle(&state, "projectAgent.stopGoal", stop).await.unwrap(),
+            stopped
+        );
+        for method in ["projectAgent.resumeGoal", "projectAgent.pauseGoal"] {
+            let error = handle(&state,method,json!({"projectId":"hub-1","goalId":goal_id,"requestId":method,"expectedRevision":2})).await.unwrap_err();
+            assert_eq!(error.code.as_deref(), Some("INVALID_INPUT"));
+        }
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -1664,9 +1664,10 @@ impl SqliteStore {
         rate_limit_per_minute: i64,
         concurrency_limit: i64,
     ) -> Result<ExternalMcpIntegrationRecord, SqliteStoreError> {
+        let tx = self.conn.unchecked_transaction()?;
         let now = now_iso();
         let caps_json = serde_json::to_string(capabilities).unwrap_or_else(|_| "[]".to_string());
-        self.conn.execute(
+        tx.execute(
             "INSERT INTO external_mcp_integrations (
                integration_id, name, audience, client_kind, credential_hash, capabilities_json,
                created_at, expires_at, last_used_at, paired_at, revoked_at,
@@ -1690,20 +1691,23 @@ impl SqliteStore {
         )?;
         if project_scope == "selected" {
             for pid in project_ids {
-                self.conn.execute(
+                tx.execute(
                     "INSERT OR IGNORE INTO external_mcp_integration_projects (integration_id, project_id)
                      VALUES (?1, ?2)",
                     params![integration_id, pid],
                 )?;
             }
         }
-        self.conn.execute(
+        tx.execute(
             "INSERT INTO external_mcp_pairing_codes (pairing_hash, integration_id, created_at, expires_at, consumed_at)
              VALUES (?1, ?2, ?3, ?4, NULL)",
             params![pairing_hash, integration_id, now, pairing_expires_at],
         )?;
-        self.get_external_mcp_integration_record(integration_id)?
-            .ok_or_else(|| SqliteStoreError::Sqlite(rusqlite::Error::QueryReturnedNoRows))
+        let created = self
+            .get_external_mcp_integration_record(integration_id)?
+            .ok_or_else(|| SqliteStoreError::Sqlite(rusqlite::Error::QueryReturnedNoRows))?;
+        tx.commit()?;
+        Ok(created)
     }
 
     pub fn get_external_mcp_integration_record(
@@ -1791,17 +1795,19 @@ impl SqliteStore {
         &self,
         integration_id: &str,
     ) -> Result<bool, SqliteStoreError> {
+        let tx = self.conn.unchecked_transaction()?;
         let now = now_iso();
-        self.conn.execute(
+        tx.execute(
             "DELETE FROM external_mcp_pairing_codes WHERE integration_id = ?1",
             params![integration_id],
         )?;
-        let changed = self.conn.execute(
+        let changed = tx.execute(
             "UPDATE external_mcp_integrations
              SET revoked_at = ?1, credential_hash = NULL
              WHERE integration_id = ?2 AND revoked_at IS NULL",
             params![now, integration_id],
         )?;
+        tx.commit()?;
         Ok(changed > 0)
     }
 
@@ -1811,6 +1817,7 @@ impl SqliteStore {
         pairing_hash: &str,
         pairing_expires_at: &str,
     ) -> Result<Option<ExternalMcpIntegrationRecord>, SqliteStoreError> {
+        let tx = self.conn.unchecked_transaction()?;
         let Some(record) = self.get_external_mcp_integration_record(integration_id)? else {
             return Ok(None);
         };
@@ -1818,16 +1825,17 @@ impl SqliteStore {
             return Ok(None);
         }
         let now = now_iso();
-        self.conn.execute(
+        tx.execute(
             "DELETE FROM external_mcp_pairing_codes WHERE integration_id = ?1",
             params![integration_id],
         )?;
-        self.conn.execute(
+        tx.execute(
             "INSERT INTO external_mcp_pairing_codes (pairing_hash, integration_id, created_at, expires_at, consumed_at)
              VALUES (?1, ?2, ?3, ?4, NULL)",
             params![pairing_hash, integration_id, now, pairing_expires_at],
         )?;
-        self.get_external_mcp_integration_record(integration_id)
+        tx.commit()?;
+        Ok(Some(record))
     }
 }
 
@@ -2514,6 +2522,48 @@ mod tests {
             .expect("create");
         assert_eq!(rec.allowed_projects.len(), 1);
         assert_eq!(rec.allowed_projects[0].title, "Saint");
+
+        // A failed insert must neither strand a new integration nor invalidate
+        // the existing pairing code halfway through rotation.
+        let expiry = "2099-01-02T00:00:00.000Z";
+        assert!(store
+            .create_external_mcp_integration(
+                "mcp-2",
+                "Other",
+                "codex",
+                &[],
+                "all",
+                &[],
+                expiry,
+                &sha256_hex("code-1"),
+                expiry,
+                60,
+                4,
+            )
+            .is_err());
+        assert!(store
+            .get_external_mcp_integration_record("mcp-2")
+            .unwrap()
+            .is_none());
+        store
+            .conn
+            .execute_batch(
+                "CREATE TEMP TRIGGER reject_rotation BEFORE INSERT ON external_mcp_pairing_codes
+             BEGIN SELECT RAISE(ABORT, 'simulated write failure'); END;",
+            )
+            .unwrap();
+        assert!(store
+            .refresh_external_mcp_pairing_code("mcp-1", &sha256_hex("code-2"), expiry)
+            .is_err());
+        let original: String = store.conn.query_row(
+            "SELECT pairing_hash FROM external_mcp_pairing_codes WHERE integration_id = 'mcp-1'",
+            [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(original, sha256_hex("code-1"));
+        store
+            .conn
+            .execute_batch("DROP TRIGGER reject_rotation")
+            .unwrap();
 
         let refreshed = store
             .refresh_external_mcp_pairing_code(

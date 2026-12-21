@@ -10,7 +10,7 @@ pub mod orchestration;
 mod project_import;
 pub mod projects_and_git;
 pub mod server_and_provider;
-mod text_generation;
+pub(crate) mod text_generation;
 
 use std::sync::Arc;
 
@@ -22,6 +22,27 @@ use crate::{
     rpc_ws::{encode_chunk, RpcError, RpcOutcome},
     AppState,
 };
+
+struct Scratch(std::path::PathBuf);
+
+impl Scratch {
+    fn create(purpose: &'static str) -> std::io::Result<Self> {
+        let path = std::env::temp_dir().join(format!("saint-{purpose}-{}", uuid::Uuid::new_v4()));
+        let builder = &mut std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(builder, 0o700);
+        builder.create(&path)?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        if let Err(error) = std::fs::remove_dir_all(&self.0) {
+            tracing::warn!(%error, "Could not remove RPC scratch directory");
+        }
+    }
+}
 
 pub fn validate_effort_value(val: &Value, context: &str) -> Result<(), RpcError> {
     let selection: ModelSelection = serde_json::from_value(val.clone())

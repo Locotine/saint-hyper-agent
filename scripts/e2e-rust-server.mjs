@@ -461,6 +461,43 @@ async function runCoreSuite() {
       )
         throw new Error("Incorrect observation or capability state");
     });
+    await check("Observation-only host refuses input and preserves typed failures", async () => {
+      await assert.rejects(ws.call("computer.click", { x: 1, y: 1 }), (error) => {
+        const failure = JSON.parse(error.message).cause[0].error;
+        assert.equal(failure.code, "UNSUPPORTED");
+        assert.equal(failure.retryable, false);
+        return true;
+      });
+      const status = await ws.call("computer.getStatus");
+      assert.equal(status.capabilities.input, false);
+      assert.equal(status.health.status, "connected");
+    });
+
+    await check(
+      "Stacked Git action fails before starting a phase outside a repository",
+      async () => {
+        const actionId = randomUUID();
+        await assert.rejects(
+          ws.call("git.runStackedAction", {
+            actionId,
+            cwd: path.join(home, "missing-checkout"),
+            action: "commit",
+          }),
+          (error) => {
+            const failure = JSON.parse(error.message).cause[0].error;
+            assert.equal(failure.cause.failures[0].error._tag, "GitCommandError");
+            return true;
+          },
+        );
+        const events = ws.chunks.filter((item) => item.actionId === actionId);
+        assert.deepEqual(
+          events.map((item) => item.kind),
+          ["action_failed"],
+        );
+        assert.equal(events[0].phase, null);
+      },
+    );
+
     await check("Computer reports permission loss and transport disconnect", async () => {
       desktop.revokeCapture();
       const denied = await ws.call("computer.getStatus");
@@ -789,6 +826,47 @@ async function runCoreSuite() {
         ov.config.coordinatorModelSelection?.options?.effort !== "auto"
       )
         throw new Error("Hub config not persisted");
+      const readSnapshot = async (socket) => {
+        socket.subscribe("projectAgent.subscribe", { projectId: "hub-1" });
+        for (let i = 0; i < 100; i++) {
+          const event = socket.chunks.find((item) => item.type === "snapshot");
+          if (event) return event.overview;
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        }
+        throw new Error("Missing hub snapshot after subscribe");
+      };
+      const first = await connectRpcWs(wsUrl);
+      try {
+        assert.equal((await readSnapshot(first)).goal, null);
+      } finally {
+        first.close();
+      }
+      const start = { requestId: randomUUID(), projectId: "hub-1", objective: "Reconnect check" };
+      const goal = await ws.call("projectAgent.startGoal", start);
+      const replacement = await connectRpcWs(wsUrl);
+      try {
+        const restored = await readSnapshot(replacement);
+        assert.equal(restored.goal.id, goal.id);
+        assert.deepEqual(await replacement.call("projectAgent.startGoal", start), goal);
+        const stopped = await replacement.call("projectAgent.stopGoal", {
+          requestId: randomUUID(),
+          projectId: "hub-1",
+          goalId: goal.id,
+          expectedRevision: goal.revision,
+        });
+        assert.equal(stopped.status, "stopped");
+        await assert.rejects(
+          replacement.call("projectAgent.resumeGoal", {
+            requestId: randomUUID(),
+            projectId: "hub-1",
+            goalId: goal.id,
+            expectedRevision: stopped.revision,
+          }),
+          /INVALID_INPUT/,
+        );
+      } finally {
+        replacement.close();
+      }
       await ws.call("projectAgent.delete", {
         requestId: "r-hub-del-1",
         projectId: "hub-1",
@@ -1053,6 +1131,7 @@ async function runAuthSuite() {
           "computer.getAuditHistory",
           "computer.getThreadState",
           "computer.listWindows",
+          "device.screenshot",
         ]) {
           const denied = await client
             .call(method, method === "computer.getThreadState" ? { threadId: "fixture" } : {})

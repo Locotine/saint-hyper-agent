@@ -42,7 +42,7 @@ const CLOUD_CODE_USER_AGENT: &str = "antigravity/cli/1.5.25";
 
 #[derive(Clone)]
 struct CachedSnapshot {
-    snapshot: Value,
+    snapshot: Option<Value>,
     fetched_at: Instant,
     ttl: Duration,
 }
@@ -60,10 +60,18 @@ struct KeyringCacheEntry {
     expires_at: Instant,
 }
 
+// Invalidation detaches the slot, so an older in-flight request cannot
+// repopulate a new account's cache. Never hold the map lock during I/O.
+type SnapshotCache = Mutex<HashMap<String, Arc<Mutex<Option<CachedSnapshot>>>>>;
+
+async fn snapshot_slot(cache: &SnapshotCache, key: String) -> Arc<Mutex<Option<CachedSnapshot>>> {
+    cache.lock().await.entry(key).or_default().clone()
+}
+
 #[derive(Default)]
 pub struct ProviderUsageRuntime {
-    cache: Mutex<HashMap<String, CachedSnapshot>>,
-    local_archive_cache: Mutex<HashMap<String, CachedSnapshot>>,
+    cache: SnapshotCache,
+    local_archive_cache: SnapshotCache,
     claude_rate_limit: Mutex<HashMap<String, ClaudeCooldownEntry>>,
     agy_keyring_cache: Mutex<Option<KeyringCacheEntry>>,
 }
@@ -297,12 +305,12 @@ fn resolve_usage_targets(state: &AppState, filter_provider: Option<&str>) -> Vec
     let supported = [
         "codex",
         "claudeAgent",
-        "antigravity",
         "cursor",
+        "devin",
+        "antigravity",
         "grok",
         "droid",
         "opencode",
-        "devin",
         "pi",
     ];
     let mut targets = Vec::new();
@@ -344,7 +352,7 @@ fn resolve_usage_targets(state: &AppState, filter_provider: Option<&str>) -> Vec
     }
 
     // Multi-account Codex profiles (`providers.codex.accounts[]`)
-    if filter_provider.is_none() || filter_provider == Some("codex") {
+    if seen_instances.contains("codex") {
         if let Some(accounts) = settings
             .pointer("/providers/codex/accounts")
             .and_then(Value::as_array)
@@ -393,7 +401,11 @@ fn resolve_usage_targets(state: &AppState, filter_provider: Option<&str>) -> Vec
                     continue;
                 }
             }
-            if !supported.contains(&driver) {
+            if !supported.contains(&driver)
+                || env_allow
+                    .as_ref()
+                    .is_some_and(|allow| !allow.iter().any(|p| p == driver))
+            {
                 continue;
             }
             targets.push(UsageTarget {
@@ -428,20 +440,26 @@ pub async fn get_provider_usage_snapshot(
     provider: &str,
     home_path: Option<String>,
 ) -> Option<Value> {
+    let source = match provider {
+        "claudeAgent" => "claude-project-transcripts",
+        "codex" => "codex-session-archive",
+        "antigravity" => "antigravity-brain-transcripts",
+        _ => return None,
+    };
     let cache_key = format!("{provider}:{}", home_path.as_deref().unwrap_or(""));
+    let slot = snapshot_slot(&state.provider_usage.local_archive_cache, cache_key).await;
+    let mut cached = slot.lock().await;
+    if let Some(entry) = cached
+        .as_ref()
+        .filter(|entry| entry.fetched_at.elapsed() < entry.ttl)
     {
-        let guard = state.provider_usage.local_archive_cache.lock().await;
-        if let Some(entry) = guard.get(&cache_key) {
-            if entry.fetched_at.elapsed() < LOCAL_ARCHIVE_CACHE_TTL {
-                return Some(entry.snapshot.clone());
-            }
-        }
+        return entry.snapshot.clone();
     }
 
     let home_dir = state.config.home_dir.clone();
     let provider_owned = provider.to_string();
-    let home_override = home_path.clone();
-    let lines = tokio::task::spawn_blocking(move || match provider_owned.as_str() {
+    let home_override = home_path;
+    let (lines, latest) = tokio::task::spawn_blocking(move || match provider_owned.as_str() {
         "claudeAgent" => {
             let dir = home_override
                 .as_deref()
@@ -457,37 +475,19 @@ pub async fn get_provider_usage_snapshot(
             scan_codex_local_usage_lines(&dir)
         }
         "antigravity" => scan_antigravity_local_usage_lines(&home_dir),
-        _ => Vec::new(),
+        _ => unreachable!(),
     })
     .await
-    .unwrap_or_default();
-
-    let snapshot = build_snapshot(
-        provider,
-        Some(provider),
-        "ok",
-        "local-archive",
-        Vec::new(),
-        lines,
-        None,
-        None,
-        None,
-        false,
-    );
-    state
-        .provider_usage
-        .local_archive_cache
-        .lock()
-        .await
-        .insert(
-            cache_key,
-            CachedSnapshot {
-                snapshot: snapshot.clone(),
-                fetched_at: Instant::now(),
-                ttl: LOCAL_ARCHIVE_CACHE_TTL,
-            },
-        );
-    Some(snapshot)
+    .ok()?;
+    let snapshot = latest.and_then(|ts| iso_from_unix_seconds(ts as f64)).map(|updated_at| json!({
+        "provider":provider,"source":source,"updatedAt":updated_at,"usageLines":lines,"limits":[]
+    }));
+    *cached = Some(CachedSnapshot {
+        snapshot: snapshot.clone(),
+        fetched_at: Instant::now(),
+        ttl: LOCAL_ARCHIVE_CACHE_TTL,
+    });
+    snapshot
 }
 
 async fn fetch_target_usage_cached(
@@ -513,12 +513,14 @@ async fn fetch_target_usage_cached(
         target.home_path.as_deref().unwrap_or(""),
         env_fp
     );
-    if !force_refresh {
-        let guard = state.provider_usage.cache.lock().await;
-        if let Some(entry) = guard.get(&cache_key) {
-            if entry.fetched_at.elapsed() < entry.ttl {
-                return Some(entry.snapshot.clone());
-            }
+    let requested_at = Instant::now();
+    let slot = snapshot_slot(&state.provider_usage.cache, cache_key).await;
+    let mut cached = slot.lock().await;
+    if let Some(entry) = cached.as_ref() {
+        if entry.fetched_at >= requested_at
+            || (!force_refresh && entry.fetched_at.elapsed() < entry.ttl)
+        {
+            return entry.snapshot.clone();
         }
     }
 
@@ -556,16 +558,11 @@ async fn fetch_target_usage_cached(
         CACHE_TTL_OK
     };
 
-    if ttl > Duration::ZERO {
-        state.provider_usage.cache.lock().await.insert(
-            cache_key,
-            CachedSnapshot {
-                snapshot: snapshot.clone(),
-                fetched_at: Instant::now(),
-                ttl,
-            },
-        );
-    }
+    *cached = Some(CachedSnapshot {
+        snapshot: Some(snapshot.clone()),
+        fetched_at: Instant::now(),
+        ttl,
+    });
 
     Some(snapshot)
 }
@@ -879,7 +876,7 @@ async fn fetch_claude_usage(state: &AppState, target: &UsageTarget) -> Value {
         .map(|h| expand_tilde(h, &state.config.home_dir))
         .unwrap_or_else(|| state.config.home_dir.join(".claude"));
     let local_lines =
-        tokio::task::spawn_blocking(move || scan_claude_local_usage_lines(&local_dir))
+        tokio::task::spawn_blocking(move || scan_claude_local_usage_lines(&local_dir).0)
             .await
             .unwrap_or_default();
 
@@ -1783,7 +1780,7 @@ async fn fetch_antigravity_usage(state: &AppState, target: &UsageTarget) -> Valu
     let source = "antigravity-cloudcode";
     let home_for_scan = state.config.home_dir.clone();
     let local_lines =
-        tokio::task::spawn_blocking(move || scan_antigravity_local_usage_lines(&home_for_scan))
+        tokio::task::spawn_blocking(move || scan_antigravity_local_usage_lines(&home_for_scan).0)
             .await
             .unwrap_or_default();
     let Some(mut creds) = resolve_gemini_creds(state).await else {
@@ -2422,7 +2419,7 @@ async fn fetch_codex_usage(state: &AppState, target: &UsageTarget) -> Value {
         .as_deref()
         .map(|h| expand_tilde(h, &state.config.home_dir))
         .unwrap_or_else(|| state.config.home_dir.join(".codex"));
-    let local_lines = tokio::task::spawn_blocking(move || scan_codex_local_usage_lines(&local_dir))
+    let local_lines = tokio::task::spawn_blocking(move || scan_codex_local_usage_lines(&local_dir).0)
         .await
         .unwrap_or_default();
 
@@ -3519,7 +3516,7 @@ async fn fetch_devin_usage(state: &AppState, target: &UsageTarget) -> Value {
 }
 
 async fn fetch_pi_usage(state: &AppState, target: &UsageTarget) -> Value {
-    let source = "pi-local-credentials";
+    let source = "pi-local";
     let auth_path = target
         .home_path
         .as_deref()
@@ -3562,7 +3559,7 @@ async fn fetch_pi_usage(state: &AppState, target: &UsageTarget) -> Value {
     }
 }
 
-fn scan_antigravity_local_usage_lines(home_dir: &Path) -> Vec<Value> {
+fn scan_antigravity_local_usage_lines(home_dir: &Path) -> (Vec<Value>, Option<u64>) {
     let candidates = [
         home_dir.join(".gemini/antigravity-cli/brain"),
         home_dir.join(".gemini/antigravity/brain"),
@@ -3575,6 +3572,7 @@ fn scan_antigravity_local_usage_lines(home_dir: &Path) -> Vec<Value> {
     let cutoff_7d = now_secs.saturating_sub(7 * 86_400);
     let cutoff_24h = now_secs.saturating_sub(86_400);
 
+    let mut latest = None;
     let mut total_24h: u64 = 0;
     let mut total_7d: u64 = 0;
     let mut total_30d: u64 = 0;
@@ -3644,6 +3642,7 @@ fn scan_antigravity_local_usage_lines(home_dir: &Path) -> Vec<Value> {
                     .map(|dt| dt.timestamp().max(0) as u64)
                     .unwrap_or(mtime);
                 if ts >= cutoff_30d {
+                    latest = latest.max(Some(ts));
                     total_30d = total_30d.saturating_add(tokens);
                 }
                 if ts >= cutoff_7d {
@@ -3656,17 +3655,17 @@ fn scan_antigravity_local_usage_lines(home_dir: &Path) -> Vec<Value> {
         }
     }
 
-    build_token_lines(total_24h, total_7d, total_30d)
+    (build_token_lines(total_24h, total_7d, total_30d), latest)
 }
 
 // ---------------------------------------------------------------------------
 // Local archive token-total scanners (24h / 7d / 30d usage lines)
 // ---------------------------------------------------------------------------
 
-fn scan_claude_local_usage_lines(claude_home: &Path) -> Vec<Value> {
+fn scan_claude_local_usage_lines(claude_home: &Path) -> (Vec<Value>, Option<u64>) {
     let projects_dir = claude_home.join("projects");
     if !projects_dir.is_dir() {
-        return Vec::new();
+        return (Vec::new(), None);
     }
     let now_secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -3676,6 +3675,7 @@ fn scan_claude_local_usage_lines(claude_home: &Path) -> Vec<Value> {
     let cutoff_7d = now_secs.saturating_sub(7 * 86_400);
     let cutoff_24h = now_secs.saturating_sub(86_400);
 
+    let mut latest = None;
     let mut total_24h: u64 = 0;
     let mut total_7d: u64 = 0;
     let mut total_30d: u64 = 0;
@@ -3686,7 +3686,9 @@ fn scan_claude_local_usage_lines(claude_home: &Path) -> Vec<Value> {
         .flatten()
     {
         let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+        if !entry.file_type().is_file()
+            || path.extension().and_then(|e| e.to_str()) != Some("jsonl")
+        {
             continue;
         }
         let mtime = entry
@@ -3734,6 +3736,7 @@ fn scan_claude_local_usage_lines(claude_home: &Path) -> Vec<Value> {
                 .map(|dt| dt.timestamp().max(0) as u64)
                 .unwrap_or(mtime);
             if ts >= cutoff_30d {
+                latest = latest.max(Some(ts));
                 total_30d = total_30d.saturating_add(tokens);
             }
             if ts >= cutoff_7d {
@@ -3745,13 +3748,13 @@ fn scan_claude_local_usage_lines(claude_home: &Path) -> Vec<Value> {
         }
     }
 
-    build_token_lines(total_24h, total_7d, total_30d)
+    (build_token_lines(total_24h, total_7d, total_30d), latest)
 }
 
-fn scan_codex_local_usage_lines(codex_home: &Path) -> Vec<Value> {
+fn scan_codex_local_usage_lines(codex_home: &Path) -> (Vec<Value>, Option<u64>) {
     let sessions_dir = codex_home.join("sessions");
     if !sessions_dir.is_dir() {
-        return Vec::new();
+        return (Vec::new(), None);
     }
     let now_secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -3761,6 +3764,7 @@ fn scan_codex_local_usage_lines(codex_home: &Path) -> Vec<Value> {
     let cutoff_7d = now_secs.saturating_sub(7 * 86_400);
     let cutoff_24h = now_secs.saturating_sub(86_400);
 
+    let mut latest = None;
     let mut total_24h: u64 = 0;
     let mut total_7d: u64 = 0;
     let mut total_30d: u64 = 0;
@@ -3771,7 +3775,9 @@ fn scan_codex_local_usage_lines(codex_home: &Path) -> Vec<Value> {
         .flatten()
     {
         let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+        if !entry.file_type().is_file()
+            || path.extension().and_then(|e| e.to_str()) != Some("jsonl")
+        {
             continue;
         }
         let mtime = entry
@@ -3818,6 +3824,7 @@ fn scan_codex_local_usage_lines(codex_home: &Path) -> Vec<Value> {
                 .map(|dt| dt.timestamp().max(0) as u64)
                 .unwrap_or(mtime);
             if ts >= cutoff_30d {
+                latest = latest.max(Some(ts));
                 total_30d = total_30d.saturating_add(tokens);
             }
             if ts >= cutoff_7d {
@@ -3829,7 +3836,7 @@ fn scan_codex_local_usage_lines(codex_home: &Path) -> Vec<Value> {
         }
     }
 
-    build_token_lines(total_24h, total_7d, total_30d)
+    (build_token_lines(total_24h, total_7d, total_30d), latest)
 }
 
 fn build_token_lines(t24: u64, t7: u64, t30: u64) -> Vec<Value> {
@@ -3849,6 +3856,54 @@ fn build_token_lines(t24: u64, t7: u64, t30: u64) -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn usage_invalidation_detaches_inflight_requests_without_blocking_other_accounts() {
+        let runtime = ProviderUsageRuntime::new();
+        let old = snapshot_slot(&runtime.cache, "codex:first".into()).await;
+        let second = snapshot_slot(&runtime.cache, "codex:second".into()).await;
+        let _inflight = old.lock().await;
+        let same = snapshot_slot(&runtime.cache, "codex:first".into()).await;
+        assert!(same.try_lock().is_err());
+        assert!(second.try_lock().is_ok());
+        runtime.invalidate_provider("codex").await;
+        let fresh = snapshot_slot(&runtime.cache, "codex:first".into()).await;
+        assert!(!Arc::ptr_eq(&old, &fresh));
+        assert!(fresh.try_lock().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn local_archive_cache_distinguishes_absence_and_invalidates_per_provider() {
+        let (state, tmp) = crate::rpc::server_and_provider::tests::isolated_state();
+        let snapshot = || get_provider_usage_snapshot(state.clone(), "claudeAgent", None);
+        assert!(snapshot().await.is_none());
+        assert!(get_provider_usage_snapshot(state.clone(), "cursor", None)
+            .await
+            .is_none());
+        let dir = tmp.join(".claude/projects");
+        std::fs::create_dir_all(&dir).unwrap();
+        let stamp = now_ms() / 1000 - 3600;
+        let timestamp = iso_from_unix_seconds(stamp as f64).unwrap();
+        std::fs::write(
+            dir.join("test.jsonl"),
+            json!({"timestamp":timestamp,"message":{"usage":{"input_tokens":12}}}).to_string(),
+        )
+        .unwrap();
+        state.provider_usage.invalidate_provider("codex").await;
+        assert!(snapshot().await.is_none());
+        state
+            .provider_usage
+            .invalidate_provider("claudeAgent")
+            .await;
+        let (first, second) = tokio::join!(snapshot(), snapshot());
+        assert_eq!(first, second);
+        let row = first.unwrap();
+        assert_eq!(row["updatedAt"], timestamp);
+        assert_eq!(row["source"], "claude-project-transcripts");
+        assert_eq!(row["usageLines"][0]["value"], "12 tokens");
+        assert!(row.get("instanceId").is_none());
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
 
     #[test]
     fn usage_targets_include_every_enabled_provider_without_path_checks() {

@@ -544,6 +544,13 @@ task cards show their queue state and progress under the request. New Hubs run u
 at once by default; the General settings allow one to eight. Read the [Hubs guide](./hubs.md) to set
 one up.
 
+Refreshing a hub digest or backfilling summaries uses the configured text generation profile.
+The Rust server sends recent activity summaries, task and thread references, coverage counts,
+the previous summary and pinned titles to the selected provider. These requests can use provider
+quota. A failed refresh keeps the last good digest and records the error. If there is no good
+digest yet, the server builds a local summary from tasks and thread counts and marks generation
+as failed.
+
 ## Parallel work
 
 Parallelism is useful only when ownership is clear.

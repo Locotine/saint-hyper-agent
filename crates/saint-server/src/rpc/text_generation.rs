@@ -9,14 +9,7 @@ use std::{
 };
 use tokio::io::AsyncWriteExt;
 
-struct Scratch(PathBuf);
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        if let Err(error) = std::fs::remove_dir_all(&self.0) {
-            tracing::warn!(%error, "Could not remove generation directory");
-        }
-    }
-}
+use super::Scratch;
 
 fn io(error: std::io::Error) -> RpcError {
     RpcError::new(format!("Text generation failed: {error}"))
@@ -34,7 +27,12 @@ enum Backend<'a> {
 // Claude's structured output tool requires a top-level object. Semantic validation
 // (including schedules and confidence bounds) is shared with the other adapters.
 fn claude_schema(field: &str) -> Value {
-    let properties = if field == "intent" {
+    let properties = if field == "digest" {
+        json!({"summary":{"type":"string"},"focusItems":{"type":"array","items":{
+            "type":"object","additionalProperties":false,"required":["title","kind","source"],
+            "properties":{"title":{"type":"string"},"kind":{"type":"string","enum":["task","blocker","artifact","message"]},"source":{"type":"string"}}
+        }}})
+    } else if field == "intent" {
         json!({
             "isAutomation":{"type":"boolean"}, "confidence":{"type":"number"},
             "language":{"type":["string","null"]}, "name":{"type":["string","null"]},
@@ -57,12 +55,7 @@ async fn run(
     prompt: &str,
     backend: Backend<'_>,
 ) -> Result<Value, RpcError> {
-    let dir = std::env::temp_dir().join(format!("saint-generation-{}", uuid::Uuid::new_v4()));
-    let builder = &mut std::fs::DirBuilder::new();
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(builder, 0o700);
-    builder.create(&dir).map_err(io)?;
-    let scratch = Scratch(dir);
+    let scratch = Scratch::create("generation").map_err(io)?;
     let work = scratch.0.join("work");
     std::fs::create_dir(&work).map_err(io)?;
     let output = scratch.0.join("result.json");
@@ -240,6 +233,22 @@ fn schedule_ok(s: &Value) -> bool {
 }
 
 fn validate(field: &str, v: Value) -> Result<Value, RpcError> {
+    if field == "digest" {
+        let items = v["focusItems"].as_array().ok_or_else(invalid)?;
+        if !nonempty(&v["summary"], 8000)
+            || items.iter().any(|item| {
+                !nonempty(&item["title"], 240)
+                    || !nonempty(&item["source"], 512)
+                    || !matches!(
+                        item["kind"].as_str(),
+                        Some("task" | "blocker" | "artifact" | "message")
+                    )
+            })
+        {
+            return Err(invalid());
+        }
+        return Ok(v);
+    }
     if field != "intent" {
         let text = v[field]
             .as_str()
@@ -283,7 +292,22 @@ fn validate(field: &str, v: Value) -> Result<Value, RpcError> {
     Ok(v)
 }
 
-pub(super) async fn generate(
+pub(crate) fn selected_profile<'a>(
+    settings: &'a Value,
+    selection: &'a Value,
+) -> (&'a str, &'a str) {
+    let instance = selection["instanceId"]
+        .as_str()
+        .or_else(|| selection["provider"].as_str())
+        .unwrap_or("codex");
+    let provider = selection["provider"]
+        .as_str()
+        .or_else(|| settings["providerInstances"][instance]["driver"].as_str())
+        .unwrap_or(instance);
+    (provider, instance)
+}
+
+pub(crate) async fn generate(
     state: &AppState,
     method: &str,
     payload: &Value,
@@ -297,14 +321,7 @@ pub(super) async fn generate(
         } else {
             &settings["textGenerationModelSelection"]
         });
-    let instance = selection["instanceId"]
-        .as_str()
-        .or_else(|| selection["provider"].as_str())
-        .unwrap_or("codex");
-    let provider = selection["provider"]
-        .as_str()
-        .or_else(|| settings["providerInstances"][instance]["driver"].as_str())
-        .unwrap_or(instance);
+    let (provider, instance) = selected_profile(&settings, selection);
     if !matches!(provider, "codex" | "claudeAgent") || instance.contains(['/', '~']) {
         return Err(RpcError::new(
             "The selected provider does not support isolated text generation yet.",
@@ -373,6 +390,11 @@ pub(super) async fn generate(
     let (bin, _) = super::orchestration::resolve_configured_binary(state, provider, instance)
         .ok_or_else(|| RpcError::new(format!("Missing CLI for {provider}.")))?;
     let (field, instructions, data) = match method {
+        "projectAgent.refreshDigest" => (
+            "digest",
+            r#"Summarize current project progress, decisions and blockers in the project language. Return {"summary":string,"focusItems":[{"title":string,"kind":"task"|"message"|"artifact"|"blocker","source":string}]}. Use at most 8000 characters for summary and 240 per title. Use only supplied task IDs for tasks, thread IDs for messages, document paths for artifacts and known sources for blockers. Do not repeat pinned items."#,
+            payload["data"].clone(),
+        ),
         "server.generateThreadRecap" => (
             "recap",
             "Return { \"recap\": string }. Update the previous recap with decisions, progress, blockers and next steps. Use the conversation language.",
@@ -418,12 +440,19 @@ missingFields array of schedule/taskPrompt/name/mode, needsConfirmation boolean,
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn digest_requires_bounded_structured_output() {
+        let mut output = json!({"summary":"Progress","focusItems":[{"title":"Review","kind":"task","source":"t"}]});
+        assert!(validate("digest", output.clone()).is_ok());
+        output["focusItems"][0]["title"] = json!("😀".repeat(121));
+        assert!(validate("digest", output).is_err());
+        assert!(validate("digest", json!({"summary":"Missing items"})).is_err());
+    }
+
     #[cfg(windows)]
     #[tokio::test]
     async fn isolated_cli_reads_stdin_and_writes_json() {
-        let root = std::env::temp_dir().join(format!("generation test {}", uuid::Uuid::new_v4()));
-        std::fs::create_dir(&root).unwrap();
-        let home = Scratch(root);
+        let home = Scratch::create("generation test").unwrap();
         let bin = home.0.join("fixture.cmd");
         std::fs::write(home.0.join("auth.json"), "{}").unwrap();
         std::fs::write(home.0.join("config.toml"), "untrusted").unwrap();

@@ -730,7 +730,9 @@ async function run(samples: Sample[], entry?: string, terminalOnly = false): Pro
   }
   if (!fs.existsSync(BIN)) throw new Error(`saint-server binary not found at ${BIN}`);
 
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), "saint-contract-"));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "saint-contract-"));
+  // Keep identity inputs identical while isolating each server's filesystem.
+  const home = path.join(root, "fixture");
   fs.mkdirSync(path.join(home, "userdata"), { recursive: true });
   fs.writeFileSync(
     path.join(home, "userdata", "keybindings.json"),
@@ -751,6 +753,11 @@ async function run(samples: Sample[], entry?: string, terminalOnly = false): Pro
     USERPROFILE: home,
     CODEX_HOME: path.join(home, "codex"),
     CLAUDE_CONFIG_DIR: path.join(home, "claude"),
+    GEMINI_CONFIG_DIR: path.join(home, ".gemini"),
+    XDG_CONFIG_HOME: path.join(home, ".config"),
+    XDG_DATA_HOME: path.join(home, ".local", "share"),
+    // A temporary HOME alone does not isolate the Linux desktop keyring.
+    ...(process.platform === "linux" ? { DBUS_SESSION_BUS_ADDRESS: "unix:path=/dev/null" } : {}),
   });
   for (const key of Object.keys(env))
     if (/(?:TOKEN|PASSWORD|API_KEY|SECRET|HOST_SOCKET|HOST_CAPABILITY)$/i.test(key))
@@ -2183,10 +2190,12 @@ async function run(samples: Sample[], entry?: string, terminalOnly = false): Pro
         ),
       );
 
-      await paStream.waitFor(
-        (items) =>
-          items.some((e) => (e as { type?: string }).type === "document-head-updated") &&
-          items.some((e) => (e as { type?: string }).type === "activity-appended"),
+      // Wait for the last write, not an earlier activity already in the buffer.
+      const completedGoalSequence = await paStream.waitFor((items) =>
+        items.some((item) => {
+          const event = item as { type?: string; activity?: { kind?: string } };
+          return event.type === "activity-appended" && event.activity?.kind === "goal-started";
+        }),
       );
       paStream.close();
       results.push(
@@ -2199,7 +2208,12 @@ async function run(samples: Sample[], entry?: string, terminalOnly = false): Pro
             const types = items.map((e) => (e as { type?: string }).type);
             if (!types.includes("snapshot")) return "missing snapshot";
             if (!types.includes("document-head-updated")) return "missing document-head-updated";
-            if (!types.includes("activity-appended")) return "missing activity-appended";
+            if (!completedGoalSequence) return "missing follow-up goal activity";
+            const revisions = items.flatMap((item) => {
+              const event = item as { type?: string; goal?: { revision?: number } };
+              return event.type === "goal-upserted" ? [event.goal?.revision] : [];
+            });
+            if (revisions.join(",") !== "2,3,4,5,1") return "unexpected goal revision sequence";
             return null;
           },
         ),
@@ -2674,7 +2688,9 @@ async function run(samples: Sample[], entry?: string, terminalOnly = false): Pro
           preferredWorktreeBaseBranch: null,
           preferredNewWorktreeName: null,
         });
-        if (process.platform === "win32") {
+        // Neither platform can touch an iOS simulator. Computer input additionally
+        // requires the explicit fake backend and no host socket (stripped above).
+        if (process.platform === "win32" || process.platform === "linux") {
           const udid = "conformance-missing-device";
           for (const [action, params] of Object.entries({
             attach: { threadId },
@@ -2807,7 +2823,7 @@ async function run(samples: Sample[], entry?: string, terminalOnly = false): Pro
       const deadline = Date.now() + 35_000;
       for (;;) {
         try {
-          await fs.promises.rm(home, { recursive: true, force: true });
+          await fs.promises.rm(root, { recursive: true, force: true });
           break;
         } catch (error) {
           const code = (error as NodeJS.ErrnoException).code;

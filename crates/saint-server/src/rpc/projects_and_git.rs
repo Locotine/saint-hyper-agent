@@ -19,7 +19,7 @@ use crate::{
     AppState,
 };
 
-fn no_window_cmd(program: impl AsRef<std::ffi::OsStr>) -> tokio::process::Command {
+pub(crate) fn no_window_cmd(program: impl AsRef<std::ffi::OsStr>) -> tokio::process::Command {
     let mut cmd = tokio::process::Command::new(program);
     // Child commands must not consume the desktop parent lifetime pipe.
     cmd.stdin(std::process::Stdio::null());
@@ -2836,6 +2836,42 @@ async fn run_stacked_action_stream(
     );
     let wants_pr = matches!(action.as_str(), "create_pr" | "commit_push_pr");
 
+    // A failed status read is a preflight failure, before any phase can mutate the checkout.
+    let checkout = cwd.clone();
+    let status = tokio::task::spawn_blocking(move || {
+        saint_git::git_status(Path::new(&checkout)).map_err(|error| match error {
+            saint_git::GitError::CommandFailed { stderr, .. } => stderr,
+            other => other.to_string(),
+        })
+    })
+    .await
+    .unwrap_or_else(|error| Err(error.to_string()));
+    let initial = match status {
+        Ok(status) => status,
+        Err(detail) => {
+            let command = format!("git {}", saint_git::STATUS_ARGS.join(" "));
+            let operation = "GitCore.readActionStatus";
+            let message =
+                format!("Git command failed in {operation}: {command} ({cwd}) - {detail}");
+            let _ = out_tx
+                .send(encode_chunk(
+                    &request_id,
+                    json!({
+                        "actionId":action_id,"cwd":cwd,"action":action,
+                        "kind":"action_failed","phase":null,"message":message
+                    }),
+                ))
+                .await;
+            let error = RpcError::new("Git action failed").with_extra_field("cause",json!({
+                "_id":"Cause","failures":[{"_tag":"Fail","error":{
+                    "_tag":"GitCommandError","command":command,"cwd":cwd,"detail":detail,"operation":operation
+                }}]
+            }));
+            let _ = out_tx.send(encode_exit_err(&request_id, &error)).await;
+            return;
+        }
+    };
+
     let mut phases: Vec<&str> = Vec::new();
     if feature_branch {
         phases.push("branch");
@@ -2952,7 +2988,11 @@ async fn run_stacked_action_stream(
             .unwrap_or_else(|| "chore: update workspace".to_string());
         let commit_res = tokio::task::spawn_blocking(move || -> Result<Value, String> {
             let p = Path::new(&cwd_c);
-            let st = saint_git::git_status(p).map_err(|e| e.to_string())?;
+            let st = if feature_branch {
+                saint_git::git_status(p).map_err(|e| e.to_string())?
+            } else {
+                initial
+            };
             if st.entries.is_empty() {
                 return Ok(json!({ "status": "skipped_no_changes" }));
             }
