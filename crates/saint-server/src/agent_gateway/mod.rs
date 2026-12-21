@@ -12,6 +12,7 @@ pub(crate) mod automation_tools;
 pub(crate) use diagnostic_tools::read_owner_page as read_owner_thread_diagnostics;
 mod diagnostic_tools;
 mod flow_tools;
+mod sap_tools;
 mod target;
 mod thread_read_tools;
 mod todo_tools;
@@ -82,6 +83,7 @@ pub(crate) enum ToolGroup {
     Automation,
     Diagnostics,
     Flow,
+    Sap,
     ThreadRead,
     Todo,
 }
@@ -236,6 +238,7 @@ fn tools() -> &'static [GatewayTool] {
         tools.extend(diagnostic_tools::tools());
         tools.extend(automation_tools::tools());
         tools.extend(flow_tools::tools());
+        tools.extend(sap_tools::tools());
         // TypeScript serves the to-do tools after the kanban tools, near the end.
         tools.extend(todo_tools::tools());
         tools
@@ -359,6 +362,7 @@ async fn dispatch(
         ToolGroup::Diagnostics => diagnostic_tools::call(state, caller, name, args).await,
         ToolGroup::Flow => flow_tools::call(state, caller, name, args).await,
         ToolGroup::ThreadRead => thread_read_tools::call(state, caller, name, args).await,
+        ToolGroup::Sap => sap_tools::call(state, caller, name, args).await,
         ToolGroup::Todo => todo_tools::call(state, caller, name, args).await,
     }
 }

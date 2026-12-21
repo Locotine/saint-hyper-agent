@@ -294,17 +294,17 @@ async fn fork_continue(state: &Arc<AppState>, caller: &GatewayCaller, args: &Val
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::agent_gateway;
     use crate::rpc::features::tests::test_state;
 
     const MODEL: &str =
         r#"{"provider":"codex","model":"gpt-5.4","options":{"reasoningEffort":"medium"}}"#;
-    const SPEC: &str = "version: flow-v1\nname: Demo\nnodes:\n  - id: plan\n    role: Planner\n    prompt: Plan it\n  - id: build\n    role: Builder\n    prompt: Build it\nedges:\n  - from: plan\n    to: build\n";
+    pub(in crate::agent_gateway) const SPEC: &str = "version: flow-v1\nname: Demo\nnodes:\n  - id: plan\n    role: Planner\n    prompt: Plan it\n  - id: build\n    role: Builder\n    prompt: Build it\nedges:\n  - from: plan\n    to: build\n";
 
     /// Gives `thread_id` a running turn `turn_id`, creating the thread if it is missing.
-    fn running(state: &Arc<AppState>, thread_id: &str, turn_id: &str) {
+    pub(in crate::agent_gateway) fn running(state: &Arc<AppState>, thread_id: &str, turn_id: &str) {
         let db = state.db.as_ref().unwrap().lock().unwrap();
         let now = features::now_iso();
         if db.get_thread_shell_json(thread_id).unwrap().is_none() {
@@ -342,7 +342,12 @@ mod tests {
             .unwrap();
     }
 
-    async fn call_as(state: &Arc<AppState>, thread: &str, name: &str, args: Value) -> Value {
+    pub(in crate::agent_gateway) async fn call_as(
+        state: &Arc<AppState>,
+        thread: &str,
+        name: &str,
+        args: Value,
+    ) -> Value {
         let caller = GatewayCaller {
             thread_id: thread.into(),
             turn_id: Some(format!("{thread}:turn")),
@@ -352,14 +357,14 @@ mod tests {
             .expect("gateway tool")
     }
 
-    fn text_of(result: &Value) -> String {
+    pub(in crate::agent_gateway) fn text_of(result: &Value) -> String {
         result["content"][0]["text"]
             .as_str()
             .unwrap_or_default()
             .to_string()
     }
 
-    fn body_of(result: &Value) -> Value {
+    pub(in crate::agent_gateway) fn body_of(result: &Value) -> Value {
         assert_ne!(result["isError"], true, "{result}");
         serde_json::from_str(&text_of(result)).unwrap()
     }

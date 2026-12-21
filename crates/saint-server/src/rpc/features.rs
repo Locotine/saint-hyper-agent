@@ -1310,42 +1310,10 @@ pub async fn handle_with_scope(
             RpcOutcome::Unary(res)
         }
 
-        "sap.list" => {
-            let flow_id = payload.get("flowId").and_then(Value::as_str).unwrap_or("");
-            let messages = state
-                .db
-                .as_ref()
-                .and_then(|db| db.lock().ok()?.list_sap_messages(flow_id).ok())
-                .unwrap_or_default();
-            let mut asks = 0u64;
-            let mut answered_by_saint = 0u64;
-            let mut unverified_claims = 0u64;
-            let mut dropped = 0u64;
-            for msg in &messages {
-                if msg["act"].as_str() == Some("ASK") {
-                    asks += 1;
-                }
-                if msg["answeredBy"].as_str() == Some("saint") {
-                    answered_by_saint += 1;
-                }
-                if msg["act"].as_str() == Some("CLAIM") && msg["verified"].as_bool() == Some(false)
-                {
-                    unverified_claims += 1;
-                }
-                if msg["state"].as_str() == Some("dropped") {
-                    dropped += 1;
-                }
-            }
-            RpcOutcome::Unary(Ok(json!({
-                "messages": messages,
-                "stats": {
-                    "asks": asks,
-                    "answeredBySaint": answered_by_saint,
-                    "unverifiedClaims": unverified_claims,
-                    "dropped": dropped,
-                },
-            })))
-        }
+        "sap.list" => RpcOutcome::Unary(
+            req_str(&payload, "flowId")
+                .and_then(|flow_id| crate::sap_bus::list(&state, flow_id).map_err(RpcError::new)),
+        ),
 
         // --- Cyber Security ---
         "cyberSecurity.status" => {
@@ -2053,6 +2021,22 @@ fn ledger_signer(state: &AppState) -> Result<saint_sqlite::repo_features::Ledger
     .map_err(RpcError::new)
 }
 
+/// Appends one signed ledger event (TypeScript `Ledger.append`).
+pub(crate) fn append_ledger(
+    state: &AppState,
+    kind: &str,
+    actor: &str,
+    flow_id: Option<&str>,
+    node_id: Option<&str>,
+    payload: &Value,
+) -> Result<(), RpcError> {
+    let signer = ledger_signer(state)?;
+    flow_db(state)?
+        .append_signed_ledger_event(&signer, kind, actor, flow_id, node_id, payload)
+        .map(|_| ())
+        .map_err(|e| RpcError::new(e.to_string()))
+}
+
 /// Appends one signed ledger event; a ledger failure is logged, never fatal to the caller.
 fn record_ledger(
     state: &AppState,
@@ -2062,14 +2046,10 @@ fn record_ledger(
     node_id: Option<&str>,
     payload: Value,
 ) {
-    let Some(db) = &state.db else { return };
-    let result = ledger_signer(state).and_then(|signer| {
-        db.lock()
-            .map_err(|_| RpcError::new("Database lock poisoned"))?
-            .append_signed_ledger_event(&signer, kind, actor, flow_id, node_id, &payload)
-            .map_err(|e| RpcError::new(e.to_string()))
-    });
-    if let Err(err) = result {
+    if state.db.is_none() {
+        return;
+    }
+    if let Err(err) = append_ledger(state, kind, actor, flow_id, node_id, &payload) {
         tracing::warn!(error = %err.message, %kind, "could not write the flow ledger");
     }
 }
@@ -3397,6 +3377,11 @@ async fn spawn_flow_node(
         Some(node_id),
         json!({ "attempt": attempt, "threadId": thread_id }),
     );
+    // Mail sent to the step before its thread existed goes out now, queued behind its first
+    // prompt (TypeScript `onNodeStarted` → `SapBus.deliver`).
+    if let Err(err) = crate::sap_bus::deliver(state, flow_id, node_id).await {
+        tracing::warn!(error = %err, %flow_id, %node_id, "could not deliver waiting SAP messages");
+    }
     let (watch_state, watch_flow, watch_node) =
         (state.clone(), flow_id.to_string(), node_id.to_string());
     tokio::spawn(async move {

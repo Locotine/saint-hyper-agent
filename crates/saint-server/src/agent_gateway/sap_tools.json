@@ -1,0 +1,142 @@
+[
+  {
+    "name": "saint_ask",
+    "description": "Ask another step of your flow. With topic status, gate, handoff, ownership or budget Saint answers at once from the flow record, at no token cost; topic free goes to that step's agent, whose reply arrives as a message in this thread.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "to": { "type": "string", "description": "A step id of your flow, or `user`." },
+        "body": { "type": "string", "maxLength": 4000 },
+        "refs": {
+          "type": "array",
+          "maxItems": 32,
+          "items": { "type": "string", "maxLength": 200 },
+          "description": "Saint handles (ev:…, diff:…), file paths or commits — point, do not paste."
+        },
+        "topic": {
+          "type": "string",
+          "enum": ["status", "gate", "handoff", "ownership", "budget", "free"]
+        }
+      },
+      "required": ["to", "body"],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Ask another flow step",
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false
+    },
+    "requiredCapability": "sap:send",
+    "requiresActiveTurn": false
+  },
+  {
+    "name": "saint_tell",
+    "description": "Send a message to another step of your flow (act TELL by default; PROPOSE, VERIFY, ESCALATE or DONE). ESCALATE to `user` reaches the person.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "to": { "type": "string", "description": "A step id of your flow, or `user`." },
+        "body": { "type": "string", "maxLength": 4000 },
+        "refs": {
+          "type": "array",
+          "maxItems": 32,
+          "items": { "type": "string", "maxLength": 200 },
+          "description": "Saint handles (ev:…, diff:…), file paths or commits — point, do not paste."
+        },
+        "act": { "type": "string", "enum": ["TELL", "PROPOSE", "VERIFY", "ESCALATE", "DONE"] }
+      },
+      "required": ["to", "body"],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Tell another flow step",
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false
+    },
+    "requiredCapability": "sap:send",
+    "requiresActiveTurn": false
+  },
+  {
+    "name": "saint_claim",
+    "description": "State a result to another step. Cite a Saint handle (ev:…) as evidence; a claim without one is marked unverified.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "to": { "type": "string", "description": "A step id of your flow, or `user`." },
+        "body": { "type": "string", "maxLength": 4000 },
+        "refs": {
+          "type": "array",
+          "maxItems": 32,
+          "items": { "type": "string", "maxLength": 200 },
+          "description": "Saint handles (ev:…, diff:…), file paths or commits — point, do not paste."
+        }
+      },
+      "required": ["to", "body"],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Claim a result",
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false
+    },
+    "requiredCapability": "sap:send",
+    "requiresActiveTurn": false
+  },
+  {
+    "name": "saint_reply",
+    "description": "Reply to a SAP message you received, by its id (#m-…).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "messageId": { "type": "string" },
+        "body": { "type": "string", "maxLength": 4000 },
+        "refs": {
+          "type": "array",
+          "maxItems": 32,
+          "items": { "type": "string", "maxLength": 200 },
+          "description": "Saint handles (ev:…, diff:…), file paths or commits — point, do not paste."
+        }
+      },
+      "required": ["messageId", "body"],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Reply to a flow step",
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false
+    },
+    "requiredCapability": "sap:send",
+    "requiresActiveTurn": false
+  },
+  {
+    "name": "saint_get",
+    "description": "Read a Saint handle (ev:…, diff:…, log:…), optionally a 1-based inclusive line range.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "handle": { "type": "string" },
+        "fromLine": { "type": "integer", "minimum": 1 },
+        "toLine": { "type": "integer", "minimum": 1 }
+      },
+      "required": ["handle"],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Read a handle",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    },
+    "requiredCapability": "thread:read",
+    "requiresActiveTurn": false
+  }
+]

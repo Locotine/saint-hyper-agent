@@ -2498,17 +2498,67 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// A flow's SAP messages, oldest first (TypeScript `SapBus.listFlow`). A stored record that
+    /// is not a JSON object is an error, not an empty message.
     pub fn list_sap_messages(&self, flow_id: &str) -> Result<Vec<Value>, SqliteStoreError> {
         let mut stmt = self.conn.prepare(
-            "SELECT record_json FROM sap_messages WHERE flow_id = ?1 ORDER BY created_at ASC",
+            "SELECT record_json FROM sap_messages WHERE flow_id = ?1 ORDER BY created_at, message_id",
         )?;
         let rows = stmt
-            .query_map(params![flow_id], |r| {
-                Ok(serde_json::from_str::<Value>(&r.get::<_, String>(0)?)
-                    .unwrap_or_else(|_| json!({})))
-            })?
+            .query_map(params![flow_id], flow_record)?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
+    }
+
+    /// Stores a new SAP message, or replaces the state and record of one with its id.
+    pub fn save_sap_message(
+        &self,
+        message: &Value,
+        loop_hash: &str,
+    ) -> Result<(), SqliteStoreError> {
+        self.conn.execute(
+            "INSERT INTO sap_messages (message_id, flow_id, to_node, state, loop_hash, created_at, record_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT (message_id) DO UPDATE SET state = excluded.state, record_json = excluded.record_json",
+            params![
+                message["id"].as_str(),
+                message["flowId"].as_str(),
+                message["to"].as_str(),
+                message["state"].as_str(),
+                loop_hash,
+                message["createdAt"].as_str(),
+                message.to_string(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Rewrites the state and record of a stored SAP message.
+    pub fn update_sap_message(&self, message: &Value) -> Result<(), SqliteStoreError> {
+        self.conn.execute(
+            "UPDATE sap_messages SET state = ?2, record_json = ?3 WHERE message_id = ?1",
+            params![
+                message["id"].as_str(),
+                message["state"].as_str(),
+                message.to_string(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// How many messages of a flow share a loop fingerprint.
+    pub fn count_sap_loop_repeats(
+        &self,
+        flow_id: &str,
+        loop_hash: &str,
+    ) -> Result<i64, SqliteStoreError> {
+        self.conn
+            .query_row(
+                "SELECT COUNT(*) FROM sap_messages WHERE flow_id = ?1 AND loop_hash = ?2",
+                params![flow_id, loop_hash],
+                |r| r.get(0),
+            )
+            .map_err(Into::into)
     }
 
     pub fn latest_cyber_assessment(
