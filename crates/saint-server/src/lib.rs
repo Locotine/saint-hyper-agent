@@ -25,6 +25,7 @@ pub mod path_env;
 pub mod pr_auto_fix;
 pub mod process_diagnostics;
 pub mod project_agent;
+pub(crate) mod project_agent_documents;
 pub mod project_agent_library;
 pub(crate) mod provider_instances;
 pub mod provider_runtime;

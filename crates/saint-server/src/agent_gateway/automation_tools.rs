@@ -1257,10 +1257,13 @@ mod tests {
         };
         let served = agent_gateway::definitions(&state, Some(&caller));
         // TypeScript order: 6 thread reads, 4 diagnostics, 2 creations, 6 thread writes,
-        // 7 automations, flows and the rest, then the Hub tools.
-        assert_eq!(served.len(), 42);
-        assert_eq!(served[39]["name"], "saint_hub_list_work");
-        assert_eq!(served[41]["name"], "saint_hub_cancel_work");
+        // 7 automations, flows and the rest, then the project agent and Hub tools.
+        assert_eq!(served.len(), 54);
+        assert_eq!(served[39]["name"], "saint_project_get_overview");
+        assert_eq!(served[44]["name"], "saint_project_context");
+        assert_eq!(served[50]["name"], "saint_project_list_threads");
+        assert_eq!(served[51]["name"], "saint_hub_list_work");
+        assert_eq!(served[53]["name"], "saint_hub_cancel_work");
         assert_eq!(served[38]["name"], "saint_show_visual");
         assert_eq!(served[30]["name"], "saint_ask");
         assert_eq!(served[37]["name"], "saint_update_todo");

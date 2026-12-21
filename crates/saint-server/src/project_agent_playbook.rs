@@ -8,6 +8,9 @@ pub const PROJECT_BOT_PLAYBOOK_PATH: &str = "docs/project-bot.md";
 /// Prompt of the project-event heartbeat automation that wakes the coordinator.
 pub const PROJECT_BOT_HEARTBEAT_PROMPT: &str = r##"Watch this hub's threads. When a thread finishes, dies, errors, hits a quota limit, or is interrupted, reply in this chat with a short status. Review the outcome and update decisions.md. Saint's health monitor owns bounded retries. Report terminal failures and blockers; do not create replacement threads without a new explicit user request. Do not expand scope. Do not ask the user to start a goal. If everything is on track and nothing needs the user's attention, reply with exactly "SILENT" — no other text."##;
 
+/// TypeScript `PROJECT_BOT_WATCH_RULES`: the context packet's first section.
+pub const PROJECT_BOT_WATCH_RULES: &str = "Threads you start stay your job. Saint delivers completion and failure reports in this chat. Review each report and reply only when an outcome or blocker needs attention. Saint's health monitor owns bounded retries. Report terminal failures and blockers; do not create replacement threads without a new explicit user request. Do not ask the user to start a goal. Goals are optional.";
+
 /// Seeded and refreshed body of [`PROJECT_BOT_PLAYBOOK_PATH`].
 pub const PROJECT_BOT_PLAYBOOK: &str = r##"# Hub coordinator playbook
 

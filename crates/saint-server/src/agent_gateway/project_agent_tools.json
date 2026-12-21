@@ -1,0 +1,323 @@
+[
+  {
+    "name": "saint_project_get_overview",
+    "description": "Read the current hub's coordinator overview: goal, focus, blockers, last summary, and linked repositories. The coordinator may create threads in this hub or any linked repository listed here and in the context packet. Does not include document bodies.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "projectId": {
+          "type": "string"
+        }
+      },
+      "required": ["projectId"]
+    },
+    "annotations": {
+      "title": "Read project overview",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    },
+    "requiredCapability": "thread:read"
+  },
+  {
+    "name": "saint_project_list_tasks",
+    "description": "List project coordinator tasks, including review state and dependencies.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "projectId": {
+          "type": "string"
+        },
+        "includeArchived": {
+          "type": "boolean"
+        }
+      },
+      "required": ["projectId"]
+    },
+    "annotations": {
+      "title": "List project tasks",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    },
+    "requiredCapability": "thread:read"
+  },
+  {
+    "name": "saint_project_read_document",
+    "description": "Read a shared project document by relative path. Additional documents are retrieved through this tool instead of being injected into context.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "projectId": {
+          "type": "string"
+        },
+        "logicalPath": {
+          "type": "string"
+        }
+      },
+      "required": ["projectId", "logicalPath"]
+    },
+    "annotations": {
+      "title": "Read project document",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    },
+    "requiredCapability": "thread:read"
+  },
+  {
+    "name": "saint_project_write_document",
+    "description": "Write a shared project document with an expected revision. Workers may write inbox entries only. Conflicting edits return a conflict instead of overwriting.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "requestId": {
+          "type": "string"
+        },
+        "projectId": {
+          "type": "string"
+        },
+        "logicalPath": {
+          "type": "string"
+        },
+        "expectedRevision": {
+          "type": "number"
+        },
+        "content": {
+          "type": "string"
+        }
+      },
+      "required": ["requestId", "projectId", "logicalPath", "content"]
+    },
+    "annotations": {
+      "title": "Write project document",
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false
+    },
+    "requiredCapability": "thread:write",
+    "requiresActiveTurn": true
+  },
+  {
+    "name": "saint_project_report_result",
+    "description": "Report worker findings into the project inbox. This records evidence and moves the task to review. It does not mark the task done.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "requestId": {
+          "type": "string"
+        },
+        "projectId": {
+          "type": "string"
+        },
+        "taskId": {
+          "type": "string"
+        },
+        "summary": {
+          "type": "string"
+        }
+      },
+      "required": ["requestId", "projectId", "taskId", "summary"]
+    },
+    "annotations": {
+      "title": "Report project task result",
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false
+    },
+    "requiredCapability": "thread:write",
+    "requiresActiveTurn": true
+  },
+  {
+    "name": "saint_project_context",
+    "description": "Load the bounded project context packet (goal, instructions, decisions, tasks) capped at 32,000 characters.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "projectId": {
+          "type": "string"
+        }
+      },
+      "required": ["projectId"]
+    },
+    "annotations": {
+      "title": "Read project context packet",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    },
+    "requiredCapability": "thread:read"
+  },
+  {
+    "name": "saint_project_remember",
+    "description": "Save a note to the hub's shared memory (memory/<date>-<slug>.md) and update the MEMORY.md index every hub thread reads. Near-identical notes are deduplicated onto the existing memory file.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "requestId": {
+          "type": "string"
+        },
+        "projectId": {
+          "type": "string"
+        },
+        "note": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": ["projectId", "note"]
+    },
+    "annotations": {
+      "title": "Remember hub note",
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false
+    },
+    "requiredCapability": "thread:write",
+    "requiresActiveTurn": true
+  },
+  {
+    "name": "saint_project_forget",
+    "description": "Remove a hub memory note file (memory/<date>-<slug>.md) and its index line in MEMORY.md.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "requestId": {
+          "type": "string"
+        },
+        "projectId": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        }
+      },
+      "required": ["projectId", "path"]
+    },
+    "annotations": {
+      "title": "Forget hub note",
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false
+    },
+    "requiredCapability": "thread:write",
+    "requiresActiveTurn": true
+  },
+  {
+    "name": "saint_project_link_repository",
+    "description": "Coordinator only. Link an existing ordinary Saint project to this hub, by linkedProjectId or by its workspacePath. New hub threads can then be started in that repository. Unlinking stays a user action.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "requestId": {
+          "type": "string"
+        },
+        "projectId": {
+          "type": "string"
+        },
+        "linkedProjectId": {
+          "type": "string"
+        },
+        "workspacePath": {
+          "type": "string"
+        }
+      },
+      "required": ["projectId"]
+    },
+    "annotations": {
+      "title": "Link repository to hub",
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false
+    },
+    "requiredCapability": "thread:write",
+    "requiresActiveTurn": true
+  },
+  {
+    "name": "saint_project_library_list",
+    "description": "List files in the hub's Library (optionally under relativePath). Returns the library root path and entries.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "projectId": {
+          "type": "string"
+        },
+        "relativePath": {
+          "type": "string"
+        }
+      },
+      "required": ["projectId"]
+    },
+    "annotations": {
+      "title": "List hub library",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    },
+    "requiredCapability": "thread:read"
+  },
+  {
+    "name": "saint_project_library_add",
+    "description": "Copy a file or folder from this thread's own workspace into the hub's Library and commit it. sourcePath must resolve inside your workspace; destinationPath defaults to the source name at the library root.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "requestId": {
+          "type": "string"
+        },
+        "projectId": {
+          "type": "string"
+        },
+        "sourcePath": {
+          "type": "string"
+        },
+        "destinationPath": {
+          "type": "string"
+        }
+      },
+      "required": ["projectId", "sourcePath"]
+    },
+    "annotations": {
+      "title": "Add file to hub library",
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false
+    },
+    "requiredCapability": "thread:write",
+    "requiresActiveTurn": true
+  },
+  {
+    "name": "saint_project_list_threads",
+    "description": "Coordinator only. List every hub thread — in the hub and in linked repositories — with its live state, PR link, last update time, and task id.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "projectId": {
+          "type": "string"
+        }
+      },
+      "required": ["projectId"]
+    },
+    "annotations": {
+      "title": "List hub threads",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    },
+    "requiredCapability": "thread:read"
+  }
+]

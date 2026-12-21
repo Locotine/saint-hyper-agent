@@ -414,6 +414,20 @@ impl SqliteStore {
         link: bool,
         title: &str,
     ) -> Result<Option<Value>, SqliteStoreError> {
+        self.update_project_agent_link_as(project_id, linked_project_id, link, title, "user", None)
+    }
+
+    /// [`Self::update_project_agent_link`] recorded as `actor_kind` (TypeScript
+    /// `linkProjectIntoGroup`: the coordinator links repositories too).
+    pub fn update_project_agent_link_as(
+        &self,
+        project_id: &str,
+        linked_project_id: &str,
+        link: bool,
+        title: &str,
+        actor_kind: &str,
+        actor_thread_id: Option<&str>,
+    ) -> Result<Option<Value>, SqliteStoreError> {
         let tx = self.conn.unchecked_transaction()?;
         let changed = if link {
             self.link_project_agent_project(project_id, linked_project_id)?
@@ -425,8 +439,8 @@ impl SqliteStore {
             Some(self.append_project_agent_activity(
                 project_id,
                 "config-updated",
-                "user",
-                None,
+                actor_kind,
+                actor_thread_id,
                 None,
                 None,
                 None,
@@ -1585,6 +1599,33 @@ impl SqliteStore {
         author_thread_id: Option<&str>,
         summary: &str,
     ) -> Result<Value, SqliteStoreError> {
+        self.insert_project_agent_evidence_from(
+            project_id,
+            task_id,
+            attempt_id,
+            kind,
+            classification,
+            author_kind,
+            author_thread_id,
+            None,
+            summary,
+        )
+    }
+
+    /// [`Self::insert_project_agent_evidence`] with the thread the evidence came from.
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_project_agent_evidence_from(
+        &self,
+        project_id: &str,
+        task_id: Option<&str>,
+        attempt_id: Option<&str>,
+        kind: &str,
+        classification: &str,
+        author_kind: &str,
+        author_thread_id: Option<&str>,
+        source_thread_id: Option<&str>,
+        summary: &str,
+    ) -> Result<Value, SqliteStoreError> {
         let evidence_id = format!("ev-{}", Uuid::new_v4());
         let now = now_iso();
         self.conn.execute(
@@ -1592,7 +1633,7 @@ impl SqliteStore {
                evidence_id, project_id, task_id, attempt_id, kind, classification,
                author_kind, author_thread_id, source_thread_id, source_message_id,
                source_turn_id, summary, created_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, NULL, NULL, ?9, ?10)",
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, NULL, ?10, ?11)",
             params![
                 evidence_id,
                 project_id,
@@ -1602,6 +1643,7 @@ impl SqliteStore {
                 classification,
                 author_kind,
                 author_thread_id,
+                source_thread_id,
                 summary,
                 now,
             ],
@@ -1615,7 +1657,7 @@ impl SqliteStore {
             "classification": classification,
             "authorKind": author_kind,
             "authorThreadId": author_thread_id,
-            "sourceThreadId": Value::Null,
+            "sourceThreadId": source_thread_id,
             "sourceMessageId": Value::Null,
             "sourceTurnId": Value::Null,
             "summary": summary,
@@ -2284,6 +2326,108 @@ impl SqliteStore {
             )
             .optional()
             .map_err(Into::into)
+    }
+
+    /// TypeScript `findTaskByAssignedThread`: the task most recently updated for `thread_id`,
+    /// as `(task_id, project_id)`.
+    pub fn project_agent_task_for_thread(
+        &self,
+        thread_id: &str,
+    ) -> Result<Option<(String, String)>, SqliteStoreError> {
+        self.conn
+            .query_row(
+                "SELECT task_id, project_id FROM project_agent_tasks
+                 WHERE assigned_thread_id = ?1
+                 ORDER BY updated_at DESC
+                 LIMIT 1",
+                params![thread_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    /// TypeScript `readDocumentRevisions`: the latest revision of each named document.
+    pub fn read_project_agent_latest_documents(
+        &self,
+        project_id: &str,
+        logical_paths: &[String],
+    ) -> Result<Vec<Value>, SqliteStoreError> {
+        let mut out = Vec::new();
+        for logical_path in logical_paths {
+            if let Some(read) = self.read_project_agent_document(project_id, logical_path, None)? {
+                out.push(read["document"].clone());
+            }
+        }
+        Ok(out)
+    }
+
+    /// TypeScript `markDocumentDiskSynced`.
+    pub fn mark_project_agent_document_disk_synced(
+        &self,
+        project_id: &str,
+        logical_path: &str,
+        disk_hash: &str,
+    ) -> Result<(), SqliteStoreError> {
+        self.conn.execute(
+            "UPDATE project_agent_document_heads SET disk_hash = ?3, updated_at = ?4
+             WHERE project_id = ?1 AND logical_path = ?2",
+            params![project_id, logical_path, disk_hash, now_iso()],
+        )?;
+        Ok(())
+    }
+
+    /// TypeScript `deleteDocument`: every revision and the head.
+    pub fn delete_project_agent_document(
+        &self,
+        project_id: &str,
+        logical_path: &str,
+    ) -> Result<(), SqliteStoreError> {
+        let tx = self.conn.unchecked_transaction()?;
+        self.conn.execute(
+            "DELETE FROM project_agent_documents WHERE project_id = ?1 AND logical_path = ?2",
+            params![project_id, logical_path],
+        )?;
+        self.conn.execute(
+            "DELETE FROM project_agent_document_heads WHERE project_id = ?1 AND logical_path = ?2",
+            params![project_id, logical_path],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The project of task `task_id` (TypeScript `getTask` reads a task by id alone).
+    pub fn project_agent_task_project(
+        &self,
+        task_id: &str,
+    ) -> Result<Option<String>, SqliteStoreError> {
+        self.conn
+            .query_row(
+                "SELECT project_id FROM project_agent_tasks WHERE task_id = ?1",
+                params![task_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    /// TypeScript `reportResult`'s `saveManagedWorkerMonitor`: the worker's structured summary,
+    /// quoted by its settle row and the batch roll-up.
+    pub fn record_project_agent_worker_result(
+        &self,
+        thread_id: &str,
+        summary: &str,
+        now: &str,
+    ) -> Result<(), SqliteStoreError> {
+        self.conn.execute(
+            "UPDATE project_agent_managed_workers
+             SET result_summary = ?2, result_at = ?3, updated_at = ?3
+             WHERE rowid = (
+               SELECT rowid FROM project_agent_managed_workers WHERE thread_id = ?1 LIMIT 1
+             )",
+            params![thread_id, summary, now],
+        )?;
+        Ok(())
     }
 
     /// The hub project of the task assigned to `thread_id` (TypeScript

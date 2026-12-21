@@ -904,7 +904,7 @@ fn submit_records(
 // ---------------------------------------------------------------------------------------------
 
 /// TypeScript `canSessionAnswerPendingRequests`.
-fn can_answer_pending(session: &Value) -> bool {
+pub(super) fn can_answer_pending(session: &Value) -> bool {
     if session.is_null() {
         return true;
     }
@@ -914,7 +914,7 @@ fn can_answer_pending(session: &Value) -> bool {
         || matches!(orchestration, Some("stopped" | "error" | "closed")))
 }
 
-fn session_status(session: &Value) -> &str {
+pub(super) fn session_status(session: &Value) -> &str {
     session["orchestrationStatus"]
         .as_str()
         .or(session["status"].as_str())
@@ -922,7 +922,7 @@ fn session_status(session: &Value) -> &str {
 }
 
 /// TypeScript `isThreadActivelyWorking` for a server shell.
-fn actively_working(shell: &Value) -> bool {
+pub(super) fn actively_working(shell: &Value) -> bool {
     let session = &shell["session"];
     let turn = &shell["latestTurn"];
     if session.is_null() || session_status(session) != "running" {

@@ -92,7 +92,7 @@ struct LibraryPushRecord {
     fail_count: u32,
 }
 
-fn is_git_dir_name(name: &str) -> bool {
+pub(crate) fn is_git_dir_name(name: &str) -> bool {
     name.eq_ignore_ascii_case(GIT_DIR_SEGMENT)
 }
 
@@ -106,7 +106,7 @@ fn canonicalize_best_effort(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| lexical_normalize(path))
 }
 
-fn lexical_normalize(path: &Path) -> PathBuf {
+pub(crate) fn lexical_normalize(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for comp in path.components() {
         match comp {
@@ -199,7 +199,7 @@ pub fn normalize_library_relative_path(raw: &str) -> Result<String, RpcError> {
     Ok(parts.join("/"))
 }
 
-fn is_contained_within(root: &Path, candidate: &Path) -> bool {
+pub(crate) fn is_contained_within(root: &Path, candidate: &Path) -> bool {
     candidate == root || candidate.starts_with(root)
 }
 
@@ -256,7 +256,10 @@ fn resolve_existing_within_root(root: &Path, relative: &str) -> Result<PathBuf, 
 
 /// Resolves a destination path that may not exist yet, verifying every existing ancestor
 /// stays contained inside `root` and no existing leaf is a dangling/escaping symlink.
-fn resolve_create_target_within_root(root: &Path, normalized: &str) -> Result<PathBuf, RpcError> {
+pub(crate) fn resolve_create_target_within_root(
+    root: &Path,
+    normalized: &str,
+) -> Result<PathBuf, RpcError> {
     let real_root = std::fs::canonicalize(root)
         .map_err(|_| RpcError::new("Could not resolve the library root."))?;
     let mut current = real_root.clone();

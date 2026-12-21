@@ -140,7 +140,7 @@ fn same_root(a: &str, b: &str) -> bool {
 
 /// TypeScript `isOrdinaryProjectRow`: neither a managed container (its kind says so) nor the
 /// legacy Home chat container.
-pub(super) fn is_ordinary_project(state: &AppState, project: &Value) -> bool {
+pub(crate) fn is_ordinary_project(state: &AppState, project: &Value) -> bool {
     if project["kind"].as_str().unwrap_or("project") != "project" {
         return false;
     }

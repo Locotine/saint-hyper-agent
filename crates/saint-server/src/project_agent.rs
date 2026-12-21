@@ -5,7 +5,7 @@
 //! honors idempotency receipts (`requestId`), persists durably, and publishes
 //! typed `ProjectAgentStreamEvent` messages on `EventBus::project_agent`.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use chrono::Utc;
 use saint_sqlite::repo_features::{AutomationCreateParams, AutomationUpdateParams};
@@ -24,7 +24,7 @@ use crate::AppState;
 pub(crate) mod wake;
 
 #[path = "project_agent_playbook.rs"]
-mod playbook;
+pub(crate) mod playbook;
 
 fn now_iso() -> String {
     Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
@@ -54,7 +54,7 @@ fn publish_event(state: &AppState, event: Value) {
 /// Activity rows an overview carries (TypeScript `buildOverview` lists 8).
 const OVERVIEW_RECENT_OUTCOMES: usize = 8;
 
-fn build_overview(state: &AppState, project_id: &str) -> Result<Value, RpcError> {
+pub(crate) fn build_overview(state: &AppState, project_id: &str) -> Result<Value, RpcError> {
     with_db(state, |guard| read_overview(guard, project_id))
 }
 
@@ -355,22 +355,13 @@ pub async fn handle(state: &AppState, method: &str, params: Value) -> Result<Val
             let project_id = req_str(&params, "projectId")?;
             let logical_path = req_str(&params, "logicalPath")?;
             let revision = params.get("revision").and_then(Value::as_i64);
-            let db = state
-                .db
-                .as_ref()
-                .ok_or_else(|| RpcError::new("Database unavailable"))?;
-            let guard = db
-                .lock()
-                .map_err(|_| RpcError::new("Database lock poisoned"))?;
-            guard
-                .read_project_agent_document(project_id, logical_path, revision)
-                .map_err(|e| RpcError::new(e.to_string()))?
-                .ok_or_else(|| {
-                    RpcError::with_code(
-                        format!("Document '{logical_path}' was not found."),
-                        "NOT_FOUND",
-                    )
-                })
+            crate::project_agent_documents::read_document(
+                state,
+                &crate::project_agent_documents::Actor::USER,
+                project_id,
+                logical_path,
+                revision,
+            )
         }
         "projectAgent.writeDocument" => handle_write_document(state, params),
         "projectAgent.exportDocuments" => handle_export_documents(state, params),
@@ -1504,10 +1495,118 @@ fn library_is_empty(root: &std::path::Path) -> Result<bool, RpcError> {
     })
 }
 
+/// TypeScript `resolveGroupCoordinatorProject`: the project, when it exists and is a hub.
+pub(crate) fn require_group_coordinator_project(
+    state: &AppState,
+    project_id: &str,
+) -> Result<Value, RpcError> {
+    let project = with_db(state, |guard| {
+        guard
+            .get_project_json(project_id)
+            .map_err(|e| RpcError::new(e.to_string()))
+    })?
+    .ok_or_else(|| {
+        RpcError::with_code(
+            format!("Project \"{project_id}\" was not found."),
+            "NOT_FOUND",
+        )
+    })?;
+    if project["kind"] != "group" {
+        return Err(RpcError::with_code(
+            "The coordinator is only available on hubs.",
+            "FORBIDDEN",
+        ));
+    }
+    Ok(project)
+}
+
+/// TypeScript `linkProjectIntoGroup`: links an ordinary repository to a hub for the user or the
+/// hub's coordinator, replaying `request_id`.
+pub(crate) fn link_project_into_group(
+    state: &AppState,
+    request_id: &str,
+    project_id: &str,
+    linked_project_id: &str,
+    actor_kind: &str,
+    actor_thread_id: Option<&str>,
+) -> Result<Value, RpcError> {
+    if let Some(prev) = replay_receipt(state, request_id)? {
+        return Ok(prev);
+    }
+    require_group_coordinator_project(state, project_id)?;
+    if linked_project_id == project_id {
+        return Err(RpcError::with_code(
+            "A hub cannot link to itself.",
+            "INVALID_INPUT",
+        ));
+    }
+    let linked = with_db(state, |guard| {
+        guard
+            .get_project_json(linked_project_id)
+            .map_err(|e| RpcError::new(e.to_string()))
+    })?
+    .ok_or_else(|| {
+        RpcError::with_code(
+            format!("Project \"{linked_project_id}\" was not found."),
+            "NOT_FOUND",
+        )
+    })?;
+    if !crate::agent_gateway::is_ordinary_project(state, &linked) {
+        return Err(RpcError::with_code(
+            "Only ordinary repositories can be linked to a hub.",
+            "FORBIDDEN",
+        ));
+    }
+    let title = linked["title"].as_str().unwrap_or(linked_project_id);
+    with_db(state, |guard| {
+        if let Some(activity) = guard
+            .update_project_agent_link_as(
+                project_id,
+                linked_project_id,
+                true,
+                title,
+                actor_kind,
+                actor_thread_id,
+            )
+            .map_err(|e| RpcError::new(e.to_string()))?
+        {
+            publish_event(
+                state,
+                json!({"type":"activity-appended","activity":activity}),
+            );
+        }
+        // Linking is a project-level relation, so it succeeds before the hub is configured;
+        // only the config publish waits for one.
+        if let Some(cfg) = guard
+            .get_project_agent_config_row(project_id)
+            .map_err(|e| RpcError::new(e.to_string()))?
+        {
+            publish_event(
+                state,
+                json!({ "type": "config-upserted", "config": cfg.to_contract_json() }),
+            );
+        }
+        Ok(())
+    })?;
+    let overview = build_overview(state, project_id)?;
+    save_receipt(state, request_id, project_id, "linkProject", &overview);
+    Ok(overview)
+}
+
 fn handle_link_project(state: &AppState, params: Value, link: bool) -> Result<Value, RpcError> {
     let request_id = req_str(&params, "requestId")?;
     let project_id = req_str(&params, "projectId")?;
     let linked_project_id = req_str(&params, "linkedProjectId")?;
+    if link {
+        return link_project_into_group(
+            state,
+            request_id,
+            project_id,
+            linked_project_id,
+            "user",
+            None,
+        );
+    }
     if project_id == linked_project_id {
         return Err(RpcError::with_code(
             "A project cannot link to itself.",
@@ -2239,8 +2338,7 @@ fn handle_update_task(state: &AppState, params: Value) -> Result<Value, RpcError
 fn handle_write_document(state: &AppState, params: Value) -> Result<Value, RpcError> {
     let request_id = req_str(&params, "requestId")?;
     let project_id = req_str(&params, "projectId")?;
-    let raw_path = req_str(&params, "logicalPath")?;
-    let logical_path = lib::normalize_library_relative_path(raw_path)?;
+    let logical_path = req_str(&params, "logicalPath")?;
     let content = params
         .get("content")
         .and_then(Value::as_str)
@@ -2251,69 +2349,20 @@ fn handle_write_document(state: &AppState, params: Value) -> Result<Value, RpcEr
             "INVALID_INPUT",
         ));
     }
-    if let Some(prev) = replay_receipt(state, request_id)? {
-        return Ok(prev);
-    }
-    let expected_revision = params.get("expectedRevision").and_then(Value::as_i64);
     let sources = params.get("sources").cloned().unwrap_or_else(|| json!([]));
-
-    // Materialize to `<stateDir>/project-context/<projectId>/<logicalPath>`.
-    let disk_path = state
-        .config
-        .state_dir
-        .join("project-context")
-        .join(project_id)
-        .join(&logical_path);
-    if let Some(parent) = disk_path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let _ = std::fs::write(&disk_path, content);
-
-    let db = state
-        .db
-        .as_ref()
-        .ok_or_else(|| RpcError::new("Database unavailable"))?;
-    let doc = {
-        let guard = db
-            .lock()
-            .map_err(|_| RpcError::new("Database lock poisoned"))?;
-        let (doc, head) = guard
-            .write_project_agent_document(
-                project_id,
-                &logical_path,
-                expected_revision,
-                content,
-                "user",
-                None,
-                &sources,
-                None,
-            )
-            .map_err(|e| RpcError::new(e.to_string()))?
-            .map_err(|msg| RpcError::with_code(msg, "CONFLICT"))?;
-        let act = guard
-            .append_project_agent_activity(
-                project_id,
-                "document-written",
-                "user",
-                None,
-                None,
-                None,
-                Some(&json!({ "path": logical_path })),
-                &format!("Wrote {logical_path}"),
-            )
-            .map_err(|e| RpcError::new(e.to_string()))?;
-        publish_event(
-            state,
-            json!({ "type": "document-head-updated", "head": head }),
-        );
-        publish_event(
-            state,
-            json!({ "type": "activity-appended", "activity": act }),
-        );
-        doc
-    };
-    save_receipt(state, request_id, project_id, "writeDocument", &doc);
-    Ok(doc)
+    crate::project_agent_documents::write_document(
+        state,
+        &crate::project_agent_documents::Actor::USER,
+        &crate::project_agent_documents::WriteDocument {
+            request_id,
+            project_id,
+            logical_path,
+            expected_revision: params.get("expectedRevision").and_then(Value::as_i64),
+            content,
+            sources: &sources,
+            import_external: params.get("importExternal") == Some(&Value::Bool(true)),
+        },
+    )
 }
 
 fn handle_export_documents(state: &AppState, params: Value) -> Result<Value, RpcError> {
@@ -2723,8 +2772,20 @@ fn handle_resolve_worker(state: &AppState, params: Value) -> Result<Value, RpcEr
 // ---------------------------------------------------------------------------
 
 async fn handle_library_list(state: &AppState, params: Value) -> Result<Value, RpcError> {
-    let project_id = req_str(&params, "projectId")?;
-    let relative_path = opt_str(&params, "relativePath");
+    library_list(
+        state,
+        req_str(&params, "projectId")?,
+        opt_str(&params, "relativePath"),
+    )
+    .await
+}
+
+/// TypeScript `libraryList`: the hub library's root and the entries under `relative_path`.
+pub(crate) async fn library_list(
+    state: &AppState,
+    project_id: &str,
+    relative_path: Option<&str>,
+) -> Result<Value, RpcError> {
     let root_lock = state.library_locks.project_root_lock(project_id).await;
     let _rg = root_lock.lock().await;
     let resolved = resolve_group_library(state, project_id)?;
@@ -2736,6 +2797,269 @@ async fn handle_library_list(state: &AppState, params: Value) -> Result<Value, R
         "root": resolved.root.to_string_lossy(),
         "entries": entries,
     }))
+}
+
+/// TypeScript `LIBRARY_ADD_MAX_FILES` and `LIBRARY_ADD_MAX_BYTES`.
+const LIBRARY_ADD_MAX_FILES: usize = 10_000;
+const LIBRARY_ADD_MAX_BYTES: u64 = 256 * 1024 * 1024;
+
+/// TypeScript `copyLibrarySourceTree`: walks with `lstat`, never follows a symlink, leaves
+/// `.git` and `node_modules` folders behind, and stops at the file and byte caps.
+fn copy_library_source_tree(source: &Path, target: &Path) -> Result<(), RpcError> {
+    fn visit(
+        src: &Path,
+        dst: &Path,
+        filter_name: bool,
+        files: &mut usize,
+        bytes: &mut u64,
+    ) -> Result<(), RpcError> {
+        let copy_failed = |_| RpcError::new("Failed to copy into the hub library.");
+        let meta = std::fs::symlink_metadata(src).map_err(copy_failed)?;
+        if meta.file_type().is_symlink() {
+            return Ok(());
+        }
+        if meta.is_dir() {
+            let name = src
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if filter_name && (lib::is_git_dir_name(&name) || name == "node_modules") {
+                return Ok(());
+            }
+            std::fs::create_dir_all(dst).map_err(copy_failed)?;
+            for entry in std::fs::read_dir(src).map_err(copy_failed)? {
+                let entry = entry.map_err(copy_failed)?;
+                visit(
+                    &entry.path(),
+                    &dst.join(entry.file_name()),
+                    true,
+                    files,
+                    bytes,
+                )?;
+            }
+            return Ok(());
+        }
+        if !meta.is_file() {
+            return Ok(());
+        }
+        *files += 1;
+        *bytes += meta.len();
+        if *files > LIBRARY_ADD_MAX_FILES {
+            return Err(RpcError::with_code(
+                format!("A library add is limited to {LIBRARY_ADD_MAX_FILES} files."),
+                "INVALID_INPUT",
+            ));
+        }
+        if *bytes > LIBRARY_ADD_MAX_BYTES {
+            return Err(RpcError::with_code(
+                format!(
+                    "A library add is limited to {} MB total.",
+                    LIBRARY_ADD_MAX_BYTES / (1024 * 1024)
+                ),
+                "INVALID_INPUT",
+            ));
+        }
+        if let Some(parent) = dst.parent() {
+            std::fs::create_dir_all(parent).map_err(copy_failed)?;
+        }
+        std::fs::copy(src, dst).map_err(copy_failed)?;
+        Ok(())
+    }
+    visit(source, target, false, &mut 0, &mut 0)
+}
+
+/// TypeScript `resolveLibraryCallerSource`: a library add copies only from inside the calling
+/// thread's own workspace, resolved through real paths. Returns the source and the thread title.
+fn resolve_library_caller_source(
+    state: &AppState,
+    thread_id: &str,
+    source_path: &str,
+) -> Result<(PathBuf, String), RpcError> {
+    let (shell, project) = with_db(state, |guard| {
+        let shell = guard
+            .get_thread_shell_json(thread_id)
+            .map_err(|e| RpcError::new(e.to_string()))?
+            .ok_or_else(|| RpcError::with_code("Calling thread was not found.", "NOT_FOUND"))?;
+        let project = guard
+            .get_project_json(shell["projectId"].as_str().unwrap_or_default())
+            .map_err(|e| RpcError::new(e.to_string()))?;
+        Ok((shell, project))
+    })?;
+    // `@saint/shared/threadEnvironment` `resolveThreadWorkspaceCwd`.
+    let text = |v: &Value| {
+        v.as_str()
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+    };
+    let worktree = text(&shell["worktreePath"]);
+    let working = text(&shell["workingDirectory"]);
+    let project_cwd = project.as_ref().and_then(|p| text(&p["workspaceRoot"]));
+    let workspace_root = if worktree.is_some() || shell["envMode"] == "worktree" {
+        match (&worktree, &working) {
+            (Some(worktree), Some(working))
+                if !working
+                    .replace('\\', "/")
+                    .split('/')
+                    .any(|part| part == "..")
+                    && Path::new(working).starts_with(worktree) =>
+            {
+                Some(working.clone())
+            }
+            _ => worktree,
+        }
+    } else {
+        working.or(project_cwd)
+    }
+    .ok_or_else(|| {
+        RpcError::with_code("The calling thread has no workspace yet.", "INVALID_INPUT")
+    })?;
+    let candidate = if Path::new(source_path).is_absolute() {
+        lib::lexical_normalize(Path::new(source_path))
+    } else {
+        lib::lexical_normalize(&Path::new(&workspace_root).join(source_path))
+    };
+    let (real_root, real_target) = match (
+        std::fs::canonicalize(&workspace_root),
+        std::fs::canonicalize(&candidate),
+    ) {
+        (Ok(root), Ok(target)) => (root, target),
+        _ => {
+            return Err(RpcError::with_code(
+                format!("Library source \"{source_path}\" was not found in the workspace."),
+                "NOT_FOUND",
+            ))
+        }
+    };
+    if !lib::is_contained_within(&real_root, &real_target) {
+        return Err(RpcError::with_code(
+            format!(
+                "Library source \"{source_path}\" must stay inside the calling thread's workspace."
+            ),
+            "FORBIDDEN",
+        ));
+    }
+    let relative = real_target
+        .strip_prefix(&real_root)
+        .unwrap_or(Path::new(""));
+    if relative.as_os_str().is_empty() {
+        return Err(RpcError::with_code(
+            "Choose a file or folder inside the workspace, not the workspace root.",
+            "INVALID_INPUT",
+        ));
+    }
+    if relative
+        .components()
+        .any(|c| c.as_os_str().to_string_lossy().eq_ignore_ascii_case(".git"))
+    {
+        return Err(RpcError::with_code(
+            format!("Library source \"{source_path}\" cannot address repository metadata."),
+            "FORBIDDEN",
+        ));
+    }
+    Ok((
+        real_target,
+        shell["title"].as_str().unwrap_or_default().to_string(),
+    ))
+}
+
+/// TypeScript `libraryAdd`: a hub thread copies a file or folder from its own workspace into
+/// the hub library and commits it, replaying `request_id`.
+pub(crate) async fn library_add(
+    state: &AppState,
+    actor: &crate::project_agent_documents::Actor<'_>,
+    request_id: &str,
+    project_id: &str,
+    source_path: &str,
+    destination_path: Option<&str>,
+) -> Result<Value, RpcError> {
+    use crate::project_agent_documents::ActorKind;
+    crate::project_agent_documents::require_project_access(state, actor, project_id)?;
+    if let Some(previous) = replay_receipt(state, request_id)? {
+        return Ok(previous);
+    }
+    let root_lock = state.library_locks.project_root_lock(project_id).await;
+    let _rg = root_lock.lock().await;
+    let resolved = resolve_group_library(state, project_id)?;
+    let (result, thread_title) = {
+        let q_lock = state.library_locks.queue_lock(&resolved.root).await;
+        let _qg = q_lock.lock().await;
+        // Resolve inside the lock, so a swapped symlink cannot redirect the copy after the check.
+        let Some(thread_id) = actor.thread_id.filter(|_| actor.kind != ActorKind::User) else {
+            return Err(RpcError::with_code(
+                "The library add tool runs from a hub thread or the coordinator.",
+                "FORBIDDEN",
+            ));
+        };
+        let (source, thread_title) = resolve_library_caller_source(state, thread_id, source_path)?;
+        lib::ensure_library_repo(&resolved.root, project_id, resolved.is_managed).await?;
+        if std::fs::symlink_metadata(&source).is_err() {
+            return Err(RpcError::with_code(
+                format!("Library source \"{source_path}\" was not found."),
+                "NOT_FOUND",
+            ));
+        }
+        let base_name = source
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let requested =
+            lib::normalize_library_relative_path(destination_path.unwrap_or(&base_name))?;
+        let mut relative_path = requested.clone();
+        if resolved.root.join(&requested).is_dir() {
+            relative_path = format!("{requested}/{base_name}");
+        }
+        let target = lib::resolve_create_target_within_root(&resolved.root, &relative_path)?;
+        let (copy_source, copy_target) = (source.clone(), target.clone());
+        tokio::task::spawn_blocking(move || copy_library_source_tree(&copy_source, &copy_target))
+            .await
+            .map_err(|_| RpcError::new("Failed to copy into the hub library."))??;
+        let commit_sha = lib::commit_library_change(
+            &resolved.root,
+            &format!("Add {relative_path} from {thread_title}"),
+        )
+        .await?;
+        (
+            json!({ "path": relative_path, "commitSha": commit_sha }),
+            thread_title,
+        )
+    };
+    let (root, remote_url, push_on_change) = (
+        resolved.root.clone(),
+        resolved.remote_url.clone(),
+        resolved.push_on_change,
+    );
+    tokio::spawn(async move {
+        lib::push_library_if_configured(&root, remote_url.as_deref(), push_on_change).await;
+    });
+    let actor_kind = if actor.kind == ActorKind::Coordinator {
+        "coordinator"
+    } else {
+        "worker"
+    };
+    let task_id = crate::project_agent_documents::worker_task_id(state, actor)?;
+    let activity = with_db(state, |guard| {
+        guard
+            .append_project_agent_activity(
+                project_id,
+                "document-written",
+                actor_kind,
+                actor.thread_id,
+                None,
+                task_id.as_deref(),
+                None,
+                &format!(
+                    "Added {} to the library from {thread_title}",
+                    result["path"].as_str().unwrap_or_default()
+                ),
+            )
+            .map_err(|e| RpcError::new(e.to_string()))
+    })?;
+    publish_event(
+        state,
+        json!({ "type": "activity-appended", "activity": activity }),
+    );
+    save_receipt(state, request_id, project_id, "libraryAdd", &result);
+    Ok(result)
 }
 
 async fn handle_library_mkdir(state: &AppState, params: Value) -> Result<Value, RpcError> {

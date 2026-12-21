@@ -57,22 +57,22 @@ enum Seg {
 }
 
 #[derive(Clone, Default)]
-struct Path(Vec<Seg>);
+pub(super) struct Path(Vec<Seg>);
 
 impl Path {
-    fn key(&self, key: &str) -> Path {
+    pub(super) fn key(&self, key: &str) -> Path {
         let mut next = self.clone();
         next.0.push(Seg::Key(key.to_string()));
         next
     }
 
-    fn index(&self, index: usize) -> Path {
+    pub(super) fn index(&self, index: usize) -> Path {
         let mut next = self.clone();
         next.0.push(Seg::Index(index));
         next
     }
 
-    fn issue(&self, message: impl Into<String>) -> String {
+    pub(super) fn issue(&self, message: impl Into<String>) -> String {
         let message = message.into();
         if self.0.is_empty() {
             return message;
@@ -135,7 +135,7 @@ fn excess_key(map: &Map<String, Value>, allowed: &[&str], path: &Path) -> Decode
 }
 
 /// A string field: `required` reports a missing key; `trim` applies `Schema.Trim`.
-fn text_field(
+pub(super) fn text_field(
     map: &Map<String, Value>,
     key: &str,
     path: &Path,
