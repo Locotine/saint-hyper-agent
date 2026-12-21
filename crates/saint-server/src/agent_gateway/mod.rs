@@ -31,6 +31,7 @@ mod kanban_tools;
 mod model_capabilities;
 mod project_agent_tools;
 mod sap_tools;
+mod schema_sanitize;
 mod target;
 mod thread_read_tools;
 pub(crate) mod thread_write_tools;
@@ -152,6 +153,11 @@ pub(crate) fn load_tools(definitions: &str, group: ToolGroup) -> Vec<GatewayTool
             if let Some(object) = definition.as_object_mut() {
                 object.remove("requiredCapability");
                 object.remove("requiresActiveTurn");
+                // Served schemas are cleaned like TypeScript's `tools/list`.
+                if let Some(schema) = object.get("inputSchema") {
+                    let cleaned = schema_sanitize::sanitize_tool_input_schema(schema);
+                    object.insert("inputSchema".to_string(), cleaned);
+                }
             }
             GatewayTool {
                 definition,
