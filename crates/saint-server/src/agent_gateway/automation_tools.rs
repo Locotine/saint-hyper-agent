@@ -1237,7 +1237,8 @@ mod tests {
         };
         let served = agent_gateway::definitions(&state, Some(&caller));
         // TypeScript order: 5 thread reads, 4 diagnostics, 7 automations, then flows.
-        assert_eq!(served.len(), 29);
+        assert_eq!(served.len(), 30);
+        assert_eq!(served[29]["name"], "saint_show_visual");
         assert_eq!(served[21]["name"], "saint_ask");
         assert_eq!(served[28]["name"], "saint_update_todo");
         assert_eq!(served[0]["name"], "saint_context");

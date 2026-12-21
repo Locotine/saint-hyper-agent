@@ -1109,6 +1109,7 @@ pub(crate) async fn dispatch_command_scoped(
             if let Some(db) = &state.db {
                 let _ = db.lock().unwrap().soft_delete_thread(thread_id);
             }
+            remove_inline_visuals(&state, thread_id);
             let seq = emit_domain_event(
                 &state,
                 "thread",
@@ -6420,6 +6421,29 @@ fn is_inline_visual_id(value: &str) -> bool {
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+/// The folder holding a thread's inline visual documents (TypeScript
+/// `inlineVisualThreadDirectory`).
+fn inline_visual_thread_dir(state: &AppState, thread_id: &str) -> PathBuf {
+    let mut hasher = Sha256::new();
+    hasher.update(thread_id.as_bytes());
+    state
+        .config
+        .attachments_dir
+        .join("visuals")
+        .join(hex::encode(hasher.finalize()))
+}
+
+/// Inline visuals live in their own per-thread folder; deleting the thread removes it, as
+/// TypeScript's attachment side effects do.
+fn remove_inline_visuals(state: &AppState, thread_id: &str) {
+    let directory = inline_visual_thread_dir(state, thread_id);
+    if let Err(error) = std::fs::remove_dir_all(&directory) {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            tracing::warn!(%thread_id, %error, "could not remove the thread's inline visuals");
+        }
+    }
+}
+
 fn read_inline_visual(state: &AppState, payload: &Value) -> Result<Value, RpcError> {
     let thread_id = payload
         .get("threadId")
@@ -6433,15 +6457,7 @@ fn read_inline_visual(state: &AppState, payload: &Value) -> Result<Value, RpcErr
         .map(str::trim)
         .filter(|s| is_inline_visual_id(s))
         .ok_or_else(|| RpcError::with_code("visualId must match vis_<32-hex>", "INVALID_INPUT"))?;
-    let mut hasher = Sha256::new();
-    hasher.update(thread_id.as_bytes());
-    let thread_hash = hex::encode(hasher.finalize());
-    let path = state
-        .config
-        .attachments_dir
-        .join("visuals")
-        .join(thread_hash)
-        .join(format!("{visual_id}.html"));
+    let path = inline_visual_thread_dir(state, thread_id).join(format!("{visual_id}.html"));
     let html = std::fs::read_to_string(&path).map_err(|_| {
         RpcError::with_code(
             format!("Inline visual '{visual_id}' was not found."),

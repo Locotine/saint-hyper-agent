@@ -12,6 +12,8 @@ pub(crate) mod automation_tools;
 pub(crate) use diagnostic_tools::read_owner_page as read_owner_thread_diagnostics;
 mod diagnostic_tools;
 mod flow_tools;
+mod inline_visual_spec;
+mod inline_visual_tools;
 mod sap_tools;
 mod target;
 mod thread_read_tools;
@@ -83,6 +85,7 @@ pub(crate) enum ToolGroup {
     Automation,
     Diagnostics,
     Flow,
+    InlineVisual,
     Sap,
     ThreadRead,
     Todo,
@@ -241,6 +244,7 @@ fn tools() -> &'static [GatewayTool] {
         tools.extend(sap_tools::tools());
         // TypeScript serves the to-do tools after the kanban tools, near the end.
         tools.extend(todo_tools::tools());
+        tools.extend(inline_visual_tools::tools());
         tools
     })
 }
@@ -260,7 +264,10 @@ pub(crate) fn definitions(state: &AppState, caller: Option<&GatewayCaller>) -> V
 
 /// TypeScript `assertCallerTurnActive`: a write is only accepted from the exact turn the
 /// credential was issued for while that turn is still running.
-fn assert_caller_turn_active(state: &AppState, caller: &GatewayCaller) -> Result<(), GatewayError> {
+pub(super) fn assert_caller_turn_active(
+    state: &AppState,
+    caller: &GatewayCaller,
+) -> Result<(), GatewayError> {
     let Some(turn_id) = caller.turn_id.as_deref() else {
         return Err(GatewayError::new(
             "caller_turn_inactive",
@@ -362,6 +369,7 @@ async fn dispatch(
         ToolGroup::Diagnostics => diagnostic_tools::call(state, caller, name, args).await,
         ToolGroup::Flow => flow_tools::call(state, caller, name, args).await,
         ToolGroup::ThreadRead => thread_read_tools::call(state, caller, name, args).await,
+        ToolGroup::InlineVisual => inline_visual_tools::call(state, caller, name, args).await,
         ToolGroup::Sap => sap_tools::call(state, caller, name, args).await,
         ToolGroup::Todo => todo_tools::call(state, caller, name, args).await,
     }
