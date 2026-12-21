@@ -10,6 +10,7 @@ use thiserror::Error;
 mod legacy;
 pub mod token_stats;
 pub mod repo;
+pub mod repo_agent_gateway;
 pub mod repo_client_ownership;
 pub mod repo_features;
 pub mod repo_project_agent;

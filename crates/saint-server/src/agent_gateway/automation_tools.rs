@@ -244,12 +244,50 @@ pub(super) fn require_thread_shell(
         .ok_or_else(|| format!("Thread \"{thread_id}\" was not found.").into())
 }
 
-fn privilege(runtime_mode: &str) -> u8 {
+pub(super) fn privilege(runtime_mode: &str) -> u8 {
     match runtime_mode {
         "full-access" => 2,
         "auto" => 1,
         _ => 0,
     }
+}
+
+/// The caller's part in a hub (TypeScript `resolvePrincipalForThread`, coordinator and worker
+/// kinds).
+pub(super) enum HubRole {
+    /// Runs the coordinator of this hub project.
+    Coordinator(String),
+    /// Works for a hub.
+    Worker,
+    None,
+}
+
+/// TypeScript `ProjectAgentService.resolvePrincipalForThread`: a coordinator first, then a
+/// managed worker or a task's assignee, then a thread a coordinator created whose tracking is
+/// still pending.
+pub(super) fn hub_role(state: &AppState, caller: &Value) -> Result<HubRole, ToolFailure> {
+    let caller_id = caller["id"].as_str().unwrap_or_default();
+    if let Some(hub) = db_read(state, |db| db.project_agent_coordinator_project(caller_id))? {
+        return Ok(HubRole::Coordinator(hub));
+    }
+    let worker = db_read(state, |db| {
+        db.project_agent_managed_worker_project(caller_id)
+    })?
+    .or(db_read(state, |db| {
+        db.project_agent_task_project_for_thread(caller_id)
+    })?)
+    .or(
+        match (
+            caller["creationSource"].as_str(),
+            caller["sourceThreadId"].as_str(),
+        ) {
+            (Some("saint_mcp"), Some(source)) => {
+                db_read(state, |db| db.project_agent_coordinator_project(source))?
+            }
+            _ => None,
+        },
+    );
+    Ok(worker.map_or(HubRole::None, |_| HubRole::Worker))
 }
 
 /// TypeScript `assertCallerMayDriveThread`: a caller may not drive a thread that runs with more
@@ -273,32 +311,12 @@ pub(super) fn assert_caller_may_drive_thread(
     if caller["envMode"] == "worktree" && target["envMode"].as_str().unwrap_or("local") == "local" {
         return Err(format!("Thread \"{target_id}\" runs on the shared local checkout but your thread is isolated in a worktree; you cannot drive local-checkout threads. Ask the user to do this from a local thread.").into());
     }
-    let caller_id = caller["id"].as_str().unwrap_or_default();
     // TypeScript `ProjectAgentService.assertCallerMayDriveManagedThread`.
-    let coordinator = db_read(state, |db| db.project_agent_coordinator_project(caller_id))?;
-    let worker = match coordinator {
-        Some(_) => None,
-        None => db_read(state, |db| {
-            db.project_agent_managed_worker_project(caller_id)
-        })?
-        .or(db_read(state, |db| {
-            db.project_agent_task_project_for_thread(caller_id)
-        })?)
-        .or(
-            match (
-                caller["creationSource"].as_str(),
-                caller["sourceThreadId"].as_str(),
-            ) {
-                (Some("saint_mcp"), Some(source)) => {
-                    db_read(state, |db| db.project_agent_coordinator_project(source))?
-                }
-                _ => None,
-            },
-        ),
+    let coordinator = match hub_role(state, caller)? {
+        HubRole::Worker => return Err("Workers cannot create further workers by default.".into()),
+        HubRole::Coordinator(hub) => Some(hub),
+        HubRole::None => None,
     };
-    if worker.is_some() {
-        return Err("Workers cannot create further workers by default.".into());
-    }
     let Some(hub) = coordinator else {
         return Ok(());
     };
@@ -1236,19 +1254,22 @@ mod tests {
             turn_id: None,
         };
         let served = agent_gateway::definitions(&state, Some(&caller));
-        // TypeScript order: 6 thread reads, 4 diagnostics, 5 thread writes, 7 automations, then flows.
-        assert_eq!(served.len(), 36);
-        assert_eq!(served[35]["name"], "saint_show_visual");
-        assert_eq!(served[27]["name"], "saint_ask");
-        assert_eq!(served[34]["name"], "saint_update_todo");
+        // TypeScript order: 6 thread reads, 4 diagnostics, 2 creations, 5 thread writes,
+        // 7 automations, then flows.
+        assert_eq!(served.len(), 38);
+        assert_eq!(served[37]["name"], "saint_show_visual");
+        assert_eq!(served[29]["name"], "saint_ask");
+        assert_eq!(served[36]["name"], "saint_update_todo");
         assert_eq!(served[0]["name"], "saint_context");
         assert_eq!(served[1]["name"], "saint_capabilities");
         assert_eq!(served[6]["name"], "saint_read_thread_activity");
         assert_eq!(served[9]["name"], "saint_diagnose_thread");
-        assert_eq!(served[10]["name"], "saint_interrupt_thread");
-        assert_eq!(served[14]["name"], "saint_set_thread_goal");
-        assert_eq!(served[15]["name"], "saint_create_automation");
-        assert_eq!(served[22]["name"], "saint_flow_templates");
+        assert_eq!(served[10]["name"], "saint_create_threads");
+        assert_eq!(served[11]["name"], "saint_create_thread");
+        assert_eq!(served[12]["name"], "saint_interrupt_thread");
+        assert_eq!(served[16]["name"], "saint_set_thread_goal");
+        assert_eq!(served[17]["name"], "saint_create_automation");
+        assert_eq!(served[24]["name"], "saint_flow_templates");
         let _ = std::fs::remove_dir_all(tmp);
     }
 

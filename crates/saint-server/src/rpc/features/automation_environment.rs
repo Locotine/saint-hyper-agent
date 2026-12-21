@@ -185,7 +185,7 @@ pub(super) async fn cleanup(project_root: &Path, environment: &ThreadEnvironment
 }
 
 /// Runs the project script marked `runOnWorktreeCreate` in a fresh worktree.
-pub(super) async fn run_setup_script(scripts: &Value, cwd: &Path) -> Result<(), String> {
+pub(crate) async fn run_setup_script(scripts: &Value, cwd: &Path) -> Result<(), String> {
     let Some(command) = scripts.as_array().and_then(|list| {
         list.iter()
             .find(|s| s["runOnWorktreeCreate"] == true)

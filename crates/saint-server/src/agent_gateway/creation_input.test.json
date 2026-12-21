@@ -1,0 +1,1176 @@
+{
+  "decode": [
+    { "input": {}, "error": "Invalid Saint creation plan: Missing key\n  at [\"requestId\"]" },
+    { "input": [], "error": "Invalid Saint creation plan: Expected object, got []" },
+    { "input": "x", "error": "Invalid Saint creation plan: Expected object, got \"x\"" },
+    {
+      "input": {
+        "requestId": "",
+        "threads": [{ "prompt": "x", "target": { "provider": "codex", "model": "gpt-5" } }]
+      },
+      "error": "Invalid Saint creation plan: Expected a value with a length of at least 1, got \"\"\n  at [\"requestId\"]"
+    },
+    {
+      "input": {
+        "requestId": 5,
+        "threads": [{ "prompt": "x", "target": { "provider": "codex", "model": "gpt-5" } }]
+      },
+      "error": "Invalid Saint creation plan: Expected string, got 5\n  at [\"requestId\"]"
+    },
+    {
+      "input": { "requestId": "r" },
+      "error": "Invalid Saint creation plan: Missing key\n  at [\"threads\"]"
+    },
+    {
+      "input": { "requestId": "r", "threads": {} },
+      "error": "Invalid Saint creation plan: Expected array, got {}\n  at [\"threads\"]"
+    },
+    {
+      "input": { "requestId": "r", "threads": [] },
+      "error": "Invalid Saint creation plan: Expected a value with a length of at least 1, got []\n  at [\"threads\"]"
+    },
+    {
+      "input": { "requestId": "r", "threads": [1] },
+      "error": "Invalid Saint creation plan: Expected object, got 1\n  at [\"threads\"][0]"
+    },
+    {
+      "input": {
+        "requestId": "r",
+        "threads": [{ "prompt": "", "target": { "provider": "codex", "model": "gpt-5" } }]
+      },
+      "error": "Invalid Saint creation plan: Expected a value with a length of at least 1, got \"\"\n  at [\"threads\"][0][\"prompt\"]"
+    },
+    {
+      "input": { "requestId": "r", "threads": [{ "prompt": "x" }] },
+      "error": "Invalid Saint creation plan: Missing key\n  at [\"threads\"][0][\"target\"]"
+    },
+    {
+      "input": { "requestId": "r", "threads": [{ "prompt": "x", "target": "codex" }] },
+      "error": "Invalid Saint creation plan: Expected object, got \"codex\"\n  at [\"threads\"][0][\"target\"]"
+    },
+    {
+      "input": { "requestId": "r", "threads": [{ "prompt": "x", "target": {} }] },
+      "ok": {
+        "requestId": "r",
+        "threads": [
+          {
+            "prompt": "x",
+            "target": { "provider": "codex", "instanceId": "codex", "model": "gpt-6-astra" }
+          }
+        ]
+      }
+    },
+    {
+      "input": {
+        "requestId": "r",
+        "threads": [{ "prompt": "x", "target": { "provider": "nope", "model": "m" } }]
+      },
+      "ok": {
+        "requestId": "r",
+        "threads": [
+          { "prompt": "x", "target": { "provider": "codex", "instanceId": "codex", "model": "m" } }
+        ]
+      }
+    },
+    {
+      "input": {
+        "requestId": "r",
+        "threads": [{ "prompt": "x", "target": { "model": "claude-opus-4-1" } }]
+      },
+      "ok": {
+        "requestId": "r",
+        "threads": [
+          {
+            "prompt": "x",
+            "target": {
+              "provider": "claudeAgent",
+              "instanceId": "claudeAgent",
+              "model": "claude-opus-4-1"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "input": {
+        "requestId": "r",
+        "threads": [{ "prompt": "x", "target": { "instanceId": "gemini_work", "model": "m" } }]
+      },
+      "ok": {
+        "requestId": "r",
+        "threads": [
+          {
+            "prompt": "x",
+            "target": { "provider": "antigravity", "instanceId": "gemini_work", "model": "m" }
+          }
+        ]
+      }
+    },
+    {
+      "input": {
+        "requestId": "r",
+        "threads": [{ "prompt": "x", "target": { "provider": "claudeCode", "model": "m" } }]
+      },
+      "ok": {
+        "requestId": "r",
+        "threads": [
+          { "prompt": "x", "target": { "provider": "codex", "instanceId": "codex", "model": "m" } }
+        ]
+      }
+    },
+    {
+      "input": {
+        "requestId": "r",
+        "threads": [{ "prompt": "x", "target": { "provider": "codex", "model": "  " } }]
+      },
+      "ok": {
+        "requestId": "r",
+        "threads": [
+          {
+            "prompt": "x",
+            "target": { "provider": "codex", "instanceId": "codex", "model": "gpt-6-astra" }
+          }
+        ]
+      }
+    },
+    {
+      "input": {
+        "requestId": "r",
+        "threads": [{ "prompt": "x", "target": { "provider": "omp", "model": "" } }]
+      },
+      "error": "Invalid Saint creation plan: Expected a value with a length of at least 1, got \"\"\n  at [\"threads\"][0][\"target\"][\"model\"]"
+    },
+    {
+      "input": { "requestId": "r", "threads": [{ "prompt": "x", "target": { "provider": "pi" } }] },
+      "ok": {
+        "requestId": "r",
+        "threads": [
+          {
+            "prompt": "x",
+            "target": { "provider": "pi", "instanceId": "pi", "model": "openai/gpt-5.5" }
+          }
+        ]
+      }
+    },
+    {
+      "input": {
+        "requestId": "r",
+        "threads": [{ "prompt": "x", "target": { "provider": "codex", "model": " gpt-5 " } }]
+      },
+      "ok": {
+        "requestId": "r",
+        "threads": [
+          {
+            "prompt": "x",
+            "target": { "provider": "codex", "instanceId": "codex", "model": "gpt-5" }
+          }
+        ]
+      }
+    },
+    {
+      "input": {
+        "requestId": "r",
+        "threads": [
+          {
+            "prompt": "x",
+            "target": { "provider": "codex", "model": "m", "instanceId": "  codex_b  " }
+          }
+        ]
+      },
+      "ok": {
+        "requestId": "r",
+        "threads": [
+          {
+            "prompt": "x",
+            "target": { "provider": "codex", "instanceId": "codex_b", "model": "m" }
+          }
+        ]
+      }
+    },
+    {
+      "input": {
+        "requestId": "r",
+        "threads": [
+          {
+            "prompt": "x",
+            "target": { "provider": "codex", "model": "m", "instanceId": "bad id!" }
+          }
+        ]
+      },
+      "error": "Invalid Saint creation plan: Expected a string matching the RegExp ^[A-Za-z][A-Za-z0-9_-]*$, got \"bad id!\"\n  at [\"threads\"][0][\"target\"][\"instanceId\"]"
+    },
+    {
+      "input": {
+        "requestId": "r",
+        "threads": [
+          { "prompt": "x", "target": { "provider": "codex", "model": "m", "instanceId": 4 } }
+        ]
+      },
+      "ok": {
+        "requestId": "r",
+        "threads": [
+          { "prompt": "x", "target": { "provider": "codex", "instanceId": "codex", "model": "m" } }
+        ]
+      }
+    },
+    {
+      "input": {
+        "requestId": "r",
+        "threads": [{ "prompt": "x", "target": { "provider": "codex", "model": "m", "extra": 1 } }]
+      },
+      "error": "Invalid Saint creation plan: Unexpected key with value 1\n  at [\"threads\"][0][\"target\"][\"extra\"]"
+    },
+    {
+      "input": {
+        "requestId": "r",
+        "threads": [
+          {
+            "prompt": "x",
+            "target": {
+              "provider": "codex",
+              "model": "m",
+              "options": { "reasoningEffort": "high", "fastMode": true }
+            }
+          }
+        ]
+      },
+      "ok": {
+        "requestId": "r",
+        "threads": [
+          {
+            "prompt": "x",
+            "target": {
+              "provider": "codex",
+              "instanceId": "codex",
+              "model": "m",
+              "options": { "reasoningEffort": "high", "fastMode": true }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "input": {
+        "requestId": "r",
+        "threads": [
+          {
+            "prompt": "x",
+            "target": { "provider": "codex", "model": "m", "options": { "reasoningEffort": 3 } }
+          }
+        ]
+      },
+      "error": "Invalid Saint creation plan: Expected string | undefined, got 3\n  at [\"threads\"][0][\"target\"][\"options\"][\"reasoningEffort\"]"
+    },
+    {
+      "input": {
+        "requestId": "r",
+        "threads": [
+          {
+            "prompt": "x",
+            "target": { "provider": "codex", "model": "m", "options": { "reasoningEffort": " " } }
+          }
+        ]
+      },
+      "error": "Invalid Saint creation plan: Expected a value with a length of at least 1, got \"\"\n  at [\"threads\"][0][\"target\"][\"options\"][\"reasoningEffort\"]"
+    },
+    {
+      "input": {
+        "requestId": "r",
+        "threads": [
+          {
+            "prompt": "x",
+            "target": { "provider": "codex", "model": "m", "options": { "bogus": 1 } }
+          }
+        ]
+      },
+      "error": "Invalid Saint creation plan: Unexpected key with value 1\n  at [\"threads\"][0][\"target\"][\"options\"][\"bogus\"]"
+    },
+    {
+      "input": {
+        "requestId": "r",
+        "threads": [
+          { "prompt": "x", "target": { "provider": "codex", "model": "m", "options": "high" } }
+        ]
+      },
+      "error": "Invalid Saint creation plan: Expected object | undefined, got \"high\"\n  at [\"threads\"][0][\"target\"][\"options\"]"
+    },
+    {
+      "input": {
+        "requestId": "r",
+        "threads": [
+          {
+            "prompt": "x",
+            "target": {
+              "provider": "claudeAgent",
+              "model": "claude-opus-4-1",
+              "options": { "effort": "max" }
+            }
+          }
+        ]
+      },
+      "ok": {
+        "requestId": "r",
+        "threads": [
+          {
+            "prompt": "x",
+            "target": {
+              "provider": "claudeAgent",
+              "instanceId": "claudeAgent",
+              "model": "claude-opus-4-1",
+              "options": { "effort": "max" }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "input": {
+        "requestId": "r",
+        "threads": [
+          {
+            "prompt": "x",
+            "target": {
+              "provider": "claudeAgent",
+              "model": "claude-opus-4-1",
+              "options": { "effort": "huge" }
+            }
+          }
+        ]
+      },
+      "error": "Invalid Saint creation plan: Expected \"low\" | \"medium\" | \"high\" | \"xhigh\" | \"max\" | \"ultrathink\" | \"ultracode\" | \"auto\", got \"huge\"\n  at [\"threads\"][0][\"target\"][\"options\"][\"effort\"]"
+    },
+    {
+      "input": {
+        "requestId": "r",
+        "threads": [
+          {
+            "prompt": "x",
+            "target": {
+              "provider": "claudeAgent",
+              "model": "claude-opus-4-1",
+              "supportsAutoMode": true
+            }
+          }
+        ]
+      },
+      "ok": {
+        "requestId": "r",
+        "threads": [
+          {
+            "prompt": "x",
+            "target": {
+              "provider": "claudeAgent",
+              "instanceId": "claudeAgent",
+              "model": "claude-opus-4-1",
+              "supportsAutoMode": true
+            }
+          }
+        ]
+      }
+    },
+    {
+      "input": {
+        "requestId": "r",
+        "threads": [
+          {
+            "prompt": "x",
+            "target": { "provider": "codex", "model": "m", "supportsAutoMode": true }
+          }
+        ]
+      },
+      "error": "Invalid Saint creation plan: Unexpected key with value true\n  at [\"threads\"][0][\"target\"][\"supportsAutoMode\"]"
+    },
+    {
+      "input": {
+        "requestId": "r",
+        "threads": [
+          {
+            "prompt": "x",
+            "target": {
+              "provider": "grok",
+              "model": "grok-4",
+              "options": { "reasoningEffort": "ultra" }
+            }
+          }
+        ]
+      },
+      "error": "Invalid Saint creation plan: Expected \"none\" | \"low\" | \"medium\" | \"high\" | \"xhigh\", got \"ultra\"\n  at [\"threads\"][0][\"target\"][\"options\"][\"reasoningEffort\"]"
+    },
+    {
+      "input": {
+        "requestId": "r",
+        "threads": [
+          {
+            "prompt": "x",
+            "target": {
+              "provider": "pi",
+              "model": "openai/gpt-5.5",
+              "options": { "thinkingLevel": "nope" }
+            }
+          }
+        ]
+      },
+      "error": "Invalid Saint creation plan: Expected \"off\" | \"minimal\" | \"low\" | \"medium\" | \"high\" | \"xhigh\" | \"max\", got \"nope\"\n  at [\"threads\"][0][\"target\"][\"options\"][\"thinkingLevel\"]"
+    },
+    {
+      "input": {
+        "requestId": "r",
+        "threads": [
+          {
+            "prompt": "x",
+            "target": { "provider": "opencode", "model": "m", "options": { "agent": "plan" } }
+          }
+        ]
+      },
+      "ok": {
+        "requestId": "r",
+        "threads": [
+          {
+            "prompt": "x",
+            "target": {
+              "provider": "opencode",
+              "instanceId": "opencode",
+              "model": "m",
+              "options": { "agent": "plan" }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "input": {
+        "requestId": "r",
+        "threads": [
+          { "prompt": "x", "target": { "provider": "codex", "model": "m" }, "environment": "cloud" }
+        ]
+      },
+      "error": "Invalid Saint creation plan: Expected \"local\" | \"worktree\", got \"cloud\"\n  at [\"threads\"][0][\"environment\"]"
+    },
+    {
+      "input": {
+        "requestId": "r",
+        "threads": [{ "prompt": "x", "target": { "provider": "codex", "model": "m" } }],
+        "extra": 1
+      },
+      "error": "Invalid Saint creation plan: Unexpected key with value 1\n  at [\"extra\"]"
+    },
+    {
+      "input": {
+        "requestId": "r",
+        "threads": [{ "prompt": "x", "target": { "provider": "codex", "model": "m" }, "bogus": 1 }]
+      },
+      "error": "Invalid Saint creation plan: Unexpected key with value 1\n  at [\"threads\"][0][\"bogus\"]"
+    },
+    {
+      "input": {
+        "requestId": "r",
+        "threads": [
+          {
+            "prompt": "x",
+            "target": { "provider": "codex", "model": "m" },
+            "contextMessageIds": ["a", ""]
+          }
+        ]
+      },
+      "error": "Invalid Saint creation plan: Expected a value with a length of at least 1, got \"\"\n  at [\"threads\"][0][\"contextMessageIds\"][1]"
+    },
+    {
+      "input": {
+        "requestId": "r",
+        "threads": [
+          {
+            "prompt": "x",
+            "target": { "provider": "codex", "model": "m" },
+            "contextMessageIds": "a"
+          }
+        ]
+      },
+      "error": "Invalid Saint creation plan: Expected array | undefined, got \"a\"\n  at [\"threads\"][0][\"contextMessageIds\"]"
+    },
+    {
+      "input": {
+        "requestId": "r",
+        "threads": [
+          {
+            "prompt": "x",
+            "target": { "provider": "codex", "model": "m" },
+            "contextMessageIds": [
+              "a",
+              "a",
+              "a",
+              "a",
+              "a",
+              "a",
+              "a",
+              "a",
+              "a",
+              "a",
+              "a",
+              "a",
+              "a",
+              "a",
+              "a",
+              "a",
+              "a"
+            ]
+          }
+        ]
+      },
+      "error": "Invalid Saint creation plan: Expected a value with a length of at most 16, got [\"a\",\"a\",\"a\",\"a\",\"a\",\"a\",\"a\",\"a\",\"a\",\"a\",\"a\",\"a\",\"a\",\"a\",\"a\",\"a\",\"a\"]\n  at [\"threads\"][0][\"contextMessageIds\"]"
+    },
+    {
+      "input": {
+        "requestId": "r",
+        "threads": [
+          {
+            "prompt": "x",
+            "target": { "provider": "codex", "model": "m" },
+            "taskKey": "kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk"
+          }
+        ]
+      },
+      "error": "Invalid Saint creation plan: Expected a value with a length of at most 128, got \"kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk\"\n  at [\"threads\"][0][\"taskKey\"]"
+    },
+    {
+      "input": {
+        "requestId": "r",
+        "threads": [
+          { "prompt": "x", "target": { "provider": "codex", "model": "m" }, "taskKey": "" }
+        ]
+      },
+      "error": "Invalid Saint creation plan: Expected a value with a length of at least 1, got \"\"\n  at [\"threads\"][0][\"taskKey\"]"
+    },
+    {
+      "input": {
+        "requestId": "r",
+        "threads": [
+          { "prompt": "x", "target": { "provider": "codex", "model": "m" }, "routingReason": 3 }
+        ]
+      },
+      "error": "Invalid Saint creation plan: Expected string | undefined, got 3\n  at [\"threads\"][0][\"routingReason\"]"
+    },
+    {
+      "input": {
+        "requestId": "r",
+        "threads": [
+          { "prompt": "x", "target": { "provider": "codex", "model": "m" }, "runtimeMode": "auto" }
+        ]
+      },
+      "error": "Invalid Saint creation plan: Expected \"approval-required\" | \"full-access\", got \"auto\"\n  at [\"threads\"][0][\"runtimeMode\"]"
+    },
+    {
+      "input": {
+        "requestId": "r",
+        "threads": [
+          {
+            "prompt": "x",
+            "target": { "provider": "codex", "model": "m" },
+            "notifyCreatorOnComplete": "yes"
+          }
+        ]
+      },
+      "error": "Invalid Saint creation plan: Expected boolean | undefined, got \"yes\"\n  at [\"threads\"][0][\"notifyCreatorOnComplete\"]"
+    },
+    {
+      "input": {
+        "requestId": "r",
+        "threads": [{ "prompt": "x", "target": { "provider": "codex", "model": "m" }, "title": "" }]
+      },
+      "error": "Invalid Saint creation plan: Expected a value with a length of at least 1, got \"\"\n  at [\"threads\"][0][\"title\"]"
+    },
+    {
+      "input": {
+        "requestId": "r",
+        "threads": [
+          { "prompt": "x", "target": { "provider": "codex", "model": "m" }, "projectId": "" }
+        ]
+      },
+      "error": "Invalid Saint creation plan: Expected a value with a length of at least 1, got \"\"\n  at [\"threads\"][0][\"projectId\"]"
+    },
+    {
+      "input": {
+        "requestId": "r",
+        "threads": [
+          { "prompt": "x", "target": { "provider": "codex", "model": "m" }, "projectId": "p 1" }
+        ]
+      },
+      "ok": {
+        "requestId": "r",
+        "threads": [
+          {
+            "prompt": "x",
+            "target": { "provider": "codex", "instanceId": "codex", "model": "m" },
+            "projectId": "p 1"
+          }
+        ]
+      }
+    },
+    {
+      "input": {
+        "requestId": "r",
+        "threads": [
+          { "prompt": "x", "target": { "provider": "codex", "model": "m" }, "baseRef": "" }
+        ]
+      },
+      "error": "Invalid Saint creation plan: Expected a value with a length of at least 1, got \"\"\n  at [\"threads\"][0][\"baseRef\"]"
+    },
+    {
+      "input": {
+        "requestId": "r",
+        "threads": [
+          {
+            "prompt": "x",
+            "target": { "provider": "codex", "model": "m" },
+            "enableComputerControl": 1
+          }
+        ]
+      },
+      "error": "Invalid Saint creation plan: Expected boolean | undefined, got 1\n  at [\"threads\"][0][\"enableComputerControl\"]"
+    },
+    {
+      "input": {
+        "requestId": "r",
+        "threads": [
+          {
+            "prompt": "Do it",
+            "title": "T",
+            "target": { "provider": "codex", "model": "m" },
+            "projectId": "p",
+            "environment": "worktree",
+            "baseRef": "main",
+            "runtimeMode": "full-access",
+            "notifyCreatorOnComplete": true,
+            "contextMessageIds": ["m1"],
+            "taskKey": "k",
+            "routingReason": "",
+            "enableComputerControl": false,
+            "branchName": "b",
+            "baseBranch": "main"
+          }
+        ]
+      },
+      "ok": {
+        "requestId": "r",
+        "threads": [
+          {
+            "prompt": "Do it",
+            "contextMessageIds": ["m1"],
+            "notifyCreatorOnComplete": true,
+            "title": "T",
+            "target": { "provider": "codex", "instanceId": "codex", "model": "m" },
+            "projectId": "p",
+            "environment": "worktree",
+            "baseRef": "main",
+            "baseBranch": "main",
+            "branchName": "b",
+            "runtimeMode": "full-access",
+            "enableComputerControl": false,
+            "taskKey": "k",
+            "routingReason": ""
+          }
+        ]
+      }
+    },
+    {
+      "input": {
+        "requestId": "r",
+        "threads": [
+          { "prompt": "x", "target": { "provider": "codex", "model": "m" }, "environment": null }
+        ]
+      },
+      "error": "Invalid Saint creation plan: Expected \"local\" | \"worktree\" | undefined, got null\n  at [\"threads\"][0][\"environment\"]"
+    },
+    {
+      "input": {
+        "requestId": "r",
+        "threads": [
+          { "prompt": "a", "target": { "provider": "codex", "model": "m" } },
+          { "prompt": "b", "target": { "provider": "codex", "model": "m" } },
+          { "prompt": "c", "target": { "provider": "codex", "model": "m" } },
+          { "prompt": "d", "target": { "provider": "codex", "model": "m" } },
+          { "prompt": "e", "target": { "provider": "codex", "model": "m" } },
+          { "prompt": "f", "target": { "provider": "codex", "model": "m" } },
+          { "prompt": "g", "target": { "provider": "codex", "model": "m" } },
+          { "prompt": "h", "target": { "provider": "codex", "model": "m" } },
+          { "prompt": "i", "target": { "provider": "codex", "model": "m" } },
+          { "prompt": "j", "target": { "provider": "codex", "model": "m" } },
+          { "prompt": "k", "target": { "provider": "codex", "model": "m" } },
+          { "prompt": "l", "target": { "provider": "codex", "model": "m" } },
+          { "prompt": "m", "target": { "provider": "codex", "model": "m" } },
+          { "prompt": "n", "target": { "provider": "codex", "model": "m" } },
+          { "prompt": "o", "target": { "provider": "codex", "model": "m" } },
+          { "prompt": "p", "target": { "provider": "codex", "model": "m" } },
+          { "prompt": "q", "target": { "provider": "codex", "model": "m" } },
+          { "prompt": "r", "target": { "provider": "codex", "model": "m" } },
+          { "prompt": "s", "target": { "provider": "codex", "model": "m" } },
+          { "prompt": "t", "target": { "provider": "codex", "model": "m" } },
+          { "prompt": "u", "target": { "provider": "codex", "model": "m" } }
+        ]
+      },
+      "error": "Invalid Saint creation plan: Expected a value with a length of at most 20, got [{\"prompt\":\"a\",\"target\":{\"provider\":\"codex\",\"instanceId\":\"codex\",\"model\":\"m\"}},{\"prompt\":\"b\",\"target\":{\"provider\":\"codex\",\"instanceId\":\"codex\",\"model\":\"m\"}},{\"prompt\":\"c\",\"target\":{\"provider\":\"codex\",\"instanceId\":\"codex\",\"model\":\"m\"}},{\"prompt\":\"d\",\"target\":{\"provider\":\"codex\",\"instanceId\":\"codex\",\"model\":\"m\"}},{\"prompt\":\"e\",\"target\":{\"provider\":\"codex\",\"instanceId\":\"codex\",\"model\":\"m\"}},{\"prompt\":\"f\",\"target\":{\"provider\":\"codex\",\"instanceId\":\"codex\",\"model\":\"m\"}},{\"prompt\":\"g\",\"target\":{\"provider\":\"codex\",\"instanceId\":\"codex\",\"model\":\"m\"}},{\"prompt\":\"h\",\"target\":{\"provider\":\"codex\",\"instanceId\":\"codex\",\"model\":\"m\"}},{\"prompt\":\"i\",\"target\":{\"provider\":\"codex\",\"instanceId\":\"codex\",\"model\":\"m\"}},{\"prompt\":\"j\",\"target\":{\"provider\":\"codex\",\"instanceId\":\"codex\",\"model\":\"m\"}},{\"prompt\":\"k\",\"target\":{\"provider\":\"codex\",\"instanceId\":\"codex\",\"model\":\"m\"}},{\"prompt\":\"l\",\"target\":{\"provider\":\"codex\",\"instanceId\":\"codex\",\"model\":\"m\"}},{\"prompt\":\"m\",\"target\":{\"provider\":\"codex\",\"instanceId\":\"codex\",\"model\":\"m\"}},{\"prompt\":\"n\",\"target\":{\"provider\":\"codex\",\"instanceId\":\"codex\",\"model\":\"m\"}},{\"prompt\":\"o\",\"target\":{\"provider\":\"codex\",\"instanceId\":\"codex\",\"model\":\"m\"}},{\"prompt\":\"p\",\"target\":{\"provider\":\"codex\",\"instanceId\":\"codex\",\"model\":\"m\"}},{\"prompt\":\"q\",\"target\":{\"provider\":\"codex\",\"instanceId\":\"codex\",\"model\":\"m\"}},{\"prompt\":\"r\",\"target\":{\"provider\":\"codex\",\"instanceId\":\"codex\",\"model\":\"m\"}},{\"prompt\":\"s\",\"target\":{\"provider\":\"codex\",\"instanceId\":\"codex\",\"model\":\"m\"}},{\"prompt\":\"t\",\"target\":{\"provider\":\"codex\",\"instanceId\":\"codex\",\"model\":\"m\"}},{\"prompt\":\"u\",\"target\":{\"provider\":\"codex\",\"instanceId\":\"codex\",\"model\":\"m\"}}]\n  at [\"threads\"]"
+    },
+    {
+      "input": { "extra": 1 },
+      "error": "Invalid Saint creation plan: Unexpected key with value 1\n  at [\"extra\"]"
+    },
+    {
+      "input": { "extra": 1, "requestId": "r", "threads": [] },
+      "error": "Invalid Saint creation plan: Unexpected key with value 1\n  at [\"extra\"]"
+    },
+    {
+      "input": {
+        "requestId": "r",
+        "threads": [
+          {
+            "bogus": 1,
+            "prompt": "x",
+            "target": { "provider": "codex", "model": "m" },
+            "title": ""
+          }
+        ]
+      },
+      "error": "Invalid Saint creation plan: Unexpected key with value 1\n  at [\"threads\"][0][\"bogus\"]"
+    },
+    {
+      "input": {
+        "requestId": "r",
+        "threads": [
+          {
+            "prompt": "x",
+            "target": { "provider": "codex", "model": "m", "extra": 2, "options": { "bogus": 1 } }
+          }
+        ]
+      },
+      "error": "Invalid Saint creation plan: Unexpected key with value 2\n  at [\"threads\"][0][\"target\"][\"extra\"]"
+    },
+    {
+      "input": {
+        "requestId": "r",
+        "threads": [
+          {
+            "prompt": "x",
+            "target": {
+              "provider": "claudeAgent",
+              "model": "claude-x",
+              "options": { "effort": "low", "contextWindow": "1m" }
+            }
+          }
+        ]
+      },
+      "ok": {
+        "requestId": "r",
+        "threads": [
+          {
+            "prompt": "x",
+            "target": {
+              "provider": "claudeAgent",
+              "instanceId": "claudeAgent",
+              "model": "claude-x",
+              "options": { "effort": "low", "contextWindow": "1m" }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "input": {
+        "requestId": "r",
+        "threads": [
+          {
+            "prompt": " x ",
+            "title": " t ",
+            "projectId": " p ",
+            "baseRef": " main ",
+            "target": { "provider": " codex", "model": "m" }
+          }
+        ]
+      },
+      "ok": {
+        "requestId": "r",
+        "threads": [
+          {
+            "prompt": " x ",
+            "title": " t ",
+            "target": { "provider": "codex", "instanceId": "codex", "model": "m" },
+            "projectId": "p",
+            "baseRef": " main "
+          }
+        ]
+      }
+    },
+    {
+      "input": {
+        "requestId": "r",
+        "threads": [{ "prompt": "x", "target": { "provider": "codex", "model": 5 } }]
+      },
+      "ok": {
+        "requestId": "r",
+        "threads": [
+          {
+            "prompt": "x",
+            "target": { "provider": "codex", "instanceId": "codex", "model": "gpt-6-astra" }
+          }
+        ]
+      }
+    },
+    {
+      "input": {
+        "requestId": "r",
+        "threads": [
+          {
+            "prompt": "x",
+            "target": {
+              "provider": "codex",
+              "model": "m",
+              "instanceId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            }
+          }
+        ]
+      },
+      "error": "Invalid Saint creation plan: Expected a value with a length of at most 64, got \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n  at [\"threads\"][0][\"target\"][\"instanceId\"]"
+    },
+    {
+      "input": {
+        "requestId": "r",
+        "threads": [
+          { "prompt": "x", "target": { "provider": "codex", "model": "m", "options": null } }
+        ]
+      },
+      "error": "Invalid Saint creation plan: Expected object | undefined, got null\n  at [\"threads\"][0][\"target\"][\"options\"]"
+    },
+    {
+      "input": {
+        "requestId": "r",
+        "threads": [
+          { "prompt": "x", "target": { "provider": "codex", "model": "m", "options": [] } }
+        ]
+      },
+      "error": "Invalid Saint creation plan: Expected object | undefined, got []\n  at [\"threads\"][0][\"target\"][\"options\"]"
+    },
+    {
+      "input": {
+        "requestId": "r",
+        "threads": [
+          {
+            "prompt": "x",
+            "target": { "provider": "codex", "model": "m", "options": { "fastMode": null } }
+          }
+        ]
+      },
+      "error": "Invalid Saint creation plan: Expected boolean | undefined, got null\n  at [\"threads\"][0][\"target\"][\"options\"][\"fastMode\"]"
+    },
+    {
+      "input": {
+        "requestId": "r",
+        "threads": [
+          {
+            "prompt": "x",
+            "target": { "provider": "codex", "model": "m", "supportsAutoMode": null }
+          }
+        ]
+      },
+      "error": "Invalid Saint creation plan: Unexpected key with value null\n  at [\"threads\"][0][\"target\"][\"supportsAutoMode\"]"
+    },
+    {
+      "input": {
+        "requestId": "r",
+        "threads": [
+          {
+            "prompt": "x",
+            "target": { "provider": "claudeAgent", "model": "m", "supportsAutoMode": "y" }
+          }
+        ]
+      },
+      "error": "Invalid Saint creation plan: Expected boolean | undefined, got \"y\"\n  at [\"threads\"][0][\"target\"][\"supportsAutoMode\"]"
+    },
+    {
+      "input": {
+        "requestId": "r",
+        "threads": [
+          {
+            "prompt": "x",
+            "target": { "provider": "claudeAgent", "model": "m", "options": { "effort": 3 } }
+          }
+        ]
+      },
+      "error": "Invalid Saint creation plan: Expected \"low\" | \"medium\" | \"high\" | \"xhigh\" | \"max\" | \"ultrathink\" | \"ultracode\" | \"auto\" | undefined, got 3\n  at [\"threads\"][0][\"target\"][\"options\"][\"effort\"]"
+    },
+    {
+      "input": {
+        "requestId": "r",
+        "threads": [
+          {
+            "prompt": "x",
+            "target": {
+              "provider": "devin",
+              "model": "m",
+              "options": { "contextWindow": " ", "thinking": true }
+            }
+          }
+        ]
+      },
+      "error": "Invalid Saint creation plan: Expected a value with a length of at least 1, got \"\"\n  at [\"threads\"][0][\"target\"][\"options\"][\"contextWindow\"]"
+    },
+    {
+      "input": {
+        "requestId": "r",
+        "threads": [
+          {
+            "prompt": "x",
+            "target": {
+              "provider": "cursor",
+              "model": "m",
+              "options": { "contextWindow": "", "fastMode": false }
+            }
+          }
+        ]
+      },
+      "ok": {
+        "requestId": "r",
+        "threads": [
+          {
+            "prompt": "x",
+            "target": {
+              "provider": "cursor",
+              "instanceId": "cursor",
+              "model": "m",
+              "options": { "fastMode": false, "contextWindow": "" }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "input": {
+        "requestId": "r",
+        "threads": [
+          {
+            "prompt": "x",
+            "target": { "provider": "omp", "model": "m", "options": { "thinkingLevel": "auto" } }
+          }
+        ]
+      },
+      "ok": {
+        "requestId": "r",
+        "threads": [
+          {
+            "prompt": "x",
+            "target": {
+              "provider": "omp",
+              "instanceId": "omp",
+              "model": "m",
+              "options": { "thinkingLevel": "auto" }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "input": {
+        "requestId": "r",
+        "threads": [{ "prompt": "x", "target": { "provider": "kilo", "model": "m" } }]
+      },
+      "ok": {
+        "requestId": "r",
+        "threads": [
+          {
+            "prompt": "x",
+            "target": { "provider": "opencode", "instanceId": "opencode", "model": "m" }
+          }
+        ]
+      }
+    },
+    {
+      "input": {
+        "requestId": "r",
+        "threads": [{ "prompt": "x", "target": { "model": "pi/foo" } }]
+      },
+      "ok": {
+        "requestId": "r",
+        "threads": [
+          { "prompt": "x", "target": { "provider": "pi", "instanceId": "pi", "model": "pi/foo" } }
+        ]
+      }
+    },
+    {
+      "input": {
+        "requestId": "r",
+        "threads": [{ "prompt": "x", "target": { "instanceId": "open_code_2" } }]
+      },
+      "ok": {
+        "requestId": "r",
+        "threads": [
+          {
+            "prompt": "x",
+            "target": {
+              "provider": "opencode",
+              "instanceId": "open_code_2",
+              "model": "openai/gpt-5"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "input": {
+        "requestId": "r",
+        "threads": [
+          {
+            "prompt": "x",
+            "target": { "provider": "codex", "model": "m" },
+            "contextMessageIds": [1]
+          }
+        ]
+      },
+      "error": "Invalid Saint creation plan: Expected string, got 1\n  at [\"threads\"][0][\"contextMessageIds\"][0]"
+    },
+    {
+      "input": {
+        "requestId": "r",
+        "threads": [
+          { "prompt": "x", "target": { "provider": "codex", "model": "m" }, "title": null }
+        ]
+      },
+      "error": "Invalid Saint creation plan: Expected string | undefined, got null\n  at [\"threads\"][0][\"title\"]"
+    },
+    {
+      "input": {
+        "requestId": "r",
+        "threads": [{ "prompt": 5, "target": { "provider": "codex", "model": "m" } }]
+      },
+      "error": "Invalid Saint creation plan: Expected string, got 5\n  at [\"threads\"][0][\"prompt\"]"
+    },
+    {
+      "input": {
+        "requestId": "r",
+        "threads": [{ "target": { "provider": "codex", "model": "m" } }]
+      },
+      "error": "Invalid Saint creation plan: Missing key\n  at [\"threads\"][0][\"prompt\"]"
+    },
+    {
+      "input": {
+        "requestId": "r",
+        "threads": [
+          {
+            "prompt": "x",
+            "target": { "provider": "codex", "model": "m" },
+            "routingReason": "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr"
+          }
+        ]
+      },
+      "error": "Invalid Saint creation plan: Expected a value with a length of at most 500, got \"rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr\"\n  at [\"threads\"][0][\"routingReason\"]"
+    }
+  ],
+  "canonical": [
+    {
+      "value": { "b": 1, "a": 2, "A": 3, "_x": 4, "-y": 5, "1z": 6, "aB": 7, "ab": 8, "Ab": 9 },
+      "canonical": "{\"_x\":4,\"-y\":5,\"1z\":6,\"a\":2,\"A\":3,\"ab\":8,\"aB\":7,\"Ab\":9,\"b\":1}",
+      "digest": "eaffaf30f3ca29c5d496d4da78d7c9fc1bf73490301236c087b104fc534e7e40"
+    },
+    {
+      "value": { "operationId": "gateway:create:x", "index": 0 },
+      "canonical": "{\"index\":0,\"operationId\":\"gateway:create:x\"}",
+      "digest": "61d0fbee4c8b2c92b0254029333f2429bfc096cd0c08f483bcd9f219a7c905f3"
+    },
+    {
+      "value": {
+        "principalKind": "provider-session",
+        "principalId": "t-1",
+        "callerTurnId": "turn-1",
+        "requestId": "r"
+      },
+      "canonical": "{\"callerTurnId\":\"turn-1\",\"principalId\":\"t-1\",\"principalKind\":\"provider-session\",\"requestId\":\"r\"}",
+      "digest": "3cb34f08bcf44c9d09bfc8631e040d9a408b4425c91190faeb727d907252fb0a"
+    },
+    {
+      "value": {
+        "n": 1.5,
+        "m": 1e21,
+        "k": 1e-7,
+        "z": 0,
+        "s": "é \n",
+        "nested": [{ "y": null, "x": true }]
+      },
+      "canonical": "{\"k\":1e-7,\"m\":1e+21,\"n\":1.5,\"nested\":[{\"x\":true,\"y\":null}],\"s\":\"é \\n\",\"z\":0}",
+      "digest": "f797897063f0f1344623a1ec9ccf4850d14330c3ebc0bd07d5be48e2830ad3c5"
+    },
+    {
+      "value": {
+        "notifyCreatorOnComplete": false,
+        "ownershipPreflightPassed": true,
+        "plannedWorktreePath": null,
+        "workspaceRoot": "/w",
+        "newBranch": null,
+        "ids": {
+          "threadId": "agent-1",
+          "turnStartCommandId": "x",
+          "messageId": "m",
+          "compensateCommandId": "c",
+          "threadCreateCommandId": "t"
+        }
+      },
+      "canonical": "{\"ids\":{\"compensateCommandId\":\"c\",\"messageId\":\"m\",\"threadCreateCommandId\":\"t\",\"threadId\":\"agent-1\",\"turnStartCommandId\":\"x\"},\"newBranch\":null,\"notifyCreatorOnComplete\":false,\"ownershipPreflightPassed\":true,\"plannedWorktreePath\":null,\"workspaceRoot\":\"/w\"}",
+      "digest": "acc70a1a56e4507c675dde380f55c5c75d6b8ac897472fb0e7d95082f30fbfd5"
+    }
+  ],
+  "ids": [
+    {
+      "operationId": "gateway:create:abc",
+      "index": 0,
+      "ids": {
+        "threadId": "agent-6c4450c2b9fc2acf184e429f379ee1fd",
+        "threadCreateCommandId": "agent:6c4450c2b9fc2acf184e429f379ee1fd:thread-create",
+        "turnStartCommandId": "agent:6c4450c2b9fc2acf184e429f379ee1fd:turn-start",
+        "messageId": "agent:6c4450c2b9fc2acf184e429f379ee1fd:message",
+        "compensateCommandId": "agent:6c4450c2b9fc2acf184e429f379ee1fd:compensate-delete"
+      }
+    },
+    {
+      "operationId": "gateway:create:abc",
+      "index": 7,
+      "ids": {
+        "threadId": "agent-acada40ae90e19816b4ee3d54044c5ee",
+        "threadCreateCommandId": "agent:acada40ae90e19816b4ee3d54044c5ee:thread-create",
+        "turnStartCommandId": "agent:acada40ae90e19816b4ee3d54044c5ee:turn-start",
+        "messageId": "agent:acada40ae90e19816b4ee3d54044c5ee:message",
+        "compensateCommandId": "agent:acada40ae90e19816b4ee3d54044c5ee:compensate-delete"
+      }
+    },
+    {
+      "operationId": "op",
+      "index": 19,
+      "ids": {
+        "threadId": "agent-eddd3525acb9fc95966ac761f14a207b",
+        "threadCreateCommandId": "agent:eddd3525acb9fc95966ac761f14a207b:thread-create",
+        "turnStartCommandId": "agent:eddd3525acb9fc95966ac761f14a207b:turn-start",
+        "messageId": "agent:eddd3525acb9fc95966ac761f14a207b:message",
+        "compensateCommandId": "agent:eddd3525acb9fc95966ac761f14a207b:compensate-delete"
+      }
+    }
+  ],
+  "titles": [
+    { "prompt": "", "title": "New thread" },
+    { "prompt": "   ", "title": "New thread" },
+    { "prompt": "Fix the bug.", "title": "Fix the bug" },
+    {
+      "prompt": "  (Refactor) the \"parser\", then: add tests for every edge case please!",
+      "title": "Refactor the parser then add tests"
+    },
+    { "prompt": "one two three four five six seven", "title": "one two three four five six" },
+    {
+      "prompt": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "title": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa..."
+    },
+    {
+      "prompt": "Supercalifragilisticexpialidocious-and-more-words-that-are-long verylongwordhere",
+      "title": "Supercalifragilisticexpialidocious-and-more-words-that-are-l..."
+    },
+    { "prompt": "日本語 の テスト です よ ね 追加", "title": "日本語 の テスト です よ ね" },
+    { "prompt": "x y　z", "title": "x y z" },
+    { "prompt": "?!.", "title": "New thread" },
+    {
+      "prompt": "emoji 😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀",
+      "title": "emoji 😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀..."
+    }
+  ]
+}

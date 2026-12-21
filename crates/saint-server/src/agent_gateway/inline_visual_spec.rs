@@ -114,7 +114,7 @@ pub(super) fn js_number(n: f64) -> String {
 }
 
 /// How Effect prints the value it got: JSON, with JavaScript number formatting.
-fn shown(value: &Value) -> String {
+pub(super) fn shown(value: &Value) -> String {
     let mut out = String::new();
     raw_js(value).stringify(&mut out);
     out

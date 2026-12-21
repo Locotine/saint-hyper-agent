@@ -38,6 +38,7 @@ pub(crate) mod sap_bus;
 pub(crate) mod todo_service;
 pub mod voice_transcription;
 pub mod workspace;
+pub(crate) mod worktree_ownership;
 pub mod ws_proxy;
 
 use axum::{

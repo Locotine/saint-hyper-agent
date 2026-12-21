@@ -9,6 +9,9 @@ use serde_json::{json, Value};
 use crate::AppState;
 
 pub(crate) mod automation_tools;
+mod create_threads;
+mod creation_input;
+pub(crate) use create_threads::recover_interrupted_operations as recover_interrupted_creations;
 pub(crate) use diagnostic_tools::read_owner_page as read_owner_thread_diagnostics;
 mod diagnostic_tools;
 mod flow_tools;
@@ -97,6 +100,7 @@ const PROVIDER_SESSION_CAPABILITIES: &[&str] = &[
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ToolGroup {
     Automation,
+    Create,
     Diagnostics,
     Flow,
     InlineVisual,
@@ -255,6 +259,7 @@ fn tools() -> &'static [GatewayTool] {
         let mut tools = thread_read_tools::tools();
         tools.extend(diagnostic_tools::tools());
         // Thread creation and control come between diagnostics and automations.
+        tools.extend(create_threads::tools());
         tools.extend(thread_write_tools::tools());
         tools.extend(automation_tools::tools());
         tools.extend(flow_tools::tools());
@@ -383,6 +388,7 @@ async fn dispatch(
 ) -> Result<Value, ToolFailure> {
     match group {
         ToolGroup::Automation => automation_tools::call(state, caller, name, args).await,
+        ToolGroup::Create => create_threads::call(state, caller, name, args).await,
         ToolGroup::Diagnostics => diagnostic_tools::call(state, caller, name, args).await,
         ToolGroup::Flow => flow_tools::call(state, caller, name, args).await,
         ToolGroup::ThreadRead => thread_read_tools::call(state, caller, name, args).await,

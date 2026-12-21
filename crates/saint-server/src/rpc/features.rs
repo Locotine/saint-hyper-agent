@@ -1931,6 +1931,12 @@ pub fn spawn_automation_scheduler(state: AppState) {
     // Hub coordinators wake on their workers' settled events through the heartbeat
     // automation (TypeScript `ProjectAgentReactor`).
     crate::project_agent::wake::spawn_wake_reactor(Arc::new(state.clone()));
+    // Thread creations a restart interrupted are failed or compensated (TypeScript
+    // `recoverInterruptedAgentGatewayOperations`).
+    let recovery_state = Arc::new(state.clone());
+    tokio::spawn(async move {
+        crate::agent_gateway::recover_interrupted_creations(&recovery_state).await;
+    });
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -2008,7 +2014,7 @@ const FLOW_ACTOR: &str = "saint";
 const FLOW_USER: &str = "user";
 
 mod automation_envelope;
-mod automation_environment;
+pub(crate) mod automation_environment;
 mod flow_gate;
 
 /// One lock for every flow mutation, as in the TypeScript service.

@@ -2566,6 +2566,23 @@ pub(super) async fn flow_admission(
     Ok(economy_admission(eco, memory, seats).1)
 }
 
+/// TypeScript `currentSpawnRefusal`: why an agent may not start a child thread now. Critical
+/// host memory and a full seat cap refuse; memory pressure alone only queues flow steps.
+pub(crate) async fn spawn_refusal(state: &AppState) -> Result<Option<String>, RpcError> {
+    let memory = host_memory_sample(state).await?;
+    let settings = load_settings(state);
+    let eco = &settings["economy"];
+    let seat_cap = eco["seatCap"].as_u64();
+    let seats = if seat_cap.is_some() {
+        seat_count(state, running_threads(state).await)?
+    } else {
+        0
+    };
+    let (level, reason) = economy_admission(eco, memory, seats);
+    let full = seat_cap.is_some_and(|cap| seats as u64 >= cap);
+    Ok(reason.filter(|_| level == "critical" || full))
+}
+
 async fn build_economy_status(state: &Arc<AppState>) -> Result<Value, RpcError> {
     let mut eco = default_economy_settings();
     if let Some(saved) = load_settings(state)

@@ -1059,7 +1059,7 @@ pub(super) async fn resolve_with(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     #[test]
@@ -1121,7 +1121,7 @@ mod tests {
     }
 
     /// Every provider unavailable except Grok, whose status lists one model.
-    fn seed_statuses(state: &AppState) {
+    pub(in crate::agent_gateway) fn seed_statuses(state: &AppState) {
         let rows: Vec<Value> = PROVIDER_KINDS
             .iter()
             .map(|provider| {
