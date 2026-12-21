@@ -1,0 +1,132 @@
+[
+  {
+    "name": "saint_interrupt_thread",
+    "description": "Interrupt the running turn of a Saint thread.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "threadId": { "type": "string", "description": "Thread whose turn should be interrupted." }
+      },
+      "required": ["threadId"],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Interrupt a Saint thread",
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false
+    },
+    "requiredCapability": "thread:write",
+    "requiresActiveTurn": true
+  },
+  {
+    "name": "saint_set_thread_title",
+    "description": "Rename a Saint thread.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "threadId": { "type": "string", "description": "Thread to rename." },
+        "title": { "type": "string", "description": "New title." }
+      },
+      "required": ["threadId", "title"],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Rename a Saint thread",
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false
+    },
+    "requiredCapability": "thread:write",
+    "requiresActiveTurn": true
+  },
+  {
+    "name": "saint_set_thread_pull_request",
+    "description": "Associate a pull request with a Saint thread. Use this after successfully creating the pull request that represents that thread's own deliverable. Do not associate pull requests that the thread only reviews, references, or discusses. Defaults to your own thread when threadId is omitted.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "threadId": {
+          "type": "string",
+          "description": "Thread that owns the pull request. Defaults to your own thread."
+        },
+        "reference": {
+          "type": "string",
+          "description": "GitHub pull request URL or number resolvable from the thread repository."
+        }
+      },
+      "required": ["reference"],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Associate a pull request",
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false
+    },
+    "requiredCapability": "thread:write",
+    "requiresActiveTurn": true
+  },
+  {
+    "name": "saint_set_thread_archived",
+    "description": "Archive or unarchive a Saint thread. Defaults to your own thread when threadId is omitted.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "threadId": { "type": "string", "description": "Thread to archive/unarchive." },
+        "archived": { "type": "boolean", "description": "true to archive, false to unarchive." }
+      },
+      "required": ["archived"],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Update a Saint thread",
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false
+    },
+    "requiredCapability": "thread:write",
+    "requiresActiveTurn": true
+  },
+  {
+    "name": "saint_set_thread_goal",
+    "description": "Set a persistent goal for a thread. Only set a goal when the user has explicitly asked for one (for example, 'keep working until X' or 'the goal of this thread is Y') or when dispatching a thread explicitly created to pursue a stated objective. Do NOT infer or invent goals from ordinary tasks or set one as a side effect of normal work. Clearing requires the same explicit user intent. When the active goal's objective has been accomplished, pass achieved: true instead of clearing: Saint records the achievement (with the time it took) and clears the goal. If the same external blocker prevents meaningful progress for three consecutive goal turns, pass blocked: true to pause the goal. Do not mark a goal blocked merely because the work is difficult, incomplete, or would benefit from clarification.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "threadId": {
+          "type": "string",
+          "description": "Thread to update. Defaults to your own thread when omitted."
+        },
+        "goal": {
+          "type": ["string", "null"],
+          "maxLength": 500000,
+          "description": "Persistent objective. Pass null or an empty string to clear it. Ignored when achieved or blocked is true."
+        },
+        "achieved": {
+          "type": "boolean",
+          "description": "Pass true when the active goal's objective has been accomplished. Records a goal achievement and clears the goal."
+        },
+        "blocked": {
+          "type": "boolean",
+          "description": "Pass true only after the same external blocker prevents meaningful progress for three consecutive goal turns. Pauses the active goal."
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Set a Saint thread goal",
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false
+    },
+    "requiredCapability": "thread:write",
+    "requiresActiveTurn": true
+  }
+]

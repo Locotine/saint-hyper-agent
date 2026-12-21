@@ -3714,6 +3714,21 @@ async fn run_provision_github_stream(
 // GitHub Inbox & Pull Requests RPC implementations
 // ---------------------------------------------------------------------------
 
+/// TypeScript `GitManager.resolvePullRequest`: the pull request `reference` names, read with
+/// the GitHub CLI in `cwd`.
+pub(crate) async fn resolve_pull_request(
+    state: &AppState,
+    cwd: &str,
+    reference: &str,
+    scope: Option<&str>,
+) -> Result<Value, RpcError> {
+    let gitlab_env = state.gitlab_auth.child_env_for_scope(scope).await;
+    let raw = fetch_gh_pr_view(cwd, Some(reference), &gitlab_env)
+        .await
+        .map_err(|err| RpcError::exception("Error", err.message))?;
+    Ok(map_gh_resolved_pr(&raw))
+}
+
 async fn fetch_gh_pr_view(
     cwd: &str,
     reference: Option<&str>,

@@ -17,6 +17,7 @@ mod inline_visual_tools;
 mod sap_tools;
 mod target;
 mod thread_read_tools;
+mod thread_write_tools;
 mod todo_tools;
 mod tool_input;
 
@@ -88,6 +89,7 @@ pub(crate) enum ToolGroup {
     InlineVisual,
     Sap,
     ThreadRead,
+    ThreadWrite,
     Todo,
 }
 
@@ -239,6 +241,8 @@ fn tools() -> &'static [GatewayTool] {
         // TypeScript `AgentGateway.ts` order: thread reads, diagnostics, then automations and flows.
         let mut tools = thread_read_tools::tools();
         tools.extend(diagnostic_tools::tools());
+        // Thread creation and control come between diagnostics and automations.
+        tools.extend(thread_write_tools::tools());
         tools.extend(automation_tools::tools());
         tools.extend(flow_tools::tools());
         tools.extend(sap_tools::tools());
@@ -369,6 +373,7 @@ async fn dispatch(
         ToolGroup::Diagnostics => diagnostic_tools::call(state, caller, name, args).await,
         ToolGroup::Flow => flow_tools::call(state, caller, name, args).await,
         ToolGroup::ThreadRead => thread_read_tools::call(state, caller, name, args).await,
+        ToolGroup::ThreadWrite => thread_write_tools::call(state, caller, name, args).await,
         ToolGroup::InlineVisual => inline_visual_tools::call(state, caller, name, args).await,
         ToolGroup::Sap => sap_tools::call(state, caller, name, args).await,
         ToolGroup::Todo => todo_tools::call(state, caller, name, args).await,

@@ -255,7 +255,7 @@ fn privilege(runtime_mode: &str) -> u8 {
 /// TypeScript `assertCallerMayDriveThread`: a caller may not drive a thread that runs with more
 /// privileges than its own, a worktree-isolated caller may not drive the shared checkout, and
 /// hub workers and coordinators stay inside their hub.
-fn assert_caller_may_drive_thread(
+pub(super) fn assert_caller_may_drive_thread(
     state: &AppState,
     caller: &Value,
     target: &Value,
@@ -1236,16 +1236,18 @@ mod tests {
             turn_id: None,
         };
         let served = agent_gateway::definitions(&state, Some(&caller));
-        // TypeScript order: 5 thread reads, 4 diagnostics, 7 automations, then flows.
-        assert_eq!(served.len(), 30);
-        assert_eq!(served[29]["name"], "saint_show_visual");
-        assert_eq!(served[21]["name"], "saint_ask");
-        assert_eq!(served[28]["name"], "saint_update_todo");
+        // TypeScript order: 5 thread reads, 4 diagnostics, 5 thread writes, 7 automations, then flows.
+        assert_eq!(served.len(), 35);
+        assert_eq!(served[34]["name"], "saint_show_visual");
+        assert_eq!(served[26]["name"], "saint_ask");
+        assert_eq!(served[33]["name"], "saint_update_todo");
         assert_eq!(served[0]["name"], "saint_context");
         assert_eq!(served[5]["name"], "saint_read_thread_activity");
         assert_eq!(served[8]["name"], "saint_diagnose_thread");
-        assert_eq!(served[9]["name"], "saint_create_automation");
-        assert_eq!(served[16]["name"], "saint_flow_templates");
+        assert_eq!(served[9]["name"], "saint_interrupt_thread");
+        assert_eq!(served[13]["name"], "saint_set_thread_goal");
+        assert_eq!(served[14]["name"], "saint_create_automation");
+        assert_eq!(served[21]["name"], "saint_flow_templates");
         let _ = std::fs::remove_dir_all(tmp);
     }
 
