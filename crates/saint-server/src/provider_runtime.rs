@@ -1292,25 +1292,9 @@ where
         return AcpTurnOutcome::FallbackToCli(e);
     }
 
-    let mut mcp_servers_val = match (params.fast_tools_mcp_url, params.fast_tools_mcp_token) {
-        (Some(url), Some(token)) => json!([{
-            "name": crate::rpc::server_and_provider::mcp::SAINT_MCP_SERVER_NAME,
-            "type": "http",
-            "url": url,
-            "headers": [{ "name": "Authorization", "value": format!("Bearer {token}") }],
-        }]),
-        _ => json!([]),
-    };
-
-    if let (Some(servers), Some(token)) =
-        (mcp_servers_val.as_array_mut(), params.fast_tools_mcp_token)
-    {
-        for (name, url) in params.connectors {
-            servers.push(json!({"name":name,"type":"http","url":url,
-                "headers":[{"name":"Authorization","value":format!("Bearer {token}")}]}));
-        }
-    }
-    let mut session_params = json!({"cwd": cwd_str, "mcpServers": mcp_servers_val});
+    // The Saint server entry depends on the agent's `mcpCapabilities.http`, read from its
+    // `initialize` answer below.
+    let mut session_params = json!({"cwd": cwd_str, "mcpServers": []});
     if !params.additional_directories.is_empty() {
         session_params["additionalDirectories"] = json!(params.additional_directories);
     }
@@ -1544,6 +1528,20 @@ where
 
                         if resp_id == Some(1) {
                             initialized = true;
+                            if let (Some(url), Some(token)) =
+                                (params.fast_tools_mcp_url, params.fast_tools_mcp_token)
+                            {
+                                let supports_http = val
+                                    .pointer("/result/agentCapabilities/mcpCapabilities/http")
+                                    == Some(&json!(true));
+                                session_params["mcpServers"] =
+                                    crate::gateway_stdio_proxy::acp_saint_mcp_servers(
+                                        url,
+                                        token,
+                                        params.connectors,
+                                        supports_http,
+                                    );
+                            }
                             let supports_resume = val
                                 .pointer("/result/agentCapabilities/sessionCapabilities/resume")
                                 .is_some_and(|v| !v.is_null());

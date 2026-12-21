@@ -6,6 +6,10 @@ use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
 async fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if saint_server::gateway_stdio_proxy::is_proxy_command(&args) {
+        std::process::exit(saint_server::gateway_stdio_proxy::run().await);
+    }
     if let Some(command) =
         saint_server::external_mcp_bridge::parse_cli(&std::env::args().skip(1).collect::<Vec<_>>())
     {

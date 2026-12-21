@@ -13,6 +13,7 @@ pub mod client_access;
 pub mod config;
 pub mod db_routes;
 pub mod external_mcp_bridge;
+pub mod gateway_stdio_proxy;
 pub mod fast_tools_mcp;
 pub mod git_routes;
 pub mod gitlab_auth;

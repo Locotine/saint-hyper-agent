@@ -143,11 +143,13 @@ Cập nhật ngày 21/12/2026. Mục tiêu là Rust hỗ trợ toàn bộ hành 
          - Gợi ý context pressure dùng dạng `saint_tool_call(...)` khi caller không phải Claude và không phải flow step.
       6. Tên server và URL:
          - [x] Mọi provider đăng ký server `saint` tại `/mcp`, nên tool phía Claude tên `mcp__saint__*` khớp nhãn trên web. Token Codex đọc từ `SAINT_AGENT_GATEWAY_TOKEN`. Đã bỏ route `/api/mcp/fast-tools`.
-         - [ ] ACP: TS chỉ gửi HTTP khi agent khai báo `mcpCapabilities.http`, nếu không thì chạy proxy stdio (`SAINT_AGENT_GATEWAY_URL`/`TOKEN`) và đổi token qua `POST /mcp/bootstrap` (token dùng một lần, hạn 30 s). Rust luôn gửi HTTP. Cần một proxy stdio phía Rust (ví dụ subcommand của `saint-server`) cùng route bootstrap.
+         - [x] ACP chọn transport theo `agentCapabilities.mcpCapabilities.http` như `buildAcpSaintMcpServers`. Agent không hỗ trợ HTTP dùng `saint-server mcp gateway-proxy` (`gateway_stdio_proxy.rs`, port `stdioProxyScript.ts`), URL và token nằm trong env của proxy. Connector chỉ có khi dùng HTTP.
+         - [ ] Route `POST /mcp/bootstrap` (token dùng một lần, hạn 30 s) chỉ phục vụ plugin Antigravity CLI toàn cục; làm cùng mục kiểm tra bên dưới.
          - [ ] Kiểm tra việc mount server cho OpenCode, Pi và plugin Antigravity CLI (TS `mcpInjection.ts`).
-      7. `sessionLease.ts` và `inFlightRequestRegistry.ts`:
-         - Token theo phiên provider, không theo lượt; write authority bị thu hồi khi lượt kết thúc.
-         - Stop huỷ các lệnh gọi tool đang chạy.
+      7. [x] `sessionLease.ts` và `inFlightRequestRegistry.ts`:
+         - Rust chạy một process provider cho mỗi lượt (`kill_on_drop`), nên token theo lượt sống đúng bằng process. TS cần lease theo phiên vì process của nó sống qua nhiều lượt.
+         - Lượt kết thúc (kể cả Stop) thì grant bị xoá và mọi request đang chạy của token bị huỷ (`cancel_in_flight_requests`), như cancel-turn barrier của TS.
+         - Write vẫn bị chặn theo lượt đang chạy (`assertCallerTurnActive`).
       8. `codeMode/` (`saint_api_search`, `saint_api_execute`): cần một engine JS. Rust chưa có engine nào; phải thêm crate như `rquickjs`, cần quyết định trước khi làm.
       9. `approvalGate.ts`, `toolGuidanceCadence.ts`: làm cùng W2.6.
   - Rust: `crates/saint-server/src/external_mcp_bridge.rs`, `fast_tools_mcp.rs`, `harness_policy.rs`.
