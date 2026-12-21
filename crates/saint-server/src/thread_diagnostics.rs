@@ -333,12 +333,12 @@ mod tests {
     #[test]
     fn summary_mode_omits_message_text() {
         let rows = vec![
-            json!({"sequence": 3, "eventId": "e3", "type": "thread.message-sent", "occurredAt": "t3",
+            json!({"sequence": 3, "eventId": "e3", "type": "thread.message-sent", "occurredAt": "t03",
                    "commandId": null, "causationEventId": null, "correlationId": null,
                    "payload": {"threadId": "th", "message": {"messageId": "m1", "role": "assistant", "text": "secret reply", "isStreaming": false}}}),
-            json!({"sequence": 2, "eventId": "e2", "type": "thread.message-sent", "occurredAt": "t2",
+            json!({"sequence": 2, "eventId": "e2", "type": "thread.message-sent", "occurredAt": "t02",
                    "payload": {"message": {"messageId": "m1", "role": "assistant", "text": "secret", "isStreaming": true}}}),
-            json!({"sequence": 1, "eventId": "e1", "type": "thread.activity-appended", "occurredAt": "t1",
+            json!({"sequence": 1, "eventId": "e1", "type": "thread.activity-appended", "occurredAt": "t01",
                    "payload": {"turnId": "u1", "activity": {"kind": "tool", "summary": "Ran ls", "detail": "x"}}}),
         ];
         let shaped = shape_events(&rows, "summary");

@@ -2463,14 +2463,14 @@ mod assistant_segment_tests {
 
         seg.mark_break();
         let sealed = seg
-            .before_text(&mut acc, "t3")
+            .before_text(&mut acc, "t4")
             .expect("previous segment sealed");
         assert_eq!(sealed.msg_id, "msg-1");
         assert_eq!(sealed.created_at, "t1");
         assert_eq!(sealed.text, "I'll check the file. Still same segment.");
         assert!(acc.is_empty());
         assert_ne!(seg.msg_id, "msg-1");
-        assert_eq!(seg.created_at, "t3");
+        assert_eq!(seg.created_at, "t4");
         assert!(seg.sealed_any);
     }
 
