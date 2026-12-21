@@ -20,6 +20,7 @@ pub(crate) use diagnostic_tools::read_owner_page as read_owner_thread_diagnostic
 pub(crate) use hub_work::spawn_hub_work_queue;
 pub(crate) use thread_read_tools::is_ordinary_project;
 mod diagnostic_tools;
+mod fast_file_tools;
 mod flow_tools;
 mod hub_work;
 mod inline_visual_spec;
@@ -41,6 +42,8 @@ use automation_tools::require_thread_shell;
 pub(crate) struct GatewayCaller {
     pub thread_id: String,
     pub turn_id: Option<String>,
+    /// TypeScript `workspace:write`: leased only to a full-access session.
+    pub workspace_write: bool,
 }
 
 tokio::task_local! {
@@ -112,6 +115,7 @@ pub(crate) enum ToolGroup {
     Create,
     HubWork,
     Diagnostics,
+    FastFile,
     Flow,
     InlineVisual,
     Kanban,
@@ -185,9 +189,11 @@ pub(crate) fn caller_capabilities(state: &AppState, caller: &GatewayCaller) -> V
             None => break None,
         }
     };
+    let leased = caller.workspace_write.then_some("workspace:write");
     PROVIDER_SESSION_CAPABILITIES
         .iter()
         .copied()
+        .chain(leased)
         .filter(|cap| {
             ceiling
                 .as_ref()
@@ -276,8 +282,9 @@ fn tools() -> &'static [GatewayTool] {
         tools.extend(automation_tools::tools());
         tools.extend(flow_tools::tools());
         tools.extend(sap_tools::tools());
-        // TypeScript serves the kanban tools after the browser, editor and file tools, then
-        // the to-do tools.
+        // TypeScript serves the browser and editor tools, the fast file tools, the kanban
+        // tools, then the to-do tools.
+        tools.extend(fast_file_tools::tools());
         tools.extend(kanban_tools::tools());
         tools.extend(todo_tools::tools());
         tools.extend(inline_visual_tools::tools());
@@ -408,6 +415,7 @@ async fn dispatch(
         ToolGroup::Create => create_threads::call(state, caller, name, args).await,
         ToolGroup::HubWork => hub_work::call(state, caller, name, args).await,
         ToolGroup::Diagnostics => diagnostic_tools::call(state, caller, name, args).await,
+        ToolGroup::FastFile => fast_file_tools::call(state, caller, name, args).await,
         ToolGroup::Flow => flow_tools::call(state, caller, name, args).await,
         ToolGroup::ThreadRead => thread_read_tools::call(state, caller, name, args).await,
         ToolGroup::ThreadWrite => thread_write_tools::call(state, caller, name, args).await,

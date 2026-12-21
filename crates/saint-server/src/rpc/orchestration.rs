@@ -4709,7 +4709,8 @@ fn prepare_fast_tools_mcp_config(
     if port == 0 {
         return None;
     }
-    let cwd = cwd.filter(|v| std::path::Path::new(v).is_absolute())?;
+    // A turn without an absolute workspace gets no Saint MCP server.
+    cwd.filter(|v| std::path::Path::new(v).is_absolute())?;
     let token = Uuid::new_v4().to_string();
     let url = format!("http://127.0.0.1:{port}/api/mcp/fast-tools");
     let connectors = if writable {
@@ -4743,7 +4744,6 @@ fn prepare_fast_tools_mcp_config(
     state.fast_tools_grants.lock().ok()?.insert(
         token.clone(),
         crate::fast_tools_mcp::Grant {
-            cwd: cwd.into(),
             writable,
             connectors: connectors.clone(),
             caller,
@@ -5302,14 +5302,18 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
         claude_results_seen = 0;
         claude_sealed_output = false;
 
+        // TypeScript `agentGatewayCapabilitiesFor`: only a full-access session may let
+        // Saint-owned tools write workspace files.
+        let writable = req.runtime_mode == "full-access" && req.interaction_mode != "plan";
         let fast_tools_mcp = prepare_fast_tools_mcp_config(
             &provider,
             &req.state,
-            req.runtime_mode == "full-access" && req.interaction_mode != "plan",
+            writable,
             req.cwd.as_deref(),
             Some(crate::agent_gateway::GatewayCaller {
                 thread_id: req.thread_id.clone(),
                 turn_id: Some(req.turn_id.clone()),
+                workspace_write: writable,
             }),
         );
         // Claude gets the host policy as its system prompt. Every other provider gets it once,

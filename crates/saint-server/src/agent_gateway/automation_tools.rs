@@ -989,6 +989,7 @@ mod tests {
         let caller = GatewayCaller {
             thread_id: "t-1".into(),
             turn_id: Some(turn.into()),
+            workspace_write: false,
         };
         agent_gateway::call(state, Some(&caller), name, args)
             .await
@@ -1254,22 +1255,25 @@ mod tests {
         let caller = GatewayCaller {
             thread_id: "t".into(),
             turn_id: None,
+            workspace_write: false,
         };
         let served = agent_gateway::definitions(&state, Some(&caller));
         // TypeScript order: 6 thread reads, 4 diagnostics, 2 creations, 6 thread writes,
-        // 7 automations, flows, Sap, 8 kanban tools and the rest, then the project agent and
+        // 7 automations, flows, Sap, the 4 read-only fast file tools, 8 kanban tools and the rest, then the project agent and
         // Hub tools.
-        assert_eq!(served.len(), 62);
-        assert_eq!(served[47]["name"], "saint_project_get_overview");
-        assert_eq!(served[52]["name"], "saint_project_context");
-        assert_eq!(served[58]["name"], "saint_project_list_threads");
-        assert_eq!(served[59]["name"], "saint_hub_list_work");
-        assert_eq!(served[61]["name"], "saint_hub_cancel_work");
-        assert_eq!(served[46]["name"], "saint_show_visual");
+        assert_eq!(served.len(), 66);
+        assert_eq!(served[51]["name"], "saint_project_get_overview");
+        assert_eq!(served[56]["name"], "saint_project_context");
+        assert_eq!(served[62]["name"], "saint_project_list_threads");
+        assert_eq!(served[63]["name"], "saint_hub_list_work");
+        assert_eq!(served[65]["name"], "saint_hub_cancel_work");
+        assert_eq!(served[50]["name"], "saint_show_visual");
         assert_eq!(served[30]["name"], "saint_ask");
-        assert_eq!(served[45]["name"], "saint_update_todo");
-        assert_eq!(served[35]["name"], "saint_read_kanban_board");
-        assert_eq!(served[42]["name"], "saint_set_kanban_goal");
+        assert_eq!(served[49]["name"], "saint_update_todo");
+        assert_eq!(served[35]["name"], "saint_repo_map");
+        assert_eq!(served[38]["name"], "saint_batch");
+        assert_eq!(served[39]["name"], "saint_read_kanban_board");
+        assert_eq!(served[46]["name"], "saint_set_kanban_goal");
         assert_eq!(served[0]["name"], "saint_context");
         assert_eq!(served[1]["name"], "saint_capabilities");
         assert_eq!(served[6]["name"], "saint_read_thread_activity");

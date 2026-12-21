@@ -270,6 +270,7 @@ mod tests {
         GatewayCaller {
             thread_id: "t-1".into(),
             turn_id: Some("turn-1".into()),
+            workspace_write: false,
         }
     }
 

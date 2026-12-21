@@ -89,7 +89,7 @@ This launches only `crates/saint-server` (native Rust) and `apps/web` (plus the 
 
 When verifying Fast Harness changes in the isolated instance:
 
-- **Rust bridge active vs fallback**: Confirm `saint_repo_map`, `saint_code_read`, `saint_code_search`, `saint_write_file`, `saint_patch_lines`, `saint_replace_in_files`, `saint_patch_structured`, `saint_batch`, and `saint_run_check` succeed with `SAINT_RUST_TOOLS_PORT`/`TOKEN` set, and also degrade transparently to the TS fallback engine when the bridge env vars are unset.
+- **Rust bridge active vs fallback**: Confirm `saint_repo_map`, `saint_code_read`, `saint_code_search`, `saint_write_file`, `saint_patch_lines`, `saint_replace_in_files`, `saint_patch_symbol`, `saint_patch_json`, `saint_batch`, and `saint_run_check` succeed with `SAINT_RUST_TOOLS_PORT`/`TOKEN` set, and also degrade transparently to the TS fallback engine when the bridge env vars are unset.
 - **Auto effort routing**: Verify `Auto` appears and persists in the composer effort picker for Codex, Claude, and Antigravity models (including `Shift+Tab` cycling), and confirm trivial prompts route to low/minimal effort while complex architectural prompts escalate cleanly.
 - **Tool telemetry**: Inspect the isolated `<SAINT_HOME>` SQLite/thread activity (`saint_read_thread_activity`) to verify Fast Tools are dispatched directly rather than shell writes (`cat >`, `Set-Content`, `node -e`) and that `saint_run_check` returns condensed failure logs.
 

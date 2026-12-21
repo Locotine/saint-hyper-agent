@@ -1,0 +1,1671 @@
+//! Fast file tools (TypeScript `agentGateway/fastFileTools.ts`): hash-anchored reads with a
+//! per-thread delta re-read, gitignore-aware search, anchor-based patches, atomic multi-file
+//! replace, format-preserving JSON/JSONC/TOML patches, file writes and batching, on the
+//! native engine in `saint-fast-tools`, which answers in the contract's wire shape.
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use saint_fast_tools::paths::normalize_workspace_path;
+use saint_fast_tools::{FastToolsError, FAST_TOOLS_MAX_EDITS_PER_PATCH};
+use serde_json::{json, Map, Value};
+
+use super::tool_input::{read_bool, read_string};
+use super::{load_tools, GatewayCaller, GatewayTool, ToolFailure, ToolGroup};
+use crate::AppState;
+
+type ToolResult = Result<Value, ToolFailure>;
+
+const MAX_CACHED_THREADS: usize = 64;
+const MAX_CACHED_FILES_PER_THREAD: usize = 64;
+const MAX_CACHED_FILE_CHARS: usize = 256 * 1024;
+const DELTA_MIN_FILE_LINES: usize = 12;
+const DELTA_CONTEXT_LINES: usize = 2;
+const BATCH_MAX_CALLS: usize = 20;
+const BATCH_READ_CONCURRENCY: usize = 6;
+const MAX_NEW_DIAGNOSTICS: usize = 25;
+/// The tools `saint_batch` runs, in TypeScript `baseTools` order.
+const BATCHABLE: [&str; 8] = [
+    "saint_repo_map",
+    "saint_code_read",
+    "saint_code_search",
+    "saint_write_file",
+    "saint_patch_lines",
+    "saint_patch_symbol",
+    "saint_replace_in_files",
+    "saint_patch_json",
+];
+
+pub(super) fn tools() -> Vec<GatewayTool> {
+    load_tools(include_str!("fast_file_tools.json"), ToolGroup::FastFile)
+}
+
+pub(super) async fn call(
+    state: &Arc<AppState>,
+    caller: &GatewayCaller,
+    name: &str,
+    args: &Value,
+) -> ToolResult {
+    if name == "saint_batch" {
+        return batch(state, caller, args).await;
+    }
+    run_base(state, caller, name, args).await
+}
+
+async fn run_base(
+    state: &Arc<AppState>,
+    caller: &GatewayCaller,
+    name: &str,
+    args: &Value,
+) -> ToolResult {
+    match name {
+        "saint_repo_map" => repo_map(state, caller, args).await,
+        "saint_code_read" => code_read(state, caller, args).await,
+        "saint_code_search" => code_search(state, caller, args).await,
+        "saint_write_file" => write_file(state, caller, args).await,
+        "saint_patch_lines" => patch_lines(state, caller, args).await,
+        "saint_patch_symbol" => patch_symbol(state, caller, args).await,
+        "saint_replace_in_files" => replace_in_files(state, caller, args).await,
+        "saint_patch_json" => patch_json(state, caller, args).await,
+        other => Err(format!("Unknown Saint tool \"{other}\".").into()),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Shared helpers
+// ---------------------------------------------------------------------------------------------
+
+/// TypeScript `toToolError` for an engine failure.
+fn fast_failure(error: FastToolsError) -> ToolFailure {
+    ToolFailure::Text(format!("[{}] {}", error.code, error.message))
+}
+
+fn normalize(raw: &str) -> Result<String, ToolFailure> {
+    normalize_workspace_path(raw).map_err(fast_failure)
+}
+
+/// Runs an engine call off the async runtime.
+async fn engine<T: Send + 'static>(
+    run: impl FnOnce() -> Result<T, FastToolsError> + Send + 'static,
+) -> Result<T, ToolFailure> {
+    tokio::task::spawn_blocking(run)
+        .await
+        .map_err(|e| ToolFailure::Text(e.to_string()))?
+        .map_err(fast_failure)
+}
+
+/// Serializes an engine response to its contract JSON.
+fn wire<T: serde::Serialize>(value: T) -> Result<Value, FastToolsError> {
+    serde_json::to_value(value)
+        .map_err(|e| FastToolsError::new("internal", format!("Serialize error: {e}")))
+}
+
+/// Decodes an engine request from its contract JSON.
+fn request<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, FastToolsError> {
+    serde_json::from_value(value)
+        .map_err(|e| FastToolsError::new("invalid_input", format!("Invalid request: {e}")))
+}
+
+/// TypeScript `readIntArg`.
+fn read_int(
+    args: &Value,
+    name: &str,
+    required: bool,
+    min: Option<i64>,
+    max: Option<i64>,
+) -> Result<Option<i64>, ToolFailure> {
+    let value = match &args[name] {
+        Value::Null => {
+            return if required {
+                Err(format!("Missing required argument \"{name}\".").into())
+            } else {
+                Ok(None)
+            };
+        }
+        Value::Number(n) => n
+            .as_i64()
+            .or_else(|| n.as_f64().filter(|f| f.fract() == 0.0).map(|f| f as i64)),
+        _ => None,
+    }
+    .ok_or_else(|| ToolFailure::from(format!("Argument \"{name}\" must be an integer.")))?;
+    if let Some(min) = min.filter(|min| value < *min) {
+        return Err(format!("Argument \"{name}\" must be >= {min}.").into());
+    }
+    if let Some(max) = max.filter(|max| value > *max) {
+        return Err(format!("Argument \"{name}\" must be <= {max}.").into());
+    }
+    Ok(Some(value))
+}
+
+/// Inserts `value` under `key` when it is present.
+fn put(target: &mut Value, key: &str, value: Option<impl Into<Value>>) {
+    if let Some(value) = value {
+        target[key] = value.into();
+    }
+}
+
+/// TypeScript `resolveWorkspaceRoot`: the caller thread's workspace directory.
+fn require_workspace_cwd(state: &AppState, caller: &GatewayCaller) -> Result<String, ToolFailure> {
+    let root = super::require_thread_shell(state, &caller.thread_id)
+        .ok()
+        .and_then(|thread| {
+            let project_id = thread["projectId"].as_str()?.to_string();
+            let project = super::visible_project(state, &project_id).ok()??;
+            super::thread_write_tools::thread_workspace_cwd(&thread, &project)
+        });
+    root.ok_or_else(|| "This thread has no workspace directory.".into())
+}
+
+fn string_content(args: &Value) -> Result<String, ToolFailure> {
+    args["content"]
+        .as_str()
+        .map(str::to_string)
+        .ok_or_else(|| "Argument \"content\" must be a string.".into())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Post-write verification (`fastTools/verify.ts`, `checkSyntaxTsFallback`)
+// ---------------------------------------------------------------------------------------------
+
+/// TypeScript `isLspEligiblePath`: `.js`, `.cjs`, `.mjs`, `.ts`, `.cts`, `.mts`, `.jsx`, `.tsx`.
+fn is_lsp_eligible(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    let Some((_, ext)) = lower.rsplit_once('.') else {
+        return false;
+    };
+    matches!(
+        ext,
+        "js" | "cjs" | "mjs" | "ts" | "cts" | "mts" | "jsx" | "tsx"
+    )
+}
+
+/// TypeScript `utf16OffsetToLineCharacter`: 1-based line and character.
+fn utf16_line_character(contents: &str, offset: usize) -> (usize, usize) {
+    let units: Vec<u16> = contents.encode_utf16().collect();
+    let clamped = offset.min(units.len());
+    let (mut line, mut line_start) = (1, 0);
+    for (i, unit) in units.iter().enumerate().take(clamped) {
+        if *unit == 10 {
+            line += 1;
+            line_start = i + 1;
+        }
+    }
+    (line, clamped - line_start + 1)
+}
+
+/// TypeScript `snapshotFileDiagnostics`: the file's errors and warnings from the language
+/// service; any failure reads as none.
+async fn snapshot_diagnostics(state: &AppState, cwd: &str, relative_path: &str) -> Vec<Value> {
+    let Ok(contents) =
+        tokio::fs::read_to_string(std::path::Path::new(cwd).join(relative_path)).await
+    else {
+        return Vec::new();
+    };
+    let payload = json!({
+        "cwd": cwd,
+        "relativePath": relative_path,
+        "documents": [{ "relativePath": relative_path, "contents": contents, "version": 1 }],
+        "operation": "diagnostics",
+        "offset": 0,
+        "length": 0,
+    });
+    let Ok(result) = state.editor.request(payload).await else {
+        return Vec::new();
+    };
+    result["diagnostics"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|d| matches!(d["severity"].as_str(), Some("error" | "warning")))
+        .map(|d| {
+            let start = d["start"].as_u64().unwrap_or(0) as usize;
+            let (line, character) = utf16_line_character(&contents, start);
+            json!({
+                "severity": d["severity"],
+                "code": d["code"],
+                "line": line,
+                "character": character,
+                "message": d["message"],
+            })
+        })
+        .collect()
+}
+
+/// TypeScript `diffNewDiagnostics`: diagnostics not present before, compared as a
+/// `(severity, code, message)` multiset so shifted lines do not look new.
+fn diff_new_diagnostics(before: &[Value], after: &[Value]) -> Vec<Value> {
+    let key = |d: &Value| format!("{}|{}|{}", d["severity"], d["code"], d["message"]);
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for diag in before {
+        *counts.entry(key(diag)).or_default() += 1;
+    }
+    let mut added = Vec::new();
+    for diag in after {
+        match counts.get_mut(&key(diag)) {
+            Some(remaining) if *remaining > 0 => *remaining -= 1,
+            _ => {
+                added.push(diag.clone());
+                if added.len() >= MAX_NEW_DIAGNOSTICS {
+                    break;
+                }
+            }
+        }
+    }
+    added
+}
+
+/// TypeScript `checkSyntaxTsFallback` for a TS/JS file whose engine check passed: the
+/// TypeScript parser's diagnostics. Keeps the engine's result when the parser is unavailable.
+async fn ts_syntax(
+    state: &AppState,
+    cwd: &str,
+    path: &str,
+    text: String,
+    engine_syntax: Value,
+) -> Value {
+    let language = engine_syntax["language"].as_str().unwrap_or("typescript");
+    let payload = json!({
+        "operation": "syntax",
+        "cwd": cwd,
+        "path": path,
+        "language": language,
+        "text": text,
+    });
+    match state.editor.request(payload).await {
+        Ok(result) if result["checked"] == true => result,
+        _ => engine_syntax,
+    }
+}
+
+/// The verification steps around a write: diagnostics before, then the TypeScript syntax
+/// fallback and the new diagnostics after.
+struct Verification {
+    lsp: bool,
+    before: Vec<Value>,
+}
+
+impl Verification {
+    async fn start(state: &AppState, cwd: &str, path: &str, verify: bool) -> Self {
+        let lsp = verify && is_lsp_eligible(path);
+        let before = if lsp {
+            snapshot_diagnostics(state, cwd, path).await
+        } else {
+            Vec::new()
+        };
+        Self { lsp, before }
+    }
+
+    async fn finish(
+        self,
+        state: &AppState,
+        cwd: &str,
+        path: &str,
+        written: Option<String>,
+        mut syntax: Value,
+        mut result: Value,
+    ) -> Value {
+        if self.lsp && syntax["ok"] == true {
+            let text = match written {
+                Some(text) => Some(text),
+                None => tokio::fs::read_to_string(std::path::Path::new(cwd).join(path))
+                    .await
+                    .ok(),
+            };
+            if let Some(text) = text {
+                syntax = ts_syntax(state, cwd, path, text, syntax).await;
+            }
+        }
+        result["syntax"] = syntax;
+        if self.lsp {
+            let after = snapshot_diagnostics(state, cwd, path).await;
+            result["newDiagnostics"] = Value::Array(diff_new_diagnostics(&self.before, &after));
+        }
+        result
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Per-thread read cache and anchored deltas
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Clone)]
+struct ReadSnapshot {
+    etag: String,
+    lines: Option<Vec<String>>,
+}
+
+type ThreadCache = VecDeque<(String, ReadSnapshot)>;
+
+fn read_cache() -> &'static Mutex<VecDeque<(String, ThreadCache)>> {
+    static CACHE: OnceLock<Mutex<VecDeque<(String, ThreadCache)>>> = OnceLock::new();
+    CACHE.get_or_init(Mutex::default)
+}
+
+/// The previous full read of `key` in `thread_id`, if any. TypeScript reads without touching
+/// the LRU position.
+fn cached_read(thread_id: &str, key: &str) -> Option<ReadSnapshot> {
+    let cache = read_cache().lock().ok()?;
+    let (_, files) = cache.iter().find(|(id, _)| id == thread_id)?;
+    files.iter().find(|(k, _)| k == key).map(|(_, s)| s.clone())
+}
+
+/// TypeScript `setThreadReadSnapshot`: least recently used threads and files drop first.
+fn store_read(thread_id: &str, key: String, snapshot: ReadSnapshot) {
+    let Ok(mut cache) = read_cache().lock() else {
+        return;
+    };
+    let mut files = match cache.iter().position(|(id, _)| id == thread_id) {
+        Some(index) => cache.remove(index).map(|(_, f)| f).unwrap_or_default(),
+        None => VecDeque::new(),
+    };
+    files.retain(|(k, _)| *k != key);
+    files.push_back((key, snapshot));
+    if files.len() > MAX_CACHED_FILES_PER_THREAD {
+        files.pop_front();
+    }
+    cache.push_back((thread_id.to_string(), files));
+    if cache.len() > MAX_CACHED_THREADS {
+        cache.pop_front();
+    }
+}
+
+fn strip_anchor(line: &str) -> &str {
+    line.split_once('|').map_or(line, |(_, code)| code)
+}
+
+/// TypeScript `computeAnchoredDelta`: changed lines with two lines of context and fresh
+/// anchors, or `None` when that is not meaningfully smaller than the file.
+fn anchored_delta(prev_lines: &[String], next_lines: &[String]) -> Option<(String, usize)> {
+    if next_lines.len() < DELTA_MIN_FILE_LINES {
+        return None;
+    }
+    let prev: Vec<&str> = prev_lines.iter().map(|l| strip_anchor(l)).collect();
+    let next: Vec<&str> = next_lines.iter().map(|l| strip_anchor(l)).collect();
+    let min_len = prev.len().min(next.len());
+    let mut prefix = 0;
+    while prefix < min_len && prev[prefix] == next[prefix] {
+        prefix += 1;
+    }
+    let mut suffix = 0;
+    while suffix < prev.len() - prefix
+        && suffix < next.len() - prefix
+        && prev[prev.len() - 1 - suffix] == next[next.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+    let old_end = prev.len() - suffix;
+    let new_end = next.len() - suffix;
+    if prefix == old_end && prefix == new_end {
+        return None;
+    }
+    const LOOKAHEAD: usize = 16;
+    let mut changed: Vec<usize> = Vec::new();
+    let mut removed: Vec<(usize, Vec<String>)> = Vec::new();
+    let remove_before =
+        |at: usize, line: &str, removed: &mut Vec<(usize, Vec<String>)>| match removed
+            .iter_mut()
+            .find(|(i, _)| *i == at)
+        {
+            Some((_, list)) => list.push(line.to_string()),
+            None => removed.push((at, vec![line.to_string()])),
+        };
+    let (mut oi, mut ni) = (prefix, prefix);
+    while oi < old_end || ni < new_end {
+        if oi < old_end && ni < new_end && prev[oi] == next[ni] {
+            oi += 1;
+            ni += 1;
+            continue;
+        }
+        let mut matched = false;
+        let mut dist = 1;
+        while dist <= LOOKAHEAD && !matched {
+            if ni + dist < new_end && oi < old_end && prev[oi] == next[ni + dist] {
+                changed.extend(ni..ni + dist);
+                ni += dist;
+                matched = true;
+            } else if oi + dist < old_end && ni < new_end && prev[oi + dist] == next[ni] {
+                for line in &prev[oi..oi + dist] {
+                    remove_before(ni, line, &mut removed);
+                }
+                oi += dist;
+                matched = true;
+            }
+            dist += 1;
+        }
+        if !matched {
+            if oi < old_end {
+                remove_before(ni, prev[oi], &mut removed);
+                oi += 1;
+            }
+            if ni < new_end {
+                changed.push(ni);
+                ni += 1;
+            }
+        }
+    }
+    let last = next_lines.len() - 1;
+    let mut included = std::collections::BTreeSet::new();
+    for &idx in &changed {
+        included.extend(
+            idx.saturating_sub(DELTA_CONTEXT_LINES)..=(idx + DELTA_CONTEXT_LINES).min(last),
+        );
+    }
+    for (anchor, _) in &removed {
+        // `anchor + 2 - 1` may run past the end; TypeScript's loop simply stops there.
+        let end = (anchor + DELTA_CONTEXT_LINES).saturating_sub(1).min(last);
+        let start = anchor.saturating_sub(DELTA_CONTEXT_LINES);
+        if start <= end {
+            included.extend(start..=end);
+        }
+    }
+    let removed_at = |i: usize| removed.iter().find(|(at, _)| *at == i).map(|(_, l)| l);
+    let mut out: Vec<String> = Vec::new();
+    let mut prev_idx: Option<usize> = None;
+    for &idx in &included {
+        match prev_idx {
+            Some(p) if idx > p + 1 => {
+                out.push(format!("... ({} unchanged lines omitted) ...", idx - p - 1));
+            }
+            None if idx > 0 => out.push(format!("... ({idx} unchanged lines omitted) ...")),
+            _ => {}
+        }
+        if let Some(lines) = removed_at(idx) {
+            out.extend(lines.iter().map(|l| format!("- {l}")));
+        }
+        out.push(next_lines[idx].clone());
+        prev_idx = Some(idx);
+    }
+    if let Some(lines) = removed_at(next_lines.len()) {
+        out.extend(lines.iter().map(|l| format!("- {l}")));
+    }
+    if let Some(p) = prev_idx.filter(|p| *p < last) {
+        out.push(format!("... ({} unchanged lines omitted) ...", last - p));
+    }
+    if out.is_empty() || out.len() >= next_lines.len() * 7 / 10 {
+        return None;
+    }
+    let removed_count: usize = removed.iter().map(|(_, l)| l.len()).sum();
+    let unique_changed = changed
+        .iter()
+        .collect::<std::collections::HashSet<_>>()
+        .len();
+    Some((out.join("\n"), unique_changed + removed_count))
+}
+
+/// Levenshtein distance over UTF-16 code units, like JavaScript `charCodeAt`.
+fn levenshtein(a: &[u16], b: &[u16]) -> usize {
+    if a.is_empty() {
+        return b.len();
+    }
+    if b.is_empty() {
+        return a.len();
+    }
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut curr = vec![0; b.len() + 1];
+    for i in 1..=a.len() {
+        curr[0] = i;
+        for j in 1..=b.len() {
+            let cost = usize::from(a[i - 1] != b[j - 1]);
+            curr[j] = (prev[j] + 1).min(curr[j - 1] + 1).min(prev[j - 1] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[b.len()]
+}
+
+fn js_lower(text: &str) -> String {
+    text.to_lowercase()
+}
+
+/// `path.posix.basename` and the extension-stripped stem.
+fn base_and_stem(path: &str) -> (String, String) {
+    let base = path.rsplit('/').next().unwrap_or(path).to_string();
+    // `replace(/\.[^.]+$/, "")`: drops a non-empty final extension.
+    let stem = match base.rfind('.') {
+        Some(i) if i + 1 < base.len() => base[..i].to_string(),
+        _ => base.clone(),
+    };
+    (base, stem)
+}
+
+/// TypeScript `suggestClosestWorkspacePaths`: up to five workspace files whose name is
+/// closest to a path that was not found.
+fn suggest_paths(cwd: &str, requested: &str) -> Vec<String> {
+    let Ok((_, files)) = saint_fast_tools::search::walk_workspace_files(cwd, None) else {
+        return Vec::new();
+    };
+    let req_norm = js_lower(&requested.replace('\\', "/"));
+    let (req_base, req_stem) = base_and_stem(&req_norm);
+    let utf16 = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
+    let (req_base16, req_norm16) = (utf16(&req_base), utf16(&req_norm));
+    let len16 = |s: &str| s.encode_utf16().count();
+    let mut scored: Vec<(String, f64)> = Vec::new();
+    for file in files.iter().take(2_000) {
+        let rel = &file.relative_path;
+        let lower = js_lower(rel);
+        let (base, stem) = base_and_stem(&lower);
+        let mut score = 0.0;
+        if base == req_base {
+            score = 100.0;
+        } else if stem == req_stem && len16(&req_stem) >= 2 {
+            score = 85.0;
+        } else if (base.contains(&req_stem) || req_base.contains(&stem))
+            && len16(&base).min(len16(&req_base)) >= 3
+        {
+            score = 65.0;
+        }
+        if score == 0.0 && len16(&base).abs_diff(len16(&req_base)) <= 4 {
+            let dist = levenshtein(&utf16(&base), &req_base16);
+            let max_base = len16(&base).max(len16(&req_base));
+            if max_base > 0 && dist <= 2.max(max_base * 4 / 10) {
+                score = ((1.0 - dist as f64 / max_base as f64) * 70.0).round();
+            }
+        }
+        if score == 0.0 && lower.ends_with(&req_norm) {
+            score = 80.0;
+        }
+        if score > 0.0 {
+            let full = levenshtein(&utf16(&lower), &req_norm16);
+            let tie_break = 10usize.saturating_sub((full / 4).min(10));
+            scored.push((rel.clone(), score + tie_break as f64 * 0.1));
+        }
+    }
+    // TypeScript breaks ties with `localeCompare`; code-unit order approximates it.
+    scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    scored.into_iter().take(5).map(|(p, _)| p).collect()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tools
+// ---------------------------------------------------------------------------------------------
+
+/// TypeScript `saint_repo_map`.
+async fn repo_map(state: &Arc<AppState>, caller: &GatewayCaller, args: &Value) -> ToolResult {
+    let glob = read_string(args, "glob", false)?;
+    let focus_paths = match &args["focusPaths"] {
+        Value::Null => None,
+        Value::Array(items) if items.len() <= 20 => Some(
+            items
+                .iter()
+                .enumerate()
+                .map(|(i, item)| match item.as_str() {
+                    Some(text) if !text.trim().is_empty() => normalize(text),
+                    _ => Err(
+                        format!("Argument \"focusPaths[{i}]\" must be a non-empty string.").into(),
+                    ),
+                })
+                .collect::<Result<Vec<_>, _>>()?,
+        ),
+        _ => return Err("Argument \"focusPaths\" must be an array of at most 20 strings.".into()),
+    };
+    let budget = read_int(
+        args,
+        "budgetTokens",
+        false,
+        Some(200),
+        Some(saint_fast_tools::FAST_TOOLS_MAX_REPO_MAP_BUDGET_TOKENS as i64),
+    )?;
+    let cwd = require_workspace_cwd(state, caller)?;
+    let mut req = json!({ "cwd": cwd });
+    put(&mut req, "glob", glob);
+    put(&mut req, "focusPaths", focus_paths);
+    put(&mut req, "budgetTokens", budget);
+    engine(move || wire(saint_fast_tools::repomap::execute_repo_map(&request(req)?)?)).await
+}
+
+/// One engine read; a missing file suggests the closest workspace paths.
+async fn engine_read(cwd: &str, req: Value) -> Result<Value, ToolFailure> {
+    let (cwd, path) = (
+        cwd.to_string(),
+        req["path"].as_str().unwrap_or_default().to_string(),
+    );
+    tokio::task::spawn_blocking(move || {
+        match saint_fast_tools::read::execute_read(&request(req)?).and_then(wire) {
+            Err(error) if error.code == "not_found" => {
+                let suggestions = suggest_paths(&cwd, &path);
+                if suggestions.is_empty() {
+                    Err(error)
+                } else {
+                    Err(FastToolsError::new(
+                        "not_found",
+                        format!(
+                            "{} Did you mean: {}?",
+                            error.message,
+                            suggestions.join(", ")
+                        ),
+                    ))
+                }
+            }
+            other => other,
+        }
+    })
+    .await
+    .map_err(|e| ToolFailure::Text(e.to_string()))?
+    .map_err(fast_failure)
+}
+
+/// TypeScript `saint_code_read`.
+async fn code_read(state: &Arc<AppState>, caller: &GatewayCaller, args: &Value) -> ToolResult {
+    let path = normalize(&read_string(args, "path", true)?.unwrap_or_default())?;
+    let mode = read_string(args, "mode", false)?.unwrap_or_else(|| "lines".into());
+    if !matches!(mode.as_str(), "lines" | "outline" | "symbol") {
+        return Err("Argument \"mode\" must be \"lines\", \"outline\", or \"symbol\".".into());
+    }
+    let start = read_int(args, "start", false, Some(1), None)?;
+    let end = read_int(args, "end", false, Some(1), None)?;
+    let symbol = read_string(args, "symbol", mode == "symbol")?;
+    let if_none_match = read_string(args, "ifNoneMatch", false)?;
+    let full = read_bool(args, "full")? == Some(true);
+    let cwd = require_workspace_cwd(state, caller)?;
+    let auto_delta =
+        mode == "lines" && start.is_none() && end.is_none() && if_none_match.is_none() && !full;
+    let cache_key = format!("{cwd}\0{path}");
+    let previous = if auto_delta {
+        cached_read(&caller.thread_id, &cache_key)
+    } else {
+        None
+    };
+    let mut req = json!({ "cwd": cwd, "path": path, "mode": mode });
+    put(&mut req, "start", start);
+    put(&mut req, "end", end);
+    put(&mut req, "symbol", symbol);
+    put(
+        &mut req,
+        "ifNoneMatch",
+        if_none_match
+            .clone()
+            .or_else(|| previous.as_ref().map(|p| p.etag.clone())),
+    );
+    let result = engine_read(&cwd, req).await?;
+    if result["unchanged"] == true {
+        let mut out = json!({
+            "unchanged": true,
+            "path": result["path"],
+            "etag": result["etag"],
+            "totalLines": result["totalLines"],
+        });
+        if previous.is_some() && if_none_match.is_none() {
+            out["note"] = json!(
+                "Unchanged since previous read in this thread. Pass full:true to re-read full content."
+            );
+        }
+        return Ok(out);
+    }
+    if result["mode"] == "outline" {
+        return Ok(json!({
+            "path": result["path"],
+            "etag": result["etag"],
+            "totalLines": result["totalLines"],
+            "language": result["language"],
+            "imports": result["imports"],
+            "symbols": result["symbols"],
+        }));
+    }
+    let lines: Vec<String> = result["lines"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|l| l.as_str().map(str::to_string))
+        .collect();
+    if mode == "lines" && start.is_none() && end.is_none() {
+        // JavaScript string length counts UTF-16 units.
+        let chars: usize = lines.iter().map(|l| l.encode_utf16().count() + 1).sum();
+        let storable = result["truncated"] != true
+            && result["startLine"] == 1
+            && result["endLine"] == result["totalLines"]
+            && chars <= MAX_CACHED_FILE_CHARS;
+        store_read(
+            &caller.thread_id,
+            cache_key,
+            ReadSnapshot {
+                etag: result["etag"].as_str().unwrap_or_default().to_string(),
+                lines: storable.then(|| lines.clone()),
+            },
+        );
+        if let Some(prev_lines) = previous
+            .and_then(|p| p.lines)
+            .filter(|_| auto_delta && storable)
+        {
+            if let Some((content, changed)) = anchored_delta(&prev_lines, &lines) {
+                return Ok(json!({
+                    "path": result["path"],
+                    "etag": result["etag"],
+                    "totalLines": result["totalLines"],
+                    "delta": true,
+                    "changedLines": changed,
+                    "content": content,
+                }));
+            }
+        }
+    }
+    let mut out = json!({
+        "path": result["path"],
+        "etag": result["etag"],
+        "totalLines": result["totalLines"],
+        "startLine": result["startLine"],
+        "endLine": result["endLine"],
+        "truncated": result["truncated"],
+    });
+    if result["matchedSymbol"].is_object() {
+        out["symbol"] = result["matchedSymbol"].clone();
+    }
+    out["content"] = json!(lines.join("\n"));
+    Ok(out)
+}
+
+/// TypeScript `saint_code_search`.
+async fn code_search(state: &Arc<AppState>, caller: &GatewayCaller, args: &Value) -> ToolResult {
+    let query = read_string(args, "query", true)?.unwrap_or_default();
+    let regex = read_bool(args, "regex")?;
+    let case_sensitive = read_bool(args, "caseSensitive")?;
+    let glob = read_string(args, "glob", false)?;
+    let context = read_int(
+        args,
+        "context",
+        false,
+        Some(0),
+        Some(saint_fast_tools::FAST_TOOLS_MAX_SEARCH_CONTEXT as i64),
+    )?;
+    let limit = read_int(
+        args,
+        "limit",
+        false,
+        Some(1),
+        Some(saint_fast_tools::FAST_TOOLS_MAX_SEARCH_LIMIT as i64),
+    )?;
+    let cwd = require_workspace_cwd(state, caller)?;
+    let mut req = json!({ "cwd": cwd, "query": query });
+    put(&mut req, "regex", regex);
+    put(&mut req, "caseSensitive", case_sensitive);
+    put(&mut req, "glob", glob);
+    put(&mut req, "context", context);
+    put(&mut req, "limit", limit);
+    let result =
+        engine(move || wire(saint_fast_tools::search::execute_search(&request(req)?)?)).await?;
+    let non_empty = |v: &Value| v.as_array().is_some_and(|a| !a.is_empty());
+    let matches: Vec<Value> = result["matches"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|m| {
+            let headline = format!(
+                "{}:{}#{}|{}",
+                m["path"].as_str().unwrap_or_default(),
+                m["line"],
+                m["hash"].as_str().unwrap_or_default(),
+                m["text"].as_str().unwrap_or_default()
+            );
+            if !non_empty(&m["before"]) && !non_empty(&m["after"]) {
+                return json!(headline);
+            }
+            let mut entry = json!({ "match": headline });
+            for key in ["before", "after"] {
+                if non_empty(&m[key]) {
+                    entry[key] = m[key].clone();
+                }
+            }
+            entry
+        })
+        .collect();
+    Ok(json!({
+        "totalMatches": result["totalMatches"],
+        "truncated": result["truncated"],
+        "filesSearched": result["filesSearched"],
+        "matches": matches,
+    }))
+}
+
+/// TypeScript `parseLineEditsArg`.
+fn line_edits(args: &Value) -> Result<Vec<Value>, ToolFailure> {
+    let raw = match &args["edits"] {
+        Value::Array(items) if !items.is_empty() && items.len() <= FAST_TOOLS_MAX_EDITS_PER_PATCH => {
+            items
+        }
+        _ => {
+            return Err(format!(
+                "Argument \"edits\" must be a non-empty array of at most {FAST_TOOLS_MAX_EDITS_PER_PATCH} edits."
+            )
+            .into())
+        }
+    };
+    raw.iter()
+        .enumerate()
+        .map(|(index, item)| {
+            if !item.is_object() {
+                return Err(format!("Argument \"edits[{index}]\" must be an object.").into());
+            }
+            let Some(content) = item["content"].as_str() else {
+                return Err(format!("Argument \"edits[{index}].content\" must be a string.").into());
+            };
+            let anchor = |key: &str| {
+                item[key]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_string)
+            };
+            let (start, after, before) = (anchor("start"), anchor("after"), anchor("before"));
+            let modes = [&start, &after, &before].iter().filter(|m| m.is_some()).count();
+            if modes != 1 {
+                return Err(format!("Argument \"edits[{index}]\" must specify exactly one of \"start\" (replace), \"after\" (insert after), or \"before\" (insert before).").into());
+            }
+            Ok(if let Some(start) = start {
+                let mut edit = json!({ "start": start });
+                put(&mut edit, "end", anchor("end"));
+                edit["content"] = json!(content);
+                edit
+            } else if let Some(after) = after {
+                json!({ "after": after, "content": content })
+            } else {
+                json!({ "before": before, "content": content })
+            })
+        })
+        .collect()
+}
+
+/// TypeScript `saint_patch_lines`.
+async fn patch_lines(state: &Arc<AppState>, caller: &GatewayCaller, args: &Value) -> ToolResult {
+    let path = normalize(&read_string(args, "path", true)?.unwrap_or_default())?;
+    let etag = read_string(args, "etag", false)?;
+    let verify = read_bool(args, "verify")? != Some(false);
+    let edits = line_edits(args)?;
+    let cwd = require_workspace_cwd(state, caller)?;
+    let verification = Verification::start(state, &cwd, &path, verify).await;
+    let mut req = json!({ "cwd": cwd, "path": path });
+    put(&mut req, "etag", etag);
+    req["edits"] = json!(edits);
+    let result = engine(move || {
+        wire(saint_fast_tools::patch::execute_patch_lines(&request(
+            req,
+        )?)?)
+    })
+    .await?;
+    if result["ok"] != true {
+        return Ok(result);
+    }
+    let out = json!({
+        "ok": true,
+        "path": result["path"],
+        "hunks": result["hunksApplied"],
+        "linesAdded": result["linesAdded"],
+        "linesRemoved": result["linesRemoved"],
+        "newEtag": result["newEtag"],
+    });
+    Ok(verification
+        .finish(state, &cwd, &path, None, result["syntax"].clone(), out)
+        .await)
+}
+
+/// TypeScript `saint_patch_symbol`: replaces one named symbol's full span.
+async fn patch_symbol(state: &Arc<AppState>, caller: &GatewayCaller, args: &Value) -> ToolResult {
+    let path = normalize(&read_string(args, "path", true)?.unwrap_or_default())?;
+    let symbol = read_string(args, "symbol", true)?.unwrap_or_default();
+    let content = string_content(args)?;
+    let etag = read_string(args, "etag", false)?;
+    let verify = read_bool(args, "verify")? != Some(false);
+    let cwd = require_workspace_cwd(state, caller)?;
+    let read = engine_read(
+        &cwd,
+        json!({ "cwd": cwd, "path": path, "mode": "symbol", "symbol": symbol }),
+    )
+    .await?;
+    let matched = &read["matchedSymbol"];
+    if read["unchanged"] == true || read["mode"] != "symbol" || !matched.is_object() {
+        return Err(format!("Unable to resolve symbol \"{symbol}\" in \"{path}\".").into());
+    }
+    let current = read["etag"].as_str().unwrap_or_default();
+    if let Some(etag) = etag.as_deref().filter(|e| *e != current) {
+        return Ok(json!({
+            "ok": false,
+            "stale": true,
+            "path": read["path"],
+            "currentEtag": current,
+            "reason": format!(
+                "File \"{}\" changed on disk (expected ETag {etag}, current {current}).",
+                read["path"].as_str().unwrap_or_default()
+            ),
+            "symbol": matched,
+        }));
+    }
+    let lines = read["lines"].as_array().cloned().unwrap_or_default();
+    if read["truncated"] == true || lines.is_empty() {
+        return Err(format!(
+            "Symbol \"{}\" spans too many lines ({}..{}); use saint_patch_lines for targeted edits.",
+            matched["name"].as_str().unwrap_or_default(),
+            matched["startLine"],
+            matched["endLine"]
+        )
+        .into());
+    }
+    let anchor = |line: &Value| {
+        let text = line.as_str().unwrap_or_default();
+        text.split('|').next().unwrap_or(text).to_string()
+    };
+    let (start, end) = (anchor(&lines[0]), anchor(&lines[lines.len() - 1]));
+    let verification = Verification::start(state, &cwd, &path, verify).await;
+    let req = json!({
+        "cwd": cwd,
+        "path": path,
+        "etag": current,
+        "edits": [{ "start": start, "end": end, "content": content }],
+    });
+    let patched = engine(move || {
+        wire(saint_fast_tools::patch::execute_patch_lines(&request(
+            req,
+        )?)?)
+    })
+    .await?;
+    if patched["ok"] != true {
+        return Ok(patched);
+    }
+    let out = json!({
+        "ok": true,
+        "path": patched["path"],
+        "symbol": matched["name"],
+        "replacedRange": { "startLine": matched["startLine"], "endLine": matched["endLine"] },
+        "linesAdded": patched["linesAdded"],
+        "linesRemoved": patched["linesRemoved"],
+        "newEtag": patched["newEtag"],
+    });
+    Ok(verification
+        .finish(state, &cwd, &path, None, patched["syntax"].clone(), out)
+        .await)
+}
+
+/// TypeScript `saint_write_file`.
+async fn write_file(state: &Arc<AppState>, caller: &GatewayCaller, args: &Value) -> ToolResult {
+    let path = normalize(&read_string(args, "path", true)?.unwrap_or_default())?;
+    let content = string_content(args)?;
+    let overwrite = read_bool(args, "overwrite")?;
+    let create_dirs = read_bool(args, "createDirs")?;
+    let etag = read_string(args, "etag", false)?;
+    let verify = read_bool(args, "verify")? != Some(false);
+    let cwd = require_workspace_cwd(state, caller)?;
+    let verification = Verification::start(state, &cwd, &path, verify).await;
+    let mut req = json!({ "cwd": cwd, "path": path, "content": content });
+    put(&mut req, "overwrite", overwrite);
+    put(&mut req, "createDirs", create_dirs);
+    put(&mut req, "etag", etag);
+    let result =
+        engine(move || wire(saint_fast_tools::write::execute_write_file(&request(req)?)?)).await?;
+    if result["ok"] != true {
+        return Ok(result);
+    }
+    let out = json!({
+        "ok": true,
+        "path": result["path"],
+        "created": result["created"],
+        "bytesWritten": result["bytesWritten"],
+        "totalLines": result["totalLines"],
+        "newEtag": result["newEtag"],
+    });
+    Ok(verification
+        .finish(
+            state,
+            &cwd,
+            &path,
+            Some(content),
+            result["syntax"].clone(),
+            out,
+        )
+        .await)
+}
+
+/// TypeScript `saint_replace_in_files`.
+async fn replace_in_files(
+    state: &Arc<AppState>,
+    caller: &GatewayCaller,
+    args: &Value,
+) -> ToolResult {
+    let pattern = read_string(args, "pattern", true)?.unwrap_or_default();
+    let Some(replacement) = args["replacement"].as_str().map(str::to_string) else {
+        return Err("Argument \"replacement\" must be a string.".into());
+    };
+    let regex = read_bool(args, "regex")?;
+    let case_sensitive = read_bool(args, "caseSensitive")?;
+    let glob = read_string(args, "glob", false)?;
+    let max_files = read_int(
+        args,
+        "maxFiles",
+        true,
+        Some(1),
+        Some(saint_fast_tools::FAST_TOOLS_MAX_REPLACE_FILES as i64),
+    )?;
+    let expected = read_int(args, "expectedMatches", false, Some(0), None)?;
+    let dry_run = read_bool(args, "dryRun")?;
+    let cwd = require_workspace_cwd(state, caller)?;
+    let mut req = json!({
+        "cwd": cwd,
+        "pattern": pattern,
+        "replacement": replacement,
+        "maxFiles": max_files,
+    });
+    put(&mut req, "regex", regex);
+    put(&mut req, "caseSensitive", case_sensitive);
+    put(&mut req, "glob", glob);
+    put(&mut req, "expectedMatches", expected);
+    put(&mut req, "dryRun", dry_run);
+    engine(move || {
+        wire(saint_fast_tools::replace::execute_replace_in_files(
+            &request(req)?,
+        )?)
+    })
+    .await
+}
+
+/// TypeScript `parseStructuredOpsArg`.
+fn structured_ops(args: &Value) -> Result<Vec<Value>, ToolFailure> {
+    let max = saint_fast_tools::FAST_TOOLS_MAX_STRUCTURED_OPS;
+    let raw = match &args["ops"] {
+        Value::Array(items) if !items.is_empty() && items.len() <= max => items,
+        _ => {
+            return Err(format!(
+                "Argument \"ops\" must be a non-empty array of at most {max} operations."
+            )
+            .into())
+        }
+    };
+    raw.iter()
+        .enumerate()
+        .map(|(index, item)| {
+            let Some(record) = item.as_object() else {
+                return Err(format!("Argument \"ops[{index}]\" must be an object.").into());
+            };
+            let op = record.get("op").and_then(Value::as_str);
+            if !matches!(op, Some("set" | "remove")) {
+                return Err(
+                    format!("Argument \"ops[{index}].op\" must be \"set\" or \"remove\".").into(),
+                );
+            }
+            let Some(pointer) = record.get("pointer").and_then(Value::as_str) else {
+                return Err(format!(
+                    "Argument \"ops[{index}].pointer\" must be a JSON Pointer string."
+                )
+                .into());
+            };
+            let mut out = Map::new();
+            out.insert("op".into(), json!(op));
+            out.insert("pointer".into(), json!(pointer));
+            if op == Some("set") {
+                let Some(value) = record.get("value") else {
+                    return Err(format!(
+                        "Argument \"ops[{index}].value\" is required for op \"set\"."
+                    )
+                    .into());
+                };
+                out.insert("value".into(), value.clone());
+            }
+            Ok(Value::Object(out))
+        })
+        .collect()
+}
+
+/// TypeScript `saint_patch_json`.
+async fn patch_json(state: &Arc<AppState>, caller: &GatewayCaller, args: &Value) -> ToolResult {
+    let path = normalize(&read_string(args, "path", true)?.unwrap_or_default())?;
+    let etag = read_string(args, "etag", false)?;
+    let format = read_string(args, "format", false)?;
+    if format
+        .as_deref()
+        .is_some_and(|f| !matches!(f, "json" | "jsonc" | "toml"))
+    {
+        return Err("Argument \"format\" must be \"json\", \"jsonc\", or \"toml\".".into());
+    }
+    let ops = structured_ops(args)?;
+    let cwd = require_workspace_cwd(state, caller)?;
+    let mut req = json!({ "cwd": cwd, "path": path });
+    put(&mut req, "etag", etag);
+    put(&mut req, "format", format);
+    req["ops"] = json!(ops);
+    engine(move || {
+        wire(saint_fast_tools::structured::execute_patch_structured(
+            &request(req)?,
+        )?)
+    })
+    .await
+}
+
+/// The capability a batched tool needs and whether it needs a live turn.
+fn batch_rules(name: &str) -> (&'static str, bool) {
+    match name {
+        "saint_repo_map" | "saint_code_read" | "saint_code_search" => ("thread:read", false),
+        _ => ("workspace:write", true),
+    }
+}
+
+/// TypeScript `executeSubCall`: the same capability and active-turn checks as a direct call.
+async fn sub_call(
+    state: &Arc<AppState>,
+    caller: &GatewayCaller,
+    index: usize,
+    tool: &str,
+    args: &Value,
+) -> Value {
+    let (capability, needs_turn) = batch_rules(tool);
+    let failed =
+        |error: String| json!({ "index": index, "tool": tool, "ok": false, "error": error });
+    if !super::caller_capabilities(state, caller).contains(&capability) {
+        return failed(format!(
+            "capability_denied: Tool \"{tool}\" requires \"{capability}\"."
+        ));
+    }
+    if needs_turn {
+        if let Err(error) = super::assert_caller_turn_active(state, caller) {
+            return failed(format!("{}: {}", error.code, error.message));
+        }
+    }
+    match run_base(state, caller, tool, args).await {
+        Ok(body) => {
+            let ok = body.get("ok") != Some(&Value::Bool(false));
+            json!({ "index": index, "tool": tool, "ok": ok, "result": body })
+        }
+        Err(failure) => {
+            let text = match failure {
+                ToolFailure::Text(text) => text,
+                ToolFailure::Gateway(error) => error.message,
+            };
+            failed(if text.is_empty() {
+                "Tool error.".into()
+            } else {
+                text
+            })
+        }
+    }
+}
+
+/// TypeScript `saint_batch`: contiguous reads run as one parallel wave, writes run in order.
+async fn batch(state: &Arc<AppState>, caller: &GatewayCaller, args: &Value) -> ToolResult {
+    let raw = match &args["calls"] {
+        Value::Array(items) if !items.is_empty() && items.len() <= BATCH_MAX_CALLS => items,
+        _ => {
+            return Err(format!(
+                "Argument \"calls\" must be a non-empty array of at most {BATCH_MAX_CALLS} calls."
+            )
+            .into())
+        }
+    };
+    let mut calls: Vec<(usize, String, Value)> = Vec::new();
+    for (index, item) in raw.iter().enumerate() {
+        if !item.is_object() {
+            return Err(format!("Argument \"calls[{index}]\" must be an object.").into());
+        }
+        let tool = item["tool"].as_str().map(str::trim).unwrap_or_default();
+        if !BATCHABLE.contains(&tool) {
+            return Err(format!(
+                "Unsupported batch tool \"{tool}\" at calls[{index}]. Allowed: {}.",
+                BATCHABLE.join(", ")
+            )
+            .into());
+        }
+        if !item["arguments"].is_object() {
+            return Err(format!("Argument \"calls[{index}].arguments\" must be an object.").into());
+        }
+        calls.push((index, tool.to_string(), item["arguments"].clone()));
+    }
+    let has_write = calls
+        .iter()
+        .any(|(_, t, _)| batch_rules(t).0 != "thread:read");
+    let stop_on_error = read_bool(args, "stopOnError")?.unwrap_or(has_write);
+    let mut results: Vec<Value> = Vec::new();
+    let mut aborted = false;
+    let mut cursor = 0;
+    while cursor < calls.len() {
+        if aborted {
+            let (index, tool, _) = &calls[cursor];
+            results.push(json!({ "index": index, "tool": tool, "ok": false, "skipped": true }));
+            cursor += 1;
+            continue;
+        }
+        if batch_rules(&calls[cursor].1).0 == "thread:read" {
+            let start = cursor;
+            while cursor < calls.len() && batch_rules(&calls[cursor].1).0 == "thread:read" {
+                cursor += 1;
+            }
+            // TypeScript runs the wave with a concurrency of six; results keep call order.
+            let mut wave: Vec<Value> = Vec::new();
+            for chunk in calls[start..cursor].chunks(BATCH_READ_CONCURRENCY) {
+                let mut pending = Vec::new();
+                for (index, tool, args) in chunk {
+                    pending.push(sub_call(state, caller, *index, tool, args));
+                }
+                wave.extend(futures_util::future::join_all(pending).await);
+            }
+            if stop_on_error && wave.iter().any(|r| r["ok"] != true) {
+                aborted = true;
+            }
+            results.extend(wave);
+            continue;
+        }
+        let (index, tool, args) = &calls[cursor];
+        cursor += 1;
+        let result = sub_call(state, caller, *index, tool, args).await;
+        if stop_on_error && result["ok"] != true {
+            aborted = true;
+        }
+        results.push(result);
+    }
+    let failed = results.iter().filter(|r| r["ok"] != true).count();
+    let executed = results.iter().filter(|r| r["skipped"] != true).count();
+    Ok(json!({ "ok": failed == 0, "executed": executed, "failed": failed, "results": results }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent_gateway::flow_tools::tests::{body_of, running, text_of};
+
+    fn setup() -> (Arc<AppState>, std::path::PathBuf, std::path::PathBuf) {
+        let (state, tmp) = crate::rpc::features::tests::test_state();
+        let root = tmp.join("ws");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let now = crate::rpc::features::now_iso();
+        let db = state.db.as_ref().unwrap().lock().unwrap();
+        db.upsert_project(
+            "p-1",
+            "project",
+            "ws",
+            &root.to_string_lossy(),
+            None,
+            "[]",
+            false,
+            None,
+            &now,
+            &now,
+        )
+        .unwrap();
+        for (id, mode) in [("t-1", "full-access"), ("t-ro", "approval-required")] {
+            db.upsert_thread(
+                id,
+                "p-1",
+                "Caller",
+                r#"{"provider":"codex","model":"gpt-5.4"}"#,
+                mode,
+                "default",
+                None,
+                None,
+                "local",
+                &now,
+                &now,
+            )
+            .unwrap();
+        }
+        drop(db);
+        running(&state, "t-1", "t-1:turn");
+        running(&state, "t-ro", "t-ro:turn");
+        (state, tmp, root)
+    }
+
+    async fn call_with(
+        state: &Arc<AppState>,
+        thread: &str,
+        write: bool,
+        name: &str,
+        args: Value,
+    ) -> Value {
+        let caller = GatewayCaller {
+            thread_id: thread.into(),
+            turn_id: Some(format!("{thread}:turn")),
+            workspace_write: write,
+        };
+        crate::agent_gateway::call(state, Some(&caller), name, args)
+            .await
+            .expect("gateway tool")
+    }
+
+    fn numbered(count: usize, changed: &[(usize, &str)]) -> String {
+        (1..=count)
+            .map(|i| {
+                changed
+                    .iter()
+                    .find(|(n, _)| *n == i)
+                    .map_or(format!("line {i}"), |(_, t)| t.to_string())
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n"
+    }
+
+    #[tokio::test]
+    async fn reads_repeat_as_unchanged_or_anchored_deltas_per_thread() {
+        let (state, tmp, root) = setup();
+        std::fs::write(root.join("notes.txt"), numbered(30, &[])).unwrap();
+        let read = || {
+            call_with(
+                &state,
+                "t-1",
+                true,
+                "saint_code_read",
+                json!({ "path": "./notes.txt" }),
+            )
+        };
+        let first = body_of(&read().await);
+        assert_eq!(first["startLine"], 1);
+        assert_eq!(first["totalLines"], 30);
+        assert!(first["content"].as_str().unwrap().contains("|line 30"));
+        let again = body_of(&read().await);
+        assert_eq!(again["unchanged"], true);
+        assert_eq!(
+            again["note"],
+            "Unchanged since previous read in this thread. Pass full:true to re-read full content."
+        );
+        std::fs::write(root.join("notes.txt"), numbered(30, &[(15, "CHANGED")])).unwrap();
+        let delta = body_of(&read().await);
+        assert_eq!(delta["delta"], true, "{delta}");
+        assert_eq!(delta["changedLines"], 2);
+        let content = delta["content"].as_str().unwrap();
+        let lines: Vec<&str> = content.lines().collect();
+        assert_eq!(lines[0], "... (12 unchanged lines omitted) ...");
+        assert_eq!(lines[3], "- line 15");
+        assert!(
+            lines[4].starts_with("15#") && lines[4].ends_with("|CHANGED"),
+            "{content}"
+        );
+        assert_eq!(
+            lines.last().unwrap(),
+            &"... (13 unchanged lines omitted) ..."
+        );
+        // Another thread has its own cache; full:true skips the delta.
+        assert!(body_of(
+            &call_with(
+                &state,
+                "t-ro",
+                false,
+                "saint_code_read",
+                json!({ "path": "notes.txt" })
+            )
+            .await
+        )["content"]
+            .is_string());
+        assert!(body_of(
+            &call_with(
+                &state,
+                "t-1",
+                true,
+                "saint_code_read",
+                json!({ "path": "notes.txt", "full": true })
+            )
+            .await
+        )["content"]
+            .is_string());
+
+        let missing = call_with(
+            &state,
+            "t-1",
+            true,
+            "saint_code_read",
+            json!({ "path": "note.txt" }),
+        )
+        .await;
+        assert_eq!(missing["isError"], true);
+        assert!(text_of(&missing).starts_with("[not_found] "), "{missing}");
+        assert!(
+            text_of(&missing).ends_with("Did you mean: notes.txt?"),
+            "{missing}"
+        );
+        assert_eq!(
+            text_of(
+                &call_with(
+                    &state,
+                    "t-1",
+                    true,
+                    "saint_code_read",
+                    json!({ "path": "../x" })
+                )
+                .await
+            ),
+            "[escapes_workspace] Expected a safe workspace-relative file path, received \"../x\"."
+        );
+        assert_eq!(
+            text_of(
+                &call_with(
+                    &state,
+                    "t-1",
+                    true,
+                    "saint_code_read",
+                    json!({ "path": "notes.txt", "start": 0 })
+                )
+                .await
+            ),
+            "Argument \"start\" must be >= 1."
+        );
+        let found = body_of(
+            &call_with(
+                &state,
+                "t-1",
+                true,
+                "saint_code_search",
+                json!({ "query": "line 2", "limit": 1 }),
+            )
+            .await,
+        );
+        assert!(
+            found["matches"][0]
+                .as_str()
+                .unwrap()
+                .starts_with("notes.txt:2#"),
+            "{found}"
+        );
+        let _ = std::fs::remove_dir_all(tmp);
+    }
+
+    #[tokio::test]
+    async fn writes_need_a_full_access_session_and_patch_by_anchor() {
+        let (state, tmp, root) = setup();
+        let ro: Vec<String> = crate::agent_gateway::definitions(
+            &state,
+            Some(&GatewayCaller {
+                thread_id: "t-ro".into(),
+                turn_id: None,
+                workspace_write: false,
+            }),
+        )
+        .iter()
+        .map(|d| d["name"].as_str().unwrap().to_string())
+        .collect();
+        assert!(ro.contains(&"saint_batch".to_string()));
+        assert!(!ro.contains(&"saint_write_file".to_string()));
+        let denied = call_with(
+            &state,
+            "t-ro",
+            false,
+            "saint_write_file",
+            json!({ "path": "a.rs", "content": "" }),
+        )
+        .await;
+        assert!(text_of(&denied).contains("capability_denied"), "{denied}");
+
+        let written = body_of(
+            &call_with(
+                &state,
+                "t-1",
+                true,
+                "saint_write_file",
+                json!({ "path": "src/lib.rs", "content": "pub fn one() -> u8 {\n    1\n}\n" }),
+            )
+            .await,
+        );
+        assert_eq!(written["ok"], true);
+        assert_eq!(written["created"], true);
+        assert!(
+            written.get("newDiagnostics").is_none(),
+            "only TS/JS files get diagnostics"
+        );
+        let refused = body_of(
+            &call_with(
+                &state,
+                "t-1",
+                true,
+                "saint_write_file",
+                json!({ "path": "src/lib.rs", "content": "" }),
+            )
+            .await,
+        );
+        assert_eq!(refused["ok"], false, "{refused}");
+
+        let read = body_of(
+            &call_with(
+                &state,
+                "t-1",
+                true,
+                "saint_code_read",
+                json!({ "path": "src/lib.rs" }),
+            )
+            .await,
+        );
+        let second = read["content"]
+            .as_str()
+            .unwrap()
+            .lines()
+            .nth(1)
+            .unwrap()
+            .split('|')
+            .next()
+            .unwrap()
+            .to_string();
+        let patched = body_of(
+            &call_with(&state, "t-1", true, "saint_patch_lines", json!({ "path": "src/lib.rs", "etag": read["etag"], "edits": [{ "start": second, "content": "    2" }] })).await,
+        );
+        assert_eq!(patched["ok"], true, "{patched}");
+        assert_eq!(patched["hunks"], 1);
+        assert!(std::fs::read_to_string(root.join("src/lib.rs"))
+            .unwrap()
+            .contains("    2"));
+        let stale = body_of(
+            &call_with(&state, "t-1", true, "saint_patch_lines", json!({ "path": "src/lib.rs", "etag": read["etag"], "edits": [{ "start": second, "content": "    3" }] })).await,
+        );
+        assert_eq!(stale["ok"], false);
+        assert_eq!(
+            text_of(&call_with(&state, "t-1", true, "saint_patch_lines", json!({ "path": "src/lib.rs", "edits": [{ "start": "1#aa", "after": "1#aa", "content": "" }] })).await),
+            "Argument \"edits[0]\" must specify exactly one of \"start\" (replace), \"after\" (insert after), or \"before\" (insert before)."
+        );
+
+        let symbol = body_of(
+            &call_with(&state, "t-1", true, "saint_patch_symbol", json!({ "path": "src/lib.rs", "symbol": "one", "content": "pub fn one() -> u8 {\n    9\n}" })).await,
+        );
+        assert_eq!(symbol["ok"], true, "{symbol}");
+        assert_eq!(
+            symbol["replacedRange"],
+            json!({ "startLine": 1, "endLine": 3 })
+        );
+
+        std::fs::write(
+            root.join("package.json"),
+            "{\n  // keep\n  \"name\": \"a\"\n}\n",
+        )
+        .unwrap();
+        let json_patch = body_of(
+            &call_with(&state, "t-1", true, "saint_patch_json", json!({ "path": "package.json", "format": "jsonc", "ops": [{ "op": "set", "pointer": "/version", "value": "1.0.0" }] })).await,
+        );
+        assert_ne!(json_patch["ok"], false, "{json_patch}");
+        assert!(std::fs::read_to_string(root.join("package.json"))
+            .unwrap()
+            .contains("// keep"));
+        assert_eq!(
+            text_of(
+                &call_with(
+                    &state,
+                    "t-1",
+                    true,
+                    "saint_patch_json",
+                    json!({ "path": "package.json", "ops": [{ "op": "set", "pointer": "/x" }] })
+                )
+                .await
+            ),
+            "Argument \"ops[0].value\" is required for op \"set\"."
+        );
+
+        let preview = body_of(
+            &call_with(
+                &state,
+                "t-1",
+                true,
+                "saint_replace_in_files",
+                json!({ "pattern": "pub fn", "replacement": "fn", "maxFiles": 5 }),
+            )
+            .await,
+        );
+        assert!(preview.is_object(), "{preview}");
+        let _ = std::fs::remove_dir_all(tmp);
+    }
+
+    #[tokio::test]
+    async fn a_batch_runs_reads_together_and_checks_each_write() {
+        let (state, tmp, root) = setup();
+        std::fs::write(root.join("a.txt"), "alpha\n").unwrap();
+        let batch = body_of(
+            &call_with(
+                &state,
+                "t-ro",
+                false,
+                "saint_batch",
+                json!({ "calls": [
+                { "tool": "saint_code_read", "arguments": { "path": "a.txt" } },
+                { "tool": "saint_code_search", "arguments": { "query": "alpha" } },
+                { "tool": "saint_write_file", "arguments": { "path": "b.txt", "content": "b" } },
+                { "tool": "saint_code_read", "arguments": { "path": "a.txt" } },
+            ] }),
+            )
+            .await,
+        );
+        assert_eq!(batch["ok"], false);
+        assert_eq!(batch["executed"], 3);
+        assert_eq!(batch["failed"], 2);
+        let results = batch["results"].as_array().unwrap();
+        assert_eq!(results[0]["ok"], true);
+        assert_eq!(results[1]["result"]["totalMatches"], 1);
+        assert_eq!(
+            results[2]["error"],
+            "capability_denied: Tool \"saint_write_file\" requires \"workspace:write\"."
+        );
+        assert_eq!(
+            results[3],
+            json!({ "index": 3, "tool": "saint_code_read", "ok": false, "skipped": true })
+        );
+        assert!(!root.join("b.txt").exists());
+        assert_eq!(
+            text_of(&call_with(&state, "t-1", true, "saint_batch", json!({ "calls": [{ "tool": "saint_batch", "arguments": {} }] })).await),
+            "Unsupported batch tool \"saint_batch\" at calls[0]. Allowed: saint_repo_map, saint_code_read, saint_code_search, saint_write_file, saint_patch_lines, saint_patch_symbol, saint_replace_in_files, saint_patch_json."
+        );
+        let _ = std::fs::remove_dir_all(tmp);
+    }
+
+    #[tokio::test]
+    async fn typescript_writes_report_parser_errors_and_new_diagnostics() {
+        let (state, tmp, _root) = setup();
+        let written = body_of(
+            &call_with(
+                &state,
+                "t-1",
+                true,
+                "saint_write_file",
+                json!({ "path": "src/a.ts", "content": "export const value: number = ;\n" }),
+            )
+            .await,
+        );
+        assert_eq!(written["ok"], true, "{written}");
+        assert_eq!(written["syntax"]["ok"], false, "{written}");
+        assert_eq!(
+            written["syntax"]["errors"][0]["message"],
+            "Expression expected."
+        );
+        assert!(written["newDiagnostics"].is_array(), "{written}");
+        let _ = std::fs::remove_dir_all(tmp);
+    }
+
+    #[test]
+    fn diagnostics_and_suggestions_follow_typescript() {
+        let d = |code: i64, line: i64| json!({ "severity": "error", "code": code, "message": "m", "line": line });
+        assert_eq!(
+            diff_new_diagnostics(&[d(1, 1)], &[d(1, 9), d(1, 10), d(2, 1)]),
+            vec![d(1, 10), d(2, 1)]
+        );
+        assert_eq!(utf16_line_character("a\n😀b", 4), (2, 3));
+        assert!(is_lsp_eligible("x/a.MTS") && !is_lsp_eligible("a.json"));
+        assert_eq!(
+            base_and_stem(".gitignore"),
+            (".gitignore".into(), "".into())
+        );
+        assert_eq!(base_and_stem("src/a.b.ts"), ("a.b.ts".into(), "a.b".into()));
+        assert_eq!(levenshtein(&[1, 2, 3], &[1, 3]), 1);
+    }
+}

@@ -888,6 +888,7 @@ mod tests {
         let caller = GatewayCaller {
             thread_id: "t-1".into(),
             turn_id: Some("turn-1".into()),
+            workspace_write: false,
         };
         let call = |name: &'static str, args: Value| {
             let state = state.clone();

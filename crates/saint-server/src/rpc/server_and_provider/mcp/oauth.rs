@@ -945,7 +945,6 @@ mod tests {
         app.fast_tools_grants.lock().unwrap().insert(
             "local".into(),
             crate::fast_tools_mcp::Grant {
-                cwd: root.to_string_lossy().into_owned(),
                 writable: true,
                 caller: None,
                 connectors: vec![(

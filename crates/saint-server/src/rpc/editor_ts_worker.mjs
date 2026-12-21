@@ -591,6 +591,44 @@ function createTypeScriptService(ts, libraryRoot, workspaceRoot) {
 }
 
 const services = new Map();
+let syntaxTypeScript = null;
+
+// TypeScript `checkSyntaxTsFallback` (fastTools/outline.ts): parse diagnostics only, no
+// project, for the fast file tools' post-write syntax check.
+function checkSyntax(input) {
+  syntaxTypeScript ??= loadTypeScript([
+    input.cwd,
+    process.env.SAINT_EDITOR_SEARCH_ROOT,
+    process.env.SAINT_EDITOR_MANIFEST_DIR,
+    process.cwd(),
+  ]).ts;
+  const ts = syntaxTypeScript;
+  const kind =
+    input.language === "tsx"
+      ? ts.ScriptKind.TSX
+      : input.language === "javascript"
+        ? ts.ScriptKind.JS
+        : input.language === "jsx"
+          ? ts.ScriptKind.JSX
+          : ts.ScriptKind.TS;
+  const text = input.text;
+  const sourceFile = ts.createSourceFile(input.path, text, ts.ScriptTarget.Latest, true, kind);
+  const errors = (sourceFile.parseDiagnostics ?? []).slice(0, 20).map((diag) => {
+    const startOffset = diag.start ?? 0;
+    const endOffset = startOffset + (diag.length ?? 0);
+    const start = sourceFile.getLineAndCharacterOfPosition(startOffset);
+    const end = sourceFile.getLineAndCharacterOfPosition(Math.min(text.length, endOffset));
+    return {
+      line: start.line + 1,
+      column: start.character + 1,
+      endLine: end.line + 1,
+      endColumn: end.character + 1,
+      message: ts.flattenDiagnosticMessageText(diag.messageText, " "),
+    };
+  });
+  return { checked: true, language: input.language, ok: errors.length === 0, errors };
+}
+
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
 
 rl.on("line", (line) => {
@@ -604,6 +642,10 @@ rl.on("line", (line) => {
   }
   try {
     const input = req.payload;
+    if (input.operation === "syntax") {
+      process.stdout.write(`${JSON.stringify({ id: req.id, result: checkSyntax(input) })}\n`);
+      return;
+    }
     const key = path.resolve(input.cwd);
     let svc = services.get(key);
     if (!svc) {
