@@ -113,6 +113,30 @@ Cập nhật ngày 21/12/2026. Mục tiêu là Rust hỗ trợ toàn bộ hành 
     - Test tool: `positions_convert_like_typescript`, `file_edits_apply_all_or_nothing`, `language_tools_read_and_refactor_typescript`, `debugger_sessions_belong_to_the_calling_thread`.
     - Khác TS: runtime debug Rust nói chuyện thẳng với CDP chứ không qua js-debug/DAP. Danh sách `threads` vẫn chỉ có luồng chính.
   - [ ] W2.8 Hạ tầng gateway: `approvalGate.ts`, `harnessPolicy.ts`, `mcpInjection.ts`, `mcpTransport.ts`, `httpRoute.ts`, `bearerToken.ts`, `sessionLease.ts`, `inFlightRequestRegistry.ts`, `startupRecovery.ts`, `toolDisclosure.ts`, `toolGuidanceCadence.ts`, `contextPressure.ts`, `completionDelivery.ts`, `completionRepository.ts`, `sanitizeToolInputSchema.ts`, `targetResolver.ts`, `codeMode/`.
+    - Đã có từ trước: `startupRecovery.ts` (`create_threads.rs`), `completionDelivery.ts`/`completionRepository.ts` (`completion_delivery.rs`, bảng `agent_gateway_completions`), `targetResolver.ts` (`target.rs`). `sanitizeToolInputSchema.ts`: `schema_sanitize.rs`, áp khi nạp định nghĩa.
+    - Còn lại, theo thứ tự làm:
+      1. [x] Token MCP lọt vào lệnh shell của model. Đã sửa:
+         - Codex (exec và app-server) thêm `-c shell_environment_policy.exclude=[…]`, gộp với danh sách exclude của người dùng trong `config.toml` (TS bỏ qua nếu người dùng tự khai báo bảng này).
+         - Bỏ việc gán `SAINT_FAST_TOOLS_MCP_URL`/`TOKEN` vào env của mọi provider. Claude vẫn nhận token qua header của `--mcp-config`.
+         - Test: `the_gateway_token_is_excluded_and_user_excludes_are_kept`.
+      2. `harness_policy.rs` vẫn nói "Saint MCP control is unavailable" dù gateway đã chạy. Thiếu các dòng điều khiển gateway của `harnessPolicy.ts`. Dòng workspace còn thiếu `saint_patch_symbol` và `saint_run_check`.
+      3. Transport MCP (`fast_tools_mcp.rs`):
+         - Batch tối đa 50 thông điệp.
+         - `notifications/cancelled`.
+         - Chọn phiên bản giao thức (`2025-06-18`/`2025-03-26`/`2024-11-05`).
+         - `serverInfo`/`instructions`.
+         - 401 dạng JSON-RPC (`revoked-token`, `thread-gone`, `provider-mismatch`).
+         - Văn bản lỗi -32600/-32601/-32602.
+         - Bearer không phân biệt hoa thường.
+         - Giới hạn body 1 MiB và lỗi -32700.
+      4. `contextPressure.ts`: trường `saint_context.contextPressure` và gợi ý fork-continue gắn vào kết quả tool (phụ thuộc chuẩn hoá payload usage ở W8).
+      5. `toolDisclosure.ts`: ẩn nhóm tool, thêm `saint_tools`/`saint_tool_call`.
+      6. Tên server `saint` tại `/mcp`. Rust đang dùng `saint-fast-tools`/`saint_fast_tools` tại `/api/mcp/fast-tools`, nên tên tool phía Claude khác. ACP còn thiếu fallback stdio và route bootstrap.
+      7. `sessionLease.ts` và `inFlightRequestRegistry.ts`:
+         - Token theo phiên provider, không theo lượt; write authority bị thu hồi khi lượt kết thúc.
+         - Stop huỷ các lệnh gọi tool đang chạy.
+      8. `codeMode/` (`saint_api_search`, `saint_api_execute`): cần một engine JS. Rust chưa có engine nào; phải thêm crate như `rquickjs`, cần quyết định trước khi làm.
+      9. `approvalGate.ts`, `toolGuidanceCadence.ts`: làm cùng W2.6.
   - Rust: `crates/saint-server/src/external_mcp_bridge.rs`, `fast_tools_mcp.rs`, `harness_policy.rs`.
   - Xong khi (mỗi nhóm): `tools/list` có cùng tên và schema đầu vào như TypeScript; mỗi tool có test thành công, từ chối quyền và lỗi đầu vào; tool ghi dữ liệu đi qua cùng cổng duyệt như TypeScript; một lượt provider thật gọi được tool đó.
 - [x] **W3. Envelope cho automation.** Rust đang gửi nguyên prompt của automation. TypeScript bọc prompt bằng envelope gồm tên, ID, lần chạy, vòng lặp, phạm vi lượt, memory và hướng dẫn báo cáo.

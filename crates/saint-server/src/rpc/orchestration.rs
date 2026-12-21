@@ -5084,6 +5084,15 @@ fn build_provider_command(
                 ]);
                 cmd.env("SAINT_FAST_TOOLS_MCP_TOKEN", &mcp.token);
                 super::server_and_provider::mcp::configure_codex(&mut cmd, &mcp.connectors);
+                let codex_home = super::server_and_provider::codex_home(settings, instance_id)
+                    .ok()
+                    .flatten()
+                    .or_else(|| std::env::var_os("CODEX_HOME").map(PathBuf::from))
+                    .unwrap_or_else(|| home_dir.join(".codex"));
+                super::server_and_provider::mcp::exclude_gateway_token_from_codex_shells(
+                    &mut cmd,
+                    &codex_home,
+                );
             }
             if runtime_mode == "full-access" {
                 cmd.arg("--dangerously-bypass-approvals-and-sandbox");
@@ -5507,10 +5516,9 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
             &req.state.config.home_dir,
             fast_tools_mcp.as_ref(),
         );
-        if let Some(mcp) = &fast_tools_mcp {
-            cmd.env("SAINT_FAST_TOOLS_MCP_URL", &mcp.url)
-                .env("SAINT_FAST_TOOLS_MCP_TOKEN", &mcp.token);
-        }
+        // The gateway token reaches each provider only through its own MCP config (Claude
+        // headers, Codex's excluded variable): an inherited variable would let the model's shell
+        // commands read it.
         if let Some(ref cwd) = req.cwd {
             if Path::new(cwd).is_dir() {
                 cmd.current_dir(cwd);

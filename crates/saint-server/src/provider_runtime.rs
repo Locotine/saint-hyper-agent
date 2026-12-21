@@ -1801,6 +1801,15 @@ where
         ]);
         cmd.env("SAINT_FAST_TOOLS_MCP_TOKEN", token);
         crate::rpc::server_and_provider::mcp::configure_codex(&mut cmd, params.connectors);
+        let codex_home = params
+            .codex_home
+            .clone()
+            .or_else(|| std::env::var_os("CODEX_HOME").map(PathBuf::from))
+            .unwrap_or_else(|| params.state.config.home_dir.join(".codex"));
+        crate::rpc::server_and_provider::mcp::exclude_gateway_token_from_codex_shells(
+            &mut cmd,
+            &codex_home,
+        );
     }
     cmd.arg("app-server")
         .stdin(Stdio::piped())

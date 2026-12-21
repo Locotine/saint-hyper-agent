@@ -489,13 +489,59 @@ pub(crate) fn endpoints(state: &AppState) -> Vec<(String, String)> {
         .collect()
 }
 
+/// The environment variable that carries the gateway token to Codex.
+pub(crate) const CODEX_GATEWAY_TOKEN_ENV: &str = "SAINT_FAST_TOOLS_MCP_TOKEN";
+
+/// Keeps the gateway token out of the shell commands Codex runs (TypeScript
+/// `buildCodexMcpConfigToml` adds `[shell_environment_policy] exclude`). Codex defaults to
+/// `ignore_default_excludes = true`, so its built-in `*TOKEN*` filter is off and workspace
+/// commands would inherit the token. A `-c` override replaces the configured list, so the
+/// user's own `shell_environment_policy.exclude` entries in `config.toml` are kept.
+pub(crate) fn exclude_gateway_token_from_codex_shells(
+    cmd: &mut tokio::process::Command,
+    codex_home: &std::path::Path,
+) {
+    let mut exclude = codex_shell_excludes(codex_home);
+    if !exclude.iter().any(|name| name == CODEX_GATEWAY_TOKEN_ENV) {
+        exclude.push(CODEX_GATEWAY_TOKEN_ENV.to_string());
+    }
+    cmd.args([
+        "-c".to_string(),
+        format!(
+            "shell_environment_policy.exclude={}",
+            serde_json::to_string(&exclude).unwrap_or_default()
+        ),
+    ]);
+}
+
+/// `shell_environment_policy.exclude` from the Codex home's `config.toml`, if any.
+fn codex_shell_excludes(codex_home: &std::path::Path) -> Vec<String> {
+    let Ok(text) = std::fs::read_to_string(codex_home.join("config.toml")) else {
+        return Vec::new();
+    };
+    let Ok(document) = text.parse::<toml_edit::DocumentMut>() else {
+        return Vec::new();
+    };
+    document
+        .get("shell_environment_policy")
+        .and_then(|policy| policy.get("exclude"))
+        .and_then(|exclude| exclude.as_array())
+        .map(|array| {
+            array
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 pub(crate) fn configure_codex(cmd: &mut tokio::process::Command, connectors: &[(String, String)]) {
     for (name, url) in connectors {
         cmd.args([
             "-c",
             &format!("mcp_servers.{name}.url=\"{url}\""),
             "-c",
-            &format!("mcp_servers.{name}.bearer_token_env_var=\"SAINT_FAST_TOOLS_MCP_TOKEN\""),
+            &format!("mcp_servers.{name}.bearer_token_env_var=\"{CODEX_GATEWAY_TOKEN_ENV}\""),
         ]);
     }
 }
@@ -923,5 +969,39 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"malformed");
         std::fs::remove_file(path).unwrap();
         std::fs::remove_dir(dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod codex_shell_tests {
+    #[test]
+    fn the_gateway_token_is_excluded_and_user_excludes_are_kept() {
+        let home = std::env::temp_dir().join(format!("saint-codex-home-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&home).unwrap();
+        let args = |home: &std::path::Path| {
+            let mut cmd = tokio::process::Command::new("codex");
+            super::exclude_gateway_token_from_codex_shells(&mut cmd, home);
+            cmd.as_std()
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            args(&home),
+            [
+                "-c",
+                "shell_environment_policy.exclude=[\"SAINT_FAST_TOOLS_MCP_TOKEN\"]"
+            ]
+        );
+        std::fs::write(
+            home.join("config.toml"),
+            "[shell_environment_policy]\nexclude = [\"AWS_*\"]\n",
+        )
+        .unwrap();
+        assert_eq!(
+            args(&home)[1],
+            "shell_environment_policy.exclude=[\"AWS_*\",\"SAINT_FAST_TOOLS_MCP_TOKEN\"]"
+        );
+        let _ = std::fs::remove_dir_all(home);
     }
 }
