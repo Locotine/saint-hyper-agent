@@ -1,5 +1,46 @@
 [
   {
+    "name": "saint_send_message",
+    "description": "Send a Saint follow-up message to an existing thread. Use mode \"queue\" (default) for ordinary follow-ups: it waits for the current turn and never interrupts. Use mode \"steer\" when the follow-up must take effect immediately — it steers the live turn where the provider supports that natively, and otherwise queues the message at the head and interrupts the running turn. With no live turn both modes start normally.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "threadId": {
+          "type": "string",
+          "description": "Target thread."
+        },
+        "message": {
+          "type": "string",
+          "description": "Message text."
+        },
+        "contextMessageIds": {
+          "type": "array",
+          "maxItems": 16,
+          "items": {
+            "type": "string"
+          },
+          "description": "IDs of original human messages in this coordinator conversation. Omit only when delegating the current human turn. Saint forwards their canonical text and attachments."
+        },
+        "mode": {
+          "type": "string",
+          "enum": ["queue", "steer"],
+          "description": "Dispatch mode: \"queue\" (default) never interrupts and runs after the live turn; \"steer\" interrupts — natively where the provider supports it, otherwise Saint queues the message first and stops the running turn so it runs next. Use \"steer\" only when the change must land before the current turn finishes."
+        }
+      },
+      "required": ["threadId", "message"],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Send a Saint message",
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false
+    },
+    "requiredCapability": "thread:write",
+    "requiresActiveTurn": true
+  },
+  {
     "name": "saint_interrupt_thread",
     "description": "Interrupt the running turn of a Saint thread.",
     "inputSchema": {

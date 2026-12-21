@@ -1,5 +1,5 @@
-//! Thread write tools served from TypeScript's `Layers/AgentGateway.ts`: interrupt a thread,
-//! rename it, link its pull request, archive it and set its goal.
+//! Thread write tools served from TypeScript's `Layers/AgentGateway.ts`: send a follow-up,
+//! interrupt a thread, rename it, link its pull request, archive it and set its goal.
 
 use std::sync::Arc;
 
@@ -29,6 +29,9 @@ pub(super) async fn call(
     args: &Value,
 ) -> ToolResult {
     match name {
+        "saint_send_message" => send_message(state, caller, args)
+            .await
+            .map_err(|failure| ToolFailure::Text(failure_message(&failure))),
         "saint_interrupt_thread" => interrupt_thread(state, caller, args).await,
         "saint_set_thread_title" => set_thread_title(state, caller, args).await,
         "saint_set_thread_pull_request" => set_thread_pull_request(state, caller, args).await,
@@ -58,6 +61,120 @@ async fn dispatch(state: &Arc<AppState>, command: Value) -> Result<Value, ToolFa
 
 fn command_id(kind: &str) -> String {
     format!("agent:{}:{kind}", uuid::Uuid::new_v4())
+}
+
+/// TypeScript `errorText`: `saint_send_message` reports every failure as plain text.
+fn failure_message(failure: &ToolFailure) -> String {
+    match failure {
+        ToolFailure::Text(text) => text.clone(),
+        ToolFailure::Gateway(error) => error.message.clone(),
+    }
+}
+
+/// TypeScript `saint_send_message`. A Hub coordinator's follow-up carries the original human
+/// messages it was decided from, takes a worker slot first, and replays once delivered.
+async fn send_message(state: &Arc<AppState>, caller: &GatewayCaller, args: &Value) -> ToolResult {
+    let thread_id = read_string(args, "threadId", true)?.unwrap_or_default();
+    let message = read_string(args, "message", true)?.unwrap_or_default();
+    let mode = read_string(args, "mode", false)?.unwrap_or_else(|| "queue".into());
+    if mode != "queue" && mode != "steer" {
+        return Err("Argument \"mode\" must be \"queue\" or \"steer\".".into());
+    }
+    // The requested mode passes through unchanged: orchestration checks live provider state
+    // and downgrades a steer whose turn is not actually live.
+    let target = drivable_target(state, caller, &thread_id)?;
+    let target_id = target["id"].as_str().unwrap_or_default().to_string();
+    let coordinator = matches!(
+        super::hub_work::principal_for(state, &caller.thread_id)?,
+        super::hub_work::Principal::Coordinator(_)
+    );
+    let sources = if coordinator {
+        let ids = match args.get("contextMessageIds") {
+            None => None,
+            Some(Value::Array(ids)) if ids.iter().all(Value::is_string) => Some(ids.as_slice()),
+            Some(_) => return Err("contextMessageIds must be an array of message IDs.".into()),
+        };
+        super::hub_work::resolve_source(state, caller, ids)?
+    } else {
+        Vec::new()
+    };
+    let suffix = if sources.is_empty() {
+        uuid::Uuid::new_v4().to_string()
+    } else {
+        super::creation_input::stable_gateway_digest(
+            &json!({
+                "sourceMessages": sources,
+                "targetThreadId": target_id,
+                "message": message,
+                "dispatchMode": mode,
+            }),
+            40,
+        )
+    };
+    let message_id = format!("agent:{suffix}:message");
+    if !sources.is_empty() {
+        let delivered =
+            super::automation_tools::db_read(state, |db| db.list_thread_messages_json(&target_id))?
+                .iter()
+                .any(|entry| entry["id"] == message_id.as_str());
+        if delivered {
+            return Ok(json!({ "threadId": target_id, "dispatched": mode, "replayed": true }));
+        }
+    }
+    let attachments = if sources.is_empty() {
+        Vec::new()
+    } else {
+        let (state, sources) = (state.clone(), sources.clone());
+        let (thread, id, key) = (target_id.clone(), message_id.clone(), suffix.clone());
+        tokio::task::spawn_blocking(move || {
+            super::delegated_attachments::clone_delegated_attachments(
+                &state, &sources, &thread, &id, &key,
+            )
+        })
+        .await
+        .map_err(|e| e.to_string())??
+    };
+    super::assert_caller_turn_active(state, caller)?;
+    drivable_target(state, caller, &thread_id)?;
+    let command_id = format!("agent:{suffix}:send");
+    let admission = if sources.is_empty() {
+        None
+    } else {
+        super::hub_work::admit_followup(state, &target_id, &command_id, &message_id)?
+    };
+    let text = if sources.is_empty() {
+        message.clone()
+    } else {
+        super::hub_work::render_prompt(None, &message, &sources)
+    };
+    // A durable worker admission pins replay time; source timestamps describe quoted history.
+    let created_at = admission
+        .as_ref()
+        .and_then(|a| a["admittedAt"].as_str())
+        .map_or_else(crate::rpc::features::now_iso, ToString::to_string);
+    let command = json!({
+        "type": "thread.turn.start",
+        "commandId": command_id,
+        "threadId": target_id,
+        "message": {
+            "messageId": message_id,
+            "role": "user",
+            "text": text,
+            "attachments": attachments,
+        },
+        "dispatchMode": mode,
+        "dispatchOrigin": "agent",
+        "runtimeMode": target["runtimeMode"],
+        "interactionMode": target["interactionMode"],
+        "createdAt": created_at,
+    });
+    if let Err(error) = dispatch(state, command).await {
+        if let Some(admission) = &admission {
+            super::hub_work::release_failed_followup(state, admission, &command_id)?;
+        }
+        return Err(error);
+    }
+    Ok(json!({ "threadId": target_id, "dispatched": mode }))
 }
 
 async fn interrupt_thread(
@@ -295,6 +412,7 @@ async fn set_thread_goal(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent_gateway::automation_tools::db_read;
     use crate::agent_gateway::flow_tools::tests::{body_of, call_as, running, text_of};
 
     fn shell(state: &AppState, thread_id: &str) -> Value {
@@ -338,6 +456,25 @@ mod tests {
             ),
             "Thread \"nope\" was not found."
         );
+
+        // A follow-up from an ordinary thread is sent as written, queued by default.
+        let sent = body_of(
+            &call_as(
+                &state,
+                "t-1",
+                "saint_send_message",
+                json!({ "threadId": "t-2", "message": "Please also run lint" }),
+            )
+            .await,
+        );
+        assert_eq!(sent, json!({ "threadId": "t-2", "dispatched": "queue" }));
+        let messages = db_read(&state, |db| db.list_thread_messages_json("t-2")).unwrap();
+        let follow_up = messages
+            .iter()
+            .find(|m| m["text"] == "Please also run lint")
+            .unwrap();
+        assert_eq!(follow_up["dispatchOrigin"], "agent");
+        assert!(follow_up["id"].as_str().unwrap().starts_with("agent:"));
 
         let interrupted = body_of(
             &call_as(

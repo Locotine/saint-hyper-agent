@@ -612,7 +612,7 @@ mod tests {
         );
         // A follow-up keeps the worker's own slot.
         let admitted = store
-            .reserve_hub_worker("worker-1", "cmd", "m", "t3")
+            .reserve_hub_worker("worker-1", "cmd", "m", "t4")
             .unwrap()
             .unwrap();
         assert_eq!(admitted["admissionPreviousState"], "working");

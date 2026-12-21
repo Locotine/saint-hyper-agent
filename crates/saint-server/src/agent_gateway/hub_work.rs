@@ -453,7 +453,7 @@ fn is_human(message: &Value) -> bool {
 
 /// TypeScript `resolveHubWorkSource`: provenance comes from durable human messages, never from
 /// model-supplied text.
-fn resolve_source(
+pub(super) fn resolve_source(
     state: &AppState,
     caller: &GatewayCaller,
     context_message_ids: Option<&[Value]>,
@@ -1204,6 +1204,117 @@ async fn start(state: &Arc<AppState>, record: Value) -> Result<(), ToolFailure> 
     Ok(())
 }
 
+// ---------------------------------------------------------------------------------------------
+// Follow-up admission (TypeScript `admitFollowup`, `releaseFailedFollowup`,
+// `recoverFollowupAdmissions`)
+// ---------------------------------------------------------------------------------------------
+
+/// TypeScript `admitFollowup`: a coordinator's follow-up to a Hub worker takes a worker slot
+/// before it dispatches. Threads that are no Hub worker need no admission.
+pub(super) fn admit_followup(
+    state: &AppState,
+    thread_id: &str,
+    command_id: &str,
+    message_id: &str,
+) -> Result<Option<Value>, ToolFailure> {
+    let Some(record) = db_read(state, |db| db.find_hub_work_by_worker(thread_id))? else {
+        return Ok(None);
+    };
+    let config = require_config(state, record["projectId"].as_str().unwrap_or_default())?;
+    if !config.enabled || config.paused_at.is_some() || config.archived_at.is_some() {
+        return Err("Resume this hub before starting work.".into());
+    }
+    if record["state"] == "cancelled" {
+        return Err("This hub task was cancelled.".into());
+    }
+    assert_caller_may_create_thread_in_project(
+        state,
+        &config.coordinator_thread_id,
+        record["targetProjectId"].as_str().unwrap_or_default(),
+    )?;
+    if record["admissionCommandId"] == command_id {
+        return Ok(Some(record));
+    }
+    let now = crate::rpc::features::now_iso();
+    match db_read(state, |db| {
+        db.reserve_hub_worker(thread_id, command_id, message_id, &now)
+    })? {
+        Some(admitted) => {
+            notify(state, &admitted);
+            Ok(Some(admitted))
+        }
+        None => {
+            let current = db_read(state, |db| {
+                db.get_hub_work(record["id"].as_str().unwrap_or_default())
+            })?;
+            match current {
+                Some(current) if current["admissionCommandId"] == command_id => Ok(Some(current)),
+                _ => Err("All hub worker slots are busy. Try again when a worker finishes.".into()),
+            }
+        }
+    }
+}
+
+/// TypeScript `releaseFailedFollowup`: a follow-up whose dispatch failed gives its slot back,
+/// unless the command was accepted after all.
+pub(super) fn release_failed_followup(
+    state: &AppState,
+    admission: &Value,
+    command_id: &str,
+) -> Result<(), ToolFailure> {
+    let record = require_record(state, admission["id"].as_str().unwrap_or_default())?;
+    if record["state"] != "starting"
+        || record["admissionCommandId"] != command_id
+        || record["admittedAt"] != admission["admittedAt"]
+    {
+        return Ok(());
+    }
+    if db_read(state, |db| db.get_command_receipt(command_id))?
+        .is_some_and(|receipt| receipt.status == "accepted")
+    {
+        return Ok(());
+    }
+    restore_followup_admission(state, &record).map(|_| ())
+}
+
+/// TypeScript `recoverFollowupAdmissions`: admissions a restart left without an accepted
+/// command give their slots back.
+fn recover_followup_admissions(state: &AppState, project_id: &str) -> Result<(), ToolFailure> {
+    require_config(state, project_id)?;
+    for record in db_read(state, |db| db.list_hub_work(project_id))? {
+        let (Some(_), Some(command_id)) = (
+            record["workerThreadId"].as_str(),
+            record["admissionCommandId"].as_str(),
+        ) else {
+            continue;
+        };
+        if record["state"] != "starting" {
+            continue;
+        }
+        let receipt = db_read(state, |db| db.get_command_receipt(command_id))?;
+        if receipt.map_or(true, |receipt| receipt.status == "rejected") {
+            restore_followup_admission(state, &record)?;
+        }
+    }
+    Ok(())
+}
+
+/// TypeScript `hubGateway.recover`, run once before the queue starts.
+fn recover(state: &AppState) {
+    let projects = match db_read(state, |db| db.list_hub_work_pending_projects()) {
+        Ok(projects) => projects,
+        Err(error) => {
+            tracing::warn!(error = %failure_message(&error), "hub work recovery failed");
+            return;
+        }
+    };
+    for project_id in projects {
+        if let Err(error) = recover_followup_admissions(state, &project_id) {
+            tracing::warn!(project_id = %project_id, error = %failure_message(&error), "hub work recovery failed");
+        }
+    }
+}
+
 /// TypeScript `processProjectQueue`.
 async fn process_project_queue(state: &Arc<AppState>, project_id: &str) -> Result<(), ToolFailure> {
     reconcile(state, project_id).await?;
@@ -1249,6 +1360,7 @@ pub(crate) async fn tick(state: &Arc<AppState>) {
 /// Runs the Hub queue every second for the life of the server.
 pub(crate) fn spawn_hub_work_queue(state: Arc<AppState>) {
     tokio::spawn(async move {
+        recover(&state);
         loop {
             tick(&state).await;
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
@@ -1607,7 +1719,10 @@ pub(super) mod tests {
             .unwrap()
             .starts_with("hub-work-batch:"));
         // As in TypeScript, an untitled task names its worker from the rendered prompt.
-        assert_eq!(tracked["title"], "Saint Hub delegation The coordinator brief");
+        assert_eq!(
+            tracked["title"],
+            "Saint Hub delegation The coordinator brief"
+        );
         let operation = db_read(&state, |db| {
             db.gateway_operation_by_scope("coord", &format!("hub-work:{id}"))
         })
@@ -1618,6 +1733,55 @@ pub(super) mod tests {
         assert!(db_read(&state, |db| db.pending_gateway_completions())
             .unwrap()
             .is_empty());
+
+        // A coordinator follow-up carries its sources, takes the worker slot and replays.
+        let follow_up = json!({ "threadId": worker, "message": "Also add a FAQ", "contextMessageIds": ["m-1"] });
+        let sent =
+            body_of(&call_as(&state, "coord", "saint_send_message", follow_up.clone()).await);
+        assert_eq!(sent, json!({ "threadId": worker, "dispatched": "queue" }));
+        let admitted = db_read(&state, |db| db.get_hub_work(&id)).unwrap().unwrap();
+        let command = admitted["admissionCommandId"].as_str().unwrap();
+        assert!(
+            command.starts_with("agent:") && command.ends_with(":send"),
+            "{admitted}"
+        );
+        assert_eq!(admitted["admissionPreviousState"], "working");
+        let messages = db_read(&state, |db| db.list_thread_messages_json(&worker)).unwrap();
+        let delivered = messages
+            .iter()
+            .find(|m| m["id"] == admitted["admissionMessageId"])
+            .unwrap();
+        assert!(delivered["text"]
+            .as_str()
+            .unwrap()
+            .contains("Coordinator brief:\n\nAlso add a FAQ"));
+        assert_eq!(delivered["dispatchOrigin"], "agent");
+        let replayed = body_of(&call_as(&state, "coord", "saint_send_message", follow_up).await);
+        assert_eq!(replayed["replayed"], true);
+        assert_eq!(
+            text_of(
+                &call_as(
+                    &state,
+                    "coord",
+                    "saint_send_message",
+                    json!({ "threadId": worker, "message": "x", "mode": "now" }),
+                )
+                .await
+            ),
+            "Argument \"mode\" must be \"queue\" or \"steer\"."
+        );
+        assert_eq!(
+            text_of(
+                &call_as(
+                    &state,
+                    "coord",
+                    "saint_send_message",
+                    json!({ "threadId": worker, "message": "x", "contextMessageIds": "m-1" }),
+                )
+                .await
+            ),
+            "contextMessageIds must be an array of message IDs."
+        );
 
         // The worker may not delegate further.
         running(&state, &worker, &format!("{worker}:turn"));
@@ -1668,7 +1832,7 @@ pub(super) mod tests {
             "session": { "status": "ready" },
             "latestTurn": { "state": "completed", "startedAt": "t1", "completedAt": "t2", "requestedAt": "t1" },
         });
-        let reported = json!({ "resultAt": "t3", "resultSummary": "Shipped" });
+        let reported = json!({ "resultAt": "t4", "resultSummary": "Shipped" });
         let completed = lifecycle(&record, Some(&done), Some(&reported), false, None).unwrap();
         assert_eq!(completed["state"], "completed");
         assert_eq!(completed["resultSummary"], "Shipped");

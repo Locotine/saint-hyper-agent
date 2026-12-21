@@ -1256,24 +1256,25 @@ mod tests {
             turn_id: None,
         };
         let served = agent_gateway::definitions(&state, Some(&caller));
-        // TypeScript order: 6 thread reads, 4 diagnostics, 2 creations, 5 thread writes,
+        // TypeScript order: 6 thread reads, 4 diagnostics, 2 creations, 6 thread writes,
         // 7 automations, flows and the rest, then the Hub tools.
-        assert_eq!(served.len(), 41);
-        assert_eq!(served[38]["name"], "saint_hub_list_work");
-        assert_eq!(served[40]["name"], "saint_hub_cancel_work");
-        assert_eq!(served[37]["name"], "saint_show_visual");
-        assert_eq!(served[29]["name"], "saint_ask");
-        assert_eq!(served[36]["name"], "saint_update_todo");
+        assert_eq!(served.len(), 42);
+        assert_eq!(served[39]["name"], "saint_hub_list_work");
+        assert_eq!(served[41]["name"], "saint_hub_cancel_work");
+        assert_eq!(served[38]["name"], "saint_show_visual");
+        assert_eq!(served[30]["name"], "saint_ask");
+        assert_eq!(served[37]["name"], "saint_update_todo");
         assert_eq!(served[0]["name"], "saint_context");
         assert_eq!(served[1]["name"], "saint_capabilities");
         assert_eq!(served[6]["name"], "saint_read_thread_activity");
         assert_eq!(served[9]["name"], "saint_diagnose_thread");
         assert_eq!(served[10]["name"], "saint_create_threads");
         assert_eq!(served[11]["name"], "saint_create_thread");
-        assert_eq!(served[12]["name"], "saint_interrupt_thread");
-        assert_eq!(served[16]["name"], "saint_set_thread_goal");
-        assert_eq!(served[17]["name"], "saint_create_automation");
-        assert_eq!(served[24]["name"], "saint_flow_templates");
+        assert_eq!(served[12]["name"], "saint_send_message");
+        assert_eq!(served[13]["name"], "saint_interrupt_thread");
+        assert_eq!(served[17]["name"], "saint_set_thread_goal");
+        assert_eq!(served[18]["name"], "saint_create_automation");
+        assert_eq!(served[25]["name"], "saint_flow_templates");
         let _ = std::fs::remove_dir_all(tmp);
     }
 
