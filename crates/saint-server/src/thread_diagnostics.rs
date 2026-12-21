@@ -14,8 +14,6 @@ const MAX_STRING_CHARS: usize = 4_000;
 const MAX_ARRAY_ITEMS: usize = 50;
 const MAX_OBJECT_KEYS: usize = 50;
 const MAX_DEPTH: usize = 12;
-/// `full` payloads and runtime details are bounded to 25 rows per page.
-pub const DETAILED_PAGE_LIMIT: usize = 25;
 
 const USAGE_COUNTER_KEYS: [&str; 13] = [
     "usedTokens",
@@ -258,42 +256,65 @@ fn event_message_id(event: &Value) -> Option<&str> {
     }
 }
 
-/// Shapes newest-first journal rows (with raw `payload`) into the TS event page, oldest first.
-pub fn shape_events(rows_newest_first: &[Value], payload_mode: &str) -> Vec<Value> {
-    let mut groups: Vec<(&Value, usize)> = Vec::new();
+/// One logical event: the newest row of a run of consecutive updates to one message.
+pub struct EventGroup<'a> {
+    pub event: &'a Value,
+    pub count: usize,
+    pub oldest_sequence: i64,
+}
+
+/// TypeScript `groupDiagnosticEvents`: coalesces consecutive updates of one message,
+/// never across an intervening event.
+pub fn group_events(rows_newest_first: &[Value]) -> Vec<EventGroup<'_>> {
+    let mut groups: Vec<EventGroup<'_>> = Vec::new();
     for row in rows_newest_first {
-        let id = event_message_id(row);
-        if let (Some(id), Some(last)) = (id, groups.last_mut()) {
-            if event_message_id(last.0) == Some(id) {
-                last.1 += 1;
+        let sequence = row["sequence"].as_i64().unwrap_or(0);
+        if let (Some(id), Some(last)) = (event_message_id(row), groups.last_mut()) {
+            if event_message_id(last.event) == Some(id) {
+                last.count += 1;
+                last.oldest_sequence = last.oldest_sequence.min(sequence);
                 continue;
             }
         }
-        groups.push((row, 1));
+        groups.push(EventGroup {
+            event: row,
+            count: 1,
+            oldest_sequence: sequence,
+        });
     }
+    groups
+}
+
+/// Shapes newest-first journal rows (with raw `payload`) into the TS event page, oldest first.
+pub fn shape_events(rows_newest_first: &[Value], payload_mode: &str) -> Vec<Value> {
+    let groups = group_events(rows_newest_first);
     let mut out: Vec<Value> = groups
         .into_iter()
-        .map(|(row, count)| {
-            let mut e = json!({
-                "sequence": row.get("sequence").cloned().unwrap_or(Value::Null),
-                "eventId": row.get("eventId").cloned().unwrap_or(Value::Null),
-                "type": row.get("type").cloned().unwrap_or(Value::Null),
-                "occurredAt": row.get("occurredAt").cloned().unwrap_or(Value::Null),
-                "commandId": row.get("commandId").cloned().unwrap_or(Value::Null),
-                "causationEventId": row.get("causationEventId").cloned().unwrap_or(Value::Null),
-                "correlationId": row.get("correlationId").cloned().unwrap_or(Value::Null),
-            });
-            if event_message_id(row).is_some() && count > 1 {
-                e["coalescedEventCount"] = json!(count);
-            }
-            let payload = row.get("payload").unwrap_or(&Value::Null);
-            match payload_mode {
-                "none" => {}
-                "full" => e["payload"] = sanitize_diagnostic_value(payload),
-                _ => e["payload"] = summarize_event_payload(payload),
-            }
-            e
-        })
+        .map(
+            |EventGroup {
+                 event: row, count, ..
+             }| {
+                let mut e = json!({
+                    "sequence": row.get("sequence").cloned().unwrap_or(Value::Null),
+                    "eventId": row.get("eventId").cloned().unwrap_or(Value::Null),
+                    "type": row.get("type").cloned().unwrap_or(Value::Null),
+                    "occurredAt": row.get("occurredAt").cloned().unwrap_or(Value::Null),
+                    "commandId": row.get("commandId").cloned().unwrap_or(Value::Null),
+                    "causationEventId": row.get("causationEventId").cloned().unwrap_or(Value::Null),
+                    "correlationId": row.get("correlationId").cloned().unwrap_or(Value::Null),
+                });
+                if event_message_id(row).is_some() && count > 1 {
+                    e["coalescedEventCount"] = json!(count);
+                }
+                let payload = row.get("payload").unwrap_or(&Value::Null);
+                match payload_mode {
+                    "none" => {}
+                    "full" => e["payload"] = sanitize_diagnostic_value(payload),
+                    _ => e["payload"] = summarize_event_payload(payload),
+                }
+                e
+            },
+        )
         .collect();
     out.reverse();
     out

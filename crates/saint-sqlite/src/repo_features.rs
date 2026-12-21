@@ -2161,221 +2161,227 @@ impl SqliteStore {
 }
 
 // ---------------------------------------------------------------------------
-// Thread Diagnostics (events + runtime)
+// Thread diagnostics: bounded newest-first pages of the three evidence sources
+// (TypeScript `OrchestrationEventStore.readThreadEvents`,
+// `ProviderRuntimeEventRepository.readThreadEvents` and `ThreadDiagnosticsQuery`).
 // ---------------------------------------------------------------------------
 
+/// `AND column IN (?, ?, ...)` for a non-empty filter, numbered from `first`.
+fn in_filter(column: &str, values: &[String], first: usize) -> String {
+    if values.is_empty() {
+        return String::new();
+    }
+    let marks: Vec<String> = (0..values.len())
+        .map(|i| format!("?{}", first + i))
+        .collect();
+    format!("AND {column} IN ({})", marks.join(", "))
+}
+
+/// One page request: rows at or below `through`, below `before` when given, newest first.
+pub struct DiagnosticPageQuery<'a> {
+    pub thread_id: &'a str,
+    pub through_inclusive: i64,
+    pub before_exclusive: Option<i64>,
+    pub limit: usize,
+    pub turn_id: Option<&'a str>,
+    pub types: &'a [String],
+}
+
 impl SqliteStore {
-    pub fn read_thread_orchestration_diagnostics(
-        &self,
-        thread_id: &str,
-        before_sequence: Option<i64>,
-        limit: usize,
-        event_types: Option<&[String]>,
-        payload_mode: &str,
-    ) -> Result<Value, SqliteStoreError> {
-        let applied_limit = limit.clamp(1, 200);
-        let high_water: i64 = self.conn.query_row(
-            "SELECT COALESCE(MAX(sequence), 0) FROM orchestration_events WHERE stream_id = ?1",
+    /// TypeScript `getThreadHighWaterSequence`.
+    pub fn thread_event_high_water(&self, thread_id: &str) -> Result<i64, SqliteStoreError> {
+        Ok(self.conn.query_row(
+            "SELECT COALESCE(MAX(sequence), 0) FROM orchestration_events
+             WHERE aggregate_kind = 'thread' AND stream_id = ?1",
             params![thread_id],
             |r| r.get(0),
-        )?;
-        let fetch_limit = i64::try_from(applied_limit + 1).unwrap_or(201);
-        let mut stmt = self.conn.prepare(
-            "SELECT sequence, event_id, aggregate_kind, stream_id, stream_version, event_type,
-                    occurred_at, command_id, causation_event_id, correlation_id, actor_kind,
-                    payload_json, metadata_json
-             FROM orchestration_events
-             WHERE stream_id = ?1 AND (?2 IS NULL OR sequence < ?2)
-             ORDER BY sequence DESC
-             LIMIT ?3",
-        )?;
-        let raw_rows = stmt
-            .query_map(params![thread_id, before_sequence, fetch_limit], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, i64>(4)?,
-                    r.get::<_, String>(5)?,
-                    r.get::<_, String>(6)?,
-                    r.get::<_, Option<String>>(7)?,
-                    r.get::<_, Option<String>>(8)?,
-                    r.get::<_, Option<String>>(9)?,
-                    r.get::<_, String>(10)?,
-                    r.get::<_, String>(11)?,
-                    r.get::<_, String>(12)?,
-                ))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-
-        let mut filtered: Vec<(i64, Value)> = Vec::new();
-        for (
-            seq,
-            event_id,
-            agg_kind,
-            stream_id,
-            stream_ver,
-            event_type,
-            occurred_at,
-            command_id,
-            causation_event_id,
-            correlation_id,
-            actor_kind,
-            payload_json,
-            metadata_json,
-        ) in raw_rows
-        {
-            if let Some(types) = event_types {
-                if !types.is_empty() && !types.iter().any(|t| t == &event_type) {
-                    continue;
-                }
-            }
-            let payload_val = match payload_mode {
-                "none" => Value::Null,
-                "full" => serde_json::from_str::<Value>(&payload_json).unwrap_or(Value::Null),
-                _ => serde_json::from_str::<Value>(&payload_json).unwrap_or(Value::Null),
-            };
-            let metadata_val =
-                serde_json::from_str::<Value>(&metadata_json).unwrap_or_else(|_| json!({}));
-            filtered.push((
-                seq,
-                json!({
-                    "sequence": seq,
-                    "eventId": event_id,
-                    "aggregateKind": agg_kind,
-                    "streamId": stream_id,
-                    "streamVersion": stream_ver,
-                    "type": event_type,
-                    "occurredAt": occurred_at,
-                    "commandId": command_id,
-                    "causationEventId": causation_event_id,
-                    "correlationId": correlation_id,
-                    "actorKind": actor_kind,
-                    "payload": payload_val,
-                    "metadata": metadata_val,
-                }),
-            ));
-        }
-        let page_has_older = filtered.len() > applied_limit;
-        filtered.truncate(applied_limit);
-        let next_cursor = if page_has_older {
-            filtered.last().map(|(seq, _)| seq.to_string())
-        } else {
-            None
-        };
-        let events: Vec<Value> = filtered.into_iter().map(|(_, v)| v).collect();
-        let mut result = json!({
-            "threadId": thread_id,
-            "events": events,
-            "coverage": {
-                "source": "orchestration_events",
-                "highWaterSequence": high_water.max(0),
-                "durableSourceComplete": true,
-                "pageHasOlder": page_has_older,
-            },
-            "requestedLimit": applied_limit,
-            "appliedLimit": applied_limit,
-        });
-        if let Some(cursor) = next_cursor {
-            result["nextCursor"] = Value::String(cursor);
-        }
-        Ok(result)
+        )?)
     }
 
-    pub fn read_thread_runtime_diagnostics(
+    /// TypeScript `readThreadEvents`: journal rows with their decoded payload, newest first.
+    pub fn read_thread_events_page(
         &self,
-        thread_id: &str,
-        before_sequence: Option<i64>,
-        limit: usize,
-        event_types: Option<&[String]>,
-        turn_id: Option<&str>,
-    ) -> Result<Value, SqliteStoreError> {
-        let applied_limit = limit.clamp(1, 200);
-        let (high_water, oldest_retained, retained_for_thread): (i64, Option<i64>, i64) =
-            self.conn.query_row(
-                "SELECT COALESCE(MAX(sequence), 0), MIN(sequence), COUNT(*)
-                 FROM provider_runtime_events WHERE thread_id = ?1",
-                params![thread_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )?;
-        let fetch_limit = i64::try_from(applied_limit + 1).unwrap_or(201);
-        let mut stmt = self.conn.prepare(
-            "SELECT sequence, event_id, thread_id, turn_id, lifecycle_generation, event_type, event_json, persisted_at
-             FROM provider_runtime_events
-             WHERE thread_id = ?1
-               AND (?2 IS NULL OR sequence < ?2)
-               AND (?3 IS NULL OR turn_id = ?3)
+        query: &DiagnosticPageQuery<'_>,
+    ) -> Result<Vec<Value>, SqliteStoreError> {
+        if query.limit == 0 {
+            return Ok(Vec::new());
+        }
+        let sql = format!(
+            "SELECT sequence, event_id, event_type, occurred_at, command_id, causation_event_id,
+                    correlation_id, payload_json
+             FROM orchestration_events
+             WHERE aggregate_kind = 'thread' AND stream_id = ?1
+               AND sequence <= ?2 AND sequence < ?3
+               {}
              ORDER BY sequence DESC
              LIMIT ?4",
-        )?;
-        let raw_rows = stmt
-            .query_map(
-                params![thread_id, before_sequence, turn_id, fetch_limit],
-                |r| {
-                    Ok((
-                        r.get::<_, i64>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, Option<String>>(3)?,
-                        r.get::<_, Option<String>>(4)?,
-                        r.get::<_, String>(5)?,
-                        r.get::<_, String>(6)?,
-                        r.get::<_, String>(7)?,
-                    ))
-                },
-            )?
+            in_filter("event_type", query.types, 5)
+        );
+        let mut values: Vec<rusqlite::types::Value> = vec![
+            query.thread_id.to_string().into(),
+            query.through_inclusive.max(0).into(),
+            query.before_exclusive.unwrap_or(i64::MAX).max(0).into(),
+            (query.limit as i64).into(),
+        ];
+        values.extend(query.types.iter().map(|t| t.clone().into()));
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(values), |r| {
+                Ok(json!({
+                    "sequence": r.get::<_, i64>(0)?,
+                    "eventId": r.get::<_, String>(1)?,
+                    "type": r.get::<_, String>(2)?,
+                    "occurredAt": r.get::<_, String>(3)?,
+                    "commandId": r.get::<_, Option<String>>(4)?,
+                    "causationEventId": r.get::<_, Option<String>>(5)?,
+                    "correlationId": r.get::<_, Option<String>>(6)?,
+                    "payload": serde_json::from_str::<Value>(&r.get::<_, String>(7)?)
+                        .unwrap_or(Value::Null),
+                }))
+            })?
             .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
 
-        let mut filtered: Vec<(i64, Value)> = Vec::new();
-        for (seq, event_id, tid, turn, gen, event_type, event_json, persisted_at) in raw_rows {
-            if let Some(types) = event_types {
-                if !types.is_empty() && !types.iter().any(|t| t == &event_type) {
-                    continue;
-                }
-            }
-            let event_val = serde_json::from_str::<Value>(&event_json).unwrap_or(Value::Null);
-            filtered.push((
-                seq,
-                json!({
-                    "sequence": seq,
-                    "eventId": event_id,
-                    "threadId": tid,
-                    "turnId": turn,
-                    "lifecycleGeneration": gen,
-                    "eventType": event_type,
-                    "event": event_val,
-                    "persistedAt": persisted_at,
-                }),
-            ));
-        }
-        let page_has_older = filtered.len() > applied_limit;
-        filtered.truncate(applied_limit);
-        let next_cursor = if page_has_older {
-            filtered.last().map(|(seq, _)| seq.to_string())
-        } else {
-            None
-        };
-        let events: Vec<Value> = filtered.into_iter().map(|(_, v)| v).collect();
-        let mut result = json!({
-            "threadId": thread_id,
-            "events": events,
-            "coverage": {
-                "source": "provider_runtime_events",
-                "highWaterSequence": high_water.max(0),
-                "oldestRetainedSequence": oldest_retained.map(|s| s.max(0)),
-                "retainedForThread": retained_for_thread.max(0),
-                "globalAcceptedEventCap": 50_000,
-                "sourceComplete": false,
-                "pageHasOlder": page_has_older,
-            },
-            "requestedLimit": applied_limit,
-            "appliedLimit": applied_limit,
-        });
-        if let Some(cursor) = next_cursor {
-            result["nextCursor"] = Value::String(cursor);
-        }
-        Ok(result)
+    /// TypeScript `ProviderRuntimeEventRepository.getThreadCoverage`:
+    /// `(retainedCount, oldestSequence, highWaterSequence)`.
+    pub fn runtime_event_coverage(
+        &self,
+        thread_id: &str,
+    ) -> Result<(i64, Option<i64>, i64), SqliteStoreError> {
+        Ok(self.conn.query_row(
+            "SELECT COUNT(*), MIN(sequence), COALESCE(MAX(sequence), 0)
+             FROM provider_runtime_events WHERE thread_id = ?1",
+            params![thread_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?)
+    }
+
+    /// TypeScript `ProviderRuntimeEventRepository.readThreadEvents`:
+    /// `(sequence, event)` newest first, at most 201 rows.
+    pub fn read_runtime_events_page(
+        &self,
+        query: &DiagnosticPageQuery<'_>,
+    ) -> Result<Vec<(i64, Value)>, SqliteStoreError> {
+        let sql = format!(
+            "SELECT sequence, event_json FROM provider_runtime_events
+             WHERE thread_id = ?1 AND sequence <= ?2 AND sequence < ?3
+               AND (?4 IS NULL OR turn_id = ?4)
+               {}
+             ORDER BY sequence DESC
+             LIMIT ?5",
+            in_filter("event_type", query.types, 6)
+        );
+        let mut values: Vec<rusqlite::types::Value> = vec![
+            query.thread_id.to_string().into(),
+            query.through_inclusive.into(),
+            query.before_exclusive.unwrap_or(i64::MAX).into(),
+            query.turn_id.map(ToString::to_string).into(),
+            (query.limit.clamp(1, 201) as i64).into(),
+        ];
+        values.extend(query.types.iter().map(|t| t.clone().into()));
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(values), |r| {
+                let event =
+                    serde_json::from_str::<Value>(&r.get::<_, String>(1)?).unwrap_or(Value::Null);
+                Ok((r.get::<_, i64>(0)?, event))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// TypeScript `ThreadDiagnosticsQuery.getActivityCoverage`: `(highWaterSequence, unsequencedCount)`.
+    pub fn activity_coverage(&self, thread_id: &str) -> Result<(i64, i64), SqliteStoreError> {
+        Ok(self.conn.query_row(
+            "SELECT COALESCE(MAX(sequence), 0),
+                    COALESCE(SUM(CASE WHEN sequence IS NULL THEN 1 ELSE 0 END), 0)
+             FROM projection_thread_activities WHERE thread_id = ?1",
+            params![thread_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?)
+    }
+
+    /// TypeScript `ThreadDiagnosticsQuery.listOperationalDiagnostics`: newest first.
+    pub fn list_operational_diagnostics(
+        &self,
+        thread_id: &str,
+        limit: usize,
+    ) -> Result<Vec<Value>, SqliteStoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT sequence, thread_id, source, diagnostic_kind, severity, code, detail_json,
+                    occurred_at
+             FROM operational_diagnostics
+             WHERE thread_id = ?1
+             ORDER BY sequence DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt
+            .query_map(params![thread_id, limit as i64], |r| {
+                Ok(json!({
+                    "sequence": r.get::<_, i64>(0)?,
+                    "threadId": r.get::<_, Option<String>>(1)?,
+                    "source": r.get::<_, String>(2)?,
+                    "kind": r.get::<_, String>(3)?,
+                    "severity": r.get::<_, String>(4)?,
+                    "code": r.get::<_, Option<String>>(5)?,
+                    "detail": serde_json::from_str::<Value>(&r.get::<_, String>(6)?)
+                        .unwrap_or_else(|_| {
+                            json!({ "unavailable": "Stored diagnostic JSON could not be decoded." })
+                        }),
+                    "occurredAt": r.get::<_, String>(7)?,
+                }))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// TypeScript `ThreadDiagnosticsQuery.listActivities`: sequenced activities, newest first.
+    pub fn read_activities_page(
+        &self,
+        query: &DiagnosticPageQuery<'_>,
+    ) -> Result<Vec<Value>, SqliteStoreError> {
+        let sql = format!(
+            "SELECT activity_id, turn_id, tone, kind, summary, payload_json, sequence, created_at
+             FROM projection_thread_activities
+             WHERE thread_id = ?1 AND sequence IS NOT NULL
+               AND sequence <= ?2 AND sequence < ?3
+               AND (?4 IS NULL OR turn_id = ?4)
+               {}
+             ORDER BY sequence DESC
+             LIMIT ?5",
+            in_filter("kind", query.types, 6)
+        );
+        let mut values: Vec<rusqlite::types::Value> = vec![
+            query.thread_id.to_string().into(),
+            query.through_inclusive.into(),
+            query.before_exclusive.unwrap_or(i64::MAX).into(),
+            query.turn_id.map(ToString::to_string).into(),
+            (query.limit as i64).into(),
+        ];
+        values.extend(query.types.iter().map(|t| t.clone().into()));
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(values), |r| {
+                Ok(json!({
+                    "activityId": r.get::<_, String>(0)?,
+                    "turnId": r.get::<_, Option<String>>(1)?,
+                    "tone": r.get::<_, String>(2)?,
+                    "kind": r.get::<_, String>(3)?,
+                    "summary": r.get::<_, String>(4)?,
+                    "payload": r
+                        .get::<_, Option<String>>(5)?
+                        .map_or(Value::Null, |text| {
+                            serde_json::from_str::<Value>(&text).unwrap_or_else(|_| {
+                                json!({ "unavailable": "Stored diagnostic JSON could not be decoded." })
+                            })
+                        }),
+                    "sequence": r.get::<_, i64>(6)?,
+                    "createdAt": r.get::<_, String>(7)?,
+                }))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
     }
 }
 

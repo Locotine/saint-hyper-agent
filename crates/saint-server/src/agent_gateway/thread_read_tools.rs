@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use serde_json::{json, Value};
 
+use super::automation_tools::db_read;
 use super::tool_input::{read_bool, read_number, read_string};
 use super::{GatewayCaller, GatewayTool, ToolFailure};
 use crate::AppState;
@@ -489,7 +490,7 @@ fn parse_js_int(text: &str) -> Option<i64> {
     digits.parse::<i64>().ok().map(|n| sign * n)
 }
 
-/// TypeScript `summarizeThreadDetail`.
+/// TypeScript `saint_read_thread`.
 fn read_thread(state: &Arc<AppState>, args: &Value) -> ToolResult {
     let thread_id = super::tool_input::required_string(args, "threadId")?;
     let thread = state
@@ -501,6 +502,12 @@ fn read_thread(state: &Arc<AppState>, args: &Value) -> ToolResult {
         .get_thread_json(&thread_id)
         .map_err(|e| ToolFailure::Text(e.to_string()))?
         .ok_or_else(|| ToolFailure::Text(format!("Thread \"{thread_id}\" was not found.")))?;
+    summarize_thread_detail(&thread, args)
+}
+
+/// TypeScript `summarizeThreadDetail`: the thread with one page of its messages, as the paging
+/// arguments in `args` select.
+pub(super) fn summarize_thread_detail(thread: &Value, args: &Value) -> ToolResult {
     let messages = thread["messages"].as_array().cloned().unwrap_or_default();
     let page = paginate_messages(&messages, args)?;
     let or_null = |value: &Value| {
@@ -522,7 +529,7 @@ fn read_thread(state: &Arc<AppState>, args: &Value) -> ToolResult {
         "goal": goal,
         "provider": thread["modelSelection"]["provider"],
         "model": thread["modelSelection"]["model"],
-        "status": derive_agent_thread_status(&thread),
+        "status": derive_agent_thread_status(thread),
         "sessionStatus": or_null(&thread["session"]["status"]),
         "latestTurnState": or_null(&thread["latestTurn"]["state"]),
         "parentThreadId": or_null(&thread["parentThreadId"]),
@@ -629,19 +636,6 @@ fn decode_wait_input(args: &Value) -> Result<WaitInput, String> {
     Ok((thread_ids, run_ids, timeout))
 }
 
-fn db_value<T>(
-    state: &AppState,
-    read: impl FnOnce(&saint_sqlite::SqliteStore) -> Result<T, saint_sqlite::SqliteStoreError>,
-) -> Result<T, ToolFailure> {
-    let db = state
-        .db
-        .as_ref()
-        .ok_or_else(|| ToolFailure::Text("DB unavailable".into()))?
-        .lock()
-        .map_err(|_| ToolFailure::Text("Database lock poisoned".into()))?;
-    read(&db).map_err(|e| ToolFailure::Text(e.to_string()))
-}
-
 fn thread_not_found(thread_id: &str) -> ToolFailure {
     ToolFailure::Gateway(super::GatewayError::new(
         "thread_not_found",
@@ -675,7 +669,7 @@ async fn wait_for_threads(
         + std::time::Duration::from_millis(timeout.unwrap_or(DEFAULT_WAIT_MS));
     let mut pins = Vec::new();
     for (index, thread_id) in thread_ids.iter().enumerate() {
-        let shell = db_value(state, |db| db.get_thread_shell_json(thread_id))?
+        let shell = db_read(state, |db| db.get_thread_shell_json(thread_id))?
             .ok_or_else(|| thread_not_found(thread_id))?;
         let latest = &shell["latestTurn"];
         let run_id = run_ids
@@ -697,12 +691,12 @@ async fn wait_for_threads(
     let read_states = || -> Result<Vec<(String, bool)>, ToolFailure> {
         let mut states = Vec::new();
         for pin in &pins {
-            if db_value(state, |db| db.get_thread_shell_json(&pin.thread_id))?.is_none() {
+            if db_read(state, |db| db.get_thread_shell_json(&pin.thread_id))?.is_none() {
                 return Err(thread_not_found(&pin.thread_id));
             }
             let current = match &pin.run_id {
                 None => "idle".to_string(),
-                Some(run) => db_value(state, |db| db.projection_turn_state(&pin.thread_id, run))?
+                Some(run) => db_read(state, |db| db.projection_turn_state(&pin.thread_id, run))?
                     .unwrap_or_else(|| pin.initial.clone()),
             };
             let terminal = matches!(
@@ -738,7 +732,7 @@ async fn wait_for_threads(
             "readThread": { "tool": "saint_read_thread", "arguments": { "threadId": pin.thread_id } },
         });
         if let (true, Some(run)) = (*terminal, pin.run_id.as_deref()) {
-            let detail = db_value(state, |db| db.get_thread_json(&pin.thread_id))?
+            let detail = db_read(state, |db| db.get_thread_json(&pin.thread_id))?
                 .ok_or_else(|| thread_not_found(&pin.thread_id))?;
             let assistant = detail["messages"].as_array().and_then(|messages| {
                 messages

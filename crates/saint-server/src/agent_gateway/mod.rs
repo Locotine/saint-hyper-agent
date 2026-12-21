@@ -9,6 +9,8 @@ use serde_json::{json, Value};
 use crate::AppState;
 
 pub(crate) mod automation_tools;
+pub(crate) use diagnostic_tools::read_owner_page as read_owner_thread_diagnostics;
+mod diagnostic_tools;
 mod flow_tools;
 mod target;
 mod thread_read_tools;
@@ -39,6 +41,7 @@ const PROVIDER_SESSION_CAPABILITIES: &[&str] = &[
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ToolGroup {
     Automation,
+    Diagnostics,
     Flow,
     ThreadRead,
 }
@@ -188,9 +191,11 @@ pub(crate) fn tool_result_failure(failure: &ToolFailure) -> Value {
 fn tools() -> &'static [GatewayTool] {
     static TOOLS: std::sync::OnceLock<Vec<GatewayTool>> = std::sync::OnceLock::new();
     TOOLS.get_or_init(|| {
-        let mut tools = automation_tools::tools();
+        // TypeScript `AgentGateway.ts` order: thread reads, diagnostics, then automations and flows.
+        let mut tools = thread_read_tools::tools();
+        tools.extend(diagnostic_tools::tools());
+        tools.extend(automation_tools::tools());
         tools.extend(flow_tools::tools());
-        tools.extend(thread_read_tools::tools());
         tools
     })
 }
@@ -292,6 +297,7 @@ pub(crate) async fn call(
     let args = if args.is_object() { args } else { json!({}) };
     let outcome = match tool.group {
         ToolGroup::Automation => automation_tools::call(state, caller, name, &args).await,
+        ToolGroup::Diagnostics => diagnostic_tools::call(state, caller, name, &args).await,
         ToolGroup::Flow => flow_tools::call(state, caller, name, &args).await,
         ToolGroup::ThreadRead => thread_read_tools::call(state, caller, name, &args).await,
     };

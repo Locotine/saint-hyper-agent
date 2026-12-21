@@ -220,7 +220,7 @@ fn decode_completion_policy(args: &Value, required: bool) -> Result<Option<Value
 
 // --- Shared lookups ---
 
-fn db_read<T>(
+pub(super) fn db_read<T>(
     state: &AppState,
     read: impl FnOnce(&saint_sqlite::SqliteStore) -> Result<T, saint_sqlite::SqliteStoreError>,
 ) -> Result<T, ToolFailure> {
@@ -1235,9 +1235,13 @@ mod tests {
             turn_id: None,
         };
         let served = agent_gateway::definitions(&state, Some(&caller));
-        assert_eq!(served.len(), 17);
-        assert_eq!(served[0]["name"], "saint_create_automation");
-        assert_eq!(served[7]["name"], "saint_flow_templates");
+        // TypeScript order: 5 thread reads, 4 diagnostics, 7 automations, then flows.
+        assert_eq!(served.len(), 21);
+        assert_eq!(served[0]["name"], "saint_context");
+        assert_eq!(served[5]["name"], "saint_read_thread_activity");
+        assert_eq!(served[8]["name"], "saint_diagnose_thread");
+        assert_eq!(served[9]["name"], "saint_create_automation");
+        assert_eq!(served[16]["name"], "saint_flow_templates");
         let _ = std::fs::remove_dir_all(tmp);
     }
 

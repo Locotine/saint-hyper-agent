@@ -1187,113 +1187,9 @@ pub async fn handle(
             RpcOutcome::Unary(Ok(Value::Array(list)))
         }
         "server.readThreadDiagnostics" => {
-            let res = (|| {
-                let source = payload
-                    .get("source")
-                    .and_then(Value::as_str)
-                    .unwrap_or("events");
-                let thread_id = payload
-                    .get("threadId")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| RpcError::with_code("threadId is required", "INVALID_INPUT"))?;
-                let before_seq = payload
-                    .get("cursor")
-                    .and_then(Value::as_str)
-                    .and_then(|s| s.trim().parse::<i64>().ok());
-                let limit = payload
-                    .get("limit")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(50)
-                    .clamp(1, 200) as usize;
-                let event_types: Option<Vec<String>> = payload
-                    .get("eventTypes")
-                    .and_then(Value::as_array)
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(Value::as_str)
-                            .map(ToString::to_string)
-                            .collect()
-                    });
-                let turn_id = payload.get("turnId").and_then(Value::as_str);
-                let payload_mode = payload.get("payloadMode").and_then(Value::as_str);
-                let include_details = payload.get("includeDetails").and_then(Value::as_bool);
-                // Options of the other source are refused, as in the TS owner reader.
-                if (source == "events" && (turn_id.is_some() || include_details.is_some()))
-                    || (source == "runtime" && payload_mode.is_some())
-                {
-                    return Err(RpcError::with_code(
-                        "Diagnostic options do not match the requested source.",
-                        "INVALID_INPUT",
-                    ));
-                }
-                let payload_mode = payload_mode.unwrap_or("summary");
-                if !matches!(payload_mode, "none" | "summary" | "full") {
-                    return Err(RpcError::with_code(
-                        "payloadMode must be \"none\", \"summary\", or \"full\".",
-                        "INVALID_INPUT",
-                    ));
-                }
-                let detailed = payload_mode == "full" || include_details == Some(true);
-                let applied_limit = if detailed {
-                    limit.min(crate::thread_diagnostics::DETAILED_PAGE_LIMIT)
-                } else {
-                    limit
-                };
-                let db = state
-                    .db
-                    .as_ref()
-                    .ok_or_else(|| RpcError::new("Database unavailable"))?;
-                let guard = db.lock().unwrap();
-                let mut page = match source {
-                    "runtime" => guard
-                        .read_thread_runtime_diagnostics(
-                            thread_id,
-                            before_seq,
-                            applied_limit,
-                            event_types.as_deref(),
-                            turn_id,
-                        )
-                        .map_err(|e| RpcError::new(e.to_string()))?,
-                    // Raw payloads are read once and shaped here: summary by default, the
-                    // diagnostic sanitizer for `full`.
-                    "events" => guard
-                        .read_thread_orchestration_diagnostics(
-                            thread_id,
-                            before_seq,
-                            applied_limit,
-                            event_types.as_deref(),
-                            "full",
-                        )
-                        .map_err(|e| RpcError::new(e.to_string()))?,
-                    other => {
-                        return Err(RpcError::with_code(
-                            format!("Invalid diagnostics source: {other}"),
-                            "INVALID_INPUT",
-                        ));
-                    }
-                };
-                drop(guard);
-                let rows = page["events"].as_array().cloned().unwrap_or_default();
-                page["events"] = Value::Array(if source == "runtime" {
-                    crate::thread_diagnostics::shape_runtime_events(
-                        &rows,
-                        include_details == Some(true),
-                    )
-                } else {
-                    crate::thread_diagnostics::shape_events(&rows, payload_mode)
-                });
-                if let Some(obj) = page.as_object_mut() {
-                    obj.remove("requestedLimit");
-                    obj.remove("appliedLimit");
-                    if applied_limit != limit {
-                        obj.insert("requestedLimit".into(), json!(limit));
-                        obj.insert("appliedLimit".into(), json!(applied_limit));
-                    }
-                }
-                Ok(page)
-            })();
+            // The provider gateway's readers, behind the owner's redaction boundary.
+            let res = crate::agent_gateway::read_owner_thread_diagnostics(&state, &payload)
+                .map_err(|message| RpcError::with_code(message, "INVALID_INPUT"));
             RpcOutcome::Unary(res)
         }
         "server.prewarmVoice" => RpcOutcome::Unary(match voice_codex_target(&state, &payload) {
@@ -5334,6 +5230,21 @@ pub(crate) mod tests {
         let state = Arc::new(AppState::with_db(None, None));
         {
             let db = state.db.as_ref().unwrap().lock().unwrap();
+            let now = "2026-12-19T00:00:00.000Z";
+            db.upsert_thread(
+                "thread-diag",
+                "p-1",
+                "Diag",
+                r#"{"provider":"codex","model":"gpt-5.4"}"#,
+                "approval-required",
+                "default",
+                None,
+                None,
+                "local",
+                now,
+                now,
+            )
+            .unwrap();
             for (i, text) in ["first secret text", "second secret text"]
                 .iter()
                 .enumerate()
@@ -5381,15 +5292,37 @@ pub(crate) mod tests {
             }
         };
 
-        let summary = call(json!({ "threadId": "thread-diag" })).await.unwrap();
+        let events_page = |extra: Value| {
+            let mut payload = json!({ "source": "events", "threadId": "thread-diag" });
+            payload
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            call(payload)
+        };
+        let summary = events_page(json!({})).await.unwrap();
         let events = summary["events"].as_array().unwrap();
         assert_eq!(events.len(), 2);
         assert_eq!(events[0]["eventId"], "ev-0", "oldest first");
         assert_eq!(events[0]["payload"]["turnId"], "turn-1");
         assert_eq!(events[0]["payload"]["message"]["textChars"], 17);
         assert!(!summary.to_string().contains("secret text"));
+        assert!(summary.get("requestedLimit").is_none());
 
-        let full = call(json!({ "threadId": "thread-diag", "payloadMode": "full", "limit": 100 }))
+        // An opaque cursor pins the first page's high-water mark and continues below it.
+        let first = events_page(json!({ "limit": 1 })).await.unwrap();
+        assert_eq!(first["events"][0]["eventId"], "ev-1");
+        assert_eq!(first["coverage"]["pageHasOlder"], true);
+        let cursor = first["nextCursor"].as_str().unwrap().to_string();
+        assert!(cursor.parse::<i64>().is_err(), "not a bare sequence");
+        let older = events_page(json!({ "limit": 1, "cursor": cursor }))
+            .await
+            .unwrap();
+        assert_eq!(older["events"][0]["eventId"], "ev-0");
+        assert_eq!(older["coverage"]["pageHasOlder"], false);
+        assert!(older.get("nextCursor").is_none());
+
+        let full = events_page(json!({ "payloadMode": "full", "limit": 100 }))
             .await
             .unwrap();
         assert_eq!(full["requestedLimit"], 100);
@@ -5397,15 +5330,28 @@ pub(crate) mod tests {
         assert!(full.to_string().contains("second secret text"));
         assert!(!full.to_string().contains("sk-abcdefghijklmnopqrstuvwxyz"));
 
-        let none = call(json!({ "threadId": "thread-diag", "payloadMode": "none" }))
+        let none = events_page(json!({ "payloadMode": "none" })).await.unwrap();
+        assert!(none["events"][0].get("payload").is_none());
+
+        let runtime = call(json!({ "source": "runtime", "threadId": "thread-diag" }))
             .await
             .unwrap();
-        assert!(none["events"][0].get("payload").is_none_or(Value::is_null));
+        assert_eq!(runtime["coverage"]["globalAcceptedEventCap"], 512);
+        assert_eq!(runtime["coverage"]["retainedForThread"], 0);
 
+        let mismatch = events_page(json!({ "turnId": "turn-1" }))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            mismatch.message,
+            "Diagnostic options do not match the requested source."
+        );
         for bad in [
-            json!({ "threadId": "thread-diag", "turnId": "turn-1" }),
-            json!({ "threadId": "thread-diag", "source": "runtime", "payloadMode": "full" }),
-            json!({ "threadId": "thread-diag", "payloadMode": "raw" }),
+            json!({ "source": "runtime", "threadId": "thread-diag", "payloadMode": "full" }),
+            json!({ "source": "events", "threadId": "thread-diag", "payloadMode": "raw" }),
+            json!({ "source": "events", "threadId": "thread-diag", "cursor": "123" }),
+            json!({ "source": "events", "threadId": "missing" }),
+            json!({ "threadId": "thread-diag" }),
         ] {
             let err = call(bad).await.unwrap_err();
             assert_eq!(err.code.as_deref(), Some("INVALID_INPUT"));
