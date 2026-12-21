@@ -19,8 +19,9 @@ pub(crate) use create_threads::recover_interrupted_operations as recover_interru
 pub(crate) use diagnostic_tools::read_owner_page as read_owner_thread_diagnostics;
 pub(crate) use hub_work::spawn_hub_work_queue;
 pub(crate) use thread_read_tools::is_ordinary_project;
-mod diagnostic_tools;
 mod check_log;
+mod diagnostic_tools;
+mod editor_tools;
 mod fast_file_tools;
 mod flow_tools;
 mod hub_work;
@@ -116,6 +117,7 @@ pub(crate) enum ToolGroup {
     Create,
     HubWork,
     Diagnostics,
+    Editor,
     FastFile,
     Flow,
     InlineVisual,
@@ -285,6 +287,7 @@ fn tools() -> &'static [GatewayTool] {
         tools.extend(sap_tools::tools());
         // TypeScript serves the browser and editor tools, the fast file tools, the kanban
         // tools, then the to-do tools.
+        tools.extend(editor_tools::tools());
         tools.extend(fast_file_tools::tools());
         tools.extend(kanban_tools::tools());
         tools.extend(todo_tools::tools());
@@ -416,6 +419,7 @@ async fn dispatch(
         ToolGroup::Create => create_threads::call(state, caller, name, args).await,
         ToolGroup::HubWork => hub_work::call(state, caller, name, args).await,
         ToolGroup::Diagnostics => diagnostic_tools::call(state, caller, name, args).await,
+        ToolGroup::Editor => editor_tools::call(state, caller, name, args).await,
         ToolGroup::FastFile => fast_file_tools::call(state, caller, name, args).await,
         ToolGroup::Flow => flow_tools::call(state, caller, name, args).await,
         ToolGroup::ThreadRead => thread_read_tools::call(state, caller, name, args).await,

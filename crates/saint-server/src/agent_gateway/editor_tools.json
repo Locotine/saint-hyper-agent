@@ -1,0 +1,419 @@
+[
+  {
+    "name": "saint_lsp_diagnostics",
+    "description": "Run Saint's warm TypeScript/JavaScript language service on a workspace-relative file and return compiler-exact diagnostics (errors, warnings, unused, deprecated) with 1-based line and character positions. Read-only.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "relativePath": {
+          "type": "string",
+          "description": "Workspace-relative path to a .ts/.tsx/.js/.jsx/.mts/.cts file."
+        }
+      },
+      "required": ["relativePath"],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "LSP diagnostics",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    },
+    "requiredCapability": "thread:read"
+  },
+  {
+    "name": "saint_lsp_definition",
+    "description": "Query Saint's TypeScript/JavaScript language service at a 1-based (line, character) position for go-to-definition, type definition, hover type/JSDoc, or call signature. When kind is omitted, returns both definition locations and hover info.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "relativePath": {
+          "type": "string",
+          "description": "Workspace-relative file path."
+        },
+        "line": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "1-based line number."
+        },
+        "character": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "1-based character column on the line."
+        },
+        "kind": {
+          "type": "string",
+          "enum": ["definition", "typeDefinition", "hover", "signature"],
+          "description": "Specific lookup kind; omit to return both definition and hover."
+        }
+      },
+      "required": ["relativePath", "line", "character"],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "LSP definition & hover",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    },
+    "requiredCapability": "thread:read"
+  },
+  {
+    "name": "saint_lsp_references",
+    "description": "Find all compiler-resolved references across the workspace to the symbol at a 1-based (line, character) position. More exact than text grep because it follows TypeScript bindings and imports.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "relativePath": {
+          "type": "string",
+          "description": "Workspace-relative file path."
+        },
+        "line": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "1-based line number."
+        },
+        "character": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "1-based character column on the line."
+        }
+      },
+      "required": ["relativePath", "line", "character"],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "LSP references",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    },
+    "requiredCapability": "thread:read"
+  },
+  {
+    "name": "saint_lsp_symbols",
+    "description": "List symbols in a file (documentSymbols when query is omitted) or search symbols across the TypeScript/JavaScript workspace (workspaceSymbols when query is provided). Pass relativePath to anchor the tsconfig project.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "relativePath": {
+          "type": "string",
+          "description": "Workspace-relative file path (required for documentSymbols; also anchors tsconfig for workspaceSymbols)."
+        },
+        "query": {
+          "type": "string",
+          "maxLength": 1024,
+          "description": "Optional workspace symbol search query. When provided, searches across the workspace project."
+        }
+      },
+      "required": ["relativePath"],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "LSP symbols",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    },
+    "requiredCapability": "thread:read"
+  },
+  {
+    "name": "saint_lsp_refactor",
+    "description": "Compiler-exact TypeScript/JavaScript refactoring: rename a symbol across files, list quick-fix code actions at a range, or organize imports. By default returns the edits without writing. With apply:true (full-access threads) Saint writes them to disk in one all-or-nothing step and reports remaining errors in the changed files, so you do not retype them; for codeActions also pass actionIndex.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "relativePath": {
+          "type": "string",
+          "description": "Workspace-relative file path."
+        },
+        "operation": {
+          "type": "string",
+          "enum": ["rename", "codeActions", "organizeImports"],
+          "description": "Refactoring computation to perform."
+        },
+        "line": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "1-based start line (required for rename and codeActions)."
+        },
+        "character": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "1-based start character column (required for rename and codeActions)."
+        },
+        "endLine": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Optional 1-based end line for codeActions range."
+        },
+        "endCharacter": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Optional 1-based end character for codeActions range."
+        },
+        "newName": {
+          "type": "string",
+          "maxLength": 256,
+          "description": "New identifier name (required when operation is rename)."
+        },
+        "apply": {
+          "type": "boolean",
+          "description": "Write the edits to disk instead of returning them. Requires a full-access thread."
+        },
+        "actionIndex": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "0-based index of the code action to apply (required with apply for codeActions)."
+        }
+      },
+      "required": ["relativePath", "operation"],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "LSP refactor",
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
+    },
+    "requiredCapability": "thread:read"
+  },
+  {
+    "name": "saint_debug_start",
+    "description": "Start a live JavaScript/TypeScript DAP debug session in this thread's workspace via js-debug (launch a workspace .js/.mjs/.cjs/.ts/.mts/.cts entry point, or attach to a loopback 127.0.0.1 Node inspector port). Owned exclusively by this thread; stop it with saint_debug_control action='disconnect'.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "request": {
+          "type": "string",
+          "enum": ["launch", "attach"],
+          "description": "Whether to launch a script or attach to a loopback Node inspector port."
+        },
+        "program": {
+          "type": "string",
+          "description": "Workspace-relative JS/TS entry file (required for launch; optional label for attach)."
+        },
+        "args": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 64,
+          "description": "CLI arguments passed to the launched script."
+        },
+        "port": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 65535,
+          "description": "Loopback 127.0.0.1 inspector port (required when request is attach)."
+        },
+        "stopOnEntry": {
+          "type": "boolean",
+          "description": "Pause on the first executable line after launch."
+        },
+        "breakpoints": {
+          "type": "array",
+          "maxItems": 1000,
+          "description": "Initial line breakpoints.",
+          "items": {
+            "type": "object",
+            "properties": {
+              "relativePath": {
+                "type": "string"
+              },
+              "line": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "condition": {
+                "type": "string"
+              },
+              "hitCondition": {
+                "type": "string"
+              },
+              "logMessage": {
+                "type": "string"
+              }
+            },
+            "required": ["relativePath", "line"],
+            "additionalProperties": false
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Start DAP debugger",
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false
+    },
+    "requiredCapability": "thread:write",
+    "requiresActiveTurn": true
+  },
+  {
+    "name": "saint_debug_control",
+    "description": "Control execution or breakpoints of a live DAP debug session owned by this thread: continue, pause, next (step over), stepIn, stepOut, setBreakpoints, or disconnect.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "sessionId": {
+          "type": "string",
+          "description": "Session ID returned by saint_debug_start."
+        },
+        "action": {
+          "type": "string",
+          "enum": ["continue", "pause", "next", "stepIn", "stepOut", "setBreakpoints", "disconnect"]
+        },
+        "connectionId": {
+          "type": "string",
+          "description": "Optional child target connection ID."
+        },
+        "threadId": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "DAP thread ID (required for continue/pause/next/stepIn/stepOut)."
+        },
+        "relativePath": {
+          "type": "string",
+          "description": "Workspace-relative source file (required for setBreakpoints)."
+        },
+        "breakpoints": {
+          "type": "array",
+          "maxItems": 1000,
+          "description": "Replacement breakpoints for relativePath (used with setBreakpoints).",
+          "items": {
+            "type": "object",
+            "properties": {
+              "relativePath": {
+                "type": "string"
+              },
+              "line": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "condition": {
+                "type": "string"
+              },
+              "hitCondition": {
+                "type": "string"
+              },
+              "logMessage": {
+                "type": "string"
+              }
+            },
+            "required": ["line"],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": ["sessionId", "action"],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Control DAP debugger",
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false
+    },
+    "requiredCapability": "thread:write",
+    "requiresActiveTurn": true
+  },
+  {
+    "name": "saint_debug_inspect",
+    "description": "Inspect live runtime state of a paused DAP debug session owned by this thread: list threads, read stackTrace, read scopes, expand variables, or evaluate an expression in a frame.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "sessionId": {
+          "type": "string",
+          "description": "Session ID returned by saint_debug_start."
+        },
+        "action": {
+          "type": "string",
+          "enum": ["threads", "stackTrace", "scopes", "variables", "evaluate"]
+        },
+        "connectionId": {
+          "type": "string"
+        },
+        "threadId": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "DAP thread ID (required for stackTrace)."
+        },
+        "frameId": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Stack frame ID (required for scopes; optional for evaluate)."
+        },
+        "variablesReference": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Variables handle from scopes/variables (required for variables)."
+        },
+        "expression": {
+          "type": "string",
+          "maxLength": 16384,
+          "description": "JS expression to evaluate (required for evaluate)."
+        },
+        "context": {
+          "type": "string",
+          "enum": ["watch", "repl", "hover"],
+          "description": "Evaluation context (default: repl)."
+        }
+      },
+      "required": ["sessionId", "action"],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Inspect DAP debugger",
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false
+    },
+    "requiredCapability": "thread:write",
+    "requiresActiveTurn": true
+  },
+  {
+    "name": "saint_debug_poll",
+    "description": "Poll buffered events (stopped, output, breakpoint, exited, terminated, error) and active connections from a DAP debug session owned by this thread. Pass waitMs (up to 5000) to wait for the next event or breakpoint hit.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "sessionId": {
+          "type": "string",
+          "description": "Session ID returned by saint_debug_start."
+        },
+        "after": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Return events with id > after (default: 0)."
+        },
+        "waitMs": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 5000,
+          "description": "Optional max milliseconds (0-5000) to wait for new events or termination before returning."
+        }
+      },
+      "required": ["sessionId"],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Poll DAP debugger events",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    },
+    "requiredCapability": "thread:read"
+  }
+]

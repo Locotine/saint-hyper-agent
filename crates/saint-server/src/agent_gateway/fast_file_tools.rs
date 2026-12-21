@@ -1543,11 +1543,12 @@ async fn batch(state: &Arc<AppState>, caller: &GatewayCaller, args: &Value) -> T
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::agent_gateway::flow_tools::tests::{body_of, running, text_of};
 
-    fn setup() -> (Arc<AppState>, std::path::PathBuf, std::path::PathBuf) {
+    pub(in crate::agent_gateway) fn setup(
+    ) -> (Arc<AppState>, std::path::PathBuf, std::path::PathBuf) {
         let (state, tmp) = crate::rpc::features::tests::test_state();
         let root = tmp.join("ws");
         std::fs::create_dir_all(root.join("src")).unwrap();
@@ -1588,7 +1589,7 @@ mod tests {
         (state, tmp, root)
     }
 
-    async fn call_with(
+    pub(in crate::agent_gateway) async fn call_with(
         state: &Arc<AppState>,
         thread: &str,
         write: bool,
