@@ -7,6 +7,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+pub mod agent_gateway;
 pub mod auth;
 pub mod client_access;
 pub mod config;

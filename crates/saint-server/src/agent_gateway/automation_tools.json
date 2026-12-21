@@ -1,0 +1,631 @@
+[
+  {
+    "name": "saint_create_automation",
+    "description": "Create a heartbeat, standalone, or dedicated Saint automation. Use a specific 3–8 word outcome label that preserves the target, omits cadence, and is not generic (for example, \"Watch PR 142 CI\", not \"Monitor\"). Write a self-contained future-run brief with the objective, exact scope, relevant identifiers/paths/URLs, required checks or actions, and explicit notify-versus-silent criteria. Assume no chat context and do not repeat the schedule. Existing calls remain compatible: omitting mode/schedule creates a heartbeat on your thread using everyMinutes (default 5). Prefer suggested:true unless the user explicitly requested creation. Standalone and dedicated automations may pass an exact target discovered from saint_capabilities; heartbeat automations continue their target thread's session and reject target.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "Use a specific 3–8 word outcome label that preserves the target, omits cadence, and is not generic (for example, \"Watch PR 142 CI\", not \"Monitor\")."
+        },
+        "prompt": {
+          "type": "string",
+          "description": "Write a self-contained future-run brief with the objective, exact scope, relevant identifiers/paths/URLs, required checks or actions, and explicit notify-versus-silent criteria. Assume no chat context and do not repeat the schedule."
+        },
+        "mode": {
+          "type": "string",
+          "enum": ["heartbeat", "standalone", "dedicated"],
+          "description": "Where runs execute. \"heartbeat\" appends turns to an existing thread and waits for it to be idle — use it to drive that thread forward. \"standalone\" opens a fresh thread per run. \"dedicated\" opens one thread the automation owns and reuses it for every run, so the runs build on each other without ever writing into someone else's thread."
+        },
+        "target": {
+          "type": "object",
+          "description": "Exact provider/model target for a standalone or dedicated automation, using the same schema and validation as saint_create_threads. Omitted means the caller's selection; rejected for heartbeat.",
+          "properties": {
+            "provider": {
+              "type": "string",
+              "enum": [
+                "codex",
+                "claudeAgent",
+                "cursor",
+                "antigravity",
+                "grok",
+                "droid",
+                "opencode",
+                "pi",
+                "devin",
+                "omp"
+              ]
+            },
+            "instanceId": {
+              "type": "string",
+              "description": "Exact provider instance ID from saint_capabilities providers[].instances[].instanceId. Omit to use the provider's default account."
+            },
+            "model": {
+              "type": "string",
+              "description": "Exact model slug from saint_capabilities providers[].models[].slug."
+            },
+            "options": {
+              "type": "object",
+              "description": "Provider-specific target options. Use targetConstruction[provider].optionsByModel[model] when present; otherwise use providerOptions. Preserve each option's exact key and valueType. allowedValues are authoritative unless allowsCustomValue is true."
+            }
+          },
+          "required": ["provider", "model"],
+          "additionalProperties": false
+        },
+        "schedule": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "type": {
+                  "const": "interval"
+                },
+                "everySeconds": {
+                  "type": "number",
+                  "minimum": 1
+                }
+              },
+              "required": ["type", "everySeconds"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "type": {
+                  "const": "once"
+                },
+                "runAt": {
+                  "type": "string",
+                  "format": "date-time"
+                }
+              },
+              "required": ["type", "runAt"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "type": {
+                  "const": "daily"
+                },
+                "timeOfDay": {
+                  "type": "string",
+                  "pattern": "^([01]\\d|2[0-3]):[0-5]\\d$"
+                },
+                "timezone": {
+                  "type": "string"
+                }
+              },
+              "required": ["type", "timeOfDay"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "type": {
+                  "const": "weekdays"
+                },
+                "timeOfDay": {
+                  "type": "string",
+                  "pattern": "^([01]\\d|2[0-3]):[0-5]\\d$"
+                },
+                "timezone": {
+                  "type": "string"
+                }
+              },
+              "required": ["type", "timeOfDay"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "type": {
+                  "const": "weekly"
+                },
+                "dayOfWeek": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 6
+                },
+                "timeOfDay": {
+                  "type": "string",
+                  "pattern": "^([01]\\d|2[0-3]):[0-5]\\d$"
+                },
+                "timezone": {
+                  "type": "string"
+                }
+              },
+              "required": ["type", "dayOfWeek", "timeOfDay"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "type": {
+                  "const": "cron"
+                },
+                "expression": {
+                  "type": "string"
+                },
+                "timezone": {
+                  "type": "string"
+                }
+              },
+              "required": ["type", "expression", "timezone"],
+              "additionalProperties": false
+            }
+          ]
+        },
+        "everyMinutes": {
+          "type": "number",
+          "description": "Legacy interval shorthand. Cannot be combined with schedule."
+        },
+        "targetThreadId": {
+          "type": "string",
+          "description": "Thread a heartbeat automation continues; defaults to the caller. Rejected for the other modes, which create their own thread."
+        },
+        "projectId": {
+          "type": "string",
+          "description": "Project for a standalone or dedicated automation; defaults to the caller's."
+        },
+        "worktreeMode": {
+          "type": "string",
+          "enum": ["auto", "local", "worktree"]
+        },
+        "notificationPolicy": {
+          "type": "string",
+          "enum": ["all", "failed-runs-only"]
+        },
+        "completionPolicy": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "type": {
+                  "const": "none"
+                }
+              },
+              "required": ["type"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "type": {
+                  "const": "ai-evaluated"
+                },
+                "stopWhen": {
+                  "type": "string"
+                },
+                "confidenceThreshold": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 1
+                }
+              },
+              "required": ["type", "stopWhen"],
+              "additionalProperties": false
+            }
+          ],
+          "description": "Declarative retirement rule, available in every mode. \"ai-evaluated\" checks stopWhen against each successful run and disables the automation when it matches, so the stop condition does not depend on the run remembering to cancel itself. Defaults to {\"type\":\"none\"}."
+        },
+        "heartbeatCooldownSeconds": {
+          "type": "number",
+          "minimum": 0,
+          "description": "Idle seconds required on the continued thread (excluding this automation's own runs) before a heartbeat or dedicated run may start. Defaults to min(60, schedule spacing)."
+        },
+        "maxIterations": {
+          "type": "number",
+          "minimum": 1
+        },
+        "stopAfterConsecutiveFailures": {
+          "type": ["number", "null"],
+          "minimum": 1,
+          "default": 3,
+          "description": "Consecutive failed runs before the automation stops. Null never stops."
+        },
+        "fastInterval": {
+          "type": "boolean",
+          "description": "Required to acknowledge a sub-minute schedule; set it only when the user explicitly accepts a sub-minute bounded loop. Such runs remain capped at 10 iterations."
+        },
+        "suggested": {
+          "type": "boolean",
+          "description": "Persist disabled as a pending proposal and surface Accept/Dismiss actions."
+        },
+        "enabled": {
+          "type": "boolean",
+          "description": "Create the automation enabled (the default) or disabled. enabled:false stages a normal disabled automation without proposal state; suggested:true is the separate pending-proposal flow and cannot be combined with enabled:true."
+        }
+      },
+      "required": ["name", "prompt"],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Create a Saint automation",
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false
+    },
+    "requiredCapability": "automation:write",
+    "requiresActiveTurn": true
+  },
+  {
+    "name": "saint_list_automations",
+    "description": "List Saint automations (id, name, mode, schedule, exact model selection, target thread, enabled, next run).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "projectId": {
+          "type": "string",
+          "description": "Only automations of this project."
+        }
+      },
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "List Saint automations",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    },
+    "requiredCapability": "thread:read",
+    "requiresActiveTurn": false
+  },
+  {
+    "name": "saint_view_automation",
+    "description": "View a complete automation definition, recent runs, next run, and persistent-memory excerpt. Call this immediately before saint_update_automation and resend every unchanged mutable field.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "automationId": {
+          "type": "string"
+        },
+        "runLimit": {
+          "type": "number",
+          "minimum": 1,
+          "maximum": 50
+        }
+      },
+      "required": ["automationId"],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "View a Saint automation",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    },
+    "requiredCapability": "thread:read",
+    "requiresActiveTurn": false
+  },
+  {
+    "name": "saint_update_automation",
+    "description": "Fully replace an automation's mutable configuration. Use a specific 3–8 word outcome label that preserves the target, omits cadence, and is not generic (for example, \"Watch PR 142 CI\", not \"Monitor\"). Write a self-contained future-run brief with the objective, exact scope, relevant identifiers/paths/URLs, required checks or actions, and explicit notify-versus-silent criteria. Assume no chat context and do not repeat the schedule. You MUST call saint_view_automation first, then resend name, prompt, schedule, enabled, maxIterations, stopAfterConsecutiveFailures, notificationPolicy, and completionPolicy, including every unchanged field. Partial updates are rejected. A standalone or dedicated automation may also pass an exact target from saint_capabilities; omitting target preserves the stored selection, and heartbeat targets cannot be switched. A dedicated automation cannot switch away from its established task's provider; create a new automation for another provider.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "automationId": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string",
+          "description": "Use a specific 3–8 word outcome label that preserves the target, omits cadence, and is not generic (for example, \"Watch PR 142 CI\", not \"Monitor\")."
+        },
+        "prompt": {
+          "type": "string",
+          "description": "Write a self-contained future-run brief with the objective, exact scope, relevant identifiers/paths/URLs, required checks or actions, and explicit notify-versus-silent criteria. Assume no chat context and do not repeat the schedule."
+        },
+        "target": {
+          "type": "object",
+          "description": "Exact replacement provider/model target for a standalone or dedicated automation, validated like saint_create_threads. Omitted preserves the stored model selection; rejected for heartbeat.",
+          "properties": {
+            "provider": {
+              "type": "string",
+              "enum": [
+                "codex",
+                "claudeAgent",
+                "cursor",
+                "antigravity",
+                "grok",
+                "droid",
+                "opencode",
+                "pi",
+                "devin",
+                "omp"
+              ]
+            },
+            "instanceId": {
+              "type": "string",
+              "description": "Exact provider instance ID from saint_capabilities providers[].instances[].instanceId. Omit to use the provider's default account."
+            },
+            "model": {
+              "type": "string",
+              "description": "Exact model slug from saint_capabilities providers[].models[].slug."
+            },
+            "options": {
+              "type": "object",
+              "description": "Provider-specific target options. Use targetConstruction[provider].optionsByModel[model] when present; otherwise use providerOptions. Preserve each option's exact key and valueType. allowedValues are authoritative unless allowsCustomValue is true."
+            }
+          },
+          "required": ["provider", "model"],
+          "additionalProperties": false
+        },
+        "schedule": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "type": {
+                  "const": "interval"
+                },
+                "everySeconds": {
+                  "type": "number",
+                  "minimum": 1
+                }
+              },
+              "required": ["type", "everySeconds"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "type": {
+                  "const": "once"
+                },
+                "runAt": {
+                  "type": "string",
+                  "format": "date-time"
+                }
+              },
+              "required": ["type", "runAt"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "type": {
+                  "const": "daily"
+                },
+                "timeOfDay": {
+                  "type": "string",
+                  "pattern": "^([01]\\d|2[0-3]):[0-5]\\d$"
+                },
+                "timezone": {
+                  "type": "string"
+                }
+              },
+              "required": ["type", "timeOfDay"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "type": {
+                  "const": "weekdays"
+                },
+                "timeOfDay": {
+                  "type": "string",
+                  "pattern": "^([01]\\d|2[0-3]):[0-5]\\d$"
+                },
+                "timezone": {
+                  "type": "string"
+                }
+              },
+              "required": ["type", "timeOfDay"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "type": {
+                  "const": "weekly"
+                },
+                "dayOfWeek": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 6
+                },
+                "timeOfDay": {
+                  "type": "string",
+                  "pattern": "^([01]\\d|2[0-3]):[0-5]\\d$"
+                },
+                "timezone": {
+                  "type": "string"
+                }
+              },
+              "required": ["type", "dayOfWeek", "timeOfDay"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "type": {
+                  "const": "cron"
+                },
+                "expression": {
+                  "type": "string"
+                },
+                "timezone": {
+                  "type": "string"
+                }
+              },
+              "required": ["type", "expression", "timezone"],
+              "additionalProperties": false
+            }
+          ]
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "maxIterations": {
+          "type": ["number", "null"],
+          "minimum": 1
+        },
+        "stopAfterConsecutiveFailures": {
+          "type": ["number", "null"],
+          "minimum": 1
+        },
+        "notificationPolicy": {
+          "type": "string",
+          "enum": ["all", "failed-runs-only"]
+        },
+        "completionPolicy": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "type": {
+                  "const": "none"
+                }
+              },
+              "required": ["type"],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "type": {
+                  "const": "ai-evaluated"
+                },
+                "stopWhen": {
+                  "type": "string"
+                },
+                "confidenceThreshold": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 1
+                }
+              },
+              "required": ["type", "stopWhen"],
+              "additionalProperties": false
+            }
+          ],
+          "description": "Declarative retirement rule, available in every mode. \"ai-evaluated\" checks stopWhen against each successful run and disables the automation when it matches, so the stop condition does not depend on the run remembering to cancel itself. Defaults to {\"type\":\"none\"}."
+        },
+        "fastInterval": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "automationId",
+        "name",
+        "prompt",
+        "schedule",
+        "enabled",
+        "maxIterations",
+        "stopAfterConsecutiveFailures",
+        "notificationPolicy",
+        "completionPolicy"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Replace a Saint automation",
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false
+    },
+    "requiredCapability": "automation:write",
+    "requiresActiveTurn": true
+  },
+  {
+    "name": "saint_cancel_automation",
+    "description": "Stop a Saint automation. mode \"disable\" (default) pauses it and keeps history; \"delete\" archives it. An automation-dispatched run may always stop its own automation, whatever its mode. Prefer a completionPolicy stop clause for conditions known when the automation is created.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "automationId": {
+          "type": "string",
+          "description": "Automation to stop."
+        },
+        "mode": {
+          "type": "string",
+          "enum": ["disable", "delete"],
+          "description": "Stop mode."
+        }
+      },
+      "required": ["automationId"],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Stop a Saint automation",
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false
+    },
+    "requiredCapability": "automation:write",
+    "requiresActiveTurn": true
+  },
+  {
+    "name": "saint_update_automation_memory",
+    "description": "Fully replace an automation's DB-backed persistent memory. Maximum UTF-8 size: 32 KiB. Omit automationId only when the current user message is the automation run envelope. A later manual follow-up such as \"continue\" is not part of that run and must not call this tool as completion bookkeeping.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "memory": {
+          "type": "string",
+          "maxLength": 32768,
+          "description": "Complete replacement memory content."
+        },
+        "automationId": {
+          "type": "string",
+          "description": "Defaults to the automation that dispatched the current turn; only needed elsewhere."
+        },
+        "content": {
+          "type": "string",
+          "maxLength": 32768,
+          "description": "Deprecated alias of \"memory\"."
+        }
+      },
+      "required": ["memory"],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Update automation memory",
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false
+    },
+    "requiredCapability": "automation:write",
+    "requiresActiveTurn": true
+  },
+  {
+    "name": "saint_report_automation_result",
+    "description": "Report the structured result only when the current user message is the automation run envelope. Automation status never carries into a later manual follow-up such as \"continue\"; never call this tool for that turn. Use decision \"silent\" only when a successful run needs no user attention. Failures always remain visible.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "decision": {
+          "type": "string",
+          "enum": ["notify", "silent"]
+        },
+        "title": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "summary": {
+          "type": "string",
+          "maxLength": 2000
+        }
+      },
+      "required": ["decision"],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Report automation result",
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false
+    },
+    "requiredCapability": "automation:write",
+    "requiresActiveTurn": true
+  }
+]

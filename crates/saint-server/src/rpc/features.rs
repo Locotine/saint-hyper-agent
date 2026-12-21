@@ -19,7 +19,7 @@ use crate::{
     rpc_ws::{RpcError, RpcOutcome, encode_chunk},
 };
 
-fn now_iso() -> String {
+pub(crate) fn now_iso() -> String {
     Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
@@ -1123,9 +1123,15 @@ pub async fn handle_with_scope(
                         "automationId": automation_id,
                     }));
                 }
-                Ok(json!({ "definition": def }))
+                Ok((json!({ "definition": def }), def, resolution.to_string()))
             })();
-            RpcOutcome::Unary(res)
+            RpcOutcome::Unary(match res {
+                Ok((result, def, resolution)) => {
+                    publish_proposal_activity(&state, &def, &resolution).await;
+                    Ok(result)
+                }
+                Err(err) => Err(err),
+            })
         }
 
         // --- Flows & Ledger & SAP ---
@@ -2645,8 +2651,123 @@ fn decide_flow_quota(
     }
 }
 
+/// TypeScript `automationCadenceLabel`.
+pub(crate) fn automation_cadence_label(schedule: &Value) -> String {
+    let text = |key: &str| schedule[key].as_str().unwrap_or_default().to_string();
+    match schedule["type"].as_str().unwrap_or_default() {
+        "manual" => "Manual".into(),
+        "project-event" => "On project events".into(),
+        "once" => format!("Once {}", text("runAt")),
+        "interval" => {
+            let seconds = schedule["everySeconds"].as_i64().unwrap_or_default();
+            if seconds % 60 == 0 {
+                format!("Every {}m", seconds / 60)
+            } else {
+                format!("Every {seconds}s")
+            }
+        }
+        "daily" => format!("Daily at {}", text("timeOfDay")),
+        "weekdays" => format!("Weekdays at {}", text("timeOfDay")),
+        "weekly" => format!(
+            "Weekly on day {} at {}",
+            schedule["dayOfWeek"].as_i64().unwrap_or_default(),
+            text("timeOfDay")
+        ),
+        "cron" => format!("Cron {}", text("expression")),
+        other => other.to_string(),
+    }
+}
+
+/// TypeScript `buildAutomationProposalActivity`: the transcript row for a suggested automation.
+pub(crate) fn automation_proposal_activity(definition: &Value, proposal_state: &str) -> Value {
+    let label = match proposal_state {
+        "pending" => "Suggested",
+        "accepted" => "Accepted",
+        _ => "Dismissed",
+    };
+    let automation_id = definition["id"].as_str().unwrap_or_default();
+    json!({
+        "id": format!("automation-proposal:{automation_id}"),
+        "tone": "info",
+        "kind": "automation.created",
+        "summary": format!("{label} automation: {}", definition["name"].as_str().unwrap_or_default()),
+        "payload": {
+            "source": "agent-gateway",
+            "automationId": automation_id,
+            "automationName": definition["name"],
+            "mode": definition["mode"],
+            "cadenceLabel": automation_cadence_label(&definition["schedule"]),
+            "proposalState": proposal_state,
+        },
+        "turnId": Value::Null,
+        "createdAt": definition["createdAt"],
+    })
+}
+
+/// TypeScript `publishProposalActivity`: rewrites the proposal row in the thread that suggested
+/// it. A failure is logged; the resolution already happened.
+async fn publish_proposal_activity(
+    state: &Arc<AppState>,
+    definition: &Value,
+    proposal_state: &str,
+) {
+    let Some(thread_id) = definition["sourceThreadId"].as_str() else {
+        return;
+    };
+    let automation_id = definition["id"].as_str().unwrap_or_default();
+    let command = json!({
+        "type": "thread.activity.append",
+        "commandId": format!("automation:{automation_id}:proposal:{}", Uuid::new_v4()),
+        "threadId": thread_id,
+        "activity": automation_proposal_activity(definition, proposal_state),
+        "createdAt": now_iso(),
+    });
+    if let Err(err) = super::orchestration::dispatch_command(state.clone(), command).await {
+        tracing::warn!(automation_id, proposal_state, error = %err.message, "automation proposal activity could not be updated");
+    }
+}
+
+/// Validates `schedule` and returns the seconds between its first two runs from now, or `None`
+/// when it does not repeat (TypeScript `computeAutomationScheduleSpacingSeconds`).
+pub(crate) fn automation_schedule_spacing_seconds(
+    state: &AppState,
+    schedule: &Value,
+) -> Result<Option<f64>, RpcError> {
+    let db = state
+        .db
+        .as_ref()
+        .ok_or_else(|| RpcError::new("DB unavailable"))?;
+    let db = db
+        .lock()
+        .map_err(|_| RpcError::new("Database lock poisoned"))?;
+    let now = now_iso();
+    let id = "schedule-spacing";
+    let first = super::schedule::next(&db, id, schedule, &now, &now)?;
+    if matches!(
+        schedule["type"].as_str(),
+        Some("manual" | "once" | "project-event")
+    ) {
+        return Ok(None);
+    }
+    let Some(first) = first else {
+        return Ok(None);
+    };
+    let Some(second) = super::schedule::next(&db, id, schedule, &first, &first)? else {
+        return Ok(None);
+    };
+    let millis = |iso: &str| {
+        chrono::DateTime::parse_from_rfc3339(iso)
+            .map(|t| t.timestamp_millis())
+            .ok()
+    };
+    Ok(match (millis(&first), millis(&second)) {
+        (Some(a), Some(b)) if b > a => Some((b - a) as f64 / 1000.0),
+        _ => None,
+    })
+}
+
 /// TypeScript `DEFAULT_MODEL_BY_PROVIDER`, used only when the provider's live catalog is unknown.
-fn flow_fallback_model(provider: &str) -> Option<&'static str> {
+pub(crate) fn flow_fallback_model(provider: &str) -> Option<&'static str> {
     Some(match provider {
         "codex" => "gpt-6-astra",
         "claudeAgent" => "claude-opus-5-5",
@@ -3954,7 +4075,7 @@ async fn start_flow(state: &Arc<AppState>, payload: &Value) -> Result<Value, Rpc
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -4369,7 +4490,7 @@ mod tests {
     }
 
     /// A git project with one committed file, registered as project `p-1`.
-    fn gate_project(state: &Arc<AppState>, tmp: &std::path::Path) -> std::path::PathBuf {
+    pub(crate) fn gate_project(state: &Arc<AppState>, tmp: &std::path::Path) -> std::path::PathBuf {
         let repo = tmp.join("repo");
         std::fs::create_dir_all(&repo).unwrap();
         git_in(&repo, &["init", "-q"]);
@@ -5183,7 +5304,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
-    fn test_state() -> (Arc<AppState>, std::path::PathBuf) {
+    pub(crate) fn test_state() -> (Arc<AppState>, std::path::PathBuf) {
         let tmp = std::env::temp_dir().join(format!("saint-feat-test-{}", Uuid::new_v4()));
         let mut cfg = crate::config::ServerConfig::from_env_and_args();
         cfg.base_dir = tmp.clone();

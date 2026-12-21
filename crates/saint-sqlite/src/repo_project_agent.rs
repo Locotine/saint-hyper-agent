@@ -2255,6 +2255,53 @@ impl SqliteStore {
     // Managed workers & Hub work items
     // -----------------------------------------------------------------------
 
+    /// The hub project whose coordinator runs in `thread_id`.
+    pub fn project_agent_coordinator_project(
+        &self,
+        thread_id: &str,
+    ) -> Result<Option<String>, SqliteStoreError> {
+        self.conn
+            .query_row(
+                "SELECT project_id FROM project_agent_configs WHERE coordinator_thread_id = ?1",
+                params![thread_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    /// The hub project that manages `thread_id` as a worker (TypeScript
+    /// `findManagedWorkerByThread`).
+    pub fn project_agent_managed_worker_project(
+        &self,
+        thread_id: &str,
+    ) -> Result<Option<String>, SqliteStoreError> {
+        self.conn
+            .query_row(
+                "SELECT project_id FROM project_agent_managed_workers WHERE thread_id = ?1 LIMIT 1",
+                params![thread_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    /// The hub project of the task assigned to `thread_id` (TypeScript
+    /// `findTaskByAssignedThread`).
+    pub fn project_agent_task_project_for_thread(
+        &self,
+        thread_id: &str,
+    ) -> Result<Option<String>, SqliteStoreError> {
+        self.conn
+            .query_row(
+                "SELECT project_id FROM project_agent_tasks WHERE assigned_thread_id = ?1 LIMIT 1",
+                params![thread_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
     pub fn list_project_agent_managed_workers(
         &self,
         project_id: &str,

@@ -56,6 +56,8 @@ pub(crate) struct Grant {
     pub cwd: String,
     pub writable: bool,
     pub connectors: Vec<(String, String)>,
+    /// The provider turn this token was minted for; agent gateway tools act as it.
+    pub caller: Option<crate::agent_gateway::GatewayCaller>,
 }
 impl Grant {
     fn allows(&self, name: &str) -> bool {
@@ -396,7 +398,7 @@ pub async fn post_mcp_fast_tools(
             "jsonrpc": "2.0",
             "id": id,
             "result": {
-                "tools": tool_definitions().as_array().unwrap().iter().filter(|v|grant.allows(v["name"].as_str().unwrap_or_default())).collect::<Vec<_>>()
+                "tools": tool_definitions().as_array().unwrap().iter().filter(|v|grant.allows(v["name"].as_str().unwrap_or_default())).cloned().chain(crate::agent_gateway::definitions(grant.caller.as_ref())).collect::<Vec<_>>()
             }
         }))
         .into_response(),
@@ -410,7 +412,17 @@ pub async fn post_mcp_fast_tools(
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
-
+            if let Some(result) = crate::agent_gateway::call(
+                &state,
+                grant.caller.as_ref(),
+                &tool_name,
+                arguments.clone(),
+            )
+            .await
+            {
+                return Json(json!({ "jsonrpc": "2.0", "id": id, "result": result }))
+                    .into_response();
+            }
 
             let outcome = tokio::task::spawn_blocking(move || {
                 let result = dispatch_fast_tool_sync(&tool_name, arguments, &grant);
@@ -477,6 +489,7 @@ mod tests {
             cwd: ".".into(),
             writable: false,
             connectors: Vec::new(),
+            caller: None,
         };
         let result = dispatch_fast_tool_sync(
             "saint_batch",
@@ -507,6 +520,7 @@ mod tests {
                 cwd: cwd.clone(),
                 writable: false,
                 connectors: Vec::new(),
+                caller: None,
             },
         )
         .expect("repo_map succeeds");
@@ -524,6 +538,7 @@ mod tests {
                 cwd: cwd.clone(),
                 writable: false,
                 connectors: Vec::new(),
+                caller: None,
             },
         )
         .expect("batch succeeds");

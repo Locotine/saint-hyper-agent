@@ -365,6 +365,47 @@ fn decode_automation_run_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
     }))
 }
 
+/// The result of a successful run (TypeScript `successfulRunResult`). A decision, title or
+/// summary the run reported with `saint_report_automation_result` wins; otherwise a run that
+/// continues a thread stays silent unless it said something, and a run with its own thread
+/// always notifies. Only a notifying run under the `all` policy is unread.
+fn succeeded_run_result(
+    mode: &str,
+    notification_policy: &str,
+    reported: Option<Value>,
+    assistant_text: Option<&str>,
+) -> Value {
+    let continues_thread = matches!(mode, "heartbeat" | "dedicated");
+    let mut result = reported.unwrap_or_else(|| json!({}));
+    let decision = result["decision"]
+        .as_str()
+        .map(ToString::to_string)
+        .unwrap_or_else(|| {
+            let said_something = assistant_text.is_some_and(|t| !t.trim().is_empty());
+            if !continues_thread || said_something {
+                "notify".into()
+            } else {
+                "silent".into()
+            }
+        });
+    if !result["outcome"].is_string() {
+        result["outcome"] = json!("unknown");
+    }
+    if result["summary"].is_null() {
+        // TypeScript `automationRunResultSummary`: trimmed, at most 2,000 characters.
+        result["summary"] = json!(assistant_text
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(|t| t.chars().take(2_000).collect::<String>()));
+    }
+    result["unread"] = json!(decision == "notify" && notification_policy != "failed-runs-only");
+    result["decision"] = json!(decision);
+    if result["archivedAt"].is_null() {
+        result["archivedAt"] = Value::Null;
+    }
+    result
+}
+
 const AUTOMATION_RUN_SELECT: &str = "SELECT
     run_id, automation_id, project_id, thread_id, turn_id, trigger_type, status, scheduled_for,
     claimed_by, claimed_at, lease_expires_at, started_at, finished_at, thread_create_command_id,
@@ -1014,7 +1055,23 @@ impl SqliteStore {
             .map(|s| s.chars().take(2000).collect::<String>());
         let result = match status {
             "succeeded" => {
-                json!({"outcome":"unknown","summary":summary,"unread":true,"archivedAt":null})
+                let (mode, policy, current): (String, String, Option<String>) = self
+                    .conn
+                    .query_row(
+                        "SELECT d.mode, COALESCE(d.notification_policy, 'all'), r.result_json
+                         FROM automation_runs r JOIN automation_definitions d
+                           ON d.automation_id = r.automation_id
+                         WHERE r.run_id = ?1",
+                        params![run_id],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .optional()?
+                    .unwrap_or_else(|| ("standalone".into(), "all".into(), None));
+                let reported = current
+                    .as_deref()
+                    .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                    .filter(Value::is_object);
+                succeeded_run_result(&mode, &policy, reported, summary.as_deref())
             }
             "interrupted" | "failed" => {
                 json!({"outcome":"needs-attention","severity":if status=="failed"{"error"}else{"warning"},"summary":summary.as_deref().unwrap_or("Automation run needs attention."),"unread":true,"archivedAt":null})
@@ -1035,6 +1092,72 @@ impl SqliteStore {
         }
         tx.commit()?;
         self.get_automation_run_json(run_id)
+    }
+
+    /// The unfinished run whose thread is `thread_id`, newest first (TypeScript
+    /// `getRunByThreadId`).
+    pub fn active_automation_run_for_thread(
+        &self,
+        thread_id: &str,
+    ) -> Result<Option<Value>, SqliteStoreError> {
+        let sql = format!(
+            "{AUTOMATION_RUN_SELECT} WHERE thread_id = ?1
+               AND status IN ('pending', 'claimed', 'running', 'waiting-for-approval')
+             ORDER BY created_at DESC, run_id DESC LIMIT 1"
+        );
+        self.conn
+            .query_row(&sql, params![thread_id], decode_automation_run_row)
+            .optional()
+            .map_err(Into::into)
+    }
+
+    /// The message a turn was started for, when the turn exists.
+    pub fn turn_pending_message_id(
+        &self,
+        thread_id: &str,
+        turn_id: &str,
+    ) -> Result<Option<Option<String>>, SqliteStoreError> {
+        self.conn
+            .query_row(
+                "SELECT pending_message_id FROM projection_turns WHERE thread_id = ?1 AND turn_id = ?2",
+                params![thread_id, turn_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    /// Replaces a run's result (TypeScript `markRunResult`).
+    pub fn set_automation_run_result(
+        &self,
+        run_id: &str,
+        result: &Value,
+    ) -> Result<Option<Value>, SqliteStoreError> {
+        self.conn.execute(
+            "UPDATE automation_runs SET result_json = ?1, updated_at = ?2 WHERE run_id = ?3",
+            params![result.to_string(), now_iso(), run_id],
+        )?;
+        self.get_automation_run_json(run_id)
+    }
+
+    /// An automation's most recent runs (TypeScript `listRunsForDefinition`).
+    pub fn list_automation_runs_for_definition(
+        &self,
+        automation_id: &str,
+        limit: usize,
+    ) -> Result<Vec<Value>, SqliteStoreError> {
+        let sql = format!(
+            "{AUTOMATION_RUN_SELECT} WHERE automation_id = ?1
+             ORDER BY scheduled_for DESC, run_id DESC LIMIT ?2"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map(
+                params![automation_id, i64::try_from(limit).unwrap_or(i64::MAX)],
+                decode_automation_run_row,
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
     }
 
     pub fn mark_automation_run_read(
@@ -2215,6 +2338,40 @@ mod tests {
         let store = SqliteStore::open_in_memory().expect("open mem");
         store.run_migrations().expect("migrate");
         store
+    }
+
+    #[test]
+    fn a_succeeded_run_keeps_its_report_and_only_loops_stay_quiet() {
+        let reported = super::succeeded_run_result(
+            "standalone",
+            "all",
+            Some(json!({ "decision": "silent", "title": "T", "summary": "kept" })),
+            Some("assistant"),
+        );
+        assert_eq!(reported["decision"], "silent");
+        assert_eq!(reported["unread"], false);
+        assert_eq!(reported["title"], "T");
+        assert_eq!(reported["summary"], "kept");
+        assert_eq!(reported["outcome"], "unknown");
+
+        let fresh = super::succeeded_run_result("standalone", "all", None, None);
+        assert_eq!(fresh["decision"], "notify");
+        assert_eq!(fresh["unread"], true);
+        assert_eq!(fresh["summary"], Value::Null);
+
+        let quiet_loop = super::succeeded_run_result("heartbeat", "all", None, Some("  "));
+        assert_eq!(quiet_loop["decision"], "silent");
+        assert_eq!(quiet_loop["summary"], Value::Null);
+
+        let loud_loop = super::succeeded_run_result(
+            "dedicated",
+            "failed-runs-only",
+            None,
+            Some(&format!("  {}  ", "x".repeat(2_100))),
+        );
+        assert_eq!(loud_loop["decision"], "notify");
+        assert_eq!(loud_loop["unread"], false);
+        assert_eq!(loud_loop["summary"].as_str().unwrap().len(), 2_000);
     }
 
     #[test]

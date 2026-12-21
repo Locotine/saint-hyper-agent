@@ -947,6 +947,7 @@ mod tests {
             crate::fast_tools_mcp::Grant {
                 cwd: root.to_string_lossy().into_owned(),
                 writable: true,
+                caller: None,
                 connectors: vec![(
                     "test_connector".into(),
                     format!(

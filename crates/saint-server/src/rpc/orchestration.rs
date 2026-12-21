@@ -4687,6 +4687,7 @@ fn prepare_fast_tools_mcp_config(
     state: &Arc<AppState>,
     writable: bool,
     cwd: Option<&str>,
+    caller: Option<crate::agent_gateway::GatewayCaller>,
 ) -> Option<FastToolsMcpTurnConfig> {
     let port = state.config.port;
     if port == 0 {
@@ -4729,6 +4730,7 @@ fn prepare_fast_tools_mcp_config(
             cwd: cwd.into(),
             writable,
             connectors: connectors.clone(),
+            caller,
         },
     );
     Some(FastToolsMcpTurnConfig {
@@ -5289,6 +5291,10 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
             &req.state,
             req.runtime_mode == "full-access" && req.interaction_mode != "plan",
             req.cwd.as_deref(),
+            Some(crate::agent_gateway::GatewayCaller {
+                thread_id: req.thread_id.clone(),
+                turn_id: Some(req.turn_id.clone()),
+            }),
         );
         // Claude gets the host policy as its system prompt. Every other provider gets it once,
         // at the start of its provider session (TypeScript `takeSaintHarnessPolicyForSession`);
@@ -6689,7 +6695,8 @@ mod search_tests {
         )
         .unwrap();
         let prepare = |writable| {
-            prepare_fast_tools_mcp_config("claudeAgent", &state, writable, root.to_str()).unwrap()
+            prepare_fast_tools_mcp_config("claudeAgent", &state, writable, root.to_str(), None)
+                .unwrap()
         };
         assert!(prepare(false).connectors.is_empty());
         let turn = prepare(true);
@@ -6731,7 +6738,8 @@ mod search_tests {
         let root = std::env::temp_dir();
         for provider in ["claudeAgent", "codex", "antigravity"] {
             let config =
-                prepare_fast_tools_mcp_config(provider, &state, false, root.to_str()).unwrap();
+                prepare_fast_tools_mcp_config(provider, &state, false, root.to_str(), None)
+                    .unwrap();
             let path = config.temp_config_path.clone();
             assert!(state
                 .fast_tools_grants

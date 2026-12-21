@@ -4574,7 +4574,7 @@ fn handle_read_plugin(state: &AppState, payload: &Value) -> Result<Value, RpcErr
 
 /// `deriveProviderInstances(...).enabled`: an instance is off when either its own entry or,
 /// for a built-in default instance, the legacy `providers.<kind>` entry says so.
-fn provider_instance_enabled(settings: &Value, provider: &str, instance: &str) -> bool {
+pub(crate) fn provider_instance_enabled(settings: &Value, provider: &str, instance: &str) -> bool {
     let inst = settings["providerInstances"].get(instance);
     let off = |v: Option<&Value>| {
         v.and_then(|v| v.get("enabled")).and_then(Value::as_bool) == Some(false)
