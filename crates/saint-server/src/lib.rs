@@ -43,6 +43,7 @@ pub(crate) mod worktree_ownership;
 pub mod ws_proxy;
 
 pub(crate) mod managed_worktrees;
+pub(crate) mod profile_stats;
 pub(crate) mod thread_lifecycle;
 pub(crate) mod thread_retention;
 

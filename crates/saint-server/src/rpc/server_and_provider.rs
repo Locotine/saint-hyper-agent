@@ -1424,7 +1424,7 @@ pub async fn handle(
                 .get("utcOffsetMinutes")
                 .and_then(Value::as_i64)
                 .unwrap_or(0);
-            RpcOutcome::Unary(Ok(build_profile_stats(&state, utc_offset_minutes).await))
+            RpcOutcome::Unary(build_profile_stats(&state, utc_offset_minutes).await)
         }
         "stats.getProfileTokenStats" => {
             let utc_offset_minutes = payload
@@ -2921,7 +2921,7 @@ fn heatmap_intensity(count: u64, sorted_active_counts: &[u64]) -> u64 {
 }
 
 /// TS `buildHeatmap`: the window ending today, intensity ranked within the window.
-fn build_heatmap(
+pub(crate) fn build_heatmap(
     count_by_day: &BTreeMap<chrono::NaiveDate, u64>,
     today: chrono::NaiveDate,
 ) -> Vec<Value> {
@@ -2947,7 +2947,7 @@ fn build_heatmap(
 }
 
 /// TS `formatHour` + `arcName` label for the peak hour.
-fn peak_hour_label(hour: usize) -> String {
+pub(crate) fn peak_hour_label(hour: usize) -> String {
     let h = hour % 24;
     let clock = match h {
         0 => "12 AM".to_string(),
@@ -2975,279 +2975,43 @@ fn profile_handle(name: &str) -> String {
     format!("@{}", if slug.is_empty() { "saint" } else { &slug })
 }
 
-async fn build_profile_stats(state: &Arc<AppState>, utc_offset_minutes: i64) -> Value {
+async fn build_profile_stats(
+    state: &Arc<AppState>,
+    utc_offset_minutes: i64,
+) -> Result<Value, RpcError> {
     let now = Utc::now();
-    let offset = chrono::Duration::minutes(utc_offset_minutes);
-    let local_now = now + offset;
-    let today_date = local_now.date_naive();
-    let today = today_date.format("%Y-%m-%d").to_string();
-
+    let today = (now + chrono::Duration::minutes(utc_offset_minutes)).date_naive();
     let home_basename = state
         .config
         .home_dir
         .file_name()
         .and_then(|s| s.to_str())
-        .unwrap_or("user")
+        .filter(|s| !s.is_empty())
+        .unwrap_or("saint")
         .to_string();
     let initials = derive_initials(&home_basename);
-
-    let raw = state
+    let db = state
         .db
         .as_ref()
-        .and_then(|db| db.lock().ok()?.query_stats_raw_data().ok())
-        .unwrap_or_default();
-
-    let project_map: HashMap<&str, &saint_sqlite::repo::StatsProjectRow> = raw
-        .projects
-        .iter()
-        .map(|p| (p.project_id.as_str(), p))
-        .collect();
-    let thread_map: HashMap<&str, &saint_sqlite::repo::StatsThreadRow> = raw
-        .threads
-        .iter()
-        .map(|t| (t.thread_id.as_str(), t))
-        .collect();
-
-    let mut day_counts: BTreeMap<chrono::NaiveDate, u64> = BTreeMap::new();
-    let mut hour_counts = [0u64; 24];
-    let mut prompts_today = 0u64;
-    let mut provider_counts: HashMap<String, u64> = HashMap::new();
-    let mut model_counts: HashMap<(String, String), u64> = HashMap::new();
-    let mut effort_counts: HashMap<String, u64> = HashMap::new();
-    let mut proj_prompts: HashMap<String, (u64, HashSet<String>, HashSet<String>, String)> =
-        HashMap::new();
-
-    for prompt in &raw.prompts {
-        if let Ok(dt) = DateTime::parse_from_rfc3339(&prompt.created_at) {
-            let local_dt = dt.with_timezone(&Utc) + offset;
-            let date = local_dt.date_naive();
-            *day_counts.entry(date).or_insert(0) += 1;
-            hour_counts[local_dt.hour() as usize] += 1;
-            if date == today_date {
-                prompts_today += 1;
-            }
-            if let Some(thread) = thread_map.get(prompt.thread_id.as_str()) {
-                let (prov, model, effort) =
-                    parse_provider_model_effort(thread.model_selection_json.as_deref());
-                *provider_counts.entry(prov.clone()).or_insert(0) += 1;
-                *model_counts.entry((prov, model)).or_insert(0) += 1;
-                if let Some(eff) = effort {
-                    *effort_counts.entry(eff).or_insert(0) += 1;
-                }
-                if let Some(proj) = project_map.get(thread.project_id.as_str()) {
-                    if proj.kind == "project" {
-                        let entry =
-                            proj_prompts
-                                .entry(proj.project_id.clone())
-                                .or_insert_with(|| {
-                                    (0, HashSet::new(), HashSet::new(), prompt.created_at.clone())
-                                });
-                        entry.0 += 1;
-                        entry.1.insert(thread.thread_id.clone());
-                        entry.2.insert(date.format("%Y-%m-%d").to_string());
-                        if prompt.created_at > entry.3 {
-                            entry.3 = prompt.created_at.clone();
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // Build streaks from day_counts.
-    let mut longest_streak = 0u64;
-    let mut run = 0u64;
-    let mut prev_day: Option<chrono::NaiveDate> = None;
-    for (&day, &cnt) in &day_counts {
-        if cnt == 0 {
-            continue;
-        }
-        if prev_day.is_some_and(|p| p.succ_opt() == Some(day)) {
-            run += 1;
-        } else {
-            run = 1;
-        }
-        longest_streak = longest_streak.max(run);
-        prev_day = Some(day);
-    }
-    let mut current_streak = 0u64;
-    let mut cursor = if day_counts.get(&today_date).copied().unwrap_or(0) > 0 {
-        Some(today_date)
-    } else {
-        today_date.pred_opt()
+        .ok_or_else(|| RpcError::new("Saint database is unavailable."))?;
+    let mut stats = {
+        let guard = db
+            .lock()
+            .map_err(|_| RpcError::new("Saint database is unavailable."))?;
+        crate::profile_stats::profile_stats(guard.connection(), utc_offset_minutes, today)
+            .map_err(RpcError::new)?
     };
-    while let Some(d) = cursor {
-        if day_counts.get(&d).copied().unwrap_or(0) > 0 {
-            current_streak += 1;
-            cursor = d.pred_opt();
-        } else {
-            break;
-        }
-    }
-
-    let heatmap = build_heatmap(&day_counts, today_date);
-
-    let total_prompts = raw.prompts.len() as u64;
-    // Peak hour: the single busiest local hour (TS `activeHours`).
-    let mut best_hour: Option<usize> = None;
-    let mut best_hour_count = 0u64;
-    for (h, &c) in hour_counts.iter().enumerate() {
-        if c > best_hour_count {
-            best_hour_count = c;
-            best_hour = Some(h);
-        }
-    }
-    let (active_start, active_end, active_turns, active_label) = match best_hour {
-        Some(h) => (
-            Value::from(h as i64),
-            Value::Null,
-            best_hour_count,
-            Value::String(peak_hour_label(h)),
-        ),
-        None => (Value::Null, Value::Null, 0, Value::Null),
-    };
-
-    // Provider/model shares.
-    let mut model_rows: Vec<(String, String, u64)> = model_counts
-        .into_iter()
-        .map(|((p, m), c)| (p, m, c))
-        .collect();
-    model_rows.sort_by_key(|a| std::cmp::Reverse(a.2));
-    let provider_models: Vec<Value> = model_rows
-        .into_iter()
-        .take(10)
-        .map(|(p, m, c)| {
-            let prov = if is_valid_provider_kind(&p) {
-                p.clone()
-            } else {
-                "unknown".to_string()
-            };
-            let pct = if total_prompts > 0 {
-                ((c as f64 / total_prompts as f64) * 1000.0).round() / 10.0
-            } else {
-                0.0
-            };
-            json!({
-                "provider": prov,
-                "instanceId": prov,
-                "model": m,
-                "turnCount": c,
-                "percent": pct,
-            })
-        })
-        .collect();
-
-    let (top_provider, top_provider_pct) = provider_counts
-        .into_iter()
-        .filter(|(p, _)| is_valid_provider_kind(p))
-        .max_by_key(|(_, c)| *c)
-        .map(|(p, c)| {
-            let pct = if total_prompts > 0 {
-                ((c as f64 / total_prompts as f64) * 1000.0).round() / 10.0
-            } else {
-                0.0
-            };
-            (Value::String(p), Value::from(pct))
-        })
-        .unwrap_or((Value::Null, Value::Null));
-
-    let total_effort: u64 = effort_counts.values().sum();
-    let (top_reasoning, top_reasoning_pct) = effort_counts
-        .into_iter()
-        .max_by_key(|(_, c)| *c)
-        .map(|(e, c)| {
-            let pct = if total_effort > 0 {
-                ((c as f64 / total_effort as f64) * 1000.0).round() / 10.0
-            } else {
-                0.0
-            };
-            (Value::String(e), Value::from(pct))
-        })
-        .unwrap_or((Value::Null, Value::Null));
-
-    let most_worked_project = proj_prompts
-        .into_iter()
-        .max_by_key(|(_, (cnt, _, _, _))| *cnt)
-        .and_then(|(pid, (cnt, tids, days, last_at))| {
-            let proj = project_map.get(pid.as_str())?;
-            Some(json!({
-                "projectId": proj.project_id,
-                "title": proj.title,
-                "workspaceRoot": proj.workspace_root,
-                "promptCount": cnt,
-                "threadCount": tids.len(),
-                "activeDays": days.len(),
-                "lastWorkedAt": last_at,
-            }))
-        })
-        .unwrap_or(Value::Null);
-
-    // Pull primary live quota snapshot (if any provider has an active window).
-    let mut quota = json!({
-        "status": "unavailable",
-        "provider": Value::Null,
-        "window": Value::Null,
-        "usedPercent": Value::Null,
-        "resetsAt": Value::Null,
-        "planName": Value::Null,
+    stats["generatedAt"] = json!(now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
+    stats["timezone"] = json!({
+        "utcOffsetMinutes": utc_offset_minutes,
+        "today": today.format("%Y-%m-%d").to_string(),
     });
-    let snapshots = crate::provider_usage::list_provider_usage(state.clone(), false, None).await;
-    for snap in &snapshots {
-        if snap["status"].as_str() == Some("ok") {
-            if let Some(lim) = snap["limits"].as_array().and_then(|a| a.first()) {
-                quota = json!({
-                    "status": "available",
-                    "provider": snap["provider"],
-                    "window": lim["window"],
-                    "usedPercent": lim["usedPercent"],
-                    "resetsAt": lim["resetsAt"],
-                    "planName": snap["planName"],
-                });
-                break;
-            }
-        }
-    }
-
-    json!({
-        "generatedAt": now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-        "timezone": {
-            "utcOffsetMinutes": utc_offset_minutes,
-            "today": today,
-        },
-        "identity": {
-            "homeDirBasename": home_basename,
-            "initials": if initials.is_empty() { "U".to_string() } else { initials },
-            "defaultHandle": profile_handle(&home_basename),
-        },
-        "activity": {
-            "currentStreakDays": current_streak,
-            "longestStreakDays": longest_streak,
-            "totalPromptsSent": total_prompts,
-            "totalThreads": raw.threads.len(),
-            "promptsToday": prompts_today,
-            "heatmapMetric": "prompts",
-            "heatmap": heatmap,
-        },
-        "activeHours": {
-            "startHour": active_start,
-            "endHour": active_end,
-            "turnCount": active_turns,
-            "label": active_label,
-        },
-        "insights": {
-            "topProvider": top_provider,
-            "topProviderPercent": top_provider_pct,
-            "topReasoning": top_reasoning,
-            "topReasoningPercent": top_reasoning_pct,
-            "skillsExplored": 0,
-            "totalSkillsUsed": 0,
-        },
-        "providerModels": provider_models,
-        "skills": [],
-        "mostUsedSkill": Value::Null,
-        "mostWorkedProject": most_worked_project,
-        "quota": quota,
-    })
+    stats["identity"] = json!({
+        "homeDirBasename": home_basename,
+        "initials": initials,
+        "defaultHandle": profile_handle(&home_basename),
+    });
+    Ok(stats)
 }
 
 fn token_rows(
@@ -3301,12 +3065,17 @@ fn build_profile_token_stats(
     let providers_with_turns: std::collections::BTreeSet<String> = state
         .db
         .as_ref()
-        .and_then(|db| db.lock().ok()?.query_stats_raw_data().ok())
-        .map(|raw| {
-            raw.threads
-                .iter()
-                .map(|t| parse_provider_model_effort(t.model_selection_json.as_deref()).0)
-                .filter(|p| is_valid_provider_kind(p))
+        .and_then(|db| crate::profile_stats::turn_insights(db.lock().ok()?.connection()).ok())
+        .map(|rows| {
+            rows.iter()
+                .map(|row| {
+                    crate::profile_stats::normalize_provider_kind(
+                        row.provider.as_deref(),
+                        row.model.as_deref(),
+                    )
+                })
+                .filter(|kind| *kind != "unknown")
+                .map(str::to_string)
                 .collect()
         })
         .unwrap_or_default();
