@@ -1,7 +1,10 @@
 //! Native RPC handlers for `terminal.*`, `todo.*`, `automation.*`, `flow.*`,
 //! `ledger.*`, `sap.*`, `cyberSecurity.*`, and `projectAgent.*`.
 
-use std::{path::Path, sync::Arc};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use chrono::Utc;
 use saint_sqlite::repo_features::{AutomationCreateParams, AutomationUpdateParams};
@@ -1641,6 +1644,9 @@ pub(super) fn settle_automation_turns(state: &AppState, thread: Option<&str>) {
     }
 }
 
+const AUTOMATION_CANCELLED_BEFORE_WORKTREE: &str =
+    "Automation run was cancelled before creating the automation worktree.";
+
 /// Starts one run of an automation now (`automation.runNow`): records the run, then creates
 /// the thread if needed and dispatches the prompt turn in the background.
 pub(crate) fn run_automation_now(
@@ -1803,6 +1809,7 @@ fn start_automation(
         .unwrap_or("default")
         .to_string();
     let auto_project_id = project_id.to_string();
+    let auto_definition = def.clone();
     let auto_thread_id = thread_id.clone();
     let create_cmd_owned = create_cmd_id.clone();
     let turn_cmd_owned = turn_cmd_id.clone();
@@ -1824,7 +1831,52 @@ fn start_automation(
                 return Ok(());
             }
             if needs_thread_create {
-                let create_cmd = json!({
+                let project = state_exec
+                    .db
+                    .as_ref()
+                    .and_then(|db| db.lock().ok()?.get_project_json(&auto_project_id).ok()?)
+                    .ok_or_else(|| RpcError::new("Project was not found."))?;
+                let root = PathBuf::from(project["workspaceRoot"].as_str().unwrap_or_default());
+                let still_running = || status().map(|run| run["status"] == "running");
+                let environment =
+                    automation_environment::resolve(&state_exec, &auto_definition, &root, || {
+                        match still_running() {
+                            Ok(true) => Ok(()),
+                            Ok(false) => Err(AUTOMATION_CANCELLED_BEFORE_WORKTREE.to_string()),
+                            Err(err) => Err(err.message),
+                        }
+                    })
+                    .await;
+                let environment = match environment {
+                    Ok(environment) => environment,
+                    Err(message) if message == AUTOMATION_CANCELLED_BEFORE_WORKTREE => {
+                        return Ok(());
+                    }
+                    Err(message) => return Err(RpcError::new(message)),
+                };
+                if !still_running()? {
+                    automation_environment::cleanup(
+                        &root,
+                        &environment,
+                        "cancelled-before-thread-create",
+                    )
+                    .await;
+                    return Ok(());
+                }
+                if let Some(path) = environment.worktree_path.as_deref() {
+                    if let Err(err) = automation_environment::run_setup_script(
+                        &project["scripts"],
+                        Path::new(path),
+                    )
+                    .await
+                    {
+                        automation_environment::cleanup(&root, &environment, "setup-failed").await;
+                        return Err(RpcError::new(format!(
+                            "Automation worktree setup failed: {err}"
+                        )));
+                    }
+                }
+                let mut create_cmd = json!({
                     "type": "thread.create",
                     "commandId": create_cmd_owned,
                     "threadId": auto_thread_id,
@@ -1836,7 +1888,15 @@ fn start_automation(
                     "interactionMode": auto_interaction_mode,
                     "createdAt": now_iso(),
                 });
-                crate::rpc::orchestration::dispatch_command(state_exec.clone(), create_cmd).await?;
+                environment.apply(&mut create_cmd);
+                if let Err(err) =
+                    crate::rpc::orchestration::dispatch_command(state_exec.clone(), create_cmd)
+                        .await
+                {
+                    automation_environment::cleanup(&root, &environment, "thread-create-failed")
+                        .await;
+                    return Err(err);
+                }
             }
             if status()?["status"] == "running" {
                 let turn_cmd = json!({
@@ -1966,6 +2026,7 @@ const FLOW_USAGE_POLLS: u32 = 4;
 const FLOW_ACTOR: &str = "saint";
 const FLOW_USER: &str = "user";
 
+mod automation_environment;
 mod flow_gate;
 
 /// One lock for every flow mutation, as in the TypeScript service.
@@ -5139,6 +5200,208 @@ mod tests {
         (Arc::new(state), tmp)
     }
 
+    async fn wait_for_automation_run(
+        state: &Arc<AppState>,
+        run_id: &str,
+        until: impl Fn(&Value) -> bool,
+    ) -> Value {
+        for _ in 0..200 {
+            let run = state
+                .db
+                .as_ref()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .get_automation_run_json(run_id)
+                .unwrap()
+                .unwrap();
+            if until(&run) {
+                return run;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        }
+        panic!("automation run {run_id} never reached the expected state");
+    }
+
+    async fn run_test_automation(state: &Arc<AppState>, extra: Value) -> Value {
+        let mut payload = json!({
+            "projectId": "p-1",
+            "name": "Isolated",
+            "prompt": "Run checks",
+            "schedule": { "type": "manual" },
+            "modelSelection": { "provider": "codex", "model": "gpt-5.4", "options": { "reasoningEffort": "medium" } },
+            "enabled": false,
+        });
+        for (key, value) in extra.as_object().unwrap() {
+            payload[key] = value.clone();
+        }
+        let created = call_unary(state, "automation.create", payload)
+            .await
+            .expect("create");
+        let run = call_unary(
+            state,
+            "automation.runNow",
+            json!({ "automationId": created["id"] }),
+        )
+        .await
+        .expect("runNow");
+        run["run"].clone()
+    }
+
+    #[tokio::test]
+    async fn automation_environment_matches_typescript_for_each_worktree_mode() {
+        let (state, tmp) = test_state();
+        let plain = tmp.join("plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        let def = |mode: &str, ack: bool| {
+            json!({
+                "worktreeMode": mode,
+                "acknowledgedRisks": if ack { json!(["local-checkout"]) } else { json!([]) },
+            })
+        };
+        let go = || Ok(());
+        // Outside a Git repository: `worktree` refuses, `auto` falls back only with consent.
+        assert_eq!(
+            automation_environment::resolve(&state, &def("worktree", true), &plain, go)
+                .await
+                .unwrap_err(),
+            "Automation requires a Git worktree, but the project is not a Git repository."
+        );
+        assert_eq!(
+            automation_environment::resolve(&state, &def("auto", false), &plain, go)
+                .await
+                .unwrap_err(),
+            "Automation local checkout fallback requires an explicit acknowledgement (project is not a Git repository)."
+        );
+        let local = automation_environment::resolve(&state, &def("auto", true), &plain, go)
+            .await
+            .unwrap();
+        assert_eq!(local.env_mode, "local");
+        assert!(local.worktree_path.is_none());
+
+        // A run cancelled before the worktree exists creates nothing.
+        let repo = gate_project(&state, &tmp);
+        let stop = || Err("cancelled".to_string());
+        assert_eq!(
+            automation_environment::resolve(&state, &def("worktree", false), &repo, stop)
+                .await
+                .unwrap_err(),
+            "cancelled"
+        );
+        assert!(!state.config.home_dir.join("worktrees").exists());
+
+        // Cleanup removes the worktree and its temporary branch.
+        let made = automation_environment::resolve(&state, &def("auto", false), &repo, go)
+            .await
+            .unwrap();
+        assert_eq!(made.env_mode, "worktree");
+        let path = PathBuf::from(made.worktree_path.clone().unwrap());
+        assert!(path.is_dir());
+        automation_environment::cleanup(&repo, &made, "test").await;
+        assert!(!path.exists());
+        let branches =
+            saint_git::run_git_with_env(&repo, &["branch", "--list", "saint/*"], None).unwrap();
+        assert!(branches.trim().is_empty(), "{branches}");
+        let _ = std::fs::remove_dir_all(tmp);
+    }
+
+    #[tokio::test]
+    async fn automation_runs_get_their_own_worktree_and_need_consent_for_the_checkout() {
+        let (state, tmp) = test_state();
+        let repo = gate_project(&state, &tmp);
+        std::fs::write(repo.join("README.md"), "hello\nuncommitted\n").unwrap();
+
+        let run = run_test_automation(&state, json!({ "worktreeMode": "worktree" })).await;
+        let thread_id = run["threadId"].as_str().unwrap().to_string();
+        let mut created = None;
+        for _ in 0..200 {
+            created = state
+                .db
+                .as_ref()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .list_orchestration_events_by_stream("thread", &thread_id)
+                .unwrap()
+                .into_iter()
+                .find(|row| row.event_type == "thread.created");
+            if created.is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        }
+        let payload: Value =
+            serde_json::from_str(&created.expect("thread.created").payload_json).unwrap();
+        assert_eq!(payload["envMode"], "worktree");
+        assert_eq!(payload["creationSource"], "automation_run");
+        assert!(payload["title"]
+            .as_str()
+            .unwrap()
+            .starts_with("Isolated - "));
+        let branch = payload["branch"].as_str().unwrap();
+        assert!(branch.starts_with("saint/"), "{branch}");
+        let worktree = PathBuf::from(payload["worktreePath"].as_str().unwrap());
+        assert_eq!(payload["associatedWorktreePath"], payload["worktreePath"]);
+        assert_eq!(payload["associatedWorktreeBranch"], payload["branch"]);
+        assert_eq!(payload["associatedWorktreeRef"].as_str().unwrap().len(), 40);
+        // The checkout's uncommitted edit is carried into the worktree, not changed in place.
+        assert_eq!(
+            std::fs::read_to_string(worktree.join("README.md")).unwrap(),
+            "hello\nuncommitted\n"
+        );
+
+        // `local` without the acknowledgement is refused before any thread exists.
+        let refused = run_test_automation(&state, json!({ "worktreeMode": "local" })).await;
+        let refused = wait_for_automation_run(&state, refused["id"].as_str().unwrap(), |run| {
+            run["status"] == "failed"
+        })
+        .await;
+        assert_eq!(
+            refused["error"],
+            "Automation local checkout fallback requires an explicit acknowledgement."
+        );
+
+        // A failing setup script removes the worktree it was given.
+        let worktrees_before = std::fs::read_dir(state.config.home_dir.join("worktrees"))
+            .map(|dir| dir.count())
+            .unwrap_or(0);
+        state
+            .db
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .upsert_project(
+                "p-1",
+                "project",
+                "Proj",
+                repo.to_str().unwrap(),
+                None,
+                r#"[{"id":"setup","name":"Setup","command":"exit 4","icon":"configure","runOnWorktreeCreate":true}]"#,
+                false,
+                None,
+                &now_iso(),
+                &now_iso(),
+            )
+            .unwrap();
+        if !cfg!(windows) {
+            let failed = run_test_automation(&state, json!({ "worktreeMode": "worktree" })).await;
+            let failed = wait_for_automation_run(&state, failed["id"].as_str().unwrap(), |run| {
+                run["status"] == "failed"
+            })
+            .await;
+            assert_eq!(
+                failed["error"],
+                "Automation worktree setup failed: Command exited with code 4."
+            );
+            let worktrees_after = std::fs::read_dir(state.config.home_dir.join("worktrees"))
+                .map(|dir| dir.count())
+                .unwrap_or(0);
+            assert_eq!(worktrees_after, worktrees_before);
+        }
+        let _ = std::fs::remove_dir_all(tmp);
+    }
+
     #[tokio::test]
     async fn lagged_project_agent_subscription_resnapshots_and_filters_other_hubs() {
         let (state, tmp) = test_state();
@@ -5253,6 +5516,9 @@ mod tests {
                 "prompt": "Run checks",
                 "schedule": { "type": "manual" },
                 "modelSelection": { "provider": "codex", "model": "gpt-5.4", "options": { "reasoningEffort": "medium" } },
+                // The fixture project is not a Git repository, so the run needs the
+                // local-checkout acknowledgement like in TypeScript.
+                "acknowledgedRisks": ["local-checkout"],
                 "proposalState": "pending",
                 "enabled": false,
             }),

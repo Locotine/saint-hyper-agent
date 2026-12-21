@@ -19,10 +19,18 @@ Cập nhật ngày 21/12/2026. Mục tiêu là Rust hỗ trợ toàn bộ hành 
 
 ### P0. Sai hành vi hoặc an toàn
 
-- [ ] **W1. Automation chạy trong worktree riêng.** Rust đang chạy automation `standalone` thẳng trong thư mục project, không tạo worktree và không kiểm tra `acknowledgedRisks: ["local-checkout"]`. TypeScript tạo worktree tạm (`createDetachedWorktree` với `copyChangesFrom`), chạy setup script của project, dọn worktree khi huỷ hoặc lỗi trước khi tạo thread, và chỉ chạy tại checkout khi người dùng đã xác nhận rủi ro.
-  - TypeScript: `automation/Layers/AutomationService.ts` (`resolveThreadEnvironment`, `cleanupUnattachedWorktree`, `runWorktreeSetupScript`).
-  - Rust: `crates/saint-server/src/rpc/features.rs` (`start_automation`), dùng lại luồng tạo worktree của Flow và `projects_and_git.rs`.
-  - Xong khi: ba chế độ `worktreeMode` (`worktree`, `auto`, `local`) cho cùng `envMode`, `branch`, `worktreePath`, `associatedWorktree*` như TypeScript; thiếu xác nhận thì từ chối với cùng thông báo; huỷ giữa chừng không để lại worktree; có test Rust cho từng nhánh. Đợt này đã khớp tiêu đề `"<tên> - <thời điểm>"` và `creationSource: "automation_run"` cho thread theo lượt.
+- [x] **W1. Automation chạy trong worktree riêng.** Xong ngày 21/12/2026. Mỗi lượt có thread riêng (`standalone`, `heartbeat` tạo mới) được cấp worktree tạm `saint/<8 ký tự>` từ HEAD của project, mang theo thay đổi chưa commit. Setup script `runOnWorktreeCreate` chạy trong worktree, giới hạn 10 phút. Chỉ chạy thẳng tại checkout khi có `acknowledgedRisks: ["local-checkout"]`. Worktree chưa gắn thread bị gỡ cùng branch tạm khi huỷ, setup lỗi hoặc tạo thread lỗi.
+  - Rust: `rpc/features/automation_environment.rs` (`resolve`, `cleanup`, `run_setup_script`). Phần tạo worktree tách thành `projects_and_git::create_detached_worktree_sync`, dùng chung với `git.createDetachedWorktree`. Lệnh shell dùng lại `flow_gate::gate_command`.
+  - Bằng chứng: test `automation_environment_matches_typescript_for_each_worktree_mode` (`worktree`/`auto` ngoài repo, `auto` có và không có xác nhận, huỷ trước worktree, dọn branch), `automation_runs_get_their_own_worktree_and_need_consent_for_the_checkout` (`thread.created` có `envMode: "worktree"`, `associatedWorktree*`, thay đổi chưa commit được mang sang, `local` thiếu xác nhận bị từ chối, setup lỗi không để lại worktree), cùng ba test đơn vị trong module.
+  - Khác TypeScript: lỗi Git trả nguyên văn thông báo của git sau tiền tố `Failed to create automation worktree:`, còn TypeScript đi qua `detailedErrorMessage`.
+
+- [ ] **W22. Git shim lồng nhau khi máy chưa cài `glab`.** Admin báo shim GitLab vẫn gọi lồng nhau trên máy không có `glab`. Bản sửa trước (lọc thư mục shim kế thừa khỏi PATH, chặn `exec` cùng PID, giới hạn 8 tầng, thoát 127 khi thiếu binary) mới kiểm tra trên Linux với `glab` có sẵn, nên trường hợp này chưa được phủ.
+  - Tái hiện trên máy chưa cài `glab`, có và không có `git` thật, cả local lẫn Remote SSH. Ghi lại PATH, biến `SAINT_GITLAB_SHIM_*` và chuỗi tiến trình khi xảy ra lồng nhau.
+  - Kiểm tra cách wrapper chọn binary thật khi tên được shim (`glab`, `gitlab-login`) không tồn tại ngoài thư mục shim: `find_executable`, `shim_path`, bộ lọc `saint-gitlab-git-shim-*`, alias và symlink trỏ ngược vào shim.
+  - So với TypeScript `git-shim.mjs` khi thiếu `glab`: shim có được tạo cho `glab` không, và lệnh trả lỗi gì.
+  - Rust: `crates/saint-server/src/gitlab_auth.rs`.
+  - Dấu vết đã thấy: test `gitlab_auth::tests::shim_skips_inherited_runners_and_aliases` có lần lỗi khi chạy cả bộ test song song (dòng 1777, sau khi đổi PATH sang alias và thư mục shim kế thừa), còn chạy riêng thì đạt 2/2. Cần xem test này có phụ thuộc biến môi trường hoặc thư mục tạm dùng chung không, vì đó có thể là cùng gốc với lỗi lồng nhau.
+  - Xong khi: trên máy thiếu `glab`, gọi `glab` trả lỗi "không tìm thấy" ngay (mã 127, không lồng nhau), `git` vẫn chạy qua shim bình thường, có test Rust cho trường hợp thiếu binary với PATH chứa thư mục shim kế thừa, và đã kiểm tra qua Remote SSH thật.
 
 ### P1. Tính năng còn thiếu
 

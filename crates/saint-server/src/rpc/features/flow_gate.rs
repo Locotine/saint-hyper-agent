@@ -327,7 +327,7 @@ async fn read_limited<R: tokio::io::AsyncRead + Unpin>(mut pipe: R) -> Vec<u8> {
     }
 }
 
-fn gate_command(cmd_text: &str) -> tokio::process::Command {
+pub(super) fn gate_command(cmd_text: &str) -> tokio::process::Command {
     #[cfg(windows)]
     {
         let shell = std::env::var("ComSpec").unwrap_or_else(|_| "cmd.exe".to_string());
@@ -349,7 +349,7 @@ fn gate_command(cmd_text: &str) -> tokio::process::Command {
 }
 
 /// Stops the gate's whole process tree.
-fn kill_gate_tree(
+pub(super) fn kill_gate_tree(
     child: &mut tokio::process::Child,
     tree: &saint_providers::process_tree::ChildTree,
 ) {

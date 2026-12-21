@@ -3352,51 +3352,16 @@ async fn run_create_detached_worktree_stream(
     let nb_c = new_branch.clone();
     let env_c = gitlab_env.clone();
     let copy_src_c = copy_changes_from.clone();
-    let create_res = tokio::task::spawn_blocking(move || -> Result<String, String> {
-        let root = Path::new(&cwd_c);
-        // TS GitCore.createDetachedWorktree: the ref is resolved to a commit first, and
-        // copied checkout edits only apply when that commit is the source's HEAD.
-        let resolve_commit = |dir: &Path, rev: &str| {
-            saint_git::run_git_with_env(
-                dir,
-                &["rev-parse", "--verify", "--end-of-options", &format!("{rev}^{{commit}}")],
-                None,
-            )
-            .map(|out| out.trim().to_string())
-            .map_err(|e| e.to_string())
-        };
-        let local_commit = resolve_commit(root, &ref_c)?;
-        if let Some(src) = copy_src_c.as_deref() {
-            if resolve_commit(Path::new(src), "HEAD")? != local_commit {
-                return Err("Cannot copy checkout changes because the selected ref is not that checkout's HEAD.".to_string());
-            }
-        }
-        let mut effective_ref = ref_c.clone();
-        if start_from_upstream {
-            let _ = saint_git::run_git_with_env(root, &["fetch", "origin", &ref_c], Some(&env_c));
-            let candidate = format!("origin/{ref_c}");
-            if saint_git::run_git_with_env(root, &["rev-parse", "--verify", &candidate], None)
-                .is_ok()
-            {
-                effective_ref = candidate;
-            }
-        }
-        if let Some(parent) = Path::new(&wt_c).parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        saint_git::git_create_detached_worktree(
-            root,
+    let create_res = tokio::task::spawn_blocking(move || {
+        create_detached_worktree_sync(
+            Path::new(&cwd_c),
             &wt_c,
-            &effective_ref,
+            &ref_c,
             nb_c.as_deref(),
-            Some(&env_c),
+            copy_src_c.as_deref(),
+            start_from_upstream,
+            &env_c,
         )
-        .map_err(|e| e.to_string())?;
-        if effective_ref == ref_c {
-            Ok(local_commit)
-        } else {
-            resolve_commit(root, &effective_ref)
-        }
     })
     .await;
 
@@ -4805,7 +4770,60 @@ fn sanitize_branch_slug(raw: &str) -> String {
     out.trim_matches('-').to_string()
 }
 
-fn default_worktree_path(worktrees_dir: &Path, repo_cwd: &Path, label: &str) -> String {
+/// Creates a worktree at `wt_path` from `target_ref` and returns the commit it starts at
+/// (TypeScript `GitCore.createDetachedWorktree`). The ref is resolved to a commit first, and
+/// copied checkout edits only apply when that commit is the source's HEAD; the edits
+/// themselves are copied by the caller with [`copy_working_tree_changes`].
+pub(crate) fn create_detached_worktree_sync(
+    root: &Path,
+    wt_path: &str,
+    target_ref: &str,
+    new_branch: Option<&str>,
+    copy_changes_from: Option<&str>,
+    start_from_upstream: bool,
+    env: &std::collections::HashMap<String, String>,
+) -> Result<String, String> {
+    let resolve_commit = |dir: &Path, rev: &str| {
+        saint_git::run_git_with_env(
+            dir,
+            &[
+                "rev-parse",
+                "--verify",
+                "--end-of-options",
+                &format!("{rev}^{{commit}}"),
+            ],
+            None,
+        )
+        .map(|out| out.trim().to_string())
+        .map_err(|e| e.to_string())
+    };
+    let local_commit = resolve_commit(root, target_ref)?;
+    if let Some(src) = copy_changes_from {
+        if resolve_commit(Path::new(src), "HEAD")? != local_commit {
+            return Err("Cannot copy checkout changes because the selected ref is not that checkout's HEAD.".to_string());
+        }
+    }
+    let mut effective_ref = target_ref.to_string();
+    if start_from_upstream {
+        let _ = saint_git::run_git_with_env(root, &["fetch", "origin", target_ref], Some(env));
+        let candidate = format!("origin/{target_ref}");
+        if saint_git::run_git_with_env(root, &["rev-parse", "--verify", &candidate], None).is_ok() {
+            effective_ref = candidate;
+        }
+    }
+    if let Some(parent) = Path::new(wt_path).parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    saint_git::git_create_detached_worktree(root, wt_path, &effective_ref, new_branch, Some(env))
+        .map_err(|e| e.to_string())?;
+    if effective_ref == target_ref {
+        Ok(local_commit)
+    } else {
+        resolve_commit(root, &effective_ref)
+    }
+}
+
+pub(crate) fn default_worktree_path(worktrees_dir: &Path, repo_cwd: &Path, label: &str) -> String {
     let repo_name = repo_cwd
         .file_name()
         .map(|n| sanitize_branch_slug(&n.to_string_lossy()))
@@ -4821,7 +4839,7 @@ fn default_worktree_path(worktrees_dir: &Path, repo_cwd: &Path, label: &str) -> 
     worktrees_dir.join(dir_name).to_string_lossy().to_string()
 }
 
-fn copy_working_tree_changes(src_dir: &Path, dst_dir: &Path) -> bool {
+pub(crate) fn copy_working_tree_changes(src_dir: &Path, dst_dir: &Path) -> bool {
     let Ok(st) = saint_git::git_status(src_dir) else {
         return false;
     };
