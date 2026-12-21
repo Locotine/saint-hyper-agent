@@ -1706,6 +1706,21 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// The flow and step whose thread is `thread_id` (TypeScript `findNodeByThread`).
+    pub fn flow_node_for_thread(
+        &self,
+        thread_id: &str,
+    ) -> Result<Option<(String, String)>, SqliteStoreError> {
+        self.conn
+            .query_row(
+                "SELECT flow_id, node_id FROM flow_nodes WHERE thread_id = ?1 LIMIT 1",
+                params![thread_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
     pub fn upsert_flow_edge_approval(
         &self,
         flow_id: &str,

@@ -3804,6 +3804,17 @@ async fn continue_flow_node(
     node_id: &str,
     reason: &str,
 ) -> Result<(), RpcError> {
+    continue_flow_node_by(state, flow_id, node_id, FLOW_USER, reason).await
+}
+
+/// `continue_flow_node`, recorded as done by `by`.
+async fn continue_flow_node_by(
+    state: &Arc<AppState>,
+    flow_id: &str,
+    node_id: &str,
+    by: &str,
+    reason: &str,
+) -> Result<(), RpcError> {
     let fs = load_flow(state, flow_id)?;
     let node = fs.require_node(node_id)?.clone();
     let source = node["threadId"]
@@ -3829,7 +3840,7 @@ async fn continue_flow_node(
     record_ledger(
         state,
         "node.continued",
-        FLOW_USER,
+        by,
         Some(flow_id),
         Some(node_id),
         json!({ "reason": reason, "from": source }),
@@ -4003,7 +4014,187 @@ async fn apply_flow_action(state: &Arc<AppState>, payload: &Value) -> Result<Val
 
 /// Creates the run and its nodes, records `flow.started`, and ticks once before returning
 /// the view (TypeScript `FlowService.start`).
+/// TypeScript `FLOW_MAX_NESTING_DEPTH`.
+pub(crate) const FLOW_MAX_NESTING_DEPTH: u64 = 2;
+
+/// The bundled templates as an agent picks them: id, title and description.
+pub(crate) fn flow_templates_for_agent() -> Value {
+    let templates: Vec<Value> = flow_templates()
+        .iter()
+        .map(|t| json!({ "id": t["id"], "title": t["title"], "description": t["description"] }))
+        .collect();
+    json!({ "templates": templates })
+}
+
+/// The flow a thread is a step of, with that step (TypeScript `nodeForThread`).
+pub(crate) fn flow_node_for_thread(
+    state: &AppState,
+    thread_id: &str,
+) -> Result<Option<(Value, Value)>, RpcError> {
+    let found = flow_db(state)?
+        .flow_node_for_thread(thread_id)
+        .map_err(|e| RpcError::new(format!("Could not find the flow node. {e}")))?;
+    let Some((flow_id, node_id)) = found else {
+        return Ok(None);
+    };
+    let fs = load_flow(state, &flow_id)?;
+    let node = fs.require_node(&node_id)?.clone();
+    Ok(Some((fs.run, node)))
+}
+
+/// A flow and its steps, as `flow.get` returns them.
+pub(crate) fn flow_view(state: &AppState, flow_id: &str) -> Result<Option<Value>, RpcError> {
+    flow_db(state)?
+        .get_flow_run_view(flow_id)
+        .map_err(|e| RpcError::new(e.to_string()))
+}
+
+/// TypeScript `submitHandoff`: stores a running step's handoff for the steps after it and
+/// returns the step.
+pub(crate) async fn submit_flow_handoff(
+    state: &Arc<AppState>,
+    thread_id: &str,
+    handoff: &Value,
+) -> Result<Value, RpcError> {
+    let _guard = FLOW_MUTATIONS.lock().await;
+    let (run, node) = flow_node_for_thread(state, thread_id)?
+        .ok_or_else(|| RpcError::new("This thread is not a flow node."))?;
+    let status = node["status"].as_str().unwrap_or_default();
+    if status != "running" {
+        return Err(RpcError::new(format!(
+            "The node is {status}; a handoff is only accepted while it runs."
+        )));
+    }
+    let node_id = node["nodeId"].as_str().unwrap_or_default().to_string();
+    let taint = if node["taint"] == "untrusted" {
+        "untrusted"
+    } else {
+        "internal"
+    };
+    let content = serde_json::to_string_pretty(handoff).unwrap_or_default();
+    let handle = flow_db(state)?
+        .put_ledger_handle(
+            "h",
+            &content,
+            "application/json",
+            &format!("node:{node_id}"),
+            taint,
+            thread_id,
+        )
+        .map_err(|e| RpcError::new(format!("Could not store the handoff. {e}")))?;
+    let saved = save_flow_node(state, &node, json!({ "handoff": handoff }))?;
+    record_ledger(
+        state,
+        "handoff.submitted",
+        thread_id,
+        run["id"].as_str(),
+        Some(&node_id),
+        json!({ "handle": handle }),
+    );
+    Ok(saved)
+}
+
+/// TypeScript `continueNode` for a step's own agent.
+pub(crate) async fn continue_flow_step(
+    state: &Arc<AppState>,
+    flow_id: &str,
+    node_id: &str,
+    by: &str,
+    reason: &str,
+) -> Result<(), RpcError> {
+    let _guard = FLOW_MUTATIONS.lock().await;
+    continue_flow_node_by(state, flow_id, node_id, by, reason).await
+}
+
+/// TypeScript `ForkContinue.forkContinue`: moves a thread into a clean thread that starts from
+/// a snapshot of it, and returns the new thread's id.
+pub(crate) async fn fork_continue_thread(
+    state: &Arc<AppState>,
+    thread_id: &str,
+    reason: &str,
+) -> Result<String, RpcError> {
+    let thread = flow_db(state)?
+        .get_thread_json(thread_id)
+        .map_err(|e| RpcError::new(e.to_string()))?
+        .ok_or_else(|| RpcError::new(format!("Thread \"{thread_id}\" was not found.")))?;
+    let scope = json!({ "projectId": thread["projectId"] });
+    let text = flow_gate::snapshot_thread(state, &scope, thread_id, reason).await?;
+    let messages = thread["messages"].as_array().map_or(0, Vec::len);
+    let now = now_iso();
+    let digest = {
+        use sha2::{Digest, Sha256};
+        let hash = Sha256::digest(format!("{thread_id}:{messages}:{now}").as_bytes());
+        hash.iter().map(|b| format!("{b:02x}")).collect::<String>()
+    };
+    let next_id = format!("fc-{}", &digest[..32]);
+    let key = format!("fork-continue:{next_id}");
+    super::orchestration::dispatch_command(
+        state.clone(),
+        json!({
+            "type": "thread.create",
+            "commandId": format!("{key}:thread-create"),
+            "threadId": next_id,
+            "projectId": thread["projectId"],
+            "title": thread["title"],
+            "creationSource": "fork_continue",
+            "sourceThreadId": thread_id,
+            "modelSelection": thread["modelSelection"],
+            "runtimeMode": thread["runtimeMode"],
+            "interactionMode": thread["interactionMode"],
+            "envMode": thread["envMode"],
+            "branch": thread["branch"],
+            "worktreePath": thread["worktreePath"],
+            "createdAt": now,
+        }),
+    )
+    .await
+    .map_err(|e| RpcError::new(format!("Could not create the clean thread. {}", e.message)))?;
+    super::orchestration::dispatch_command(
+        state.clone(),
+        json!({
+            "type": "thread.turn.start",
+            "commandId": format!("{key}:turn-start"),
+            "threadId": next_id,
+            "message": {
+                "messageId": format!("{key}:message"),
+                "role": "user",
+                "text": text,
+                "attachments": [],
+            },
+            "dispatchMode": "queue",
+            "runtimeMode": thread["runtimeMode"],
+            "interactionMode": thread["interactionMode"],
+            "createdAt": now,
+        }),
+    )
+    .await
+    .map_err(|e| RpcError::new(format!("Could not start the clean thread. {}", e.message)))?;
+    Ok(next_id)
+}
+
+/// Who started a flow and what its steps may do (TypeScript `FlowService.start` input).
+pub(crate) struct FlowOrigin {
+    pub started_by: String,
+    /// The most a step's agent may do through the gateway; `None` leaves sessions as they are.
+    pub capability_ceiling: Option<Vec<String>>,
+    pub nesting_depth: u64,
+}
+
 async fn start_flow(state: &Arc<AppState>, payload: &Value) -> Result<Value, RpcError> {
+    let origin = FlowOrigin {
+        started_by: FLOW_USER.to_string(),
+        capability_ceiling: None,
+        nesting_depth: 0,
+    };
+    start_flow_as(state, payload, &origin).await
+}
+
+/// Starts a flow for `origin`. The payload is `flow.start`'s.
+pub(crate) async fn start_flow_as(
+    state: &Arc<AppState>,
+    payload: &Value,
+    origin: &FlowOrigin,
+) -> Result<Value, RpcError> {
     let project_id = req_str(payload, "projectId")?;
     let ms = payload
         .get("modelSelection")
@@ -4028,11 +4219,18 @@ async fn start_flow(state: &Arc<AppState>, payload: &Value) -> Result<Value, Rpc
         "modelSelection": ms,
         "runtimeMode": runtime_mode,
         "consecutiveFailures": 0,
-        "startedBy": FLOW_USER,
+        "startedBy": origin.started_by,
         "revision": 0,
         "createdAt": now,
         "updatedAt": now,
     });
+    let mut run = run;
+    if let Some(ceiling) = &origin.capability_ceiling {
+        run["capabilityCeiling"] = json!(ceiling);
+    }
+    if origin.nesting_depth > 0 {
+        run["nestingDepth"] = json!(origin.nesting_depth);
+    }
     let nodes: Vec<Value> = spec["nodes"]
         .as_array()
         .into_iter()
@@ -4074,7 +4272,7 @@ async fn start_flow(state: &Arc<AppState>, payload: &Value) -> Result<Value, Rpc
     record_ledger(
         state,
         "flow.started",
-        FLOW_USER,
+        &origin.started_by,
         Some(&flow_id),
         None,
         json!({ "name": spec["name"], "nodes": nodes.len() }),

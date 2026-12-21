@@ -9,6 +9,7 @@ use std::sync::Arc;
 use serde_json::{json, Map, Value};
 use tokio::sync::mpsc;
 
+use super::tool_input::{read_bool, read_number, read_record, read_string, required_string};
 use super::{GatewayCaller, GatewayTool, ToolFailure};
 use crate::rpc_ws::RpcOutcome;
 use crate::AppState;
@@ -51,26 +52,7 @@ const PROVIDER_KINDS: &[&str] = &[
 type ToolResult = Result<Value, ToolFailure>;
 
 pub(super) fn tools() -> Vec<GatewayTool> {
-    let parsed: Vec<Value> = serde_json::from_str(DEFINITIONS).unwrap_or_default();
-    parsed
-        .into_iter()
-        .map(|mut definition| {
-            let required_capability = definition["requiredCapability"]
-                .as_str()
-                .unwrap_or("thread:read")
-                .to_string();
-            let requires_active_turn = definition["requiresActiveTurn"] == true;
-            if let Some(object) = definition.as_object_mut() {
-                object.remove("requiredCapability");
-                object.remove("requiresActiveTurn");
-            }
-            GatewayTool {
-                definition,
-                required_capability,
-                requires_active_turn,
-            }
-        })
-        .collect()
+    super::load_tools(DEFINITIONS, super::ToolGroup::Automation)
 }
 
 /// TypeScript `automationMemoryForEnvelope`: memory as a run sees it, the newest 8 KiB.
@@ -88,54 +70,6 @@ pub(crate) fn memory_for_envelope(content: &str) -> String {
         start += 1;
     }
     format!("{MEMORY_TRUNCATION_MARKER}{}", &content[start..])
-}
-
-// --- Argument readers (TypeScript `toolInput.ts`) ---
-
-fn read_string(args: &Value, name: &str, required: bool) -> Result<Option<String>, ToolFailure> {
-    match &args[name] {
-        Value::Null => {
-            if required {
-                Err(format!("Missing required argument \"{name}\".").into())
-            } else {
-                Ok(None)
-            }
-        }
-        Value::String(text) if !text.trim().is_empty() => Ok(Some(text.trim().to_string())),
-        _ => Err(format!("Argument \"{name}\" must be a non-empty string.").into()),
-    }
-}
-
-fn required_string(args: &Value, name: &str) -> Result<String, ToolFailure> {
-    Ok(read_string(args, name, true)?.unwrap_or_default())
-}
-
-fn read_number(args: &Value, name: &str) -> Result<Option<f64>, ToolFailure> {
-    match &args[name] {
-        Value::Null => Ok(None),
-        Value::Number(n) => n
-            .as_f64()
-            .filter(|v| v.is_finite())
-            .map(Some)
-            .ok_or_else(|| format!("Argument \"{name}\" must be a number.").into()),
-        _ => Err(format!("Argument \"{name}\" must be a number.").into()),
-    }
-}
-
-fn read_bool(args: &Value, name: &str) -> Result<Option<bool>, ToolFailure> {
-    match &args[name] {
-        Value::Null => Ok(None),
-        Value::Bool(b) => Ok(Some(*b)),
-        _ => Err(format!("Argument \"{name}\" must be a boolean.").into()),
-    }
-}
-
-fn read_record<'a>(args: &'a Value, name: &str) -> Result<Option<&'a Value>, ToolFailure> {
-    match &args[name] {
-        Value::Null => Ok(None),
-        value @ Value::Object(_) => Ok(Some(value)),
-        _ => Err(format!("Argument \"{name}\" must be an object.").into()),
-    }
 }
 
 /// `undefined` (absent), `null`, or a positive integer (TypeScript `readNullablePositiveInteger`).
@@ -301,7 +235,10 @@ fn db_read<T>(
 }
 
 /// TypeScript `requireThreadShell`.
-fn require_thread_shell(state: &AppState, thread_id: &str) -> Result<Value, ToolFailure> {
+pub(super) fn require_thread_shell(
+    state: &AppState,
+    thread_id: &str,
+) -> Result<Value, ToolFailure> {
     db_read(state, |db| db.get_thread_shell_json(thread_id))?
         .ok_or_else(|| format!("Thread \"{thread_id}\" was not found.").into())
 }
@@ -1291,12 +1228,17 @@ mod tests {
             json!(["notify", "silent"])
         );
         // Only a token minted for a provider turn sees them.
-        assert!(agent_gateway::definitions(None).is_empty());
+        let (state, tmp) = test_state();
+        assert!(agent_gateway::definitions(&state, None).is_empty());
         let caller = GatewayCaller {
             thread_id: "t".into(),
             turn_id: None,
         };
-        assert_eq!(agent_gateway::definitions(Some(&caller)).len(), 7);
+        let served = agent_gateway::definitions(&state, Some(&caller));
+        assert_eq!(served.len(), 12);
+        assert_eq!(served[0]["name"], "saint_create_automation");
+        assert_eq!(served[7]["name"], "saint_flow_templates");
+        let _ = std::fs::remove_dir_all(tmp);
     }
 
     #[test]

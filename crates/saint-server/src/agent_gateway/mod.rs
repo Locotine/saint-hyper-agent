@@ -9,7 +9,11 @@ use serde_json::{json, Value};
 use crate::AppState;
 
 pub(crate) mod automation_tools;
+mod flow_tools;
 mod target;
+mod tool_input;
+
+use automation_tools::require_thread_shell;
 
 /// The provider session calling a tool: its thread and the turn the credential was issued for.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,11 +34,85 @@ const PROVIDER_SESSION_CAPABILITIES: &[&str] = &[
     "sap:send",
 ];
 
+/// Which module handles a tool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ToolGroup {
+    Automation,
+    Flow,
+}
+
 /// One gateway tool: its served definition and the rules checked before its handler runs.
 pub(crate) struct GatewayTool {
     pub definition: Value,
     pub required_capability: String,
     pub requires_active_turn: bool,
+    pub group: ToolGroup,
+}
+
+/// Reads TypeScript's tool definitions, which carry `requiredCapability` and
+/// `requiresActiveTurn` next to what is served.
+pub(crate) fn load_tools(definitions: &str, group: ToolGroup) -> Vec<GatewayTool> {
+    let parsed: Vec<Value> = serde_json::from_str(definitions).unwrap_or_default();
+    parsed
+        .into_iter()
+        .map(|mut definition| {
+            let required_capability = definition["requiredCapability"]
+                .as_str()
+                .unwrap_or("thread:read")
+                .to_string();
+            let requires_active_turn = definition["requiresActiveTurn"] == true;
+            if let Some(object) = definition.as_object_mut() {
+                object.remove("requiredCapability");
+                object.remove("requiresActiveTurn");
+            }
+            GatewayTool {
+                definition,
+                required_capability,
+                requires_active_turn,
+                group,
+            }
+        })
+        .collect()
+}
+
+/// What the caller's session may do: every provider session's capabilities, cut down to the
+/// ceiling of the flow it works for (TypeScript `setCapabilityCeiling`). A flow step's thread
+/// carries its run's ceiling, and so does every thread created from it at any depth.
+pub(crate) fn caller_capabilities(state: &AppState, caller: &GatewayCaller) -> Vec<&'static str> {
+    let mut thread_id = caller.thread_id.clone();
+    let mut seen = std::collections::HashSet::new();
+    let ceiling = loop {
+        if !seen.insert(thread_id.clone()) {
+            break None;
+        }
+        if let Ok(Some((run, _))) = crate::rpc::features::flow_node_for_thread(state, &thread_id) {
+            break run["capabilityCeiling"].as_array().map(|caps| {
+                caps.iter()
+                    .filter_map(Value::as_str)
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+            });
+        }
+        let source = state
+            .db
+            .as_ref()
+            .and_then(|db| db.lock().ok()?.get_thread_shell_json(&thread_id).ok())
+            .flatten()
+            .and_then(|shell| shell["sourceThreadId"].as_str().map(ToString::to_string));
+        match source {
+            Some(source) => thread_id = source,
+            None => break None,
+        }
+    };
+    PROVIDER_SESSION_CAPABILITIES
+        .iter()
+        .copied()
+        .filter(|cap| {
+            ceiling
+                .as_ref()
+                .map_or(true, |c| c.iter().any(|x| x == cap))
+        })
+        .collect()
 }
 
 /// A tool failure the model reads as `{ "error": { code, message, details } }`
@@ -107,17 +185,22 @@ pub(crate) fn tool_result_failure(failure: &ToolFailure) -> Value {
 
 fn tools() -> &'static [GatewayTool] {
     static TOOLS: std::sync::OnceLock<Vec<GatewayTool>> = std::sync::OnceLock::new();
-    TOOLS.get_or_init(automation_tools::tools)
+    TOOLS.get_or_init(|| {
+        let mut tools = automation_tools::tools();
+        tools.extend(flow_tools::tools());
+        tools
+    })
 }
 
 /// The gateway tools a caller may see, in TypeScript order.
-pub(crate) fn definitions(caller: Option<&GatewayCaller>) -> Vec<Value> {
-    if caller.is_none() {
+pub(crate) fn definitions(state: &AppState, caller: Option<&GatewayCaller>) -> Vec<Value> {
+    let Some(caller) = caller else {
         return Vec::new();
-    }
+    };
+    let capabilities = caller_capabilities(state, caller);
     tools()
         .iter()
-        .filter(|tool| PROVIDER_SESSION_CAPABILITIES.contains(&tool.required_capability.as_str()))
+        .filter(|tool| capabilities.contains(&tool.required_capability.as_str()))
         .map(|tool| tool.definition.clone())
         .collect()
 }
@@ -191,7 +274,7 @@ pub(crate) async fn call(
             return Some(tool_result_failure(&ToolFailure::Gateway(error)));
         }
     }
-    if !PROVIDER_SESSION_CAPABILITIES.contains(&tool.required_capability.as_str()) {
+    if !caller_capabilities(state, caller).contains(&tool.required_capability.as_str()) {
         return Some(tool_result_failure(&ToolFailure::Gateway(
             GatewayError::new(
                 "capability_denied",
@@ -204,7 +287,10 @@ pub(crate) async fn call(
         )));
     }
     let args = if args.is_object() { args } else { json!({}) };
-    let outcome = automation_tools::call(state, caller, name, &args).await;
+    let outcome = match tool.group {
+        ToolGroup::Automation => automation_tools::call(state, caller, name, &args).await,
+        ToolGroup::Flow => flow_tools::call(state, caller, name, &args).await,
+    };
     Some(match outcome {
         Ok(value) => tool_result_json(&value),
         Err(failure) => tool_result_failure(&failure),

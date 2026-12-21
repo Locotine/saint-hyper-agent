@@ -398,7 +398,7 @@ pub async fn post_mcp_fast_tools(
             "jsonrpc": "2.0",
             "id": id,
             "result": {
-                "tools": tool_definitions().as_array().unwrap().iter().filter(|v|grant.allows(v["name"].as_str().unwrap_or_default())).cloned().chain(crate::agent_gateway::definitions(grant.caller.as_ref())).collect::<Vec<_>>()
+                "tools": tool_definitions().as_array().unwrap().iter().filter(|v|grant.allows(v["name"].as_str().unwrap_or_default())).cloned().chain(crate::agent_gateway::definitions(&state, grant.caller.as_ref())).collect::<Vec<_>>()
             }
         }))
         .into_response(),
