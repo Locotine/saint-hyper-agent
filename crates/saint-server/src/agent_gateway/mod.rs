@@ -10,6 +10,7 @@ use crate::AppState;
 
 pub(crate) mod automation_tools;
 mod completion_delivery;
+mod context_pressure;
 pub(crate) mod create_threads;
 mod creation_input;
 mod delegated_attachments;
@@ -369,6 +370,8 @@ pub(super) fn assert_caller_turn_active(
 
 /// Runs a gateway tool for `caller` and returns the MCP tool result. Returns `None` when
 /// `name` is not a gateway tool.
+pub(crate) use context_pressure::context_pressure_hint;
+
 pub(crate) async fn call(
     state: &std::sync::Arc<AppState>,
     caller: Option<&GatewayCaller>,

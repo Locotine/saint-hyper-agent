@@ -288,7 +288,23 @@ async fn handle_request(
             match crate::agent_gateway::call(state, grant.caller.as_ref(), tool_name, arguments)
                 .await
             {
-                Some(result) => rpc_result(id, result),
+                Some(mut result) => {
+                    // TypeScript `resolveContextPressureHint`: a successful result may carry the
+                    // fork-continue suggestion.
+                    if result["isError"] != true {
+                        let hint = crate::agent_gateway::context_pressure_hint(
+                            state,
+                            grant.caller.as_ref(),
+                            tool_name,
+                        );
+                        if let (Some(hint), Some(content)) =
+                            (hint, result["content"].as_array_mut())
+                        {
+                            content.push(json!({ "type": "text", "text": hint }));
+                        }
+                    }
+                    rpc_result(id, result)
+                }
                 None => rpc_error(
                     id,
                     JSON_RPC_INVALID_PARAMS,

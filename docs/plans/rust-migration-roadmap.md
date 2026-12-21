@@ -130,7 +130,12 @@ Cập nhật ngày 21/12/2026. Mục tiêu là Rust hỗ trợ toàn bộ hành 
          - Lỗi -32601 `Method "x" is not supported.`, -32602 "Missing tool name.".
          - Bearer không phân biệt hoa thường. Body tối đa 1 MiB (413), JSON hỏng trả 400 -32700.
          - Chưa làm: hook Aegis `authorizeToolCall` và `onCapabilityDenied` (đi cùng computer tools ở W2.6).
-      4. `contextPressure.ts`: trường `saint_context.contextPressure` và gợi ý fork-continue gắn vào kết quả tool (phụ thuộc chuẩn hoá payload usage ở W8).
+      4. [x] `contextPressure.ts` (`agent_gateway/context_pressure.rs`):
+         - `saint_context.contextPressure`.
+         - Gợi ý fork-continue gắn vào kết quả tool thành công: một lần mỗi thread+lượt, nhớ tối đa 512, cần `thread:write`.
+         - Đọc 4 activity mới nhất qua `list_recent_context_activities`.
+         - Gợi ý luôn gọi thẳng `saint_fork_continue`, vì Rust liệt kê mọi tool. Đổi sang dạng `saint_tool_call` khi làm mục 5.
+         - Giống TS, Codex/ACP (`compactsAutomatically`) không bao giờ có pressure. Claude chỉ có khi payload usage được chuẩn hoá (W8); payload thô hiện tại cho `null`.
       5. `toolDisclosure.ts`: ẩn nhóm tool, thêm `saint_tools`/`saint_tool_call`.
       6. Tên server `saint` tại `/mcp`. Rust đang dùng `saint-fast-tools`/`saint_fast_tools` tại `/api/mcp/fast-tools`, nên tên tool phía Claude khác. ACP còn thiếu fallback stdio và route bootstrap.
       7. `sessionLease.ts` và `inFlightRequestRegistry.ts`:

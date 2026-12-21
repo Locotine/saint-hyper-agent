@@ -105,7 +105,7 @@ fn context(state: &Arc<AppState>, caller: &GatewayCaller) -> ToolResult {
     let capabilities = super::caller_capabilities(state, caller);
     let has = |cap: &str| capabilities.contains(&cap);
     let active = !turn_id.is_null();
-    Ok(json!({
+    let mut result = json!({
         "harness": {
             "name": "Saint",
             "policyVersion": crate::harness_policy::SAINT_HARNESS_POLICY_VERSION,
@@ -123,7 +123,11 @@ fn context(state: &Arc<AppState>, caller: &GatewayCaller) -> ToolResult {
             "diagnostics": has("diagnostics:read"),
             "automations": active && has("automation:write"),
         },
-    }))
+    });
+    if let Some(pressure) = super::context_pressure::thread_context_pressure(state, caller) {
+        result["contextPressure"] = pressure;
+    }
+    Ok(result)
 }
 
 /// TypeScript `workspaceRootsEqual` for the comparisons here: the same folder, ignoring a

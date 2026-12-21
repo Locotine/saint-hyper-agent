@@ -311,6 +311,33 @@ impl SqliteStore {
         tx.commit()?;
         Ok(())
     }
+
+    /// The newest context activities of a thread, newest first, as `(kind, tone, payload)`
+    /// (TypeScript `evaluateThreadContextPressure` input: `context-window.updated` and
+    /// `context-compaction`, limit 4).
+    pub fn list_recent_context_activities(
+        &self,
+        thread_id: &str,
+        limit: usize,
+    ) -> Result<Vec<(String, String, serde_json::Value)>, SqliteStoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT kind, tone, payload_json FROM projection_thread_activities
+             WHERE thread_id = ?1 AND kind IN ('context-window.updated', 'context-compaction')
+             ORDER BY COALESCE(sequence, 0) DESC, rowid DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt
+            .query_map(params![thread_id, limit as i64], |row| {
+                let payload: String = row.get(2)?;
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    serde_json::from_str(&payload).unwrap_or(serde_json::Value::Null),
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
 }
 
 /// TypeScript `PROVIDER_RUNTIME_INGESTION_CONSUMER`.
