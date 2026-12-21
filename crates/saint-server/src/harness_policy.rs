@@ -4,7 +4,7 @@
 //!
 //! The policy is truthful about this server: sessions with the thread-scoped Saint gateway get
 //! the gateway-control rules, but only for tools this server serves (no Code Mode, browser,
-//! device, or E2E review tools, and no hidden tool groups yet). Sessions without it are told
+//! device, or E2E review tools). Sessions without it are told
 //! they cannot create or change Saint threads, projects, or automations.
 
 use serde_json::{json, Map, Value};
@@ -57,6 +57,8 @@ fn gateway_control_lines(workspace_write: bool) -> Vec<&'static str> {
     if workspace_write {
         lines.push("Start unfamiliar workspaces with saint_repo_map, then prefer saint_code_read (outline/symbol/lines), saint_code_search, saint_write_file (for new files), saint_patch_lines/saint_patch_json/saint_patch_symbol/saint_replace_in_files, saint_batch, and saint_run_check over native reads, oldText rewrites, shell file writes, or raw test logs.");
     }
+    // Every session gets grouped tool disclosure (TypeScript's default).
+    lines.push("Hidden tool groups: inspect exact schemas via saint_tools {group}, then invoke via saint_tool_call {name, arguments}.");
     lines.extend([
         "Give a completion report: outcome, checks, limitations. No secrets or invented proof.",
         "Diagnose threads with saint_list_threads, saint_read_thread, saint_read_thread_activity, saint_read_thread_events, saint_read_thread_runtime_events, and saint_diagnose_thread before SQLite or process logs.",
@@ -390,9 +392,9 @@ mod tests {
         assert!(policy.contains("saint_create_threads plan"));
         assert!(!policy.contains("saint_repo_map"));
         // Tools this server does not serve are never advertised.
+        assert!(policy.contains("saint_tool_call {name, arguments}"));
         for missing in [
             "saint_api_execute",
-            "saint_tool_call",
             "browser_",
             "device_",
             "saint_e2e_review",

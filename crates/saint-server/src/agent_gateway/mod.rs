@@ -37,6 +37,7 @@ mod target;
 mod thread_read_tools;
 pub(crate) mod thread_write_tools;
 mod todo_tools;
+mod tool_disclosure;
 mod tool_input;
 
 use automation_tools::require_thread_shell;
@@ -137,6 +138,12 @@ pub(crate) struct GatewayTool {
     pub required_capability: String,
     pub requires_active_turn: bool,
     pub group: ToolGroup,
+}
+
+impl GatewayTool {
+    pub(crate) fn name(&self) -> &str {
+        self.definition["name"].as_str().unwrap_or_default()
+    }
 }
 
 /// Reads TypeScript's tool definitions, which carry `requiredCapability` and
@@ -306,18 +313,55 @@ fn tools() -> &'static [GatewayTool] {
     })
 }
 
-/// The gateway tools a caller may see, in TypeScript order.
-pub(crate) fn definitions(state: &AppState, caller: Option<&GatewayCaller>) -> Vec<Value> {
-    let Some(caller) = caller else {
-        return Vec::new();
-    };
+/// The gateway tools the caller's capabilities permit, in TypeScript order.
+pub(crate) fn permitted_tools(
+    state: &AppState,
+    caller: &GatewayCaller,
+) -> Vec<&'static GatewayTool> {
     let capabilities = caller_capabilities(state, caller);
     tools()
         .iter()
         .filter(|tool| capabilities.contains(&tool.required_capability.as_str()))
-        .map(|tool| tool.definition.clone())
         .collect()
 }
+
+/// The gateway tools a caller sees in `tools/list`, in TypeScript order: the permitted tools
+/// outside its hidden groups, then `saint_tools` and `saint_tool_call` when any are hidden.
+pub(crate) fn definitions(state: &AppState, caller: Option<&GatewayCaller>) -> Vec<Value> {
+    let Some(caller) = caller else {
+        return Vec::new();
+    };
+    let permitted = permitted_tools(state, caller);
+    let hidden = tool_disclosure::hidden_groups(state, caller);
+    let mut listed: Vec<Value> = permitted
+        .iter()
+        .filter(|tool| {
+            tool_disclosure::group_for(tool.name()).map_or(true, |g| !hidden.contains(g))
+        })
+        .map(|tool| tool.definition.clone())
+        .collect();
+    if listed.len() < permitted.len() {
+        listed.push(tool_disclosure::index_definition());
+        listed.push(tool_disclosure::dispatch_definition());
+    }
+    listed
+}
+
+/// `saint_tools`: the hidden groups and their schemas for this caller.
+pub(crate) fn describe_tools(
+    state: &AppState,
+    caller: Option<&GatewayCaller>,
+    args: &Value,
+) -> Value {
+    let permitted = caller
+        .map(|c| permitted_tools(state, c))
+        .unwrap_or_default();
+    tool_disclosure::describe_tools(args, &permitted)
+}
+
+pub(crate) use tool_disclosure::{
+    unwrap_dispatch, SAINT_TOOLS_INDEX_TOOL, SAINT_TOOL_DISPATCH_TOOL,
+};
 
 /// TypeScript `assertCallerTurnActive`: a write is only accepted from the exact turn the
 /// credential was issued for while that turn is still running.
@@ -371,6 +415,8 @@ pub(super) fn assert_caller_turn_active(
 /// Runs a gateway tool for `caller` and returns the MCP tool result. Returns `None` when
 /// `name` is not a gateway tool.
 pub(crate) use context_pressure::context_pressure_hint;
+#[cfg(test)]
+pub(crate) use fast_file_tools::tests::setup as fast_file_tools_test_setup;
 
 pub(crate) async fn call(
     state: &std::sync::Arc<AppState>,

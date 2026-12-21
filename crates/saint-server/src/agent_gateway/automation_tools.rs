@@ -1257,7 +1257,21 @@ mod tests {
             turn_id: None,
             workspace_write: false,
         };
-        let served = agent_gateway::definitions(&state, Some(&caller));
+        // Hidden groups are left out of `tools/list` and reached through the dispatcher.
+        let listed = agent_gateway::definitions(&state, Some(&caller));
+        assert_eq!(listed.len(), 27);
+        assert_eq!(listed[25]["name"], "saint_tools");
+        assert_eq!(listed[26]["name"], "saint_tool_call");
+        assert!(listed.iter().all(|tool| {
+            let name = tool["name"].as_str().unwrap();
+            !name.contains("kanban")
+                && !name.starts_with("saint_project_")
+                && name != "saint_fork_continue"
+        }));
+        let served: Vec<Value> = agent_gateway::permitted_tools(&state, &caller)
+            .iter()
+            .map(|tool| tool.definition.clone())
+            .collect();
         // TypeScript order: 6 thread reads, 4 diagnostics, 2 creations, 6 thread writes,
         // 7 automations, flows, Sap, the 9 editor tools, the 4 read-only fast file tools, 8 kanban tools and the rest, then the project agent and
         // Hub tools.

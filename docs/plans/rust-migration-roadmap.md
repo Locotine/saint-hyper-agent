@@ -120,7 +120,7 @@ Cập nhật ngày 21/12/2026. Mục tiêu là Rust hỗ trợ toàn bộ hành 
          - Bỏ việc gán `SAINT_FAST_TOOLS_MCP_URL`/`TOKEN` vào env của mọi provider. Claude vẫn nhận token qua header của `--mcp-config`.
          - Test: `the_gateway_token_is_excluded_and_user_excludes_are_kept`.
       2. [x] `harness_policy.rs` render các dòng điều khiển gateway khi provider nằm trong `PROVIDERS_WITH_THREAD_SCOPED_SAINT_MCP` và gateway được mount. Dòng workspace dựa vào `workspace:write`, có thêm `saint_patch_symbol`/`saint_run_check`. Đã bỏ gợi ý riêng của Rust cho codex/antigravity.
-         - Chỉ khác TS ở các dòng nhắc tới tool Rust chưa phục vụ: `saint_api_execute`, nhóm tool ẩn, `browser_*`, `device_*`, `saint_e2e_review`, phần `browser_screenshot` của dòng completion report. Thêm lại khi các tool đó được port (W2.6, mục 5 và 8 bên dưới).
+         - Chỉ khác TS ở các dòng nhắc tới tool Rust chưa phục vụ: `saint_api_execute`, `browser_*`, `device_*`, `saint_e2e_review`, phần `browser_screenshot` của dòng completion report. Thêm lại khi các tool đó được port (W2.6 và mục 8 bên dưới).
       3. [x] Transport MCP (`fast_tools_mcp.rs`) theo `httpRoute.ts`/`mcpTransport.ts`/`protocol.ts`:
          - Batch tối đa 50 thông điệp, chạy đồng thời. Lỗi rỗng, quá 50 hoặc trùng id trả 400.
          - Phân loại thông điệp như `parseMcpMessage`. Thông điệp sai: -32600 "Invalid JSON-RPC message.".
@@ -134,9 +134,13 @@ Cập nhật ngày 21/12/2026. Mục tiêu là Rust hỗ trợ toàn bộ hành 
          - `saint_context.contextPressure`.
          - Gợi ý fork-continue gắn vào kết quả tool thành công: một lần mỗi thread+lượt, nhớ tối đa 512, cần `thread:write`.
          - Đọc 4 activity mới nhất qua `list_recent_context_activities`.
-         - Gợi ý luôn gọi thẳng `saint_fork_continue`, vì Rust liệt kê mọi tool. Đổi sang dạng `saint_tool_call` khi làm mục 5.
+         - Gợi ý gọi `saint_fork_continue` trực tiếp hoặc qua `saint_tool_call` như TS (mục 5).
          - Giống TS, Codex/ACP (`compactsAutomatically`) không bao giờ có pressure. Claude chỉ có khi payload usage được chuẩn hoá (W8); payload thô hiện tại cho `null`.
-      5. `toolDisclosure.ts`: ẩn nhóm tool, thêm `saint_tools`/`saint_tool_call`.
+      5. [x] `toolDisclosure.ts` (`agent_gateway/tool_disclosure.rs`):
+         - `tools/list` ẩn 11 nhóm. `flow` hiện cho thread chạy flow step, `hub` cho coordinator/worker/group-member.
+         - Khi có tool bị ẩn thì thêm `saint_tools` và `saint_tool_call`. `saint_tool_call` chạy tool bên trong như lệnh gọi trực tiếp.
+         - Harness policy có lại dòng "Hidden tool groups".
+         - Gợi ý context pressure dùng dạng `saint_tool_call(...)` khi caller không phải Claude và không phải flow step.
       6. Tên server `saint` tại `/mcp`. Rust đang dùng `saint-fast-tools`/`saint_fast_tools` tại `/api/mcp/fast-tools`, nên tên tool phía Claude khác. ACP còn thiếu fallback stdio và route bootstrap.
       7. `sessionLease.ts` và `inFlightRequestRegistry.ts`:
          - Token theo phiên provider, không theo lượt; write authority bị thu hồi khi lượt kết thúc.

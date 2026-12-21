@@ -280,11 +280,25 @@ async fn handle_request(
             let Some(tool_name) = params.get("name").and_then(Value::as_str) else {
                 return rpc_error(id, JSON_RPC_INVALID_PARAMS, "Missing tool name.");
             };
-            let arguments = params
+            let mut tool_name = tool_name.to_string();
+            let mut arguments = params
                 .get("arguments")
                 .filter(|a| a.is_object())
                 .cloned()
                 .unwrap_or_else(|| json!({}));
+            if tool_name == crate::agent_gateway::SAINT_TOOLS_INDEX_TOOL {
+                let described =
+                    crate::agent_gateway::describe_tools(state, grant.caller.as_ref(), &arguments);
+                return rpc_result(id, described);
+            }
+            // `saint_tool_call` runs the named tool exactly like a direct call.
+            if tool_name == crate::agent_gateway::SAINT_TOOL_DISPATCH_TOOL {
+                match crate::agent_gateway::unwrap_dispatch(&arguments) {
+                    Ok((name, inner)) => (tool_name, arguments) = (name, inner),
+                    Err(result) => return rpc_result(id, result),
+                }
+            }
+            let tool_name = tool_name.as_str();
             match crate::agent_gateway::call(state, grant.caller.as_ref(), tool_name, arguments)
                 .await
             {
@@ -620,6 +634,68 @@ mod tests {
         let large = Body::from(vec![b' '; MCP_MAX_BODY_BYTES + 1]);
         let response = post_mcp_fast_tools(State(state.clone()), headers, large).await;
         assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    #[tokio::test]
+    async fn hidden_tools_are_reached_through_the_dispatcher() {
+        let (state, _tmp, _root) = crate::agent_gateway::fast_file_tools_test_setup();
+        let caller = crate::agent_gateway::GatewayCaller {
+            thread_id: "t-1".into(),
+            turn_id: Some("t-1:turn".into()),
+            workspace_write: true,
+        };
+        let grant = Grant {
+            writable: true,
+            connectors: Vec::new(),
+            caller: Some(caller),
+            provider: None,
+        };
+        state
+            .fast_tools_grants
+            .lock()
+            .unwrap()
+            .insert("tok".into(), grant);
+        let call = |name: &str, arguments: Value| json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":arguments}});
+        let text = |body: &Value| -> Value {
+            serde_json::from_str(body["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+        };
+
+        let (_, body) = post(&state, "tok", call("saint_tools", json!({}))).await;
+        let groups = text(&body)["groups"].clone();
+        assert!(groups
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|g| g["group"] == "todo"));
+        let (_, body) = post(&state, "tok", call("saint_tools", json!({"group": "todo"}))).await;
+        assert_eq!(text(&body)["tools"][0]["name"], "saint_create_todo");
+        let (_, body) = post(&state, "tok", call("saint_tools", json!({"group": "nope"}))).await;
+        assert_eq!(body["result"]["isError"], true);
+
+        let (_, body) = post(
+            &state,
+            "tok",
+            call(
+                "saint_tool_call",
+                json!({"name": "saint_list_todos", "arguments": {}}),
+            ),
+        )
+        .await;
+        assert!(body["result"]["isError"] != true, "{body}");
+        let (_, body) = post(
+            &state,
+            "tok",
+            call("saint_tool_call", json!({"name": "saint_tool_call"})),
+        )
+        .await;
+        assert_eq!(body["result"]["isError"], true);
+        let (_, body) = post(
+            &state,
+            "tok",
+            call("saint_tool_call", json!({"name": "nope"})),
+        )
+        .await;
+        assert_eq!(body["error"]["message"], "Unknown tool \"nope\".");
     }
 
     #[tokio::test]

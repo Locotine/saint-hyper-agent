@@ -2,8 +2,6 @@
 //! `saint_fork_continue` suggestion once it reaches 70% (TypeScript `contextPressure.ts`,
 //! `forkContinue.ts` `contextUsedFraction` and `AgentGateway.resolveThreadContextPressure`).
 //!
-//! This server lists every permitted tool, `saint_fork_continue` included, so the hint always
-//! names it directly (TypeScript's `saint_tool_call` form is for grouped tool disclosure).
 
 use std::collections::VecDeque;
 use std::sync::{LazyLock, Mutex};
@@ -55,6 +53,7 @@ fn js_number(value: f64) -> Value {
 fn evaluate(
     activities: &[(String, String, Value)],
     fork_continue_available: bool,
+    via_tool_dispatch: bool,
 ) -> Option<Value> {
     for (kind, tone, payload) in activities {
         if is_completed_compaction(kind, tone, payload) {
@@ -74,8 +73,13 @@ fn evaluate(
             "suggestForkContinue": suggest,
         });
         if suggest {
+            let invocation = if via_tool_dispatch {
+                "saint_tool_call({ name: \"saint_fork_continue\", arguments: { reason: \"context full\" } })"
+            } else {
+                "saint_fork_continue({ reason: \"context full\" })"
+            };
             pressure["hint"] = json!(format!(
-                "[Saint context {used_percent}% >= {threshold_percent}%] Context window is getting full. Call saint_fork_continue({{ reason: \"context full\" }}) at a clean stopping point to carry this work into a fresh session without losing progress."
+                "[Saint context {used_percent}% >= {threshold_percent}%] Context window is getting full. Call {invocation} at a clean stopping point to carry this work into a fresh session without losing progress."
             ));
         }
         return Some(pressure);
@@ -92,7 +96,15 @@ pub(super) fn thread_context_pressure(state: &AppState, caller: &GatewayCaller) 
     .ok()?;
     let fork_continue_available =
         super::caller_capabilities(state, caller).contains(&"thread:write");
-    evaluate(&activities, fork_continue_available)
+    // `saint_fork_continue` is in the hidden flow group unless the caller runs a flow step;
+    // TypeScript names it directly for Claude regardless.
+    let shell = super::require_thread_shell(state, &caller.thread_id).ok()?;
+    let provider = shell["session"]["providerName"]
+        .as_str()
+        .or_else(|| shell["modelSelection"]["provider"].as_str());
+    let via_tool_dispatch = provider != Some("claudeAgent")
+        && !super::tool_disclosure::is_flow_step(state, &caller.thread_id);
+    evaluate(&activities, fork_continue_available, via_tool_dispatch)
 }
 
 /// The hint a successful tool result carries, once per caller thread and turn (TypeScript
@@ -141,7 +153,8 @@ mod tests {
         assert_eq!(
             evaluate(
                 &[window(json!({"usedTokens": 145, "maxTokens": 200}))],
-                true
+                true,
+                false
             ),
             Some(json!({
                 "usedPercent": 72.5,
@@ -151,11 +164,12 @@ mod tests {
             }))
         );
         assert_eq!(
-            evaluate(&[window(json!({"usedPercent": 40}))], true),
+            evaluate(&[window(json!({"usedPercent": 40}))], true, false),
             Some(json!({"usedPercent": 40, "thresholdPercent": 70, "suggestForkContinue": false}))
         );
         assert_eq!(
-            evaluate(&[window(json!({"usedPercent": 90}))], false).unwrap()["suggestForkContinue"],
+            evaluate(&[window(json!({"usedPercent": 90}))], false, false).unwrap()
+                ["suggestForkContinue"],
             false
         );
         // Auto-compacting providers and raw payloads report nothing.
@@ -164,17 +178,19 @@ mod tests {
                 &[window(
                     json!({"usedPercent": 90, "compactsAutomatically": true})
                 )],
-                true
+                true,
+                false
             ),
             None
         );
-        assert_eq!(evaluate(&[window(json!({"usage": {}}))], true), None);
+        assert_eq!(evaluate(&[window(json!({"usage": {}}))], true, false), None);
         // A completed compaction newer than the sample clears it; a failed one does not.
         let sample = window(json!({"usedPercent": 90}));
         assert_eq!(
             evaluate(
                 &[row("context-compaction", "info", json!({})), sample.clone()],
-                true
+                true,
+                false
             ),
             None
         );
@@ -183,7 +199,8 @@ mod tests {
                 row("context-compaction", "error", json!({})),
                 sample.clone()
             ],
-            true
+            true,
+            false
         )
         .is_some());
         assert!(evaluate(
@@ -191,7 +208,8 @@ mod tests {
                 row("context-compaction", "info", json!({"status": "started"})),
                 sample
             ],
-            true
+            true,
+            false
         )
         .is_some());
     }
@@ -234,6 +252,8 @@ mod tests {
         );
         let hint = context_pressure_hint(&state, Some(&caller), "saint_repo_map").unwrap();
         assert!(hint.starts_with("[Saint context 75% >= 70%]"));
+        // A Codex caller outside a flow reaches the hidden flow group through the dispatcher.
+        assert!(hint.contains("saint_tool_call({ name: \"saint_fork_continue\""));
         // Once per thread and turn.
         assert_eq!(
             context_pressure_hint(&state, Some(&caller), "saint_repo_map"),

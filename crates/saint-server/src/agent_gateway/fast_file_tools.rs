@@ -1547,8 +1547,7 @@ pub(super) mod tests {
     use super::*;
     use crate::agent_gateway::flow_tools::tests::{body_of, running, text_of};
 
-    pub(in crate::agent_gateway) fn setup(
-    ) -> (Arc<AppState>, std::path::PathBuf, std::path::PathBuf) {
+    pub(crate) fn setup() -> (Arc<AppState>, std::path::PathBuf, std::path::PathBuf) {
         let (state, tmp) = crate::rpc::features::tests::test_state();
         let root = tmp.join("ws");
         std::fs::create_dir_all(root.join("src")).unwrap();
