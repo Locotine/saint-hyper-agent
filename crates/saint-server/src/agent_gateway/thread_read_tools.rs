@@ -139,7 +139,7 @@ fn same_root(a: &str, b: &str) -> bool {
 
 /// TypeScript `isOrdinaryProjectRow`: neither a managed container (its kind says so) nor the
 /// legacy Home chat container.
-fn is_ordinary_project(state: &AppState, project: &Value) -> bool {
+pub(super) fn is_ordinary_project(state: &AppState, project: &Value) -> bool {
     if project["kind"].as_str().unwrap_or("project") != "project" {
         return false;
     }
@@ -154,6 +154,7 @@ fn is_ordinary_project(state: &AppState, project: &Value) -> bool {
 
 fn snapshot(state: &AppState) -> Result<Value, ToolFailure> {
     crate::rpc::orchestration::build_snapshot(state, true)
+        .map(super::scoped_snapshot)
         .map_err(|error| ToolFailure::Text(error.message))
 }
 
@@ -501,6 +502,7 @@ fn read_thread(state: &Arc<AppState>, args: &Value) -> ToolResult {
         .map_err(|_| ToolFailure::Text("Database lock poisoned".into()))?
         .get_thread_json(&thread_id)
         .map_err(|e| ToolFailure::Text(e.to_string()))?
+        .filter(|_| super::thread_visible(state, &thread_id))
         .ok_or_else(|| ToolFailure::Text(format!("Thread \"{thread_id}\" was not found.")))?;
     summarize_thread_detail(&thread, args)
 }
@@ -670,6 +672,7 @@ async fn wait_for_threads(
     let mut pins = Vec::new();
     for (index, thread_id) in thread_ids.iter().enumerate() {
         let shell = db_read(state, |db| db.get_thread_shell_json(thread_id))?
+            .filter(|_| super::thread_visible(state, thread_id))
             .ok_or_else(|| thread_not_found(thread_id))?;
         let latest = &shell["latestTurn"];
         let run_id = run_ids
@@ -733,6 +736,7 @@ async fn wait_for_threads(
         });
         if let (true, Some(run)) = (*terminal, pin.run_id.as_deref()) {
             let detail = db_read(state, |db| db.get_thread_json(&pin.thread_id))?
+                .filter(|_| super::thread_visible(state, &pin.thread_id))
                 .ok_or_else(|| thread_not_found(&pin.thread_id))?;
             let assistant = detail["messages"].as_array().and_then(|messages| {
                 messages

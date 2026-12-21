@@ -127,6 +127,90 @@ fn build_flow_spec_for_start(payload: &Value) -> Result<Value, RpcError> {
     )
 }
 
+/// The desktop whose to-dos a request sees on a client-scoped server.
+fn todo_scope(state: &AppState, client_scope: Option<&str>) -> Option<String> {
+    crate::client_access::ownership_scope(state, client_scope)
+}
+
+/// TypeScript reports `TodoServiceError` messages as they are; a request that does not match
+/// the contract is refused as invalid input.
+fn todo_rpc_error(error: crate::todo_service::TodoError) -> RpcError {
+    match error {
+        crate::todo_service::TodoError::Invalid(message) => {
+            RpcError::with_code(message, "INVALID_INPUT")
+        }
+        crate::todo_service::TodoError::Service(message) => RpcError::new(message),
+    }
+}
+
+/// `todo.subscribe` (TypeScript `streamChanges` behind `scopeTodoEvents`): subscribes before
+/// reading the snapshot so no change falls between them, and a scoped desktop sees only its
+/// own to-dos and the deletion of one it was shown.
+fn spawn_todo_stream(
+    state: Arc<AppState>,
+    scope: Option<String>,
+    request_id: String,
+    out_tx: mpsc::Sender<String>,
+) -> RpcOutcome {
+    let handle = tokio::spawn(async move {
+        let mut rx = state.events.todos.subscribe();
+        loop {
+            let snapshot = match crate::todo_service::list(&state, scope.as_deref()) {
+                Ok(todos) => todos,
+                Err(error) => {
+                    let _ = out_tx
+                        .send(crate::rpc_ws::encode_exit_err(
+                            &request_id,
+                            &todo_rpc_error(error),
+                        ))
+                        .await;
+                    return;
+                }
+            };
+            let mut shown: std::collections::HashSet<String> = snapshot
+                .iter()
+                .filter_map(|todo| todo["id"].as_str().map(ToString::to_string))
+                .collect();
+            let chunk = json!({ "type": "snapshot", "todos": snapshot });
+            if out_tx.send(encode_chunk(&request_id, chunk)).await.is_err() {
+                return;
+            }
+            loop {
+                let event = tokio::select! {
+                    _ = out_tx.closed() => return,
+                    event = rx.recv() => event,
+                };
+                let event: Value = match event {
+                    Ok(event) => event,
+                    // Missed changes: start over from a fresh snapshot.
+                    Err(broadcast::error::RecvError::Lagged(_)) => break,
+                    Err(broadcast::error::RecvError::Closed) => return,
+                };
+                let forward = match (scope.as_deref(), event["type"].as_str()) {
+                    (None, _) => true,
+                    (Some(scope), Some("todo-upserted")) => {
+                        let mine = event["todo"]["ownerClientId"].as_str() == Some(scope);
+                        if mine {
+                            if let Some(id) = event["todo"]["id"].as_str() {
+                                shown.insert(id.to_string());
+                            }
+                        }
+                        mine
+                    }
+                    (Some(_), Some("todo-deleted")) => {
+                        event["todoId"].as_str().is_some_and(|id| shown.remove(id))
+                    }
+                    (Some(_), _) => false,
+                };
+                if forward && out_tx.send(encode_chunk(&request_id, event)).await.is_err() {
+                    return;
+                }
+            }
+        }
+    });
+    RpcOutcome::Stream(handle)
+}
+
 fn spawn_filtered_project_agent_stream(
     state: Arc<AppState>,
     project_id: String,
@@ -218,19 +302,12 @@ pub async fn handle_with_scope(
         "terminal.subscribeEvents" => {
             spawn_broadcast_stream(state.terminal.subscribe(), request_id, out_tx)
         }
-        "todo.subscribe" => {
-            let todos = state
-                .db
-                .as_ref()
-                .and_then(|db| db.lock().ok()?.list_todos_json().ok())
-                .unwrap_or_default();
-            spawn_snapshot_broadcast_stream(
-                json!({ "type": "snapshot", "todos": todos }),
-                state.events.todos.subscribe(),
-                request_id,
-                out_tx,
-            )
-        }
+        "todo.subscribe" => spawn_todo_stream(
+            state.clone(),
+            crate::client_access::ownership_scope(&state, scope_ref),
+            request_id,
+            out_tx,
+        ),
         "automation.subscribe" => {
             let (definitions, runs, memories) = state
                 .db
@@ -505,122 +582,38 @@ pub async fn handle_with_scope(
         }
 
         // --- Todos ---
-        "todo.create" => {
-            let res = (|| {
-                let title = req_str(&payload, "title")?;
-                let id = req_str(&payload, "id")?;
-                let notes = payload.get("notes").and_then(Value::as_str).unwrap_or("");
-                let priority = payload
-                    .get("priority")
-                    .and_then(Value::as_str)
-                    .unwrap_or("none");
-                let project_id = payload.get("projectId").and_then(Value::as_str);
-                let due_date = payload.get("dueDate").and_then(Value::as_str);
-                let db = state
-                    .db
-                    .as_ref()
-                    .ok_or_else(|| RpcError::new("DB unavailable"))?;
-                let todo = db
-                    .lock()
-                    .unwrap()
-                    .create_todo(id, title, notes, priority, project_id, due_date)
-                    .map_err(|e| RpcError::new(e.to_string()))?;
-                let _ = state
-                    .events
-                    .todos
-                    .send(json!({ "type": "todo-upserted", "todo": todo }));
-                Ok(todo)
-            })();
-            RpcOutcome::Unary(res)
-        }
-        "todo.list" => {
-            let todos = state
-                .db
-                .as_ref()
-                .and_then(|db| db.lock().ok()?.list_todos_json().ok())
-                .unwrap_or_default();
-            RpcOutcome::Unary(Ok(json!({ "todos": todos })))
-        }
-        "todo.update" => {
-            let res = (|| {
-                let id = req_str(&payload, "id")?;
-                let title = payload.get("title").and_then(Value::as_str);
-                let notes = payload.get("notes").and_then(Value::as_str);
-                let priority = payload.get("priority").and_then(Value::as_str);
-                let completed = payload.get("completed").and_then(Value::as_bool);
-                let project_id = payload
-                    .get("projectId")
-                    .map(|v| v.as_str().filter(|s| !s.trim().is_empty()));
-                let due_date = payload
-                    .get("dueDate")
-                    .map(|v| v.as_str().filter(|s| !s.trim().is_empty()));
-                let thread_id = payload
-                    .get("threadId")
-                    .map(|v| v.as_str().filter(|s| !s.trim().is_empty()));
-                let delegation_base_turn_id = payload
-                    .get("delegationBaseTurnId")
-                    .map(|v| v.as_str().filter(|s| !s.trim().is_empty()));
-                let expected_thread_id = payload
-                    .get("expectedThreadId")
-                    .map(|v| v.as_str().filter(|s| !s.trim().is_empty()));
-                let db = state
-                    .db
-                    .as_ref()
-                    .ok_or_else(|| RpcError::new("DB unavailable"))?;
-                let updated = db
-                    .lock()
-                    .unwrap()
-                    .update_todo_full(
-                        id,
-                        title,
-                        notes,
-                        priority,
-                        completed,
-                        project_id,
-                        due_date,
-                        thread_id,
-                        delegation_base_turn_id,
-                        expected_thread_id,
+        "todo.create" => RpcOutcome::Unary(
+            crate::todo_service::decode_create(&payload)
+                .and_then(|input| {
+                    crate::todo_service::create(
+                        &state,
+                        &input,
+                        todo_scope(&state, scope_ref).as_deref(),
                     )
-                    .map_err(|e| RpcError::new(e.to_string()))?
-                    .ok_or_else(|| {
-                        if expected_thread_id.is_some() {
-                            RpcError::with_code(
-                                "Todo thread assignment changed concurrently.",
-                                "CONFLICT",
-                            )
-                        } else {
-                            RpcError::with_code(format!("Todo not found: {id}"), "NOT_FOUND")
-                        }
-                    })?;
-                let _ = state
-                    .events
-                    .todos
-                    .send(json!({ "type": "todo-upserted", "todo": updated }));
-                Ok(updated)
-            })();
-            RpcOutcome::Unary(res)
-        }
-        "todo.delete" => {
-            let res = (|| {
-                let id = req_str(&payload, "id")?;
-                let db = state
-                    .db
-                    .as_ref()
-                    .ok_or_else(|| RpcError::new("DB unavailable"))?;
-                let _ = db
-                    .lock()
-                    .unwrap()
-                    .delete_todo(id)
-                    .map_err(|e| RpcError::new(e.to_string()))?;
-                let _ = state
-                    .events
-                    .todos
-                    .send(json!({ "type": "todo-deleted", "todoId": id }));
-                Ok(Value::Null)
-            })();
-            RpcOutcome::Unary(res)
-        }
+                })
+                .map_err(todo_rpc_error),
+        ),
+        "todo.list" => RpcOutcome::Unary(
+            crate::todo_service::list(&state, todo_scope(&state, scope_ref).as_deref())
+                .map(|todos| json!({ "todos": todos }))
+                .map_err(todo_rpc_error),
+        ),
+        "todo.update" => RpcOutcome::Unary(
+            crate::todo_service::decode_update(&payload)
+                .and_then(|input| {
+                    crate::todo_service::update(
+                        &state,
+                        &input,
+                        todo_scope(&state, scope_ref).as_deref(),
+                    )
+                })
+                .map_err(todo_rpc_error),
+        ),
+        "todo.delete" => RpcOutcome::Unary(req_str(&payload, "id").and_then(|id| {
+            crate::todo_service::delete(&state, id.trim(), todo_scope(&state, scope_ref).as_deref())
+                .map(|()| Value::Null)
+                .map_err(todo_rpc_error)
+        })),
 
         // --- Automations ---
         "automation.create" => {

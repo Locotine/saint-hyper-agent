@@ -802,16 +802,27 @@ mod tests {
         );
 
         // Todo CRUD
-        store
-            .create_todo("td-1", "Test Rust", "notes", "high", None, None)
-            .expect("create todo");
+        let todo = serde_json::json!({
+            "id": "td-1", "title": "Test Rust", "notes": "notes", "priority": "high",
+            "projectId": null, "dueDate": null, "threadId": null, "delegationBaseTurnId": null,
+            "linkedAt": null, "completedAt": null, "createdAt": "2026-01-01T00:00:00.000Z",
+            "updatedAt": "2026-01-01T00:00:00.000Z", "ownerClientId": null,
+        });
+        assert!(store.insert_todo(&todo).expect("create todo").is_some());
+        assert!(store.insert_todo(&todo).expect("retry todo").is_none());
         assert_eq!(store.list_todos_json().expect("list todos").len(), 1);
-        let updated = store
-            .update_todo("td-1", Some("Updated"), None, None, Some(true))
+        let mut changed = todo.clone();
+        changed["title"] = serde_json::json!("Updated");
+        changed["updatedAt"] = serde_json::json!("2026-01-01T00:00:01.000Z");
+        let saved = store
+            .save_todo(&changed, "2026-01-01T00:00:00.000Z")
             .expect("update todo")
             .expect("found");
-        assert_eq!(updated["title"], "Updated");
-        assert!(updated["completedAt"].is_string());
+        assert_eq!(saved["title"], "Updated");
+        assert!(store
+            .save_todo(&changed, "2026-01-01T00:00:00.000Z")
+            .expect("stale update")
+            .is_none());
         assert!(store.delete_todo("td-1").expect("delete todo"));
 
         // Ledger hash-chain verify

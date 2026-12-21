@@ -14,6 +14,7 @@ mod diagnostic_tools;
 mod flow_tools;
 mod target;
 mod thread_read_tools;
+mod todo_tools;
 mod tool_input;
 
 use automation_tools::require_thread_shell;
@@ -23,6 +24,44 @@ use automation_tools::require_thread_shell;
 pub(crate) struct GatewayCaller {
     pub thread_id: String,
     pub turn_id: Option<String>,
+}
+
+tokio::task_local! {
+    /// The remote desktop a running tool acts for (TypeScript `CurrentClientScope`).
+    static CALLER_SCOPE: Option<String>;
+}
+
+/// The desktop the running tool acts for on a client-scoped server; `None` sees everything.
+pub(super) fn caller_scope() -> Option<String> {
+    CALLER_SCOPE.try_with(Clone::clone).ok().flatten()
+}
+
+/// TypeScript `callerClientScope`: on a client-scoped server, the owner of the caller thread's
+/// project. A project from before scoping has no owner and stays unscoped.
+fn scope_of_caller(state: &AppState, caller: &GatewayCaller) -> Option<String> {
+    if !state.config.client_scoped {
+        return None;
+    }
+    crate::client_access::ClientReadModel::load(state)
+        .thread_owner(&caller.thread_id)
+        .flatten()
+        .map(ToString::to_string)
+}
+
+/// TypeScript `clientScopedSnapshotQuery`: a thread of another desktop does not exist for the
+/// running tool.
+pub(super) fn thread_visible(state: &AppState, thread_id: &str) -> bool {
+    caller_scope().map_or(true, |scope| {
+        crate::client_access::ClientReadModel::load(state).owns_thread(&scope, thread_id)
+    })
+}
+
+/// A snapshot narrowed to the running tool's desktop.
+pub(super) fn scoped_snapshot(snapshot: Value) -> Value {
+    match caller_scope() {
+        Some(scope) => crate::client_access::scope_snapshot_to_client(snapshot, &scope),
+        None => snapshot,
+    }
 }
 
 /// TypeScript `PROVIDER_SESSION_CAPABILITIES`: what every provider session may do.
@@ -44,6 +83,7 @@ pub(crate) enum ToolGroup {
     Diagnostics,
     Flow,
     ThreadRead,
+    Todo,
 }
 
 /// One gateway tool: its served definition and the rules checked before its handler runs.
@@ -196,6 +236,8 @@ fn tools() -> &'static [GatewayTool] {
         tools.extend(diagnostic_tools::tools());
         tools.extend(automation_tools::tools());
         tools.extend(flow_tools::tools());
+        // TypeScript serves the to-do tools after the kanban tools, near the end.
+        tools.extend(todo_tools::tools());
         tools
     })
 }
@@ -295,14 +337,28 @@ pub(crate) async fn call(
         )));
     }
     let args = if args.is_object() { args } else { json!({}) };
-    let outcome = match tool.group {
-        ToolGroup::Automation => automation_tools::call(state, caller, name, &args).await,
-        ToolGroup::Diagnostics => diagnostic_tools::call(state, caller, name, &args).await,
-        ToolGroup::Flow => flow_tools::call(state, caller, name, &args).await,
-        ToolGroup::ThreadRead => thread_read_tools::call(state, caller, name, &args).await,
-    };
+    let scope = scope_of_caller(state, caller);
+    let outcome = CALLER_SCOPE
+        .scope(scope, dispatch(state, caller, tool.group, name, &args))
+        .await;
     Some(match outcome {
         Ok(value) => tool_result_json(&value),
         Err(failure) => tool_result_failure(&failure),
     })
+}
+
+async fn dispatch(
+    state: &std::sync::Arc<AppState>,
+    caller: &GatewayCaller,
+    group: ToolGroup,
+    name: &str,
+    args: &Value,
+) -> Result<Value, ToolFailure> {
+    match group {
+        ToolGroup::Automation => automation_tools::call(state, caller, name, args).await,
+        ToolGroup::Diagnostics => diagnostic_tools::call(state, caller, name, args).await,
+        ToolGroup::Flow => flow_tools::call(state, caller, name, args).await,
+        ToolGroup::ThreadRead => thread_read_tools::call(state, caller, name, args).await,
+        ToolGroup::Todo => todo_tools::call(state, caller, name, args).await,
+    }
 }

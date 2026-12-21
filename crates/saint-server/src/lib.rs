@@ -33,6 +33,7 @@ pub mod rpc;
 pub mod rpc_ws;
 pub mod runtime_monitor;
 pub mod thread_diagnostics;
+pub(crate) mod todo_service;
 pub mod voice_transcription;
 pub mod workspace;
 pub mod ws_proxy;

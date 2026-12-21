@@ -1,0 +1,115 @@
+[
+  {
+    "name": "saint_create_todo",
+    "description": "Add a to-do to the user's Tasks list, also shown in Inbox when due. Use it when the user asks to note, remember, or add a task or to-do for later. It records the to-do only: no thread is created and no agent starts working. To start work now use saint_create_thread; for scheduled or recurring work use saint_create_automation. requestId is required and a retry with the same requestId returns the same to-do.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "requestId": { "type": "string", "maxLength": 256, "description": "Idempotency key." },
+        "title": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "What needs doing, as one line."
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 10000,
+          "description": "Optional details. An agent the to-do is later handed to receives them."
+        },
+        "priority": {
+          "type": "string",
+          "enum": ["none", "low", "medium", "high", "urgent"],
+          "description": "Defaults to \"none\"."
+        },
+        "dueDate": {
+          "type": "string",
+          "description": "Due day in the user's calendar, as YYYY-MM-DD."
+        },
+        "projectId": {
+          "type": ["string", "null"],
+          "description": "Project the to-do is filed under. Defaults to your own thread's project; pass null when the to-do is not about that project."
+        }
+      },
+      "required": ["requestId", "title"],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Add a to-do",
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    },
+    "requiredCapability": "thread:write",
+    "requiresActiveTurn": true
+  },
+  {
+    "name": "saint_list_todos",
+    "description": "List the user's to-dos from the Tasks list. Completed ones are hidden unless includeCompleted is true. Returns at most 200 and reports truncated when there are more; notes are cut to 500 characters unless todoId selects one to-do.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "includeCompleted": { "type": "boolean" },
+        "projectId": { "type": "string", "description": "Only to-dos filed under this project." },
+        "todoId": {
+          "type": "string",
+          "description": "Return only this to-do, completed or not, with its full notes."
+        }
+      },
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "List to-dos",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    },
+    "requiredCapability": "thread:read",
+    "requiresActiveTurn": false
+  },
+  {
+    "name": "saint_update_todo",
+    "description": "Edit a to-do in the user's Tasks list, or mark it done or not done. Only the fields you send change. Get todoId from saint_list_todos. Handing a to-do to a chat and deleting it stay with the user in the Tasks view.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "todoId": { "type": "string" },
+        "title": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "What needs doing, as one line."
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 10000,
+          "description": "Optional details. An agent the to-do is later handed to receives them."
+        },
+        "priority": { "type": "string", "enum": ["none", "low", "medium", "high", "urgent"] },
+        "dueDate": {
+          "type": ["string", "null"],
+          "description": "Due day in the user's calendar, as YYYY-MM-DD. Pass null to clear it."
+        },
+        "projectId": {
+          "type": ["string", "null"],
+          "description": "Project the to-do is filed under. Pass null to file it under none."
+        },
+        "completed": {
+          "type": "boolean",
+          "description": "true marks the to-do done; false reopens it."
+        }
+      },
+      "required": ["todoId"],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Update a to-do",
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false
+    },
+    "requiredCapability": "thread:write",
+    "requiresActiveTurn": true
+  }
+]

@@ -240,6 +240,7 @@ pub(super) fn require_thread_shell(
     thread_id: &str,
 ) -> Result<Value, ToolFailure> {
     db_read(state, |db| db.get_thread_shell_json(thread_id))?
+        .filter(|_| super::thread_visible(state, thread_id))
         .ok_or_else(|| format!("Thread \"{thread_id}\" was not found.").into())
 }
 
@@ -1236,7 +1237,8 @@ mod tests {
         };
         let served = agent_gateway::definitions(&state, Some(&caller));
         // TypeScript order: 5 thread reads, 4 diagnostics, 7 automations, then flows.
-        assert_eq!(served.len(), 21);
+        assert_eq!(served.len(), 24);
+        assert_eq!(served[23]["name"], "saint_update_todo");
         assert_eq!(served[0]["name"], "saint_context");
         assert_eq!(served[5]["name"], "saint_read_thread_activity");
         assert_eq!(served[8]["name"], "saint_diagnose_thread");

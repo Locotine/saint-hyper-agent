@@ -2042,198 +2042,96 @@ impl SqliteStore {
     }
 
     // -----------------------------------------------------------------------
-    // Todos
+    // Todos (TypeScript `TodoRepository.ts`)
     // -----------------------------------------------------------------------
 
-    pub fn create_todo(
-        &self,
-        todo_id: &str,
-        title: &str,
-        notes: &str,
-        priority: &str,
-        project_id: Option<&str>,
-        due_date: Option<&str>,
-    ) -> Result<Value, SqliteStoreError> {
-        let now = now_iso();
-        self.conn.execute(
-            "INSERT INTO todos (todo_id, title, notes, priority, project_id, due_date, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
-            params![todo_id, title, notes, priority, project_id, due_date, now],
-        )?;
-        Ok(json!({
-            "id": todo_id,
-            "title": title,
-            "notes": notes,
-            "priority": priority,
-            "projectId": project_id,
-            "dueDate": due_date,
-            "threadId": Value::Null,
-            "delegationBaseTurnId": Value::Null,
-            "linkedAt": Value::Null,
-            "completedAt": Value::Null,
-            "createdAt": now,
-            "updatedAt": now,
-            "ownerClientId": Value::Null,
-        }))
-    }
-
+    /// Every to-do, oldest first.
     pub fn list_todos_json(&self) -> Result<Vec<Value>, SqliteStoreError> {
-        let mut stmt = self.conn.prepare(
-            "SELECT todo_id, title, notes, priority, project_id, due_date, thread_id, delegation_base_turn_id, linked_at, completed_at, created_at, updated_at, owner_client_id
-             FROM todos ORDER BY created_at DESC",
-        )?;
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {TODO_COLUMNS} FROM todos ORDER BY created_at ASC, todo_id ASC"
+        ))?;
         let rows = stmt
-            .query_map([], |r| {
-                Ok(json!({
-                    "id": r.get::<_, String>(0)?,
-                    "title": r.get::<_, String>(1)?,
-                    "notes": r.get::<_, String>(2)?,
-                    "priority": r.get::<_, String>(3)?,
-                    "projectId": r.get::<_, Option<String>>(4)?,
-                    "dueDate": r.get::<_, Option<String>>(5)?,
-                    "threadId": r.get::<_, Option<String>>(6)?,
-                    "delegationBaseTurnId": r.get::<_, Option<String>>(7)?,
-                    "linkedAt": r.get::<_, Option<String>>(8)?,
-                    "completedAt": r.get::<_, Option<String>>(9)?,
-                    "createdAt": r.get::<_, String>(10)?,
-                    "updatedAt": r.get::<_, String>(11)?,
-                    "ownerClientId": r.get::<_, Option<String>>(12)?,
-                }))
-            })?
+            .query_map([], todo_row)?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
     }
 
-    pub fn update_todo(
-        &self,
-        todo_id: &str,
-        title: Option<&str>,
-        notes: Option<&str>,
-        priority: Option<&str>,
-        completed: Option<bool>,
-    ) -> Result<Option<Value>, SqliteStoreError> {
-        let now = now_iso();
-        let completed_at = match completed {
-            Some(true) => Some(Some(now.clone())),
-            Some(false) => Some(None),
-            None => None,
-        };
-        if let Some(ca) = completed_at {
-            self.conn.execute(
-                "UPDATE todos SET title = COALESCE(?1, title), notes = COALESCE(?2, notes), priority = COALESCE(?3, priority), completed_at = ?4, updated_at = ?5 WHERE todo_id = ?6",
-                params![title, notes, priority, ca, now, todo_id],
-            )?;
-        } else {
-            self.conn.execute(
-                "UPDATE todos SET title = COALESCE(?1, title), notes = COALESCE(?2, notes), priority = COALESCE(?3, priority), updated_at = ?4 WHERE todo_id = ?5",
-                params![title, notes, priority, now, todo_id],
-            )?;
-        }
+    pub fn get_todo_json(&self, todo_id: &str) -> Result<Option<Value>, SqliteStoreError> {
         self.conn
             .query_row(
-                "SELECT todo_id, title, notes, priority, project_id, due_date, thread_id, delegation_base_turn_id, linked_at, completed_at, created_at, updated_at, owner_client_id FROM todos WHERE todo_id = ?1",
+                &format!("SELECT {TODO_COLUMNS} FROM todos WHERE todo_id = ?1"),
                 params![todo_id],
-                |r| {
-                    Ok(json!({
-                        "id": r.get::<_, String>(0)?,
-                        "title": r.get::<_, String>(1)?,
-                        "notes": r.get::<_, String>(2)?,
-                        "priority": r.get::<_, String>(3)?,
-                        "projectId": r.get::<_, Option<String>>(4)?,
-                        "dueDate": r.get::<_, Option<String>>(5)?,
-                        "threadId": r.get::<_, Option<String>>(6)?,
-                        "delegationBaseTurnId": r.get::<_, Option<String>>(7)?,
-                        "linkedAt": r.get::<_, Option<String>>(8)?,
-                        "completedAt": r.get::<_, Option<String>>(9)?,
-                        "createdAt": r.get::<_, String>(10)?,
-                        "updatedAt": r.get::<_, String>(11)?,
-                        "ownerClientId": r.get::<_, Option<String>>(12)?,
-                    }))
-                },
+                todo_row,
             )
             .optional()
             .map_err(Into::into)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn update_todo_full(
-        &self,
-        todo_id: &str,
-        title: Option<&str>,
-        notes: Option<&str>,
-        priority: Option<&str>,
-        completed: Option<bool>,
-        project_id: Option<Option<&str>>,
-        due_date: Option<Option<&str>>,
-        thread_id: Option<Option<&str>>,
-        delegation_base_turn_id: Option<Option<&str>>,
-        expected_thread_id: Option<Option<&str>>,
-    ) -> Result<Option<Value>, SqliteStoreError> {
-        if let Some(expected) = expected_thread_id {
-            let current_thread: Option<String> = self
-                .conn
-                .query_row(
-                    "SELECT thread_id FROM todos WHERE todo_id = ?1",
-                    params![todo_id],
-                    |r| r.get(0),
-                )
-                .optional()?
-                .flatten();
-            if current_thread.as_deref() != expected {
-                return Ok(None);
-            }
-        }
-        let now = now_iso();
-        let updated = self.update_todo(todo_id, title, notes, priority, completed)?;
-        if updated.is_none() {
-            return Ok(None);
-        }
-        if let Some(pid) = project_id {
-            self.conn.execute(
-                "UPDATE todos SET project_id = ?1, updated_at = ?2 WHERE todo_id = ?3",
-                params![pid, now, todo_id],
-            )?;
-        }
-        if let Some(dd) = due_date {
-            self.conn.execute(
-                "UPDATE todos SET due_date = ?1, updated_at = ?2 WHERE todo_id = ?3",
-                params![dd, now, todo_id],
-            )?;
-        }
-        if let Some(tid) = thread_id {
-            let linked_at = tid.map(|_| now.as_str());
-            self.conn.execute(
-                "UPDATE todos SET thread_id = ?1, linked_at = ?2, updated_at = ?3 WHERE todo_id = ?4",
-                params![tid, linked_at, now, todo_id],
-            )?;
-        }
-        if let Some(dbtid) = delegation_base_turn_id {
-            self.conn.execute(
-                "UPDATE todos SET delegation_base_turn_id = ?1, updated_at = ?2 WHERE todo_id = ?3",
-                params![dbtid, now, todo_id],
-            )?;
-        }
+    /// Stores a new to-do; `None` when its id is already stored.
+    pub fn insert_todo(&self, todo: &Value) -> Result<Option<Value>, SqliteStoreError> {
+        let text = |key: &str| todo[key].as_str().map(ToString::to_string);
         self.conn
             .query_row(
-                "SELECT todo_id, title, notes, priority, project_id, due_date, thread_id, delegation_base_turn_id, linked_at, completed_at, created_at, updated_at, owner_client_id FROM todos WHERE todo_id = ?1",
-                params![todo_id],
-                |r| {
-                    Ok(json!({
-                        "id": r.get::<_, String>(0)?,
-                        "title": r.get::<_, String>(1)?,
-                        "notes": r.get::<_, String>(2)?,
-                        "priority": r.get::<_, String>(3)?,
-                        "projectId": r.get::<_, Option<String>>(4)?,
-                        "dueDate": r.get::<_, Option<String>>(5)?,
-                        "threadId": r.get::<_, Option<String>>(6)?,
-                        "delegationBaseTurnId": r.get::<_, Option<String>>(7)?,
-                        "linkedAt": r.get::<_, Option<String>>(8)?,
-                        "completedAt": r.get::<_, Option<String>>(9)?,
-                        "createdAt": r.get::<_, String>(10)?,
-                        "updatedAt": r.get::<_, String>(11)?,
-                        "ownerClientId": r.get::<_, Option<String>>(12)?,
-                    }))
-                },
+                &format!(
+                    "INSERT INTO todos (todo_id, title, notes, priority, project_id, due_date,
+                       thread_id, delegation_base_turn_id, linked_at, completed_at, created_at,
+                       updated_at, owner_client_id)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                     ON CONFLICT (todo_id) DO NOTHING
+                     RETURNING {TODO_COLUMNS}"
+                ),
+                params![
+                    text("id"),
+                    text("title"),
+                    text("notes"),
+                    text("priority"),
+                    text("projectId"),
+                    text("dueDate"),
+                    text("threadId"),
+                    text("delegationBaseTurnId"),
+                    text("linkedAt"),
+                    text("completedAt"),
+                    text("createdAt"),
+                    text("updatedAt"),
+                    text("ownerClientId"),
+                ],
+                todo_row,
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    /// Saves a to-do only while it still has `expected_updated_at`; `None` when it changed.
+    pub fn save_todo(
+        &self,
+        todo: &Value,
+        expected_updated_at: &str,
+    ) -> Result<Option<Value>, SqliteStoreError> {
+        let text = |key: &str| todo[key].as_str().map(ToString::to_string);
+        self.conn
+            .query_row(
+                &format!(
+                    "UPDATE todos SET title = ?2, notes = ?3, priority = ?4, project_id = ?5,
+                       due_date = ?6, thread_id = ?7, delegation_base_turn_id = ?8,
+                       linked_at = ?9, completed_at = ?10, updated_at = ?11
+                     WHERE todo_id = ?1 AND updated_at = ?12
+                     RETURNING {TODO_COLUMNS}"
+                ),
+                params![
+                    text("id"),
+                    text("title"),
+                    text("notes"),
+                    text("priority"),
+                    text("projectId"),
+                    text("dueDate"),
+                    text("threadId"),
+                    text("delegationBaseTurnId"),
+                    text("linkedAt"),
+                    text("completedAt"),
+                    text("updatedAt"),
+                    expected_updated_at,
+                ],
+                todo_row,
             )
             .optional()
             .map_err(Into::into)
@@ -3863,6 +3761,27 @@ pub struct StatsSessionRow {
     pub provider_name: Option<String>,
     pub status: String,
     pub updated_at: String,
+}
+
+const TODO_COLUMNS: &str = "todo_id, title, notes, priority, project_id, due_date, thread_id,
+    delegation_base_turn_id, linked_at, completed_at, created_at, updated_at, owner_client_id";
+
+fn todo_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
+    Ok(json!({
+        "id": r.get::<_, String>(0)?,
+        "title": r.get::<_, String>(1)?,
+        "notes": r.get::<_, String>(2)?,
+        "priority": r.get::<_, String>(3)?,
+        "projectId": r.get::<_, Option<String>>(4)?,
+        "dueDate": r.get::<_, Option<String>>(5)?,
+        "threadId": r.get::<_, Option<String>>(6)?,
+        "delegationBaseTurnId": r.get::<_, Option<String>>(7)?,
+        "linkedAt": r.get::<_, Option<String>>(8)?,
+        "completedAt": r.get::<_, Option<String>>(9)?,
+        "createdAt": r.get::<_, String>(10)?,
+        "updatedAt": r.get::<_, String>(11)?,
+        "ownerClientId": r.get::<_, Option<String>>(12)?,
+    }))
 }
 
 #[cfg(test)]
