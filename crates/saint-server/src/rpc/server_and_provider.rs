@@ -2534,7 +2534,7 @@ fn economy_admission(
     (level, reason)
 }
 
-async fn running_threads(state: &AppState) -> HashSet<String> {
+pub(crate) async fn running_threads(state: &AppState) -> HashSet<String> {
     let mut ids = state.turn_runtime.active_thread_ids().await;
     ids.extend(state.active_turn_cancels.lock().await.keys().cloned());
     ids

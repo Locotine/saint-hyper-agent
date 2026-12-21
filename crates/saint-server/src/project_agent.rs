@@ -4142,6 +4142,230 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_health_loop_flags_silent_unstarted_and_missing_workers() {
+        let (state, tmp) = isolated_state();
+        let (coordinator, automation_id) = configured_hub(&state, &tmp).await;
+        let old = "2020-01-01T00:00:00.000Z";
+        let now = now_iso();
+        {
+            let db = state.db.as_ref().unwrap().lock().unwrap();
+            simulate_heartbeat_on_store(&db, &automation_id);
+            for (id, title) in [("w-silent", "Silent"), ("w-new", "New"), ("w-user", "User")] {
+                db.upsert_thread(
+                    id,
+                    "hub-1",
+                    title,
+                    "{}",
+                    "full-access",
+                    "default",
+                    None,
+                    None,
+                    "local",
+                    &now,
+                    &now,
+                )
+                .unwrap();
+            }
+            for id in ["w-silent", "w-user"] {
+                db.upsert_thread_session(
+                    id,
+                    "running",
+                    Some("codex"),
+                    None,
+                    "full-access",
+                    Some("turn-1"),
+                    None,
+                    old,
+                )
+                .unwrap();
+            }
+            db.record_managed_workers(&saint_sqlite::repo_hub_work::ManagedWorkerBatch {
+                project_id: "hub-1",
+                coordinator_thread_id: &coordinator,
+                request_id: "r",
+                batch_id: "b",
+                threads: &[
+                    ("w-silent".into(), "Silent".into(), None),
+                    ("w-new".into(), "New".into(), None),
+                    ("w-user".into(), "User".into(), None),
+                    ("w-gone".into(), "Gone".into(), None),
+                ],
+                now: old,
+            })
+            .unwrap()
+            .unwrap();
+            for (id, patch) in [
+                ("w-silent", json!({ "recoveriesUsed": 2 })),
+                ("w-user", json!({ "activeTurnOrigin": "user" })),
+            ] {
+                let mut worker = db
+                    .find_project_agent_managed_worker_by_thread(id)
+                    .unwrap()
+                    .unwrap();
+                let stamp = worker["updatedAt"].as_str().unwrap().to_string();
+                for (key, value) in patch.as_object().unwrap() {
+                    worker[key] = value.clone();
+                }
+                assert!(db
+                    .save_project_agent_managed_worker_monitor(&worker, &stamp)
+                    .unwrap());
+            }
+        }
+        for id in ["w-silent", "w-user"] {
+            let (tx, _rx) = tokio::sync::oneshot::channel();
+            state
+                .active_turn_cancels
+                .lock()
+                .await
+                .insert(id.to_string(), tx);
+        }
+        let shared = std::sync::Arc::new(state.clone());
+        worker_monitor::inspect_worker_health(&shared).await;
+        let summaries: Vec<String> = state
+            .db
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .list_thread_activities_json(&coordinator)
+            .unwrap()
+            .into_iter()
+            .filter(|a| {
+                a["kind"]
+                    .as_str()
+                    .is_some_and(|k| k.starts_with("saint.worker"))
+            })
+            .map(|a| a["summary"].as_str().unwrap().to_string())
+            .collect();
+        for expected in [
+            "\u{26a0} Silent has not reported for over 10 minutes",
+            "\u{2717} Silent needs you \u{2014} automatic recovery is exhausted",
+            "\u{26a0} New never started \u{2014} no session or turn within 3 minutes",
+            "\u{2717} New needs you \u{2014} automatic recovery is exhausted",
+            "\u{2717} Gone went missing",
+        ] {
+            assert!(
+                summaries.iter().any(|s| s == expected),
+                "{expected}: {summaries:?}"
+            );
+        }
+        assert!(
+            !summaries.iter().any(|s| s.contains("User")),
+            "{summaries:?}"
+        );
+        let workers = state
+            .db
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .list_project_agent_managed_workers("hub-1")
+            .unwrap();
+        let by = |id: &str| {
+            workers
+                .iter()
+                .find(|w| w["threadId"] == id)
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(by("w-silent")["stuckKind"], "silent");
+        assert_eq!(by("w-silent")["needsYou"], true);
+        assert_eq!(by("w-new")["stuckKind"], "never-started");
+        assert_eq!(by("w-gone")["settleOutcome"], "missing");
+        assert!(by("w-user")["stuckKind"].is_null());
+
+        // A second pass posts nothing new.
+        worker_monitor::inspect_worker_health(&shared).await;
+        let again = state
+            .db
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .list_thread_activities_json(&coordinator)
+            .unwrap()
+            .into_iter()
+            .filter(|a| {
+                a["kind"]
+                    .as_str()
+                    .is_some_and(|k| k.starts_with("saint.worker"))
+            })
+            .count();
+        assert_eq!(again, summaries.len());
+        drop(state);
+        let _ = std::fs::remove_dir_all(tmp);
+    }
+
+    #[tokio::test]
+    async fn runtime_events_keep_activity_stamps_and_tools_in_flight() {
+        let (state, tmp) = isolated_state();
+        let now = now_iso();
+        {
+            let db = state.db.as_ref().unwrap().lock().unwrap();
+            db.upsert_thread_session(
+                "rt-1",
+                "running",
+                Some("codex"),
+                None,
+                "full-access",
+                Some("turn-1"),
+                None,
+                "2020-01-01T00:00:00.000Z",
+            )
+            .unwrap();
+        }
+        let shared = std::sync::Arc::new(state.clone());
+        let activity = |seq: i64, kind: &str, payload: Value| {
+            domain_event(
+                seq,
+                "thread.activity-appended",
+                json!({ "threadId": "rt-1", "activity": {
+                    "id": format!("a-{seq}"), "kind": kind, "turnId": "turn-1",
+                    "payload": payload, "createdAt": now,
+                } }),
+            )
+        };
+        let tools = |state: &AppState| {
+            state
+                .db
+                .as_ref()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .list_thread_tools_in_flight("rt-1")
+                .unwrap()
+        };
+        wake::handle_orchestration_event(
+            &shared,
+            &activity(401, "tool.started", json!({ "toolUseId": "tu-1" })),
+        )
+        .await;
+        let in_flight = tools(&state);
+        assert_eq!(in_flight.len(), 1);
+        assert_eq!(in_flight[0].0, "tu-1");
+        assert_eq!(in_flight[0].1.as_deref(), Some("turn-1"));
+        let session = state
+            .db
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .get_thread_session_json("rt-1")
+            .unwrap()
+            .unwrap();
+        assert!(session["lastActivityAt"].as_str().unwrap() > "2021");
+        assert!(session["lastProgressAt"].as_str().unwrap() > "2021");
+        wake::handle_orchestration_event(
+            &shared,
+            &activity(402, "tool.completed", json!({ "toolUseId": "tu-1" })),
+        )
+        .await;
+        assert!(tools(&state).is_empty());
+        drop(state);
+        let _ = std::fs::remove_dir_all(tmp);
+    }
+
+    #[tokio::test]
     async fn settled_workers_report_post_rows_and_roll_up_their_batch() {
         let (state, tmp) = isolated_state();
         let (coordinator, automation_id) = configured_hub(&state, &tmp).await;

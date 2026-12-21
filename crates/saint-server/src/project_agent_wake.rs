@@ -159,6 +159,16 @@ pub(crate) fn spawn_wake_reactor(state: Arc<AppState>) {
         return;
     }
     let mut events = state.events.orchestration.subscribe();
+    // TypeScript runs the worker health inspection as its own fiber every 60 seconds.
+    let health_state = state.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(super::worker_monitor::WORKER_HEALTH_INTERVAL);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            super::worker_monitor::inspect_worker_health(&health_state).await;
+        }
+    });
     tokio::spawn(async move {
         reconcile_all(&state).await;
         let mut tick = tokio::time::interval(WAKE_TICK);
@@ -205,6 +215,7 @@ pub(crate) async fn handle_orchestration_event(state: &Arc<AppState>, event: &Va
     let Some(event_type) = event["type"].as_str() else {
         return;
     };
+    super::worker_monitor::track_runtime_activity(state, event);
     let sequence = event["sequence"].as_i64().unwrap_or_default();
     let payload = &event["payload"];
     let Some(thread_id) = payload["threadId"].as_str() else {
@@ -254,21 +265,47 @@ pub(crate) async fn handle_orchestration_event(state: &Arc<AppState>, event: &Va
     } else {
         return;
     };
-    match ingest_settled_thread_event(state, &input) {
-        Ok(Some(ingested)) => {
-            if let Some(tracked) = &ingested.tracked {
-                super::worker_monitor::record_tracked_event(state, tracked).await;
-            }
-            if ingested.wake {
-                let project_id = ingested.project_id;
-                if let Err(err) = process_pending_wakes(state, &project_id).await {
-                    tracing::warn!(%project_id, %err, "project coordinator wake failed");
-                }
-            }
-        }
-        Ok(None) => {}
-        Err(err) => tracing::warn!(%thread_id, %err, "failed to record hub thread event"),
+    if let Err(err) = ingest_and_follow(state, &input).await {
+        tracing::warn!(%thread_id, %err, "failed to record hub thread event");
     }
+}
+
+/// Records one hub thread event, then its settlement report, monitor rows and wake.
+async fn ingest_and_follow(state: &Arc<AppState>, input: &SettledEvent<'_>) -> Result<(), String> {
+    let Some(ingested) = ingest_settled_thread_event(state, input)? else {
+        return Ok(());
+    };
+    if let Some(tracked) = &ingested.tracked {
+        super::worker_monitor::record_tracked_event(state, tracked).await;
+    }
+    if ingested.wake {
+        let project_id = ingested.project_id;
+        if let Err(err) = process_pending_wakes(state, &project_id).await {
+            tracing::warn!(%project_id, %err, "project coordinator wake failed");
+        }
+    }
+    Ok(())
+}
+
+/// A health-loop finding (`worker.missing`, `worker.silent`, …) recorded like any other
+/// settled thread event.
+pub(super) async fn ingest_health_event(
+    state: &Arc<AppState>,
+    thread_id: &str,
+    source_event_id: String,
+    event_type: &str,
+) -> Result<(), String> {
+    ingest_and_follow(
+        state,
+        &SettledEvent {
+            thread_id,
+            source_event_id,
+            event_type,
+            checkpoint_status: None,
+            turn_id: None,
+        },
+    )
+    .await
 }
 
 /// What one recorded hub thread event still needs once the store is released.

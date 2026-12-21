@@ -858,6 +858,97 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// TypeScript `touchLastActivity`: moves the session's activity stamp (and, for an
+    /// event that produced real work, its progress stamp) forward, never backwards.
+    pub fn touch_thread_session_activity(
+        &self,
+        thread_id: &str,
+        activity_at: &str,
+        is_progress: bool,
+    ) -> Result<(), SqliteStoreError> {
+        let sql = if is_progress {
+            "UPDATE projection_thread_sessions SET
+               last_activity_at = MAX(COALESCE(last_activity_at, ?2), ?2),
+               last_progress_at = MAX(COALESCE(last_progress_at, ?2), ?2)
+             WHERE thread_id = ?1"
+        } else {
+            "UPDATE projection_thread_sessions SET
+               last_activity_at = MAX(COALESCE(last_activity_at, ?2), ?2)
+             WHERE thread_id = ?1"
+        };
+        self.conn.execute(sql, params![thread_id, activity_at])?;
+        Ok(())
+    }
+
+    /// TypeScript `markToolStarted`: a tool call in flight counts as activity while it runs.
+    pub fn mark_thread_tool_started(
+        &self,
+        thread_id: &str,
+        item_id: &str,
+        turn_id: Option<&str>,
+        started_at: &str,
+        started_event_id: &str,
+    ) -> Result<(), SqliteStoreError> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO projection_thread_active_tools (
+               thread_id, item_id, turn_id, started_at, started_event_id
+             ) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![thread_id, item_id, turn_id, started_at, started_event_id],
+        )?;
+        Ok(())
+    }
+
+    /// TypeScript `markToolFinished`.
+    pub fn mark_thread_tool_finished(
+        &self,
+        thread_id: &str,
+        item_id: &str,
+    ) -> Result<(), SqliteStoreError> {
+        self.conn.execute(
+            "DELETE FROM projection_thread_active_tools WHERE thread_id = ?1 AND item_id = ?2",
+            params![thread_id, item_id],
+        )?;
+        Ok(())
+    }
+
+    /// TypeScript `clearActiveTools`: every row, or only rows of turns other than
+    /// `except_turn_id`.
+    pub fn clear_thread_active_tools(
+        &self,
+        thread_id: &str,
+        except_turn_id: Option<&str>,
+    ) -> Result<(), SqliteStoreError> {
+        match except_turn_id {
+            None => self.conn.execute(
+                "DELETE FROM projection_thread_active_tools WHERE thread_id = ?1",
+                params![thread_id],
+            )?,
+            Some(turn_id) => self.conn.execute(
+                "DELETE FROM projection_thread_active_tools
+                 WHERE thread_id = ?1 AND (turn_id IS NULL OR turn_id != ?2)",
+                params![thread_id, turn_id],
+            )?,
+        };
+        Ok(())
+    }
+
+    /// TypeScript `getToolInFlight`: `(item_id, turn_id, started_at)`, oldest first.
+    pub fn list_thread_tools_in_flight(
+        &self,
+        thread_id: &str,
+    ) -> Result<Vec<(String, Option<String>, String)>, SqliteStoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT item_id, turn_id, started_at FROM projection_thread_active_tools
+             WHERE thread_id = ?1 ORDER BY started_at ASC, item_id ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![thread_id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
     pub fn get_thread_session_json(
         &self,
         thread_id: &str,
