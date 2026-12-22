@@ -40,6 +40,9 @@ const NAME: &str = "OpenCode";
 const PROVIDER: &str = "opencode";
 /// Silence after which Saint asks whether the session still works.
 const CHECK_AFTER: Duration = Duration::from_secs(15);
+/// How many such questions in a row may stay without an answer. A busy OpenCode can be slow, and
+/// the events still say when the turn ends.
+const UNANSWERED_CHECKS: usize = 3;
 /// Time for a session to wake up after what it waited for has ended.
 const WAKES_WITHIN: Duration = Duration::from_secs(2);
 /// OpenCode may report an idle session between a tool call and the next step.
@@ -143,11 +146,16 @@ impl OpenCodeTurn<'_> {
 enum Stop {
     Interrupted,
     Broken(String),
+    /// Like `Broken`, but the server has not answered at all.
+    Unanswered(String),
 }
 
 impl From<Refused> for Stop {
     fn from(refused: Refused) -> Self {
-        Self::Broken(refused.message)
+        match refused.status {
+            Some(_) => Self::Broken(refused.message),
+            None => Self::Unanswered(refused.message),
+        }
     }
 }
 
@@ -922,6 +930,7 @@ impl<'a> Session<'a> {
     /// Follows the session until it is done.
     async fn follow(&mut self, mut events: Events) -> Result<(), Stop> {
         let mut look_at = Instant::now() + CHECK_AFTER;
+        let mut unanswered = 0;
         loop {
             // The user may take any time to answer.
             let paused = !self.open.is_empty();
@@ -953,7 +962,16 @@ impl<'a> Session<'a> {
                     }
                 },
                 _ = tokio::time::sleep_until(look_at), if !paused => {
-                    if self.check().await? {
+                    let works = match self.check().await {
+                        Err(Stop::Unanswered(_)) if unanswered + 1 < UNANSWERED_CHECKS => {
+                            unanswered += 1;
+                            look_at = Instant::now() + CHECK_AFTER;
+                            continue;
+                        }
+                        checked => checked?,
+                    };
+                    unanswered = 0;
+                    if works {
                         look_at = Instant::now() + CHECK_AFTER;
                     } else if self.roles.values().any(|answers| *answers) {
                         return Ok(());
@@ -1081,8 +1099,10 @@ pub(crate) async fn run_turn(
     let outcome = match ended {
         Ok(()) => Outcome::Completed,
         Err(Stop::Interrupted) => Outcome::Interrupted,
-        Err(Stop::Broken(message)) if !message.is_empty() => Outcome::Failed(message),
-        Err(Stop::Broken(_)) => {
+        Err(Stop::Broken(message) | Stop::Unanswered(message)) if !message.is_empty() => {
+            Outcome::Failed(message)
+        }
+        Err(Stop::Broken(_) | Stop::Unanswered(_)) => {
             let said = server.last_words().await;
             Outcome::Failed(if said.is_empty() {
                 format!("The {NAME} server closed before completing the turn.")
