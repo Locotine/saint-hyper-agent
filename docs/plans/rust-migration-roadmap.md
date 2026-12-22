@@ -177,13 +177,12 @@ Cập nhật ngày 21/12/2026. Mục tiêu là Rust hỗ trợ toàn bộ hành 
   - Đợt này đã sửa `cyberSecurity.status` trả `scanners: []` khi chưa có đánh giá. Khi có đánh giá, Rust vẫn liệt kê scanner theo PATH với trạng thái `pending` dù không chạy chúng.
   - Xong khi: `start` chạy đúng các scanner, ghi scanner run, `status` đọc từ bảng; có test với scanner giả trong PATH.
 - [ ] **W8. Provider adapter.** Rust chạy Codex (app-server), Claude, Antigravity và nhóm ACP. Cần đối chiếu từng adapter TypeScript: `CursorAdapter.ts`, `DevinAdapter.ts`, `DroidAdapter.ts`, `GrokAdapter.ts`, `OmpAdapter.ts`, `OpenCodeAdapter.ts`, `PiAdapter.ts`, `AntigravityAcpAdapter.ts`, cùng `ProviderRuntimeReconciler.ts` và `ProviderHealth.ts`. Ghi nhật ký `provider_runtime_events` như `ProviderRuntimeIngestion.ts`/`ProviderService.ts` (giữ 512 sự kiện được chấp nhận) để `saint_read_thread_runtime_events` và `server.readThreadDiagnostics` (source `runtime`) có dữ liệu.
-  - Payload `context-window.updated`: TypeScript chuẩn hoá mọi bản cập nhật usage thành `ThreadTokenUsageSnapshot` (`usedTokens`, `maxTokens`, `usedPercent`, `lastUsedTokens`, `compactsAutomatically`, `provider`, `usageSessionId`) qua `normalizeCodexTokenUsage` (`CodexAdapter.ts`), `tokenUsageSnapshotFromAcpUsageUpdate` (`AcpRuntimeModel.ts`) và `buildContextWindowActivityPayload` (`providerRuntimeActivityProjection.ts`). Rust ghi nguyên payload của provider:
-    - Codex `thread/tokenUsage/updated`: `provider_runtime.rs`.
-    - ACP `usage_update`: `provider_runtime.rs`.
-    - Claude `message_start` và `result` (`{ usage }`): `rpc/orchestration.rs`.
-    - Chỉ ảnh chụp lúc huỷ lượt Claude là đã chuẩn hoá.
-    - Hệ quả: thanh context của web (`contextWindow.ts` đọc `usedTokens`) và context pressure (`contextUsedFraction`) không đọc được số liệu của Codex, ACP và lượt Claude bình thường.
-    - Sửa cùng `flow_thread_usage` (`saint-sqlite/src/repo.rs`), vì truy vấn này đang đọc dạng thô.
+  - [x] Payload `context-window.updated` theo `ThreadTokenUsageSnapshot` (`token_usage.rs`):
+    - Codex `thread/tokenUsage/updated`: `normalizeCodexTokenUsage`, `usageSessionId` là thread Codex.
+    - ACP `usage_update`: `tokenUsageSnapshotFromAcpUsageUpdate`, `usageSessionId` là session ACP.
+    - Claude `message_start`: snapshot từng lần gọi (`normalizeClaudeTokenUsage`, `tokenAccountingVersion: 1`), đo theo context window lớn nhất mà `result` báo trong process. Vẫn giữ `usage` thô vì flow accounting cộng theo lượt.
+    - Claude cuối lượt: đọc `get_context_usage` như TS (trước chỉ đọc khi huỷ). Snapshot có `compactsAutomatically`, token đầu vào/cache/đầu ra và `provider`.
+    - Còn lệch: summary vẫn là "Context usage updated"/"Claude usage updated" thay vì "Context window updated" của TS (chữ hiển thị, chưa đổi khi chưa được phép). Claude chưa có `claudeCache` và activity `turn.completed` chưa có `modelUsage`/`tokenAccountingVersion`, nên Stats của Claude (`token_delta_ctes.sql`) chưa đếm được. Việc này đi cùng W4.
   - Xong khi: mỗi provider có bảng so sánh model, effort, approval, steer, hủy, resume và usage; khác biệt nào giữ lại thì ghi lý do.
 - [ ] **W9. Text generation không cần đăng nhập bằng tệp.** Digest của Project Agent trong Rust từ chối khi Codex không có đăng nhập bằng tệp (`Codex file-based login required for isolated text generation.`). TypeScript vẫn gọi Codex CLI. Kiểm tra lý do cô lập trong Rust còn đúng không, rồi chọn một hành vi và ghi lại.
 - [ ] **W10. Liên kết tin nhắn người dùng với lượt.** TypeScript ghi `turnId: null` cho tin nhắn người dùng và nối lượt qua `pending_message_id`. Rust ghi `turnId` của lượt vào tin nhắn, và `project_agent_wake.rs`, revert (`orchestration.rs`) đang dựa vào giá trị này. Chuyển sang cách của TypeScript cần sửa các chỗ đọc đó trước.

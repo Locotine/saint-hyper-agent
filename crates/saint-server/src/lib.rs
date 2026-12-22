@@ -18,6 +18,7 @@ pub mod fast_tools_mcp;
 pub mod git_routes;
 pub mod gitlab_auth;
 pub mod harness_policy;
+pub(crate) mod token_usage;
 pub mod http_native;
 pub mod keybindings;
 mod keep_awake;

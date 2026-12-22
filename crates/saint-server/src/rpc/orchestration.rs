@@ -4606,6 +4606,30 @@ fn claude_context_usage_snapshot(usage: &Value) -> Option<Value> {
     if let Some(threshold) = auto_compact {
         out["autoCompactThreshold"] = json!(threshold.round() as i64);
     }
+    // TypeScript: the API usage of the last call, and whether Claude compacts on its own
+    // (context pressure stays quiet when it does).
+    let api = &usage["apiUsage"];
+    let count = |key: &str| api[key].as_f64().filter(|v| v.is_finite()).unwrap_or(0.0);
+    let input = (count("input_tokens") + count("cache_creation_input_tokens") + count("cache_read_input_tokens"))
+        .round()
+        .max(0.0) as i64;
+    let cached = count("cache_read_input_tokens").round().max(0.0) as i64;
+    let output = count("output_tokens").round().max(0.0) as i64;
+    for (value, keys) in [
+        (input, ["inputTokens", "lastInputTokens"]),
+        (cached, ["cachedInputTokens", "lastCachedInputTokens"]),
+        (output, ["outputTokens", "lastOutputTokens"]),
+    ] {
+        if value > 0 {
+            for key in keys {
+                out[key] = json!(value);
+            }
+        }
+    }
+    if let Some(auto) = usage["isAutoCompactEnabled"].as_bool() {
+        out["compactsAutomatically"] = json!(auto);
+    }
+    out["provider"] = json!("claudeAgent");
     Some(out)
 }
 
@@ -5243,6 +5267,8 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
     // Claude reports the process's cumulative `total_cost_usd` on each `result`; the last
     // one is the turn's cost and goes on the `turn.completed` row.
     let mut claude_total_cost_usd: Option<f64> = None;
+    // The largest Claude context window a result reported in this turn's process.
+    let mut claude_context_window: Option<f64> = None;
 
     let mut assistant_msg_id = format!("msg-{}", Uuid::new_v4());
     let mut assistant_created_at = now_iso();
@@ -5699,10 +5725,27 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
                                                     if inner_type == "message_start" {
                                                         if let Some(usage) = inner.and_then(|e| e.pointer("/message/usage"))
                                                             .filter(|u| u["input_tokens"].as_u64().is_some()) {
+                                                            // TypeScript's per-call snapshot (`normalizeClaudeTokenUsage`,
+                                                            // `tokenAccountingVersion: 1`), keeping the raw `usage` that
+                                                            // flow accounting sums per turn.
+                                                            let mut payload = crate::token_usage::normalize_claude_token_usage(
+                                                                usage,
+                                                                claude_context_window,
+                                                            )
+                                                            .and_then(|snapshot| {
+                                                                crate::token_usage::context_window_payload(
+                                                                    snapshot,
+                                                                    "claudeAgent",
+                                                                    observed_resume_id.as_deref(),
+                                                                )
+                                                            })
+                                                            .unwrap_or_else(|| json!({}));
+                                                            payload["tokenAccountingVersion"] = json!(1);
+                                                            payload["usage"] = usage.clone();
                                                             emit_activity(
                                                                 &req.state, &req.thread_id, &req.turn_id, "info",
                                                                 "context-window.updated", "Claude usage updated",
-                                                                json!({ "usage": usage }),
+                                                                payload,
                                                             );
                                                         }
                                                     }
@@ -5856,6 +5899,16 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
                                                     if let Some(cost) = val.get("total_cost_usd").and_then(Value::as_f64) {
                                                         claude_total_cost_usd = Some(cost);
                                                     }
+                                                    // TypeScript `maxClaudeContextWindowFromModelUsage`: later calls
+                                                    // in this process are measured against the largest window.
+                                                    if let Some(window) = val.get("modelUsage").and_then(Value::as_object).and_then(|models| {
+                                                        models
+                                                            .values()
+                                                            .filter_map(|m| m["contextWindow"].as_f64().filter(|w| w.is_finite() && *w > 0.0))
+                                                            .reduce(f64::max)
+                                                    }) {
+                                                        claude_context_window = Some(claude_context_window.map_or(window, |known| known.max(window)));
+                                                    }
                                                     if let Some(usage) = val.get("usage").or_else(|| val.get("modelUsage")) {
                                                         emit_activity(
                                                             &req.state,
@@ -5916,7 +5969,23 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
                                                         }
                                                         if !wrote_steer {
                                                             steer_rx.close();
-                                                            drop(claude_live_stdin.take());
+                                                            // TypeScript reads Claude's own context usage after each
+                                                            // turn: it carries the window, the auto-compact threshold,
+                                                            // and whether Claude compacts by itself.
+                                                            if let Some(mut pipe) = claude_live_stdin.take() {
+                                                                if let Some(snapshot) = read_claude_context_usage(
+                                                                    &mut pipe,
+                                                                    &mut lines,
+                                                                    CLAUDE_CONTEXT_USAGE_TIMEOUT,
+                                                                )
+                                                                .await
+                                                                {
+                                                                    emit_activity(
+                                                                        &req.state, &req.thread_id, &req.turn_id, "info",
+                                                                        "context-window.updated", "Claude usage updated", snapshot,
+                                                                    );
+                                                                }
+                                                            }
                                                         }
                                                     } else if stream_error.is_none() {
                                                         // A steered follow-up comes next: seal this answer as its
@@ -7457,7 +7526,8 @@ mod claude_context_usage_tests {
                     json!({"type":"control_response","response":{"subtype":"success","request_id":"other","response":{"totalTokens":1}}}),
                     json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":{
                         "totalTokens": 20247.4, "maxTokens": 200000, "rawMaxTokens": 200000,
-                        "autoCompactThreshold": 167000, "categories": []
+                        "autoCompactThreshold": 167000, "categories": [], "isAutoCompactEnabled": true,
+                        "apiUsage": {"input_tokens": 5, "cache_read_input_tokens": 20000, "output_tokens": 30}
                     }}}),
                 )
             },
@@ -7473,6 +7543,14 @@ mod claude_context_usage_tests {
                 "usedPercent": 20247.0 / 167000.0 * 100.0,
                 "rawMaxTokens": 200000,
                 "autoCompactThreshold": 167000,
+                "inputTokens": 20005,
+                "lastInputTokens": 20005,
+                "cachedInputTokens": 20000,
+                "lastCachedInputTokens": 20000,
+                "outputTokens": 30,
+                "lastOutputTokens": 30,
+                "compactsAutomatically": true,
+                "provider": "claudeAgent",
             }))
         );
     }
@@ -7517,11 +7595,11 @@ mod claude_context_usage_tests {
     fn snapshot_caps_used_tokens_at_the_effective_window() {
         assert_eq!(
             claude_context_usage_snapshot(&json!({ "totalTokens": 300, "maxTokens": 200 })),
-            Some(json!({ "usedTokens": 200, "lastUsedTokens": 300, "maxTokens": 200, "usedPercent": 100.0 }))
+            Some(json!({ "usedTokens": 200, "lastUsedTokens": 300, "maxTokens": 200, "usedPercent": 100.0, "provider": "claudeAgent" }))
         );
         assert_eq!(
             claude_context_usage_snapshot(&json!({ "totalTokens": 5, "maxTokens": 0 })),
-            Some(json!({ "usedTokens": 5, "lastUsedTokens": 5 }))
+            Some(json!({ "usedTokens": 5, "lastUsedTokens": 5, "provider": "claudeAgent" }))
         );
         assert_eq!(claude_context_usage_snapshot(&json!({ "maxTokens": 5 })), None);
     }
