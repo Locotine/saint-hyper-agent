@@ -29,6 +29,7 @@ pub mod harness_policy;
 mod tool_rows;
 pub(crate) mod token_usage;
 mod hub_outputs;
+mod file_response;
 pub mod http_native;
 pub mod keybindings;
 pub mod idle_exit;
@@ -38,6 +39,7 @@ pub mod path_env;
 pub mod pr_auto_fix;
 pub mod process_diagnostics;
 pub mod project_agent;
+mod project_favicon;
 pub(crate) mod project_agent_documents;
 pub mod project_agent_library;
 pub(crate) mod provider_health;
@@ -777,6 +779,8 @@ async fn proxy_fallback(State(state): State<Arc<AppState>>, req: Request) -> Res
             Ok(ws) => {
                 if state.upstream_url.is_some() {
                     ws_proxy::handle_ws_upgrade(ws, uri, headers, state).await
+                } else if uri.path() == "/ws/computer-frames" {
+                    computer::live::upgrade(ws, &uri, &headers, state)
                 } else if uri.path() == "/ws/bootstrap" {
                     rpc_ws::handle_native_ws_bootstrap(ws, headers, state).await
                 } else if matches!(uri.path(), "/" | "/ws" | "/ws/feature") {

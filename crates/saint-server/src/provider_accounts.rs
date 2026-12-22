@@ -288,6 +288,26 @@ fn codex_source(config: &ServerConfig, settings: &Value) -> PathBuf {
         .unwrap_or_else(|| config.home_dir.join(".codex"))
 }
 
+/// Every home Codex may write to, for its accounts that are on.
+pub(crate) fn codex_homes(config: &ServerConfig, settings: &Value) -> Vec<PathBuf> {
+    let profiles = settings["providerInstances"]
+        .as_object()
+        .into_iter()
+        .flatten();
+    let profiles = profiles.filter(|(_, profile)| profile["driver"] == "codex");
+    let accounts = settings["providers"]["codex"]["accounts"].as_array();
+    let accounts = accounts.into_iter().flatten();
+    let accounts = accounts.filter_map(|account| account["id"].as_str());
+    let ids = ["codex".to_string()]
+        .into_iter()
+        .chain(profiles.map(|(id, _)| id.clone()))
+        .chain(accounts.map(provider_instances::codex_account_instance_id));
+    let homes = ids.filter_map(|id| codex_home(config, settings, &id).ok());
+    homes
+        .map(|home| home.unwrap_or_else(|| codex_source(config, settings)))
+        .collect()
+}
+
 /// The `CODEX_HOME` of an account; `None` for the one `codex` uses by itself.
 pub(crate) fn codex_home(
     config: &ServerConfig,

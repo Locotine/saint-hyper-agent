@@ -538,3 +538,62 @@ fn help_names_only_tools_that_are_served() {
     assert_eq!(topics, chapters);
     assert!(help(&json!({ "tool": "computer_click" })).is_err());
 }
+
+#[tokio::test]
+async fn the_chat_watches_the_window_its_agent_works_in() {
+    use futures_util::StreamExt as _;
+    let host = host(|request| match request["name"].as_str() {
+        Some("list_windows") => done(one_window()),
+        Some("get_window_state") => {
+            let mut reply = done(json!({ "pid": 9, "window_id": 3 }));
+            reply["result"]["content"] = json!([picture()]);
+            reply
+        }
+        _ => json!({ "ok": true, "result": Value::Null }),
+    })
+    .await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let app = crate::build_router((*host.state).clone());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let url = |id: &str| format!("ws://{address}/ws/computer-frames?computerId={id}");
+    let unknown = tokio_tungstenite::connect_async(url("other")).await;
+    assert!(unknown.unwrap_err().to_string().contains("404"));
+    let (mut viewer, _) = tokio_tungstenite::connect_async(url("desktop"))
+        .await
+        .unwrap();
+
+    let mut events = host.state.events.computer.subscribe();
+    // Nothing was looked at yet, so there is nothing to show.
+    let early = tokio::time::timeout(Duration::from_millis(1300), viewer.next()).await;
+    assert!(early.is_err());
+    host.call(FULL, "computer_screenshot", json!({})).await;
+    let mut kinds = Vec::new();
+    let mut state = Value::Null;
+    while kinds.len() < 3 {
+        let event = events.recv().await.unwrap();
+        kinds.push(event["type"].as_str().unwrap().to_string());
+        if event["type"] == "computer.thread-state" {
+            state = event["state"].clone();
+        }
+    }
+    assert_eq!(kinds[0], "computer.open-pane-requested");
+    assert!(kinds.contains(&"computer.action".to_string()));
+    assert_eq!(state["agentActive"], true);
+
+    let frame = viewer.next().await.unwrap().unwrap().into_data();
+    assert_eq!(frame[..4], [0x43, 0x53, 1, 1]);
+    assert_eq!(&frame[17..24], b"desktop");
+    assert_eq!(&frame[24..28], b"\x89PNG");
+    let asked = host.sent("get_window_state");
+    // The preview is not the model looking, so it unlocks no input.
+    assert_ne!(asked.last().unwrap()["modelObservation"], true);
+    // The same picture is not sent twice.
+    let again = tokio::time::timeout(Duration::from_millis(1300), viewer.next()).await;
+    assert!(again.is_err());
+
+    host.state.computer.end_turn(FULL, &turn(FULL));
+    let ended = events.recv().await.unwrap();
+    assert_eq!(ended["state"]["agentActive"], false);
+    assert!(ended["state"]["version"].as_u64() > state["version"].as_u64());
+}

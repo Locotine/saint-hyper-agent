@@ -33,7 +33,7 @@ pub const OWNER_ONLY: &str = "This is only available to the server's owner.";
 
 const MAX_SYMLINK_DEPTH: usize = 32;
 /// Scratch workspaces live under the temp folder by this name (`threadWorkspace.ts`).
-const SCRATCH_WORKSPACES_DIRNAME: &str = "saint-codex-workspaces";
+pub(crate) const SCRATCH_WORKSPACES_DIRNAME: &str = "saint-codex-workspaces";
 
 /// The client a request acts for when the server is client-scoped, else `None` (sees
 /// everything). The WebSocket layer can carry a session id or header as its client key on
@@ -676,7 +676,7 @@ pub fn client_may_download_path(
         .any(|root| within_either(&canonicalize_path(Path::new(root)), &canonical))
 }
 
-fn temporary_directory_roots() -> Vec<PathBuf> {
+pub(crate) fn temporary_directory_roots() -> Vec<PathBuf> {
     let mut candidates = vec![std::env::temp_dir()];
     if let Some(tmp) = std::env::var_os("TMPDIR").filter(|v| !v.is_empty()) {
         candidates.push(PathBuf::from(tmp));
@@ -709,14 +709,25 @@ pub(crate) fn is_supported_local_image_path(path: &Path) -> bool {
         .is_some_and(|ext| {
             matches!(
                 ext.as_str(),
-                "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "avif" | "svg" | "ico"
+                "png"
+                    | "jpg"
+                    | "jpeg"
+                    | "gif"
+                    | "webp"
+                    | "bmp"
+                    | "avif"
+                    | "svg"
+                    | "ico"
+                    | "heic"
+                    | "heif"
+                    | "tiff"
             )
         })
 }
 
 /// The Antigravity CLI brain folder, only when it really lives inside the Gemini config
 /// folder (a symlinked brain must not allowlist an unrelated directory).
-fn antigravity_brain_image_roots(home_dir: &Path) -> Vec<PathBuf> {
+pub(crate) fn antigravity_brain_image_roots(home_dir: &Path) -> Vec<PathBuf> {
     let config_root = std::env::var("GEMINI_CONFIG_DIR")
         .ok()
         .map(|v| v.trim().to_string())
@@ -732,7 +743,7 @@ fn antigravity_brain_image_roots(home_dir: &Path) -> Vec<PathBuf> {
     }
 }
 
-fn find_git_root(start: &Path) -> Option<PathBuf> {
+pub(crate) fn find_git_root(start: &Path) -> Option<PathBuf> {
     let mut current = lexical_resolve(start);
     loop {
         if current.join(".git").exists() {

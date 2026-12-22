@@ -1570,23 +1570,7 @@ pub async fn handle(
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
             match thread_id {
-                Some(tid) => {
-                    let mut status = computer_status_snapshot(&state, method).await;
-                    RpcOutcome::Unary(Ok(json!({
-                        "threadId": tid,
-                        "version": 0,
-                        "computerId": status["computerId"],
-                        "windows": status["windows"].take(),
-                        "screenSize": status["screenSize"].take(),
-                        "agentActive": state.computer.is_active(tid),
-                        "controlledByOtherThread": false,
-                        "availability": status["availability"],
-                        "health": status["health"],
-                        "capabilities": status["capabilities"],
-                        "inputStopped": status["inputStopped"],
-                        "lastError": Value::Null,
-                    })))
-                }
+                Some(tid) => RpcOutcome::Unary(Ok(computer_thread_state(&state, tid).await)),
                 None => RpcOutcome::Unary(Err(RpcError::with_code(
                     "threadId is required",
                     "INVALID_INPUT",
@@ -2195,6 +2179,25 @@ async fn computer_status_snapshot(state: &AppState, method: &str) -> Value {
             .unwrap_or_else(||json!({"width":1,"height":1}));
     }
     status
+}
+
+/// `computer.getThreadState`, which the chat also gets as events while its agent drives.
+pub(crate) async fn computer_thread_state(state: &AppState, thread_id: &str) -> Value {
+    let mut status = computer_status_snapshot(state, "computer.getThreadState").await;
+    json!({
+        "threadId": thread_id,
+        "version": state.computer.next_version(),
+        "computerId": status["computerId"],
+        "windows": status["windows"].take(),
+        "screenSize": status["screenSize"].take(),
+        "agentActive": state.computer.is_driving(thread_id),
+        "controlledByOtherThread": false,
+        "availability": status["availability"],
+        "health": status["health"],
+        "capabilities": status["capabilities"],
+        "inputStopped": status["inputStopped"],
+        "lastError": Value::Null,
+    })
 }
 
 fn default_economy_settings() -> Value {

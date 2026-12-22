@@ -122,7 +122,7 @@ fn initialized(answer: &Value) -> bool {
         && r["serverInfo"]["version"].is_string()
 }
 
-async fn pinned_client(url: &Url) -> Result<Client, RpcError> {
+pub(crate) async fn pinned_client(url: &Url) -> Result<Client, RpcError> {
     let failed = || RpcError::new("Could not initialize the remote MCP server.");
     let host = url.domain().ok_or_else(invalid)?;
     let addresses: Vec<_> =

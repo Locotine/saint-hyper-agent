@@ -247,7 +247,10 @@ pub(super) async fn call(
         );
     }
     match outcome {
-        Ok(done) => done.result,
+        Ok(done) => {
+            state.computer.show_action(state, caller, name);
+            done.result
+        }
         Err(failure) => failure.result(browser),
     }
 }
@@ -1046,7 +1049,7 @@ fn remember_tabs(state: &AppState, caller: &GatewayCaller, structured: &Value) {
 }
 
 /// The only tab, or the only active one.
-fn obvious_tab(tabs: &[Value]) -> Option<&Value> {
+pub(crate) fn obvious_tab(tabs: &[Value]) -> Option<&Value> {
     if let [tab] = tabs {
         return Some(&tab["tab_id"]);
     }

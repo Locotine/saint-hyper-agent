@@ -9,6 +9,7 @@ mod approval;
 mod audit;
 mod control;
 pub(crate) mod host;
+pub(crate) mod live;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Mutex, MutexGuard};
@@ -146,6 +147,10 @@ struct Running {
     /// The desktop app knows this turn, so it must be told when the turn ends.
     reached_host: bool,
     disclosed: bool,
+    /// The chat knows that this turn drives.
+    shown: bool,
+    /// The host call that takes a picture of what the turn last worked in.
+    view: Option<Value>,
 }
 
 #[derive(Default)]
@@ -162,6 +167,11 @@ pub(crate) struct Computer {
     interruptions: Mutex<Option<u64>>,
     approvals: approval::Approvals,
     audit: audit::AuditLog,
+    /// The thread whose window or tab the preview shows.
+    watched: Mutex<Option<String>>,
+    /// The last state sent for each driving thread, and where it was sent.
+    shown: Mutex<HashMap<String, (tokio::sync::broadcast::Sender<Value>, Value)>>,
+    version: std::sync::atomic::AtomicU64,
     /// Tabs of the browsers each thread bound, and what it last read of a window.
     pub(crate) seen: Mutex<crate::agent_gateway::ComputerMemory>,
     #[cfg(test)]
@@ -240,6 +250,8 @@ impl Computer {
                 turn_id: turn_id.to_string(),
                 reached_host: false,
                 disclosed: false,
+                shown: false,
+                view: None,
             };
             locked(&self.running).insert(thread_id.to_string(), turn);
         }
@@ -254,9 +266,10 @@ impl Computer {
             .is_some_and(|turn| Some(turn.turn_id.as_str()) == turn_id)
     }
 
-    /// Whether the thread's running turn has them.
-    pub fn is_active(&self, thread_id: &str) -> bool {
-        locked(&self.running).contains_key(thread_id)
+    /// Whether the thread's running turn has used the desktop.
+    pub fn is_driving(&self, thread_id: &str) -> bool {
+        let running = locked(&self.running);
+        running.get(thread_id).is_some_and(|turn| turn.reached_host)
     }
 
     /// Takes the tools away, and says whether the desktop app has to be told.
@@ -267,7 +280,9 @@ impl Computer {
             return None;
         }
         self.approvals.forget(thread_id);
-        running.remove(thread_id)
+        let turn = running.remove(thread_id);
+        self.hide(thread_id);
+        turn
     }
 
     /// Ends the turn's task: its cursor and preview go, its browsers stay for the next turn.
@@ -461,7 +476,7 @@ impl Computer {
         let request = json!({
             "method": "call",
             "name": name,
-            "args": args,
+            "args": &args,
             "task": { "threadId": caller.thread_id, "turnId": caller.turn_id },
             "deliveryMode": "background",
             "modelObservation": observes,
@@ -494,7 +509,11 @@ impl Computer {
                 wait_seconds: None,
             });
         }
-        Ok(reply["result"].take())
+        let result = reply["result"].take();
+        if result["isError"] != true {
+            self.note_view(caller, name, &args, &result);
+        }
+        Ok(result)
     }
 
     /// A lock, a sleep or the user taking over ends every consent given before it.

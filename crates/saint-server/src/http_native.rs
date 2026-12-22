@@ -12,24 +12,30 @@ use std::{
     sync::Arc,
 };
 
-use base64::Engine as _;
 use axum::{
     body::Body,
     extract::{Query, State},
     http::{
         header::{
-            ACCEPT_ENCODING, ACCESS_CONTROL_ALLOW_CREDENTIALS, ACCESS_CONTROL_ALLOW_HEADERS,
-            ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_ALLOW_ORIGIN, CACHE_CONTROL,
-            CONTENT_DISPOSITION, CONTENT_ENCODING, CONTENT_TYPE, ETAG, IF_NONE_MATCH, ORIGIN, VARY,
+            ACCEPT_ENCODING, ACCEPT_RANGES, ACCESS_CONTROL_ALLOW_CREDENTIALS,
+            ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS,
+            ACCESS_CONTROL_ALLOW_ORIGIN, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_ENCODING,
+            CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG, IF_NONE_MATCH, ORIGIN, RANGE, VARY,
         },
         HeaderMap, HeaderValue, StatusCode,
     },
     response::{IntoResponse, Response},
     Json,
 };
-use serde_json::json;
+use base64::Engine as _;
+use serde_json::{json, Value};
 
-use crate::{auth, AppState};
+use crate::{
+    auth,
+    file_response::{content_disposition, Content},
+    rpc::server_and_provider::load_settings,
+    AppState,
+};
 
 pub const WS_PROTOCOL_EPOCH: i64 = 1;
 pub const WS_PROTOCOL_MIN_REVISION: i64 = 3;
@@ -53,109 +59,6 @@ pub const WS_SERVER_CAPABILITIES: &[&str] = &[
 const MAX_ATTACHMENT_THREAD_BYTES: i64 = 250 * 1024 * 1024;
 const MAX_ATTACHMENT_GLOBAL_BYTES: i64 = 2 * 1024 * 1024 * 1024;
 const MAX_CANCEL_BODY_BYTES: usize = 16 * 1024;
-
-fn crc32_ieee(data: &[u8]) -> u32 {
-    let mut crc: u32 = 0xFFFF_FFFF;
-    for &byte in data {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-        }
-    }
-    !crc
-}
-
-/// Pure-Rust PKZIP 2.0 archive builder (Store method + IEEE CRC32 + UTF-8 flag bit 11).
-/// Works identically across Windows, macOS, and Linux without external `zip`/`python3` tools.
-pub fn build_zip_archive(entries: &[(String, Vec<u8>)]) -> Vec<u8> {
-    let mut out = Vec::new();
-    let mut central_dir = Vec::new();
-
-    for (raw_name, data) in entries {
-        let name = raw_name.replace('\\', "/");
-        let name_bytes = name.as_bytes();
-        let crc = crc32_ieee(data);
-        let size = data.len() as u32;
-        let offset = out.len() as u32;
-
-        // Local File Header
-        out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
-        out.extend_from_slice(&20u16.to_le_bytes()); // version needed: 2.0
-        out.extend_from_slice(&0x0800u16.to_le_bytes()); // GP flag: UTF-8 filename
-        out.extend_from_slice(&0u16.to_le_bytes()); // method: Store
-        out.extend_from_slice(&0u16.to_le_bytes()); // mod time
-        out.extend_from_slice(&0u16.to_le_bytes()); // mod date
-        out.extend_from_slice(&crc.to_le_bytes());
-        out.extend_from_slice(&size.to_le_bytes());
-        out.extend_from_slice(&size.to_le_bytes());
-        out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes()); // extra len
-        out.extend_from_slice(name_bytes);
-        out.extend_from_slice(data);
-
-        // Central Directory Entry
-        central_dir.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
-        central_dir.extend_from_slice(&20u16.to_le_bytes()); // version made by
-        central_dir.extend_from_slice(&20u16.to_le_bytes()); // version needed
-        central_dir.extend_from_slice(&0x0800u16.to_le_bytes()); // UTF-8 flag
-        central_dir.extend_from_slice(&0u16.to_le_bytes()); // method: Store
-        central_dir.extend_from_slice(&0u16.to_le_bytes()); // mod time
-        central_dir.extend_from_slice(&0u16.to_le_bytes()); // mod date
-        central_dir.extend_from_slice(&crc.to_le_bytes());
-        central_dir.extend_from_slice(&size.to_le_bytes());
-        central_dir.extend_from_slice(&size.to_le_bytes());
-        central_dir.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
-        central_dir.extend_from_slice(&0u16.to_le_bytes()); // extra len
-        central_dir.extend_from_slice(&0u16.to_le_bytes()); // comment len
-        central_dir.extend_from_slice(&0u16.to_le_bytes()); // disk start
-        central_dir.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
-        central_dir.extend_from_slice(&0u32.to_le_bytes()); // external attrs
-        central_dir.extend_from_slice(&offset.to_le_bytes());
-        central_dir.extend_from_slice(name_bytes);
-    }
-
-    let cd_offset = out.len() as u32;
-    let cd_size = central_dir.len() as u32;
-    let count = entries.len() as u16;
-    out.extend_from_slice(&central_dir);
-
-    // End of Central Directory Record
-    out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
-    out.extend_from_slice(&0u16.to_le_bytes()); // disk number
-    out.extend_from_slice(&0u16.to_le_bytes()); // start disk
-    out.extend_from_slice(&count.to_le_bytes());
-    out.extend_from_slice(&count.to_le_bytes());
-    out.extend_from_slice(&cd_size.to_le_bytes());
-    out.extend_from_slice(&cd_offset.to_le_bytes());
-    out.extend_from_slice(&0u16.to_le_bytes()); // comment len
-    out
-}
-
-fn rfc5987_content_disposition(filename: &str) -> String {
-    let ascii_fallback: String = filename
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ' ') {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    let encoded: String = filename
-        .as_bytes()
-        .iter()
-        .map(|&b| {
-            if b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_') {
-                (b as char).to_string()
-            } else {
-                format!("%{b:02X}")
-            }
-        })
-        .collect();
-    format!("attachment; filename=\"{ascii_fallback}\"; filename*=UTF-8''{encoded}")
-}
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
@@ -567,159 +470,129 @@ pub async fn post_workspace_upload(
     }
 }
 
+const NOSNIFF: (axum::http::HeaderName, &str) =
+    (axum::http::header::X_CONTENT_TYPE_OPTIONS, "nosniff");
+/// Files of a project and of other sites stay inert when they are opened by themselves.
+const INERT: (axum::http::HeaderName, &str) = (
+    axum::http::header::CONTENT_SECURITY_POLICY,
+    "sandbox; default-src 'none'; style-src 'unsafe-inline'",
+);
+const EXPOSE_NAME: (axum::http::HeaderName, &str) = (
+    axum::http::header::ACCESS_CONTROL_EXPOSE_HEADERS,
+    "Content-Disposition",
+);
+
+fn with_cors(mut resp: Response, headers: &HeaderMap) -> Response {
+    attach_dev_cors_headers(&mut resp, headers);
+    resp
+}
+
 pub async fn get_workspace_download(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     uri: axum::http::Uri,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
-    if !is_authorized(&state, &headers, uri.query()) {
-        return unauthorized_response(&headers);
-    }
-    let Some(cwd) = params.get("cwd").filter(|s| !s.trim().is_empty()) else {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "Missing cwd query parameter." })),
-        )
-            .into_response();
-    };
-    let Some(rel) = params.get("path").or_else(|| params.get("relativePath")) else {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "Missing path query parameter." })),
-        )
-            .into_response();
-    };
-    let target = match resolve_contained_path(Path::new(cwd), rel) {
-        Ok(p) => p,
-        Err(msg) => {
-            return (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))).into_response()
-        }
-    };
-    {
-        let download_target = target.to_string_lossy().into_owned();
-        if let Some(mut resp) =
-            crate::client_access::http_access_denied(&state, &params, move |access| {
-                access.may_download_path(&download_target)
-            })
-            .await
-        {
-            attach_dev_cors_headers(&mut resp, &headers);
-            return resp;
-        }
-    }
-    let sanitize_filename = |name: &str| -> String {
-        name.chars()
-            .map(|c| {
-                if matches!(c, '"' | '\\' | '\r' | '\n' | '/') {
-                    '_'
-                } else {
-                    c
-                }
-            })
-            .collect()
-    };
-    if target.is_dir() {
-        let dir_name = target
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("folder")
-            .to_string();
-        let zip_name = format!("{}.zip", sanitize_filename(&dir_name));
-        let target_clone = target.clone();
-        let dir_prefix = dir_name.clone();
-        let zip_bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, String> {
-            const MAX_ZIP_TOTAL_BYTES: usize = 256 * 1024 * 1024;
-            let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
-            let mut total_bytes: usize = 0;
-            for entry in walkdir::WalkDir::new(&target_clone)
-                .follow_links(false)
-                .into_iter()
-                .flatten()
-            {
-                let ft = entry.file_type();
-                if ft.is_symlink() || !ft.is_file() {
-                    continue;
-                }
-                let Ok(rel_path) = entry.path().strip_prefix(&target_clone) else {
-                    continue;
-                };
-                if let Ok(data) = std::fs::read(entry.path()) {
-                    total_bytes = total_bytes.saturating_add(data.len());
-                    if total_bytes > MAX_ZIP_TOTAL_BYTES {
-                        return Err("Archive exceeds 256 MiB download limit.".to_string());
-                    }
-                    let zip_entry_name = format!(
-                        "{}/{}",
-                        dir_prefix,
-                        rel_path.to_string_lossy().replace('\\', "/")
-                    );
-                    entries.push((zip_entry_name, data));
-                }
-            }
-            Ok(build_zip_archive(&entries))
-        })
-        .await
-        .map_err(|e| e.to_string())
-        .and_then(|r| r);
-
-        return match zip_bytes {
-            Ok(data) => {
-                let mut resp = Response::new(Body::from(data));
-                *resp.status_mut() = StatusCode::OK;
-                resp.headers_mut()
-                    .insert(CONTENT_TYPE, HeaderValue::from_static("application/zip"));
-                resp.headers_mut()
-                    .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
-                resp.headers_mut().insert(
-                    axum::http::header::ACCESS_CONTROL_EXPOSE_HEADERS,
-                    HeaderValue::from_static("Content-Disposition"),
-                );
-                if let Ok(cd) = HeaderValue::from_str(&rfc5987_content_disposition(&zip_name)) {
-                    resp.headers_mut().insert(CONTENT_DISPOSITION, cd);
-                }
-                attach_dev_cors_headers(&mut resp, &headers);
-                resp
-            }
-            Err(msg) => {
-                let mut resp =
-                    (StatusCode::PAYLOAD_TOO_LARGE, Json(json!({ "error": msg }))).into_response();
-                attach_dev_cors_headers(&mut resp, &headers);
-                resp
-            }
+    if state.config.requires_auth() {
+        let Some(session) = auth::authenticate_request(&state, &headers, uri.query()) else {
+            return unauthorized_response(&headers);
         };
-    }
-    match tokio::fs::read(&target).await {
-        Ok(bytes) => {
-            let mime = mime_guess::from_path(&target).first_or_octet_stream();
-            let file_name = target
-                .file_name()
-                .and_then(|s| s.to_str())
-                .map(sanitize_filename)
-                .unwrap_or_else(|| "download".to_string());
-            let mut resp = Response::new(Body::from(bytes));
-            *resp.status_mut() = StatusCode::OK;
-            if let Ok(hv) = HeaderValue::from_str(mime.as_ref()) {
-                resp.headers_mut().insert(CONTENT_TYPE, hv);
-            }
-            resp.headers_mut()
-                .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
-            resp.headers_mut().insert(
-                axum::http::header::ACCESS_CONTROL_EXPOSE_HEADERS,
-                HeaderValue::from_static("Content-Disposition"),
-            );
-            if let Ok(cd) = HeaderValue::from_str(&rfc5987_content_disposition(&file_name)) {
-                resp.headers_mut().insert(CONTENT_DISPOSITION, cd);
-            }
-            attach_dev_cors_headers(&mut resp, &headers);
-            resp
+        if session.role != "owner" {
+            let message = "Owner authorization is required for this operation.";
+            return error_response(StatusCode::FORBIDDEN, message, &headers);
         }
-        Err(_) => (
-            StatusCode::NOT_FOUND,
-            Json(json!({ "error": "File not found." })),
-        )
-            .into_response(),
     }
+    let param = |key: &str| {
+        params
+            .get(key)
+            .map(|value| value.trim())
+            .unwrap_or_default()
+    };
+    let (cwd, relative) = (param("cwd"), param("path"));
+    if !Path::new(cwd).is_absolute() || relative.is_empty() {
+        let message = "Workspace download parameters are invalid.";
+        return error_response(StatusCode::BAD_REQUEST, message, &headers);
+    }
+    let target = match resolve_contained_path(Path::new(cwd), relative) {
+        Ok(target) => target,
+        Err(message) => return error_response(StatusCode::BAD_REQUEST, message, &headers),
+    };
+    let wanted = target.to_string_lossy().into_owned();
+    let denied = crate::client_access::http_access_denied(&state, &params, move |access| {
+        access.may_download_path(&wanted)
+    });
+    if let Some(resp) = denied.await {
+        return with_cors(resp, &headers);
+    }
+    let name = target.file_name().unwrap_or_default().to_string_lossy();
+    let shown = relative.to_string();
+    let mut name = if name.is_empty() {
+        "folder".into()
+    } else {
+        name.into_owned()
+    };
+    let folder = target.is_dir();
+    let mime = mime_guess::from_path(&target).first_or_octet_stream();
+    let body = tokio::task::spawn_blocking(move || {
+        use crate::file_response::{file_body, folder_entries, zip_body};
+        if target.is_dir() {
+            return match folder_entries(&target) {
+                Ok(entries) => Ok((zip_body(entries), None)),
+                Err(()) => {
+                    let message = format!("{shown} is too large to download as one ZIP file.");
+                    Err((StatusCode::BAD_REQUEST, message))
+                }
+            };
+        }
+        let opened = std::fs::metadata(&target).and_then(|meta| {
+            // Opening a pipe would wait for its other end.
+            if !meta.is_file() {
+                return Err(std::io::ErrorKind::InvalidInput.into());
+            }
+            Ok((std::fs::File::open(&target)?, meta.len()))
+        });
+        match opened {
+            Ok((file, size)) => Ok((file_body(file, 0, size), Some(size))),
+            Err(error) => {
+                let status = match error.kind() {
+                    std::io::ErrorKind::NotFound => StatusCode::NOT_FOUND,
+                    std::io::ErrorKind::PermissionDenied => StatusCode::FORBIDDEN,
+                    std::io::ErrorKind::InvalidInput => StatusCode::BAD_REQUEST,
+                    _ => StatusCode::INTERNAL_SERVER_ERROR,
+                };
+                Err((status, format!("{shown} could not be read.")))
+            }
+        }
+    });
+    let failed =
+        |error: tokio::task::JoinError| Err((StatusCode::INTERNAL_SERVER_ERROR, error.to_string()));
+    let (body, size) = match body.await.unwrap_or_else(failed) {
+        Ok(found) => found,
+        Err((status, message)) => return error_response(status, &message, &headers),
+    };
+    if folder {
+        name.push_str(".zip");
+    }
+    let kind = if folder {
+        "application/zip"
+    } else {
+        mime.as_ref()
+    };
+    let resp = (
+        [
+            NOSNIFF,
+            EXPOSE_NAME,
+            (CACHE_CONTROL, "no-store"),
+            (CONTENT_TYPE, kind),
+        ],
+        [(CONTENT_DISPOSITION, content_disposition(&name))],
+        body,
+    );
+    let mut resp = resp.into_response();
+    if let Some(size) = size {
+        resp.headers_mut().insert(CONTENT_LENGTH, size.into());
+    }
+    with_cors(resp, &headers)
 }
 
 pub async fn get_attachment(
@@ -960,37 +833,67 @@ pub(crate) fn normalize_local_preview_path(raw: &str) -> String {
     raw.to_string()
 }
 
-fn is_allowed_preview_extension(path: &Path) -> bool {
-    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
-        return false;
+/// Kinds of files the app previews (TypeScript `isSupportedLocalPreviewFilePath`).
+#[derive(Clone, Copy, PartialEq)]
+enum PreviewKind {
+    Image,
+    Video,
+    Document,
+}
+
+fn preview_kind(path: &Path) -> Option<PreviewKind> {
+    if crate::client_access::is_supported_local_image_path(path) {
+        return Some(PreviewKind::Image);
+    }
+    let extension = path.extension()?.to_str()?.to_ascii_lowercase();
+    match extension.as_str() {
+        "m4v" | "mkv" | "mov" | "mp4" | "ogv" | "webm" => Some(PreviewKind::Video),
+        "pdf" => Some(PreviewKind::Document),
+        _ => None,
+    }
+}
+
+/// Whether a file may be shown without a grant: one of the workspace, of a scratch folder, or a
+/// picture where agents leave them (TypeScript `resolveAllowedLocalPreviewFile`).
+fn may_preview(state: &AppState, file: &Path, kind: PreviewKind, cwd: Option<&str>) -> bool {
+    use crate::client_access::{
+        antigravity_brain_image_roots, find_git_root, is_path_within, temporary_directory_roots,
+        SCRATCH_WORKSPACES_DIRNAME,
     };
-    matches!(
-        ext.to_ascii_lowercase().as_str(),
-        "png"
-            | "jpg"
-            | "jpeg"
-            | "gif"
-            | "webp"
-            | "svg"
-            | "bmp"
-            | "ico"
-            | "avif"
-            | "tif"
-            | "tiff"
-            | "mp4"
-            | "webm"
-            | "mov"
-            | "mp3"
-            | "wav"
-            | "ogg"
-            | "m4a"
-            | "pdf"
-            | "txt"
-            | "md"
-            | "json"
-            | "csv"
-            | "log"
-    )
+    let within =
+        |root: &Path| std::fs::canonicalize(root).is_ok_and(|root| is_path_within(&root, file));
+    if let Some(cwd) = cwd.and_then(|cwd| std::fs::canonicalize(cwd).ok()) {
+        let root = find_git_root(&cwd).unwrap_or(cwd);
+        if within(&root) {
+            return true;
+        }
+    }
+    let base = &state.config.base_dir;
+    let temporary = temporary_directory_roots();
+    let mut scratch = temporary.iter().chain([base]);
+    if scratch.any(|root| within(&root.join(SCRATCH_WORKSPACES_DIRNAME))) {
+        return true;
+    }
+    if kind == PreviewKind::Document {
+        return false;
+    }
+    let kept = [base, &state.config.attachments_dir];
+    if temporary.iter().chain(kept).any(|root| within(root)) {
+        return true;
+    }
+    if kind != PreviewKind::Image {
+        return false;
+    }
+    let homes = crate::provider_accounts::codex_homes(&state.config, &load_settings(state));
+    let generated = homes.iter().any(|home| {
+        // A link must not turn the folder into a way out of the home.
+        let images = std::fs::canonicalize(home.join("generated_images"));
+        let home = std::fs::canonicalize(home);
+        matches!((images, home), (Ok(images), Ok(home))
+            if is_path_within(&home, &images) && is_path_within(&images, file))
+    });
+    let brain = antigravity_brain_image_roots(&state.config.home_dir);
+    generated || brain.iter().any(|root| within(root))
 }
 
 pub fn lookup_local_file_preview_grant(state: &AppState, grant_id: &str) -> Option<PathBuf> {
@@ -1046,84 +949,34 @@ pub async fn get_local_image(
         .filter(|s| !s.trim().is_empty())
         .and_then(|g| lookup_local_file_preview_grant(&state, g));
 
-    let target = if let Some(granted) = grant_path {
-        granted
-    } else {
-        let Some(raw_input) = params
-            .get("path")
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-        else {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "error": "Missing path query parameter." })),
-            )
-                .into_response();
-        };
-        let raw_path = normalize_local_preview_path(raw_input);
-        if let Some(cwd) = params
-            .get("cwd")
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-        {
-            if Path::new(&raw_path).is_absolute() {
-                let Ok(canon_root) = std::fs::canonicalize(cwd) else {
-                    return (
-                        StatusCode::BAD_REQUEST,
-                        Json(json!({ "error": "Workspace root does not exist." })),
-                    )
-                        .into_response();
-                };
-                let Ok(canon_file) = std::fs::canonicalize(&raw_path) else {
-                    return (
-                        StatusCode::NOT_FOUND,
-                        Json(json!({ "error": "File not found." })),
-                    )
-                        .into_response();
-                };
-                if !canon_file.starts_with(&canon_root) {
-                    return (
-                        StatusCode::FORBIDDEN,
-                        Json(json!({ "error": "Path escapes workspace root." })),
-                    )
-                        .into_response();
-                }
-                canon_file
-            } else {
-                match resolve_contained_path(Path::new(cwd), &raw_path) {
-                    Ok(p) => p,
-                    Err(msg) => {
-                        return (StatusCode::BAD_REQUEST, Json(json!({ "error": msg })))
-                            .into_response()
-                    }
-                }
-            }
-        } else {
-            let Ok(canon_file) = std::fs::canonicalize(&raw_path) else {
-                return (
-                    StatusCode::NOT_FOUND,
-                    Json(json!({ "error": "File not found." })),
-                )
-                    .into_response();
-            };
-            let allowed_roots = [
-                std::fs::canonicalize(&state.config.base_dir).ok(),
-                std::fs::canonicalize(&state.config.attachments_dir).ok(),
-                std::fs::canonicalize(std::env::temp_dir()).ok(),
-            ];
-            if !allowed_roots
-                .iter()
-                .flatten()
-                .any(|root| canon_file.starts_with(root))
-            {
-                return (
-                    StatusCode::FORBIDDEN,
-                    Json(json!({ "error": "Path is outside allowed preview roots." })),
-                )
-                    .into_response();
-            }
-            canon_file
+    let requested = params
+        .get("path")
+        .map(|path| path.trim())
+        .unwrap_or_default();
+    let cwd = params.get("cwd").map(|cwd| cwd.trim());
+    let cwd = cwd.filter(|cwd| !cwd.is_empty()).map(str::to_string);
+    let requested = normalize_local_preview_path(requested);
+    let lookup_state = state.clone();
+    let found = tokio::task::spawn_blocking(move || {
+        if let Some(granted) = grant_path {
+            return Some(granted);
         }
+        if requested.is_empty() {
+            return None;
+        }
+        // An absolute path replaces the folder it is joined to.
+        let path = cwd
+            .as_ref()
+            .map(PathBuf::from)
+            .unwrap_or_default()
+            .join(&requested);
+        let file = std::fs::canonicalize(path).ok()?;
+        let kind = preview_kind(&file)?;
+        may_preview(&lookup_state, &file, kind, cwd.as_deref()).then_some(file)
+    });
+    let not_found = || error_response(StatusCode::NOT_FOUND, "File not found.", &headers);
+    let Ok(Some(target)) = found.await else {
+        return not_found();
     };
     // ...and the resolved file must never belong to another client.
     {
@@ -1139,131 +992,60 @@ pub async fn get_local_image(
         }
     }
 
-    if !params.contains_key("grant") && !is_allowed_preview_extension(&target) {
-        let mut resp = (
-            StatusCode::FORBIDDEN,
-            Json(json!({ "error": "File extension is not allowed for local preview." })),
-        )
-            .into_response();
-        attach_dev_cors_headers(&mut resp, &headers);
-        return resp;
-    }
-
-    let force_download = params
-        .get("download")
-        .is_some_and(|v| matches!(v.as_str(), "1" | "true"));
-    let apply_security_headers = |resp: &mut Response, mime_str: &str, target: &Path| {
-        resp.headers_mut().insert(
-            axum::http::header::X_CONTENT_TYPE_OPTIONS,
-            HeaderValue::from_static("nosniff"),
-        );
-        resp.headers_mut()
-            .insert(CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
-        if mime_str == "image/svg+xml" || mime_str == "text/html" {
-            resp.headers_mut().insert(
-                axum::http::header::CONTENT_SECURITY_POLICY,
-                HeaderValue::from_static("sandbox; default-src 'none'; style-src 'unsafe-inline'"),
-            );
-        }
-        if force_download || mime_str == "text/html" {
-            let fname = target
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("file");
-            if let Ok(cd) = HeaderValue::from_str(&rfc5987_content_disposition(fname)) {
-                resp.headers_mut().insert(CONTENT_DISPOSITION, cd);
-            }
-        }
+    let opened = std::fs::metadata(&target)
+        .ok()
+        .filter(|meta| meta.is_file())
+        .and_then(|meta| Some((std::fs::File::open(&target).ok()?, meta.len())));
+    let Some((file, size)) = opened else {
+        return not_found();
     };
-
-    match tokio::fs::read(&target).await {
-        Ok(bytes) => {
-            let mime = mime_guess::from_path(&target).first_or_octet_stream();
-            let mime_str = mime.as_ref();
-            let total = bytes.len();
-            if let Some(range_hdr) = headers.get("range").and_then(|v| v.to_str().ok()) {
-                if let Some(spec) = range_hdr.strip_prefix("bytes=") {
-                    if let Some((start_s, end_s)) = spec.split_once('-') {
-                        let parsed_range = if start_s.trim().is_empty() {
-                            // Suffix byte range: `bytes=-N`
-                            end_s.trim().parse::<usize>().ok().and_then(|suffix| {
-                                if suffix == 0 || total == 0 {
-                                    None
-                                } else {
-                                    let s = total.saturating_sub(suffix);
-                                    Some((s, total - 1))
-                                }
-                            })
-                        } else if let Ok(start) = start_s.trim().parse::<usize>() {
-                            let end = end_s
-                                .trim()
-                                .parse::<usize>()
-                                .ok()
-                                .map(|e| e.min(total.saturating_sub(1)))
-                                .unwrap_or_else(|| total.saturating_sub(1));
-                            if start <= end && start < total {
-                                Some((start, end))
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        };
-                        match parsed_range {
-                            Some((start, end)) => {
-                                let slice = bytes[start..=end].to_vec();
-                                let mut resp = Response::new(Body::from(slice));
-                                *resp.status_mut() = StatusCode::PARTIAL_CONTENT;
-                                if let Ok(hv) = HeaderValue::from_str(mime_str) {
-                                    resp.headers_mut().insert(CONTENT_TYPE, hv);
-                                }
-                                resp.headers_mut().insert(
-                                    axum::http::header::ACCEPT_RANGES,
-                                    HeaderValue::from_static("bytes"),
-                                );
-                                if let Ok(cr) =
-                                    HeaderValue::from_str(&format!("bytes {start}-{end}/{total}"))
-                                {
-                                    resp.headers_mut()
-                                        .insert(axum::http::header::CONTENT_RANGE, cr);
-                                }
-                                apply_security_headers(&mut resp, mime_str, &target);
-                                attach_dev_cors_headers(&mut resp, &headers);
-                                return resp;
-                            }
-                            None => {
-                                let mut resp = Response::new(Body::empty());
-                                *resp.status_mut() = StatusCode::RANGE_NOT_SATISFIABLE;
-                                if let Ok(cr) = HeaderValue::from_str(&format!("bytes */{total}")) {
-                                    resp.headers_mut()
-                                        .insert(axum::http::header::CONTENT_RANGE, cr);
-                                }
-                                attach_dev_cors_headers(&mut resp, &headers);
-                                return resp;
-                            }
-                        }
-                    }
-                }
-            }
-            let mut resp = Response::new(Body::from(bytes));
-            *resp.status_mut() = StatusCode::OK;
-            if let Ok(hv) = HeaderValue::from_str(mime_str) {
-                resp.headers_mut().insert(CONTENT_TYPE, hv);
-            }
-            resp.headers_mut().insert(
-                axum::http::header::ACCEPT_RANGES,
-                HeaderValue::from_static("bytes"),
-            );
-            apply_security_headers(&mut resp, mime_str, &target);
-            attach_dev_cors_headers(&mut resp, &headers);
-            resp
-        }
-        Err(_) => (
-            StatusCode::NOT_FOUND,
-            Json(json!({ "error": "File not found." })),
-        )
-            .into_response(),
+    let download = params
+        .get("download")
+        .is_some_and(|value| matches!(value.as_str(), "1" | "true"));
+    let range = headers.get(RANGE).and_then(|range| range.to_str().ok());
+    let range = crate::file_response::byte_range(range.filter(|_| !download), size);
+    let Ok(range) = range else {
+        let whole = [(CONTENT_RANGE, format!("bytes */{size}"))];
+        return with_cors(
+            (StatusCode::RANGE_NOT_SATISFIABLE, whole).into_response(),
+            &headers,
+        );
+    };
+    let mime = mime_guess::from_path(&target).first_or_octet_stream();
+    let kind = mime.as_ref();
+    let (first, length) = match range {
+        Some((first, last)) => (first, last - first + 1),
+        None => (0, size),
+    };
+    let resp = (
+        [
+            NOSNIFF,
+            (ACCEPT_RANGES, "bytes"),
+            (CACHE_CONTROL, "private, max-age=60"),
+        ],
+        [(CONTENT_TYPE, kind)],
+        crate::file_response::file_body(file, first, length),
+    );
+    let mut resp = resp.into_response();
+    let sent = resp.headers_mut();
+    sent.insert(CONTENT_LENGTH, length.into());
+    if kind == "image/svg+xml" || kind == "text/html" {
+        sent.insert(INERT.0, HeaderValue::from_static(INERT.1));
     }
+    if download || kind == "text/html" {
+        let name = target.file_name().unwrap_or_default().to_string_lossy();
+        if let Ok(value) = HeaderValue::from_str(&content_disposition(&name)) {
+            sent.insert(CONTENT_DISPOSITION, value);
+        }
+    }
+    if let Some((first, last)) = range {
+        let part = format!("bytes {first}-{last}/{size}");
+        if let Ok(part) = HeaderValue::from_str(&part) {
+            sent.insert(CONTENT_RANGE, part);
+        }
+        *resp.status_mut() = StatusCode::PARTIAL_CONTENT;
+    }
+    with_cors(resp, &headers)
 }
 
 fn infer_extension_from_mime(mime: &str) -> &'static str {
@@ -1827,6 +1609,11 @@ pub async fn get_html_preview(
     }
 }
 
+const SHARED: (axum::http::HeaderName, &str) = (
+    axum::http::HeaderName::from_static("cross-origin-resource-policy"),
+    "cross-origin",
+);
+
 pub async fn get_project_favicon(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -1855,46 +1642,28 @@ pub async fn get_project_favicon(
             return resp;
         }
     }
-    let root = Path::new(cwd);
-    let candidates = [
-        "favicon.svg",
-        "favicon.ico",
-        "favicon.png",
-        "public/favicon.svg",
-        "public/favicon.ico",
-        "public/favicon.png",
-        "apps/web/public/favicon.svg",
-        "apps/web/public/favicon.ico",
-        "apps/web/public/favicon.png",
-        "app/favicon.ico",
-        "app/icon.svg",
-        "app/icon.png",
-        "src/app/favicon.ico",
-        "src/app/icon.svg",
-        "static/favicon.png",
-        "static/favicon.ico",
-    ];
-    for rel in candidates {
-        if let Ok(path) = resolve_contained_path(root, rel) {
-            if let Ok(bytes) = tokio::fs::read(&path).await {
-                let mime = mime_guess::from_path(&path).first_or_octet_stream();
-                let mut resp = Response::new(Body::from(bytes));
-                *resp.status_mut() = StatusCode::OK;
-                if let Ok(hv) = HeaderValue::from_str(mime.as_ref()) {
-                    resp.headers_mut().insert(CONTENT_TYPE, hv);
-                }
-                resp.headers_mut().insert(
-                    CACHE_CONTROL,
-                    HeaderValue::from_static("public, max-age=300"),
-                );
-                attach_dev_cors_headers(&mut resp, &headers);
-                return resp;
-            }
+    let project = PathBuf::from(cwd);
+    let icon = tokio::task::spawn_blocking(move || {
+        let path = crate::project_favicon::find(&project)?;
+        let kind = mime_guess::from_path(&path).first_or_octet_stream();
+        Some((std::fs::read(path).ok()?, kind))
+    });
+    // Kept like a found one, so that a list of projects does not search their folders again.
+    let cached = (CACHE_CONTROL, "public, max-age=3600");
+    let resp = match icon.await {
+        Ok(Some((bytes, kind))) => {
+            let shown = [
+                cached,
+                SHARED,
+                NOSNIFF,
+                INERT,
+                (CONTENT_TYPE, kind.as_ref()),
+            ];
+            (shown, bytes).into_response()
         }
-    }
-    let mut resp = StatusCode::NO_CONTENT.into_response();
-    attach_dev_cors_headers(&mut resp, &headers);
-    resp
+        _ => (StatusCode::NO_CONTENT, [cached, SHARED]).into_response(),
+    };
+    with_cors(resp, &headers)
 }
 
 pub async fn get_site_favicon(
@@ -1917,68 +1686,78 @@ pub async fn get_site_favicon(
         attach_dev_cors_headers(&mut resp, &headers);
         return resp;
     };
-    let normalized_url = if raw_input.contains("://") {
-        raw_input.to_string()
-    } else {
-        format!("https://{raw_input}")
+    let address = match raw_input.contains("://") {
+        true => raw_input.to_string(),
+        false => format!("https://{raw_input}"),
     };
-    let Ok(parsed) = reqwest::Url::parse(&normalized_url) else {
-        let mut resp = StatusCode::NO_CONTENT.into_response();
-        attach_dev_cors_headers(&mut resp, &headers);
-        return resp;
+    let host = reqwest::Url::parse(&address).ok();
+    let host = host.and_then(|url| Some(url.domain()?.to_ascii_lowercase()));
+    let icon = match &host {
+        Some(host) => site_icon(host).await,
+        None => None,
     };
-    if !matches!(parsed.scheme(), "http" | "https") {
-        return StatusCode::NO_CONTENT.into_response();
-    }
-    let Some(host) = parsed.host_str() else {
-        return StatusCode::NO_CONTENT.into_response();
+    let resp = match icon {
+        Some((bytes, kind)) => {
+            let shown = [
+                (CACHE_CONTROL, "public, max-age=86400"),
+                SHARED,
+                NOSNIFF,
+                INERT,
+            ];
+            (shown, [(CONTENT_TYPE, kind)], bytes).into_response()
+        }
+        None => {
+            let kept = [(CACHE_CONTROL, "public, max-age=3600"), SHARED];
+            (StatusCode::NO_CONTENT, kept).into_response()
+        }
     };
-    // SSRF guard: never fetch loopback or private link-local hosts via site-favicon proxy.
-    if crate::config::is_loopback_host(host)
-        || host.starts_with("10.")
-        || host.starts_with("192.168.")
-        || host.starts_with("169.254.")
-        || host.ends_with(".local")
-        || host.ends_with(".internal")
-    {
-        return StatusCode::NO_CONTENT.into_response();
+    with_cors(resp, &headers)
+}
+
+/// `https://<host>/favicon.ico`, only from a public address, and only when it is a picture: this
+/// server hands it on under its own name, where a page could act as the app.
+async fn site_icon(host: &str) -> Option<(Vec<u8>, String)> {
+    let mut url = reqwest::Url::parse(&format!("https://{host}/favicon.ico")).ok()?;
+    for _ in 0..4 {
+        let client = crate::rpc::server_and_provider::mcp::pinned_client(&url)
+            .await
+            .ok()?;
+        let asked = client
+            .get(url.clone())
+            .header(
+                axum::http::header::USER_AGENT,
+                "Mozilla/5.0 (compatible; favicon)",
+            )
+            .timeout(std::time::Duration::from_secs(3));
+        let mut answer = asked.send().await.ok()?;
+        if answer.status().is_redirection() {
+            let next = answer.headers().get(axum::http::header::LOCATION)?;
+            url = url.join(next.to_str().ok()?).ok()?;
+            // Many sites keep it on another host; its address is checked like the first one.
+            if url.scheme() != "https" {
+                return None;
+            }
+            continue;
+        }
+        let kind = answer
+            .headers()
+            .get(CONTENT_TYPE)?
+            .to_str()
+            .ok()?
+            .to_string();
+        if !answer.status().is_success() || !kind.to_ascii_lowercase().starts_with("image/") {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = answer.chunk().await.ok()? {
+            bytes.extend_from_slice(&chunk);
+            if bytes.len() > 512 * 1024 {
+                return None;
+            }
+        }
+        return (!bytes.is_empty()).then_some((bytes, kind));
     }
-    let favicon_url = format!("{}/favicon.ico", parsed.origin().ascii_serialization());
-    let Ok(fetched) = state
-        .http_client
-        .get(&favicon_url)
-        .timeout(std::time::Duration::from_secs(3))
-        .send()
-        .await
-    else {
-        return StatusCode::NO_CONTENT.into_response();
-    };
-    if !fetched.status().is_success() {
-        return StatusCode::NO_CONTENT.into_response();
-    }
-    let content_type = fetched
-        .headers()
-        .get(CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("image/x-icon")
-        .to_string();
-    let Ok(bytes) = fetched.bytes().await else {
-        return StatusCode::NO_CONTENT.into_response();
-    };
-    if bytes.is_empty() || bytes.len() > 512 * 1024 {
-        return StatusCode::NO_CONTENT.into_response();
-    }
-    let mut resp = Response::new(Body::from(bytes));
-    *resp.status_mut() = StatusCode::OK;
-    if let Ok(hv) = HeaderValue::from_str(&content_type) {
-        resp.headers_mut().insert(CONTENT_TYPE, hv);
-    }
-    resp.headers_mut().insert(
-        CACHE_CONTROL,
-        HeaderValue::from_static("public, max-age=3600"),
-    );
-    attach_dev_cors_headers(&mut resp, &headers);
-    resp
+    None
 }
 
 pub async fn post_library_upload(
@@ -2057,83 +1836,42 @@ pub async fn get_thread_export(
             return resp;
         }
     }
+    // The web shows these answers as they are.
+    let refuse = |status: StatusCode, message: &str| {
+        with_cors((status, message.to_string()).into_response(), &headers)
+    };
+    let running = "Thread is still running. Wait for the current turn to finish before exporting.";
     if state.turn_runtime.has_active_turn(thread_id).await {
-        let mut resp = (
-            StatusCode::CONFLICT,
-            Json(json!({
-                "error": "Cannot export thread while an active turn is still running.",
-                "reason": "active-turn",
-            })),
-        )
-            .into_response();
-        attach_dev_cors_headers(&mut resp, &headers);
-        return resp;
+        return refuse(StatusCode::CONFLICT, running);
     }
-    let format = params.get("format").map(String::as_str).unwrap_or("zip");
-    let thread_opt = state
+    let thread = state
         .db
         .as_ref()
         .and_then(|db| db.lock().ok()?.get_thread_json(thread_id).ok().flatten());
-    let Some(thread) = thread_opt else {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(json!({ "error": "Thread not found." })),
-        )
-            .into_response();
+    let Some(thread) = thread else {
+        return refuse(StatusCode::NOT_FOUND, "Not Found");
     };
-    if format == "json" {
-        let mut resp = Json(thread).into_response();
-        resp.headers_mut()
-            .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
-        attach_dev_cors_headers(&mut resp, &headers);
-        return resp;
+    if thread["latestTurn"]["state"] == "running" {
+        return refuse(StatusCode::CONFLICT, running);
     }
-    let title = thread["title"].as_str().unwrap_or("Thread");
-    let mut md = format!("# {title}\n\n");
-    let mut attachment_ids: Vec<(String, String)> = Vec::new();
-    if let Some(msgs) = thread["messages"].as_array() {
-        for msg in msgs {
-            let role = msg["role"].as_str().unwrap_or("user");
-            let text = msg["text"].as_str().unwrap_or("");
-            md.push_str(&format!("## {}\n\n{}\n\n", role.to_uppercase(), text));
-            if let Some(atts) = msg["attachments"].as_array() {
-                for a in atts {
-                    if let Some(id) = a["id"].as_str() {
-                        let name = a["name"].as_str().unwrap_or(id).to_string();
-                        attachment_ids.push((id.to_string(), name));
-                    }
-                }
-            }
-        }
+    let messages = thread["messages"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    if messages.iter().any(|message| message["streaming"] == true) {
+        let message = "Thread has a streaming message. Wait for the current response to finish before exporting.";
+        return refuse(StatusCode::CONFLICT, message);
     }
-    if format == "markdown" || format == "md" {
-        let mut resp = Response::new(Body::from(md));
-        *resp.status_mut() = StatusCode::OK;
-        resp.headers_mut().insert(
-            CONTENT_TYPE,
-            HeaderValue::from_static("text/markdown; charset=utf-8"),
-        );
-        resp.headers_mut()
-            .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
-        resp.headers_mut().insert(
-            axum::http::header::ACCESS_CONTROL_EXPOSE_HEADERS,
-            HeaderValue::from_static("Content-Disposition"),
-        );
-        if let Ok(cd) = HeaderValue::from_str(&rfc5987_content_disposition("thread-export.md")) {
-            resp.headers_mut().insert(CONTENT_DISPOSITION, cd);
-        }
-        attach_dev_cors_headers(&mut resp, &headers);
-        return resp;
-    }
-
-    // Pure-Rust ZIP archive containing `thread.json`, `transcript.md`, and attachments.
-    let mut entries: Vec<(String, Vec<u8>)> = vec![
-        ("transcript.md".to_string(), md.into_bytes()),
-        (
-            "thread.json".to_string(),
-            serde_json::to_vec_pretty(&thread).unwrap_or_default(),
-        ),
-    ];
+    let mut entries = thread_archive(&thread, messages);
+    let attachments = messages
+        .iter()
+        .flat_map(|message| message["attachments"].as_array().into_iter().flatten());
+    let attachment_ids: Vec<(&str, &str)> = attachments
+        .filter_map(|file| {
+            let id = file["id"].as_str()?;
+            Some((id, file["name"].as_str().unwrap_or(id)))
+        })
+        .collect();
     for (att_id, att_name) in attachment_ids {
         let mut found: Option<PathBuf> = None;
         if let Some(hex_part) = att_id.strip_prefix("att_v2_") {
@@ -2156,48 +1894,108 @@ pub async fn get_thread_export(
                 }
             }
         }
-        if let Some(p) = found {
-            if let Ok(bytes) = std::fs::read(&p) {
-                let safe_name = att_name.replace(['/', '\\', '\0'], "_");
-                entries.push((format!("attachments/{att_id}-{safe_name}"), bytes));
-            }
+        if let Some(path) = found {
+            let name = att_name.replace(['/', '\\', '\0'], "_");
+            let name = format!("attachments/{att_id}-{name}");
+            entries.push((name, Content::File(path)));
         }
     }
-    let zip_data = build_zip_archive(&entries);
-    let safe_title: String = title
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '-'
+    let name = thread_archive_name(&thread);
+    let resp = (
+        [
+            EXPOSE_NAME,
+            (CONTENT_TYPE, "application/zip"),
+            (CACHE_CONTROL, "no-store"),
+        ],
+        [(CONTENT_DISPOSITION, content_disposition(&name))],
+        crate::file_response::zip_body(entries),
+    );
+    with_cors(resp.into_response(), &headers)
+}
+
+/// `thread.json` and `transcript.md` (TypeScript `exportThreadArchive.ts`).
+fn thread_archive(thread: &Value, messages: &[Value]) -> Vec<(String, Content)> {
+    let picked = |from: &Value, keys: &[&str]| {
+        let mut kept = serde_json::Map::new();
+        for key in keys {
+            let value = &from[*key];
+            if !value.is_null() && !value.as_array().is_some_and(Vec::is_empty) {
+                kept.insert(key.to_string(), value.clone());
             }
-        })
-        .take(48)
-        .collect();
-    let zip_name = format!(
-        "{}.zip",
-        if safe_title.trim_matches('-').is_empty() {
-            "thread-export"
-        } else {
-            safe_title.trim_matches('-')
         }
-    );
-    let mut resp = Response::new(Body::from(zip_data));
-    *resp.status_mut() = StatusCode::OK;
-    resp.headers_mut()
-        .insert(CONTENT_TYPE, HeaderValue::from_static("application/zip"));
-    resp.headers_mut()
-        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    resp.headers_mut().insert(
-        axum::http::header::ACCESS_CONTROL_EXPOSE_HEADERS,
-        HeaderValue::from_static("Content-Disposition"),
-    );
-    if let Ok(cd) = HeaderValue::from_str(&rfc5987_content_disposition(&zip_name)) {
-        resp.headers_mut().insert(CONTENT_DISPOSITION, cd);
+        kept
+    };
+    let mut document = serde_json::Map::from_iter([("threadId".into(), thread["id"].clone())]);
+    document.extend(picked(
+        thread,
+        &[
+            "title",
+            "modelSelection",
+            "runtimeMode",
+            "createdAt",
+            "updatedAt",
+        ],
+    ));
+    const MESSAGE: &[&str] = &[
+        "id",
+        "role",
+        "text",
+        "source",
+        "attachments",
+        "skills",
+        "mentions",
+        "createdAt",
+        "updatedAt",
+    ];
+    let shown = messages
+        .iter()
+        .map(|message| Value::Object(picked(message, MESSAGE)));
+    document.insert("messages".into(), shown.collect());
+
+    let text = |value: &Value| value.as_str().unwrap_or_default().to_string();
+    let mut transcript = format!("# {}\n\n> Exported from Saint.\n", text(&thread["title"]));
+    for message in messages {
+        let heading = match message["role"].as_str() {
+            Some("user") => "User",
+            Some("assistant") => "Assistant",
+            Some("system") => "System",
+            _ => "Message",
+        };
+        transcript.push_str(&format!(
+            "\n## {heading} `{}`\n\n{}\n",
+            text(&message["createdAt"]),
+            text(&message["text"])
+        ));
     }
-    attach_dev_cors_headers(&mut resp, &headers);
-    resp
+    let document = format!("{:#}", Value::Object(document));
+    vec![
+        ("thread.json".into(), Content::Bytes(document.into_bytes())),
+        (
+            "transcript.md".into(),
+            Content::Bytes(transcript.into_bytes()),
+        ),
+    ]
+}
+
+fn thread_archive_name(thread: &Value) -> String {
+    let title = thread["title"].as_str().unwrap_or_default().to_lowercase();
+    let mut slug = String::new();
+    for ch in title.trim().chars() {
+        match ch {
+            'a'..='z' | '0'..='9' => slug.push(ch),
+            _ if slug.is_empty() || slug.ends_with('-') => {}
+            _ => slug.push('-'),
+        }
+    }
+    let slug = slug.trim_end_matches('-');
+    let slug = if slug.is_empty() {
+        "thread"
+    } else {
+        &slug[..slug.len().min(48)]
+    };
+    let day = thread["updatedAt"].as_str().unwrap_or_default();
+    let day = day.get(..10).unwrap_or_default().replace('-', "");
+    format!("saint-thread-{slug}-{day}.zip")
 }
 
 pub async fn get_editor_icon(
@@ -2238,7 +2036,12 @@ pub async fn post_voice_transcribe(
     if let Some(denied) = upload_denied(&state, &headers, uri.query(), false) {
         return denied;
     }
-    let param = |key: &str| params.get(key).map(|value| value.trim()).unwrap_or_default();
+    let param = |key: &str| {
+        params
+            .get(key)
+            .map(|value| value.trim())
+            .unwrap_or_default()
+    };
     let count = |key: &str| param(key).parse::<u64>().ok();
     let (cwd, thread_id) = (param("cwd").to_string(), param("threadId").to_string());
     let (Some(rate), Some(duration), false) =
@@ -2284,6 +2087,77 @@ pub async fn post_voice_transcribe(
 }
 
 #[cfg(test)]
+mod file_route_tests {
+    use super::*;
+
+    #[test]
+    fn an_export_has_only_the_conversation() {
+        let message = json!({
+            "id": "m1", "role": "user", "text": "Hi", "source": "native", "turnId": "u1",
+            "attachments": [], "createdAt": "2026-12-23T01:02:03.000Z", "updatedAt": "u",
+        });
+        let thread = json!({
+            "id": "t1", "title": "Đổi tên: my App!", "updatedAt": "2026-12-23T01:02:03.000Z",
+            "worktreePath": "/home/me/secret",
+        });
+        let name = thread_archive_name(&thread);
+        assert_eq!(name, "saint-thread-i-t-n-my-app-20261223.zip");
+        let entries = thread_archive(&thread, &[message]);
+        let text = |index: usize| match &entries[index].1 {
+            Content::Bytes(bytes) => String::from_utf8(bytes.clone()).unwrap(),
+            Content::File(_) => unreachable!(),
+        };
+        let document: Value = serde_json::from_str(&text(0)).unwrap();
+        assert_eq!(document["threadId"], "t1");
+        assert!(document.get("worktreePath").is_none());
+        let kept = document["messages"][0].as_object().unwrap();
+        assert_eq!(kept.len(), 6);
+        assert_eq!(
+            text(1),
+            "# Đổi tên: my App!\n\n> Exported from Saint.\n\n## User `2026-12-23T01:02:03.000Z`\n\nHi\n"
+        );
+    }
+
+    #[test]
+    fn pictures_outside_the_project_are_shown_from_known_places_only() {
+        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let mut state = AppState::with_db(None, None);
+        let config = Arc::make_mut(&mut state.config);
+        config.base_dir = root.join("saint");
+        config.attachments_dir = root.join("saint/attachments");
+        config.home_dir = root.join("home");
+        let settings = json!({ "providers": { "codex": { "homePath": root.join("codex") } } });
+        config.settings_path = root.join("settings.json");
+        std::fs::write(&config.settings_path, settings.to_string()).unwrap();
+        let shown = |path: &str| {
+            let file = root.join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, "x").unwrap();
+            let cwd = root.join("project/web");
+            std::fs::create_dir_all(root.join("project/.git")).unwrap();
+            std::fs::create_dir_all(&cwd).unwrap();
+            let kind = preview_kind(&file);
+            kind.is_some_and(|kind| may_preview(&state, &file, kind, cwd.to_str()))
+        };
+        assert!(shown("project/docs/plan.pdf"));
+        assert!(shown("codex/generated_images/t/a.png"));
+        assert!(shown("saint/shots/a.png"));
+        assert!(!shown("codex/a.png"));
+        assert!(!shown("saint/report.pdf"));
+        assert!(!shown("saint/userdata/settings.json"));
+        assert!(!shown("elsewhere/a.png"));
+    }
+
+    #[tokio::test]
+    async fn a_site_icon_is_never_asked_of_this_network() {
+        for host in ["localhost", "saint.localhost", "router", "a.b."] {
+            assert!(site_icon(host).await.is_none(), "{host}");
+        }
+    }
+}
+
+#[cfg(test)]
 mod upload_tests {
     use super::*;
 
@@ -2317,7 +2191,10 @@ mod upload_tests {
             assert_eq!(status, StatusCode::BAD_REQUEST, "{name}");
         }
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
-        assert_eq!(upload(&state, &dir, "a.txt", app).await, StatusCode::CREATED);
+        assert_eq!(
+            upload(&state, &dir, "a.txt", app).await,
+            StatusCode::CREATED
+        );
         assert_eq!(std::fs::read(dir.join("a.txt")).unwrap(), b"old");
         assert_eq!(std::fs::read(dir.join("a (1).txt")).unwrap(), b"new");
         std::fs::remove_dir_all(dir).unwrap();
@@ -2438,7 +2315,12 @@ mod attachment_access_tests {
             )
             .unwrap();
             assert!(db
-                .finalize_managed_attachment(MANAGED_B, 1, &"0".repeat(64), "2099-01-01T00:00:00.000Z")
+                .finalize_managed_attachment(
+                    MANAGED_B,
+                    1,
+                    &"0".repeat(64),
+                    "2099-01-01T00:00:00.000Z"
+                )
                 .unwrap());
             assert_eq!(
                 db.claim_managed_attachments(&[MANAGED_B.to_string()], "cmd-m", "msg-m")
@@ -2517,7 +2399,10 @@ mod attachment_access_tests {
         let managed_other = fetch(&fx, MANAGED_B, Some(CLIENT_A)).await;
         assert_eq!(managed_other, (StatusCode::FORBIDDEN, denied.clone()));
         let managed_own = fetch(&fx, MANAGED_B, Some(CLIENT_B)).await;
-        assert_eq!(managed_own, (StatusCode::OK, Value::String("m".to_string())));
+        assert_eq!(
+            managed_own,
+            (StatusCode::OK, Value::String("m".to_string()))
+        );
 
         let no_client = fetch(&fx, &format!("thread-a-{UUID_A}.png"), None).await;
         assert_eq!(no_client, (StatusCode::FORBIDDEN, denied.clone()));

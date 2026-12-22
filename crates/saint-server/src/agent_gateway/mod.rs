@@ -24,7 +24,7 @@ pub(crate) use thread_read_tools::is_ordinary_project;
 mod browser_tools;
 pub(crate) mod computer_guidance;
 mod computer_tools;
-pub(crate) use computer_tools::{is_computer_tool, ComputerMemory};
+pub(crate) use computer_tools::{is_computer_tool, obvious_tab, ComputerMemory};
 mod check_log;
 pub(crate) mod code_mode;
 mod diagnostic_tools;
