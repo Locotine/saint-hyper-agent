@@ -2076,7 +2076,12 @@ pub async fn post_voice_transcribe(
             use crate::voice_transcription::VOICE_UPLOAD_CAPACITY_ERROR_MESSAGE;
             let status = if error.message == VOICE_UPLOAD_CAPACITY_ERROR_MESSAGE {
                 StatusCode::TOO_MANY_REQUESTS
-            } else if error.code.as_deref() == Some("INVALID_INPUT") {
+            } else if error.message.ends_with("' is unavailable.") {
+                // The chosen account is off or gone.
+                StatusCode::CONFLICT
+            } else if error.code.as_deref() == Some("INVALID_INPUT")
+                || !matches!(param("provider"), "" | "codex")
+            {
                 StatusCode::BAD_REQUEST
             } else {
                 StatusCode::INTERNAL_SERVER_ERROR
