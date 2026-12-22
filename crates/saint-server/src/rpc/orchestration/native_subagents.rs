@@ -1315,9 +1315,10 @@ impl ChildConversationStreams {
         Some(child.clone())
     }
 
-    pub(crate) fn call_input(&self, tool_use_id: &str) -> Option<&Value> {
+    /// An open call of any subagent: its tool and input.
+    pub(crate) fn call(&self, tool_use_id: &str) -> Option<&(String, Value)> {
         let mut streams = self.streams.values();
-        streams.find_map(|stream| stream.calls.input(tool_use_id))
+        streams.find_map(|stream| stream.calls.call(tool_use_id))
     }
 
     /// How a background subagent ended, on the thread that launched it.
@@ -1795,6 +1796,55 @@ pub(crate) fn claude_parent_tool_use_id(line: &Value) -> Option<&str> {
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
+}
+
+/// Which call launched each Claude subagent. `SendMessage` resumes an agent under a call of its
+/// own; its work still belongs to the child thread of the call that launched it.
+#[derive(Clone, Default)]
+pub(crate) struct ClaudeAgentIds {
+    launched_by: HashMap<String, String>,
+    /// The call that resumed an agent last, with the one that launched it.
+    resumed_by: HashMap<String, String>,
+}
+
+impl ClaudeAgentIds {
+    /// Names the launching call in a line, whichever call the agent runs under now. `tool` is
+    /// the tool of the call the line names. Returns `false` for news of a run that is over.
+    pub(crate) fn rewrite(&mut self, line: &mut Value, tool: Option<&str>) -> bool {
+        let field = if line["type"] == "system" { "tool_use_id" } else { "parent_tool_use_id" };
+        let Some(call) = line[field].as_str().map(str::to_string) else {
+            return true;
+        };
+        let task = line["task_id"].as_str().map(str::to_string);
+        if let (Some(task), true) = (&task, line["subtype"] == "task_started") {
+            let agent = !line["subagent_type"].is_null() || line["task_type"] == "local_agent";
+            let known = self.launched_by.get(task).cloned();
+            let owner = match known {
+                Some(known) => known,
+                None if agent && tool == Some("SendMessage") => format!("task:{task}"),
+                None if agent => call.clone(),
+                None => return true,
+            };
+            self.resumed_by.retain(|_, launched| *launched != owner);
+            if owner != call {
+                self.resumed_by.insert(call.clone(), owner.clone());
+            }
+            self.launched_by.insert(task.clone(), owner);
+        }
+        let owner = self.resumed_by.get(&call).cloned().unwrap_or(call);
+        let known = task.and_then(|task| self.launched_by.get(&task));
+        if known.is_some_and(|known| *known != owner) {
+            return false;
+        }
+        line[field] = json!(owner);
+        true
+    }
+
+    /// The call an agent runs under now.
+    pub(crate) fn current_call<'a>(&'a self, launched: &'a str) -> &'a str {
+        let mut resumed = self.resumed_by.iter();
+        resumed.find(|(_, owner)| *owner == launched).map_or(launched, |(call, _)| call)
+    }
 }
 
 /// Materializes the subagent a main-conversation `Task`/`Agent` call launches.
@@ -2413,6 +2463,35 @@ mod tests {
         let child_messages = messages(&state, &child);
         assert_eq!(child_messages.len(), 1, "brief written by the materializer");
         assert_eq!(child_messages[0]["text"], "Scout the repo");
+    }
+
+    #[test]
+    fn a_resumed_claude_agent_keeps_its_launching_call() {
+        let mut ids = ClaudeAgentIds::default();
+        let started = |call: &str| {
+            json!({ "type": "system", "subtype": "task_started", "task_id": "t",
+                "subagent_type": "Explore", "tool_use_id": call })
+        };
+        let mut rewritten = |mut line: Value, tool: Option<&str>| {
+            ids.rewrite(&mut line, tool).then_some(line)
+        };
+        let done = |call: &str| {
+            json!({ "type": "system", "subtype": "task_notification", "task_id": "t",
+                "tool_use_id": call })
+        };
+        assert_eq!(rewritten(started("a"), Some("Agent")), Some(started("a")));
+        assert_eq!(rewritten(started("b"), Some("SendMessage")), Some(started("a")));
+        let line = rewritten(json!({ "type": "user", "parent_tool_use_id": "b" }), None);
+        assert_eq!(line.unwrap()["parent_tool_use_id"], "a");
+        assert_eq!(rewritten(started("c"), Some("SendMessage")), Some(started("a")));
+        // The run under `b` is over.
+        assert_eq!(rewritten(done("b"), None), None);
+        assert_eq!(rewritten(done("c"), None), Some(done("a")));
+        assert_eq!(ids.current_call("a"), "c");
+        let mut ids = ClaudeAgentIds::default();
+        let mut line = started("s");
+        assert!(ids.rewrite(&mut line, Some("SendMessage")));
+        assert_eq!(line["tool_use_id"], "task:t");
     }
 
     #[test]

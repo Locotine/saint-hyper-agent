@@ -3726,6 +3726,20 @@ pub(crate) async fn resolve_pull_request(
     Ok(map_gh_resolved_pr(&raw))
 }
 
+/// TypeScript `GitManager.pullRequestForBranch` for the branch `cwd` is on: null when it has
+/// none, `None` when GitHub could not be asked.
+pub(crate) async fn pull_request_of_checkout(state: &AppState, cwd: &Path) -> Option<Value> {
+    let gitlab_env = state.gitlab_auth.child_env_for_scope(None).await;
+    match fetch_gh_pr_view(&cwd.to_string_lossy(), None, &gitlab_env).await {
+        Ok(raw) => Some(map_gh_resolved_pr(&raw)),
+        Err(error) if error.message.starts_with("no pull requests found") => Some(Value::Null),
+        Err(error) => {
+            tracing::debug!(error = %error.message, "pull request lookup unavailable");
+            None
+        }
+    }
+}
+
 async fn fetch_gh_pr_view(
     cwd: &str,
     reference: Option<&str>,

@@ -433,6 +433,15 @@ pub fn git_create_detached_worktree(
 
 pub const STATUS_ARGS: &[&str] = &["status", "--porcelain=2", "--branch", "-z"];
 
+/// The checked-out branch; `None` when HEAD is detached, an error outside a repository.
+pub fn git_current_branch(cwd: &Path) -> Result<Option<String>, GitError> {
+    match run_git(cwd, &["symbolic-ref", "--quiet", "--short", "HEAD"]) {
+        Ok(branch) => Ok(Some(branch.trim().to_string()).filter(|branch| !branch.is_empty())),
+        Err(GitError::CommandFailed { code: Some(1), .. }) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 pub fn git_status(cwd: &Path) -> Result<GitStatusSummary, GitError> {
     let stdout = run_git(cwd, STATUS_ARGS)?;
     let mut branch = None;

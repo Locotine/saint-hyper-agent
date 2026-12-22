@@ -790,3 +790,67 @@ async fn a_workflow_shows_its_plan_and_where_it_runs() {
     assert_eq!(updated["workflowScriptPath"], "/s/audit.js");
     assert_eq!(f.payloads("task.completed")[0]["taskId"], "w");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_thread_follows_the_branch_its_turn_left() {
+    let f = fixture();
+    let workspace = f.root.join("ws");
+    let git = |args: &[&str]| {
+        let ran = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&workspace)
+            .output()
+            .unwrap();
+        assert!(ran.status.success(), "{ran:?}");
+    };
+    git(&["init", "-q", "-b", "feature"]);
+    let shell = |f: &Fixture| {
+        let db = f.state.db.as_ref().unwrap().lock().unwrap();
+        db.get_thread_shell_json(THREAD).unwrap().unwrap()
+    };
+    f.run("hello", json!({})).await;
+    f.wait("branch", |f| shell(f)["branch"] == "feature").await;
+    assert_eq!(shell(&f)["associatedWorktreeBranch"], "feature");
+    // The change is seen while the turn still runs.
+    git(&["checkout", "-q", "-b", "other"]);
+    let changed = json!([{ "type": "system", "subtype": "vcs_state_changed" }]);
+    f.send(&format!("emit {changed}"), json!({})).await;
+    f.wait("moved", |f| shell(f)["branch"] == "other").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resumed_subagent_continues_in_its_own_thread() {
+    let f = fixture();
+    let launch = |id: &str, name: &str, input: Value| {
+        let call = json!({ "type": "tool_use", "id": id, "name": name, "input": input });
+        json!({ "type": "assistant", "message": { "content": [call] } })
+    };
+    let started = |call: &str| {
+        json!({ "type": "system", "subtype": "task_started", "task_id": "b",
+            "subagent_type": "Explore", "tool_use_id": call, "is_backgrounded": true })
+    };
+    let first = json!([
+        launch(
+            "ag",
+            "Agent",
+            json!({ "description": "Look", "prompt": "Find it" })
+        ),
+        started("ag"),
+    ]);
+    f.run(&format!("emit {first}"), json!({})).await;
+    let again = json!([
+        launch("sm", "SendMessage", json!({ "to": "b", "message": "Look again" })),
+        started("sm"),
+        { "type": "assistant", "parent_tool_use_id": "sm",
+            "message": { "content": [{ "type": "text", "text": "Found" }] } },
+    ]);
+    f.run(&format!("emit {again}"), json!({})).await;
+    let db = f.state.db.as_ref().unwrap().lock().unwrap();
+    let messages = |id: &str| {
+        let messages = db.list_thread_messages_json(&format!("subagent:{THREAD}:{id}"));
+        let messages = messages.unwrap().into_iter();
+        messages.map(|m| m["text"].clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(messages("ag"), ["Find it", "Look again", "Found"]);
+    assert!(messages("sm").is_empty());
+}

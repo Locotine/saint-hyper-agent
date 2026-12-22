@@ -168,8 +168,9 @@ impl ClaudeCalls {
             .any(|(_, input)| text(&input["description"]) == Some(description))
     }
 
-    pub fn input(&self, id: &str) -> Option<&Value> {
-        self.open.get(id).map(|(_, input)| input)
+    /// An open call: its tool and input.
+    pub fn call(&self, id: &str) -> Option<&(String, Value)> {
+        self.open.get(id)
     }
 
     /// Updates the row of a background subagent with how it ended.

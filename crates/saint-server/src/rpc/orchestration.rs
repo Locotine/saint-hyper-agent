@@ -2680,7 +2680,7 @@ pub(super) fn apply_thread_create(
 }
 
 /// Applies `thread.meta.update`: patches the thread and emits `thread.meta-updated`.
-pub(super) fn apply_thread_meta_update(
+pub(crate) fn apply_thread_meta_update(
     state: &AppState,
     payload: &Value,
     command_id: Option<&str>,
@@ -4816,6 +4816,7 @@ fn emit_activity_record(
 struct ClaudeOpenCalls<'a> {
     main: &'a crate::tool_rows::ClaudeCalls,
     children: &'a native_subagents::ChildConversationStreams,
+    agents: &'a native_subagents::ClaudeAgentIds,
 }
 
 impl ClaudeOpenCalls<'_> {
@@ -4833,7 +4834,7 @@ impl ClaudeOpenCalls<'_> {
 
 impl crate::claude_notices::OpenCalls for ClaudeOpenCalls<'_> {
     fn by_id(&self, tool_use_id: &str) -> Option<crate::claude_notices::Caller> {
-        self.find(|calls| calls.has(tool_use_id))
+        self.find(|calls| calls.has(self.agents.current_call(tool_use_id)))
     }
 
     fn by_description(&self, description: &str) -> Option<crate::claude_notices::Caller> {
@@ -4841,8 +4842,9 @@ impl crate::claude_notices::OpenCalls for ClaudeOpenCalls<'_> {
     }
 
     fn input(&self, tool_use_id: &str) -> Option<&Value> {
-        let main = self.main.input(tool_use_id);
-        main.or_else(|| self.children.call_input(tool_use_id))
+        let id = self.agents.current_call(tool_use_id);
+        let call = self.main.call(id).or_else(|| self.children.call(id));
+        call.map(|(_, input)| input)
     }
 }
 
@@ -4904,6 +4906,7 @@ fn emit_claude_notice(
     calls: &mut crate::tool_rows::ClaudeCalls,
     children: &mut native_subagents::ChildConversationStreams,
     subagents: &mut native_subagents::NativeSubagentMaterializer,
+    agents: &native_subagents::ClaudeAgentIds,
     line: &Value,
 ) {
     let finished = notices
@@ -4913,18 +4916,24 @@ fn emit_claude_notice(
     let open = ClaudeOpenCalls {
         main: calls,
         children,
+        agents,
     };
     if let Some(notice) = notices.on_line(line, &open) {
         emit_notice(req, notice);
     }
-    // Claude does not forward what a background subagent was told.
-    if line["subtype"] == "task_started" && line["is_backgrounded"] == true {
-        if let Some(id) = notices.subagent_of(line) {
-            let input = calls.input(id).or_else(|| children.call_input(id));
-            let brief = input.and_then(|input| input["prompt"].as_str()).map(str::to_string);
-            let child = subagents.child_thread_id(id);
-            if let Some(brief) = brief {
-                subagents.record_brief(&req.state, &child, id, &brief);
+    // Claude does not forward what a background or resumed subagent was told.
+    let started = notices.subagent_of(line).filter(|_| line["subtype"] == "task_started");
+    if let Some(id) = started {
+        let call = agents.current_call(id);
+        let input = calls.call(call).or_else(|| children.call(call));
+        let told = match input {
+            Some((_, input)) if call != id => &input["message"],
+            Some((_, input)) if line["is_backgrounded"] == true => &input["prompt"],
+            _ => &Value::Null,
+        };
+        if let Some(brief) = told.as_str().map(str::to_string) {
+            if let Some(child) = subagents.ensure_child(&req.state, id, None, None) {
+                subagents.record_brief(&req.state, &child, call, &brief);
             }
         }
     }
@@ -5607,6 +5616,12 @@ fn build_provider_command(
 }
 
 async fn run_live_provider_turn(req: LiveTurnRequest) {
+    let checkout = crate::thread_git_metadata::TurnCheckout::hold(
+        &req.state,
+        &req.thread_id,
+        &req.turn_id,
+        req.cwd.as_deref(),
+    );
     let provider = req
         .model_selection
         .get("provider")
@@ -5705,6 +5720,7 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
     );
     let claude_processes = req.state.claude_processes.clone();
     let mut claude_generation = claude_processes.generation(&req.thread_id);
+    let mut claude_agents = claude_processes.agents(&req.thread_id);
     // The process the thread's previous turn left running.
     let mut idle_claude = if provider == "claudeAgent" {
         claude_processes.claim(&req.thread_id).await
@@ -6288,13 +6304,19 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
                                 if trimmed.is_empty() {
                                     continue;
                                 }
-                                if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+                                if let Ok(mut val) = serde_json::from_str::<Value>(trimmed) {
                                     match provider.as_str() {
                                         "claudeAgent" => {
                                             if let Some(sid) = val.get("session_id").and_then(Value::as_str) {
                                                 if !sid.trim().is_empty() {
                                                     observed_resume_id = Some(sid.to_string());
                                                 }
+                                            }
+                                            let call = val["tool_use_id"].as_str();
+                                            let call = call.and_then(|id| claude_calls.call(id).or_else(|| child_streams.call(id)));
+                                            let tool = call.map(|(tool, _)| tool.clone());
+                                            if !claude_agents.rewrite(&mut val, tool.as_deref()) {
+                                                continue;
                                             }
                                             let ev_type = val.get("type").and_then(Value::as_str).unwrap_or("");
                                             // A subagent's conversation (`parent_tool_use_id`) goes to its child thread.
@@ -6317,7 +6339,7 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
                                                 "system" | "tool_progress" | "tool_use_summary" | "auth_status" | "rate_limit_event"
                                             ) {
                                                 let child_streams = &mut child_streams;
-                                                emit_claude_notice(&req, &mut claude_notices, &mut claude_calls, child_streams, &mut subagents, &val);
+                                                emit_claude_notice(&req, &mut claude_notices, &mut claude_calls, child_streams, &mut subagents, &claude_agents, &val);
                                             }
                                             match ev_type {
                                                 "control_request" | "control_cancel_request" => {
@@ -6426,6 +6448,12 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
                                                                 }
                                                                 if let Some(state) = fast_mode_change(&mut session.fast_mode, &val) {
                                                                     emit_fast_mode_state(&req.state, &req.thread_id, &req.turn_id, state);
+                                                                }
+                                                            }
+                                                            // A commit, checkout or rebase in the middle of a turn.
+                                                            Some("vcs_state_changed") => {
+                                                                if let Some(checkout) = &checkout {
+                                                                    checkout.refresh(val["cwd"].as_str()).await;
                                                                 }
                                                             }
                                                             // The full list of what still runs in the background.
@@ -6933,6 +6961,7 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
             if provider == "claudeAgent" {
                 forget_claude_session(&req.state, &req.thread_id);
                 claude_generation = claude_processes.generation(&req.thread_id);
+                claude_agents = Default::default();
             }
             if let Some(db) = &req.state.db {
                 if let Ok(guard) = db.lock() {
@@ -6965,6 +6994,10 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
     };
     if let Some(row) = reasoning.settle(reasoning_status) {
         emit_reasoning_activity(&req.state, &req.thread_id, &req.turn_id, &row);
+    }
+
+    if provider == "claudeAgent" {
+        claude_processes.keep_agents(&req.thread_id, claude_generation, claude_agents);
     }
 
     // The conversation was dropped (stop, revert, delete) while this turn ran, so neither its
@@ -7222,6 +7255,9 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
     );
     if let Some(state) = claude_fast_mode {
         emit_fast_mode_state(&req.state, &req.thread_id, &req.turn_id, state);
+    }
+    if let Some(checkout) = checkout {
+        checkout.refresh(None).await;
     }
 
     emit_domain_event(

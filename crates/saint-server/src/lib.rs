@@ -56,6 +56,7 @@ pub mod ws_proxy;
 pub(crate) mod managed_worktrees;
 pub(crate) mod profile_stats;
 pub(crate) mod thread_lifecycle;
+mod thread_git_metadata;
 pub(crate) mod thread_purge;
 pub(crate) mod thread_retention;
 
@@ -190,6 +191,7 @@ pub struct AppState {
     pub local_file_preview_grants:
         Arc<std::sync::Mutex<std::collections::HashMap<String, (PathBuf, std::time::Instant)>>>,
     fast_tools_grants: fast_tools_mcp::Grants,
+    pub(crate) turn_checkouts: Arc<thread_git_metadata::TurnCheckouts>,
     /// Claude processes waiting for their thread's next turn.
     pub(crate) claude_processes: Arc<rpc::orchestration::claude_live::ClaudeProcesses>,
     /// Upstream sessions and tool lists of MCP connectors, for Code Mode.
@@ -382,6 +384,7 @@ impl AppState {
             provider_usage: Arc::new(provider_usage::ProviderUsageRuntime::new()),
             digest_refreshes: Default::default(),
             digest_schedule: Default::default(),
+            turn_checkouts: Default::default(),
             library_locks: Arc::new(project_agent_library::LibraryLocks::default()),
             active_ws_connections: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             last_ws_activity_at: Arc::new(std::sync::Mutex::new(std::time::Instant::now())),

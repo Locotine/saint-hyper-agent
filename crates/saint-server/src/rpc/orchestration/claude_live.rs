@@ -24,7 +24,7 @@ use tokio::{
 };
 use uuid::Uuid;
 
-use super::FastToolsMcpTurnConfig;
+use super::{native_subagents::ClaudeAgentIds, FastToolsMcpTurnConfig};
 use crate::AppState;
 
 /// TypeScript `ProviderSessionReaper` `DEFAULT_INACTIVITY_THRESHOLD_MS`.
@@ -699,6 +699,8 @@ struct Inner {
     /// How often each thread's conversation was dropped. A turn that started before the last
     /// drop must not leave its process, or its resume cursor, to the next turn.
     generations: HashMap<String, u64>,
+    /// The subagents of each thread's conversation, which later turns can resume.
+    agents: HashMap<String, (u64, ClaudeAgentIds)>,
 }
 
 impl ClaudeProcesses {
@@ -708,6 +710,22 @@ impl ClaudeProcesses {
 
     pub fn generation(&self, thread_id: &str) -> u64 {
         self.lock().generations.get(thread_id).copied().unwrap_or(0)
+    }
+
+    /// The subagents the thread's conversation launched so far.
+    pub fn agents(&self, thread_id: &str) -> ClaudeAgentIds {
+        let generation = self.generation(thread_id);
+        let inner = self.lock();
+        let known = inner.agents.get(thread_id);
+        let current = known.filter(|(known, _)| *known == generation);
+        current
+            .map(|(_, agents)| agents.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn keep_agents(&self, thread_id: &str, generation: u64, agents: ClaudeAgentIds) {
+        let kept = (generation, agents);
+        self.lock().agents.insert(thread_id.to_string(), kept);
     }
 
     /// Keeps a turn that is running now from leaving its process to a later one.
