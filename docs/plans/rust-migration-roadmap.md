@@ -221,7 +221,9 @@ Cập nhật ngày 22/12/2026. Mục tiêu là Rust hỗ trợ toàn bộ hành 
     - Chưa có: bản sao ảnh vào thư mục Studio (`studio.outputs.captured`).
   - [x] Claude (`claude_notices.rs`): `task.started`/`progress`/`updated`/`completed`, việc chuyển sang chạy nền, `tool.progress`, `tool.summary`, `auth.status`, nén ngữ cảnh, `api_retry`, hook lỗi, từ chối quyền, đổi model do từ chối, giới hạn tài khoản. Việc của tác tử con nằm trên luồng con của nó.
     - `account.rate-limited` chỉ được ghi khi trạng thái nằm ở cấp ngoài của sự kiện, như TypeScript; Claude hiện đặt nó trong `rate_limit_info` nên hàng này không xuất hiện ở cả hai bản.
-  - [ ] Claude: workflow (`claudeWorkflowScript.ts`, `claudeWorkflowRuntime.ts`), nối lại tác tử con qua `SendMessage`, sự kiện Monitor, làm mới git khi có `vcs_state_changed`.
+  - [x] Claude: workflow (`claude_workflows.rs`: tên, các pha, kế hoạch tác tử, `runId`, tiến độ tác tử đọc từ transcript mỗi 2 giây, kết quả cuối) và sự kiện Monitor (`claude_monitor.rs`).
+  - [ ] Claude: nối lại tác tử con qua `SendMessage` vào đúng luồng con cũ.
+  - [ ] Cập nhật nhánh, worktree và PR của thread sau mỗi turn và khi có `vcs_state_changed` (`ThreadGitMetadataReactor.ts`, `threadGitMetadata.ts`).
   - [ ] Claude: quan sát bộ nhớ đệm (`claudeCache`).
   - [ ] ACP: chế độ kế hoạch (`session/set_mode`), kế hoạch đề xuất của Droid, Grok, Cursor, Antigravity.
   - [ ] OpenCode và Pi: hiện chạy CLI một lần mỗi lượt, không nối tiếp phiên, không có gateway.

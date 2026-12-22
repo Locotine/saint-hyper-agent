@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 
 use serde_json::{json, Value};
 
+use crate::claude_workflows::{self, Launch, Workflows};
 use crate::tool_rows::{bounded_data, cut, MAX_DETAIL_CHARS, MAX_STRING_CHARS};
 
 /// An activity Claude's notice becomes.
@@ -31,6 +32,7 @@ pub(crate) enum Caller {
 pub(crate) trait OpenCalls {
     fn by_id(&self, tool_use_id: &str) -> Option<Caller>;
     fn by_description(&self, description: &str) -> Option<Caller>;
+    fn input(&self, tool_use_id: &str) -> Option<&Value>;
 }
 
 struct Task {
@@ -48,6 +50,7 @@ pub(crate) struct ClaudeNotices {
     tasks: HashMap<String, Task>,
     background: HashSet<String>,
     compacting: bool,
+    workflows: Workflows,
 }
 
 fn text(value: &Value) -> Option<&str> {
@@ -222,8 +225,10 @@ impl ClaudeNotices {
             }
             "task_started" => self.on_task_started(line, calls),
             "task_progress" => {
-                let task = self.tasks.get(line["task_id"].as_str()?)?;
+                let id = line["task_id"].as_str()?;
+                let task = self.tasks.get(id)?;
                 let description = text(&line["description"]).unwrap_or("Task");
+                self.workflows.progress(id, description);
                 let short = |value: &str| json!(cut(value, MAX_DETAIL_CHARS, "..."));
                 let summary = text(&line["summary"]);
                 let run = task.subagent.then_some(task);
@@ -239,6 +244,7 @@ impl ClaudeNotices {
                     ("summary", json!(summary.map(short))),
                     ("lastToolName", json!(text(&line["last_tool_name"]))),
                     ("usage", line["usage"].clone()),
+                    ("workflowTaskId", json!(self.workflows.workflow_of(id))),
                 ]);
                 let title = if payload["toolUseId"].is_null() {
                     "Reasoning update"
@@ -256,7 +262,16 @@ impl ClaudeNotices {
                 let task = self.tasks.remove(id)?;
                 let detail = text(&line["summary"]).map(|t| cut(t, MAX_STRING_CHARS, "..."));
                 let status = line["status"].as_str().unwrap_or("completed");
-                Some(task_completed(id, &task, status, detail, &line["usage"]))
+                let workflow = self.workflows.workflow_of(id).cloned();
+                let agents = self.workflows.finished(line);
+                let mut notice = task_completed(id, &task, status, detail, &line["usage"]);
+                if let Some(workflow) = workflow {
+                    notice.payload["workflowTaskId"] = json!(workflow);
+                }
+                if let Some(agents) = agents {
+                    notice.payload["workflowAgents"] = json!(agents);
+                }
+                Some(notice)
             }
             "background_tasks_changed" => self.on_background(line, calls),
             _ => None,
@@ -292,6 +307,23 @@ impl ClaudeNotices {
             ("toolUseId", json!(tool_use_id)),
             ("detail", json!(description)),
         ]);
+        let mut payload = payload;
+        if let Some(workflow) = self.workflows.started(line) {
+            payload["workflowTaskId"] = json!(workflow);
+        }
+        if kind == Some("local_workflow") {
+            let input = tool_use_id.and_then(|id| calls.input(id));
+            let script = claude_workflows::script_of(line, input);
+            let mut told = script.map_or_else(Default::default, |script| {
+                claude_workflows::script_fields(&script)
+            });
+            if !payload["workflowName"].is_null() {
+                told.remove("workflowName");
+            }
+            if let Some(payload) = payload.as_object_mut() {
+                payload.extend(told);
+            }
+        }
         let mut notice = row("info", "task.started", summary, payload);
         notice.child.clone_from(&task.child);
         self.tasks.insert(id.to_string(), task);
@@ -332,6 +364,7 @@ impl ClaudeNotices {
             ("isBackgrounded", json!(moved)),
             ("toolUseId", json!(tool_use_id)),
             ("detail", json!(error)),
+            ("workflowTaskId", json!(self.workflows.workflow_of(id))),
         ]);
         let tone = if status == Some("failed") {
             "error"
@@ -414,6 +447,34 @@ impl ClaudeNotices {
             notice.child = Some(child);
         }
         Some(notice)
+    }
+
+    /// Takes the answer of a `Workflow` call in; what it names lets the user resume the run.
+    pub fn workflow_launched(&mut self, launch: &Launch) -> Option<Notice> {
+        let id = self.workflows.launched(launch)?;
+        let payload = fields([
+            ("taskId", json!(id)),
+            ("workflowRunId", json!(launch.run_id)),
+            ("workflowScriptPath", json!(launch.script_path)),
+        ]);
+        Some(row("info", "task.updated", "Task updated", payload))
+    }
+
+    pub fn has_workflows(&self) -> bool {
+        self.workflows.any()
+    }
+
+    /// Looks at what the agents of running workflows did.
+    pub fn poll_workflows(&mut self) -> Vec<Notice> {
+        let changed = self.workflows.poll().into_iter();
+        let notice = |(id, agents)| {
+            let shown = "Workflow agents";
+            let payload = json!({
+                "taskId": id, "detail": shown, "description": shown, "workflowAgents": agents,
+            });
+            row("info", "task.progress", "Reasoning update", payload)
+        };
+        changed.map(notice).collect()
     }
 
     /// The subagent a finished task ran, and how it ended.
@@ -501,6 +562,9 @@ mod tests {
         fn by_description(&self, description: &str) -> Option<Caller> {
             (description == "inner").then(|| Caller::Child("child".into()))
         }
+        fn input(&self, _: &str) -> Option<&Value> {
+            None
+        }
     }
 
     fn system(subtype: &str, mut fields: Value) -> Value {
@@ -562,6 +626,31 @@ mod tests {
         assert_eq!(left[0].summary, "Context compaction failed");
         assert_eq!(left[1].payload["taskId"], "front");
         assert_eq!(left[1].payload["status"], "stopped");
+    }
+
+    #[test]
+    fn a_workflow_shows_its_plan_and_its_members() {
+        let mut notices = ClaudeNotices::default();
+        let script = "export const meta = { name: 'audit', phases: [{ title: 'Find' }] }";
+        let started = json!({ "task_id": "w", "task_type": "local_workflow", "prompt": script });
+        let row = notices
+            .on_line(&system("task_started", started), &Calls)
+            .unwrap();
+        assert_eq!(row.payload["workflowName"], "audit");
+        assert_eq!(row.payload["workflowPhases"][0]["title"], "Find");
+        let member = json!({ "task_id": "m", "task_type": "remote" });
+        notices.on_line(&system("task_started", member), &Calls);
+        let ended = json!({ "task_id": "m", "status": "completed" });
+        let row = notices
+            .on_line(&system("task_notification", ended), &Calls)
+            .unwrap();
+        assert_eq!(row.payload["workflowTaskId"], "w");
+        let launch = claude_workflows::launch(&json!({ "runId": "wf_abc123" }), "").unwrap();
+        let row = notices.workflow_launched(&launch).unwrap();
+        assert_eq!(
+            row.payload,
+            json!({ "taskId": "w", "workflowRunId": "wf_abc123" })
+        );
     }
 
     #[test]

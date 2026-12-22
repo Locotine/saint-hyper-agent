@@ -4839,6 +4839,11 @@ impl crate::claude_notices::OpenCalls for ClaudeOpenCalls<'_> {
     fn by_description(&self, description: &str) -> Option<crate::claude_notices::Caller> {
         self.find(|calls| calls.describes(description))
     }
+
+    fn input(&self, tool_use_id: &str) -> Option<&Value> {
+        let main = self.main.input(tool_use_id);
+        main.or_else(|| self.children.call_input(tool_use_id))
+    }
 }
 
 fn emit_notice(req: &LiveTurnRequest, notice: crate::claude_notices::Notice) {
@@ -4857,6 +4862,39 @@ fn emit_notice(req: &LiveTurnRequest, notice: crate::claude_notices::Notice) {
         &notice.summary,
         notice.payload,
     );
+}
+
+/// Shows the Monitor events behind an answer, placed where they happened.
+fn emit_monitor_events(
+    req: &LiveTurnRequest,
+    events: &mut crate::claude_monitor::MonitorEvents,
+    init: &Value,
+) {
+    let transcript = crate::provider_transcripts::resolve_provider_transcript_path(
+        "claudeAgent",
+        &json!({ "resume": init["session_id"] }),
+        &crate::provider_transcripts::homes_from_settings(&load_settings(&req.state)),
+        &req.state.config.home_dir,
+    );
+    let read = transcript.map(|path| events.read(&path));
+    for event in read.unwrap_or_default() {
+        emit_activity_record(
+            &req.state,
+            &req.thread_id,
+            Some(&req.turn_id),
+            &Uuid::new_v4().to_string(),
+            &event.created_at,
+            if event.detail["outcome"] == "failed" { "error" } else { "info" },
+            "runtime.warning",
+            "Monitor event",
+            json!({
+                "message": event.message,
+                "detail": event.message,
+                "nativeEventType": "monitor_event",
+                "data": event.detail,
+            }),
+        );
+    }
 }
 
 /// Shows what Claude reports next to its conversation, on the thread it concerns.
@@ -4882,7 +4920,8 @@ fn emit_claude_notice(
     // Claude does not forward what a background subagent was told.
     if line["subtype"] == "task_started" && line["is_backgrounded"] == true {
         if let Some(id) = notices.subagent_of(line) {
-            let brief = calls.brief(id).map(str::to_string);
+            let input = calls.input(id).or_else(|| children.call_input(id));
+            let brief = input.and_then(|input| input["prompt"].as_str()).map(str::to_string);
             let child = subagents.child_thread_id(id);
             if let Some(brief) = brief {
                 subagents.record_brief(&req.state, &child, id, &brief);
@@ -6161,6 +6200,9 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
         let mut claude_requests = claude_requests::ClaudeRequests::default();
         let mut claude_calls = crate::tool_rows::ClaudeCalls::default();
         let mut claude_notices = crate::claude_notices::ClaudeNotices::default();
+        let mut monitor_events = crate::claude_monitor::MonitorEvents::since(chrono::Utc::now());
+        let mut workflow_tick = tokio::time::interval(std::time::Duration::from_secs(2));
+        workflow_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let asker = claude_requests::Asker {
             state: &req.state,
             thread_id: &req.thread_id,
@@ -6225,6 +6267,11 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
                         if let (Some(reply), Some(pipe)) = (reply, claude_live_stdin.as_mut()) {
                             let sent = write_claude_line(pipe, &reply.frame).await;
                             reply.settle(asker, sent);
+                        }
+                    }
+                    _ = workflow_tick.tick(), if claude_notices.has_workflows() => {
+                        for notice in claude_notices.poll_workflows() {
+                            emit_notice(&req, notice);
                         }
                     }
                     Some(steer_text) = steer_rx.recv(), if claude_live_stdin.is_some() => {
@@ -6373,6 +6420,10 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
                                                     if let Some(session) = claude_session.as_mut() {
                                                         match val["subtype"].as_str() {
                                                             Some("init") => {
+                                                                // An answer nobody asked for here: an event woke Claude.
+                                                                if claude_results_seen > 0 {
+                                                                    emit_monitor_events(&req, &mut monitor_events, &val);
+                                                                }
                                                                 if let Some(state) = fast_mode_change(&mut session.fast_mode, &val) {
                                                                     emit_fast_mode_state(&req.state, &req.thread_id, &req.turn_id, state);
                                                                 }
@@ -6471,6 +6522,13 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
                                                                 };
                                                                 if let Some(row) = done.row {
                                                                     emit_tool_row(&req.state, &req.thread_id, &req.turn_id, row);
+                                                                }
+                                                                if done.tool == "Workflow" {
+                                                                    let said = crate::tool_rows::result_text(blk);
+                                                                    let launch = crate::claude_workflows::launch(&val["tool_use_result"], &said);
+                                                                    if let Some(notice) = launch.and_then(|l| claude_notices.workflow_launched(&l)) {
+                                                                        emit_notice(&req, notice);
+                                                                    }
                                                                 }
                                                                 if blk["is_error"] != true
                                                                     && val["parent_tool_use_id"].is_null()

@@ -168,9 +168,8 @@ impl ClaudeCalls {
             .any(|(_, input)| text(&input["description"]) == Some(description))
     }
 
-    /// What an open launch told its subagent.
-    pub fn brief(&self, id: &str) -> Option<&str> {
-        self.open.get(id)?.1["prompt"].as_str()
+    pub fn input(&self, id: &str) -> Option<&Value> {
+        self.open.get(id).map(|(_, input)| input)
     }
 
     /// Updates the row of a background subagent with how it ended.
@@ -197,6 +196,13 @@ impl ClaudeCalls {
             })
             .collect()
     }
+}
+
+/// What a `tool_result` block says.
+pub(crate) fn result_text(block: &Value) -> String {
+    let content = &block["content"];
+    let said = content.as_str().map(str::to_string);
+    said.or_else(|| joined_text(content)).unwrap_or_default()
 }
 
 /// The row of a tool result whose call the CLI does not report.

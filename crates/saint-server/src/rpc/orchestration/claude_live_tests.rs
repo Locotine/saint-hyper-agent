@@ -763,3 +763,30 @@ async fn a_background_subagent_reports_how_it_ended() {
     let types = f.journal_types();
     assert!(types.iter().any(|kind| kind == "task.completed"));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_workflow_shows_its_plan_and_where_it_runs() {
+    let f = fixture();
+    let script = "export const meta = { name: 'audit', phases: [{ title: 'Find' }] }";
+    let launch = json!({ "type": "tool_use", "id": "wf", "name": "Workflow",
+        "input": { "script": script } });
+    let answer = json!({ "type": "tool_result", "tool_use_id": "wf", "content": "launched" });
+    let lines = json!([
+        { "type": "assistant", "message": { "content": [launch] } },
+        { "type": "system", "subtype": "task_started", "task_id": "w", "tool_use_id": "wf",
+            "task_type": "local_workflow", "description": "Audit" },
+        { "type": "user", "message": { "content": [answer] }, "tool_use_result": {
+            "status": "async_launched", "taskId": "w", "runId": "wf_abc123",
+            "scriptPath": "/s/audit.js" } },
+        { "type": "system", "subtype": "task_notification", "task_id": "w",
+            "status": "completed", "summary": "Done" },
+    ]);
+    f.send(&format!("emit {lines}"), json!({})).await;
+    f.wait("workflow", |f| f.turns_completed() == 1).await;
+    let started = &f.payloads("task.started")[0];
+    assert_eq!(started["workflowPhases"], json!([{ "title": "Find" }]));
+    let updated = &f.payloads("task.updated")[0];
+    assert_eq!(updated["workflowRunId"], "wf_abc123");
+    assert_eq!(updated["workflowScriptPath"], "/s/audit.js");
+    assert_eq!(f.payloads("task.completed")[0]["taskId"], "w");
+}

@@ -1315,6 +1315,11 @@ impl ChildConversationStreams {
         Some(child.clone())
     }
 
+    pub(crate) fn call_input(&self, tool_use_id: &str) -> Option<&Value> {
+        let mut streams = self.streams.values();
+        streams.find_map(|stream| stream.calls.input(tool_use_id))
+    }
+
     /// How a background subagent ended, on the thread that launched it.
     pub(crate) fn agent_finished(
         &mut self,
