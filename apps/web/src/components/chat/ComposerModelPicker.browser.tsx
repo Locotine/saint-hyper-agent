@@ -538,7 +538,7 @@ describe("ComposerModelPicker", () => {
 
       await expect
         .element(page.getByRole("slider", { name: "Reasoning effort" }))
-        .toHaveAttribute("aria-valuetext", "Medium");
+        .toHaveAttribute("aria-valuetext", "Auto");
       await expect.element(fastToggle).toHaveAttribute("aria-pressed", "false");
       await expect.element(reset).toBeDisabled();
     } finally {
@@ -703,9 +703,17 @@ describe("ComposerModelPicker with several accounts", () => {
 
   it("scrolls a crowded tab strip sideways and keeps the open tab in view", async () => {
     const providers: ProviderKind[] = ["codex", "claudeAgent", "antigravity", "opencode"];
+    const extra = ["codex_a", "codex_b", "codex_c", "codex_d"];
     const screen = await mountPicker({
-      providers: [...providers.map(readyProvider), WORK_ACCOUNT_STATUS],
-      providerInstances: CODEX_ACCOUNTS,
+      providers: [
+        ...providers.map(readyProvider),
+        WORK_ACCOUNT_STATUS,
+        ...extra.map((instanceId) => ({ ...WORK_ACCOUNT_STATUS, instanceId })),
+      ],
+      providerInstances: [
+        ...CODEX_ACCOUNTS,
+        ...extra.map((instanceId) => ({ ...CODEX_ACCOUNTS[1]!, instanceId, label: instanceId })),
+      ],
       modelOptionsByProviderInstance: WORK_ACCOUNT_MODELS,
     });
     try {
@@ -728,7 +736,7 @@ describe("ComposerModelPicker with several accounts", () => {
 
       // Walking the tabs with the keyboard brings each newly opened one into view.
       strip.scrollLeft = 0;
-      for (let step = 0; step < 9; step += 1) {
+      for (let step = 0; step < 8; step += 1) {
         await userEvent.keyboard("{Tab}");
       }
       const openTab = strip.querySelector('[aria-selected="true"]')!;
@@ -817,7 +825,7 @@ describe("Claude composer budget suffix", () => {
   });
   it.each([
     ["claude-fable-5-1", "Fable 5.1", "high", "(1M)", false, "Fable 5.1High(1M)"],
-    ["claude-opus-4-7", "Opus", undefined, "(1M)", false, "OpusHigh(1M)"],
+    ["claude-opus-4-7", "Opus", undefined, "(1M)", false, "OpusAuto(1M)"],
     ["claude-fable-5-1", "Fable 5.1", "high", "(1M)", true, "Fable 5.1High(1M)"],
   ] as const)(
     "renders %s %s %s %s compact=%s",

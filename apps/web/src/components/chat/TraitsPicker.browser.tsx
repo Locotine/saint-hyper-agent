@@ -182,8 +182,8 @@ describe("TraitsPicker (Claude)", () => {
       },
     });
     const slider = page.getByRole("slider", { name: "Reasoning effort" });
-    await expect.element(slider).toHaveAttribute("max", "1");
-    await expect.element(slider).toHaveAttribute("aria-valuetext", "Low");
+    await expect.element(slider).toHaveAttribute("max", "2");
+    await expect.element(slider).toHaveAttribute("aria-valuetext", "Auto");
     await slider.element().focus();
     await userEvent.keyboard("{End}");
     await expect.element(slider).toHaveAttribute("aria-valuetext", "Max");
@@ -192,11 +192,11 @@ describe("TraitsPicker (Claude)", () => {
         ?.modelSelectionByProvider.claudeAgent?.options,
     ).toEqual({ effort: "max" });
     await page.getByRole("button", { name: "Reset effort and speed" }).click();
-    await expect.element(slider).toHaveAttribute("aria-valuetext", "Low");
+    await expect.element(slider).toHaveAttribute("aria-valuetext", "Auto");
     expect(
       useComposerDraftStore.getState().draftsByThreadId[scopeLocalThread(CLAUDE_THREAD_ID)]
         ?.modelSelectionByProvider.claudeAgent?.options,
-    ).toEqual({ effort: "low" });
+    ).toEqual({ effort: "auto" });
   });
 
   it("hides fast mode controls for Claude Opus models", async () => {
@@ -426,7 +426,7 @@ describe("TraitsPicker (Codex)", () => {
     });
 
     await vi.waitFor(() => {
-      expect(document.body.textContent ?? "").toMatch(/Medium\s*·\s*Fast/u);
+      expect(document.body.textContent ?? "").toMatch(/Auto\s*·\s*Fast/u);
     });
   });
 

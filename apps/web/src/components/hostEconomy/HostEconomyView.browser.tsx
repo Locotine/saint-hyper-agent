@@ -156,6 +156,16 @@ it("shows every connected host and sends an action to the host it belongs to", a
     to: "/$threadId",
     params: { threadId: "ssh:0a1b2c3d~t-remote" },
   });
+  // On a phone the name keeps its own line.
+  const { page } = await import("vitest/browser");
+  await page.viewport(390, 844);
+  const name = there.getByRole("button", { name: "t-remote" }).element().getBoundingClientRect();
+  const figures = there
+    .getByText(/420 MB/)
+    .element()
+    .getBoundingClientRect();
+  expect(name.width).toBeGreaterThan(100);
+  expect(figures.top).toBeGreaterThanOrEqual(name.bottom);
   view.unmount();
   fixture.ssh.current = null;
 });

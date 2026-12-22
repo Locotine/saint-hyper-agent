@@ -99,7 +99,7 @@ export function SubagentThreadIntro({
         </span>
         <ArrowUpRightIcon className="size-3 shrink-0" />
       </button>
-      <div className="flex min-w-0 items-center gap-1.5 text-muted-foreground/75">
+      <div className="flex max-w-full min-w-0 flex-wrap items-center justify-center gap-x-1.5 text-muted-foreground/75">
         {subagent.role ? <span>{subagent.role}</span> : null}
         {subagent.role && subagent.modelLabel ? <span aria-hidden="true">·</span> : null}
         {subagent.modelLabel ? (

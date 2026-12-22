@@ -52,7 +52,7 @@ const EMPTY_TASK_ENDS: SubagentRunContextValue["taskEndByToolUseId"] = new Map()
 /** Name, role, and model of one subagent: the identity line every row shares. */
 export function SubagentIdentityLine({ item }: { item: ComposerSubagentStripItem }) {
   return (
-    <span className="flex min-w-0 items-baseline gap-1.5" title={item.fullLabel}>
+    <span className="flex max-w-full min-w-0 items-baseline gap-1.5" title={item.fullLabel}>
       <span className="min-w-0 truncate font-medium text-foreground/88">{item.primaryLabel}</span>
       {item.role ? (
         <span className="shrink-0 text-ui-sm text-muted-foreground/60">{item.role}</span>
@@ -142,9 +142,10 @@ function SubagentRunRowView({
           onClick={openThread}
           aria-label={`Open ${row.item.primaryLabel}`}
         >
-          <span className="flex min-w-0 flex-1 items-center gap-2">
+          {/* Name and state share a line only where both fit. */}
+          <span className="flex min-w-0 flex-1 items-center gap-2 @max-md:flex-col @max-md:items-start @max-md:gap-0">
             <SubagentIdentityLine item={row.item} />
-            <span className="chat-markdown flex min-w-0 items-center gap-1.5 text-ui-sm text-muted-foreground/70">
+            <span className="chat-markdown flex max-w-full min-w-0 items-center gap-1.5 text-ui-sm text-muted-foreground/70">
               {live || row.phase === "starting" ? (
                 <LiveStatusSpinner
                   className={cn("size-3 shrink-0", subagentStatusTextToneClassName("running"))}
@@ -198,12 +199,13 @@ function SubagentRunRowView({
           </Button>
         ) : null}
         {live && openThread ? (
-          // Message reveals on hover or keyboard focus; it stays in the tab order.
+          // Message reveals on hover or keyboard focus; it stays in the tab order. A narrow
+          // card has no room to reserve for it, and its row opens the same thread.
           <Button
             type="button"
             variant="ghost"
             size="xs"
-            className="shrink-0 opacity-0 transition-opacity group-hover/subagent-row:opacity-100 group-focus-within/subagent-row:opacity-100 focus-visible:opacity-100"
+            className="shrink-0 @max-md:hidden opacity-0 transition-opacity group-hover/subagent-row:opacity-100 group-focus-within/subagent-row:opacity-100 focus-visible:opacity-100"
             onClick={openThread}
           >
             <ChatBubbleIcon className="size-3" />
@@ -215,7 +217,7 @@ function SubagentRunRowView({
             type="button"
             variant="ghost"
             size="icon-xs"
-            className="shrink-0 opacity-0 transition-opacity group-hover/subagent-row:opacity-100 group-focus-within/subagent-row:opacity-100 focus-visible:opacity-100"
+            className="shrink-0 @max-md:hidden opacity-0 transition-opacity group-hover/subagent-row:opacity-100 group-focus-within/subagent-row:opacity-100 focus-visible:opacity-100"
             onClick={() => void onBackground(row.item)}
             aria-label="Run in background (ctrl+b)"
             title="Run in background (ctrl+b)"
@@ -239,7 +241,7 @@ function SubagentRunRowView({
         <ChevronRightIcon
           aria-hidden="true"
           className={cn(
-            "size-3.5 shrink-0 text-muted-foreground/45 opacity-0 transition-opacity group-hover/subagent-row:opacity-100 group-focus-within/subagent-row:opacity-100",
+            "size-3.5 shrink-0 @max-md:hidden text-muted-foreground/45 opacity-0 transition-opacity group-hover/subagent-row:opacity-100 group-focus-within/subagent-row:opacity-100",
             !openThread && "invisible",
           )}
         />
@@ -369,7 +371,7 @@ export function SubagentRunCard({ workEntry }: { workEntry: WorkLogEntry }) {
       data-testid="subagent-run-card"
       data-subagent-run-card={entryId}
       data-expanded={expanded || undefined}
-      className="my-0.5 text-ui"
+      className="@container my-0.5 text-ui"
     >
       <div className="flex min-w-0 items-center gap-1 py-0.5">
         <button

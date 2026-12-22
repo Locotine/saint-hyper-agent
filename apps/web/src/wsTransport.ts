@@ -506,6 +506,11 @@ export async function negotiateOverHttp(
 // overhead. Open sockets tolerate long stalls but still recover half-open paths.
 const SOCKET_OPEN_TIMEOUT_MS = 90_000;
 const SOCKET_SILENCE_TIMEOUT_MS = 180_000;
+// A phone that changed networks leaves its socket opening on a path that no longer exists, and
+// not every browser says so. Once an open takes this long, the server is asked over HTTP.
+const STUCK_OPENING_CHECK_MS = 8_000;
+// One network change can fire several browser events; the attempt they started is left alone.
+const FRESH_OPENING_MS = 1_000;
 // An active RPC timing out after 45s+ of zero server frames (9+ missed 5s pongs)
 // signals a half-open path rather than a single slow handler on a live socket.
 const SILENT_REQUEST_TIMEOUT_RECOVERY_MS = 45_000;
@@ -1153,6 +1158,11 @@ export class WsTransport {
   private recoveryEscalationTimer: number | null = null;
   private hiddenSinceMs: number | null = null;
   private wakeProbeInFlight = false;
+  /** Set while a reconnect waits or opens: gives that attempt up for a new one right away. */
+  private hurryReconnect: (() => void) | null = null;
+  private openingStartedAt = 0;
+  /** At most one check until a connection opens, so a slow server still gets its full budget. */
+  private stuckOpeningChecked = false;
   private detachWakeListeners: (() => void) | null = null;
 
   constructor(
@@ -1182,12 +1192,17 @@ export class WsTransport {
   private attachWakeListeners(): void {
     if (typeof window === "undefined" || typeof document === "undefined") return;
     const probeOrReconnect = (forceProbe: boolean) => {
-      if (this.disposed || this.wakeProbeInFlight || this.isRecoveryTripped()) return;
-      if (this.reconnectPromise) return;
+      if (this.disposed || this.isRecoveryTripped()) return;
       if (!forceProbe) {
         const hiddenFor = this.hiddenSinceMs !== null ? Date.now() - this.hiddenSinceMs : 0;
         if (hiddenFor < 4_000) return;
       }
+      if (this.reconnectPromise) {
+        // The attempt may be opening on the network the device just left.
+        if (Date.now() - this.openingStartedAt >= FRESH_OPENING_MS) this.hurryReconnect?.();
+        return;
+      }
+      if (this.wakeProbeInFlight) return;
       this.wakeProbeInFlight = true;
       void this.request(WS_METHODS.serverGetRuntimeStatus, {}, { timeoutMs: 3_000 })
         .catch(() => {
@@ -1212,10 +1227,20 @@ export class WsTransport {
     const onPageShow = (event: PageTransitionEvent) => {
       if (event.persisted) probeOrReconnect(true);
     };
+    // Chrome on Android; other events of the same object only revise its speed estimates.
+    const connection = (navigator as { connection?: EventTarget & { type?: string } }).connection;
+    let connectionType = connection?.type;
+    const onConnectionChange = () => {
+      if (connection?.type === connectionType) return;
+      connectionType = connection?.type;
+      if (connectionType !== "none") probeOrReconnect(true);
+    };
+    connection?.addEventListener?.("change", onConnectionChange);
     document.addEventListener("visibilitychange", onVisibilityChange);
     window.addEventListener("online", onOnline);
     window.addEventListener("pageshow", onPageShow);
     this.detachWakeListeners = () => {
+      connection?.removeEventListener?.("change", onConnectionChange);
       document.removeEventListener("visibilitychange", onVisibilityChange);
       window.removeEventListener("online", onOnline);
       window.removeEventListener("pageshow", onPageShow);
@@ -2188,7 +2213,35 @@ export class WsTransport {
     return reconnectPromise;
   }
 
+  /**
+   * Gives up a reconnect whose socket has not opened although the server answers a new HTTP
+   * request: it is then waiting on the path that was just lost, not on a slow server.
+   */
+  private watchStuckOpening(
+    opening: Promise<unknown>,
+    session: FeatureSession,
+    onStuck: () => void,
+  ): void {
+    let pending = true;
+    const timeoutId = setTimeout(() => {
+      if (this.stuckOpeningChecked || session.lastServerFrameAt !== null) return;
+      this.stuckOpeningChecked = true;
+      void negotiateOverHttp(this.explicitUrl, this.lifetime.signal)
+        .then((answer) => {
+          const stuck = pending && session.lastServerFrameAt === null;
+          if (answer && stuck && !this.disposed && !this.isRecoveryTripped()) onStuck();
+        })
+        .catch(() => undefined);
+    }, STUCK_OPENING_CHECK_MS);
+    const settle = () => {
+      pending = false;
+      clearTimeout(timeoutId);
+    };
+    void opening.then(settle, settle);
+  }
+
   private setState(state: WsTransportState): void {
+    if (state === "open") this.stuckOpeningChecked = false;
     if (this.state === state) return;
     this.state = state;
     if (state === "open") this.openedAtMs = Date.now();
@@ -2332,12 +2385,32 @@ export class WsTransport {
       const delayMs = getReconnectRetryDelayMs(this.reconnectFailures);
       this.reconnectFailures += 1;
       this.recovery.candidateFailedSessionId = null;
-      await delayWithAbort(delayMs, this.lifetime.signal);
+      this.openingStartedAt = Date.now();
+      const hurried = new AbortController();
+      this.hurryReconnect = () => hurried.abort();
+      await delayWithAbort(delayMs, AbortSignal.any([this.lifetime.signal, hurried.signal])).catch(
+        (error) => {
+          if (this.lifetime.signal.aborted) throw error;
+        },
+      );
 
+      this.openingStartedAt = Date.now();
       const session = this.createSession();
       this.clientPromise = session.clientPromise;
+      const abandoned = new Promise<never>((_, reject) => {
+        this.hurryReconnect = () => {
+          // Fences the attempt off, so a late answer cannot be adopted.
+          this.sessionVersion += 1;
+          this.reconnectFailures = 0;
+          reject(new Error("The network changed while connecting."));
+        };
+      });
+      this.watchStuckOpening(session.clientPromise, session.featureSession, () =>
+        this.hurryReconnect?.(),
+      );
       try {
-        const client = await session.clientPromise;
+        const client = await Promise.race([session.clientPromise, abandoned]);
+        this.hurryReconnect = null;
         for (const channel of this.listeners.keys()) {
           this.startChannelStream(channel as WsPushChannel);
         }
@@ -2371,6 +2444,7 @@ export class WsTransport {
         }
         return client;
       } catch (error) {
+        this.hurryReconnect = null;
         const failedResources = this.takeCurrentRuntime();
         if (failedResources) await this.closeRuntime(failedResources);
         if (this.disposed) throw new Error("Transport disposed");

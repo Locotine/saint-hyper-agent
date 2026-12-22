@@ -133,7 +133,14 @@ function ActiveSubagentRow({
                 />
               ) : null}
             </span>
-            <span className={cn("truncate text-ui-sm", SECONDARY_TEXT_CLASS_NAME)}>
+            <span
+              className={cn(
+                "truncate text-ui-sm",
+                SECONDARY_TEXT_CLASS_NAME,
+                // The context meter sits over the end of this line.
+                contextUsage && "mr-14",
+              )}
+            >
               <span className={subagentStatusTextToneClassName(item.statusKind)}>
                 {item.statusLabel ?? "Running"}
               </span>

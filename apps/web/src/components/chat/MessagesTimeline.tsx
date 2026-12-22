@@ -239,6 +239,8 @@ const MESSAGE_HOVER_REVEAL_CLASS_NAME =
   "opacity-0 transition-opacity pointer-events-none group-hover:opacity-100 group-hover:pointer-events-auto group-focus-within:opacity-100 group-focus-within:pointer-events-auto focus-visible:opacity-100 focus-visible:pointer-events-auto";
 // How long a jumped-to message keeps its highlight tint before fading back out.
 const JUMP_HIGHLIGHT_DURATION_MS = 1200;
+/** Frames a freshly rendered card is kept centered while the rows around it get measured. */
+const WORK_ENTRY_SETTLE_FRAMES = 12;
 const FIND_FINE_SCROLL_RETRY_TIMEOUT_MS = 900;
 const FIND_FINE_SCROLL_MAX_RETRY_FRAMES = 90;
 const MESSAGE_SEND_ENTER_ANIMATION_MS = 180;
@@ -1226,17 +1228,32 @@ export const MessagesTimeline = memo(function MessagesTimeline({
             ? (row.groupedEntries[0]?.id ?? entryId)
             : entryId;
         const selector = `[data-subagent-run-card="${cssAttributeSelectorValue(cardEntryId)}"]`;
-        const mounted = timelineRootRef.current?.querySelector(selector);
-        if (mounted instanceof HTMLElement) {
-          mounted.scrollIntoView({ block: "center", inline: "nearest", behavior: "smooth" });
-          return;
-        }
-        // Not rendered yet (virtualized away): bring its row in, then center it.
+        const centerCard = (behavior: ScrollBehavior) => {
+          const card = timelineRootRef.current?.querySelector(selector);
+          if (!(card instanceof HTMLElement)) return false;
+          card.scrollIntoView({ block: "center", inline: "nearest", behavior });
+          return true;
+        };
+        cancelPendingFindFineScroll();
+        if (!target.expandCollapsedWorkMessageId && centerCard("smooth")) return;
+        // Not rendered yet (virtualized away, or its turn just opened): bring its row in, then
+        // center the card. The list only guesses the heights of rows it has not measured, so
+        // keep centering while the rows around the card settle.
         scrollLegendListToIndex(resolvedListRef, {
           index: target.rowIndex,
-          animated: true,
+          animated: false,
           viewPosition: 0.3,
         });
+        const deadlineMs = getMonotonicTimeMs() + FIND_FINE_SCROLL_RETRY_TIMEOUT_MS;
+        let framesLeft = WORK_ENTRY_SETTLE_FRAMES;
+        const tick = () => {
+          findFineScrollFrameRef.current = null;
+          if (centerCard("instant")) framesLeft -= 1;
+          if (framesLeft > 0 && getMonotonicTimeMs() <= deadlineMs) {
+            findFineScrollFrameRef.current = window.requestAnimationFrame(tick);
+          }
+        };
+        findFineScrollFrameRef.current = window.requestAnimationFrame(tick);
       },
     };
     controllerRef.current = controller;

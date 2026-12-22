@@ -1178,6 +1178,83 @@ describe("WsTransport", () => {
     }
   });
 
+  describe("when the network changes", () => {
+    /** Connects, loses the socket, and leaves the next one opening on a dead path. */
+    async function stuckReconnect(httpAnswers: boolean) {
+      vi.useFakeTimers();
+      bindWindowTimersToCurrentGlobals();
+      let reachable = true;
+      const fetchMock = vi.fn(async () => {
+        if (!reachable) throw new TypeError("network lost");
+        return jsonResponse(200, NEGOTIATION_RESULT);
+      });
+      vi.stubGlobal("fetch", fetchMock);
+      const windowEvents = new EventTarget();
+      const listen = windowEvents.addEventListener.bind(windowEvents);
+      Object.assign(window, {
+        addEventListener: listen,
+        removeEventListener: windowEvents.removeEventListener.bind(windowEvents),
+      });
+      vi.stubGlobal("document", Object.assign(new EventTarget(), { visibilityState: "visible" }));
+      const transport = new WsTransport();
+      await vi.advanceTimersByTimeAsync(1);
+      sockets[0]!.serveVoidRpc();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(transport.getState()).toBe("open");
+      sockets[0]!.close(1006);
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(sockets).toHaveLength(2);
+      expect(transport.getState()).toBe("connecting");
+      reachable = httpAnswers;
+      return { transport, windowEvents };
+    }
+
+    it("drops the attempt on the old network and connects at once", async () => {
+      const { transport, windowEvents } = await stuckReconnect(true);
+      try {
+        windowEvents.dispatchEvent(new Event("online"));
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(sockets).toHaveLength(3);
+        expect(sockets[1]!.readyState).toBe(MockWebSocket.CLOSED);
+        // The events that follow the same change leave the new attempt alone.
+        windowEvents.dispatchEvent(new Event("online"));
+        await vi.advanceTimersByTimeAsync(400);
+        expect(sockets).toHaveLength(3);
+        sockets[2]!.serveVoidRpc();
+        await vi.advanceTimersByTimeAsync(1);
+        expect(transport.getState()).toBe("open");
+      } finally {
+        await transport.dispose();
+        vi.useRealTimers();
+      }
+    });
+
+    it("finds out by itself that the old path is dead, once", async () => {
+      const { transport } = await stuckReconnect(true);
+      try {
+        await vi.advanceTimersByTimeAsync(9_000);
+        expect(sockets).toHaveLength(3);
+        // A server that is merely slow to open keeps its full time.
+        await vi.advanceTimersByTimeAsync(80_000);
+        expect(sockets).toHaveLength(3);
+      } finally {
+        await transport.dispose();
+        vi.useRealTimers();
+      }
+    });
+
+    it("keeps waiting while the server cannot be reached at all", async () => {
+      const { transport } = await stuckReconnect(false);
+      try {
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(sockets).toHaveLength(2);
+      } finally {
+        await transport.dispose();
+        vi.useRealTimers();
+      }
+    });
+  });
+
   it("recovers an unopened feature socket without reporting it as connected", async () => {
     vi.useFakeTimers();
     bindWindowTimersToCurrentGlobals();

@@ -183,17 +183,17 @@ function AgentRows({ status }: { status: EconomyStatus }) {
         <div
           key={agent.threadId}
           role="listitem"
-          className="flex min-w-0 items-center gap-3 rounded-md px-2 py-1.5 hover:bg-accent"
+          className="flex min-w-0 items-center gap-x-3 gap-y-1 rounded-md px-2 py-1.5 hover:bg-accent max-sm:flex-wrap"
         >
           <StatusChip
-            className={cn("w-24", AGENT_TONE[agent.state])}
+            className={cn("w-24 shrink-0", AGENT_TONE[agent.state])}
             pulse={agent.state === "active"}
           >
             {agent.state}
           </StatusChip>
           <button
             type="button"
-            className="min-w-0 flex-1 truncate text-left text-ui"
+            className="min-w-0 flex-1 truncate text-left text-ui max-sm:basis-[calc(100%-7rem)]"
             onClick={() =>
               void navigate({
                 to: "/$threadId",
@@ -206,7 +206,7 @@ function AgentRows({ status }: { status: EconomyStatus }) {
           >
             {threads?.[agent.threadId]?.title ?? agent.threadId}
           </button>
-          <span className="shrink-0 text-ui-sm tabular-nums text-muted-foreground">
+          <span className="shrink-0 text-ui-sm tabular-nums text-muted-foreground max-sm:min-w-0 max-sm:flex-1 max-sm:shrink">
             {agent.provider}
             {agent.rssMb !== null ? ` · ${formatMb(agent.rssMb)} · ${agent.cpuPct ?? 0}% CPU` : ""}
             {agent.hibernatedAt

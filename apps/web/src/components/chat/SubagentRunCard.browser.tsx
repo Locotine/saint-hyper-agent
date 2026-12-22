@@ -334,3 +334,70 @@ it("renders the child brief, parent link and delivery note together in the trans
   await screen.getByRole("button", { name: "Open parent thread Parallel checks" }).click();
   expect(onOpenThread).toHaveBeenCalledWith(parent);
 });
+
+it("centers a card far up a long transcript, past rows the list has not measured", async () => {
+  const messages = Array.from({ length: 60 }, (_, index) => ({
+    ...answer,
+    id: MessageId.makeUnsafe(`m-${index}`),
+    role: index % 2 === 0 ? ("user" as const) : ("assistant" as const),
+    turnId: null,
+    text: Array.from({ length: 1 + ((index * 7) % 23) }, (__, n) => `Paragraph ${n}.`).join("\n\n"),
+  }));
+  const rows = messages.map((message) => ({
+    id: message.id as string,
+    kind: "message" as const,
+    createdAt: message.createdAt,
+    message,
+  }));
+  function Harness() {
+    const controller = useRef<MessagesTimelineController | null>(null);
+    return (
+      <>
+        <button onClick={() => controller.current?.scrollToWorkEntry(entry.id)}>Show</button>
+        <div data-testid="viewport" style={{ width: 390, height: 600 }}>
+          <SubagentRunContext.Provider value={context({ liveTurnId: null })}>
+            <Timeline
+              controllerRef={controller}
+              timelineEntries={[
+                ...rows.slice(0, 12),
+                { id: entry.id, kind: "work", createdAt: entry.createdAt, entry },
+                ...rows.slice(12),
+              ]}
+            />
+          </SubagentRunContext.Provider>
+        </div>
+      </>
+    );
+  }
+  const screen = await render(<Harness />);
+  await vi.waitFor(() => expect(screen.container.textContent).toContain("Paragraph 0."));
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  expect(screen.container.querySelector("[data-subagent-run-card]")).toBeNull();
+  await screen.getByRole("button", { name: "Show", exact: true }).click();
+  await new Promise((resolve) => setTimeout(resolve, 1500));
+  const viewport = screen.getByTestId("viewport").element().getBoundingClientRect();
+  const card = screen.container.querySelector("[data-subagent-run-card]")!.getBoundingClientRect();
+  const offset = card.top + card.height / 2 - (viewport.top + viewport.height / 2);
+  expect(Math.abs(offset)).toBeLessThan(40);
+});
+
+it("keeps the name and the state of a subagent apart on a phone", async () => {
+  await page.viewport(390, 700);
+  const screen = await render(
+    <div style={{ width: 330 }}>
+      <SubagentRunContext.Provider value={context()}>
+        <SubagentRunCard workEntry={entry} />
+      </SubagentRunContext.Provider>
+    </div>,
+  );
+  await userEvent.click(screen.getByTestId("subagent-run-card").element().querySelector("button")!);
+  const open = screen.getByRole("button", { name: "Open Survey calc.py" }).element();
+  const [identity, state] = [...open.firstElementChild!.children].map((element) =>
+    element.getBoundingClientRect(),
+  );
+  expect(identity!.bottom).toBeLessThanOrEqual(state!.top + 1);
+  const stop = screen.getByRole("button", { name: "Stop Survey calc.py" }).element();
+  expect(open.getBoundingClientRect().right).toBeLessThanOrEqual(
+    stop.getBoundingClientRect().left + 1,
+  );
+});
