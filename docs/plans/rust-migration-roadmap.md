@@ -501,6 +501,13 @@ OpenCode 1.19.6 chạy thật với một máy chủ model tự host trả lời
 
 Ứng dụng MCP ngoài chạy thật qua `mcp pair` và `mcp serve`: ghép cặp, mã dùng một lần, tạo task, chờ, đọc, nhắn tiếp, Computer, từ chối quyền thiếu, thu hồi.
 
+Rà mã so với TypeScript ngày 23/12/2026, đã sửa và có test:
+
+- **Giọng nói.** Web gửi ghi âm tới `/api/voice/transcribe`, nơi bản Rust đòi lệnh `whisper`. Nay dùng tài khoản Codex; đã chạy thật với một câu ghi âm.
+- **Tải tệp lên.** Kiểm nguồn yêu cầu, không ghi đè tệp trùng tên trong workspace; thư viện hub lưu vào đúng thư mục và có lịch sử.
+- **Cài đặt.** Khoá khi ghi, từ chối giá trị sai, cất `settings.json` hỏng sang bên, quyền 0600.
+- **Đăng nhập Codex và Gemini.** Token làm mới được lưu với quyền 0600 và giữ liên kết `auth.json`; chưa chạy với tài khoản thật.
+
 Chưa chạy thật: đăng nhập một connector (cần tài khoản và chấp nhận điều khoản của dịch vụ; vòng OAuth có test), OpenCode 2, Windows, macOS.
 
 ### Đối chiếu Linux đợt hai ngày 21/12/2026
