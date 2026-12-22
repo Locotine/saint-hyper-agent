@@ -1,5 +1,6 @@
 //! Native WS RPC dispatcher covering all Saint RPC domains.
 
+mod codex_isolation;
 pub mod editor;
 pub mod editor_debug;
 pub mod features;

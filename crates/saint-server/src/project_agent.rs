@@ -4879,13 +4879,14 @@ mod tests {
             let bin = tmp.join("digest-fixture");
             let home = tmp.join("digest-home");
             std::fs::create_dir_all(&home).unwrap();
-            std::fs::write(home.join("auth.json"), "{}").unwrap();
+            std::fs::write(home.join("auth.json"), r#"{"OPENAI_API_KEY":"k"}"#).unwrap();
             std::fs::write(&bin, r#"#!/bin/sh
 set -eu
 test "$5" = read-only
 test "$7" = fixture
 grep -q 'Coordinator is ready.'
-printf '%s' '{"summary":"Updated","focusItems":[{"kind":"task","title":"Unknown","source":"missing"},{"kind":"artifact","title":"Instructions","source":"instructions.md"}]}' > "$9"
+while [ "$1" != --output-last-message ]; do shift; done
+printf '%s' '{"summary":"Updated","focusItems":[{"kind":"task","title":"Unknown","source":"missing"},{"kind":"artifact","title":"Instructions","source":"instructions.md"}]}' > "$2"
 "#).unwrap();
             std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
             let mut settings = crate::rpc::server_and_provider::load_settings(&state);

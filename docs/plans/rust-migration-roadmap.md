@@ -219,7 +219,7 @@ Cập nhật ngày 22/12/2026. Mục tiêu là Rust hỗ trợ toàn bộ hành 
     - Khác TypeScript, giữ lại: `reasoning_effort` theo cấu hình của người dùng thay vì ép `medium`; "cho phép cả phiên" của Codex chỉ tự trả lời các yêu cầu sau (hết hạn sau 30 phút không dùng, hoặc khi đổi chế độ chạy) chứ không chuyển sandbox sang toàn quyền.
   - [x] Hàng công cụ (`tool_rows.rs`): Claude, Codex và ACP lưu `itemType`, `status`, `title`, `detail`, `data` như TypeScript, gồm kết quả lệnh và `tool.updated` của ACP. Ảnh do Codex tạo được chèn vào câu trả lời cuối lượt.
     - Khác TypeScript, giữ lại: ACP ghi tối đa một `tool.updated` mỗi giây cho mỗi lệnh gọi; tham số có khóa bí mật bị che trong `detail`; ảnh mà Codex không báo đường dẫn thì không đoán đường dẫn.
-    - Chưa có: bản sao ảnh vào thư mục Studio (`studio.outputs.captured`).
+    - Ảnh tạo trong chat Hub được chép vào `Outbox/Images` của Hub (`hub_outputs.rs`).
   - [x] Claude (`claude_notices.rs`): `task.started`/`progress`/`updated`/`completed`, việc chuyển sang chạy nền, `tool.progress`, `tool.summary`, `auth.status`, nén ngữ cảnh, `api_retry`, hook lỗi, từ chối quyền, đổi model do từ chối, giới hạn tài khoản. Việc của tác tử con nằm trên luồng con của nó.
     - `account.rate-limited` chỉ được ghi khi trạng thái nằm ở cấp ngoài của sự kiện, như TypeScript; Claude hiện đặt nó trong `rate_limit_info` nên hàng này không xuất hiện ở cả hai bản.
   - [x] Claude: workflow (`claude_workflows.rs`: tên, các pha, kế hoạch tác tử, `runId`, tiến độ tác tử đọc từ transcript mỗi 2 giây, kết quả cuối) và sự kiện Monitor (`claude_monitor.rs`).
@@ -241,15 +241,26 @@ Cập nhật ngày 22/12/2026. Mục tiêu là Rust hỗ trợ toàn bộ hành 
     - Máy chủ ngoài không nhận công cụ của Saint: danh sách MCP là chung cho cả máy chủ, nên mã truy cập sẽ lộ cho người dùng khác của nó.
   - [x] OpenCode: model, tác tử và lệnh lấy từ một `opencode serve` ngắn hạn (`opencode/discovery.rs`), nhớ 10 phút. Lệnh gạch chéo của OpenCode chạy qua API lệnh; TypeScript chỉ gửi như chữ thường nên lệnh không chạy.
   - [ ] OpenCode: giao thức bản 2 (`openCodeV2*.ts`). Gặp bản 2, Saint báo lỗi, hoặc chạy một lần nếu là `full-access` và chưa có phiên.
+  - [x] `ProviderRuntimeReconciler.ts` (quét 5 giây một lần để sửa lượt lệch trạng thái) không cần chuyển: trong Rust một tác vụ vừa chạy lượt vừa ghi trạng thái, và `panic = "abort"` khiến server tắt chứ không để lại lượt mồ côi. Phần còn cần là dọn khi khởi động, xem W25.
   - Xong khi: mỗi provider có bảng so sánh model, effort, approval, steer, hủy, resume và usage; khác biệt nào giữ lại thì ghi lý do.
 - [x] **W23. Model tự host (Qwen 4).** Người dùng khai báo máy chủ model riêng có API tương thích OpenAI (địa chỉ, khóa, tên model) và dùng nó trong Saint qua OpenCode.
   - Xong khi: khai báo trong Settings, model hiện trong bộ chọn, một lượt chạy tới máy chủ giả đúng địa chỉ, khóa và model; khóa không lộ ra web, log hay tệp cấu hình của người dùng.
   - Đã làm (22/12/2026): `self_hosted_models.rs`, hai ô trong Settings của OpenCode, tài liệu ở `docs/providers.md`. Đã chạy OpenCode 1.18.31 thật với máy chủ giả qua một server Saint cô lập; chưa chạy với Qwen 4 thật.
   - Sửa kèm hai lỗi có sẵn: biến môi trường của từng tài khoản không được áp dụng; sửa một tài khoản OpenCode làm mất mật khẩu đã lưu.
-- [ ] **W9. Text generation không cần đăng nhập bằng tệp.** Digest của Project Agent trong Rust từ chối khi Codex không có đăng nhập bằng tệp (`Codex file-based login required for isolated text generation.`). TypeScript vẫn gọi Codex CLI. Kiểm tra lý do cô lập trong Rust còn đúng không, rồi chọn một hành vi và ghi lại.
-- [ ] **W10. Liên kết tin nhắn người dùng với lượt.** TypeScript ghi `turnId: null` cho tin nhắn người dùng và nối lượt qua `pending_message_id`. Rust ghi `turnId` của lượt vào tin nhắn, và `project_agent_wake.rs`, revert (`orchestration.rs`) đang dựa vào giá trị này. Chuyển sang cách của TypeScript cần sửa các chỗ đọc đó trước.
-  - Xong khi: snapshot và sự kiện `thread.message-sent` cho `turnId: null`; revert, wake của coordinator và fork vẫn qua test.
-- [ ] **W11. Khởi động sẵn cache khám phá Claude.** TypeScript nạp sẵn cache `initialize` khi khởi động, nên `provider.listAgents` đầu tiên trả `cached: true`. Rust nạp khi được gọi lần đầu. Chỉ là hiệu năng; làm khi cần.
+- [x] **W25. Lỗ hổng tìm thấy khi soát lại toàn bộ dịch vụ TypeScript (22/12/2026).**
+  - Hoàn tác tệp (`git_checkpoints.rs`, `checkpoint_revert.rs`): Rust bỏ qua `scope: "files"` nên nút Undo của web xoá luôn tin nhắn, để lại tệp mới tạo và ghi đè phần người dùng tự sửa. Nay chỉ gỡ thay đổi của đúng lượt đó, giữ các sửa đổi sau; không gỡ được thì không đổi gì và báo `checkpoint.revert.failed`. Quay lại một checkpoint khôi phục cả thư mục và có bản cứu hộ; thiếu checkpoint thì từ chối thay vì chỉ xoá tin nhắn. Bị chặn khi thread khác đang chạy trong cùng thư mục.
+  - Mỗi lượt lưu trạng thái tệp trước khi chạy (`turn-start`, `turn/0`), nên danh sách tệp đã sửa và `getTurnDiff` không còn lẫn sửa đổi của người dùng. `getTurnDiff` báo lỗi khi thiếu checkpoint thay vì trả diff của thư mục hiện tại.
+  - Khởi động sau khi server bị tắt đột ngột (`startup_recovery.rs`): đóng lượt, câu trả lời dở, yêu cầu quyền, câu hỏi và tác vụ nền còn treo.
+  - Hoãn thread (`thread_snooze.rs`): tới giờ thì thread quay lại; trước đây không bao giờ.
+  - Tệp đầu ra của Hub (`hub_outputs.rs`): `studio.listThreadOutputs` luôn trống; nay ghi lại tệp mỗi lượt đã tạo hoặc sửa.
+  - Khác TypeScript, giữ lại: không ghi `checkpoint.revert.started`/`succeeded` vì việc hoàn tác xong trong chính lệnh gọi.
+- [x] **W9. Text generation không cần đăng nhập bằng tệp** (`rpc/codex_isolation.rs`, theo `codexTextGenerationIsolation.ts`).
+  - Lỗi đã sửa: Rust chép nguyên `auth.json`, gồm refresh token chỉ dùng được một lần, nên tiến trình phụ có thể làm người dùng bị đăng xuất khỏi Codex. Nay refresh token bị xoá khỏi bản sao.
+  - Dùng được khóa API trong môi trường, nhà cung cấp model riêng trong `config.toml` (chỉ chép từng trường cho phép) và Amazon Bedrock với khóa trực tiếp. Tài khoản thứ hai không dùng ké khóa của tiến trình Saint. Biến proxy và chứng chỉ được chuyển tiếp.
+  - Từ chối như TypeScript: tài khoản ChatGPT của tổ chức (cấu hình từ xa có thể bật lại công cụ), token còn dưới 5 phút, cấu hình Codex cấp máy, lệnh lấy khóa. Đăng nhập trong keyring vẫn không dùng được, cả ở TypeScript.
+  - Mọi công cụ của Codex bị tắt. Đã chạy Codex 0.179 thật với máy chủ model giả: chỉ còn `message_user`, công cụ chỉ hiện chữ (test `real_codex_is_offered_no_tools`, bỏ qua mặc định).
+- [x] **W10. Liên kết tin nhắn người dùng với lượt.** Tin nhắn người dùng có `turnId: null`; lượt nối với tin qua `pending_message_id` (`turn_messages`, `messages_and_turns` trong `repo.rs`). Quay lại checkpoint, rollback, sửa và gửi lại, và lượt check-in của coordinator đọc theo liên kết này, vẫn hiểu dữ liệu cũ có `turnId`. Tin thêm vào giữa một lượt cũng đi theo lượt đó khi bị gỡ.
+- [x] **W11. Khởi động sẵn cache khám phá Claude.** Quyết định không làm: cache theo từng thư mục dự án mà lúc khởi động chưa biết, và web hỏi ngay khi mở; nạp sẵn chỉ thêm một tiến trình Claude cho mỗi lần chạy server.
 
 ### P2. Độ phủ và đối chiếu
 

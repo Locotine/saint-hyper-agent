@@ -3638,6 +3638,55 @@ impl SqliteStore {
             .map_err(Into::into)
     }
 
+    /// The turns of a thread, each with the user message it was started for.
+    pub fn turn_messages(
+        &self,
+        thread_id: &str,
+    ) -> Result<Vec<(String, String)>, SqliteStoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT turn_id, pending_message_id FROM projection_turns
+             WHERE thread_id = ?1 AND turn_id IS NOT NULL AND pending_message_id IS NOT NULL",
+        )?;
+        let rows = stmt.query_map([thread_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// The ids of these messages and of every turn they belong to or started.
+    pub fn messages_and_turns(
+        &self,
+        thread_id: &str,
+        messages: &[serde_json::Value],
+    ) -> (Vec<String>, Vec<String>) {
+        let ids = |field: &str| -> Vec<String> {
+            let ids = messages.iter().filter_map(|m| m[field].as_str());
+            ids.map(ToString::to_string).collect()
+        };
+        let message_ids = ids("id");
+        let mut turn_ids = ids("turnId");
+        for (turn, message) in self.turn_messages(thread_id).unwrap_or_default() {
+            if message_ids.contains(&message) {
+                turn_ids.push(turn);
+            }
+        }
+        turn_ids.sort();
+        turn_ids.dedup();
+        (message_ids, turn_ids)
+    }
+
+    /// After an undo a turn changes no files any more.
+    pub fn clear_checkpoint_files(
+        &self,
+        thread_id: &str,
+        turn_id: &str,
+    ) -> Result<(), SqliteStoreError> {
+        self.conn.execute(
+            "UPDATE projection_turns SET checkpoint_files_json = '[]'
+             WHERE thread_id = ?1 AND turn_id = ?2",
+            params![thread_id, turn_id],
+        )?;
+        Ok(())
+    }
+
     pub fn delete_checkpoints_after(
         &self,
         thread_id: &str,

@@ -38,7 +38,10 @@ mod codex_requests_tests;
 mod opencode_tests;
 pub(crate) mod client_thread_commands;
 pub(crate) mod native_subagents;
+mod checkpoint_revert;
 pub mod startup_recovery;
+pub mod thread_snooze;
+mod turn_diff;
 mod user_requests;
 pub mod sidechat;
 mod thread_archive;
@@ -1425,17 +1428,7 @@ pub(crate) async fn dispatch_command_scoped(
                             "ORCHESTRATION_COMMAND_REJECTED",
                         ));
                     }
-                    let mut r_msgs = Vec::new();
-                    let mut r_turns: HashSet<String> = HashSet::new();
-                    for m in &msgs[target_idx..] {
-                        if let Some(id) = m["id"].as_str() {
-                            r_msgs.push(id.to_string());
-                        }
-                        if let Some(tid) = m["turnId"].as_str() {
-                            r_turns.insert(tid.to_string());
-                        }
-                    }
-                    let r_turns_vec: Vec<String> = r_turns.into_iter().collect();
+                    let (r_msgs, r_turns_vec) = db.messages_and_turns(thread_id, &msgs[target_idx..]);
                     let _ = db.delete_thread_messages_by_ids(thread_id, &r_msgs);
                     let _ = db.delete_thread_turns_by_ids(thread_id, &r_turns_vec);
                     let _ = db.delete_thread_activities_by_turn_ids(thread_id, &r_turns_vec);
@@ -1786,7 +1779,7 @@ pub(crate) async fn dispatch_command_scoped(
                     let _ = db.upsert_thread_message_full(
                         thread_id,
                         &message_id,
-                        Some(&turn_id),
+                        None,
                         "user",
                         message_text,
                         false,
@@ -1805,7 +1798,7 @@ pub(crate) async fn dispatch_command_scoped(
                     "messageId": message_id,
                     "role": "user",
                     "text": message_text,
-                    "turnId": turn_id,
+                    "turnId": Value::Null,
                     "streaming": false,
                     "source": "native",
                     "attachments": attachments,
@@ -1913,7 +1906,7 @@ pub(crate) async fn dispatch_command_scoped(
                 let _ = db.upsert_thread_message_full(
                     thread_id,
                     &message_id,
-                    Some(&turn_id),
+                    None,
                     "user",
                     message_text,
                     false,
@@ -1976,7 +1969,7 @@ pub(crate) async fn dispatch_command_scoped(
                 "messageId": message_id,
                 "role": "user",
                 "text": message_text,
-                "turnId": turn_id,
+                "turnId": Value::Null,
                 "streaming": false,
                 "source": "native",
                 "attachments": attachments,
@@ -2181,99 +2174,7 @@ pub(crate) async fn dispatch_command_scoped(
             Ok(json!({ "sequence": seq }))
         }
         "thread.checkpoint.revert" => {
-            let thread_id = payload
-                .get("threadId")
-                .and_then(Value::as_str)
-                .ok_or_else(|| RpcError::new("Missing threadId."))?;
-            let turn_count = payload
-                .get("turnCount")
-                .and_then(Value::as_u64)
-                .unwrap_or(0) as i64;
-            let scope = payload
-                .get("scope")
-                .and_then(Value::as_str)
-                .unwrap_or("thread");
-            if state.turn_runtime.has_active_turn(thread_id).await {
-                return Err(RpcError::with_code(
-                    format!(
-                        "Cannot revert checkpoint while a turn is active on thread '{thread_id}'."
-                    ),
-                    "ORCHESTRATION_COMMAND_REJECTED",
-                ));
-            }
-            let (_, _, _, cwd_opt, _) =
-                resolve_thread_execution_context(&state, thread_id, &payload);
-            let checkpoint_info = state.db.as_ref().and_then(|db| {
-                db.lock()
-                    .ok()?
-                    .get_thread_checkpoint_by_turn_count(thread_id, turn_count)
-                    .ok()
-                    .flatten()
-            });
-            if let (Some(cwd_str), Some((_, ref ckpt_ref))) = (&cwd_opt, &checkpoint_info) {
-                if ckpt_ref.starts_with("refs/saint/checkpoints/") {
-                    let cwd_clone = PathBuf::from(cwd_str);
-                    let ref_clone = ckpt_ref.clone();
-                    let revert_res = tokio::task::spawn_blocking(move || {
-                        crate::provider_runtime::revert_git_checkpoint(&cwd_clone, &ref_clone)
-                    })
-                    .await
-                    .map_err(|e| RpcError::new(e.to_string()))?;
-                    if let Err(err_msg) = revert_res {
-                        return Err(RpcError::with_code(err_msg, "CHECKPOINT_REVERT_FAILED"));
-                    }
-                }
-            }
-            if let Some(db_mutex) = &state.db {
-                if let Ok(db) = db_mutex.lock() {
-                    if let Ok(removed_turns) = db.delete_checkpoints_after(thread_id, turn_count) {
-                        if !removed_turns.is_empty() {
-                            let msgs = db.list_thread_messages_json(thread_id).unwrap_or_default();
-                            let r_set: HashSet<&str> =
-                                removed_turns.iter().map(String::as_str).collect();
-                            let r_msgs: Vec<String> = msgs
-                                .iter()
-                                .filter(|m| m["turnId"].as_str().is_some_and(|t| r_set.contains(t)))
-                                .filter_map(|m| m["id"].as_str().map(ToString::to_string))
-                                .collect();
-                            let _ = db.delete_thread_messages_by_ids(thread_id, &r_msgs);
-                            let _ =
-                                db.delete_thread_activities_by_turn_ids(thread_id, &removed_turns);
-                        }
-                    }
-                    let _ = db.clear_provider_session_runtime(thread_id);
-                }
-            }
-            forget_claude_session(&state, thread_id);
-            let seq = emit_domain_event(
-                &state,
-                "thread",
-                thread_id,
-                "thread.checkpoint-revert-requested",
-                command_id,
-                json!({
-                    "threadId": thread_id,
-                    "turnCount": turn_count,
-                    "scope": scope,
-                    "createdAt": now,
-                }),
-            );
-            let done_seq = emit_domain_event(
-                &state,
-                "thread",
-                thread_id,
-                "thread.reverted",
-                command_id,
-                json!({
-                    "threadId": thread_id,
-                    "turnCount": turn_count,
-                    "scope": scope,
-                    "createdAt": now,
-                }),
-            );
-            emit_shell_thread_upserted(&state, thread_id, done_seq);
-            record_command_receipt(&state, command_id, "thread", thread_id, done_seq);
-            Ok(json!({ "sequence": done_seq.max(seq) }))
+            checkpoint_revert::dispatch(&state, &payload, command_id, &now).await
         }
         "thread.conversation.rollback" => {
             let thread_id = payload
@@ -2291,17 +2192,7 @@ pub(crate) async fn dispatch_command_scoped(
                 if let Some(target_idx) = msgs.iter().position(|m| {
                     m["id"].as_str() == Some(message_id) && m["role"].as_str() == Some("user")
                 }) {
-                    let mut r_msgs = Vec::new();
-                    let mut r_turns: HashSet<String> = HashSet::new();
-                    for m in &msgs[target_idx..] {
-                        if let Some(id) = m["id"].as_str() {
-                            r_msgs.push(id.to_string());
-                        }
-                        if let Some(tid) = m["turnId"].as_str() {
-                            r_turns.insert(tid.to_string());
-                        }
-                    }
-                    let r_turns_vec: Vec<String> = r_turns.into_iter().collect();
+                    let (r_msgs, r_turns_vec) = db.messages_and_turns(thread_id, &msgs[target_idx..]);
                     let _ = db.delete_thread_messages_by_ids(thread_id, &r_msgs);
                     let _ = db.delete_thread_turns_by_ids(thread_id, &r_turns_vec);
                     let _ = db.delete_thread_activities_by_turn_ids(thread_id, &r_turns_vec);
@@ -4060,84 +3951,7 @@ pub async fn handle_with_scope(
             }
         }
         "orchestration.getTurnDiff" | "orchestration.getFullThreadDiff" => {
-            let thread_id = payload
-                .get("threadId")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            let from_turn = payload
-                .get("fromTurnCount")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            let to_turn = payload
-                .get("toTurnCount")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            let (cwd, from_ref, to_ref) = state
-                .db
-                .as_ref()
-                .and_then(|db| {
-                    let db = db.lock().ok()?;
-                    let thread = db.get_thread_json(&thread_id).ok().flatten()?;
-                    let dir = thread["worktreePath"]
-                        .as_str()
-                        .filter(|s| !s.is_empty())
-                        .or_else(|| {
-                            thread["workingDirectory"]
-                                .as_str()
-                                .filter(|s| !s.is_empty())
-                        })
-                        .map(ToString::to_string)
-                        .or_else(|| {
-                            let pid = thread["projectId"].as_str()?;
-                            let proj = db.get_project_json(pid).ok().flatten()?;
-                            proj["workspaceRoot"].as_str().map(ToString::to_string)
-                        });
-                    let from_r = if from_turn > 0 {
-                        db.get_thread_checkpoint_by_turn_count(&thread_id, from_turn as i64)
-                            .ok()
-                            .flatten()
-                            .map(|(_, r)| r)
-                    } else {
-                        None
-                    };
-                    let to_r = if to_turn > 0 {
-                        db.get_thread_checkpoint_by_turn_count(&thread_id, to_turn as i64)
-                            .ok()
-                            .flatten()
-                            .map(|(_, r)| r)
-                    } else {
-                        None
-                    };
-                    Some((dir, from_r, to_r))
-                })
-                .unwrap_or((None, None, None));
-            let diff = if let Some(cwd_str) = cwd {
-                tokio::task::spawn_blocking(move || {
-                    let path = Path::new(&cwd_str);
-                    if let Some(ref tr) = to_ref {
-                        if tr.starts_with("refs/saint/checkpoints/") {
-                            let fr = from_ref.as_deref().unwrap_or("HEAD");
-                            if let Some(d) =
-                                crate::provider_runtime::diff_git_checkpoints(path, fr, tr)
-                            {
-                                return d;
-                            }
-                        }
-                    }
-                    saint_git::git_read_working_tree_diff(path).unwrap_or_default()
-                })
-                .await
-                .unwrap_or_default()
-            } else {
-                String::new()
-            };
-            RpcOutcome::Unary(Ok(json!({
-                "threadId": thread_id,
-                "fromTurnCount": from_turn,
-                "toTurnCount": to_turn,
-                "diff": diff,
-            })))
+            RpcOutcome::Unary(turn_diff::load(&state, &payload).await)
         }
         "orchestration.replayEvents" => {
             let from_seq = payload
@@ -5728,6 +5542,7 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
         return;
     };
 
+    record_turn_start(&req).await;
     let hub_baseline =
         crate::hub_outputs::Baseline::take(&req.state, &req.thread_id, &req.turn_id).await;
     let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
@@ -7333,11 +7148,11 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
             let tid_clone = req.thread_id.clone();
             let turn_clone = req.turn_id.clone();
             tokio::task::spawn_blocking(move || {
-                crate::provider_runtime::capture_git_checkpoint(
+                crate::git_checkpoints::capture_turn_end(
                     &cwd_path,
                     &tid_clone,
-                    checkpoint_count,
                     &turn_clone,
+                    checkpoint_count,
                 )
             })
             .await
@@ -7447,6 +7262,57 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
     // interruption of a non-native-steering provider (`antigravity`, ACP, etc.).
     // (`thread.session.stop` and `thread.delete` clear the queue before cancelling.)
     start_next_queued_turn(&req).await;
+}
+
+/// Remembers the files before the turn, so its changes can be told from the user's own.
+async fn record_turn_start(req: &LiveTurnRequest) {
+    const LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
+    let Some(cwd) = req.cwd.as_deref().map(PathBuf::from) else {
+        return;
+    };
+    // A revert that is under way still moves files.
+    drop(req.state.turn_checkouts.reverting.lock().await);
+    let count = {
+        let db = req.state.db.as_ref().and_then(|db| db.lock().ok());
+        db.and_then(|db| db.next_checkpoint_turn_count(&req.thread_id).ok())
+            .unwrap_or(1)
+    };
+    let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (stop, thread, turn) = (
+        cancelled.clone(),
+        req.thread_id.clone(),
+        req.turn_id.clone(),
+    );
+    let captured = tokio::task::spawn_blocking(move || {
+        if !crate::git_checkpoints::is_repository(&cwd) {
+            return Ok(());
+        }
+        crate::git_checkpoints::capture_turn_start(&cwd, &thread, &turn, count, &stop)
+    });
+    let reason = match tokio::time::timeout(LIMIT, captured).await {
+        Ok(Ok(Ok(()))) => return,
+        Ok(Ok(Err(error))) => format!("could not be prepared: {error}"),
+        Ok(Err(error)) => format!("could not be prepared: {error}"),
+        Err(_) => format!("did not finish within {}ms", LIMIT.as_millis()),
+    };
+    // The provider starts now; a later picture would hold its edits.
+    cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+    emit_activity(
+        &req.state,
+        &req.thread_id,
+        &req.turn_id,
+        "info",
+        "checkpoint.baseline.skipped",
+        "Turn continued without checkpoint baseline",
+        json!({
+            "detail": format!(
+                "The pre-turn checkpoint baseline {reason}. The turn continued. Checkpoint diff \
+                 and file undo may be unavailable."
+            ),
+            "checkpointBaseline": "unavailable",
+            "studioPreparation": "not-applicable",
+        }),
+    );
 }
 
 async fn start_next_queued_turn(req: &LiveTurnRequest) {

@@ -18,6 +18,22 @@ pub(crate) struct TurnCheckouts {
     turns: Mutex<HashMap<PathBuf, HashMap<String, bool>>>,
     /// The newest look at each thread; older ones that are still under way are dropped.
     latest: Mutex<HashMap<String, u64>>,
+    /// Held while a revert replaces files. A turn that starts waits for it.
+    pub reverting: tokio::sync::Mutex<()>,
+}
+
+impl TurnCheckouts {
+    /// The folders that running turns work in.
+    pub fn folders(&self) -> Vec<PathBuf> {
+        lock(&self.turns).keys().cloned().collect()
+    }
+
+    #[cfg(test)]
+    pub fn hold_folder(&self, folder: &Path, turn_id: &str) {
+        let mut turns = lock(&self.turns);
+        let here = turns.entry(folder.to_path_buf()).or_default();
+        here.insert(turn_id.to_string(), false);
+    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {

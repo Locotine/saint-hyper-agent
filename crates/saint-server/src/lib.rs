@@ -15,6 +15,7 @@ pub mod db_routes;
 pub mod external_mcp_bridge;
 pub mod gateway_stdio_proxy;
 pub mod fast_tools_mcp;
+mod git_checkpoints;
 pub mod git_routes;
 pub mod gitlab_auth;
 pub mod harness_policy;

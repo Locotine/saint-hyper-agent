@@ -111,6 +111,16 @@ impl SqliteStore {
             .collect()
     }
 
+    /// The live threads that sleep, and until when.
+    pub fn snoozed_threads(&self) -> Result<Vec<(String, String)>, SqliteStoreError> {
+        let mut rows = self.conn.prepare(
+            "SELECT thread_id, snoozed_until FROM projection_threads
+             WHERE snoozed_until IS NOT NULL AND archived_at IS NULL AND deleted_at IS NULL",
+        )?;
+        let rows = rows.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     /// Oldest first within each thread.
     pub fn task_activities(&self) -> Result<Vec<TaskActivity>, SqliteStoreError> {
         let mut rows = self.conn.prepare(

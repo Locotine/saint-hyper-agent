@@ -1556,7 +1556,14 @@ Fetching models...
         std::fs::create_dir_all(&dir).unwrap();
         let write = |name: &str, body: &str| {
             let path = dir.join(name);
-            std::fs::write(&path, body).unwrap();
+            // Written by another process: a test that forks while this one holds the file open
+            // for writing would make it "busy" to run.
+            let copied = std::process::Command::new("sh")
+                .args(["-c", "printf %s \"$1\" > \"$0\""])
+                .args([path.as_os_str(), body.as_ref()])
+                .status()
+                .unwrap();
+            assert!(copied.success());
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
             path
         };

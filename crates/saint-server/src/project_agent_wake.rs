@@ -368,7 +368,10 @@ fn ingest_settled_thread_event(
                 .filter(|_| input.event_type == "thread.turn-diff-completed");
             if let Some(turn_id) = checkin_turn {
                 let messages = sql(store.list_thread_messages_json(input.thread_id))?;
-                if let Some((silent, reply)) = coordinator_checkin_turn_report(&messages, turn_id) {
+                let asked = sql(store.turn_pending_message_id(input.thread_id, turn_id))?.flatten();
+                if let Some((silent, reply)) =
+                    coordinator_checkin_turn_report(&messages, turn_id, asked.as_deref())
+                {
                     kind = "coordinator-checkin";
                     summary = match reply {
                         Some(text) if !silent => {
@@ -450,9 +453,12 @@ fn is_silent_coordinator_checkin_reply(text: &str) -> bool {
 fn coordinator_checkin_turn_report(
     messages: &[Value],
     turn_id: &str,
+    asked: Option<&str>,
 ) -> Option<(bool, Option<String>)> {
     let user_index = messages.iter().position(|m| {
-        m["role"] == "user" && m["dispatchOrigin"] == "automation" && m["turnId"] == turn_id
+        // Messages from before turns were linked by message carry the turn's id.
+        let starts_turn = m["turnId"] == turn_id || asked.is_some_and(|id| m["id"] == id);
+        m["role"] == "user" && m["dispatchOrigin"] == "automation" && starts_turn
     })?;
     let reply = messages
         .iter()
@@ -990,12 +996,12 @@ mod tests {
         assert!(!is_silent_coordinator_checkin_reply("Worker A finished."));
         let messages = vec![
             json!({"role":"user","text":"hi","turnId":"t-0"}),
-            json!({"role":"user","text":"check in","turnId":"t-1","dispatchOrigin":"automation"}),
+            json!({"id":"m","role":"user","text":"check in","turnId":null,"dispatchOrigin":"automation"}),
             json!({"role":"assistant","text":"  Worker A needs review. ","turnId":"t-1"}),
         ];
-        assert_eq!(coordinator_checkin_turn_report(&messages, "t-0"), None);
+        assert_eq!(coordinator_checkin_turn_report(&messages, "t-0", None), None);
         assert_eq!(
-            coordinator_checkin_turn_report(&messages, "t-1"),
+            coordinator_checkin_turn_report(&messages, "t-1", Some("m")),
             Some((false, Some("  Worker A needs review. ".to_string())))
         );
         let silent = vec![
@@ -1003,7 +1009,7 @@ mod tests {
             json!({"role":"assistant","text":"SILENT","turnId":null}),
         ];
         assert_eq!(
-            coordinator_checkin_turn_report(&silent, "t-2"),
+            coordinator_checkin_turn_report(&silent, "t-2", None),
             Some((true, Some("SILENT".to_string())))
         );
     }

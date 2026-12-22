@@ -75,6 +75,7 @@ async fn main() {
         saint_server::pr_auto_fix::spawn_pr_auto_fix_watcher(state.clone());
         saint_server::rpc::features::spawn_automation_scheduler(state.clone());
         saint_server::rpc::orchestration::sidechat::spawn_sidechat_expiry_reactor(state.clone());
+        saint_server::rpc::orchestration::thread_snooze::spawn_thread_snooze_reactor(state.clone());
         saint_server::runtime_monitor::ensure_started();
     }
 
