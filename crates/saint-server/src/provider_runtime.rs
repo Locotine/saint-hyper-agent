@@ -28,7 +28,7 @@ use crate::rpc::orchestration::native_subagents::{
     handle_codex_child_notification, ChildConversationStreams, CodexConversationRouter,
     CodexNotificationTarget, NativeSubagentMaterializer,
 };
-use crate::rpc::orchestration::turn_tasks::{CodexTasks, TaskCommand, TaskRequest};
+use crate::rpc::orchestration::turn_tasks::{CodexTasks, Outcome, TaskCommand, TaskRequest};
 use crate::AppState;
 
 // ---------------------------------------------------------------------------
@@ -307,7 +307,7 @@ impl ThreadTurnRuntime {
         &self,
         thread_id: &str,
         command: TaskCommand,
-    ) -> Option<oneshot::Receiver<Result<(), String>>> {
+    ) -> Option<oneshot::Receiver<Outcome>> {
         let turns = self.active_turns.lock().await;
         let tasks = turns.get(thread_id)?.tasks_tx.as_ref()?;
         let (reply, answer) = oneshot::channel();
@@ -1213,6 +1213,7 @@ where
             ));
         }
     };
+    params.state.economy.own(child.id(), params.thread_id);
     let Some(mut stdin) = child.stdin.take() else {
         return CodexTurnOutcome::FallbackToExec("codex app-server stdin unavailable".to_string());
     };

@@ -433,6 +433,7 @@ fn snapshot_and_purge(conn: &Connection, thread_id: &str, now: &str) -> Result<b
     for table in [
         "checkpoint_diff_blobs",
         "provider_session_runtime",
+        "economy_hibernation",
         "project_import_history",
         "projection_pending_interactions",
         "projection_thread_activities",

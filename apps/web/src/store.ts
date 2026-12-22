@@ -463,7 +463,11 @@ export function useHostStore(): HostStore {
  * code that acts for a scoped view takes the store from `useHostStore()` instead.
  */
 export const useStore: HostStore = Object.assign(
-  ((...args: Parameters<HostStore>) => useContext(HostStoreContext)(...args)) as HostStore,
+  ((...args: Parameters<HostStore>) => {
+    const scoped = useContext(HostStoreContext);
+    // A scope for this computer provides this very hook, which would call itself forever.
+    return (scoped === useStore ? localStore : scoped)(...args);
+  }) as HostStore,
   localStore,
 );
 

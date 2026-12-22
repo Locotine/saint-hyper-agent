@@ -44,25 +44,50 @@ pub fn current_process_rss_bytes() -> Option<u64> {
 pub fn process_rss_bytes(pid: u32) -> Option<u64> {
     #[cfg(windows)]
     {
-        use windows_sys::Win32::Foundation::CloseHandle;
-        use windows_sys::Win32::System::Threading::{
-            OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-        };
-        // SAFETY: the handle is checked for null and closed after use.
-        unsafe {
-            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-            if handle.is_null() {
-                return None;
-            }
-            let bytes = working_set_bytes(handle);
-            CloseHandle(handle);
-            bytes
-        }
+        // SAFETY: `inspect` passes an open handle.
+        inspect(pid, |handle| unsafe { working_set_bytes(handle) })
     }
     #[cfg(not(windows))]
     {
         let _ = pid;
         None
+    }
+}
+
+/// CPU time another process used since it started, when it can be opened (Windows).
+#[cfg(windows)]
+pub fn process_cpu_seconds(pid: u32) -> Option<f64> {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::GetProcessTimes;
+    let seconds = |time: FILETIME| {
+        let units = (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime);
+        units as f64 / 1e7
+    };
+    // SAFETY: the handle is open and every pointer is to a live FILETIME.
+    inspect(pid, |handle| unsafe {
+        let mut times: [FILETIME; 4] = std::mem::zeroed();
+        let [created, ended, kernel, user] = &mut times;
+        let read = GetProcessTimes(handle, created, ended, kernel, user);
+        (read != 0).then(|| seconds(times[2]) + seconds(times[3]))
+    })
+}
+
+#[cfg(windows)]
+fn inspect<T>(
+    pid: u32,
+    read: impl FnOnce(windows_sys::Win32::Foundation::HANDLE) -> Option<T>,
+) -> Option<T> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    // SAFETY: the handle is checked for null and closed after use.
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return None;
+        }
+        let found = read(handle);
+        CloseHandle(handle);
+        found
     }
 }
 

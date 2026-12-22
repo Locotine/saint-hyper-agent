@@ -39,6 +39,8 @@ for line in sys.stdin:
         response = {}
         if kind == "get_context_usage":
             response = {"totalTokens": 45, "maxTokens": 200000}
+        elif kind == "mcp_status":
+            response = {"mcpServers": [{"name": "docs", "status": "connected", "tools": [{}, {}], "config": {"command": "x"}}]}
         elif kind == "interrupt":
             response = {"still_queued": []}
         if tasks and kind == "get_context_usage":

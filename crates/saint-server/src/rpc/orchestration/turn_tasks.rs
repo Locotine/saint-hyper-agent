@@ -10,7 +10,8 @@ use uuid::Uuid;
 use super::{emit_activity, emit_domain_event, record_command_receipt};
 use crate::{claude_notices::ClaudeNotices, rpc::RpcError, AppState};
 
-type Outcome = Result<(), String>;
+/// What the provider answered, or why it refused.
+pub(crate) type Outcome = Result<Value, String>;
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum TaskCommand {
@@ -20,6 +21,8 @@ pub(crate) enum TaskCommand {
     Background(String),
     /// Ends the subagent with this provider thread id.
     StopAgent(String),
+    /// Asks a Claude process this control request.
+    Ask(Value),
 }
 
 pub(crate) struct TaskRequest {
@@ -148,6 +151,7 @@ impl ClaudeTasks {
             TaskCommand::Background(id) => {
                 json!({ "subtype": "background_tasks", "tool_use_id": call(&id) })
             }
+            TaskCommand::Ask(request) => request,
             TaskCommand::StopAgent(id) => match notices.task_of(&id) {
                 Some(task) => json!({ "subtype": "stop_task", "task_id": task }),
                 None => {
@@ -184,7 +188,7 @@ impl ClaudeTasks {
             let response = &line["response"];
             let reply = self.sent.remove(response["request_id"].as_str()?)?;
             let _ = reply.send(if response["subtype"] == "success" {
-                Ok(())
+                Ok(response["response"].clone())
             } else {
                 let error = response["error"].as_str();
                 Err(error.unwrap_or("Claude refused the request.").to_string())
@@ -233,7 +237,7 @@ impl CodexTasks {
             TaskCommand::StopAgent(agent) => {
                 let Some(turn) = self.turns.get(&agent) else {
                     // It is between two turns or done.
-                    let _ = request.reply.send(Ok(()));
+                    let _ = request.reply.send(Ok(Value::Null));
                     return None;
                 };
                 self.sent.insert(id, request.reply);
@@ -244,6 +248,7 @@ impl CodexTasks {
             }
             TaskCommand::Stop(_) => "stopping",
             TaskCommand::Background(_) => "backgrounding",
+            TaskCommand::Ask(_) => "inspecting",
         };
         let detail = format!("Provider 'codex' does not support {refused} a provider task.");
         let _ = request.reply.send(Err(detail));

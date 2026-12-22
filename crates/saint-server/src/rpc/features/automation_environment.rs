@@ -121,7 +121,7 @@ pub(super) async fn resolve(
     before_worktree()?;
     let branch = temporary_branch_name();
     let path = super::super::projects_and_git::default_worktree_path(
-        &state.config.home_dir,
+        &state.config.worktrees_dir,
         project_root,
         &branch,
     );

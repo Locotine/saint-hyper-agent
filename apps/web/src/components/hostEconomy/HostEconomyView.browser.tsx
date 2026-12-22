@@ -5,10 +5,27 @@ import { render } from "vitest-browser-react";
 
 import "../../index.css";
 
-const fixture = vi.hoisted(() => ({ agent: vi.fn(), update: vi.fn(), dispatch: vi.fn() }));
+const fixture = vi.hoisted(() => ({
+  agent: vi.fn(),
+  update: vi.fn(),
+  dispatch: vi.fn(),
+  navigate: vi.fn(),
+  remoteAgent: vi.fn(),
+  remoteStatus: vi.fn(),
+  ssh: { current: null as unknown },
+}));
+vi.mock("~/hooks/useRemoteSshState", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("~/hooks/useRemoteSshState")>()),
+  useRemoteSshState: () => fixture.ssh.current,
+}));
+vi.mock("~/hosts/hostApi", () => ({
+  apiFor: () => ({
+    economy: { status: fixture.remoteStatus, agent: fixture.remoteAgent, update: vi.fn() },
+  }),
+}));
 vi.mock("@tanstack/react-router", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@tanstack/react-router")>()),
-  useNavigate: () => vi.fn(),
+  useNavigate: () => fixture.navigate,
 }));
 vi.mock("../RouteInsetSurface", () => ({
   RouteInsetSurface: ({ children }: { children: import("react").ReactNode }) => (
@@ -104,4 +121,41 @@ it("shows figures, the chart, agents and the MCP Hub, and sends their actions", 
   await view.getByRole("switch", { name: /Share npx mcp-server-git/ }).click();
   expect(fixture.update).toHaveBeenCalledWith({ hubShared: ["npx mcp-server-git"] });
   view.unmount();
+});
+
+it("shows every connected host and sends an action to the host it belongs to", async () => {
+  fixture.agent.mockClear();
+  fixture.ssh.current = {
+    configHosts: [],
+    savedHosts: [{ host: "build-box" }],
+    defaultRemoteRoot: "~/.saint",
+    hosts: [{ host: "build-box", hostKey: "0a1b2c3d", phase: "connected" }],
+  };
+  const remote: EconomyStatus = {
+    ...status,
+    latest: { ...status.latest!, usedMb: 4096, totalMb: 32768 },
+    agents: [{ ...status.agents[0]!, threadId: "t-remote" as ThreadId }],
+  };
+  fixture.remoteStatus.mockResolvedValue(remote);
+  fixture.remoteAgent.mockResolvedValue(remote);
+  const view = await render(
+    <QueryClientProvider client={new QueryClient()}>
+      <HostEconomyView />
+    </QueryClientProvider>,
+  );
+  const here = view.getByRole("region", { name: "This computer" });
+  const there = view.getByRole("region", { name: "build-box" });
+  await expect.element(here.getByText("8.0 GB / 16.0 GB")).toBeVisible();
+  await expect.element(there.getByText("4.0 GB / 32.0 GB")).toBeVisible();
+
+  await there.getByRole("button", { name: "Hibernate" }).click();
+  expect(fixture.remoteAgent).toHaveBeenCalledWith({ threadId: "t-remote", action: "hibernate" });
+  expect(fixture.agent).not.toHaveBeenCalled();
+  await there.getByRole("button", { name: "t-remote" }).click();
+  expect(fixture.navigate).toHaveBeenCalledWith({
+    to: "/$threadId",
+    params: { threadId: "ssh:0a1b2c3d~t-remote" },
+  });
+  view.unmount();
+  fixture.ssh.current = null;
 });

@@ -5397,7 +5397,8 @@ pub(crate) mod tests {
                 .unwrap_err(),
             "cancelled"
         );
-        assert!(!state.config.home_dir.join("worktrees").exists());
+        let made = std::fs::read_dir(&state.config.worktrees_dir);
+        assert_eq!(made.map_or(0, Iterator::count), 0);
 
         // Cleanup removes the worktree and its temporary branch.
         let made = automation_environment::resolve(&state, &def("auto", false), &repo, go)
@@ -5530,7 +5531,7 @@ pub(crate) mod tests {
         );
 
         // A failing setup script removes the worktree it was given.
-        let worktrees_before = std::fs::read_dir(state.config.home_dir.join("worktrees"))
+        let worktrees_before = std::fs::read_dir(&state.config.worktrees_dir)
             .map(|dir| dir.count())
             .unwrap_or(0);
         state
@@ -5562,7 +5563,7 @@ pub(crate) mod tests {
                 failed["error"],
                 "Automation worktree setup failed: Command exited with code 4."
             );
-            let worktrees_after = std::fs::read_dir(state.config.home_dir.join("worktrees"))
+            let worktrees_after = std::fs::read_dir(&state.config.worktrees_dir)
                 .map(|dir| dir.count())
                 .unwrap_or(0);
             assert_eq!(worktrees_after, worktrees_before);

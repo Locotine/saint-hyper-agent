@@ -1019,6 +1019,7 @@ pub(crate) async fn run_turn(
             return (Outcome::Failed(reason), None);
         }
     };
+    turn.state.economy.own(server.pid(), turn.thread_id);
     // The gateway authorizes the calls of an active group's coordinator itself.
     let db = turn.state.db.as_ref().and_then(|db| db.lock().ok());
     let coordinates = db.is_some_and(|db| {

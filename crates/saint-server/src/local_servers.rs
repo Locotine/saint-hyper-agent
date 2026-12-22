@@ -958,6 +958,58 @@ pub(crate) async fn memory_mb(pids: &[u32]) -> HashMap<u32, u64> {
     pids.iter().filter_map(read).collect()
 }
 
+/// What the system says about the CPU use of processes.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub(crate) enum CpuReading {
+    /// CPU time since each process started.
+    Seconds(HashMap<u32, f64>),
+    /// Percent of one core, now.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    Percent(HashMap<u32, f64>),
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) async fn cpu(pids: &[u32]) -> CpuReading {
+    // SAFETY: only reads a system constant.
+    let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as f64;
+    let read = |pid: &u32| {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        // The name can hold spaces and parentheses; the state comes after it.
+        let mut fields = stat.rsplit_once(')')?.1.split_whitespace().skip(11);
+        let user: f64 = fields.next()?.parse().ok()?;
+        let system: f64 = fields.next()?.parse().ok()?;
+        Some((*pid, (user + system) / ticks))
+    };
+    CpuReading::Seconds(pids.iter().filter_map(read).collect())
+}
+
+#[cfg(windows)]
+pub(crate) async fn cpu(pids: &[u32]) -> CpuReading {
+    let read = |pid: &u32| {
+        Some((
+            *pid,
+            saint_providers::host_memory::process_cpu_seconds(*pid)?,
+        ))
+    };
+    CpuReading::Seconds(pids.iter().filter_map(read).collect())
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
+pub(crate) async fn cpu(pids: &[u32]) -> CpuReading {
+    if pids.is_empty() {
+        return CpuReading::Percent(HashMap::new());
+    }
+    let list = pids.iter().map(u32::to_string).collect::<Vec<_>>();
+    let output = run("ps", &["-o", "pid=,pcpu=", "-p", &list.join(",")]).await;
+    let output = output.unwrap_or_default();
+    let rows = output.lines().filter_map(|line| {
+        let (pid, percent) = line.trim().split_once(char::is_whitespace)?;
+        let percent = percent.trim().replace(',', ".").parse().ok()?;
+        Some((pid.parse().ok()?, percent))
+    });
+    CpuReading::Percent(rows.collect())
+}
+
 #[cfg(windows)]
 async fn read_folders(_pids: &[u32]) -> HashMap<u32, String> {
     HashMap::new()

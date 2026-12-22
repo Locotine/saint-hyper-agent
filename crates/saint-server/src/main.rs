@@ -86,6 +86,7 @@ async fn main() {
         );
         saint_server::rpc::orchestration::sidechat::spawn_sidechat_expiry_reactor(state.clone());
         saint_server::rpc::orchestration::thread_snooze::spawn_thread_snooze_reactor(state.clone());
+        saint_server::economy::spawn(state.clone());
         saint_server::runtime_monitor::ensure_started();
         // Paired MCP clients find this server through the file.
         if let Err(error) = saint_server::external_mcp_runtime::persist(&config) {

@@ -5,6 +5,7 @@
 mod content;
 mod git;
 mod pull_request;
+mod pull_request_thread;
 #[cfg(all(test, unix))]
 mod tests;
 
@@ -23,6 +24,8 @@ use std::{
     time::Duration,
 };
 use tokio::sync::{broadcast, mpsc};
+
+pub(super) use pull_request_thread::prepare as prepare_pull_request_thread;
 
 const FINISHED_ACTIONS: usize = 256;
 const EXAMPLES_LIMIT: Duration = Duration::from_secs(3);

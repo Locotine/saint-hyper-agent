@@ -170,7 +170,6 @@ Cập nhật ngày 22/12/2026. Mục tiêu là Rust hỗ trợ toàn bộ hành 
       - Mỗi server stdio được chia sẻ chạy một tiến trình, khởi động ở lần dùng đầu; agent thấy nó như connector `<tên>_hub`, kể cả trong Code Mode.
       - Trang Economy liệt kê mọi tiến trình dưới Saint và các MCP server đang chạy. Cài đặt Economy của bản TypeScript được đọc lại.
       - Khác TypeScript, có chủ ý: id lấy từ hash, vì TypeScript cắt lệnh ở 36 byte nên hai lệnh `npx` có cùng đầu bị coi là một; tên trùng được đánh số; server chết thì được khởi động và `initialize` lại; phiên của lượt đã xong không còn được đếm; trình khởi chạy (`npx`) và server của nó tính là một; dừng cả nhóm tiến trình.
-      - Còn lại: `cpuPct` vẫn là 0 và `samples` chỉ có mẫu hiện tại, xem W26.
       - Bằng chứng: test trong `mcp_hub.rs` với server Python thật và `a_shared_mcp_server_is_offered_to_agents_and_listed`.
   - Rust: `crates/saint-server/src/external_mcp_bridge.rs`, `fast_tools_mcp.rs`, `harness_policy.rs`.
   - Xong khi (mỗi nhóm): `tools/list` có cùng tên và schema đầu vào như TypeScript; mỗi tool có test thành công, từ chối quyền và lỗi đầu vào; tool ghi dữ liệu đi qua cùng cổng duyệt như TypeScript; một lượt provider thật gọi được tool đó.
@@ -349,9 +348,10 @@ Cập nhật ngày 22/12/2026. Mục tiêu là Rust hỗ trợ toàn bộ hành 
 - [x] **W14. 3 ca khác đầu vào.** Khoá nhập và SHA băm từ thư mục tạm và giờ chạy, nên bộ đối chiếu coi chúng là một. Không còn ca nào khác đầu vào.
 - [x] **W15. Các ca còn lệch.** 110 ca còn lệch đã phân loại ở mục [Phân loại các ca còn lệch](#phân-loại-các-ca-còn-lệch).
   - Lỗi đã sửa: Claude thoát mà chưa trả kết quả thì lượt bị ghi là hoàn tất, nên mục tiêu và Flow có thể đi tiếp; hoạt động không có số thứ tự, nên xếp sai sau khi tải lại và `saint_read_thread_activity` trả về rỗng; thiếu phần chia ngữ cảnh theo loại; câu chữ hoạt động mục tiêu của Hub.
-- [ ] **W27. Biểu tượng editor thật.** `/api/editor-icon` trả một ô chữ. TypeScript (`editorAppIcons.ts`) lấy biểu tượng của ứng dụng đã cài.
-- [ ] **W28. Ngữ cảnh và MCP trực tiếp.** `provider.getContextUsage` và `provider.getMcpStatus` luôn báo `live: false`. TypeScript hỏi phiên Claude đang sống. Rust nay giữ tiến trình giữa các lượt nên làm được cho cả lúc nghỉ và lúc chạy.
-- [ ] **W29. Mở PR thành thread.** `git.preparePullRequestThread` đơn giản hơn `GitManager.ts` nhiều. PR từ fork có nhánh trùng tên nhánh cục bộ (ví dụ `main`) có thể mở nhầm nhánh của người dùng. Còn thiếu: remote của fork và upstream, dùng lại worktree có sẵn, từ chối khi nhánh đang mở ở thư mục chính.
+- [x] **W27. Biểu tượng editor thật.** `editors/icons.rs` lấy biểu tượng của ứng dụng đã cài (tệp `.desktop` và theme trên Linux, gói `.app` trên macOS, tệp `.exe` trên Windows). Không có thì trả 404 và web dùng biểu tượng sẵn của nó. Chưa chạy thử trên macOS và Windows (W17, W19).
+- [x] **W28. Ngữ cảnh và MCP trực tiếp.** `claude_inspect.rs` hỏi tiến trình Claude đang sống, cả lúc nghỉ lẫn lúc chạy. Không có tiến trình thì trả cấu hình với `live: false`.
+- [x] **W29. Mở PR thành thread.** `git_actions/pull_request_thread.rs`: PR từ fork có nhánh riêng `saint/pr-N/…`, remote và upstream đúng, dùng lại worktree có sẵn, từ chối khi nhánh đang mở ở thư mục chính. Chặt hơn TypeScript: không ghi đè commit chỉ có ở máy này.
+  - Lỗi đã sửa: worktree của thread mới và của automation nằm ngay trong thư mục home thay vì thư mục `worktrees` của Saint. Worktree cũ của người dùng không bị di chuyển.
 
 #### Phân loại các ca còn lệch
 
@@ -365,7 +365,7 @@ Cập nhật ngày 22/12/2026. Mục tiêu là Rust hỗ trợ toàn bộ hành 
 | Snapshot, `replayEvents`, `subscribeThread`, số thứ tự sự kiện, `lastKnownPr`              | Hai server ghi số lượng sự kiện khác nhau; `computerControl*` ở W5                   |
 | Digest Project Agent                                                                       | Khác câu báo khi Codex chưa đăng nhập (W9)                                           |
 | `automation.subscribe`, `terminal.subscribeEvents`, `gitLabAuth.subscribeEvents`           | Thứ tự hoặc số sự kiện tức thời; nội dung cuối như nhau                              |
-| `economy.*`                                                                                | W26                                                                                  |
+| `economy.*`                                                                                | Số đo tức thời của từng server; xem W26                                              |
 | `flow.*`, `ledger.*`, `git.status`, `terminal.open`, chẩn đoán, phiên bản, `searchEntries` | Trường Rust có thêm, hoặc đã ghi ở [Khác biệt đang giữ lại](#khác-biệt-đang-giữ-lại) |
 
 ### P3. Xác minh môi trường thật
@@ -380,7 +380,10 @@ Cập nhật ngày 22/12/2026. Mục tiêu là Rust hỗ trợ toàn bộ hành 
   - Đã xoá: app và kênh cập nhật Beta, cổng `BETA_ONLY_FEATURES`, chẩn đoán chỉ dành cho Beta, hộp thoại chào mừng và nhãn Beta, editor Pierre dự phòng, script chép dữ liệu, `BETA.md`, `docs/diagnostics.md`.
   - Mọi tính năng từng là Beta (Hub, Inbox, Tasks, Connectors, editor, Auto-fix CI, hình trong câu trả lời, Remote SSH, vệt âm thanh) luôn bật, không còn chỗ nào kiểm tra kênh.
   - Giữ lại có chủ ý: `~/.saint-beta` trong danh sách thư mục nhạy cảm bị che của Cyber Security, `install-saint.sh` gỡ gói `saint-beta` cũ, kiểm tra tag `-beta.N` lịch sử trong `migrations:check`. Không đụng dữ liệu trong `~/.saint-beta`.
-- [ ] **W26. Phần còn lại của Economy.** So với `economy/Layers/Economy.ts`: mẫu mỗi phút trong 8 giờ, `cpuPct`, RAM theo agent, tự cho agent nhàn rỗi ngủ theo `idleMinutes`, và đánh thức khi có tin nhắn.
+- [x] **W26. Phần còn lại của Economy.** `economy.rs`: mẫu mỗi phút trong 8 giờ, `cpuPct`, RAM và CPU theo agent, tự cho agent nhàn rỗi ngủ theo `idleMinutes` (sớm hơn khi thiếu RAM), và đánh thức khi có tin nhắn.
+  - Khác TypeScript, có chủ ý: chỉ Claude giữ tiến trình giữa các lượt (tối đa 30 phút), nên chỉ Claude có trạng thái nhàn rỗi để ngủ. Codex, Antigravity và OpenCode chỉ hiện khi lượt đang chạy, và thôi giữ ghế khi lượt xong.
+  - Trang Economy hiển thị cả máy này lẫn các remote đang kết nối (yêu cầu của người dùng, 22/12/2026). Không có remote thì trang như cũ.
+  - Chưa kiểm: số CPU trên macOS và Windows, và trang với một remote SSH thật (W17–W19).
 - [ ] **W24. Giao diện subagent, PWA và web, nối lại khi đổi mạng.** Làm sau W17–W22 (yêu cầu của người dùng, 22/12/2026).
   - Ấn vào một subagent thì cuộn chưa đúng chỗ.
   - Ấn vào chi tiết subagent thì giao diện lỗi. Trên màn hình điện thoại, dòng của subagent bị chồng chữ: tên, model, "background" nằm đè lên trạng thái, phần trăm và thời gian.

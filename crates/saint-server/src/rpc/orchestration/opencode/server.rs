@@ -229,6 +229,10 @@ impl Server {
         self.process.is_some()
     }
 
+    pub fn pid(&self) -> Option<u32> {
+        self.process.as_ref()?.child.id()
+    }
+
     /// Version 2 answers here with JSON; version 1 serves its web app or nothing.
     async fn is_v2(&self) -> Result<bool, NoServer> {
         let response = self.send(Method::GET, "/api/info", None).await;

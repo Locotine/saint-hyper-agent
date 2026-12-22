@@ -862,6 +862,7 @@ pub(crate) async fn run_turn(
             return Outcome::Unavailable(format!("Failed to start {NAME} over ACP: {error}"));
         }
     };
+    turn.state.economy.own(child.id(), turn.thread_id);
     let (Some(stdin), Some(stdout), Some(mut stderr)) =
         (child.stdin.take(), child.stdout.take(), child.stderr.take())
     else {

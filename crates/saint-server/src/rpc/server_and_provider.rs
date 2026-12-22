@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use super::orchestration::{claude_inspect, now_iso};
 use crate::external_mcp_bridge as bridge;
 use chrono::{DateTime, Datelike, Timelike, Utc};
 use saint_providers::generic_cli::{
@@ -1249,10 +1250,13 @@ pub async fn handle(
             let enabled = provider_instance_enabled(&load_settings(&state), &provider, &instance);
             RpcOutcome::Unary(Ok(composer_capabilities(&provider, enabled)))
         }
-        // Each Rust turn runs its own provider process, so no live session exists between
-        // turns: report `live: false` (the context monitor then ignores the live view), but list
-        // what is really configured for the thread's workspace instead of an empty shell.
+        // Without a live Claude process: `live: false` (the context monitor then ignores the
+        // answer), with what is really configured for the thread's workspace.
         "provider.getContextUsage" => {
+            let thread = payload["threadId"].as_str().unwrap_or_default();
+            if let Some(usage) = claude_inspect::context_usage(&state, thread).await {
+                return RpcOutcome::Unary(Ok(usage));
+            }
             RpcOutcome::Unary(thread_workspace(&state, &payload).map(|cwd| {
                 let memory_files: Vec<Value> = ["AGENTS.md", "CLAUDE.md"]
                     .iter()
@@ -1280,8 +1284,12 @@ pub async fn handle(
             }))
         }
         // Servers configured for the thread's workspace, with the contract's `configured` state:
-        // no live provider session reports connection status between turns.
+        // only a live Claude process reports the connection.
         "provider.getMcpStatus" => {
+            let thread = payload["threadId"].as_str().unwrap_or_default();
+            if let Some(servers) = claude_inspect::mcp_status(&state, thread).await {
+                return RpcOutcome::Unary(Ok(servers));
+            }
             RpcOutcome::Unary(thread_workspace(&state, &payload).map(|cwd| {
                 let servers = discover_mcp_servers(&state.config.home_dir, &cwd);
                 json!({
@@ -1397,35 +1405,31 @@ pub async fn handle(
                 .and_then(Value::as_str)
                 .unwrap_or("");
             let action = payload.get("action").and_then(Value::as_str).unwrap_or("");
-            if action == "hibernate" {
-                if state.turn_runtime.has_active_turn(thread_id).await
-                    || state.turn_runtime.has_queued_turns(thread_id).await
-                    || state.active_turn_cancels.lock().await.contains_key(thread_id)
-                {
-                    return RpcOutcome::Unary(Err(RpcError::exception(
-                        "EconomyError",
-                        "The agent is busy; try again.",
-                    )));
+            let refused = match action {
+                "hibernate" => {
+                    if running_threads(&state).await.contains(thread_id)
+                        || state.turn_runtime.has_queued_turns(thread_id).await
+                    {
+                        Some("The agent is busy; try again.")
+                    } else {
+                        let done = crate::economy::hibernate(
+                            &state,
+                            thread_id,
+                            "hibernated by hand",
+                            std::time::Duration::ZERO,
+                        );
+                        (!done).then_some("The agent has no live session.")
+                    }
                 }
-            } else if action != "wake" {
-                return RpcOutcome::Unary(Err(RpcError::new("Unknown economy action.")));
-            }
-            let changed = state.db.as_ref().and_then(|db| db.lock().ok()).map(|db| {
-                db.set_session_hibernated(thread_id, action == "hibernate", &Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
-            });
-            match changed {
-                Some(Ok(false)) if action == "hibernate" => {
-                    return RpcOutcome::Unary(Err(RpcError::exception(
-                        "EconomyError",
-                        "The agent has no live session.",
-                    )));
+                "wake" => {
+                    let db = state.db.as_ref().and_then(|db| db.lock().ok());
+                    let woken = db.map(|db| db.remove_hibernation(thread_id));
+                    (!matches!(woken, Some(Ok(_)))).then_some("Could not wake the agent.")
                 }
-                Some(Ok(_)) => {}
-                Some(Err(e)) => return RpcOutcome::Unary(Err(RpcError::new(e.to_string()))),
-                None => return RpcOutcome::Unary(Err(RpcError::new("Session database unavailable."))),
-            }
-            if action == "hibernate" {
-                state.claude_processes.stop_idle(thread_id);
+                _ => return RpcOutcome::Unary(Err(RpcError::new("Unknown economy action."))),
+            };
+            if let Some(refused) = refused {
+                return RpcOutcome::Unary(Err(RpcError::exception("EconomyError", refused)));
             }
             RpcOutcome::Unary(build_economy_status(&state).await)
         }
@@ -2231,7 +2235,7 @@ fn default_economy_settings() -> Value {
 }
 
 /// The saved economy settings; those of the TypeScript server until they are changed here.
-fn economy_settings(state: &AppState) -> Value {
+pub(crate) fn economy_settings(state: &AppState) -> Value {
     let mut eco = default_economy_settings();
     let saved = load_settings(state).get("economy").filter(|v| v.is_object()).cloned();
     let saved = saved.or_else(|| {
@@ -2298,16 +2302,11 @@ pub(crate) async fn running_threads(state: &AppState) -> HashSet<String> {
     ids
 }
 
-fn seat_count(state: &AppState, mut ids: HashSet<String>) -> Result<usize, RpcError> {
-    if let Some(db) = &state.db {
-        ids.extend(
-            db.lock()
-                .map_err(|_| RpcError::new("Session database lock poisoned"))?
-                .economy_seat_ids()
-                .map_err(|e| RpcError::new(e.to_string()))?,
-        );
-    }
-    Ok(ids.len())
+/// The threads whose provider process is alive: a turn runs, or the process waits for one.
+async fn live_agents(state: &AppState) -> HashSet<String> {
+    let mut ids = running_threads(state).await;
+    ids.extend(state.claude_processes.idle().into_iter().map(|(thread, _)| thread));
+    ids
 }
 
 pub(super) async fn flow_admission(
@@ -2316,7 +2315,7 @@ pub(super) async fn flow_admission(
 ) -> Result<Option<String>, RpcError> {
     let eco = &economy_settings(state);
     let seats = if eco["seatCap"].is_u64() {
-        seat_count(state, running_threads(state).await)?
+        live_agents(state).await.len()
     } else {
         0
     };
@@ -2330,7 +2329,7 @@ pub(crate) async fn spawn_refusal(state: &AppState) -> Result<Option<String>, Rp
     let eco = &economy_settings(state);
     let seat_cap = eco["seatCap"].as_u64();
     let seats = if seat_cap.is_some() {
-        seat_count(state, running_threads(state).await)?
+        live_agents(state).await.len()
     } else {
         0
     };
@@ -2339,14 +2338,25 @@ pub(crate) async fn spawn_refusal(state: &AppState) -> Result<Option<String>, Rp
     Ok(reason.filter(|_| level == "critical" || full))
 }
 
-async fn build_economy_status(state: &Arc<AppState>) -> Result<Value, RpcError> {
+/// What this computer's memory and Saint's processes look like now.
+pub(crate) struct EconomyReading {
+    pub sample: Value,
+    admission: Option<String>,
+    processes: Vec<Value>,
+    hub: Vec<Value>,
+}
+
+pub(crate) async fn economy_reading(state: &AppState) -> Result<EconomyReading, RpcError> {
     let eco = economy_settings(state);
     let (total_mb, used_mb, stall_pct) = host_memory_sample(state).await?;
     let descendants = crate::local_servers::descendants().await;
     let pids: Vec<u32> = descendants.iter().map(|row| row.pid).collect();
-    let memory = crate::local_servers::memory_mb(&pids).await;
+    let (memory, cpu) = tokio::join!(
+        crate::local_servers::memory_mb(&pids),
+        state.economy.cpu_percent(&pids)
+    );
     let rss = |pid: u32| memory.get(&pid).copied().unwrap_or(0);
-    let mut owners: HashMap<u32, String> = HashMap::new();
+    let mut owners = state.economy.owners(&pids);
     for term in state.terminal.list_snapshots() {
         if let Some(pid) = term.pid.filter(|_| term.status == "running") {
             owners.insert(pid, term.thread_id);
@@ -2364,85 +2374,93 @@ async fn build_economy_status(state: &Arc<AppState>) -> Result<Value, RpcError> 
             "threadId": owners.get(&row.pid),
             "label": label.chars().take(160).collect::<String>(),
             "rssMb": rss(row.pid),
-            "cpuPct": 0.0,
+            "cpuPct": cpu.get(&row.pid).copied().unwrap_or(0.0),
         }));
     }
     processes.sort_by_key(|row| std::cmp::Reverse(row["rssMb"].as_u64()));
-    let total_agent_rss_mb: u64 = pids.iter().map(|pid| rss(*pid)).sum();
     let hub = hub_servers(state, &eco, &descendants, rss);
-
-    let running_turn_ids = running_threads(state).await;
-    let resumable_ids: HashSet<String> = state
-        .claude_sessions
-        .lock()
-        .map(|m| m.keys().cloned().collect())
-        .unwrap_or_default();
-
-    let mut agents: Vec<Value> = Vec::new();
-    if let Some(db_mutex) = &state.db {
-        if let Ok(db) = db_mutex.lock() {
-            if let Ok(sessions) = db.economy_sessions() {
-                let mut seen = HashSet::new();
-                for (s, persisted_cursor) in sessions {
-                    seen.insert(s.thread_id.clone());
-                    let is_active =
-                        running_turn_ids.contains(&s.thread_id) || s.status == "running";
-                    let agent_state = if is_active {
-                        "active"
-                    } else if s.status == "closed" || s.status == "hibernated" {
-                        "hibernated"
-                    } else {
-                        "idle"
-                    };
-                    agents.push(json!({
-                        "threadId": s.thread_id,
-                        "provider": s.provider_name.unwrap_or_else(|| "claudeAgent".to_string()),
-                        "state": agent_state,
-                        "lastSeenAt": s.updated_at,
-                        "hibernatedAt": if agent_state == "hibernated" { json!(s.updated_at) } else { Value::Null },
-                        "resumable": resumable_ids.contains(&s.thread_id) || persisted_cursor,
-                        "rssMb": Value::Null,
-                        "cpuPct": Value::Null,
-                    }));
-                }
-                for tid in &running_turn_ids {
-                    if !seen.contains(tid) {
-                        agents.push(json!({
-                            "threadId": tid,
-                            "provider": "claudeAgent",
-                            "state": "active",
-                            "lastSeenAt": Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-                            "hibernatedAt": Value::Null,
-                            "resumable": true,
-                            "rssMb": Value::Null,
-                            "cpuPct": Value::Null,
-                        }));
-                    }
-                }
-            }
-        }
-    }
-
-    let active_seats = seat_count(state, running_turn_ids)?;
-    let (level, admission) = economy_admission(&eco, (total_mb, used_mb, stall_pct), active_seats);
+    let seats = live_agents(state).await.len();
+    let (level, admission) = economy_admission(&eco, (total_mb, used_mb, stall_pct), seats);
     let sample = json!({
-        "at": Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        "at": now_iso(),
         "totalMb": total_mb,
         "usedMb": used_mb,
         "stallPct": stall_pct,
-        "agentRssMb": total_agent_rss_mb,
+        "agentRssMb": pids.iter().map(|pid| rss(*pid)).sum::<u64>(),
         "level": level,
     });
+    Ok(EconomyReading {
+        sample,
+        admission,
+        processes,
+        hub,
+    })
+}
 
+async fn build_economy_status(state: &Arc<AppState>) -> Result<Value, RpcError> {
+    let reading = economy_reading(state).await?;
+    let running = running_threads(state).await;
+    let idle: HashMap<String, std::time::Duration> = state.claude_processes.idle().into_iter().collect();
+    let mut agents: Vec<Value> = Vec::new();
+    for thread in live_agents(state).await {
+        let own = || reading.processes.iter().filter(|row| row["threadId"] == thread.as_str());
+        let known = own().next().is_some();
+        let cpu: f64 = own().filter_map(|row| row["cpuPct"].as_f64()).sum();
+        let rss: u64 = own().filter_map(|row| row["rssMb"].as_u64()).sum();
+        let seen = idle.get(&thread).filter(|_| !running.contains(&thread));
+        let state_name = if seen.is_some() { "idle" } else { "active" };
+        let seen = Utc::now() - seen.copied().unwrap_or_default();
+        let provider = {
+            let db = state.db.as_ref().and_then(|db| db.lock().ok());
+            let shell = db.and_then(|db| db.get_thread_shell_json(&thread).ok().flatten());
+            let provider = shell.as_ref().and_then(|shell| shell["modelSelection"]["provider"].as_str());
+            provider.unwrap_or("claudeAgent").to_owned()
+        };
+        agents.push(json!({
+            "threadId": thread,
+            "provider": provider,
+            "state": state_name,
+            "lastSeenAt": seen.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            "hibernatedAt": Value::Null,
+            "resumable": true,
+            "rssMb": known.then_some(rss),
+            "cpuPct": known.then_some((cpu * 10.0).round() / 10.0),
+        }));
+    }
+    let seats = agents.len();
+    agents.sort_by_key(|agent| std::cmp::Reverse(agent["lastSeenAt"].to_string()));
+    let asleep = match state.db.as_ref().and_then(|db| db.lock().ok()) {
+        Some(db) => db.hibernated_agents().map_err(|e| RpcError::new(e.to_string()))?,
+        None => Vec::new(),
+    };
+    for (thread, provider, at) in asleep {
+        if agents.iter().any(|agent| agent["threadId"] == thread.as_str()) {
+            continue;
+        }
+        agents.push(json!({
+            "threadId": thread,
+            "provider": provider,
+            "state": "hibernated",
+            "lastSeenAt": Value::Null,
+            "hibernatedAt": at,
+            "resumable": true,
+            "rssMb": Value::Null,
+            "cpuPct": Value::Null,
+        }));
+    }
+    let mut samples = state.economy.samples();
+    if samples.is_empty() {
+        samples.push(reading.sample.clone());
+    }
     Ok(json!({
-        "settings": eco,
-        "latest": sample,
-        "samples": [sample],
-        "seatsUsed": active_seats,
-        "admission": admission,
+        "settings": economy_settings(state),
+        "latest": reading.sample,
+        "samples": samples,
+        "seatsUsed": seats,
+        "admission": reading.admission,
         "agents": agents,
-        "processes": processes,
-        "hub": hub,
+        "processes": reading.processes,
+        "hub": reading.hub,
     }))
 }
 

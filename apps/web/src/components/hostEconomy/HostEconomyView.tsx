@@ -1,10 +1,12 @@
 // FILE: HostEconomyView.tsx
 // Purpose: S8 Host Economy: memory and seat figures, the eight-hour memory pressure chart, every
-//          agent with hibernate / wake / stop, and the opt-in MCP Hub.
+//          agent with hibernate / wake / stop, and the opt-in MCP Hub, for this computer and
+//          every connected host.
 // Layer: Web host economy view
 // Exports: HostEconomyView
 
 import type { EconomyAgent, EconomyStatus, ThreadId } from "@saint/contracts";
+import { LOCAL_HOST_ID, scopeThread, type HostId } from "@saint/shared/hostId";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import type { ReactNode } from "react";
@@ -17,10 +19,14 @@ import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "~/components/u
 import { StatusChip } from "~/components/ui/status-chip";
 import { Switch } from "~/components/ui/switch";
 import { toastManager } from "~/components/ui/toast";
-import { economyStatusQueryOptions, flowQueryKeys } from "~/lib/flowQueryOptions";
+import { HostScope, useHostId } from "~/hosts/hostScope";
+import { hostScopedQueryKey } from "~/hosts/viewedHost";
+import { useRemoteSshState } from "~/hooks/useRemoteSshState";
+import { economyStatusQueryOptions, flowQueryKeys, hostApi } from "~/lib/flowQueryOptions";
+import { MonitorIcon, ServerIcon } from "~/lib/icons";
 import { formatRelativeTime } from "~/lib/relativeTime";
+import { connectedRemoteHosts } from "~/lib/remoteHostCatalog";
 import { cn, newCommandId } from "~/lib/utils";
-import { ensureLocalNativeApi } from "~/nativeApi";
 import { useStore } from "~/store";
 import { LEVEL_TONE, chartY, formatMb, pressureChartPaths, usedPercent } from "./hostEconomy.logic";
 
@@ -35,9 +41,11 @@ const AGENT_TONE: Record<EconomyAgent["state"], string> = {
 
 function useEconomyMutation<I>(run: (input: I) => Promise<EconomyStatus>, failure: string) {
   const queryClient = useQueryClient();
+  const hostId = useHostId();
   return useMutation({
     mutationFn: run,
-    onSuccess: (status) => queryClient.setQueryData(flowQueryKeys.economy, status),
+    onSuccess: (status) =>
+      queryClient.setQueryData(hostScopedQueryKey(flowQueryKeys.economy, hostId), status),
     onError: (error) =>
       toastManager.add({
         type: "error",
@@ -134,15 +142,16 @@ function MemoryPressureChart({ status }: { status: EconomyStatus }) {
 
 function AgentRows({ status }: { status: EconomyStatus }) {
   const navigate = useNavigate();
+  const hostId = useHostId();
   const threads = useStore((state) => state.threadShellById);
   const agentAction = useEconomyMutation(
     (input: { threadId: ThreadId; action: "hibernate" | "wake" }) =>
-      ensureLocalNativeApi().economy.agent(input),
+      hostApi(hostId).economy.agent(input),
     "Could not change the agent",
   );
   const stop = useMutation({
     mutationFn: (threadId: ThreadId) =>
-      ensureLocalNativeApi().orchestration.dispatchCommand({
+      hostApi(hostId).orchestration.dispatchCommand({
         type: "thread.turn.interrupt",
         requestedBy: "user",
         commandId: newCommandId(),
@@ -186,7 +195,13 @@ function AgentRows({ status }: { status: EconomyStatus }) {
             type="button"
             className="min-w-0 flex-1 truncate text-left text-ui"
             onClick={() =>
-              void navigate({ to: "/$threadId", params: { threadId: agent.threadId } })
+              void navigate({
+                to: "/$threadId",
+                params: {
+                  threadId:
+                    hostId === LOCAL_HOST_ID ? agent.threadId : scopeThread(hostId, agent.threadId),
+                },
+              })
             }
           >
             {threads?.[agent.threadId]?.title ?? agent.threadId}
@@ -235,8 +250,9 @@ function AgentRows({ status }: { status: EconomyStatus }) {
 }
 
 function McpHubRows({ status }: { status: EconomyStatus }) {
+  const hostId = useHostId();
   const update = useEconomyMutation(
-    (hubShared: string[]) => ensureLocalNativeApi().economy.update({ hubShared }),
+    (hubShared: string[]) => hostApi(hostId).economy.update({ hubShared }),
     "Could not change the MCP Hub",
   );
   if (status.hub.length === 0) {
@@ -278,21 +294,106 @@ function McpHubRows({ status }: { status: EconomyStatus }) {
   );
 }
 
-export function HostEconomyView() {
-  const economy = useQuery(economyStatusQueryOptions());
+/** The figures of the host whose scope it renders in. */
+function HostEconomyPanel() {
+  const economy = useQuery(economyStatusQueryOptions(useHostId()));
   const status = economy.data;
-  const latest = status?.latest ?? null;
+  if (!status) {
+    return (
+      <p className="text-ui-sm text-muted-foreground">
+        {economy.isError ? "Host economy is not available on this server." : "Loading…"}
+      </p>
+    );
+  }
+  const { latest } = status;
   const used = latest ? usedPercent(latest) : 0;
+  return (
+    <>
+      <div className="grid grid-cols-2 gap-3 md:grid-cols-4">
+        <MetricCard
+          label="Memory used"
+          value={latest ? `${formatMb(latest.usedMb)} / ${formatMb(latest.totalMb)}` : "—"}
+        >
+          <UsageProgressTrack
+            label="Memory used"
+            remainingPercent={used}
+            fillClassName={
+              latest?.level === "ok"
+                ? "bg-info"
+                : latest?.level === "warn"
+                  ? "bg-warning"
+                  : "bg-destructive"
+            }
+            markerPercent={status.settings.warnUsedPct}
+            markerClassName="bg-warning"
+            className="h-1.5"
+          />
+        </MetricCard>
+        <MetricCard
+          label="Memory stalls"
+          value={latest?.stallPct != null ? `${latest.stallPct}%` : "n/a"}
+        />
+        <MetricCard
+          label="Agent seats"
+          value={`${status.seatsUsed}${status.settings.seatCap !== null ? ` / ${status.settings.seatCap}` : ""}`}
+        />
+        <MetricCard label="Agents' memory" value={latest ? formatMb(latest.agentRssMb) : "—"} />
+      </div>
+      {status.admission ? <p className="text-ui-sm text-warning">{status.admission}</p> : null}
+
+      <MemoryPressureChart status={status} />
+
+      <section className="flex flex-col gap-1">
+        <h2 className="text-ui-lg font-medium">Agents</h2>
+        <AgentRows status={status} />
+      </section>
+
+      <section className="flex flex-col gap-1">
+        <h2 className="text-ui-lg font-medium">MCP Hub</h2>
+        <p className="text-ui-sm text-muted-foreground">
+          A shared server runs once for every agent and appears to them as{" "}
+          <span className="font-mono">name_hub</span>. Remove the per-agent copy from your
+          provider's MCP config to free its memory.
+        </p>
+        <McpHubRows status={status} />
+      </section>
+    </>
+  );
+}
+
+function HostLevelChip({ className }: { className?: string }) {
+  const latest = useQuery(economyStatusQueryOptions(useHostId())).data?.latest;
+  return latest ? (
+    <StatusChip className={cn(className, LEVEL_TONE[latest.level])}>{latest.level}</StatusChip>
+  ) : null;
+}
+
+/** One of several hosts, under its name. */
+function NamedHost({ hostId, name }: { hostId: HostId; name: string }) {
+  const Icon = hostId === LOCAL_HOST_ID ? MonitorIcon : ServerIcon;
+  return (
+    <HostScope hostId={hostId}>
+      <section aria-label={name} className="flex flex-col gap-7">
+        <div className="flex min-w-0 items-center gap-2 border-b border-border/70 pb-2">
+          <Icon aria-hidden className="size-4 shrink-0 text-muted-foreground" />
+          <h2 className="min-w-0 truncate text-ui-lg font-medium">{name}</h2>
+          <HostLevelChip className="ml-auto" />
+        </div>
+        <HostEconomyPanel />
+      </section>
+    </HostScope>
+  );
+}
+
+export function HostEconomyView() {
+  const remoteHosts = connectedRemoteHosts(useRemoteSshState());
+  const hasRemoteHosts = remoteHosts.length > 0;
 
   return (
     <RouteInsetSurface>
       <RouteSurface>
         <RouteSurfaceHeader>
-          {latest ? (
-            <StatusChip className={cn("ml-auto", LEVEL_TONE[latest.level])}>
-              {latest.level}
-            </StatusChip>
-          ) : null}
+          {hasRemoteHosts ? null : <HostLevelChip className="ml-auto" />}
         </RouteSurfaceHeader>
         <div className="min-h-0 flex-1 overflow-y-auto">
           <div className="mx-auto flex w-full max-w-[52rem] flex-col gap-7 px-6 pt-10 pb-20">
@@ -301,73 +402,22 @@ export function HostEconomyView() {
                 Host Economy
               </h1>
               <p className="text-ui text-muted-foreground">
-                Memory and agents on this host. Idle agents hibernate and wake on their next
-                message.
+                {hasRemoteHosts
+                  ? "Memory and agents on this computer and every connected host."
+                  : "Memory and agents on this host."}{" "}
+                Idle agents hibernate and wake on their next message.
               </p>
             </header>
 
-            {!status ? (
-              <p className="text-ui-sm text-muted-foreground">
-                {economy.isError ? "Host economy is not available on this server." : "Loading…"}
-              </p>
-            ) : (
+            {hasRemoteHosts ? (
               <>
-                <div className="grid grid-cols-2 gap-3 md:grid-cols-4">
-                  <MetricCard
-                    label="Memory used"
-                    value={
-                      latest ? `${formatMb(latest.usedMb)} / ${formatMb(latest.totalMb)}` : "—"
-                    }
-                  >
-                    <UsageProgressTrack
-                      label="Memory used"
-                      remainingPercent={used}
-                      fillClassName={
-                        latest?.level === "ok"
-                          ? "bg-info"
-                          : latest?.level === "warn"
-                            ? "bg-warning"
-                            : "bg-destructive"
-                      }
-                      markerPercent={status.settings.warnUsedPct}
-                      markerClassName="bg-warning"
-                      className="h-1.5"
-                    />
-                  </MetricCard>
-                  <MetricCard
-                    label="Memory stalls"
-                    value={latest?.stallPct != null ? `${latest.stallPct}%` : "n/a"}
-                  />
-                  <MetricCard
-                    label="Agent seats"
-                    value={`${status.seatsUsed}${status.settings.seatCap !== null ? ` / ${status.settings.seatCap}` : ""}`}
-                  />
-                  <MetricCard
-                    label="Agents' memory"
-                    value={latest ? formatMb(latest.agentRssMb) : "—"}
-                  />
-                </div>
-                {status.admission ? (
-                  <p className="text-ui-sm text-warning">{status.admission}</p>
-                ) : null}
-
-                <MemoryPressureChart status={status} />
-
-                <section className="flex flex-col gap-1">
-                  <h2 className="text-ui-lg font-medium">Agents</h2>
-                  <AgentRows status={status} />
-                </section>
-
-                <section className="flex flex-col gap-1">
-                  <h2 className="text-ui-lg font-medium">MCP Hub</h2>
-                  <p className="text-ui-sm text-muted-foreground">
-                    A shared server runs once for every agent and appears to them as{" "}
-                    <span className="font-mono">name_hub</span>. Remove the per-agent copy from your
-                    provider's MCP config to free its memory.
-                  </p>
-                  <McpHubRows status={status} />
-                </section>
+                <NamedHost hostId={LOCAL_HOST_ID} name="This computer" />
+                {remoteHosts.map(({ host, hostId }) => (
+                  <NamedHost key={hostId} hostId={hostId} name={host} />
+                ))}
               </>
+            ) : (
+              <HostEconomyPanel />
             )}
           </div>
         </div>

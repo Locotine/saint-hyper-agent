@@ -2250,36 +2250,29 @@ pub async fn get_thread_export(
 }
 
 pub async fn get_editor_icon(
+    State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    uri: axum::http::Uri,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
-    let editor = params
-        .get("id")
-        .or_else(|| params.get("editor"))
-        .map(String::as_str)
-        .unwrap_or("code");
-    let label = editor
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .take(2)
-        .collect::<String>()
-        .to_uppercase();
-    let badge = if label.is_empty() {
-        "ED".to_string()
-    } else {
-        label
+    if !is_authorized(&state, &headers, uri.query()) {
+        return unauthorized_response(&headers);
+    }
+    let home = &state.config.home_dir;
+    let mut resp = match params.get("id").filter(|id| !id.is_empty()) {
+        None => (StatusCode::BAD_REQUEST, "Missing id parameter").into_response(),
+        Some(id) => match crate::editors::icons::find(id, home).await {
+            None => (StatusCode::NOT_FOUND, "Not Found").into_response(),
+            Some(icon) => (
+                [
+                    (CONTENT_TYPE, icon.content_type),
+                    (CACHE_CONTROL, "public, max-age=86400"),
+                ],
+                icon.bytes,
+            )
+                .into_response(),
+        },
     };
-    let svg = format!(
-        "<svg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24'><rect width='24' height='24' rx='5' fill='#1f2937'/><text x='12' y='16' text-anchor='middle' font-family='sans-serif' font-size='10' font-weight='700' fill='#f9fafb'>{badge}</text></svg>"
-    );
-    let mut resp = Response::new(Body::from(svg));
-    *resp.status_mut() = StatusCode::OK;
-    resp.headers_mut()
-        .insert(CONTENT_TYPE, HeaderValue::from_static("image/svg+xml"));
-    resp.headers_mut().insert(
-        CACHE_CONTROL,
-        HeaderValue::from_static("public, max-age=86400"),
-    );
     attach_dev_cors_headers(&mut resp, &headers);
     resp
 }

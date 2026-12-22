@@ -11,7 +11,7 @@ use std::{
     collections::{HashMap, VecDeque},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use saint_providers::process_tree::ChildTree;
@@ -20,12 +20,13 @@ use sha2::{Digest, Sha256};
 use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader, Lines},
     process::{Child, ChildStdin, ChildStdout, Command},
-    sync::{oneshot, watch},
+    sync::{mpsc, oneshot, watch},
 };
 use uuid::Uuid;
 
 use super::{
-    claude_compaction::Compactions, native_subagents::ClaudeAgentIds, FastToolsMcpTurnConfig,
+    claude_compaction::Compactions, native_subagents::ClaudeAgentIds, turn_tasks::Outcome,
+    FastToolsMcpTurnConfig,
 };
 use crate::AppState;
 
@@ -692,6 +693,8 @@ pub(super) fn is_account_error(code: &str) -> bool {
 }
 
 type Claim = oneshot::Sender<ClaudeProcess>;
+/// A control request for an idle process, and where its answer goes.
+type Question = (Value, oneshot::Sender<Outcome>);
 
 /// The idle Claude processes of this server, by thread.
 #[derive(Default)]
@@ -705,6 +708,8 @@ struct IdleEntry {
     id: Uuid,
     /// Dropping it ends the idle task, which stops the process.
     claim: oneshot::Sender<Claim>,
+    questions: mpsc::UnboundedSender<Question>,
+    since: Instant,
     cwd: Option<PathBuf>,
     /// Closes when the idle task is done, after the process exited.
     ended: watch::Receiver<()>,
@@ -814,12 +819,51 @@ impl ClaudeProcesses {
         self.lock().idle.remove(thread_id);
     }
 
+    /// The threads with an idle process, and how long each has waited.
+    pub(crate) fn idle(&self) -> Vec<(String, Duration)> {
+        let inner = self.lock();
+        let waiting = inner.idle.iter();
+        waiting
+            .map(|(thread, entry)| (thread.clone(), entry.since.elapsed()))
+            .collect()
+    }
+
+    /// [`Self::stop_idle`] for a process that has waited this long; whether there was one.
+    pub(crate) fn stop_idle_since(&self, thread_id: &str, idle_for: Duration) -> bool {
+        let entry = {
+            let mut inner = self.lock();
+            match inner.idle.get(thread_id) {
+                Some(entry) if entry.since.elapsed() >= idle_for => inner.idle.remove(thread_id),
+                _ => None,
+            }
+        };
+        if entry.is_none() {
+            return false;
+        }
+        self.compactions.forget(thread_id);
+        true
+    }
+
     /// Takes over the thread's idle process, if it is still running.
     pub(super) async fn claim(&self, thread_id: &str) -> Option<ClaudeProcess> {
         let idle = self.lock().idle.remove(thread_id)?;
         let (tx, rx) = oneshot::channel();
         idle.claim.send(tx).ok()?;
         rx.await.ok()
+    }
+
+    /// Asks the thread's idle process a control request without taking it over. `None` when
+    /// there is no such process; the answer is dropped when a turn claims it first.
+    pub(super) fn ask(
+        &self,
+        thread_id: &str,
+        request: Value,
+    ) -> Option<oneshot::Receiver<Outcome>> {
+        let (reply, answer) = oneshot::channel();
+        let inner = self.lock();
+        let entry = inner.idle.get(thread_id)?;
+        entry.questions.send((request, reply)).ok()?;
+        Some(answer)
     }
 
     #[cfg(test)]
@@ -839,6 +883,7 @@ fn park_for(state: &Arc<AppState>, thread_id: &str, process: ClaudeProcess, limi
     }
     let id = Uuid::new_v4();
     let (claim, claimed) = oneshot::channel();
+    let (questions, asked) = mpsc::unbounded_channel();
     let (running, ended) = watch::channel(());
     {
         let mut inner = state.claude_processes.lock();
@@ -851,6 +896,8 @@ fn park_for(state: &Arc<AppState>, thread_id: &str, process: ClaudeProcess, limi
         let entry = IdleEntry {
             id,
             claim,
+            questions,
+            since: Instant::now(),
             cwd: process.session.cwd.clone(),
             ended,
         };
@@ -859,7 +906,7 @@ fn park_for(state: &Arc<AppState>, thread_id: &str, process: ClaudeProcess, limi
     let processes = state.claude_processes.clone();
     let thread_id = thread_id.to_string();
     tokio::spawn(async move {
-        let process = match wait_idle(process, claimed, limit).await {
+        let process = match wait_idle(process, claimed, asked, limit).await {
             Idle::Claimed(claim, process) => match claim.send(process) {
                 Ok(()) => return,
                 // The turn that asked for it is gone.
@@ -890,10 +937,12 @@ enum Idle {
 async fn wait_idle(
     mut process: ClaudeProcess,
     mut claimed: oneshot::Receiver<Claim>,
+    mut asked: mpsc::UnboundedReceiver<Question>,
     limit: Duration,
 ) -> Idle {
     let deadline = tokio::time::sleep(limit);
     tokio::pin!(deadline);
+    let mut open: HashMap<String, oneshot::Sender<Outcome>> = HashMap::new();
     loop {
         tokio::select! {
             biased;
@@ -904,17 +953,31 @@ async fn wait_idle(
                 };
             }
             () = &mut deadline => return Idle::Ended(process),
+            Some((request, reply)) = asked.recv() => {
+                match write_control_request(&mut process.stdin, request).await {
+                    Some(id) => {
+                        open.retain(|_, reply| !reply.is_closed());
+                        open.insert(id, reply);
+                    }
+                    None => return Idle::Ended(process),
+                }
+            }
             line = process.lines.next_line() => {
                 let Ok(Some(line)) = line else {
                     return Idle::Ended(process);
                 };
+                let line = serde_json::from_str::<Value>(line.trim()).unwrap_or_default();
+                let answered = line["response"]["request_id"].as_str();
+                if let Some((id, reply)) = answered.and_then(|id| open.remove_entry(id)) {
+                    let answer = control_response(&line, &id).flatten();
+                    let refused = || "Claude refused the request.".to_string();
+                    let _ = reply.send(answer.ok_or_else(refused));
+                    continue;
+                }
                 // Claude started answering something nobody asked in this thread; there is no
                 // turn to show it in, so the process may not go on.
-                let kind = serde_json::from_str::<Value>(line.trim())
-                    .ok()
-                    .and_then(|v| v["type"].as_str().map(str::to_string));
                 if matches!(
-                    kind.as_deref(),
+                    line["type"].as_str(),
                     Some("assistant" | "stream_event" | "control_request")
                 ) {
                     return Idle::Ended(process);

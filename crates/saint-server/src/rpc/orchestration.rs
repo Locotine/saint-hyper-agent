@@ -34,6 +34,7 @@ pub(crate) mod cache_review;
 mod claude_compaction;
 mod effort_router;
 pub mod goals;
+pub(crate) mod claude_inspect;
 pub(crate) mod claude_live;
 mod claude_requests;
 #[cfg(all(test, unix))]
@@ -6247,6 +6248,7 @@ async fn run_live_provider_turn(mut req: LiveTurnRequest) {
                     return;
                 }
             };
+            req.state.economy.own(child.id(), &req.thread_id);
 
             // Read stderr concurrently so pipe buffers never deadlock.
             (stderr, stderr_task) = claude_live::StderrTail::collect(child.stderr.take());

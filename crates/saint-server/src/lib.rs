@@ -45,6 +45,7 @@ pub mod cyber_security;
 mod local_servers;
 mod editors;
 mod github;
+pub mod economy;
 mod mcp_hub;
 mod path_lock;
 mod claude_monitor;
@@ -212,6 +213,7 @@ pub struct AppState {
     fast_tools_grants: fast_tools_mcp::Grants,
     /// Stdio MCP servers that every agent shares.
     pub(crate) mcp_hub: Arc<mcp_hub::McpHub>,
+    pub(crate) economy: Arc<economy::Monitor>,
     pub(crate) github: Arc<github::GitHub>,
     pub(crate) turn_checkouts: Arc<thread_git_metadata::TurnCheckouts>,
     pub(crate) held_turns: Arc<rpc::orchestration::cache_review::HeldTurns>,
@@ -423,6 +425,7 @@ impl AppState {
             )),
             fast_tools_grants: Default::default(),
             mcp_hub: Default::default(),
+            economy: Default::default(),
             github: Default::default(),
             claude_processes: Default::default(),
             connector_bridge: Default::default(),

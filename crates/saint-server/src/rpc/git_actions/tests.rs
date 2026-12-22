@@ -369,3 +369,125 @@ async fn reconnecting_watches_the_action_instead_of_repeating_it() {
     payload["actionId"] = json!("never-started");
     assert!(error(ask(payload).await).contains("result is unavailable"));
 }
+
+/// Answers for the pull request in `pull.json`, whose head repository is at `head.git`.
+const PULL_GH: &str = r#"root="$(cd "$(dirname "$0")/.." && pwd)"
+echo "$*" >> "$root/gh.log"
+case "$1 $2" in
+"pr view") cat "$root/pull.json" ;;
+"repo view") [ -d "$root/head.git" ] || exit 1; echo "{\"url\":\"$root/head.git\",\"sshUrl\":\"$root/head.git\"}" ;;
+"pr checkout") git checkout -q -B picked ;;
+*) exit 9 ;;
+esac"#;
+
+impl Checkout {
+    fn pull(&self, number: u64, branch: &str, fork: bool) {
+        let owner = if fork { "forker" } else { "o" };
+        let pull = json!({"number":number,"title":"T","state":"OPEN","baseRefName":"main",
+            "url":format!("https://github.com/o/r/pull/{number}"),"headRefName":branch,
+            "isCrossRepository":fork,"headRepositoryOwner":{"login":owner},
+            "headRepository":{"name":"r","nameWithOwner":format!("{owner}/r")}});
+        std::fs::write(self.root.0.join("pull.json"), pull.to_string()).unwrap();
+    }
+
+    async fn open_pull(&self, mode: &str) -> Result<(String, Option<String>), String> {
+        let payload = json!({"cwd":self.repo(),"reference":"#5","mode":mode});
+        let opened = pull_request_thread::prepare_with(&self.state, &payload, &self.env).await;
+        let opened = opened.map_err(|error| error.message)?;
+        let worktree = opened["worktreePath"].as_str().map(str::to_owned);
+        Ok((opened["branch"].as_str().unwrap().to_owned(), worktree))
+    }
+}
+
+#[tokio::test]
+async fn a_pull_request_from_a_fork_opens_apart_from_the_users_branch() {
+    let checkout = Checkout::new();
+    checkout.install("gh", PULL_GH);
+    sh(
+        &checkout.root.0,
+        "git clone -q --bare origin.git head.git; git clone -q head.git fork; cd fork
+         git config user.name f; git config user.email f@example.invalid
+         echo theirs > theirs.txt; git add -A; git commit -qm theirs; git push -q origin main",
+    );
+    checkout.pull(5, "main", true);
+    let main = checkout.git("git rev-parse main");
+    let (branch, path) = checkout.open_pull("worktree").await.unwrap();
+    let path = path.unwrap();
+    assert_eq!(branch, "saint/pr-5/main");
+    assert!(Path::new(&path).starts_with(&checkout.state.config.worktrees_dir));
+    assert!(Path::new(&path).join("theirs.txt").exists());
+    assert_eq!(checkout.git("git rev-parse main"), main);
+    let upstream = sh(Path::new(&path), "git rev-parse --abbrev-ref '@{u}'");
+    assert_eq!(upstream, "forker/main");
+    // Asking again finds the same worktree.
+    let again = checkout.open_pull("worktree").await.unwrap();
+    assert_eq!(again, (branch.clone(), Some(path.clone())));
+
+    // Work left on the branch survives, also when the fork is gone.
+    sh(
+        Path::new(&path),
+        "echo mine > mine.txt; git add -A; git -c user.name=t -c user.email=t@example.invalid commit -qm mine",
+    );
+    checkout.git(&format!("git worktree remove '{path}'"));
+    let (_, path) = checkout.open_pull("worktree").await.unwrap();
+    let path = path.unwrap();
+    assert!(Path::new(&path).join("mine.txt").exists());
+    checkout.git(&format!(
+        "git worktree remove '{path}'; git branch -D -q {branch}; git remote remove forker"
+    ));
+    std::fs::rename(
+        checkout.root.0.join("head.git"),
+        checkout.root.0.join("gone"),
+    )
+    .unwrap();
+    checkout.git("git push -q ../origin.git main:refs/pull/5/head");
+    let (_, path) = checkout.open_pull("worktree").await.unwrap();
+    assert!(!Path::new(&path.unwrap()).join("theirs.txt").exists());
+}
+
+#[tokio::test]
+async fn a_pull_request_never_overwrites_commits_that_exist_only_here() {
+    let checkout = Checkout::new();
+    checkout.install("gh", PULL_GH);
+    checkout.git(
+        "ln -s origin.git ../head.git; git remote set-url origin \"$(cd .. && pwd)/head.git\"
+         git checkout -qb topic; echo a > b.txt; git add -A; git commit -qm a; git push -qu origin topic",
+    );
+    checkout.pull(5, "topic", false);
+    let refused = checkout.open_pull("worktree").await.unwrap_err();
+    assert!(refused.contains("already checked out in the main repo"));
+
+    // The branch is behind GitHub: it moves on.
+    checkout.git(
+        "echo c > c.txt; git add -A; git commit -qm c; git push -q origin topic; git reset -q --hard HEAD~1; git checkout -q main",
+    );
+    let (branch, path) = checkout.open_pull("worktree").await.unwrap();
+    let path = path.unwrap();
+    assert_eq!(branch, "topic");
+    assert!(Path::new(&path).join("c.txt").exists());
+    let log = checkout.root.0.join("gh.log");
+    // The repository has a remote already.
+    assert_eq!(checkout.git("git remote"), "origin");
+
+    // It went another way than GitHub: nothing is thrown away.
+    checkout.git(&format!(
+        "git worktree remove '{path}'; git checkout -q topic; git reset -q --hard HEAD~1
+         echo d > d.txt; git add -A; git commit -qm d; git checkout -q main"
+    ));
+    let own = checkout.git("git rev-parse topic");
+    let refused = checkout.open_pull("worktree").await.unwrap_err();
+    assert!(refused.contains("commits that are not in this pull request"));
+    assert_eq!(checkout.git("git rev-parse topic"), own);
+
+    checkout.open_pull("local").await.unwrap();
+    checkout.git("git checkout -q main; git branch -f topic origin/topic");
+    let (branch, path) = checkout.open_pull("local").await.unwrap();
+    assert_eq!((branch.as_str(), path), ("picked", None));
+    let log = std::fs::read_to_string(&log).unwrap();
+    let forced: Vec<bool> = log
+        .lines()
+        .filter(|line| line.starts_with("pr checkout 5"))
+        .map(|line| line.ends_with("--force"))
+        .collect();
+    assert_eq!(forced, [false, true]);
+}

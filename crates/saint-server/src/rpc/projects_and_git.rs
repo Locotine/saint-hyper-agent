@@ -2064,70 +2064,7 @@ pub async fn handle_with_scope(
             Ok(result_val)
         }
         "git.preparePullRequestThread" => {
-            let cwd = req_str(&payload, "cwd")?.to_string();
-            let reference = req_str(&payload, "reference")?.to_string();
-            let mode = payload
-                .get("mode")
-                .and_then(Value::as_str)
-                .unwrap_or("worktree")
-                .to_string();
-            let gitlab_env = state.gitlab_auth.child_env_for_scope(scope_ref).await;
-            let pr_raw = fetch_gh_pr_view(&cwd, Some(&reference), &gitlab_env).await?;
-            let pr_obj = map_gh_resolved_pr(&pr_raw);
-            let pr_number = pr_raw["number"].as_u64().unwrap_or(1);
-            let head_branch = pr_raw["headRefName"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string)
-                .unwrap_or_else(|| format!("pr-{pr_number}"));
-
-            let home_dir = state.config.home_dir.clone();
-            let head_c = head_branch.clone();
-            let cwd_c = cwd.clone();
-            let wt_path =
-                tokio::task::spawn_blocking(move || -> Result<Option<String>, RpcError> {
-                    let root = Path::new(&cwd_c);
-                    let fetch_spec = format!("pull/{pr_number}/head:{head_c}");
-                    let _ = saint_git::run_git_with_env(
-                        root,
-                        &["fetch", "origin", &fetch_spec],
-                        Some(&gitlab_env),
-                    );
-                    if mode == "worktree" {
-                        let wt = default_worktree_path(
-                            &home_dir,
-                            root,
-                            &format!("pr-{pr_number}-{}", sanitize_branch_slug(&head_c)),
-                        );
-                        if let Some(parent) = Path::new(&wt).parent() {
-                            let _ = std::fs::create_dir_all(parent);
-                        }
-                        saint_git::git_create_worktree(root, &wt, &head_c, false, None)
-                            .or_else(|_| {
-                                saint_git::git_create_detached_worktree(
-                                    root,
-                                    &wt,
-                                    "FETCH_HEAD",
-                                    Some(&format!("saint/pr-{pr_number}")),
-                                    Some(&gitlab_env),
-                                )
-                            })
-                            .map_err(|e| RpcError::new(e.to_string()))?;
-                        Ok(Some(wt))
-                    } else {
-                        saint_git::git_checkout(root, &head_c)
-                            .map_err(|e| RpcError::new(e.to_string()))?;
-                        Ok(None)
-                    }
-                })
-                .await
-                .map_err(|e| RpcError::new(e.to_string()))??;
-
-            Ok(json!({
-                "pullRequest": pr_obj,
-                "branch": head_branch,
-                "worktreePath": wt_path,
-            }))
+            super::git_actions::prepare_pull_request_thread(&state, &payload, scope_ref).await
         }
         "git.githubRepository" => {
             let cwd = req_str(&payload, "cwd")?.to_string();
@@ -2836,7 +2773,7 @@ async fn run_create_detached_worktree_stream(
         .map(ToString::to_string)
         .unwrap_or_else(|| {
             default_worktree_path(
-                &state.config.home_dir,
+                &state.config.worktrees_dir,
                 Path::new(&cwd),
                 new_branch.as_deref().unwrap_or(&target_ref),
             )
@@ -2980,7 +2917,7 @@ pub(crate) async fn pull_request_of_checkout(state: &AppState, cwd: &Path) -> Op
     }
 }
 
-async fn fetch_gh_pr_view(
+pub(super) async fn fetch_gh_pr_view(
     cwd: &str,
     reference: Option<&str>,
     extra_env: &HashMap<String, String>,
@@ -2994,7 +2931,7 @@ async fn fetch_gh_pr_view(
         "pr".to_string(),
         "view".to_string(),
         "--json".to_string(),
-        "number,title,url,baseRefName,headRefName,state,isDraft,mergeable,additions,deletions,changedFiles,statusCheckRollup".to_string(),
+        "number,title,url,baseRefName,headRefName,state,isDraft,mergeable,additions,deletions,changedFiles,statusCheckRollup,isCrossRepository,headRepository,headRepositoryOwner".to_string(),
     ];
     if let Some(r) = reference.filter(|s| !s.is_empty()) {
         args.insert(2, r.to_string());
@@ -3029,7 +2966,7 @@ async fn fetch_gh_pr_view(
         .map_err(|e| RpcError::new(format!("Invalid gh pr view JSON: {e}")))
 }
 
-fn map_gh_resolved_pr(raw: &Value) -> Value {
+pub(super) fn map_gh_resolved_pr(raw: &Value) -> Value {
     let state_str = match raw["state"].as_str().unwrap_or("OPEN") {
         "MERGED" => "merged",
         "CLOSED" => "closed",

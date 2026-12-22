@@ -273,8 +273,8 @@ fn squeeze(text: &str, repeated: char) -> String {
     out
 }
 
-/// `sanitizeFeatureBranchName` in `packages/shared/src/git.ts`.
-fn feature_branch(raw: &str) -> String {
+/// `sanitizeBranchFragment` in `packages/shared/src/git.ts`.
+pub(super) fn branch_fragment(raw: &str) -> String {
     let edge = |ch: char| "./_-".contains(ch);
     let lower = raw.trim().to_lowercase().replace(['\'', '"', '`'], "");
     let kept: String = lower
@@ -290,12 +290,18 @@ fn feature_branch(raw: &str) -> String {
         .collect();
     let name = squeeze(&squeeze(&kept, '/'), '-');
     let name = first_chars(name.trim_matches(edge), 64);
-    let name = match name.trim_end_matches(edge) {
+    match name.trim_end_matches(edge) {
         "" => "update",
         name => name,
-    };
+    }
+    .to_owned()
+}
+
+/// `sanitizeFeatureBranchName` in `packages/shared/src/git.ts`.
+fn feature_branch(raw: &str) -> String {
+    let name = branch_fragment(raw);
     if name.starts_with("feature/") {
-        name.to_owned()
+        name
     } else {
         format!("feature/{name}")
     }

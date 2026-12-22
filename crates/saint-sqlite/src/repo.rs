@@ -1850,65 +1850,55 @@ impl SqliteStore {
         Ok(true)
     }
 
-    /// The provider and resume cursor bound to a thread's provider session, if one started.
-    pub fn set_session_hibernated(
+    /// Writes down that an agent sleeps until its next message.
+    pub fn record_hibernation(
         &self,
         thread_id: &str,
-        hibernate: bool,
-        now: &str,
-    ) -> Result<bool, SqliteStoreError> {
-        // Update only the binding. The resume cursor belongs to the next turn.
-        let changed = self.conn.execute(
-            "UPDATE provider_session_runtime SET status = ?2, last_seen_at = ?3
-             WHERE thread_id = ?1 AND
-               ((?2 = 'idle' AND status = 'hibernated') OR
-                (?2 = 'hibernated' AND status NOT IN ('stopped','hibernated','closed')
-                 AND NOT EXISTS (SELECT 1 FROM projection_thread_sessions
-                     WHERE thread_id = ?1 AND (status IN ('running', 'starting') OR active_turn_id IS NOT NULL))))",
-            params![thread_id, if hibernate { "hibernated" } else { "idle" }, now],
+        provider: &str,
+        reason: &str,
+        at: &str,
+    ) -> Result<(), SqliteStoreError> {
+        self.conn.execute(
+            "INSERT INTO economy_hibernation (thread_id, provider, reason, hibernated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (thread_id) DO UPDATE SET provider = excluded.provider,
+               reason = excluded.reason, hibernated_at = excluded.hibernated_at",
+            params![thread_id, provider, reason, at],
         )?;
-        Ok(changed > 0)
+        Ok(())
     }
 
-    /// Count a thread only once while a turn is moving from dispatch to the
-    /// provider runtime. Idle bindings occupy a seat until stopped or hibernated.
-    pub fn economy_seat_ids(&self) -> Result<Vec<String>, SqliteStoreError> {
+    pub fn remove_hibernation(&self, thread_id: &str) -> Result<bool, SqliteStoreError> {
+        let removed = self.conn.execute(
+            "DELETE FROM economy_hibernation WHERE thread_id = ?1",
+            params![thread_id],
+        )?;
+        Ok(removed > 0)
+    }
+
+    /// The thread, provider and time of each sleeping agent, the latest first.
+    pub fn hibernated_agents(&self) -> Result<Vec<(String, String, String)>, SqliteStoreError> {
         let mut stmt = self.conn.prepare(
-            "SELECT thread_id FROM projection_thread_sessions WHERE status IN ('running', 'starting')
-             UNION
-             SELECT r.thread_id FROM provider_session_runtime r
-             LEFT JOIN projection_thread_sessions p ON p.thread_id = r.thread_id
-             WHERE r.status NOT IN ('stopped', 'closed', 'hibernated')
-               AND COALESCE(p.status, 'idle') NOT IN ('stopped', 'closed', 'hibernated')",
+            "SELECT thread_id, provider, hibernated_at FROM economy_hibernation
+             ORDER BY hibernated_at DESC",
         )?;
-        let ids = stmt
-            .query_map([], |r| r.get(0))?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(ids)
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    pub fn economy_sessions(
+    pub fn threads_with_pending_flow_messages(
         &self,
-    ) -> Result<Vec<(StatsSessionRow, bool)>, SqliteStoreError> {
+    ) -> Result<std::collections::HashSet<String>, SqliteStoreError> {
         let mut stmt = self.conn.prepare(
-            "SELECT p.thread_id, p.provider_name,
-                    CASE WHEN r.status = 'hibernated' THEN r.status ELSE p.status END,
-                    CASE WHEN r.status = 'hibernated' THEN r.last_seen_at ELSE p.updated_at END,
-                    COALESCE(r.resume_cursor_json NOT IN ('', 'null', '{}'), 0)
-             FROM projection_thread_sessions p
-             LEFT JOIN provider_session_runtime r ON p.thread_id = r.thread_id",
+            "SELECT DISTINCT n.thread_id FROM sap_messages m
+             JOIN flow_nodes n ON n.flow_id = m.flow_id AND n.node_id = m.to_node
+             WHERE m.state = 'pending' AND n.thread_id IS NOT NULL",
         )?;
-        let rows = stmt.query_map([], |r| {
-            Ok((StatsSessionRow {
-                thread_id: r.get(0)?,
-                provider_name: r.get(1)?,
-                status: r.get(2)?,
-                updated_at: r.get(3)?,
-            }, r.get(4)?))
-        })?;
-        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        let rows = stmt.query_map([], |r| r.get(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
+    /// The provider and resume cursor bound to a thread's provider session, if one started.
     pub fn get_provider_session_binding(
         &self,
         thread_id: &str,
@@ -3903,26 +3893,16 @@ mod subagent_thread_tests {
     }
 
     #[test]
-    fn economy_preserves_resume_cursor_and_rejects_active_sessions() {
+    fn a_sleeping_agent_is_remembered_until_it_wakes() {
         let db = store_with_thread("t");
-        let now = "2026-12-20T00:00:00Z";
-        assert!(!db.set_session_hibernated("t", true, now).unwrap());
-        db.upsert_provider_session_runtime("t", "codex", None, "read-only", "running",
-            Some(r#"{"sessionId":"saved"}"#), None, now).unwrap();
-        assert_eq!(db.economy_seat_ids().unwrap(), ["t"]);
-        let before = db.get_provider_session_binding("t").unwrap();
-        for (status, expected) in [("running", false), ("idle", true)] {
-            db.upsert_thread_session("t", status, Some("codex"), None, "read-only", None, None, now).unwrap();
-            assert_eq!(db.set_session_hibernated("t", true, now).unwrap(), expected);
+        for at in ["2026-12-20T00:00:00Z", "2026-12-21T00:00:00Z"] {
+            db.record_hibernation("t", "claudeAgent", "idle", at).unwrap();
         }
-        let rows = db.economy_sessions().unwrap();
-        assert_eq!(rows[0].0.status, "hibernated");
-        assert!(db.economy_seat_ids().unwrap().is_empty());
-        assert!(rows[0].1);
-        assert!(db.set_session_hibernated("t", false, now).unwrap());
-        assert_eq!(db.economy_sessions().unwrap()[0].0.status, "idle");
-        assert_eq!(db.economy_seat_ids().unwrap(), ["t"]);
-        assert_eq!(db.get_provider_session_binding("t").unwrap(), before);
+        let row = ("t".into(), "claudeAgent".into(), "2026-12-21T00:00:00Z".into());
+        assert_eq!(db.hibernated_agents().unwrap(), [row]);
+        assert!(db.threads_with_pending_flow_messages().unwrap().is_empty());
+        assert!(db.remove_hibernation("t").unwrap());
+        assert!(!db.remove_hibernation("t").unwrap());
     }
 
     fn store_with_thread(thread_id: &str) -> SqliteStore {

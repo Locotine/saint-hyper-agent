@@ -1,5 +1,7 @@
 //! The editors, terminals and file manager Saint can open a folder or file in
 //! (TypeScript `open.ts`, `editorAppDiscovery.ts`).
+pub(crate) mod icons;
+
 use crate::{provider_runtime::build_spawn_command, rpc_ws::RpcError};
 use saint_providers::generic_cli::resolve_binary_path;
 use std::{
@@ -177,6 +179,14 @@ impl Editor {
 
     /// The installed app of this editor on macOS.
     fn mac_app(&self) -> Option<&'static str> {
+        self.mac_install().map(|(app, _)| app)
+    }
+
+    fn mac_bundle(&self) -> Option<PathBuf> {
+        self.mac_install().map(|(_, bundle)| bundle)
+    }
+
+    fn mac_install(&self) -> Option<(&'static str, PathBuf)> {
         if !cfg!(target_os = "macos") {
             return None;
         }
@@ -192,11 +202,13 @@ impl Editor {
             folders.push(format!("{home}/Applications"));
             folders.push(format!("{home}/Applications/JetBrains Toolbox"));
         }
-        let installed = |app: &&&str| {
-            let is_there = |folder: &String| Path::new(folder).join(format!("{app}.app")).is_dir();
-            folders.iter().any(is_there)
-        };
-        self.mac_apps.iter().find(installed).copied()
+        self.mac_apps.iter().find_map(|app| {
+            let bundles = folders
+                .iter()
+                .map(|folder| Path::new(folder).join(format!("{app}.app")));
+            let mut bundles = bundles.filter(|bundle| bundle.is_dir());
+            bundles.next().map(|bundle| (*app, bundle))
+        })
     }
 
     /// The scheme of the links that open this editor on Windows without its command.
