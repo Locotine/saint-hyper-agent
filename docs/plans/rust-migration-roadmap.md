@@ -507,6 +507,11 @@ Rà mã so với TypeScript ngày 23/12/2026, đã sửa và có test:
 - **Tải tệp lên.** Kiểm nguồn yêu cầu, không ghi đè tệp trùng tên trong workspace; thư viện hub lưu vào đúng thư mục và có lịch sử.
 - **Cài đặt.** Khoá khi ghi, từ chối giá trị sai, cất `settings.json` hỏng sang bên, quyền 0600.
 - **Đăng nhập Codex và Gemini.** Token làm mới được lưu với quyền 0600 và giữ liên kết `auth.json`; chưa chạy với tài khoản thật.
+- **Xem trước Computer.** Server Rust không phát sự kiện nào và `/ws/computer-frames` trả 404, nên thẻ trong chat không bao giờ mở. Nay đã chạy thật: app desktop trên X11 ảo, Codex nhìn cửa sổ KCalc, thẻ mở rồi đóng theo lượt. Hai chat cùng dùng Computer sẽ thấy chung cửa sổ mới nhất.
+- **Ảnh ngoài dự án.** Ảnh ở thư mục tạm, `generated_images` của Codex và brain của Antigravity hiện được trong chat; đã thử thư mục tạm với Codex thật.
+- **Tải xuống và xuất chat.** Đọc thẳng từ đĩa, bỏ `.git` và `node_modules`; gói `/export` chỉ có cuộc trò chuyện, không còn dữ liệu nội bộ.
+- **Biểu tượng.** Đọc biểu tượng khai trong trang của dự án; biểu tượng trang web chỉ nhận ảnh từ địa chỉ công khai, hỏi thẳng trang đó và không gửi tên miền cho Google hay DuckDuckGo như bản cũ.
+- **Đã thử qua giao diện web.** Nút micro, thêm tệp vào thư viện hub, `/export`.
 
 Chưa chạy thật: đăng nhập một connector (cần tài khoản và chấp nhận điều khoản của dịch vụ; vòng OAuth có test), OpenCode 2, Windows, macOS.
 
