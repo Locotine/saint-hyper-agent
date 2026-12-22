@@ -5314,6 +5314,8 @@ fn build_claude_stream_json_user_line(
     content.push(json!({ "type": "text", "text": text_body }));
     let msg = json!({
         "type": "user",
+        // Its result names the messages it answers.
+        "uuid": Uuid::new_v4(),
         "message": {
             "role": "user",
             "content": content,
@@ -5782,8 +5784,8 @@ async fn run_live_provider_turn(mut req: LiveTurnRequest) {
 
     let mut assistant_msg_id = format!("msg-{}", Uuid::new_v4());
     let mut assistant_created_at = now_iso();
-    // Claude stream-json answers each stdin user message with its own `result`: one for the
-    // prompt plus one per steer written mid-turn. Reset at the start of every attempt.
+    // The user messages written to Claude's stdin (the prompt and each steer) and how many of
+    // them have their `result`. Reset at the start of every attempt.
     let mut claude_cut_off = false;
     let mut claude_results_expected: usize;
     let mut claude_results_seen: usize;
@@ -6830,7 +6832,10 @@ async fn run_live_provider_turn(mut req: LiveTurnRequest) {
                                                             final_result_text = Some(res.to_string());
                                                         }
                                                     }
-                                                    claude_results_seen += 1;
+                                                    // A steer that Claude reads between two tool calls shares
+                                                    // the result of the prompt.
+                                                    let answered = val["user_message_uuids"].as_array();
+                                                    claude_results_seen += answered.map_or(1, |ids| ids.len().max(1));
                                                     if claude_results_seen >= claude_results_expected {
                                                         // Last expected answer: hand over any steer that raced in,
                                                         // otherwise the turn ends and the process waits for the next.

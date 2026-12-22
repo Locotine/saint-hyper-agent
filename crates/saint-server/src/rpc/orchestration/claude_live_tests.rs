@@ -57,8 +57,15 @@ for line in sys.stdin:
         started = True
         out({"type": "system", "subtype": "init", "fast_mode_state": "off"})
     if "slow" in text or stuck:
+        waiting = msg["uuid"]
         out({"type": "assistant", "message": {"id": "slow", "usage": {"input_tokens": 7, "output_tokens": 1}, "content": [{"type": "text", "text": "working"}]}})
         continue
+    if "one result" in text:
+        # Read between two tool calls: one result answers both messages.
+        result(result="both", user_message_uuids=[waiting, msg["uuid"]])
+        continue
+    if "two results" in text:
+        result(result="first", user_message_uuids=[waiting])
     if "leave " in text:
         out({"type": "assistant", "message": {"id": "cut", "content": [{"type": "text", "text": "half"}]}})
         os._exit(int(text.split("leave ")[1]))
@@ -528,6 +535,20 @@ async fn an_interrupted_turn_keeps_the_process_unless_claude_is_stuck() {
     );
     f.run("again", json!({})).await;
     assert_eq!(f.launches(), 2);
+}
+
+#[tokio::test]
+async fn a_steer_ends_the_turn_with_its_own_result_or_with_the_prompts() {
+    let f = fixture();
+    for (turn, steer) in ["one result", "two results"].into_iter().enumerate() {
+        f.send("slow", json!({})).await;
+        f.wait("the prompt", |f| f.log("prompt").len() == 2 * turn + 1)
+            .await;
+        f.send(steer, json!({ "dispatchMode": "steer" })).await;
+        f.wait("the end", |f| f.turns_completed() == turn + 1).await;
+    }
+    assert_eq!(f.launches(), 1);
+    assert_eq!(f.log("prompt").len(), 4);
 }
 
 #[tokio::test]
