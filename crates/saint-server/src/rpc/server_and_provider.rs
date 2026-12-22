@@ -20,8 +20,8 @@ use uuid::Uuid;
 
 use crate::{
     keybindings::{
-        decode_keybinding_rule, default_resolved_keybindings, KeybindingEdit, KeybindingsState,
-        KeybindingsWriteError, KEYBINDING_INVALID_RULE_DETAIL,
+        decode_keybinding_rule, default_resolved_keybindings, write_secret_file, KeybindingEdit,
+        KeybindingsState, KeybindingsWriteError, KEYBINDING_INVALID_RULE_DETAIL,
     },
     rpc::{spawn_broadcast_stream, spawn_snapshot_broadcast_stream},
     rpc_ws::{encode_chunk, RpcError, RpcOutcome},
@@ -377,9 +377,6 @@ pub fn load_settings(state: &AppState) -> Value {
 }
 
 pub fn save_settings(state: &AppState, settings: &Value) -> Result<(), RpcError> {
-    if let Some(parent) = state.config.settings_path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
     let prev_rev = read_settings_file(&state.config.settings_path)
         .map(|raw| normalize_loaded_settings(raw).1)
         .unwrap_or(0);
@@ -389,13 +386,9 @@ pub fn save_settings(state: &AppState, settings: &Value) -> Result<(), RpcError>
         "settings": settings,
     });
     let body = serde_json::to_string_pretty(&envelope).map_err(|e| RpcError::new(e.to_string()))?;
-    let tmp_path = state.config.settings_path.with_extension("json.tmp");
-    std::fs::write(&tmp_path, &body).map_err(|e| RpcError::new(e.to_string()))?;
-    if std::fs::rename(&tmp_path, &state.config.settings_path).is_err() {
-        std::fs::write(&state.config.settings_path, &body)
-            .map_err(|e| RpcError::new(e.to_string()))?;
-        let _ = std::fs::remove_file(&tmp_path);
-    }
+    // The accounts in it carry passwords and API keys.
+    write_secret_file(&state.config.settings_path, body.as_bytes())
+        .map_err(|e| RpcError::new(e.to_string()))?;
     if let Ok(mut guard) = state.settings_cache.write() {
         *guard = Some(settings.clone());
         state.keep_awake.settings_changed(settings);
@@ -4764,8 +4757,7 @@ pub(crate) mod tests {
         let mut config = state.events.config.subscribe();
         let mut settings = state.events.settings.subscribe();
         let (tx, _rx) = mpsc::channel(1);
-        let blocked = state.config.settings_path.with_extension("json.tmp");
-        std::fs::create_dir_all(&blocked).unwrap();
+        std::fs::create_dir_all(&state.config.settings_path).unwrap();
         let result = handle(
             state.clone(),
             "server.updateSettings",

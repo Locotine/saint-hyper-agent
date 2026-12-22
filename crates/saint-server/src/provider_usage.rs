@@ -1634,11 +1634,8 @@ async fn refresh_gemini_creds(
             value: next_record.clone(),
             expires_at: Instant::now() + KEYRING_CACHE_TTL,
         });
-    } else if let Ok(serialized) = serde_json::to_string_pretty(&next_record) {
-        let tmp = creds.path.with_extension("tmp");
-        if tokio::fs::write(&tmp, &serialized).await.is_ok() {
-            let _ = tokio::fs::rename(&tmp, &creds.path).await;
-        }
+    } else {
+        save_sign_in(&creds.path, &next_record).await;
     }
 
     Ok(Some(GeminiOAuthCreds {
@@ -2339,6 +2336,23 @@ async fn resolve_codex_auth(home_dir: &Path, custom_home: Option<&str>) -> Optio
     None
 }
 
+/// Saves a refreshed sign-in (TypeScript `writeJsonFileAtomic`). An account's file may be a link
+/// to the one it shares: replacing the link would leave the shared one with a used-up token.
+async fn save_sign_in(path: &Path, record: &Value) {
+    let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let body = format!("{record:#}\n");
+    for attempt in 1..=4u64 {
+        // On Windows another program may have the file open for a moment.
+        match crate::keybindings::write_secret_file(&target, body.as_bytes()) {
+            Ok(()) => return,
+            Err(error) if attempt == 4 => {
+                tracing::warn!(path = %target.display(), %error, "Could not save the refreshed sign-in");
+            }
+            Err(_) => tokio::time::sleep(Duration::from_millis(25 * attempt)).await,
+        }
+    }
+}
+
 async fn refresh_codex_file_token(
     client: &reqwest::Client,
     path: &Path,
@@ -2419,22 +2433,7 @@ async fn refresh_codex_file_token(
     if let Some(obj) = updated.as_object_mut() {
         obj.insert("last_refresh".into(), Value::String(now_iso()));
     }
-    if let Ok(serialized) = serde_json::to_string_pretty(&updated) {
-        let tmp = path.with_extension(format!("json.{}.tmp", uuid::Uuid::new_v4()));
-        if tokio::fs::write(&tmp, &serialized).await.is_ok() {
-            let mut renamed = false;
-            for attempt in 0..4u64 {
-                if tokio::fs::rename(&tmp, path).await.is_ok() {
-                    renamed = true;
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(25 * (attempt + 1))).await;
-            }
-            if !renamed {
-                let _ = tokio::fs::remove_file(&tmp).await;
-            }
-        }
-    }
+    save_sign_in(path, &updated).await;
     let account_id = updated
         .pointer("/tokens/account_id")
         .and_then(Value::as_str)
@@ -3485,6 +3484,26 @@ fn build_token_lines(t24: u64, t7: u64, t30: u64) -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_refreshed_sign_in_stays_private_and_keeps_its_link() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("saint-sign-in-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (shared, linked) = (dir.join("shared.json"), dir.join("auth.json"));
+        std::fs::write(&shared, "{}").unwrap();
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::os::unix::fs::symlink(&shared, &linked).unwrap();
+        save_sign_in(&linked, &json!({ "tokens": { "refresh_token": "next" } })).await;
+        assert!(linked.is_symlink());
+        let saved: Value = serde_json::from_slice(&std::fs::read(&shared).unwrap()).unwrap();
+        assert_eq!(saved["tokens"]["refresh_token"], "next");
+        let mode = std::fs::metadata(&shared).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn a_codex_reset_is_offered_only_near_a_limit() {

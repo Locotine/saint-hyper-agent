@@ -1730,7 +1730,18 @@ fn exceeds_limit(previous: usize, next: usize) -> bool {
     next > MAX_KEYBINDINGS_COUNT && next > previous
 }
 
+/// Replaces a file in one step and keeps its permissions.
 pub(crate) fn write_file_atomically(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    replace_file(path, contents, false)
+}
+
+/// Replaces a file that holds secrets in one step. Only this user can read it afterwards, also
+/// when the old one was open to others.
+pub(crate) fn write_secret_file(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    replace_file(path, contents, true)
+}
+
+fn replace_file(path: &Path, contents: &[u8], private: bool) -> std::io::Result<()> {
     use std::io::Write;
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(parent)?;
@@ -1751,9 +1762,10 @@ pub(crate) fn write_file_atomically(path: &Path, contents: &[u8]) -> std::io::Re
         file.write_all(contents)?;
         file.sync_all()?;
         #[cfg(unix)]
-        if let Ok(existing) = std::fs::metadata(path) {
+        if let Some(existing) = std::fs::metadata(path).ok().filter(|_| !private) {
             let _ = std::fs::set_permissions(&temp, existing.permissions());
         }
+        let _ = private;
         std::fs::rename(&temp, path)
     })();
     if result.is_err() {

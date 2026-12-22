@@ -932,7 +932,15 @@ impl RemoteSshManager {
             hosts: hosts.to_vec(),
         };
         if let Ok(serialized) = serde_json::to_string_pretty(&envelope) {
-            let _ = std::fs::write(&self.paths.remote_ssh_hosts_path, format!("{serialized}\n"));
+            // In one step: a crash halfway through would lose every saved host.
+            let path = &self.paths.remote_ssh_hosts_path;
+            let draft = path.with_extension("json.tmp");
+            let saved = std::fs::write(&draft, format!("{serialized}\n"))
+                .and_then(|()| std::fs::rename(&draft, path));
+            if let Err(error) = saved {
+                eprintln!("[remote-ssh] Could not save the hosts: {error}");
+                let _ = std::fs::remove_file(&draft);
+            }
         }
     }
 
