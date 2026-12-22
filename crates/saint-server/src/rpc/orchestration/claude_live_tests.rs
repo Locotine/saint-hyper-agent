@@ -85,7 +85,7 @@ note("eof", None)
 pub(crate) struct Fixture {
     pub state: Arc<AppState>,
     pub root: PathBuf,
-    cli: PathBuf,
+    pub cli: PathBuf,
 }
 
 impl Drop for Fixture {

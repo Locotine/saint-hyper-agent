@@ -368,6 +368,8 @@ describe("wsNativeApi", () => {
             binaryPath: "opencode",
             serverUrl: "",
             serverPasswordConfigured: false,
+            selfHostedUrl: "",
+            selfHostedApiKeyConfigured: false,
             experimentalWebSockets: false,
             customModels: [],
           },

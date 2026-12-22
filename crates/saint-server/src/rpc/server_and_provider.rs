@@ -71,8 +71,10 @@ pub(crate) fn codex_home(
     if !profile["driver"].is_null() && profile["driver"] != "codex" {
         return Err("Invalid Codex instance.");
     }
+    let from_environment =
+        || crate::provider_instances::environment_value(settings, instance, "CODEX_HOME");
     if let Some(home) =
-        path(&config["homePath"]).or_else(|| path(&config["environment"]["CODEX_HOME"]))
+        path(&config["homePath"]).or_else(|| path(&json!(from_environment())))
     {
         return Ok(Some(home));
     }
@@ -230,17 +232,15 @@ fn normalize_loaded_settings(raw: Value) -> (Value, u64) {
         }
     }
 
-    // Ensure opencode serverPasswordConfigured reflects any persisted secret.
+    // The `*Configured` flags reflect any persisted secret.
     if let Some(oc) = base
         .pointer_mut("/providers/opencode")
         .and_then(Value::as_object_mut)
     {
-        if oc
-            .get("serverPassword")
-            .and_then(Value::as_str)
-            .is_some_and(|s| !s.trim().is_empty())
-        {
-            oc.insert("serverPasswordConfigured".into(), json!(true));
+        for (secret, configured, _) in OPENCODE_SECRETS {
+            if is_set(oc.get(secret)) {
+                oc.insert(configured.into(), json!(true));
+            }
         }
     }
 
@@ -274,20 +274,37 @@ fn normalize_loaded_settings(raw: Value) -> (Value, u64) {
     (base, revision)
 }
 
+/// Secrets of an OpenCode account: the setting, the flag the default account's view carries
+/// instead, and the marker the web leaves in place of another account's.
+const OPENCODE_SECRETS: [(&str, &str, &str); 2] = [
+    (
+        "serverPassword",
+        "serverPasswordConfigured",
+        "serverPasswordRedacted",
+    ),
+    (
+        "selfHostedApiKey",
+        "selfHostedApiKeyConfigured",
+        "selfHostedApiKeyRedacted",
+    ),
+];
+
+fn is_set(value: Option<&Value>) -> bool {
+    value
+        .and_then(Value::as_str)
+        .is_some_and(|text| !text.trim().is_empty())
+}
+
 pub fn redact_settings_for_client(mut settings: Value) -> Value {
     if let Some(oc) = settings
         .pointer_mut("/providers/opencode")
         .and_then(Value::as_object_mut)
     {
-        let has_pw = oc
-            .remove("serverPassword")
-            .and_then(|v| v.as_str().map(|s| !s.trim().is_empty()))
-            .unwrap_or(false);
-        let already = oc
-            .get("serverPasswordConfigured")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        oc.insert("serverPasswordConfigured".into(), json!(has_pw || already));
+        for (secret, configured, _) in OPENCODE_SECRETS {
+            let set = is_set(oc.remove(secret).as_ref())
+                || oc.get(configured).and_then(Value::as_bool) == Some(true);
+            oc.insert(configured.into(), json!(set));
+        }
     }
     if let Some(instances) = settings
         .get_mut("providerInstances")
@@ -295,12 +312,11 @@ pub fn redact_settings_for_client(mut settings: Value) -> Value {
     {
         for inst in instances.values_mut() {
             if let Some(cfg) = inst.get_mut("config").and_then(Value::as_object_mut) {
-                let has_pw = cfg
-                    .remove("serverPassword")
-                    .and_then(|v| v.as_str().map(|s| !s.trim().is_empty()))
-                    .unwrap_or(false);
-                if has_pw {
-                    cfg.insert("serverPasswordConfigured".into(), json!(true));
+                for (secret, _, redacted) in OPENCODE_SECRETS {
+                    if is_set(cfg.remove(secret).as_ref()) {
+                        cfg.insert(secret.into(), json!(""));
+                        cfg.insert(redacted.into(), json!(true));
+                    }
                 }
             }
             if let Some(env_arr) = inst.get_mut("environment").and_then(Value::as_array_mut) {
@@ -357,14 +373,13 @@ fn preserve_redacted_instance_secrets(current: &Value, next_instances: &mut Valu
             next_inst.get_mut("config").and_then(Value::as_object_mut),
             curr_inst.get("config").and_then(Value::as_object),
         ) {
-            if !next_cfg.contains_key("serverPassword")
-                && next_cfg
-                    .get("serverPasswordConfigured")
-                    .and_then(Value::as_bool)
-                    == Some(true)
-            {
-                if let Some(prev_pw) = curr_cfg.get("serverPassword").cloned() {
-                    next_cfg.insert("serverPassword".into(), prev_pw);
+            for (secret, _, redacted) in OPENCODE_SECRETS {
+                let kept = next_cfg.remove(redacted) == Some(json!(true));
+                if kept && !is_set(next_cfg.get(secret)) {
+                    next_cfg.remove(secret);
+                    if let Some(saved) = curr_cfg.get(secret).cloned() {
+                        next_cfg.insert(secret.into(), saved);
+                    }
                 }
             }
         }
@@ -443,12 +458,13 @@ pub fn cached_provider_statuses(state: &AppState, force_refresh: bool) -> Value 
     let settings = load_settings(state);
     // JavaScript `toISOString()` form, as TypeScript `checkedAt`.
     let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-    let providers = serde_json::to_value(all_provider_statuses_with_instances(
+    let mut providers = serde_json::to_value(all_provider_statuses_with_instances(
         settings.get("providers").and_then(Value::as_object),
         settings.get("providerInstances").and_then(Value::as_object),
         &now,
     ))
     .unwrap_or_else(|_| Value::Array(Vec::new()));
+    crate::self_hosted_models::add_to_statuses(&settings, &mut providers);
     if let Ok(mut guard) = state.provider_statuses_cache.write() {
         *guard = Some((std::time::Instant::now(), providers.clone()));
     }
@@ -720,16 +736,16 @@ pub async fn handle(
                     obj.insert("providerInstances".into(), next_instances);
                 }
             }
-            // Keep `serverPasswordConfigured` synchronized if opencode password was patched.
+            // Keep the `*Configured` flags true to the secrets just patched.
             if let Some(oc) = current
                 .pointer_mut("/providers/opencode")
                 .and_then(Value::as_object_mut)
             {
-                if let Some(pw) = oc.get("serverPassword").and_then(Value::as_str) {
-                    oc.insert(
-                        "serverPasswordConfigured".into(),
-                        json!(!pw.trim().is_empty()),
-                    );
+                for (secret, configured, _) in OPENCODE_SECRETS {
+                    if oc.contains_key(secret) {
+                        let set = is_set(oc.get(secret));
+                        oc.insert(configured.into(), json!(set));
+                    }
                 }
             }
             match save_settings(&state, &current) {
@@ -1319,11 +1335,19 @@ pub async fn handle(
                 _ => "static",
             };
             match found {
-                Some(st) => RpcOutcome::Unary(Ok(json!({
-                    "models": st["models"],
-                    "source": canonical_source,
-                    "cached": !force,
-                }))),
+                Some(st) => {
+                    let mut listed = json!({
+                        "models": st["models"],
+                        "source": canonical_source,
+                        "cached": !force,
+                    });
+                    // An OpenCode account warns only about its self-hosted model server.
+                    if requested == "opencode" && st["enabled"] == true && st["status"] == "warning"
+                    {
+                        listed["error"] = st["message"].clone();
+                    }
+                    RpcOutcome::Unary(Ok(listed))
+                }
                 None => {
                     if let Ok(kind) =
                         serde_json::from_value::<saint_contracts::ProviderKind>(json!(requested))
@@ -4320,10 +4344,7 @@ async fn claude_initialize(
     else {
         return Err("Claude CLI is not installed on this host.".to_string());
     };
-    let instance_env = settings
-        .pointer(&format!("/providerInstances/{instance}/config/environment"))
-        .and_then(Value::as_object)
-        .cloned();
+    let instance_env = crate::provider_instances::environment(&settings, instance);
     let config_dir = settings
         .pointer(&format!("/providerInstances/{instance}/config/homePath"))
         .or_else(|| settings.pointer(&format!("/providerInstances/{instance}/config/configDir")))
@@ -4370,12 +4391,8 @@ async fn claude_initialize(
     if cwd.is_dir() {
         cmd.current_dir(cwd);
     }
-    if let Some(env) = &instance_env {
-        for (k, v) in env {
-            if let Some(v) = v.as_str().filter(|v| !v.is_empty()) {
-                cmd.env(k, v);
-            }
-        }
+    for (name, value) in &instance_env {
+        cmd.env(name, value);
     }
     if let Some(dir) = &config_dir {
         cmd.env("CLAUDE_CONFIG_DIR", dir);
@@ -4384,7 +4401,7 @@ async fn claude_initialize(
         &mut cmd,
         &home_dir,
         config_dir.as_deref(),
-        instance_env.as_ref(),
+        &instance_env,
         enable_artifacts,
     );
     let mut value =
@@ -4822,6 +4839,62 @@ pub(crate) mod tests {
         assert_eq!(
             config.try_recv().unwrap(),
             json!({"type":"settingsUpdated","payload":{"settings":view}})
+        );
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[tokio::test]
+    async fn account_secrets_survive_edits_and_never_reach_the_client() {
+        let (state, tmp) = isolated_state();
+        let update = |patch: Value| {
+            let state = state.clone();
+            async move {
+                let (tx, _rx) = mpsc::channel(1);
+                match handle(state, "server.updateSettings", patch, "s".into(), tx).await {
+                    RpcOutcome::Unary(Ok(view)) => view,
+                    _ => panic!("settings update failed"),
+                }
+            }
+        };
+        let view = update(json!({
+            "providers": { "opencode": { "enabled": false, "selfHostedApiKey": "key-1" } },
+            "providerInstances": { "oc": { "driver": "opencode", "enabled": false, "config": {
+                "selfHostedUrl": "http://a", "selfHostedApiKey": "key-2", "serverPassword": "key-3",
+            } } },
+        }))
+        .await;
+        assert!(!view.to_string().contains("key-"), "{view}");
+        let shared = &view["providers"]["opencode"];
+        assert_eq!(shared["selfHostedApiKeyConfigured"], true);
+        assert_eq!(shared["serverPasswordConfigured"], false);
+        // The web edits the account it was shown and sends all of it back.
+        let mut instances = view["providerInstances"].clone();
+        assert_eq!(instances["oc"]["config"]["selfHostedApiKeyRedacted"], true);
+        instances["oc"]["config"]["selfHostedUrl"] = json!("http://b");
+        update(json!({ "providerInstances": instances })).await;
+        assert_eq!(
+            load_settings(&state)["providerInstances"]["oc"]["config"],
+            json!({ "selfHostedUrl": "http://b", "selfHostedApiKey": "key-2", "serverPassword": "key-3" })
+        );
+        // Clearing one drops its marker, so it is really gone.
+        instances["oc"]["config"]
+            .as_object_mut()
+            .unwrap()
+            .remove("selfHostedApiKeyRedacted");
+        let view = update(json!({
+            "providers": { "opencode": { "selfHostedApiKey": "" } },
+            "providerInstances": instances,
+        }))
+        .await;
+        let saved = load_settings(&state);
+        assert_eq!(saved["providerInstances"]["oc"]["config"]["selfHostedApiKey"], "");
+        assert_eq!(
+            saved["providerInstances"]["oc"]["config"]["serverPassword"],
+            "key-3"
+        );
+        assert_eq!(
+            view["providers"]["opencode"]["selfHostedApiKeyConfigured"],
+            false
         );
         std::fs::remove_dir_all(tmp).unwrap();
     }

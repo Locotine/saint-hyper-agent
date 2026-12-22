@@ -72,9 +72,12 @@ fn agent(model: &str, runtime_mode: &str, offer: Value) -> Fixture {
     let f = provider_fixture("antigravity", model, FAKE_AGENT, runtime_mode);
     let path = &f.state.config.settings_path;
     let mut settings: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-    settings["providers"]["antigravity"]["environment"] = json!({
-        "FAKE": offer.to_string(),
-        "SAINT_ANTIGRAVITY_TURN_IDLE_TIMEOUT_MS": "300",
+    settings["providerInstances"]["antigravity"] = json!({
+        "driver": "antigravity",
+        "environment": [
+            { "name": "FAKE", "value": offer.to_string() },
+            { "name": "SAINT_ANTIGRAVITY_TURN_IDLE_TIMEOUT_MS", "value": "300" },
+        ],
     });
     std::fs::write(path, settings.to_string()).unwrap();
     f

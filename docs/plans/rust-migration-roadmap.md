@@ -236,8 +236,10 @@ Cập nhật ngày 22/12/2026. Mục tiêu là Rust hỗ trợ toàn bộ hành 
     - Khác TypeScript, giữ lại: mỗi lượt là một tiến trình, nên "cho phép cả phiên" chỉ dài hơn một lượt khi agent tự nhớ; CLI không nói ACP chỉ chạy kiểu in một lần khi `full-access`, không lập kế hoạch và chỉ có một thư mục; model Antigravity theo từng mức (`gemini-…-high`) được đặt qua `session/set_model`; chưa có câu hỏi dự phòng cho Antigravity bản cũ không có elicitation.
   - [ ] OpenCode: hiện chạy CLI một lần mỗi lượt, không nối tiếp phiên, không có gateway.
   - Xong khi: mỗi provider có bảng so sánh model, effort, approval, steer, hủy, resume và usage; khác biệt nào giữ lại thì ghi lý do.
-- [ ] **W23. Model tự host (Qwen 4).** Người dùng khai báo máy chủ model riêng có API tương thích OpenAI (địa chỉ, khóa, tên model) và dùng nó trong Saint qua OpenCode.
+- [x] **W23. Model tự host (Qwen 4).** Người dùng khai báo máy chủ model riêng có API tương thích OpenAI (địa chỉ, khóa, tên model) và dùng nó trong Saint qua OpenCode.
   - Xong khi: khai báo trong Settings, model hiện trong bộ chọn, một lượt chạy tới máy chủ giả đúng địa chỉ, khóa và model; khóa không lộ ra web, log hay tệp cấu hình của người dùng.
+  - Đã làm (22/12/2026): `self_hosted_models.rs`, hai ô trong Settings của OpenCode, tài liệu ở `docs/providers.md`. Đã chạy OpenCode 1.18.31 thật với máy chủ giả qua một server Saint cô lập; chưa chạy với Qwen 4 thật.
+  - Sửa kèm hai lỗi có sẵn: biến môi trường của từng tài khoản không được áp dụng; sửa một tài khoản OpenCode làm mất mật khẩu đã lưu.
 - [ ] **W9. Text generation không cần đăng nhập bằng tệp.** Digest của Project Agent trong Rust từ chối khi Codex không có đăng nhập bằng tệp (`Codex file-based login required for isolated text generation.`). TypeScript vẫn gọi Codex CLI. Kiểm tra lý do cô lập trong Rust còn đúng không, rồi chọn một hành vi và ghi lại.
 - [ ] **W10. Liên kết tin nhắn người dùng với lượt.** TypeScript ghi `turnId: null` cho tin nhắn người dùng và nối lượt qua `pending_message_id`. Rust ghi `turnId` của lượt vào tin nhắn, và `project_agent_wake.rs`, revert (`orchestration.rs`) đang dựa vào giá trị này. Chuyển sang cách của TypeScript cần sửa các chỗ đọc đó trước.
   - Xong khi: snapshot và sự kiện `thread.message-sent` cho `turnId: null`; revert, wake của coordinator và fork vẫn qua test.

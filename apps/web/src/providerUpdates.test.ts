@@ -89,6 +89,8 @@ function serverSettings(overrides: Partial<ServerSettings["providers"]> = {}): S
         binaryPath: "opencode",
         serverUrl: "",
         serverPasswordConfigured: false,
+        selfHostedUrl: "",
+        selfHostedApiKeyConfigured: false,
         experimentalWebSockets: false,
       },
       ...overrides,

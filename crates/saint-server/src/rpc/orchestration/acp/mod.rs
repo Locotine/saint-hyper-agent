@@ -83,8 +83,8 @@ pub(crate) type EmitDelta<'a> =
 pub(crate) struct AcpTurn<'a> {
     pub state: &'a Arc<AppState>,
     pub binary: &'a Path,
-    /// The provider instance's `config`.
-    pub config: &'a Value,
+    /// Variables set for the account.
+    pub environment: Vec<(String, String)>,
     pub thread_id: &'a str,
     pub turn_id: &'a str,
     pub cwd: Option<&'a str>,
@@ -897,13 +897,7 @@ pub(crate) async fn run_turn(
     cancel: &mut oneshot::Receiver<()>,
     out: Output<'_>,
 ) -> Outcome {
-    let configured = turn.config["environment"].as_object();
-    let env = Env(configured
-        .into_iter()
-        .flatten()
-        .filter_map(|(key, value)| Some((key.clone(), value.as_str()?.to_string())))
-        .filter(|(_, value)| !value.is_empty())
-        .collect());
+    let env = Env(turn.environment.clone());
     let print_mode = env
         .first(&["SAINT_ANTIGRAVITY_TRANSPORT"])
         .is_some_and(|transport| transport.eq_ignore_ascii_case("print"));

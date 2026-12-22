@@ -1424,7 +1424,7 @@ pub fn default_providers_settings_json() -> Value {
         "codex": { "enabled": true, "binaryPath": "codex", "homePath": "", "customModels": [], "accounts": [], "selectedAccountId": "default" },
         "claudeAgent": { "enabled": true, "binaryPath": "claude", "homePath": "", "launchArgs": "", "enableArtifacts": false, "confirmColdCacheResume": false, "customModels": [] },
         "antigravity": { "enabled": true, "binaryPath": "agy", "customModels": [] },
-        "opencode": { "enabled": true, "binaryPath": "opencode", "serverUrl": "", "serverPasswordConfigured": false, "experimentalWebSockets": false, "customModels": [] }
+        "opencode": { "enabled": true, "binaryPath": "opencode", "serverUrl": "", "serverPasswordConfigured": false, "selfHostedUrl": "", "selfHostedApiKeyConfigured": false, "experimentalWebSockets": false, "customModels": [] }
     })
 }
 

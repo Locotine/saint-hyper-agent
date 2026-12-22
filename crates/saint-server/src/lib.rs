@@ -56,6 +56,7 @@ pub mod ws_proxy;
 
 pub(crate) mod managed_worktrees;
 pub(crate) mod profile_stats;
+pub(crate) mod self_hosted_models;
 pub(crate) mod thread_lifecycle;
 mod thread_git_metadata;
 pub(crate) mod thread_purge;

@@ -43,6 +43,8 @@ describe("createProviderInstallResetPatch", () => {
         "codexHomePath",
         "openCodeBinaryPath",
         "openCodeExperimentalWebSockets",
+        "openCodeSelfHostedApiKey",
+        "openCodeSelfHostedUrl",
         "openCodeServerPassword",
         "openCodeServerUrl",
         "providerInstances",

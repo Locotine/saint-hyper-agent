@@ -20,7 +20,8 @@ enum Backend<'a> {
     Claude {
         field: &'a str,
         effort: Option<&'a str>,
-        config: &'a Value,
+        /// Variables set for the account.
+        environment: Vec<(String, String)>,
     },
 }
 
@@ -119,7 +120,7 @@ async fn run(
         Backend::Claude {
             field,
             effort,
-            config,
+            ref environment,
         } => {
             // Only forward authentication from the selected server-side profile.
             for key in [
@@ -128,7 +129,7 @@ async fn run(
                 "ANTHROPIC_BASE_URL",
                 "CLAUDE_CODE_OAUTH_TOKEN",
             ] {
-                if let Some(value) = config["environment"][key].as_str() {
+                if let Some((_, value)) = environment.iter().find(|(name, _)| name == key) {
                     cmd.env(key, value);
                 }
             }
@@ -352,7 +353,11 @@ pub(crate) async fn generate(
         let configured = [
             &config["homePath"],
             &config["configDir"],
-            &config["environment"]["CLAUDE_CONFIG_DIR"],
+            &json!(crate::provider_instances::environment_value(
+                &settings,
+                instance,
+                "CLAUDE_CONFIG_DIR"
+            )),
         ]
         .into_iter()
         .filter_map(Value::as_str)
@@ -429,7 +434,7 @@ missingFields array of schedule/taskPrompt/name/mode, needsConfirmation boolean,
         Backend::Claude {
             field,
             effort: selection["options"]["effort"].as_str(),
-            config,
+            environment: crate::provider_instances::environment(&settings, instance),
         }
     } else {
         Backend::Codex
@@ -487,7 +492,7 @@ if "%request%"=="hello" (echo {"structured_output":{"recap":"fixture"}}) else (e
         let claude = || Backend::Claude {
             field: "recap",
             effort: None,
-            config: &Value::Null,
+            environment: Vec::new(),
         };
         assert_eq!(
             run(&bin, &home.0, "fixture", "hello\n", claude())

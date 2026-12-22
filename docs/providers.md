@@ -559,6 +559,25 @@ locations (`~/.opencode/bin`, `~/.bun/bin`, npm/pnpm/yarn global bins, Homebrew,
 Volta, asdf, mise, proto, Deno, nvm/fnm). Set an explicit binary path in
 provider settings only when the install lives somewhere else entirely.
 
+#### Self-hosted models (Qwen 4 and others)
+
+Saint can use a model you serve yourself, as long as the server has an OpenAI-compatible API: vLLM,
+Ollama, llama.cpp or LM Studio, for example. The model runs through OpenCode, so OpenCode must be
+installed.
+
+1. In **Settings → Providers → OpenCode**, set **Self-hosted model server URL**. An address without a
+   path gets `/v1`, so `http://127.0.0.1:8000` and `http://127.0.0.1:8000/v1` are the same.
+2. Set **Self-hosted model server API key** if the server needs one.
+3. Pick the model in the OpenCode model list, where it is named as the server names it.
+
+Saint lists the models from `GET /models`. For a model the server does not list, add a custom OpenCode
+model `self-hosted/<model id>`. When the server does not answer, OpenCode shows a warning with the reason.
+
+Each OpenCode account can have its own server; the default account's server is used when an account
+sets none, always together with the key of the same account. Saint hands the server and key to
+OpenCode through environment variables for that turn only and does not change your OpenCode config.
+The key is stored in Saint's settings file on the server and is never sent back to the web app.
+
 ### Antigravity
 
 Saint runs Antigravity over `agy acp` by default (with `SAINT_ANTIGRAVITY_TRANSPORT=print`

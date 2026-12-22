@@ -1335,6 +1335,41 @@ describe("provider instance configuration", () => {
     ).toBe("");
   });
 
+  it("sends the self-hosted model server and never keeps its key", () => {
+    const patch = {
+      openCodeSelfHostedUrl: "http://10.0.0.5:8000",
+      openCodeSelfHostedApiKey: "test-only",
+    };
+    expect(
+      appSettingsPatchToServerSettingsPatch(patch, DEFAULT_SERVER_SETTINGS_VIEW).providers,
+    ).toEqual({
+      opencode: { selfHostedUrl: "http://10.0.0.5:8000", selfHostedApiKey: "test-only" },
+    });
+    // Clearing a key that was never set changes nothing.
+    expect(
+      appSettingsPatchToServerSettingsPatch(
+        { openCodeSelfHostedApiKey: "" },
+        DEFAULT_SERVER_SETTINGS_VIEW,
+      ).providers,
+    ).toBeUndefined();
+
+    const local = applyLocalAppSettingsPatch(
+      normalizeStoredAppSettings(AppSettingsSchema.makeUnsafe({})),
+      {
+        ...patch,
+        providerInstances: {
+          opencode_work: { driver: "opencode", config: { selfHostedApiKey: "test-only" } },
+        } as never,
+      },
+    );
+    expect(local.openCodeSelfHostedApiKeyConfigured).toBe(true);
+    expect(local.providerInstances.opencode_work?.config).toEqual({
+      selfHostedApiKey: "",
+      selfHostedApiKeyRedacted: true,
+    });
+    expect(JSON.stringify(local)).not.toContain("test-only");
+  });
+
   it("drops a stale redaction marker when replacing a secret", () => {
     expect(
       mergeProviderInstanceConfigPatch(

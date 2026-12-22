@@ -1776,13 +1776,11 @@ fn resolve_import_sources(
                 (!is_default).then(|| instance_display_name(&instance.id, &instance.raw));
             let (home, codex_home_env, codex_sqlite_home) = if *provider == CODEX {
                 let (home, env) = codex_import_home(settings, &instance.id, home_dir);
-                let sqlite = settings
-                    .pointer(&format!(
-                        "/providerInstances/{}/config/environment/CODEX_SQLITE_HOME",
-                        instance.id
-                    ))
-                    .and_then(Value::as_str)
-                    .map(ToString::to_string)
+                let sqlite = crate::provider_instances::environment_value(
+                    settings,
+                    &instance.id,
+                    "CODEX_SQLITE_HOME",
+                )
                     .or_else(|| std::env::var("CODEX_SQLITE_HOME").ok())
                     .filter(|s| !s.trim().is_empty());
                 (home, env, sqlite)

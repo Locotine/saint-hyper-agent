@@ -142,9 +142,12 @@ type ProviderInstallTextKey =
   | "codexHomePath"
   | "antigravityBinaryPath"
   | "openCodeBinaryPath"
-  | "openCodeServerUrl";
-type ProviderInstallPasswordKey = "openCodeServerPassword";
-type ProviderInstallPasswordConfiguredKey = "openCodeServerPasswordConfigured";
+  | "openCodeServerUrl"
+  | "openCodeSelfHostedUrl";
+type ProviderInstallPasswordKey = "openCodeServerPassword" | "openCodeSelfHostedApiKey";
+type ProviderInstallPasswordConfiguredKey =
+  | "openCodeServerPasswordConfigured"
+  | "openCodeSelfHostedApiKeyConfigured";
 type ProviderInstallBooleanKey =
   | "claudeEnableArtifacts"
   | "claudeConfirmColdCacheResume"
@@ -316,6 +319,22 @@ const PROVIDER_INSTALL_SETTINGS: readonly ProviderInstallSettings[] = [
         label: "OpenCode server password",
         placeholder: "OpenCode server password",
         description: "Optional password for an externally managed OpenCode server.",
+      },
+      {
+        kind: "text",
+        settingsKey: "openCodeSelfHostedUrl",
+        label: "Self-hosted model server URL",
+        placeholder: "http://127.0.0.1:8000/v1",
+        description:
+          "Optional server with an OpenAI-compatible API, such as vLLM or Ollama serving Qwen. Its models join the OpenCode model list.",
+      },
+      {
+        kind: "password",
+        settingsKey: "openCodeSelfHostedApiKey",
+        configuredKey: "openCodeSelfHostedApiKeyConfigured",
+        label: "Self-hosted model server API key",
+        placeholder: "Self-hosted model server API key",
+        description: "Optional key for the self-hosted model server.",
       },
       {
         kind: "boolean",
@@ -715,6 +734,10 @@ function providerInstanceConfigKey(field: ProviderInstallField): string | null {
       return "serverUrl";
     case "openCodeServerPassword":
       return "serverPassword";
+    case "openCodeSelfHostedUrl":
+      return "selfHostedUrl";
+    case "openCodeSelfHostedApiKey":
+      return "selfHostedApiKey";
     case "openCodeExperimentalWebSockets":
       return "experimentalWebSockets";
     // Every Claude account's sessions read Artifacts from the Claude provider setting,

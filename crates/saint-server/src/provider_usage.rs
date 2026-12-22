@@ -267,29 +267,15 @@ fn extract_instance_home_path(val: Option<&Value>) -> Option<String> {
     None
 }
 
-fn extract_instance_env(val: Option<&Value>) -> HashMap<String, String> {
-    let mut out = HashMap::new();
-    let Some(map) = val
-        .and_then(|v| {
-            v.pointer("/config/environment")
-                .or_else(|| v.get("environment"))
-        })
-        .and_then(Value::as_object)
-    else {
-        return out;
-    };
-    for (k, v) in map {
-        if let Some(s) = v.as_str().filter(|s| !s.is_empty()) {
-            out.insert(k.clone(), s.to_string());
-        }
-    }
-    out
-}
-
 const CLAUDE_USAGE_NEEDS_AUTH_DETAIL: &str = "No Claude usage credentials were found. A token supplied by a wrapper may support chats without access to usage. Sign in with `claude auth login` for this account to enable usage.";
 
 fn resolve_usage_targets(state: &AppState, filter_provider: Option<&str>) -> Vec<UsageTarget> {
     let settings = load_settings(state);
+    let account_env = |id: &str| -> HashMap<String, String> {
+        crate::provider_instances::environment(&settings, id)
+            .into_iter()
+            .collect()
+    };
     let providers_obj = settings.get("providers").and_then(Value::as_object);
     let instances_obj = settings.get("providerInstances").and_then(Value::as_object);
     let env_allow = std::env::var("SAINT_PROVIDERS")
@@ -334,7 +320,7 @@ fn resolve_usage_targets(state: &AppState, filter_provider: Option<&str>) -> Vec
         }
         let home_path =
             extract_instance_home_path(inst_override).or_else(|| extract_instance_home_path(cfg));
-        let env_overrides = extract_instance_env(inst_override);
+        let env_overrides = account_env(key);
         // Every enabled provider with a usage fetcher gets a row, as in TS: fetchers report
         // `needs-auth` when credentials are missing, whether or not the CLI is on PATH.
         targets.push(UsageTarget {
@@ -371,7 +357,7 @@ fn resolve_usage_targets(state: &AppState, filter_provider: Option<&str>) -> Vec
                     provider: "codex".to_string(),
                     instance_id: acc_id.to_string(),
                     home_path: extract_instance_home_path(Some(acc)),
-                    env_overrides: extract_instance_env(Some(acc)),
+                    env_overrides: HashMap::new(),
                 });
             }
         }
@@ -407,7 +393,7 @@ fn resolve_usage_targets(state: &AppState, filter_provider: Option<&str>) -> Vec
                 provider: driver.to_string(),
                 instance_id: inst_id.clone(),
                 home_path: extract_instance_home_path(Some(inst)),
-                env_overrides: extract_instance_env(Some(inst)),
+                env_overrides: account_env(inst_id),
             });
         }
     }

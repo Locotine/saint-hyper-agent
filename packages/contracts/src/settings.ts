@@ -81,6 +81,9 @@ export const OpenCodeServerProviderSettings = Schema.Struct({
   binaryPath: StringSetting.pipe(Schema.withDecodingDefault(() => "opencode")),
   serverUrl: StringSetting.pipe(Schema.withDecodingDefault(() => "")),
   serverPasswordConfigured: Schema.Boolean.pipe(Schema.withDecodingDefault(() => false)),
+  // A model server the user runs, with an OpenAI-compatible API (vLLM, Ollama, ...).
+  selfHostedUrl: StringSetting.pipe(Schema.withDecodingDefault(() => "")),
+  selfHostedApiKeyConfigured: Schema.Boolean.pipe(Schema.withDecodingDefault(() => false)),
   experimentalWebSockets: Schema.Boolean.pipe(Schema.withDecodingDefault(() => false)),
 });
 export type OpenCodeServerProviderSettings = typeof OpenCodeServerProviderSettings.Type;
@@ -202,6 +205,8 @@ export const ServerSettingsPatch = Schema.Struct({
           ...ProviderSettingsBasePatch,
           serverUrl: Schema.optionalKey(StringSetting),
           serverPassword: Schema.optionalKey(StringSetting),
+          selfHostedUrl: Schema.optionalKey(StringSetting),
+          selfHostedApiKey: Schema.optionalKey(StringSetting),
           experimentalWebSockets: Schema.optionalKey(Schema.Boolean),
         }),
       ),

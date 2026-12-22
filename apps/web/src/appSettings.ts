@@ -468,6 +468,11 @@ export const AppSettingsSchema = Schema.Struct({
     withDefaults(() => ""),
   ),
   openCodeServerPasswordConfigured: Schema.Boolean.pipe(withDefaults(() => false)),
+  openCodeSelfHostedUrl: Schema.String.check(Schema.isMaxLength(4096)).pipe(withDefaults(() => "")),
+  openCodeSelfHostedApiKey: Schema.String.check(Schema.isMaxLength(4096)).pipe(
+    withDefaults(() => ""),
+  ),
+  openCodeSelfHostedApiKeyConfigured: Schema.Boolean.pipe(withDefaults(() => false)),
   openCodeExperimentalWebSockets: Schema.Boolean.pipe(withDefaults(() => false)),
   defaultThreadEnvMode: EnvMode.pipe(withDefaults(() => "local" as const satisfies EnvMode)),
   anchorSentMessagesToTop: Schema.Boolean.pipe(withDefaults(() => true)),
@@ -1470,6 +1475,7 @@ function normalizeAppSettings(settings: AppSettings): AppSettings {
     // Password fields are accepted only as write-only update patches. Never retain
     // reusable provider credentials in browser state or localStorage.
     openCodeServerPassword: "",
+    openCodeSelfHostedApiKey: "",
     claudeBinaryPath: normalizeProviderBinaryPathOverride("claudeAgent", settings.claudeBinaryPath),
     claudeHomePath: settings.claudeHomePath.trim(),
     codexBinaryPath: normalizeProviderBinaryPathOverride("codex", settings.codexBinaryPath),
@@ -1558,6 +1564,8 @@ export function serverSettingsToAppSettings(settings: ServerSettingsView): Parti
     openCodeExperimentalWebSockets: settings.providers.opencode.experimentalWebSockets,
     openCodeServerPasswordConfigured: settings.providers.opencode.serverPasswordConfigured,
     openCodeServerUrl: settings.providers.opencode.serverUrl,
+    openCodeSelfHostedApiKeyConfigured: settings.providers.opencode.selfHostedApiKeyConfigured,
+    openCodeSelfHostedUrl: settings.providers.opencode.selfHostedUrl,
     customCodexModels: settings.providers.codex.customModels,
     customClaudeModels: settings.providers.claudeAgent.customModels,
     customAntigravityModels: settings.providers.antigravity.customModels,
@@ -1600,6 +1608,8 @@ function touchesProviderDiscoverySettings(patch: Partial<AppSettings>): boolean 
     hasOwn(patch, "openCodeBinaryPath") ||
     hasOwn(patch, "openCodeExperimentalWebSockets") ||
     hasOwn(patch, "openCodeServerPassword") ||
+    hasOwn(patch, "openCodeSelfHostedUrl") ||
+    hasOwn(patch, "openCodeSelfHostedApiKey") ||
     hasOwn(patch, "openCodeServerUrl") ||
     hasOwn(patch, "disabledProviders")
   );
@@ -1634,6 +1644,20 @@ function serverSettingValuesEqual(left: unknown, right: unknown): boolean {
   return Object.is(left, right);
 }
 
+// Secrets of an OpenCode account: write-only here, shown by the server as a flag.
+const OPENCODE_SECRETS = [
+  {
+    key: "serverPassword",
+    configuredKey: "serverPasswordConfigured",
+    redactedKey: "serverPasswordRedacted",
+  },
+  {
+    key: "selfHostedApiKey",
+    configuredKey: "selfHostedApiKeyConfigured",
+    redactedKey: "selfHostedApiKeyRedacted",
+  },
+] as const;
+
 function pruneProviderPatchAgainstCurrentSettings(
   providers: MutableServerSettingsProvidersPatch,
   currentSettings: Pick<ServerSettingsView, "providers">,
@@ -1645,9 +1669,10 @@ function pruneProviderPatchAgainstCurrentSettings(
     const patchRecord = providerPatch as Record<string, unknown>;
     const currentRecord = currentSettings.providers[provider] as unknown as Record<string, unknown>;
     for (const [key, value] of Object.entries(patchRecord)) {
+      const secret = OPENCODE_SECRETS.find((entry) => entry.key === key);
       const matchesCurrent =
-        key === "serverPassword"
-          ? value === "" && currentRecord.serverPasswordConfigured === false
+        secret !== undefined
+          ? value === "" && currentRecord[secret.configuredKey] === false
           : serverSettingValuesEqual(value, currentRecord[key]);
       if (matchesCurrent) {
         delete patchRecord[key];
@@ -1785,6 +1810,8 @@ export function appSettingsPatchToServerSettingsPatch(
     hasOwn(patch, "openCodeExperimentalWebSockets") ||
     hasOwn(patch, "openCodeServerUrl") ||
     hasOwn(patch, "openCodeServerPassword") ||
+    hasOwn(patch, "openCodeSelfHostedUrl") ||
+    hasOwn(patch, "openCodeSelfHostedApiKey") ||
     hasOwn(patch, "customOpenCodeModels")
   ) {
     providers.opencode = {
@@ -1799,6 +1826,12 @@ export function appSettingsPatchToServerSettingsPatch(
       ...(hasOwn(patch, "openCodeServerUrl") ? { serverUrl: patch.openCodeServerUrl ?? "" } : {}),
       ...(hasOwn(patch, "openCodeServerPassword")
         ? { serverPassword: patch.openCodeServerPassword ?? "" }
+        : {}),
+      ...(hasOwn(patch, "openCodeSelfHostedUrl")
+        ? { selfHostedUrl: patch.openCodeSelfHostedUrl ?? "" }
+        : {}),
+      ...(hasOwn(patch, "openCodeSelfHostedApiKey")
+        ? { selfHostedApiKey: patch.openCodeSelfHostedApiKey ?? "" }
         : {}),
       ...(hasOwn(patch, "customOpenCodeModels")
         ? { customModels: patch.customOpenCodeModels ?? [] }
@@ -1860,6 +1893,7 @@ export function buildInitialServerSettingsMigrationPatch(
     "openCodeExperimentalWebSockets",
     "openCodeServerPassword",
     "openCodeServerUrl",
+    "openCodeSelfHostedUrl",
     "textGenerationModel",
     "textGenerationProvider",
     "textGenerationProviderInstanceId",
@@ -1916,12 +1950,14 @@ export function redactProviderInstanceSecretsForClient(
         ),
       };
     }
-    const config = isRecord(nextInstance.config) ? nextInstance.config : undefined;
-    if (config && typeof config.serverPassword === "string" && config.serverPassword) {
-      nextInstance = {
-        ...nextInstance,
-        config: { ...config, serverPassword: "", serverPasswordRedacted: true },
-      };
+    for (const { key, redactedKey } of OPENCODE_SECRETS) {
+      const config = isRecord(nextInstance.config) ? nextInstance.config : undefined;
+      if (config && typeof config[key] === "string" && config[key]) {
+        nextInstance = {
+          ...nextInstance,
+          config: { ...config, [key]: "", [redactedKey]: true },
+        };
+      }
     }
     if (nextInstance !== instance) {
       didChange = true;
@@ -1958,6 +1994,11 @@ export function applyLocalAppSettingsPatch(
     ...(hasOwn(patch, "openCodeServerPassword")
       ? {
           openCodeServerPasswordConfigured: Boolean(patch.openCodeServerPassword?.trim()),
+        }
+      : {}),
+    ...(hasOwn(patch, "openCodeSelfHostedApiKey")
+      ? {
+          openCodeSelfHostedApiKeyConfigured: Boolean(patch.openCodeSelfHostedApiKey?.trim()),
         }
       : {}),
   });

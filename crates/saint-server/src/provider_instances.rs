@@ -22,6 +22,48 @@ pub(crate) struct ProviderInstance {
     pub is_default: bool,
 }
 
+/// The variables set for an account, as TypeScript `materializeProviderInstanceEnvironment`.
+/// Older settings keep them as an object inside the account's config.
+pub(crate) fn environment(settings: &Value, instance_id: &str) -> Vec<(String, String)> {
+    let instance = &settings["providerInstances"][instance_id];
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut set = |name: &str, value: &Value| {
+        let name = name.trim();
+        let Some(value) = value.as_str() else {
+            return;
+        };
+        if name.is_empty() || name.contains(['=', '\0']) || value.contains('\0') {
+            return;
+        }
+        out.retain(|(key, _)| key != name);
+        out.push((name.to_string(), value.to_string()));
+    };
+    for (name, value) in instance["config"]["environment"]
+        .as_object()
+        .into_iter()
+        .flatten()
+    {
+        set(name, value);
+    }
+    for entry in instance["environment"].as_array().into_iter().flatten() {
+        if entry["valueRedacted"] == true {
+            continue;
+        }
+        set(entry["name"].as_str().unwrap_or_default(), &entry["value"]);
+    }
+    out
+}
+
+/// One variable of [`environment`].
+pub(crate) fn environment_value(settings: &Value, instance_id: &str, name: &str) -> Option<String> {
+    let found = environment(settings, instance_id)
+        .into_iter()
+        .find(|(key, _)| key == name);
+    found
+        .map(|(_, value)| value)
+        .filter(|v| !v.trim().is_empty())
+}
+
 /// TypeScript `stableSlugHash`: FNV-1a over UTF-16 code units, in base 36, padded to 7.
 fn stable_slug_hash(value: &str) -> String {
     let mut hash: u32 = 0x811c_9dc5;
@@ -279,6 +321,28 @@ pub(crate) fn derive_provider_instances(settings: &Value) -> Vec<ProviderInstanc
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_accounts_environment_wins_over_its_older_form() {
+        let settings = json!({ "providerInstances": { "work": {
+            "config": { "environment": { "OLD": "1", "BOTH": "old" } },
+            "environment": [
+                { "name": " BOTH ", "value": "new", "sensitive": true },
+                { "name": "EMPTY", "value": "" },
+                { "name": "LOST", "value": "", "valueRedacted": true },
+                { "name": "NOT=VALID", "value": "x" },
+            ],
+        } } });
+        let pairs = [("OLD", "1"), ("BOTH", "new"), ("EMPTY", "")];
+        let expected: Vec<_> = pairs.map(|(k, v)| (k.to_string(), v.to_string())).into();
+        assert_eq!(environment(&settings, "work"), expected);
+        assert_eq!(
+            environment_value(&settings, "work", "BOTH").as_deref(),
+            Some("new")
+        );
+        assert_eq!(environment_value(&settings, "work", "EMPTY"), None);
+        assert!(environment(&settings, "other").is_empty());
+    }
 
     #[test]
     fn codex_account_ids_match_typescript() {

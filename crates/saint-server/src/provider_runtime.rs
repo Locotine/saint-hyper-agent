@@ -605,24 +605,21 @@ pub fn apply_claude_process_env(
     cmd: &mut Command,
     home_dir: &Path,
     config_dir_override: Option<&Path>,
-    instance_env: Option<&serde_json::Map<String, Value>>,
+    instance_env: &[(String, String)],
     enable_artifacts: bool,
 ) {
+    let account_sets = |key: &str| {
+        instance_env
+            .iter()
+            .any(|(name, value)| name == key && !value.trim().is_empty())
+    };
     let external_auth = CLAUDE_EXTERNAL_AUTH_ENV_KEYS.iter().any(|k| {
-        std::env::var(k).ok().is_some_and(|v| !v.trim().is_empty())
-            || instance_env
-                .and_then(|m| m.get(*k))
-                .and_then(Value::as_str)
-                .is_some_and(|v| !v.trim().is_empty())
+        std::env::var(k).ok().is_some_and(|v| !v.trim().is_empty()) || account_sets(k)
     });
 
     if !external_auth && has_usable_claude_cli_credentials(home_dir, config_dir_override) {
         for key in CLAUDE_DIRECT_CREDENTIAL_ENV_KEYS {
-            let preserved = instance_env
-                .and_then(|m| m.get(*key))
-                .and_then(Value::as_str)
-                .is_some_and(|v| !v.trim().is_empty());
-            if !preserved {
+            if !account_sets(key) {
                 cmd.env_remove(key);
             }
         }

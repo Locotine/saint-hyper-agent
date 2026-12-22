@@ -33,6 +33,8 @@ pub(crate) mod claude_live;
 mod claude_requests;
 #[cfg(all(test, unix))]
 mod codex_requests_tests;
+#[cfg(all(test, unix))]
+mod opencode_tests;
 pub(crate) mod client_thread_commands;
 pub(crate) mod native_subagents;
 pub mod sidechat;
@@ -5401,19 +5403,9 @@ fn build_provider_command(
         .kill_on_drop(true);
 
     // Apply per-instance environment overrides from settings (excluding redacted placeholders).
-    let instance_env_map = settings
-        .pointer(&format!(
-            "/providerInstances/{instance_id}/config/environment"
-        ))
-        .and_then(Value::as_object);
-    if let Some(env_map) = instance_env_map {
-        for (k, v) in env_map {
-            if let Some(val_str) = v.as_str() {
-                if !val_str.is_empty() {
-                    cmd.env(k, val_str);
-                }
-            }
-        }
+    let instance_env = crate::provider_instances::environment(settings, instance_id);
+    for (name, value) in &instance_env {
+        cmd.env(name, value);
     }
 
     // Native slash commands must start the payload; anything else gets its inline
@@ -5470,7 +5462,7 @@ fn build_provider_command(
                 &mut cmd,
                 home_dir,
                 config_dir_override.as_deref(),
-                instance_env_map,
+                &instance_env,
                 enable_artifacts,
             );
             cmd.stdin(Stdio::piped());
@@ -5895,12 +5887,10 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
         // 1. Antigravity speaks ACP. A CLI that does not runs once in print mode, where nothing
         //    can be asked.
         if provider == "antigravity" {
-            let config = settings.pointer(&format!("/providerInstances/{instance_id}/config"));
-            let config = config.or_else(|| settings.pointer(&format!("/providers/{provider}")));
             let turn = acp::AcpTurn {
                 state: &req.state,
                 binary: &bin_path,
-                config: config.unwrap_or(&Value::Null),
+                environment: crate::provider_instances::environment(&settings, &instance_id),
                 thread_id: &req.thread_id,
                 turn_id: &req.turn_id,
                 cwd: req.cwd.as_deref(),
@@ -6085,6 +6075,18 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
         // Inject active GitLab auth & loopback shim env so provider tool calls can authenticate seamlessly.
         for (k, v) in req.state.gitlab_auth.child_env_for_scope(None).await {
             cmd.env(k, v);
+        }
+
+        if provider == "opencode" {
+            match crate::self_hosted_models::turn_env(&settings, &instance_id, model.as_deref()) {
+                Ok(env) => {
+                    cmd.envs(env);
+                }
+                Err(message) => {
+                    stream_error = Some(message);
+                    break;
+                }
+            }
         }
 
         // Everything a Claude process is given for good, to tell whether a live one still fits.
