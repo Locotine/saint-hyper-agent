@@ -511,7 +511,8 @@ Rà mã so với TypeScript ngày 23/12/2026, đã sửa và có test:
 - **Ảnh ngoài dự án.** Ảnh ở thư mục tạm, `generated_images` của Codex và brain của Antigravity hiện được trong chat; đã thử thư mục tạm với Codex thật.
 - **Tải xuống và xuất chat.** Đọc thẳng từ đĩa, bỏ `.git` và `node_modules`; gói `/export` chỉ có cuộc trò chuyện, không còn dữ liệu nội bộ.
 - **Biểu tượng.** Đọc biểu tượng khai trong trang của dự án; biểu tượng trang web chỉ nhận ảnh từ địa chỉ công khai, hỏi thẳng trang đó và không gửi tên miền cho Google hay DuckDuckGo như bản cũ.
-- **Đã thử qua giao diện web.** Nút micro, thêm tệp vào thư viện hub, `/export`.
+- **Đã thử qua giao diện web.** Nút micro, thêm tệp vào thư viện hub, `/export`, tải thư mục từ bảng Files, biểu tượng dự án.
+- **Đã thử trong cửa sổ app desktop trên X11 ảo.** Gõ `/computer-use`, thẻ xem trước mở rồi đóng theo lượt; biểu tượng dự án và biểu tượng trang web cạnh liên kết hiện đúng.
 
 Chưa chạy thật: đăng nhập một connector (cần tài khoản và chấp nhận điều khoản của dịch vụ; vòng OAuth có test), OpenCode 2, Windows, macOS.
 
