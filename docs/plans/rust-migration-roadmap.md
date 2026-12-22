@@ -224,7 +224,8 @@ Cập nhật ngày 22/12/2026. Mục tiêu là Rust hỗ trợ toàn bộ hành 
   - [x] Claude: workflow (`claude_workflows.rs`: tên, các pha, kế hoạch tác tử, `runId`, tiến độ tác tử đọc từ transcript mỗi 2 giây, kết quả cuối) và sự kiện Monitor (`claude_monitor.rs`).
   - [x] Claude: tác tử con được gọi lại qua `SendMessage` tiếp tục trong đúng luồng con cũ (`ClaudeAgentIds`).
   - [x] Cập nhật nhánh, worktree và PR của thread sau mỗi turn và khi có `vcs_state_changed` (`thread_git_metadata.rs`). PR được hỏi bằng `gh pr view` trên nhánh đang mở, thay cho `gh pr list` theo từng head của TypeScript.
-  - [ ] Claude: quan sát bộ nhớ đệm (`claudeCache`).
+  - [x] Claude: quan sát bộ nhớ đệm (`claude_cache.rs`, trường `claudeCache` trong mức dùng ngữ cảnh và trong cursor), và hỏi trước khi gửi vào hội thoại lớn đã nghỉ trên 70 phút (`cache_review.rs`, chỉ khi bật `confirmColdCacheResume`).
+    - Khác TypeScript: không đăng ký hook `SessionStart`, nên trạng thái chỉ dựa vào lần gọi cuối Saint thấy. Tin đang chờ nằm trong bộ nhớ: sau khi khởi động lại server chỉ còn huỷ được, tin vẫn nằm trong hội thoại để gửi lại. Khi đang chờ trả lời, lệnh gửi khác nhận lỗi thay vì bị bỏ qua.
   - [ ] ACP: chế độ kế hoạch (`session/set_mode`), kế hoạch đề xuất của Droid, Grok, Cursor, Antigravity.
   - [ ] OpenCode và Pi: hiện chạy CLI một lần mỗi lượt, không nối tiếp phiên, không có gateway.
   - Xong khi: mỗi provider có bảng so sánh model, effort, approval, steer, hủy, resume và usage; khác biệt nào giữ lại thì ghi lý do.

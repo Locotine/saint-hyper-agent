@@ -27,6 +27,7 @@ use crate::{
     AppState,
 };
 
+pub(crate) mod cache_review;
 pub(crate) mod claude_live;
 mod claude_requests;
 #[cfg(all(test, unix))]
@@ -1170,6 +1171,7 @@ pub(crate) async fn dispatch_command_scoped(
                 .and_then(Value::as_str)
                 .ok_or_else(|| RpcError::new("Missing threadId."))?;
             state.turn_runtime.clear_queued_turns(thread_id).await;
+            cache_review::drop_held(&state, thread_id);
             // First, so the cancelled turn stops its Claude process instead of keeping it.
             forget_claude_session(&state, thread_id);
             let had_active = cancel_active_turn(&state, thread_id).await;
@@ -1323,6 +1325,12 @@ pub(crate) async fn dispatch_command_scoped(
                 .and_then(Value::as_str)
                 .ok_or_else(|| RpcError::new("Missing threadId."))?;
             sidechat::ensure_sidechat_executable(&state, cmd_type, thread_id)?;
+            if cache_review::is_open(&state, thread_id) {
+                return Err(RpcError::with_code(
+                    format!("Orchestration command invariant failed ({cmd_type}): Answer the Claude cache review of the message that is waiting first."),
+                    "ORCHESTRATION_COMMAND_REJECTED",
+                ));
+            }
 
             if super::project_import::is_import_pending(&state, thread_id)? {
                 return Err(RpcError::with_code(
@@ -1875,6 +1883,15 @@ pub(crate) async fn dispatch_command_scoped(
                 return Ok(json!({ "sequence": seq }));
             }
 
+            // A message the user has to review first is saved, but no turn starts.
+            let review = cache_review::needed(
+                &state,
+                thread_id,
+                &effective_model_selection,
+                message_text,
+                dispatch_origin,
+            );
+
             // 1. Persist user message, running turn, and its session in SQLite.
             let (mut session_status, mut session_turn_id) =
                 turn_start_session(None, thread_id, &provider, &provider_instance_id, &turn_id);
@@ -1907,29 +1924,33 @@ pub(crate) async fn dispatch_command_scoped(
                     &now,
                     dispatch_origin.is_none() || dispatch_origin == Some("user"),
                 );
-                let _ = db.upsert_projection_turn(
-                    thread_id,
-                    &turn_id,
-                    Some(&message_id),
-                    None,
-                    "running",
-                    &now,
-                    Some(&now),
-                    None,
-                    None,
-                    None,
-                    None,
-                    "[]",
-                );
-                save_source_plan(&db, thread_id, &turn_id, source_proposed_plan.as_ref());
-                let _ = db.update_thread_latest_turn(thread_id, Some(&turn_id), &now);
-                (session_status, session_turn_id) = turn_start_session(
-                    Some(&db),
-                    thread_id,
-                    &provider,
-                    &provider_instance_id,
-                    &turn_id,
-                );
+                if review.is_none() {
+                    let _ = db.upsert_projection_turn(
+                        thread_id,
+                        &turn_id,
+                        Some(&message_id),
+                        None,
+                        "running",
+                        &now,
+                        Some(&now),
+                        None,
+                        None,
+                        None,
+                        None,
+                        "[]",
+                    );
+                    save_source_plan(&db, thread_id, &turn_id, source_proposed_plan.as_ref());
+                    let _ = db.update_thread_latest_turn(thread_id, Some(&turn_id), &now);
+                    (session_status, session_turn_id) = turn_start_session(
+                        Some(&db),
+                        thread_id,
+                        &provider,
+                        &provider_instance_id,
+                        &turn_id,
+                    );
+                } else {
+                    (session_status, session_turn_id) = ("ready", None);
+                }
                 let _ = db.upsert_thread_session(
                     thread_id,
                     session_status,
@@ -1986,10 +2007,11 @@ pub(crate) async fn dispatch_command_scoped(
                 "interactionMode": effective_interaction_mode,
                 "createdAt": now,
             });
+            let held_plan = source_proposed_plan.clone();
             if let Some(source) = source_proposed_plan {
                 requested["sourceProposedPlan"] = source;
             }
-            let _ = emit_caused_domain_event(
+            let (requested_seq, _) = emit_caused_domain_event(
                 &state,
                 "thread",
                 thread_id,
@@ -2060,7 +2082,25 @@ pub(crate) async fn dispatch_command_scoped(
                 dispatch_mode,
             );
             let full_prompt = full_prompt + &delegated;
-            if !full_prompt.trim().is_empty() || !image_attachments.is_empty() {
+            if let Some(assessment) = review {
+                let turn = crate::provider_runtime::QueuedTurnItem {
+                    command_id: command_id.map(ToString::to_string),
+                    message_id,
+                    turn_id,
+                    model_selection: effective_model_selection,
+                    runtime_mode: effective_runtime_mode,
+                    interaction_mode: effective_interaction_mode,
+                    prompt: full_prompt,
+                    image_attachments,
+                    all_attachment_paths,
+                    cwd: effective_cwd,
+                    additional_directories,
+                    dispatch_origin: dispatch_origin.map(ToString::to_string),
+                    source_proposed_plan: held_plan,
+                };
+                let held = cache_review::hold(&state, thread_id, turn, requested_seq, &assessment)?;
+                emit_shell_thread_upserted(&state, thread_id, held);
+            } else if !full_prompt.trim().is_empty() || !image_attachments.is_empty() {
                 let req = LiveTurnRequest {
                     state: state.clone(),
                     thread_id: thread_id.to_string(),
@@ -3261,7 +3301,7 @@ fn start_queued_turn_execution(
             let _ = db.upsert_projection_turn(
                 thread_id,
                 &queued.turn_id,
-                Some(&queued.message_id),
+                Some(queued.message_id.as_str()).filter(|id| !id.is_empty()),
                 None,
                 "running",
                 &now,
@@ -3308,14 +3348,18 @@ fn start_queued_turn_execution(
     if let Some(source) = queued.source_proposed_plan {
         requested["sourceProposedPlan"] = source;
     }
-    let _ = emit_domain_event(
-        &state,
-        "thread",
-        thread_id,
-        "thread.turn-start-requested",
-        queued.command_id.as_deref(),
-        requested,
-    );
+    // A compaction the user chose in a cache review starts without a message.
+    let compaction = queued.message_id.is_empty();
+    if !compaction {
+        let _ = emit_domain_event(
+            &state,
+            "thread",
+            thread_id,
+            "thread.turn-start-requested",
+            queued.command_id.as_deref(),
+            requested,
+        );
+    }
     let session_seq = emit_domain_event(
         &state,
         "thread",
@@ -3356,7 +3400,11 @@ fn start_queued_turn_execution(
         requested_at: now.to_string(),
     };
     tokio::spawn(async move {
+        let (state, thread, turn) = (req.state.clone(), req.thread_id.clone(), req.turn_id.clone());
         run_live_provider_turn(req).await;
+        if compaction {
+            cache_review::after_compaction(&state, &thread, &turn);
+        }
     });
     session_seq
 }
@@ -3560,19 +3608,24 @@ pub(crate) fn forget_claude_session(state: &AppState, thread_id: &str) {
     state.turn_runtime.revoke_session_grant(thread_id);
 }
 
-/// The task list Claude keeps, saved with the conversation it belongs to.
-fn load_claude_tasks(state: &AppState, thread_id: &str) -> crate::task_lists::ClaudeTasks {
+/// The task list Claude keeps and what is known about its prompt cache, both saved with the
+/// conversation they belong to.
+fn load_claude_state(
+    state: &AppState,
+    thread_id: &str,
+) -> (crate::task_lists::ClaudeTasks, Option<Value>) {
     let binding = state
         .db
         .as_ref()
         .and_then(|db| db.lock().ok())
         .and_then(|db| db.get_provider_session_binding(thread_id).ok().flatten())
         .filter(|(provider, _)| provider == "claudeAgent");
-    let mut tasks = binding
-        .map(|(_, cursor)| crate::task_lists::ClaudeTasks::restore(&cursor["trackedTasks"]))
-        .unwrap_or_default();
+    let Some((_, cursor)) = binding else {
+        return Default::default();
+    };
+    let mut tasks = crate::task_lists::ClaudeTasks::restore(&cursor["trackedTasks"]);
     tasks.forget_finished();
-    tasks
+    (tasks, crate::claude_cache::restore(&cursor))
 }
 
 fn settle_thread_session(
@@ -5706,8 +5759,8 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
 
     let settings = load_settings(&req.state);
     let mut current_resume_id = load_persisted_resume_id(&req.state, &req.thread_id, &provider);
-    let mut claude_tasks = if provider == "claudeAgent" {
-        load_claude_tasks(&req.state, &req.thread_id)
+    let (mut claude_tasks, mut claude_cache) = if provider == "claudeAgent" {
+        load_claude_state(&req.state, &req.thread_id)
     } else {
         Default::default()
     };
@@ -6374,6 +6427,18 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
                                                             .unwrap_or_else(|| json!({}));
                                                             payload["tokenAccountingVersion"] = json!(1);
                                                             payload["usage"] = usage.clone();
+                                                            if let Some(id) = inner.and_then(|e| e.pointer("/message/id")).and_then(Value::as_str) {
+                                                                let request = crate::claude_cache::Request {
+                                                                    usage,
+                                                                    message_id: id,
+                                                                    observed_at: &now_iso(),
+                                                                    session_id: observed_resume_id.as_deref(),
+                                                                    model: model.as_deref(),
+                                                                };
+                                                                let seen = crate::claude_cache::after_request(&request, claude_cache.as_ref());
+                                                                payload["claudeCache"] = seen.clone();
+                                                                claude_cache = Some(seen);
+                                                            }
                                                             emit_activity(
                                                                 &req.state, &req.thread_id, &req.turn_id, "info",
                                                                 "context-window.updated", "Claude usage updated",
@@ -6469,10 +6534,23 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
                                                     if let Some(session) = claude_session.as_mut() {
                                                         session.usage.conversation_reset();
                                                     }
+                                                    claude_cache = None;
                                                 }
                                                 "assistant" => {
                                                     if let Some(session) = claude_session.as_mut() {
                                                         session.usage.on_assistant(&val);
+                                                    }
+                                                    // The response is complete here, so its usage is final.
+                                                    let message = &val["message"];
+                                                    if let (Some(id), true) = (message["id"].as_str(), message["usage"]["input_tokens"].is_u64()) {
+                                                        let request = crate::claude_cache::Request {
+                                                            usage: &message["usage"],
+                                                            message_id: id,
+                                                            observed_at: &now_iso(),
+                                                            session_id: observed_resume_id.as_deref(),
+                                                            model: model.as_deref(),
+                                                        };
+                                                        claude_cache = Some(crate::claude_cache::after_request(&request, claude_cache.as_ref()));
                                                     }
                                                     claude_account_error |= val["error"]
                                                         .as_str()
@@ -6648,13 +6726,16 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
                                                             // turn: it carries the window, the auto-compact threshold,
                                                             // and whether Claude compacts by itself.
                                                             if let Some(mut pipe) = claude_live_stdin.take() {
-                                                                if let Some(snapshot) = read_claude_context_usage(
+                                                                if let Some(mut snapshot) = read_claude_context_usage(
                                                                     &mut pipe,
                                                                     lines,
                                                                     CLAUDE_CONTEXT_USAGE_TIMEOUT,
                                                                 )
                                                                 .await
                                                                 {
+                                                                    if let Some(seen) = &claude_cache {
+                                                                        snapshot["claudeCache"] = seen.clone();
+                                                                    }
                                                                     emit_activity(
                                                                         &req.state, &req.thread_id, &req.turn_id, "info",
                                                                         "context-window.updated", "Claude usage updated", snapshot,
@@ -6969,7 +7050,8 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
                 }
             }
             current_resume_id = None;
-            // The tasks belonged to the conversation that is gone.
+            // The tasks and the cache belonged to the conversation that is gone.
+            claude_cache = None;
             if claude_tasks != Default::default() {
                 claude_tasks = Default::default();
                 emit_tasks(&req.state, &req.thread_id, &req.turn_id, claude_tasks.payload());
@@ -7087,6 +7169,8 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
         if let Some(db) = req.state.db.as_ref().and_then(|db| db.lock().ok()) {
             let saved = claude_tasks.saved();
             let _ = db.set_provider_cursor_field(&req.thread_id, "claudeAgent", "trackedTasks", &saved);
+            let saved = json!(claude_cache);
+            let _ = db.set_provider_cursor_field(&req.thread_id, "claudeAgent", "claudeCache", &saved);
         }
     }
 

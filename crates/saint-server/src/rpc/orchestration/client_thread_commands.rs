@@ -4,6 +4,8 @@
 //! (`thread.activity-appended`, `thread.claude-cache-set`) and, for the cache review, the part
 //! of ProviderCommandReactor.ts `processClaudeCacheResponse` that the Rust runtime can honor.
 
+use std::sync::Arc;
+
 use serde_json::{json, Value};
 
 use super::thread_metadata::{invariant_error, require_thread};
@@ -101,7 +103,7 @@ pub(crate) fn apply_thread_activity_append(
     Ok(json!({ "sequence": seq }))
 }
 
-fn set_claude_cache_review(
+pub(super) fn set_claude_cache_review(
     state: &AppState,
     thread_id: &str,
     review: &Value,
@@ -137,13 +139,10 @@ fn set_claude_cache_review(
 /// review. Emits `thread.claude-cache-set` (status `responding`) and
 /// `thread.claude-cache-response-requested`, then settles the response:
 ///
-/// * `cancel` clears the review, as the TypeScript reactor does.
-/// * `continue` / `compact` need the held `thread.turn-start-requested` the TypeScript provider
-///   reactor parked when it raised the review. The Rust runtime never holds a turn for a cache
-///   review, so the saved message cannot be replayed: the review fails with the TypeScript
-///   reactor's own "unavailable" error and nothing is sent.
+/// `cancel` drops the held message, `continue` sends it, `compact` sends it after Claude
+/// compacted the conversation (see [`super::cache_review`]).
 pub(crate) fn apply_claude_cache_respond(
-    state: &AppState,
+    state: &Arc<AppState>,
     payload: &Value,
     command_id: Option<&str>,
     now: &str,
@@ -189,22 +188,17 @@ pub(crate) fn apply_claude_cache_respond(
     );
     record_command_receipt(state, command_id, "thread", thread_id, seq);
 
-    let settled = if decision == "cancel" {
-        Value::Null
-    } else {
-        let unavailable =
-            !thread["archivedAt"].is_null() || super::sidechat::is_expired_sidechat(&thread);
+    let unavailable =
+        !thread["archivedAt"].is_null() || super::sidechat::is_expired_sidechat(&thread);
+    if decision != "cancel" && unavailable {
         let mut failed = review.clone();
         failed["status"] = json!("failed");
-        failed["error"] = json!(if unavailable {
-            "This task is unavailable. The saved message was not sent."
-        } else {
-            "The saved message is unavailable or Claude is busy. Nothing was sent."
-        });
-        failed
-    };
-    let settled_seq = set_claude_cache_review(state, thread_id, &settled, now, None)?;
-    emit_shell_thread_upserted(state, thread_id, settled_seq);
+        failed["error"] = json!("This task is unavailable. The saved message was not sent.");
+        let failed_seq = set_claude_cache_review(state, thread_id, &failed, now, None)?;
+        emit_shell_thread_upserted(state, thread_id, failed_seq);
+    } else {
+        super::cache_review::answer(state, thread_id, review, decision);
+    }
     Ok(json!({ "sequence": seq }))
 }
 

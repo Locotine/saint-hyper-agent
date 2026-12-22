@@ -58,6 +58,10 @@ for line in sys.stdin:
         for value in json.loads(text[text.index("["):]): out(value)
         result()
         continue
+    if text == "/compact":
+        out({"type": "system", "subtype": "compact_boundary"})
+        result()
+        continue
     if "background" in text:
         out({"type": "system", "subtype": "background_tasks_changed", "tasks": [{"task_id": "b1"}]})
     if "login" in text:
@@ -853,4 +857,66 @@ async fn a_resumed_subagent_continues_in_its_own_thread() {
     };
     assert_eq!(messages("ag"), ["Find it", "Look again", "Found"]);
     assert!(messages("sm").is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_to_a_cold_conversation_waits_for_an_answer() {
+    let f = fixture();
+    let settings = json!({ "providers": { "claudeAgent": {
+        "binaryPath": f.cli, "confirmColdCacheResume": true } } });
+    std::fs::write(&f.state.config.settings_path, settings.to_string()).unwrap();
+    let shell = |f: &Fixture| {
+        let db = f.state.db.as_ref().unwrap().lock().unwrap();
+        db.get_thread_shell_json(THREAD).unwrap().unwrap()
+    };
+    let rest = |f: &Fixture| {
+        let db = f.state.db.as_ref().unwrap().lock().unwrap();
+        let (_, cursor) = db.get_provider_session_binding(THREAD).unwrap().unwrap();
+        let mut seen = cursor["claudeCache"].clone();
+        for at in ["observedAt", "lastResponseAt", "cacheReferenceAt"] {
+            seen[at] = json!("2026-01-01T00:00:00.000Z");
+        }
+        seen["contextTokens"] = json!(150_000);
+        db.set_provider_cursor_field(THREAD, "claudeAgent", "claudeCache", &seen)
+            .unwrap();
+    };
+    let answer = |review: Value, decision: &'static str| {
+        let state = f.state.clone();
+        async move {
+            let id = Uuid::new_v4().to_string();
+            let command = json!({ "type": "thread.claude-cache.respond", "commandId": id,
+                "threadId": THREAD, "reviewId": review["reviewId"],
+                "messageId": review["messageId"], "decision": decision, "createdAt": now_iso() });
+            dispatch_command(state, command).await.unwrap();
+        }
+    };
+    f.run("one", json!({})).await;
+    rest(&f);
+    f.send("two", json!({})).await;
+    let review = shell(&f)["claudeCacheReview"].clone();
+    assert_eq!(review["status"], "pending");
+    assert_eq!(review["assessment"]["state"], "unknown");
+    assert_eq!(shell(&f)["session"]["status"], "ready");
+    assert_eq!(f.log("prompt").len(), 1);
+    // Nothing else is sent while the message waits.
+    let other = json!({ "type": "thread.turn.start", "commandId": "c", "threadId": THREAD,
+        "message": { "messageId": "m", "role": "user", "text": "x", "attachments": [] } });
+    assert!(dispatch_command(f.state.clone(), other).await.is_err());
+    answer(review, "continue").await;
+    f.wait("two", |f| f.turns_completed() == 2).await;
+    assert!(shell(&f)["claudeCacheReview"].is_null());
+
+    rest(&f);
+    f.send("three", json!({})).await;
+    answer(shell(&f)["claudeCacheReview"].clone(), "compact").await;
+    f.wait("three", |f| f.turns_completed() == 4).await;
+    assert!(shell(&f)["claudeCacheReview"].is_null());
+    let sent: Vec<Value> = f.log("prompt").into_iter().map(|(_, text)| text).collect();
+    assert_eq!(sent, ["one", "two", "/compact", "three"]);
+
+    rest(&f);
+    f.send("four", json!({})).await;
+    answer(shell(&f)["claudeCacheReview"].clone(), "cancel").await;
+    assert!(shell(&f)["claudeCacheReview"].is_null());
+    assert_eq!(f.log("prompt").len(), 4);
 }
