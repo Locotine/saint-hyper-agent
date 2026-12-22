@@ -1743,6 +1743,10 @@ mod tests {
                 Err(err) if err.raw_os_error() == Some(ETXTBSY) => {
                     std::thread::sleep(std::time::Duration::from_millis(20));
                 }
+                // The shell reports the same for a script it starts itself.
+                Ok(output) if String::from_utf8_lossy(&output.stderr).contains("busy") => {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
                 result => return result.unwrap(),
             }
         }

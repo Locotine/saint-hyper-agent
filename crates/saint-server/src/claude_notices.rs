@@ -506,6 +506,14 @@ impl ClaudeNotices {
         task.tool_use_id.as_deref().filter(|_| task.subagent)
     }
 
+    /// The running task of the subagent a call launched.
+    pub fn task_of(&self, call: &str) -> Option<&str> {
+        let mut tasks = self.tasks.iter();
+        tasks
+            .find(|(_, task)| task.subagent && task.tool_use_id.as_deref() == Some(call))
+            .map(|(id, _)| id.as_str())
+    }
+
     /// Ends what cannot outlive the turn. `status` is how the turn ended: `completed`,
     /// `failed` or `stopped`.
     pub fn finish(&mut self, status: &str) -> Vec<Notice> {

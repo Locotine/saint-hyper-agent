@@ -1182,11 +1182,15 @@ const GROUP_WORKSPACE_INSTRUCTION_FILES: [&str; 2] = ["AGENTS.md", "CLAUDE.md"];
 
 /// Writes the hub instruction files that are missing; an existing file is never replaced.
 pub(crate) fn ensure_group_workspace_instructions(workspace_root: &std::path::Path) {
+    write_missing_instructions(workspace_root, GROUP_WORKSPACE_INSTRUCTIONS);
+}
+
+pub(crate) fn write_missing_instructions(workspace_root: &std::path::Path, text: &str) {
     for name in GROUP_WORKSPACE_INSTRUCTION_FILES {
         let path = workspace_root.join(name);
         if let Ok(mut file) = std::fs::File::create_new(path) {
             use std::io::Write;
-            let _ = file.write_all(GROUP_WORKSPACE_INSTRUCTIONS.as_bytes());
+            let _ = file.write_all(text.as_bytes());
         }
     }
 }

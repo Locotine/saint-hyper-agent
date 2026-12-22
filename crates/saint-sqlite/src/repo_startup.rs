@@ -1,6 +1,6 @@
 //! What a server process that ended left open.
 
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension};
 use serde_json::Value;
 
 use crate::{SqliteStore, SqliteStoreError};
@@ -109,6 +109,29 @@ impl SqliteStore {
         let rows = rows.query_map([thread_id], |row| row.get::<_, String>(0))?;
         rows.map(|row| Ok(serde_json::from_str(&row?).unwrap_or_default()))
             .collect()
+    }
+
+    /// The id and text of the message that started a turn, and whether the turn before it failed.
+    #[allow(clippy::type_complexity)]
+    pub fn turn_context(
+        &self,
+        thread_id: &str,
+        turn_id: &str,
+    ) -> Result<Option<(Option<(String, String)>, bool)>, SqliteStoreError> {
+        let row = self.conn.query_row(
+            "SELECT m.message_id, m.text, COALESCE((SELECT p.state = 'error' FROM projection_turns p
+                WHERE p.thread_id = t.thread_id AND p.turn_id IS NOT NULL AND p.row_id < t.row_id
+                ORDER BY p.row_id DESC LIMIT 1), 0)
+             FROM projection_turns t
+             LEFT JOIN projection_thread_messages m ON m.message_id = t.pending_message_id
+             WHERE t.thread_id = ?1 AND t.turn_id = ?2",
+            params![thread_id, turn_id],
+            |row| {
+                let id: Option<String> = row.get(0)?;
+                Ok((id.zip(row.get(1)?), row.get(2)?))
+            },
+        );
+        Ok(row.optional()?)
     }
 
     /// The live threads that sleep, and until when.

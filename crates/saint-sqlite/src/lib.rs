@@ -17,6 +17,8 @@ pub mod repo_features;
 pub mod repo_hub_work;
 pub mod repo_project_agent;
 pub mod repo_runtime_events;
+mod repo_async_questions;
+pub mod repo_attachments;
 pub mod repo_startup;
 
 pub const CANONICAL_SCHEMA_SQL: &str = include_str!("schema.sql");

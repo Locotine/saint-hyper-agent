@@ -232,24 +232,37 @@ fn values_of(list: &Value, key: &str) -> Vec<String> {
         .collect()
 }
 
+/// The levels "auto" may choose for a model (TypeScript `availableCacheSafeLevels`), low to high.
+/// `None` when the provider has no "auto".
+pub(crate) fn auto_effort_levels(provider: &str, model: &str) -> Option<Vec<&'static str>> {
+    if !matches!(provider, "codex" | "claudeAgent" | "antigravity") {
+        return None;
+    }
+    let levels = routable_levels(&get_model_capabilities(provider, model));
+    Some(if levels.is_empty() {
+        vec!["low", "medium", "high"]
+    } else {
+        levels
+    })
+}
+
+/// The routing levels a model has without injecting them into the prompt.
+fn routable_levels(caps: &Value) -> Vec<&'static str> {
+    let known = values_of(&caps["reasoningEffortLevels"], "value");
+    let injected = caps["promptInjectedEffortLevels"].as_array();
+    let is_injected = |level: &str| injected.is_some_and(|all| all.iter().any(|v| v == level));
+    AUTO_EFFORT_ROUTING_LEVELS
+        .into_iter()
+        .filter(|level| known.iter().any(|value| value == level) && !is_injected(level))
+        .collect()
+}
+
 /// TypeScript `supportsAutoEffortRouting`.
 pub(super) fn supports_auto_effort_routing(provider: &str, caps: &Value) -> bool {
     if !matches!(provider, "codex" | "claudeAgent" | "antigravity") {
         return false;
     }
-    let injected: Vec<&str> = caps["promptInjectedEffortLevels"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .collect();
-    values_of(&caps["reasoningEffortLevels"], "value")
-        .iter()
-        .filter(|v| {
-            AUTO_EFFORT_ROUTING_LEVELS.contains(&v.as_str()) && !injected.contains(&v.as_str())
-        })
-        .count()
-        >= 2
+    routable_levels(caps).len() >= 2
 }
 
 /// TypeScript `reasoningDescriptorId` / `getPrimaryEffortOptionKey`.

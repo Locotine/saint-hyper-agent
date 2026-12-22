@@ -8,7 +8,7 @@
 //! fingerprint; when it differs the process is stopped and a new one resumes the conversation.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
@@ -29,6 +29,9 @@ use super::{
 };
 use crate::AppState;
 
+/// How long background tasks may go on after Claude's answer before its input closes, which
+/// starts Claude's own limit for them.
+pub(super) const BACKGROUND_LIMIT: Duration = Duration::from_secs(10 * 60);
 /// TypeScript `ProviderSessionReaper` `DEFAULT_INACTIVITY_THRESHOLD_MS`.
 const IDLE_LIMIT: Duration = Duration::from_secs(30 * 60);
 /// TypeScript `CLAUDE_INTERRUPT_TIMEOUT` is 10 s, during which the turn still shows as running.
@@ -452,6 +455,21 @@ where
     W: AsyncWrite + Unpin,
     R: AsyncBufRead + Unpin,
 {
+    control_request_among(pipe, lines, &mut VecDeque::new(), request, timeout).await
+}
+
+/// Like [`control_request`], but keeps the other output in `skipped`.
+pub(super) async fn control_request_among<W, R>(
+    pipe: &mut W,
+    lines: &mut Lines<R>,
+    skipped: &mut VecDeque<String>,
+    request: Value,
+    timeout: Duration,
+) -> Option<Value>
+where
+    W: AsyncWrite + Unpin,
+    R: AsyncBufRead + Unpin,
+{
     let exchange = async {
         let request_id = write_control_request(pipe, request).await?;
         loop {
@@ -462,6 +480,7 @@ where
             if let Some(response) = control_response(&val, &request_id) {
                 return response;
             }
+            skipped.push_back(line);
         }
     };
     tokio::time::timeout(timeout, exchange).await.ok().flatten()

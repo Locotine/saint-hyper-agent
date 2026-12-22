@@ -54,7 +54,7 @@ const REPLAYED_MESSAGES: usize = 100;
 const MAX_DEPTH: usize = 8;
 
 pub(crate) use discovery::offers;
-pub(crate) use sessions::{compact, read, SavedMessage, COMPACT_LIMIT};
+pub(crate) use sessions::{ask, compact, read, Question, SavedMessage, COMPACT_LIMIT};
 
 /// How to reach the OpenCode of one account.
 pub(crate) struct Account {

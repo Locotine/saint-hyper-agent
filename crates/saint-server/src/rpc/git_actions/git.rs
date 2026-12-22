@@ -137,13 +137,15 @@ impl Git<'_> {
             .map(|pipe| BufReader::new(pipe).split(b'\n'));
         let mut detail = String::new();
         let mut poll = tokio::time::interval(HOOK_POLL);
+        let mut end_waits = false;
         while out.is_some() || err.is_some() {
             let (stream, line) = tokio::select! {
                 biased;
                 line = next_line(&mut out) => ("stdout", line),
                 line = next_line(&mut err) => ("stderr", line),
                 _ = poll.tick() => {
-                    hooks.publish(publisher, true).await;
+                    // A hook's last lines may arrive just after its end was written.
+                    end_waits = hooks.publish(publisher, end_waits).await;
                     continue;
                 }
             };
@@ -244,13 +246,14 @@ impl Hooks {
             .collect()
     }
 
-    async fn publish(&mut self, publisher: &Publisher, ends: bool) {
+    /// Without `ends`, stops before the first end of a hook and says so.
+    async fn publish(&mut self, publisher: &Publisher, ends: bool) -> bool {
         let unread = self.unread();
         self.unseen.extend(unread);
         while let Some(record) = self.unseen.pop_front() {
             if !ends && record["event"] == "child_exit" {
                 self.unseen.push_front(record);
-                return;
+                return true;
             }
             // Git run by a hook writes to the same file and counts its children from 0 again.
             let key = (record["sid"].to_string(), record["child_id"].to_string());
@@ -285,6 +288,7 @@ impl Hooks {
                 _ => {}
             }
         }
+        false
     }
 }
 

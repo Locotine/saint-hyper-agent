@@ -12,7 +12,12 @@ use super::{
     emit_activity, emit_domain_event, emit_shell_thread_upserted, forget_claude_session, now_iso,
     record_command_receipt, resolve_thread_execution_context, thread_metadata::require_thread,
 };
-use crate::{git_checkpoints as git, rpc::RpcError, AppState};
+use crate::{
+    attachment_cleanup::{self, Release},
+    git_checkpoints as git,
+    rpc::RpcError,
+    AppState,
+};
 
 struct Revert<'a> {
     state: &'a Arc<AppState>,
@@ -258,6 +263,7 @@ impl Revert<'_> {
             "threadId": self.thread_id, "turnCount": turn, "scope": "thread", "createdAt": now_iso(),
         });
         let sequence = self.emit("thread.reverted", payload);
+        attachment_cleanup::release(self.state, self.thread_id, Release::Unused);
         let mut stale = vec![rescue];
         for checkpoint in checkpoints.iter().filter(|c| count(c) > turn) {
             stale.push(git::turn_start_ref(self.thread_id, &turn_id(checkpoint)));

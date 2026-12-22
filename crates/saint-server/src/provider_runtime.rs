@@ -28,6 +28,7 @@ use crate::rpc::orchestration::native_subagents::{
     handle_codex_child_notification, ChildConversationStreams, CodexConversationRouter,
     CodexNotificationTarget, NativeSubagentMaterializer,
 };
+use crate::rpc::orchestration::turn_tasks::{CodexTasks, TaskCommand, TaskRequest};
 use crate::AppState;
 
 // ---------------------------------------------------------------------------
@@ -57,6 +58,7 @@ pub struct ActiveTurnControl {
     pub turn_id: String,
     pub cancel_tx: Option<oneshot::Sender<()>>,
     pub steer_tx: Option<mpsc::UnboundedSender<String>>,
+    tasks_tx: Option<mpsc::UnboundedSender<TaskRequest>>,
     /// Open approvals by id, with their canonical request type.
     approvals: HashMap<String, (oneshot::Sender<String>, &'static str)>,
     user_inputs: HashMap<String, oneshot::Sender<Value>>,
@@ -162,6 +164,9 @@ impl ActiveTurnControl {
 pub struct ThreadTurnRuntime {
     active_turns: Mutex<HashMap<String, ActiveTurnControl>>,
     queued_turns: Mutex<HashMap<String, VecDeque<QueuedTurnItem>>>,
+    /// The turn each thread is busy with, from before its provider starts until its results are
+    /// saved. `active_turns` covers only the time in which the provider can be reached.
+    occupied: std::sync::Mutex<HashMap<String, String>>,
     /// Codex threads whose user allowed commands and file changes for the session: the runtime
     /// mode it was allowed in and when it was last used. Codex runs one process per turn, so
     /// its own memory of the answer ends with the turn.
@@ -248,6 +253,7 @@ impl ThreadTurnRuntime {
                 turn_id: turn_id.to_string(),
                 cancel_tx: Some(cancel_tx),
                 steer_tx,
+                tasks_tx: None,
                 approvals: HashMap::new(),
                 user_inputs: HashMap::new(),
             },
@@ -280,6 +286,33 @@ impl ThreadTurnRuntime {
                 ctrl.steer_tx = Some(steer_tx);
             }
         }
+    }
+
+    /// Lets the turn take commands for single tasks.
+    pub(crate) async fn accept_tasks(
+        &self,
+        thread_id: &str,
+        turn_id: &str,
+    ) -> mpsc::UnboundedReceiver<TaskRequest> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let mut turns = self.active_turns.lock().await;
+        if let Some(turn) = turns.get_mut(thread_id).filter(|t| t.turn_id == turn_id) {
+            turn.tasks_tx = Some(tx);
+        }
+        rx
+    }
+
+    /// Hands a command to the thread's turn. `None` when no turn takes one.
+    pub(crate) async fn control_task(
+        &self,
+        thread_id: &str,
+        command: TaskCommand,
+    ) -> Option<oneshot::Receiver<Result<(), String>>> {
+        let turns = self.active_turns.lock().await;
+        let tasks = turns.get(thread_id)?.tasks_tx.as_ref()?;
+        let (reply, answer) = oneshot::channel();
+        tasks.send(TaskRequest { command, reply }).ok()?;
+        Some(answer)
     }
 
     pub async fn try_steer_active_turn(&self, thread_id: &str, text: &str) -> SteerAttempt {
@@ -325,6 +358,56 @@ impl ThreadTurnRuntime {
         turn.close_pending(state, thread_id);
         state.keep_awake.set_busy(!turns.is_empty());
         true
+    }
+
+    fn occupants(&self) -> std::sync::MutexGuard<'_, HashMap<String, String>> {
+        self.occupied
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Takes the thread for a turn. False while another turn starts, runs or settles.
+    pub(crate) fn occupy(&self, thread_id: &str, turn_id: &str) -> bool {
+        let mut occupied = self.occupants();
+        let free = !occupied.contains_key(thread_id);
+        if free {
+            occupied.insert(thread_id.to_string(), turn_id.to_string());
+        }
+        free
+    }
+
+    pub(crate) fn is_occupied(&self, thread_id: &str) -> bool {
+        self.occupants().contains_key(thread_id)
+    }
+
+    /// Hands the thread to a turn that starts now.
+    pub(crate) fn hand_over(&self, thread_id: &str, turn_id: &str) {
+        self.occupants()
+            .insert(thread_id.to_string(), turn_id.to_string());
+    }
+
+    pub(crate) fn release(&self, thread_id: &str, turn_id: &str) {
+        let mut occupied = self.occupants();
+        if occupied.get(thread_id).is_some_and(|turn| turn == turn_id) {
+            occupied.remove(thread_id);
+        }
+    }
+
+    /// The queued turn that follows `turn_id`, which keeps the thread. Without one the thread is
+    /// free. A message queued in between is still found.
+    pub(crate) async fn next_turn(&self, thread_id: &str, turn_id: &str) -> Option<QueuedTurnItem> {
+        loop {
+            if self.occupants().get(thread_id).map(String::as_str) != Some(turn_id) {
+                return None;
+            }
+            if let Some(turn) = self.pop_next_queued_turn(thread_id).await {
+                return Some(turn);
+            }
+            self.release(thread_id, turn_id);
+            if !self.has_queued_turns(thread_id).await || !self.occupy(thread_id, turn_id) {
+                return None;
+            }
+        }
     }
 
     pub async fn enqueue_turn(&self, thread_id: &str, item: QueuedTurnItem) -> usize {
@@ -994,6 +1077,21 @@ impl AssistantSegment {
     }
 }
 
+impl AssistantSegment {
+    /// Ends the message at once, with `text` when none came in before.
+    fn finish(&mut self, accumulated: &mut String, text: &str) -> SealedSegment {
+        if accumulated.is_empty() {
+            accumulated.push_str(text);
+        }
+        self.sealed_any = true;
+        SealedSegment {
+            msg_id: std::mem::replace(&mut self.msg_id, format!("msg-{}", Uuid::new_v4())),
+            created_at: self.created_at.clone(),
+            text: std::mem::take(accumulated),
+        }
+    }
+}
+
 fn now_iso_millis() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
@@ -1043,6 +1141,7 @@ pub(crate) async fn run_codex_app_server_turn<FDelta, FAct, FReason, FSeal>(
     params: &CodexAppServerTurnParams<'_>,
     cancel_rx: &mut oneshot::Receiver<()>,
     steer_rx: &mut mpsc::UnboundedReceiver<String>,
+    tasks_rx: &mut mpsc::UnboundedReceiver<TaskRequest>,
     accumulated_text: &mut String,
     observed_resume_id: &mut Option<String>,
     reasoning: &mut ReasoningTracker,
@@ -1174,6 +1273,7 @@ where
     let mut plan_draft = crate::codex_notices::PlanDraft::default();
     let mut last_rate_limits: Option<Value> = None;
     let mut steer_req_ids: HashSet<u64> = HashSet::new();
+    let mut tasks = CodexTasks::default();
     // The gateway authorizes the calls of an active group's coordinator itself.
     let saint_tools_allowed = !params.plan_mode
         && params.state.db.as_ref().and_then(|db| db.lock().ok()).is_some_and(|db| {
@@ -1196,6 +1296,12 @@ where
                 }
                 let _ = child.kill().await;
                 return CodexTurnOutcome::Interrupted;
+            }
+            Some(request) = tasks_rx.recv() => {
+                if let Some(rpc) = tasks.request(next_id, request) {
+                    next_id += 1;
+                    let _ = send_rpc(&mut stdin, rpc).await;
+                }
             }
             steer_msg = steer_rx.recv() => {
                 if let Some(text) = steer_msg {
@@ -1240,7 +1346,8 @@ where
                                 ) {
                                     CodexNotificationTarget::Parent => {}
                                     CodexNotificationTarget::Drop => continue,
-                                    CodexNotificationTarget::Child { thread_id: child_thread_id, .. } => {
+                                    CodexNotificationTarget::Child { thread_id: child_thread_id, provider_thread_id } => {
+                                        tasks.on_notification(&provider_thread_id, method, &notification_params);
                                         handle_codex_child_notification(
                                             params.state,
                                             subagents,
@@ -1543,6 +1650,27 @@ where
                                                 row.payload,
                                             );
                                         }
+                                        let questions = (completed && itype == "agentMessage")
+                                            .then(|| crate::async_questions::of_item(item))
+                                            .flatten();
+                                        if let Some(questions) = questions {
+                                            if current_text_item.as_deref() != item["id"].as_str() {
+                                                segment.mark_break();
+                                            }
+                                            if let Some(sealed) = segment.before_text(accumulated_text, &now_iso_millis()) {
+                                                seal_message(params.state, params.thread_id, params.turn_id, &sealed);
+                                            }
+                                            let text = item["text"].as_str().unwrap_or_default();
+                                            let sealed = segment.finish(accumulated_text, text);
+                                            seal_message(params.state, params.thread_id, params.turn_id, &sealed);
+                                            crate::async_questions::attach(
+                                                params.state,
+                                                params.thread_id,
+                                                &sealed.msg_id,
+                                                &questions,
+                                            );
+                                            current_text_item = None;
+                                        }
                                         if completed {
                                             if let Some(image) = crate::tool_rows::codex_generated_image(item) {
                                                 let kept = crate::hub_outputs::keep_generated_image(
@@ -1638,6 +1766,9 @@ where
                                 .and_then(Value::as_str)
                                 .unwrap_or("Codex app-server error")
                                 .to_string();
+                            if tasks.on_refusal(resp_id, &msg) {
+                                continue;
+                            }
                             // A refused steer does not end the turn it was meant for.
                             if resp_id.is_some_and(|id| steer_req_ids.remove(&id)) {
                                 emit_act(

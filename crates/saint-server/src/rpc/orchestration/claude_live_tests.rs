@@ -29,7 +29,7 @@ def result(**extra):
          "usage": {"input_tokens": 10, "cache_read_input_tokens": 30, "cache_creation_input_tokens": 0, "output_tokens": 5},
          "modelUsage": {"m": {"inputTokens": 10 * turns, "cacheReadInputTokens": 30 * turns, "cacheCreationInputTokens": 0, "outputTokens": 5 * turns, "contextWindow": 200000}},
          "total_cost_usd": 0.5 * turns, **extra})
-started = False
+started = tasks = False
 for line in sys.stdin:
     msg = json.loads(line)
     if msg["type"] == "control_request":
@@ -41,6 +41,9 @@ for line in sys.stdin:
             response = {"totalTokens": 45, "maxTokens": 200000}
         elif kind == "interrupt":
             response = {"still_queued": []}
+        if tasks and kind == "get_context_usage":
+            tasks = False
+            out({"type": "system", "subtype": "background_tasks_changed", "tasks": []})
         out({"type": "control_response", "response": {"subtype": "success", "request_id": msg["request_id"], "response": response}})
         if kind == "interrupt" and not stuck:
             result(subtype="error_during_execution", is_error=True, result=None)
@@ -63,6 +66,7 @@ for line in sys.stdin:
         result()
         continue
     if "background" in text:
+        tasks = True
         out({"type": "system", "subtype": "background_tasks_changed", "tasks": [{"task_id": "b1"}]})
     if "save-file" in text:
         open("made.md", "w").write(text)

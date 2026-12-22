@@ -3,8 +3,12 @@
 //! ever finish a turn, answer a request or end a task that was open when it was killed, and the
 //! thread would look busy for good.
 
-use std::collections::BTreeMap;
+use std::{
+    collections::{BTreeMap, HashSet},
+    time::Duration,
+};
 
+use saint_sqlite::{repo_startup::RunningThread, SqliteStoreError};
 use serde_json::{json, Value};
 
 use super::{emit_activity, seal_assistant_message, settle_thread_session};
@@ -16,7 +20,7 @@ fn text<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
 }
 
 /// Runs before the server accepts requests, while no turn of its own exists.
-pub fn settle_previous_process(state: &AppState) -> Result<(), saint_sqlite::SqliteStoreError> {
+pub fn settle_previous_process(state: &AppState) -> Result<(), SqliteStoreError> {
     let Some(db) = &state.db else {
         return Ok(());
     };
@@ -50,42 +54,7 @@ pub fn settle_previous_process(state: &AppState) -> Result<(), saint_sqlite::Sql
         emit_activity(state, thread_id, turn_id, "info", kind, summary, payload);
     }
     for thread in &threads {
-        let messages = db
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .list_thread_messages_json(&thread.thread_id)?;
-        let unfinished = messages
-            .iter()
-            .filter(|message| message["role"] == "assistant" && message["streaming"] == true);
-        for message in unfinished {
-            let field = |key| message[key].as_str().unwrap_or_default();
-            seal_assistant_message(
-                state,
-                &thread.thread_id,
-                field("turnId"),
-                field("id"),
-                field("createdAt"),
-                field("text"),
-            );
-        }
-        // A session that ended keeps how it did; only its turn is still named.
-        let (status, error) = match thread.status.as_deref() {
-            Some(status) if !thread.has_open_turn && !is_working(status) => {
-                (status, thread.last_error.as_deref())
-            }
-            _ => ("interrupted", None),
-        };
-        settle_thread_session(
-            state,
-            &thread.thread_id,
-            status,
-            thread.provider_name.as_deref(),
-            thread.provider_instance_id.as_deref(),
-            thread.runtime_mode.as_deref(),
-            error,
-        );
-        let db = db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        db.interrupt_open_turns(&thread.thread_id)?;
+        settle_thread(state, db, thread)?;
     }
     if !(requests.is_empty() && threads.is_empty() && tasks.is_empty()) {
         tracing::info!(
@@ -96,6 +65,114 @@ pub fn settle_previous_process(state: &AppState) -> Result<(), saint_sqlite::Sql
         );
     }
     Ok(())
+}
+
+/// Ends the thread's unfinished answer, turn and session.
+fn settle_thread(
+    state: &AppState,
+    db: &std::sync::Mutex<saint_sqlite::SqliteStore>,
+    thread: &RunningThread,
+) -> Result<(), SqliteStoreError> {
+    let thread_id = &thread.thread_id;
+    let messages = db
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .list_thread_messages_json(thread_id)?;
+    let unfinished = messages
+        .iter()
+        .filter(|message| message["role"] == "assistant" && message["streaming"] == true);
+    for message in unfinished {
+        let field = |key| message[key].as_str().unwrap_or_default();
+        seal_assistant_message(
+            state,
+            thread_id,
+            field("turnId"),
+            field("id"),
+            field("createdAt"),
+            field("text"),
+        );
+    }
+    // A session that ended keeps how it did; only its turn is still named.
+    let (status, error) = match thread.status.as_deref() {
+        Some(status) if !thread.has_open_turn && !is_working(status) => {
+            (status, thread.last_error.as_deref())
+        }
+        _ => ("interrupted", None),
+    };
+    settle_thread_session(
+        state,
+        thread_id,
+        status,
+        thread.provider_name.as_deref(),
+        thread.provider_instance_id.as_deref(),
+        thread.runtime_mode.as_deref(),
+        error,
+    );
+    let db = db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    db.interrupt_open_turns(thread_id)?;
+    Ok(())
+}
+
+const WATCH: Duration = Duration::from_secs(15);
+
+/// Settles threads that stay running without a turn, such as after a failed write to the
+/// database (TypeScript `ProviderRuntimeReconciler.ts`). One look may fall between two steps of a
+/// turn that starts or ends, so a thread has to be stuck twice in a row.
+pub fn spawn_stuck_thread_watcher(state: AppState) {
+    tokio::spawn(async move {
+        let mut suspects = HashSet::new();
+        loop {
+            tokio::time::sleep(WATCH).await;
+            match settle_stuck(&state, &suspects) {
+                Ok(stuck) => suspects = stuck,
+                Err(error) => tracing::warn!(%error, "Could not look for stuck threads"),
+            }
+        }
+    });
+}
+
+/// Settles the `suspects` that are still stuck and returns the threads that now seem to be.
+fn settle_stuck(
+    state: &AppState,
+    suspects: &HashSet<String>,
+) -> Result<HashSet<String>, SqliteStoreError> {
+    let Some(db) = &state.db else {
+        return Ok(HashSet::new());
+    };
+    let lock = || db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let running = lock().threads_left_running()?;
+    let mut stuck = HashSet::new();
+    for thread in running {
+        let id = &thread.thread_id;
+        if state.turn_runtime.is_occupied(id) {
+            continue;
+        }
+        let row = lock().get_thread_shell_json(id)?.unwrap_or_default();
+        // A subagent works within the turn of its parent, which ends it.
+        if !row["parentThreadId"].is_null() {
+            continue;
+        }
+        if !suspects.contains(id) {
+            stuck.insert(id.clone());
+            continue;
+        }
+        settle_thread(state, db, &thread)?;
+        let turn_id = text(&row["latestTurn"], "turnId").unwrap_or_default();
+        let payload = json!({
+            "provider": thread.provider_name,
+            "action": "settle-interrupted",
+            "reason": "The provider session is no longer active for the projected running turn.",
+            "projectedTurnId": Some(turn_id).filter(|id| !id.is_empty()),
+            "runtimeTurnId": null,
+        });
+        let (kind, summary) = (
+            "provider.runtime.reconciled",
+            "Saint recovered a stale running state",
+        );
+        emit_activity(state, id, turn_id, "info", kind, summary, payload);
+        tracing::warn!(thread_id = %id, "Settled a thread that ran without a turn");
+    }
+    Ok(stuck)
 }
 
 fn is_working(status: &str) -> bool {
@@ -286,5 +363,24 @@ mod tests {
         assert_eq!(shell["session"]["status"], "error");
         assert_eq!(shell["session"]["lastError"], "quota");
         assert!(shell["session"]["activeTurnId"].is_null());
+    }
+
+    #[tokio::test]
+    async fn a_thread_that_runs_without_a_turn_is_settled_after_a_second_look() {
+        let f = seeded("running", "running");
+        assert!(f.state.turn_runtime.occupy(THREAD, "turn-2"));
+        assert!(settle_stuck(&f.state, &HashSet::new()).unwrap().is_empty());
+        f.state.turn_runtime.release(THREAD, "turn-2");
+        let suspects = settle_stuck(&f.state, &HashSet::new()).unwrap();
+        assert!(suspects.contains(THREAD));
+        assert_eq!(f.payloads("provider.runtime.reconciled").len(), 0);
+        assert!(settle_stuck(&f.state, &suspects).unwrap().is_empty());
+        let settled = f.payloads("provider.runtime.reconciled");
+        assert_eq!(settled[0]["projectedTurnId"], "turn-2");
+        assert!(settle_stuck(&f.state, &suspects).unwrap().is_empty());
+        let db = f.state.db.as_ref().unwrap().lock().unwrap();
+        let thread = db.get_thread_shell_json(THREAD).unwrap().unwrap();
+        assert_eq!(thread["session"]["status"], "interrupted");
+        assert_eq!(thread["latestTurn"]["state"], "interrupted");
     }
 }

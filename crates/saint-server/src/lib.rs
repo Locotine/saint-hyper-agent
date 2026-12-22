@@ -8,6 +8,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 pub mod agent_gateway;
+mod async_questions;
+pub mod attachment_cleanup;
 pub mod auth;
 mod background_compaction;
 mod bounded_command;
@@ -44,6 +46,7 @@ mod claude_notices;
 mod claude_workflows;
 mod codex_notices;
 mod proposed_plans;
+mod studio_workspace;
 mod task_lists;
 mod provider_requests;
 mod runtime_journal;

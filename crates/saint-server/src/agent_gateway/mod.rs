@@ -42,7 +42,7 @@ mod tool_disclosure;
 mod tool_input;
 
 use automation_tools::require_thread_shell;
-pub(crate) use model_capabilities::{claude_api_model_id, claude_auto_compact_window};
+pub(crate) use model_capabilities::{auto_effort_levels, claude_api_model_id, claude_auto_compact_window};
 
 /// The provider session calling a tool: its thread and the turn the credential was issued for.
 #[derive(Debug, Clone, PartialEq, Eq)]

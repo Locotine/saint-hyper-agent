@@ -815,3 +815,46 @@ async fn an_idle_conversation_is_compacted_and_an_existing_one_imported() {
     assert!(refused.message.contains("too long"), "{refused:?}");
     assert_eq!(f.payloads("context-compaction").len(), 1);
 }
+
+/// Titles, recaps and commit texts may come from an OpenCode model.
+#[tokio::test]
+async fn a_model_writes_texts_without_tools_or_a_session_left() {
+    let (f, fake) = opencode("full-access").await;
+    let answer = |said: &str| {
+        fake.answer(
+            "GET /session/ses_1/message",
+            200,
+            json!([{ "info": { "id": "m", "role": "assistant" },
+                     "parts": [{ "type": "text", "text": said }] }]),
+        );
+    };
+    let ask = || async {
+        let wanted = json!({
+            "textGenerationModelSelection": { "provider": "opencode", "model": "p/m",
+                "options": { "variant": "high" } },
+            "previousRecap": "", "newMaterial": "x", "currentState": {},
+        });
+        crate::rpc::text_generation::generate(&f.state, "server.generateThreadRecap", &wanted).await
+    };
+    answer("Here it is {ok}:\n```json\n{\"recap\": \"Done {so far}\"}\n```");
+    assert_eq!(ask().await.unwrap(), json!({ "recap": "Done {so far}" }));
+    let session = fake.got("POST /session").remove(0);
+    assert_eq!(session["title"], "Saint recap");
+    let deny = json!([{ "permission": "*", "pattern": "*", "action": "deny" }]);
+    assert_eq!(session["permission"], deny);
+    let prompt = fake.got("POST /session/ses_1/message").remove(0);
+    assert_eq!(prompt["variant"], "high");
+    assert_eq!(prompt["model"]["providerID"], "p");
+    assert_eq!(fake.got("DELETE /session/ses_1").len(), 1);
+
+    answer("I cannot do that.");
+    let refused = ask().await.unwrap_err().message;
+    assert_eq!(refused, "Invalid text generation result.");
+    fake.answer(
+        "GET /session/ses_1/message",
+        200,
+        json!([{ "info": { "id": "m", "role": "assistant",
+                           "error": { "data": { "message": "No credit" } } }, "parts": [] }]),
+    );
+    assert_eq!(ask().await.unwrap_err().message, "No credit");
+}

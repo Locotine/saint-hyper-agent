@@ -74,10 +74,13 @@ async fn main() {
         }
         state.start_keep_awake();
         saint_server::rpc::orchestration::resume_after_quit(&state).await;
+        saint_server::rpc::orchestration::goals::resume_after_start(&state);
         state.start_keybindings_runtime();
         state.warm_config_caches();
+        saint_server::attachment_cleanup::spawn(state.clone());
         saint_server::pr_auto_fix::spawn_pr_auto_fix_watcher(state.clone());
         saint_server::rpc::features::spawn_automation_scheduler(state.clone());
+        saint_server::rpc::orchestration::startup_recovery::spawn_stuck_thread_watcher(state.clone());
         saint_server::rpc::orchestration::sidechat::spawn_sidechat_expiry_reactor(state.clone());
         saint_server::rpc::orchestration::thread_snooze::spawn_thread_snooze_reactor(state.clone());
         saint_server::runtime_monitor::ensure_started();

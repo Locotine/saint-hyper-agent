@@ -15,6 +15,7 @@ use crate::AppState;
 
 /// A summary is an answer of the model, and a long conversation takes it a while.
 pub(crate) const COMPACT_LIMIT: Duration = Duration::from_secs(5 * 60);
+const ASK_LIMIT: Duration = Duration::from_secs(3 * 60);
 const PAGE: usize = 200;
 
 /// One message of a saved session.
@@ -48,6 +49,46 @@ pub(crate) async fn compact(
     match compacted {
         Ok(compacted) => compacted.map_err(|refused| refused.message),
         Err(_) => Err(format!("{NAME} did not finish compacting in time.")),
+    }
+}
+
+/// A question for the model alone: the session it is asked in may use no tool.
+pub(crate) struct Question<'a> {
+    pub title: &'a str,
+    pub model: &'a str,
+    pub variant: Option<&'a str>,
+    pub agent: Option<&'a str>,
+    pub prompt: &'a str,
+}
+
+/// What the model answers. The session is gone afterwards.
+pub(crate) async fn ask(
+    state: &AppState,
+    account: &Account,
+    directory: &str,
+    question: &Question<'_>,
+) -> Result<String, String> {
+    let chosen = super::rules::model(Some(question.model))?;
+    let agent = question.agent.map(str::trim).filter(|v| !v.is_empty());
+    let mut prompt = json!({
+        "agent": agent.unwrap_or("build"),
+        "model": chosen,
+        "parts": [{ "type": "text", "text": question.prompt }],
+    });
+    let variant = question.variant.map(str::trim);
+    if let Some(variant) = variant.filter(|v| !matches!(*v, "" | "auto" | "default")) {
+        prompt["variant"] = json!(variant);
+    }
+    let server = Server::open(state, account, directory, true).await;
+    let server = server.map_err(|error| match error {
+        NoServer::Unavailable(message) | NoServer::Failed(message) => message,
+    })?;
+    let asked = server.ask(question.title, &prompt);
+    let asked = tokio::time::timeout(ASK_LIMIT, asked).await;
+    server.stop().await;
+    match asked {
+        Ok(asked) => asked.map_err(|refused| refused.message),
+        Err(_) => Err(format!("{NAME} did not answer in time.")),
     }
 }
 
@@ -93,6 +134,72 @@ async fn open(
 }
 
 impl super::server::Link {
+    async fn ask(&self, title: &str, prompt: &Value) -> Result<String, Refused> {
+        let failed = |message: &str| Refused {
+            status: None,
+            message: message.to_string(),
+        };
+        let deny = json!({ "permission": "*", "pattern": "*", "action": "deny" });
+        let session = self.create_session(title, &[deny]).await?;
+        let id = text(&session["id"]).filter(|id| super::is_session_id(id));
+        let id = id.ok_or_else(|| failed("OpenCode did not return a session."))?;
+        let answered = if self.v2 {
+            self.follow_answer(id, prompt).await
+        } else {
+            // Answers when the model is done.
+            let path = format!("/session/{id}/message");
+            self.finish(Method::POST, &path, Some(prompt))
+                .await
+                .map(|_| ())
+        };
+        let messages = match answered {
+            // Version 2 may store notes of its own after the answer.
+            Ok(()) => self.messages(id, 20).await,
+            Err(refused) => Err(refused),
+        };
+        // The user has no use for the session. It only stays when this fails.
+        let path = format!("{}/session/{id}", if self.v2 { "/api" } else { "" });
+        if let Err(refused) = self.call(Method::DELETE, &path, None).await {
+            tracing::debug!(problem = %refused.message, "Could not delete an OpenCode session");
+        }
+        let mut messages = messages?.into_iter().rev();
+        let last = messages.find(|message| message["info"]["role"] == "assistant");
+        let last = last.unwrap_or_default();
+        if let Some(message) = error_message(&last["info"]["error"]) {
+            return Err(failed(message));
+        }
+        let answer = said(&json!("assistant"), &last["info"], &last["parts"]);
+        answer
+            .map(|answer| answer.text)
+            .ok_or_else(|| failed("OpenCode returned empty output."))
+    }
+
+    /// Sends the prompt to version 2, which answers at once, and waits for the end.
+    async fn follow_answer(&self, session: &str, prompt: &Value) -> Result<(), Refused> {
+        let mut events = self.events().await?;
+        self.prompt(session, prompt).await?;
+        while let Some(event) = events.next().await {
+            let data = &event["data"];
+            if data["sessionID"] != session {
+                continue;
+            }
+            let message = match event["type"].as_str() {
+                Some("session.execution.succeeded") => return Ok(()),
+                Some("session.execution.failed") => error_message(&data["error"]),
+                Some("session.execution.interrupted") => None,
+                _ => continue,
+            };
+            return Err(Refused {
+                status: None,
+                message: message.unwrap_or("OpenCode did not finish.").to_string(),
+            });
+        }
+        Err(Refused {
+            status: None,
+            message: format!("The {NAME} server closed before it answered."),
+        })
+    }
+
     /// Version 1 answers when the summary is written, version 2 at once.
     async fn compact(&self, session: &str, model: &Value) -> Result<(), Refused> {
         let failed = |error: &Value| Refused {

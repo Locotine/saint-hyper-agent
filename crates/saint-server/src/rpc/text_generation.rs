@@ -413,7 +413,7 @@ pub(super) async fn write(
             &settings["textGenerationModelSelection"]
         });
     let (provider, instance) = selected_profile(&settings, selection);
-    if !matches!(provider, "codex" | "claudeAgent") || instance.contains(['/', '~']) {
+    if !matches!(provider, "codex" | "claudeAgent" | "opencode") || instance.contains(['/', '~']) {
         return Err(RpcError::new(
             "The selected provider does not support isolated text generation yet.",
         ));
@@ -428,6 +428,10 @@ pub(super) async fn write(
                     .all(|c| c.is_ascii_alphanumeric() || "-_./:[]".contains(c))
         })
         .ok_or_else(|| RpcError::new("Missing text generation model."))?;
+    if provider == "opencode" {
+        let answer = opencode(state, &settings, instance, model, selection, field, prompt).await?;
+        return validate(field, answer);
+    }
     let profile = &settings["providerInstances"][instance];
     let config = &profile["config"];
     let home = if provider == "claudeAgent" {
@@ -507,6 +511,50 @@ pub(super) async fn write(
         }
     };
     validate(field, run(&bin, &home, model, prompt, backend).await?)
+}
+
+/// Asks a model of OpenCode, in an empty folder and without tools.
+async fn opencode(
+    state: &AppState,
+    settings: &Value,
+    instance: &str,
+    model: &str,
+    selection: &Value,
+    field: &str,
+    prompt: &str,
+) -> Result<Value, RpcError> {
+    use super::orchestration::opencode::{ask, Account, Question};
+    let is_off = |config: &Value| config["enabled"] == false;
+    let profile = &settings["providerInstances"][instance];
+    if is_off(&settings["providers"]["opencode"]) || is_off(profile) || is_off(&profile["config"]) {
+        return Err(RpcError::new("Unknown or disabled OpenCode account."));
+    }
+    let (bin, _) = super::orchestration::resolve_configured_binary(state, "opencode", instance)
+        .ok_or_else(|| RpcError::new("Missing CLI for opencode."))?;
+    let account =
+        Account::for_model(settings, instance, bin, Some(model)).map_err(RpcError::new)?;
+    let scratch = Scratch::create("generation").map_err(io)?;
+    let question = Question {
+        title: &format!("Saint {field}"),
+        model,
+        variant: selection["options"]["variant"].as_str(),
+        agent: selection["options"]["agent"].as_str(),
+        prompt,
+    };
+    let folder = scratch.0.to_string_lossy();
+    let answer = ask(state, &account, &folder, &question).await;
+    json_object(&answer.map_err(RpcError::new)?).ok_or_else(invalid)
+}
+
+/// The JSON object in an answer that may have words or a code fence around it.
+fn json_object(answer: &str) -> Option<Value> {
+    let starts = answer.match_indices('{').map(|(at, _)| at);
+    starts
+        .filter_map(|at| {
+            let mut values = serde_json::Deserializer::from_str(&answer[at..]).into_iter();
+            values.next()?.ok()
+        })
+        .find(Value::is_object)
 }
 
 #[cfg(test)]

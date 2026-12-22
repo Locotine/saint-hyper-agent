@@ -219,3 +219,83 @@ async fn codex_plans_first_and_remembers_a_session_wide_approval() {
         "gpt-5.4"
     );
 }
+
+/// Asks a question in its answer and goes on.
+const FAKE_ASKER: &str = r#"#!/usr/bin/env python3
+import json, os, sys
+log = open(__file__ + ".log", "a")
+def out(value):
+    print(json.dumps({"jsonrpc": "2.0", **value}), flush=True)
+def tell(method, params):
+    out({"method": method, "params": {"threadId": "codex-thread", "turnId": "codex-turn", **params}})
+for line in sys.stdin:
+    msg = json.loads(line)
+    method = msg.get("method")
+    if method in ("thread/start", "thread/resume"):
+        out({"id": msg["id"], "result": {"thread": {"id": "codex-thread"}}})
+    elif method == "turn/start":
+        log.write(json.dumps([method, os.getpid(), msg["params"]]) + "\n"); log.flush()
+        out({"id": msg["id"], "result": {"turn": {"id": "codex-turn"}}})
+        if "Which name?" not in json.dumps(msg["params"]["input"]):
+            tell("item/agentMessage/delta", {"itemId": "m1", "delta": "Before."})
+            tell("item/completed", {"item": {"type": "agentMessage", "id": "m1", "text": "Before."}})
+            tell("item/completed", {"item": {"type": "agentMessage", "id": "m2", "text": "Two things.",
+                "questions": [{"title": " Which name? ", "options": ["a", "b"]}, {"title": "Why?", "options": None}]}})
+        tell("item/agentMessage/delta", {"itemId": "m3", "delta": "finished"})
+        tell("turn/completed", {"turn": {"id": "codex-turn", "status": "completed"}})
+    elif "id" in msg and method:
+        out({"id": msg["id"], "result": {}})
+"#;
+
+#[tokio::test]
+async fn a_question_that_does_not_wait_is_answered_once_by_a_message() {
+    let f = provider_fixture("codex", "gpt-5.4", FAKE_ASKER, "full-access");
+    let messages = || {
+        let db = f.state.db.as_ref().unwrap().lock().unwrap();
+        db.list_thread_messages_json(THREAD).unwrap()
+    };
+    f.send("go", json!({})).await;
+    f.wait("end", |f| f.turns_completed() == 1).await;
+    let texts = |messages: &[Value]| -> Vec<String> {
+        let text = |message: &Value| message["text"].as_str().unwrap().to_owned();
+        messages.iter().map(text).collect()
+    };
+    let shown = messages();
+    assert_eq!(texts(&shown), ["go", "Before.", "Two things.", "finished"]);
+    assert_eq!(
+        shown[2]["asyncUserInput"],
+        json!({ "questions": [{ "title": "Which name?", "options": ["a", "b"] }, { "title": "Why?" }] })
+    );
+
+    let answer = |id: &str, answers: Value| {
+        let command = json!({
+            "type": "thread.turn.start", "commandId": Uuid::new_v4().to_string(),
+            "threadId": THREAD, "createdAt": now_iso(),
+            "message": { "messageId": id, "role": "user", "text": "ignored", "attachments": [] },
+            "asyncUserInputResponse": { "messageId": shown[2]["id"], "answers": answers },
+        });
+        dispatch_command(f.state.clone(), command)
+    };
+    let refused = answer("r0", json!(["a"])).await.unwrap_err();
+    assert!(refused.message.contains("one answer per question"));
+    answer("r1", json!(["a", "short"])).await.unwrap();
+    let refused = answer("r2", json!(["b", "long"])).await.unwrap_err();
+    assert!(refused.message.contains("already been answered"));
+
+    f.wait("answered", |f| f.turns_completed() == 2).await;
+    let shown = messages();
+    assert_eq!(shown[4]["text"], "Which name?\na\n\nWhy?\nshort");
+    assert_eq!(shown[4]["source"], "async-user-input");
+    let input = &shown[2]["asyncUserInput"];
+    assert_eq!(
+        input["response"],
+        json!({ "messageId": "r1", "answers": ["a", "short"] })
+    );
+    assert!(input["responseSequence"].as_i64().unwrap() > 0);
+
+    let db = f.state.db.as_ref().unwrap().lock().unwrap();
+    db.delete_thread_messages_by_ids(THREAD, &["r1".to_string()])
+        .unwrap();
+    let shown = db.list_thread_messages_json(THREAD).unwrap();
+    assert!(shown[2]["asyncUserInput"]["response"].is_null());
+}

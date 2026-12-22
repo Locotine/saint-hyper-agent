@@ -3362,6 +3362,7 @@ impl SqliteStore {
                 params![thread_id, mid],
             )?;
         }
+        self.reopen_async_questions(thread_id)?;
         Ok(total)
     }
 

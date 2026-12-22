@@ -1133,6 +1133,10 @@ mod tests {
             .unwrap();
         }
         running(&state, "t-1", "t-1:turn");
+        // The goal below starts a turn, which may not reach a provider installed here.
+        let mut settings = crate::rpc::server_and_provider::load_settings(&state);
+        settings["providers"]["codex"]["binaryPath"] = json!("/nonexistent/codex");
+        crate::rpc::server_and_provider::save_settings(&state, &settings).unwrap();
 
         let draft = body_of(
             &call_as(
@@ -1216,31 +1220,6 @@ mod tests {
             ),
             "Provide \"title\" and/or \"description\" to update."
         );
-        let goal = body_of(
-            &call_as(
-                &state,
-                "t-1",
-                "saint_set_kanban_goal",
-                json!({ "threadId": card_id, "goal": " Ship " }),
-            )
-            .await,
-        );
-        assert_eq!(goal, json!({ "threadId": card_id, "goal": "Ship" }));
-        assert_eq!(
-            require_thread_shell(&state, &card_id).unwrap()["goal"],
-            "Ship"
-        );
-        let cleared = body_of(
-            &call_as(
-                &state,
-                "t-1",
-                "saint_set_kanban_goal",
-                json!({ "threadId": card_id, "goal": null }),
-            )
-            .await,
-        );
-        assert_eq!(cleared["goal"], Value::Null);
-
         // A draft has no turn to settle, and a live card cannot be deleted.
         let refused = call_as(
             &state,
@@ -1282,6 +1261,33 @@ mod tests {
             .await
         )
         .contains("has a live turn"));
+        let goal = body_of(
+            &call_as(
+                &state,
+                "t-1",
+                "saint_set_kanban_goal",
+                json!({ "threadId": card_id, "goal": " Ship " }),
+            )
+            .await,
+        );
+        assert_eq!(goal, json!({ "threadId": card_id, "goal": "Ship" }));
+        assert_eq!(
+            require_thread_shell(&state, &card_id).unwrap()["goal"],
+            "Ship"
+        );
+        let cleared = body_of(
+            &call_as(
+                &state,
+                "t-1",
+                "saint_set_kanban_goal",
+                json!({ "threadId": card_id, "goal": null }),
+            )
+            .await,
+        );
+        assert_eq!(cleared["goal"], Value::Null);
+        while state.turn_runtime.is_occupied(&card_id) {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
         let deleted = body_of(
             &call_as(
                 &state,

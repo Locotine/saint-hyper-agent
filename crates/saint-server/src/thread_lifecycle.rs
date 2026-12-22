@@ -66,6 +66,11 @@ pub(crate) fn after_thread_deleted(state: &AppState, thread_id: &str, command_id
             tracing::debug!(thread_id, %err, "thread lifecycle cleanup skipped terminal close");
         }
     }
+    crate::attachment_cleanup::release(
+        state,
+        thread_id,
+        crate::attachment_cleanup::Release::All,
+    );
     crate::thread_purge::spawn_after_delete(state, thread_id, command_id);
 }
 
