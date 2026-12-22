@@ -27,7 +27,7 @@ import {
   completionPolicyFromStopWhen,
   stopWhenFromCompletionPolicy,
 } from "@saint/shared/automationCompletionPolicy";
-import { validateModelSelectionEffort } from "@saint/shared/model";
+import { getDefaultModel, validateModelSelectionEffort } from "@saint/shared/model";
 import {
   automationContinuationThreadId,
   automationRequiresTargetThread,
@@ -47,7 +47,7 @@ import {
 
 export const defaultModelSelection: ModelSelection = {
   provider: "codex",
-  model: "gpt-5-codex",
+  model: getDefaultModel("codex"),
 };
 
 export const TIME_OF_DAY_PATTERN = /^([01]\d|2[0-3]):[0-5]\d$/;

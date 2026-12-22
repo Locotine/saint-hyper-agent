@@ -32,6 +32,7 @@ import {
 import { Spinner } from "~/components/ui/spinner";
 import { useProjectInstructionsAutosave } from "~/components/chat/environment/EnvironmentProjectInstructionsSection";
 import { useProjectInstructionsSource } from "~/components/chat/project/useProjectInstructionsSource";
+import { useDefaultModelSelection } from "~/hooks/useDefaultModelSelection";
 import { useProjectAgent } from "~/components/chat/project/useProjectAgent";
 import { useProjectAgentSummariesStore } from "~/components/chat/project/useProjectAgentSummaries";
 import { toDisplayName } from "~/components/profile/profileFormatting";
@@ -96,6 +97,8 @@ export function GroupSettingsDialog(props: {
   readonly onSaved?: ((overview: ProjectAgentOverview) => void) | undefined;
 }) {
   const agent = useProjectAgent({ projectId: props.projectId, enabled: props.open });
+  const settingsSelection = useDefaultModelSelection();
+  const defaultModelSelection = props.defaultModelSelection ?? settingsSelection;
   const homeDir = useWorkspacePathsStore((store) => store.homeDir);
   const renameProjectLocally = useStore((store) => store.renameProjectLocally);
   const { name: userDisplayName } = useProfileName(
@@ -151,11 +154,11 @@ export function GroupSettingsDialog(props: {
     const base = buildGroupSettingsBaseline({
       config,
       projectName: props.projectName,
-      defaultModelSelection: props.defaultModelSelection,
+      defaultModelSelection,
     });
     setBaseline(base);
     setDraft(base.draft);
-  }, [agent.overview, config, draft, props.defaultModelSelection, props.open, props.projectName]);
+  }, [agent.overview, config, defaultModelSelection, draft, props.open, props.projectName]);
 
   // Pause, Resume, and Archive (from this dialog or elsewhere) bump the config revision.
   // Keep Save's expected revision current when nothing else changed.
@@ -424,7 +427,7 @@ export function GroupSettingsDialog(props: {
                 <>
                   <GroupGeneralSection
                     draft={draft}
-                    defaultModelSelection={props.defaultModelSelection}
+                    defaultModelSelection={defaultModelSelection}
                     projectCwd={props.workspacePath}
                     onChange={(patch) =>
                       setDraft((current) => (current ? { ...current, ...patch } : current))

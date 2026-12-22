@@ -9,7 +9,7 @@ import {
   type ProjectAgentOverview,
   type ProjectId,
 } from "@saint/contracts";
-import { modelSelectionsEqual } from "@saint/shared/model";
+import { getDefaultModel, modelSelectionsEqual } from "@saint/shared/model";
 import { MEMORY_NOTES_DOCUMENT_PREFIX } from "@saint/shared/projectAgent";
 
 import { isDefaultGroupCoordinatorName } from "../../../lib/groupCoordinatorName";
@@ -69,7 +69,7 @@ export interface GroupSettingsDraft {
 
 export const FALLBACK_GROUP_MODEL_SELECTION: ModelSelection = {
   provider: "codex",
-  model: "gpt-5-codex",
+  model: getDefaultModel("codex"),
 };
 
 export { modelSelectionsEqual };

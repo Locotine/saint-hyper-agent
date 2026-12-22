@@ -381,27 +381,14 @@ export function createThreadShellsSelector(): (state: AppState) => readonly Thre
 }
 
 /** True when no known thread has any messages (vacuously true with zero threads).
- *  Reads message id lists only, so streaming content updates do not invalidate it. */
+ *  Message lists load only when a thread is opened, so the sidebar summary decides for the rest. */
 export function createAllThreadsMessagelessSelector(): (state: AppState) => boolean {
-  let previousThreadIds: readonly ThreadId[] | undefined;
-  let previousMessageIdsByThreadId: AppState["messageIdsByThreadId"] | undefined;
-  let previousResult = true;
-
-  return (state) => {
-    if (
-      previousThreadIds === state.threadIds &&
-      previousMessageIdsByThreadId === state.messageIdsByThreadId
-    ) {
-      return previousResult;
-    }
-
-    previousThreadIds = state.threadIds;
-    previousMessageIdsByThreadId = state.messageIdsByThreadId;
-    previousResult = (state.threadIds ?? []).every(
-      (threadId) => (state.messageIdsByThreadId?.[threadId]?.length ?? 0) === 0,
+  return (state) =>
+    (state.threadIds ?? []).every(
+      (threadId) =>
+        (state.messageIdsByThreadId?.[threadId]?.length ?? 0) === 0 &&
+        !state.sidebarThreadSummaryById[threadId]?.latestUserMessageAt,
     );
-    return previousResult;
-  };
 }
 
 /** A thread's shell without `updatedAt`, the one field every streamed delta rewrites. */

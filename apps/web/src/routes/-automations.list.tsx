@@ -9,7 +9,7 @@ import {
   type AutomationDefinition,
   type AutomationRun,
 } from "@saint/contracts";
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 
 import { getProviderStartOptions, useAppSettings } from "~/appSettings";
 import {
@@ -18,6 +18,7 @@ import {
   type AutomationDraftWarning,
   type AutomationDraftWarningId,
 } from "~/lib/automationDraft";
+import { useDefaultModelSelection } from "~/hooks/useDefaultModelSelection";
 import { automationLifecycleState } from "~/lib/automationStatus";
 import { CentralIcon } from "~/lib/central-icons";
 import { cn } from "~/lib/utils";
@@ -238,7 +239,17 @@ export function AutomationCreateDialog({
   readonly busy: boolean;
 }) {
   const { settings } = useAppSettings();
-  const projects = useStore((state) => state.projects);
+  const storedProjects = useStore((state) => state.projects);
+  const settingsSelection = useDefaultModelSelection();
+  // A project without a model of its own starts on the one chosen in Settings, like a new chat.
+  const projects = useMemo(
+    () =>
+      storedProjects.map((project) => ({
+        ...project,
+        defaultModelSelection: project.defaultModelSelection ?? settingsSelection,
+      })),
+    [settingsSelection, storedProjects],
+  );
   const threads = useStore(selectAllThreads);
   const fallbackProjectId = projects[0]?.id ?? "";
   const [form, setForm] = useState<AutomationFormState>(() =>

@@ -8,9 +8,8 @@ import type { FlowStartRpcInput, ModelSelection, ProjectId } from "@saint/contra
 import { getDefaultModel } from "@saint/shared/model";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 
-import { useAppSettings } from "~/appSettings";
 import { toastManager } from "~/components/ui/toast";
-import { resolveDefaultModelSelection } from "~/composerDraftModels";
+import { useDefaultModelSelection } from "~/hooks/useDefaultModelSelection";
 import { flowQueryKeys } from "~/lib/flowQueryOptions";
 import { ensureLocalNativeApi } from "~/nativeApi";
 import { useStore } from "~/store";
@@ -34,15 +33,10 @@ export function resolveFlowDefaultModelSelection(
 export function useStartFlow() {
   const queryClient = useQueryClient();
   const projects = useStore((state) => state.projects);
-  const { settings } = useAppSettings();
+  const settingsDefault = useDefaultModelSelection();
   return useMutation({
     mutationFn: (input: StartFlowInput) => {
       const project = projects.find((candidate) => candidate.id === input.projectId);
-      const settingsDefault = resolveDefaultModelSelection({
-        defaultProvider: settings.defaultProvider,
-        defaultModel: settings.defaultModel,
-        defaultEffort: settings.defaultEffort,
-      });
       const modelSelection =
         input.modelSelection ??
         project?.defaultModelSelection ??

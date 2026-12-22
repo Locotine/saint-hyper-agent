@@ -501,6 +501,16 @@ describe("createAllThreadsMessagelessSelector", () => {
     });
     expect(selectMessageless(state)).toBe(false);
   });
+
+  it("is false when a thread that was never opened has a user message", () => {
+    const state = makeState({
+      threadIds: [threadIdA],
+      sidebarThreadSummaryById: {
+        [threadIdA]: { ...summaryA, latestUserMessageAt: "2026-01-02T00:00:00.000Z" },
+      },
+    });
+    expect(createAllThreadsMessagelessSelector()(state)).toBe(false);
+  });
 });
 
 describe("thread shell route selectors", () => {
