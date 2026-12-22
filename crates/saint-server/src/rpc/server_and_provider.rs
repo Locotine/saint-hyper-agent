@@ -8,7 +8,7 @@ use std::sync::Arc;
 use crate::external_mcp_bridge as bridge;
 use chrono::{DateTime, Datelike, Timelike, Utc};
 use saint_providers::generic_cli::{
-    all_provider_statuses_with_instances, default_models_for_provider,
+    default_models_for_provider,
     default_providers_settings_json,
 };
 use saint_sqlite::repo_features::ExternalMcpIntegrationRecord;
@@ -92,7 +92,15 @@ pub(crate) fn codex_home(
     // A missing account must never silently run against the default login.
     let account = provider["accounts"]
         .as_array()
-        .and_then(|accounts| accounts.iter().find(|a| a["id"] == account_id))
+        .and_then(|accounts| {
+            accounts.iter().find(|account| {
+                // An id with other characters is part of its instance id only as a hash.
+                account["id"].as_str().is_some_and(|id| {
+                    id == account_id
+                        || crate::provider_instances::codex_account_instance_id(id) == instance
+                })
+            })
+        })
         .ok_or("Unknown Codex account.")?;
     if account["enabled"] == false {
         return Err("Codex account is disabled.");
@@ -456,15 +464,12 @@ pub fn cached_provider_statuses(state: &AppState, force_refresh: bool) -> Value 
         }
     }
     let settings = load_settings(state);
-    // JavaScript `toISOString()` form, as TypeScript `checkedAt`.
-    let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-    let mut providers = serde_json::to_value(all_provider_statuses_with_instances(
-        settings.get("providers").and_then(Value::as_object),
-        settings.get("providerInstances").and_then(Value::as_object),
-        &now,
-    ))
-    .unwrap_or_else(|_| Value::Array(Vec::new()));
+    let previous = state.provider_statuses_cache.read().ok();
+    let previous = previous.and_then(|known| known.as_ref().map(|(_, statuses)| statuses.clone()));
+    let mut providers = crate::provider_health::check_all(state, &settings, previous.as_ref());
     crate::self_hosted_models::add_to_statuses(&settings, &mut providers);
+    let updates = &state.provider_updates;
+    updates.describe(state, &settings, &mut providers);
     if let Ok(mut guard) = state.provider_statuses_cache.write() {
         *guard = Some((std::time::Instant::now(), providers.clone()));
     }
@@ -570,16 +575,25 @@ fn broadcast_settings(state: &AppState, settings: Value) -> Value {
     view
 }
 
-async fn refresh_provider_statuses(state: &Arc<AppState>) -> Result<Value, RpcError> {
+/// Probes every provider again and looks up the newest CLI versions.
+pub(crate) async fn refresh_provider_statuses(state: &Arc<AppState>) -> Result<Value, RpcError> {
     let shared = state.clone();
-    let providers = tokio::task::spawn_blocking(move || cached_provider_statuses(&shared, true))
+    let mut providers = tokio::task::spawn_blocking(move || cached_provider_statuses(&shared, true))
         .await
         .map_err(|e| RpcError::new(format!("Provider status refresh failed: {e}")))?;
+    crate::provider_health::updates::look_up_latest(state, &providers).await;
+    let updates = &state.provider_updates;
+    updates.describe(state, &load_settings(state), &mut providers);
+    if let Ok(mut cache) = state.provider_statuses_cache.write() {
+        if let Some((_, known)) = cache.as_mut() {
+            *known = providers.clone();
+        }
+    }
     broadcast_provider_statuses(state, &providers);
     Ok(providers)
 }
 
-fn broadcast_provider_statuses(state: &AppState, providers: &Value) {
+pub(crate) fn broadcast_provider_statuses(state: &AppState, providers: &Value) {
     let _ = state
         .events
         .provider_statuses
@@ -832,128 +846,19 @@ pub async fn handle(
                 },
             })))
         }
-        "server.refreshProviders" => {
-            let providers = cached_provider_statuses(&state, true);
-            broadcast_provider_statuses(&state, &providers);
-            RpcOutcome::Unary(Ok(json!({ "providers": providers })))
-        }
+        "server.refreshProviders" => RpcOutcome::Unary(
+            refresh_provider_statuses(&state)
+                .await
+                .map(|providers| json!({ "providers": providers })),
+        ),
         "server.updateProvider" => {
-            let provider = payload
-                .get("provider")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            let mut settings = load_settings(&state);
-            if let Some(enabled) = payload.get("enabled").and_then(Value::as_bool) {
-                let Some(providers) = settings.get_mut("providers").and_then(Value::as_object_mut)
-                else {
-                    return RpcOutcome::Unary(Err(RpcError::new("Invalid provider settings.")));
-                };
-                let Some(entry) = providers
-                    .entry(&provider)
-                    .or_insert_with(|| json!({}))
-                    .as_object_mut()
-                else {
-                    return RpcOutcome::Unary(Err(RpcError::new("Invalid provider settings.")));
-                };
-                entry.insert("enabled".into(), json!(enabled));
-                if let Err(error) = save_settings(&state, &settings) {
-                    return RpcOutcome::Unary(Err(error));
-                }
-                state.provider_usage.invalidate_provider(&provider).await;
-                broadcast_settings(&state, settings);
-                return RpcOutcome::Unary(
-                    refresh_provider_statuses(&state)
-                        .await
-                        .map(|providers| json!({"providers":providers})),
-                );
-            }
-            // Real provider CLI self-update path (when invoked without `enabled` toggle).
-            let update_res = tokio::task::spawn_blocking({
-                let prov = provider.clone();
-                let settings_clone = settings.clone();
-                move || -> Result<String, String> {
-                    let custom_bin = settings_clone
-                        .pointer(&format!("/providers/{prov}/binaryPath"))
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty());
-                    let (prog, args): (String, Vec<&str>) = match prov.as_str() {
-                        "claudeAgent" => {
-                            (custom_bin.unwrap_or("claude").to_string(), vec!["update"])
-                        }
-                        "antigravity" => (custom_bin.unwrap_or("agy").to_string(), vec!["update"]),
-                        "codex" => (
-                            "npm".to_string(),
-                            vec!["install", "-g", "@openai/codex@latest"],
-                        ),
-                        "opencode" => (
-                            custom_bin.unwrap_or("opencode").to_string(),
-                            vec!["upgrade"],
-                        ),
-                        other => {
-                            return Err(format!(
-                                "Automatic CLI update is not supported for provider '{other}'."
-                            ));
-                        }
-                    };
-                    let bin = saint_providers::generic_cli::resolve_binary_path(&prog)
-                        .ok_or_else(|| format!("Executable '{prog}' not found on PATH."))?;
-                    let mut cmd = {
-                        #[cfg(windows)]
-                        {
-                            use std::os::windows::process::CommandExt;
-                            let lower = bin.to_string_lossy().to_ascii_lowercase();
-                            let mut c = if lower.ends_with(".cmd") || lower.ends_with(".bat") {
-                                let mut s = std::process::Command::new("cmd");
-                                s.args(["/C", &bin.to_string_lossy()]);
-                                s
-                            } else {
-                                std::process::Command::new(&bin)
-                            };
-                            c.creation_flags(0x0800_0000);
-                            c
-                        }
-                        #[cfg(not(windows))]
-                        {
-                            std::process::Command::new(&bin)
-                        }
-                    };
-                    let out = cmd
-                        .args(&args)
-                        .stdin(std::process::Stdio::null())
-                        .output()
-                        .map_err(|e| format!("Failed to run update command: {e}"))?;
-                    if out.status.success() {
-                        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
-                    } else {
-                        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                        Err(if stderr.is_empty() {
-                            format!("Provider update exited with status {:?}", out.status.code())
-                        } else {
-                            stderr
-                        })
-                    }
-                }
-            })
-            .await
-            .map_err(|e| RpcError::new(e.to_string()));
-
-            match update_res {
-                Ok(Ok(output)) => {
-                    state.provider_usage.invalidate_provider(&provider).await;
-                    let providers = cached_provider_statuses(&state, true);
-                    broadcast_provider_statuses(&state, &providers);
-                    RpcOutcome::Unary(Ok(json!({
-                        "providers": providers,
-                        "output": output,
-                    })))
-                }
-                Ok(Err(detail)) => {
-                    RpcOutcome::Unary(Err(RpcError::with_code(detail, "PROVIDER_UPDATE_FAILED")))
-                }
-                Err(e) => RpcOutcome::Unary(Err(e)),
-            }
+            // On its own task: an update must finish even when the client goes away.
+            let updated = tokio::spawn(async move {
+                crate::provider_health::updates::update(&state, &payload).await
+            });
+            RpcOutcome::Unary(updated.await.unwrap_or_else(|error| {
+                Err(RpcError::new(format!("Provider update failed: {error}")))
+            }))
         }
         "server.upsertKeybinding" => {
             let rule = match payload.get("rule").map(decode_keybinding_rule) {
@@ -4244,8 +4149,8 @@ fn composer_capabilities(provider: &str, enabled: bool) -> Value {
             provider,
             "codex" | "claudeAgent" | "antigravity" | "opencode"
         )),
-        "supportsThreadCompaction": false,
-        "supportsThreadImport": on(provider == "claudeAgent"),
+        "supportsThreadCompaction": on(matches!(provider, "codex" | "opencode")),
+        "supportsThreadImport": on(matches!(provider, "codex" | "claudeAgent" | "opencode")),
     })
 }
 
@@ -4881,8 +4786,8 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&blocked).unwrap();
         let result = handle(
             state.clone(),
-            "server.updateProvider",
-            json!({"provider":"codex","enabled":false}),
+            "server.updateSettings",
+            json!({"providers":{"codex":{"enabled":false}}}),
             "toggle".into(),
             tx,
         )
@@ -4956,6 +4861,10 @@ pub(crate) mod tests {
         let codex = composer_capabilities("codex", true);
         assert_eq!(codex["supportsPluginDiscovery"], false);
         assert_eq!(codex["supportsNativeSlashCommandDiscovery"], false);
+        assert_eq!(codex["supportsThreadCompaction"], true);
+        assert_eq!(codex["supportsThreadImport"], true);
+        let antigravity = composer_capabilities("antigravity", true);
+        assert_eq!(antigravity["supportsThreadImport"], false);
         let off = composer_capabilities("claudeAgent", false);
         assert!(off
             .as_object()

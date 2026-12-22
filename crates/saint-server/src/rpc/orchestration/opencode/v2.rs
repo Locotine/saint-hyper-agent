@@ -44,7 +44,10 @@ pub(super) fn session(session: &Value) -> Value {
         });
         rules.collect::<Vec<_>>()
     });
-    json!({ "id": session["id"], "parentID": session["parentID"], "permission": rules })
+    json!({
+        "id": session["id"], "parentID": session["parentID"], "permission": rules,
+        "directory": session["location"]["directory"],
+    })
 }
 
 pub(super) fn permission_request(asked: &Value) -> Value {

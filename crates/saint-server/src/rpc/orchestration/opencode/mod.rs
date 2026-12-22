@@ -10,6 +10,7 @@ mod api;
 mod discovery;
 mod rules;
 mod server;
+mod sessions;
 #[cfg(all(test, unix))]
 mod tests;
 mod v2;
@@ -53,6 +54,7 @@ const REPLAYED_MESSAGES: usize = 100;
 const MAX_DEPTH: usize = 8;
 
 pub(crate) use discovery::offers;
+pub(crate) use sessions::{compact, read, SavedMessage, COMPACT_LIMIT};
 
 /// How to reach the OpenCode of one account.
 pub(crate) struct Account {
@@ -75,6 +77,24 @@ impl Account {
             external: Self::external(settings, instance_id),
             experimental_web_sockets: own.get(web_sockets).unwrap_or(&shared[web_sockets]) == true,
         }
+    }
+
+    /// [`Self::of`] with what a model on the account's own server needs.
+    pub fn for_model(
+        settings: &Value,
+        instance_id: &str,
+        binary: PathBuf,
+        model: Option<&str>,
+    ) -> Result<Self, String> {
+        let mut account = Self::of(settings, instance_id, binary);
+        let variables = crate::self_hosted_models::turn_env(settings, instance_id, model)?;
+        if account.external.is_some() && !variables.is_empty() {
+            return Err("Self-hosted models need the OpenCode server that Saint starts. Clear the server URL of this OpenCode account to use one.".into());
+        }
+        let variables = variables.into_iter();
+        let variables = variables.map(|(name, value)| (name.to_string(), value));
+        account.environment.extend(variables);
+        Ok(account)
     }
 
     /// The address and password of a server that Saint does not start.
@@ -188,6 +208,12 @@ struct Session<'a> {
     plan_text: String,
 }
 
+/// Ids become part of a path.
+fn is_session_id(id: &str) -> bool {
+    let fits = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
+    !id.is_empty() && id.chars().all(fits)
+}
+
 fn text(value: &Value) -> Option<&str> {
     value
         .as_str()
@@ -265,10 +291,7 @@ impl<'a> Session<'a> {
             self.rules = rules;
             return Ok(());
         };
-        if !id
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-        {
+        if !is_session_id(id) {
             return Err(Stop::Broken(format!("{NAME} session id is not valid.")));
         }
         let session = self.server.session(id).await;

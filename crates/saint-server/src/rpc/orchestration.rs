@@ -36,6 +36,7 @@ mod claude_requests;
 mod codex_requests_tests;
 #[cfg(all(test, unix))]
 mod opencode_tests;
+mod provider_handoff;
 pub(crate) mod client_thread_commands;
 pub(crate) mod native_subagents;
 mod checkpoint_revert;
@@ -2676,6 +2677,14 @@ pub(crate) fn apply_thread_meta_update(
             "Stopping background tasks is only allowed as part of a provider handoff.",
         ));
     }
+    let handoff = is_provider_handoff
+        .then(|| {
+            provider_handoff::Handoff::check(state, payload, &current_thread, command_id)
+        })
+        .transpose()?;
+    let effective = handoff.as_ref().map(|h| h.effective(payload, &now));
+    let payload = effective.as_ref().unwrap_or(payload);
+    let is_provider_handoff = handoff.as_ref().is_some_and(|h| !h.is_refused());
     let title = payload.get("title").and_then(Value::as_str);
     let is_pinned = payload.get("isPinned").and_then(Value::as_bool);
     let snoozed_patch = snoozed_until.map(|v| v.as_str());
@@ -2704,11 +2713,6 @@ pub(crate) fn apply_thread_meta_update(
         snooze_reminder_patch = Some(Some(now.clone()));
         settled_patch = Some(None);
     }
-    let prior_model_selection = if is_provider_handoff {
-        current_thread.get("modelSelection").cloned()
-    } else {
-        None
-    };
     if let Some(db) = &state.db {
         let guard = db.lock().unwrap();
         guard
@@ -2848,7 +2852,7 @@ pub(crate) fn apply_thread_meta_update(
         goal.write_event_fields(obj);
         if is_provider_handoff {
             let mut handoff = json!({
-                "sourceModelSelection": prior_model_selection.clone().unwrap_or(Value::Null),
+                "sourceModelSelection": current_thread["modelSelection"],
             });
             if payload
                 .get("providerHandoffStopsBackgroundTasks")
@@ -2868,90 +2872,8 @@ pub(crate) fn apply_thread_meta_update(
         command_id,
         meta_payload,
     );
-    if is_provider_handoff {
-        if let Some(target_ms) = payload.get("modelSelection") {
-            let source_ms = prior_model_selection.unwrap_or_else(
-                || json!({ "provider": "claudeAgent", "model": "claude-sonnet-4-6" }),
-            );
-            let source_provider = source_ms
-                .get("provider")
-                .and_then(Value::as_str)
-                .unwrap_or("claudeAgent");
-            let source_model = source_ms
-                .get("model")
-                .and_then(Value::as_str)
-                .unwrap_or("claude-sonnet-4-6");
-            let target_provider = target_ms
-                .get("provider")
-                .and_then(Value::as_str)
-                .unwrap_or("claudeAgent");
-            let target_model = target_ms
-                .get("model")
-                .and_then(Value::as_str)
-                .unwrap_or("claude-sonnet-4-6");
-            let act_id = command_id
-                .filter(|id| !id.trim().is_empty())
-                .map(|id| format!("provider-handoff:{id}"))
-                .unwrap_or_else(|| format!("provider-handoff:{}", Uuid::new_v4()));
-            let summary = format!("Handed off from {source_provider} to {target_provider}");
-            let context_text = state
-                .db
-                .as_ref()
-                .and_then(|m| m.lock().ok())
-                .and_then(|db| {
-                    let t = db.get_thread_json(thread_id).ok().flatten()?;
-                    let t_title = t["title"].as_str().unwrap_or("Thread");
-                    let msgs = t["messages"].as_array().cloned().unwrap_or_default();
-                    crate::provider_runtime::build_handoff_bootstrap_context(
-                        t_title,
-                        &format!("provider handoff {source_provider} -> {target_provider}"),
-                        &msgs,
-                    )
-                });
-            let handoff_payload = json!({
-                "sourceProvider": source_provider,
-                "sourceModel": source_model,
-                "targetProvider": target_provider,
-                "targetModel": target_model,
-                "sourceModelSelection": source_ms,
-                "targetModelSelection": target_ms,
-                "contextText": context_text,
-            });
-            if let Some(db) = &state.db {
-                if let Ok(guard) = db.lock() {
-                    let _ = guard.insert_thread_activity(
-                        &act_id,
-                        thread_id,
-                        None,
-                        "info",
-                        "provider.handoff",
-                        &summary,
-                        &handoff_payload.to_string(),
-                        None,
-                        &now,
-                    );
-                }
-            }
-            seq = emit_domain_event(
-                state,
-                "thread",
-                thread_id,
-                "thread.activity-appended",
-                command_id,
-                json!({
-                    "threadId": thread_id,
-                    "activity": {
-                        "id": act_id,
-                        "tone": "info",
-                        "kind": "provider.handoff",
-                        "summary": summary,
-                        "payload": handoff_payload,
-                        "turnId": Value::Null,
-                        "createdAt": now,
-                    }
-                }),
-            );
-        }
+    if let Some(handoff) = &handoff {
+        seq = handoff.finish(state, command_id, &now);
     }
     emit_shell_thread_upserted(state, thread_id, seq);
     record_command_receipt(state, command_id, "thread", thread_id, seq);
@@ -4376,7 +4298,7 @@ fn normalize_display_path(p: &Path) -> String {
     s.to_string()
 }
 
-pub(super) fn resolve_configured_binary(
+pub(crate) fn resolve_configured_binary(
     state: &AppState,
     provider: &str,
     instance_id: &str,
@@ -4398,7 +4320,11 @@ pub(super) fn resolve_configured_binary(
     let default_bin = kind.map(default_binary_for_provider).unwrap_or(provider);
     let requested = inst_bin.or(prov_bin).unwrap_or(default_bin);
 
+    // An OpenCode server that Saint does not start needs no CLI here.
+    let external = provider == "opencode"
+        && opencode::Account::external(&settings, instance_id).is_some();
     resolve_binary_path(requested)
+        .or_else(|| external.then(|| PathBuf::from(requested)))
         .or_else(|| {
             if provider == "antigravity" && requested == "agy" {
                 resolve_binary_path("antigravity")
@@ -5744,26 +5670,19 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
             let connectors = connectors.unwrap_or_default();
             let gateway = gateway.map(|mcp| (mcp.url.as_str(), mcp.token.as_str()));
             let outcome = if provider == "opencode" {
-                let mut account =
-                    opencode::Account::of(&settings, &instance_id, bin_path.clone());
-                let own_model =
-                    crate::self_hosted_models::turn_env(&settings, &instance_id, model.as_deref());
-                match own_model {
-                    Ok(variables) if external_opencode && !variables.is_empty() => {
-                        stream_error = Some("Self-hosted models need the OpenCode server that Saint starts. Clear the server URL of this OpenCode account to use one.".into());
-                        break;
-                    }
-                    Ok(variables) => {
-                        let variables = variables.into_iter();
-                        account
-                            .environment
-                            .extend(variables.map(|(name, value)| (name.to_string(), value)));
-                    }
+                let account = opencode::Account::for_model(
+                    &settings,
+                    &instance_id,
+                    bin_path.clone(),
+                    model.as_deref(),
+                );
+                let account = match account {
+                    Ok(account) => account,
                     Err(message) => {
                         stream_error = Some(message);
                         break;
                     }
-                }
+                };
                 let option = |name: &str| req.model_selection["options"][name].as_str();
                 let turn = opencode::OpenCodeTurn {
                     state: &req.state,

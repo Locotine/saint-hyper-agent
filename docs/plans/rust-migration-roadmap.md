@@ -251,8 +251,41 @@ Cập nhật ngày 22/12/2026. Mục tiêu là Rust hỗ trợ toàn bộ hành 
     - Khác TypeScript: từ 2.6.6 tác tử con chạy nền, nên lượt chỉ kết thúc khi chúng xong và phiên chính đã đọc kết quả; "cho phép cả phiên" chỉ có hiệu lực trong phiên (TypeScript gửi `always`, OpenCode 2 ghi nhớ cho cả dự án); câu trả lời không hợp với biểu mẫu thì huỷ biểu mẫu và báo cảnh báo; hướng dẫn của Saint nằm trong prompt đầu tiên như bản 1, không qua `instructions`.
     - Bản 2 truyền luật của phiên cho tác tử con, nên máy chủ ngoài bản 2 không bị cấm tác tử con.
     - Giới hạn: lệnh shell chạy nền còn lại khi lượt kết thúc sẽ bị tắt cùng máy chủ, như ở bản 1.
+  - [x] Trạng thái và cập nhật provider (`provider_health/`, theo `ProviderHealth.ts`). Xong ngày 22/12/2026.
+    - Mỗi tài khoản được kiểm tra bằng đúng CLI, thư mục và biến môi trường mà lượt sẽ dùng, tối đa 10 giây. Lần kiểm tra hết giờ giữ lại trạng thái tốt gần nhất.
+    - Lỗi đã sửa: Codex dùng model provider riêng bị coi là chưa đăng nhập; tài khoản Codex phụ đọc nhầm `~/.codex/auth.json`; CLI hỏng vẫn báo sẵn sàng; máy chủ OpenCode ngoài bị chặn khi máy không có CLI; cập nhật bỏ qua tài khoản và cách cài, không có giới hạn thời gian; không báo có bản mới.
+    - Khác TypeScript, giữ lại: không rõ đã đăng nhập hay chưa thì vẫn "ready" và không có thông báo; chữ, tên và thứ tự như trước (nhóm E); chỉ hỏi bản mới khi người dùng bấm làm mới; `codex login status` dạng JSON không được đọc.
+    - Đã chạy với Codex 0.179.0, Claude 2.1.353 và `agy` 1.6.0 thật. Chưa chạy cập nhật thật.
+  - [x] Nén ngữ cảnh và nhập hội thoại có sẵn cho Codex và OpenCode. Xong ngày 22/12/2026.
+    - Rust báo Codex không hỗ trợ hai việc này dù server làm được, nên web ẩn chúng. OpenCode chưa có (`opencode/sessions.rs`). Nén thủ công giờ để lại hàng "Context compacted" và chờ tới 5 phút.
+    - Tin nhắn nhập vào không còn lộ khối `<saint_host_context>` của Saint.
+    - Đã chạy OpenCode 1.18.31 và 2.6.6 thật với máy chủ model giả.
+    - Khác TypeScript: từ chối phiên OpenCode thuộc thư mục khác thay vì chuyển thread sang thư mục đó.
+  - [x] Chuyển thread sang provider khác (`provider_handoff.rs`). Xong ngày 22/12/2026.
+    - Lỗi đã sửa: chuyển đi rồi chuyển về Claude thì Claude mở lại phiên cũ, thiếu phần ở giữa; provider đích chưa cài hoặc đã tắt vẫn báo thành công; chuyển được khi lượt đang chạy hoặc đang chờ duyệt.
+    - Khác TypeScript: không mở sẵn phiên của provider đích, chỉ kiểm tra tài khoản đang bật và có CLI.
+  - Các loại hoạt động không đưa sang:
+    - `provider.event.unmapped`: chỉ hiện tên sự kiện nội bộ mà Saint không hiểu.
+    - `provider.*.respond.failed`, `provider.turn.*.failed`, `provider.session.stop.failed`, `provider.task.*.failed`: Rust trả lỗi ngay cho lệnh; yêu cầu còn mở được đóng khi lượt kết thúc hoặc khi khởi động lại.
+    - `turn.steered`: TypeScript chỉ hiện khi nhắn cho tác tử con; web không có đường gửi này.
+  - Bảng so sánh bốn provider trong bản Rust:
+
+    | Việc                            | Codex                                       | Claude                               | Antigravity                       | OpenCode                                                   |
+    | ------------------------------- | ------------------------------------------- | ------------------------------------ | --------------------------------- | ---------------------------------------------------------- |
+    | Cách chạy                       | `codex app-server`, mỗi lượt một tiến trình | tiến trình giữ lại giữa các lượt     | ACP, mỗi lượt một tiến trình      | `opencode serve`, mỗi lượt một máy chủ, hoặc máy chủ ngoài |
+    | Model                           | danh sách từ CLI                            | danh sách từ CLI                     | danh sách từ CLI                  | danh sách từ CLI, model tự host                            |
+    | Mức suy nghĩ                    | có                                          | có                                   | theo từng model                   | theo `variant` của model                                   |
+    | Duyệt quyền                     | thẻ duyệt, câu hỏi, kế hoạch                | thẻ duyệt, câu hỏi, kế hoạch         | thẻ duyệt, biểu mẫu, kế hoạch     | thẻ duyệt, câu hỏi, kế hoạch                               |
+    | Nhắn thêm khi đang chạy (steer) | gửi thẳng vào lượt                          | gửi thẳng vào lượt                   | dừng lượt rồi gửi, như TypeScript | dừng lượt rồi gửi, như TypeScript                          |
+    | Hủy                             | có                                          | có                                   | có                                | có                                                         |
+    | Nối tiếp phiên                  | có                                          | có                                   | có                                | có                                                         |
+    | Mức dùng                        | token, ngữ cảnh, giới hạn tài khoản         | token, ngữ cảnh, bộ nhớ đệm, chi phí | ngữ cảnh                          | token, ngữ cảnh, chi phí                                   |
+    | Nén thủ công                    | có                                          | gửi `/compact`                       | không, như TypeScript             | có                                                         |
+    | Nhập hội thoại                  | có                                          | có                                   | không, như TypeScript             | có                                                         |
+
   - [x] `ProviderRuntimeReconciler.ts` (quét 5 giây một lần để sửa lượt lệch trạng thái) không cần chuyển: trong Rust một tác vụ vừa chạy lượt vừa ghi trạng thái, và `panic = "abort"` khiến server tắt chứ không để lại lượt mồ côi. Phần còn cần là dọn khi khởi động, xem W25.
   - Xong khi: mỗi provider có bảng so sánh model, effort, approval, steer, hủy, resume và usage; khác biệt nào giữ lại thì ghi lý do.
+
 - [x] **W23. Model tự host (Qwen 4).** Người dùng khai báo máy chủ model riêng có API tương thích OpenAI (địa chỉ, khóa, tên model) và dùng nó trong Saint qua OpenCode.
   - Xong khi: khai báo trong Settings, model hiện trong bộ chọn, một lượt chạy tới máy chủ giả đúng địa chỉ, khóa và model; khóa không lộ ra web, log hay tệp cấu hình của người dùng.
   - Đã làm (22/12/2026): `self_hosted_models.rs`, hai ô trong Settings của OpenCode, tài liệu ở `docs/providers.md`. Đã chạy OpenCode 1.18.31 thật với máy chủ giả qua một server Saint cô lập; chưa chạy với Qwen 4 thật.

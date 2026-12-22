@@ -50,7 +50,7 @@ pub(super) fn text(value: &Value, max: usize) -> String {
     clip(value.as_str().unwrap_or_default().trim(), max)
 }
 
-pub(super) fn clip(value: &str, max: usize) -> String {
+pub(crate) fn clip(value: &str, max: usize) -> String {
     value.chars().take(max).collect()
 }
 

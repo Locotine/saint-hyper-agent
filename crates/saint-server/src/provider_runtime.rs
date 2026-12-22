@@ -563,37 +563,25 @@ pub fn has_usable_claude_cli_credentials(
         }
     }
     candidates.push(home_dir.join(".claude").join(".credentials.json"));
-    let now_ms = chrono::Utc::now().timestamp_millis();
+    candidates
+        .iter()
+        .any(|path| claude_credentials_are_usable(path))
+}
 
-    for path in candidates {
-        let Ok(raw) = std::fs::read_to_string(&path) else {
-            continue;
-        };
-        let Ok(val) = serde_json::from_str::<Value>(&raw) else {
-            continue;
-        };
-        let Some(oauth) = val.get("claudeAiOauth").and_then(Value::as_object) else {
-            continue;
-        };
-        let access = oauth
-            .get("accessToken")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let refresh = oauth
-            .get("refreshToken")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        if access.is_none() && refresh.is_none() {
-            continue;
-        }
-        let expires_at = oauth.get("expiresAt").and_then(Value::as_i64);
-        if expires_at.is_none() || expires_at.is_some_and(|e| e > now_ms) || refresh.is_some() {
-            return true;
-        }
-    }
-    false
+/// Whether a Claude `.credentials.json` holds a login that still works or can renew itself.
+pub fn claude_credentials_are_usable(path: &Path) -> bool {
+    let Some(credentials) = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+    else {
+        return false;
+    };
+    let oauth = &credentials["claudeAiOauth"];
+    let has = |key: &str| oauth[key].as_str().is_some_and(|s| !s.trim().is_empty());
+    let expired = oauth["expiresAt"]
+        .as_i64()
+        .is_some_and(|at| at <= chrono::Utc::now().timestamp_millis());
+    has("refreshToken") || (has("accessToken") && !expired)
 }
 
 /// Applies `claudeProcessEnv.ts` rules to a `Command`:
@@ -1699,6 +1687,7 @@ where
                                         "approvalPolicy": approval_policy,
                                         "approvalsReviewer": approvals_reviewer,
                                         "sandbox": sandbox,
+                                        "excludeTurns": true,
                                     }
                                 })).await
                             } else {

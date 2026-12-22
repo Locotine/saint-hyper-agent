@@ -6,7 +6,7 @@ mod assessment;
 mod checklists;
 mod dynamic;
 mod egress;
-mod findings;
+pub(crate) mod findings;
 mod install;
 mod inventory;
 mod parsers;

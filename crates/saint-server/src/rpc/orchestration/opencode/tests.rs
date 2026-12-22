@@ -767,3 +767,51 @@ async fn version_2_runs_its_commands() {
     ended(&f, 1).await;
     assert_eq!(said(&f), ["fine"]);
 }
+
+#[tokio::test]
+async fn an_idle_conversation_is_compacted_and_an_existing_one_imported() {
+    use crate::rpc::project_import::{compact_thread, import_thread};
+    let (f, fake) = opencode("full-access").await;
+    let folder = f.root.join("ws").to_string_lossy().to_string();
+    let now = now_iso();
+    let project = |db: &saint_sqlite::SqliteStore| {
+        db.upsert_project(
+            "p-1", "project", "P", &folder, None, "[]", false, None, &now, &now,
+        )
+    };
+    project(&f.state.db.as_ref().unwrap().lock().unwrap()).unwrap();
+    let message = |id: &str, role: &str, parts: Value, at: u64| json!({ "info": { "id": id, "role": role, "time": { "created": at } }, "parts": parts });
+    let texts = |text: &str| json!([{ "type": "text", "text": text }]);
+    let mut summary = message("m3", "assistant", texts("a summary"), 1_797_000_002_000);
+    summary["info"]["summary"] = json!(true);
+    let saved = json!([
+        message(
+            "m1",
+            "user",
+            json!([{ "type": "text", "text": "ask" }, { "type": "text", "text": "hidden", "synthetic": true }]),
+            1_797_000_000_000
+        ),
+        message("m2", "assistant", texts("answer"), 1_797_000_001_000),
+        summary,
+    ]);
+    fake.answer("GET /session/ses_1/message", 200, saved);
+    let elsewhere = json!({ "id": "ses_1", "directory": "/elsewhere" });
+    fake.answer("GET /session/ses_1", 200, elsewhere);
+    let wanted = json!({ "threadId": THREAD, "externalId": "ses_1" });
+    let refused = import_thread(&f.state, &wanted).await.unwrap_err();
+    assert!(refused.message.contains("another folder"), "{refused:?}");
+    let session = json!({ "id": "ses_1", "directory": folder });
+    fake.answer("GET /session/ses_1", 200, session);
+    import_thread(&f.state, &wanted).await.unwrap();
+    assert_eq!(said(&f), ["answer"]);
+
+    compact_thread(&f.state, THREAD).await.unwrap();
+    let model = json!({ "providerID": "p", "modelID": "m" });
+    assert_eq!(fake.got("POST /session/ses_1/summarize"), [model]);
+    assert_eq!(f.payloads("context-compaction").len(), 1);
+    let failed = json!([{ "info": { "error": { "data": { "message": "too long" } } } }]);
+    fake.answer("GET /session/ses_1/message", 200, failed);
+    let refused = compact_thread(&f.state, THREAD).await.unwrap_err();
+    assert!(refused.message.contains("too long"), "{refused:?}");
+    assert_eq!(f.payloads("context-compaction").len(), 1);
+}

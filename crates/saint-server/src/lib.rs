@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 pub mod agent_gateway;
 pub mod auth;
+mod bounded_command;
 pub mod client_access;
 pub mod config;
 pub mod db_routes;
@@ -32,6 +33,7 @@ pub mod process_diagnostics;
 pub mod project_agent;
 pub(crate) mod project_agent_documents;
 pub mod project_agent_library;
+pub(crate) mod provider_health;
 pub(crate) mod provider_instances;
 mod claude_cache;
 pub mod cyber_security;
@@ -173,6 +175,7 @@ pub struct AppState {
         Arc<std::sync::RwLock<Option<(std::time::Instant, serde_json::Value)>>>,
     /// Held while provider CLIs are probed so concurrent cold callers share one probe.
     pub provider_statuses_refresh: Arc<std::sync::Mutex<()>>,
+    pub(crate) provider_updates: Arc<provider_health::updates::Updates>,
     pub editors_cache: Arc<std::sync::OnceLock<Vec<String>>>,
     pub claude_sessions: Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
     pub editor: crate::rpc::editor::EditorIntelligenceRuntime,
@@ -380,6 +383,7 @@ impl AppState {
             settings_cache: Arc::new(std::sync::RwLock::new(None)),
             provider_statuses_cache: Arc::new(std::sync::RwLock::new(None)),
             provider_statuses_refresh: Arc::new(std::sync::Mutex::new(())),
+            provider_updates: Default::default(),
             editors_cache: Arc::new(std::sync::OnceLock::new()),
             claude_sessions: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             editor: crate::rpc::editor::EditorIntelligenceRuntime::new(),

@@ -4,7 +4,6 @@
 //! the application's own limits, and its summary says so.
 
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::time::Duration;
 
 use saint_providers::generic_cli::resolve_binary_path;
@@ -16,7 +15,7 @@ use super::inventory::{read_start, Inventory};
 use super::parsers::keep_worst;
 use super::registry::{Context, LocalTarget, Scanner};
 use super::sandbox::{self, Kind};
-use crate::rpc::features::flow_gate::{kill_gate_tree, read_limited, KILL_DRAIN_GRACE};
+use crate::bounded_command;
 
 const MAX_REPORT_BYTES: usize = 32 * 1024 * 1024;
 const OFFLINE_TIMEOUT: Duration = Duration::from_secs(3 * 60);
@@ -203,71 +202,6 @@ fn environment(scratch: &Path, home: &Path) -> Vec<(&'static str, std::ffi::OsSt
     env
 }
 
-struct Finished {
-    /// `None` when it was stopped at the time limit or by a signal.
-    code: Option<i32>,
-    timed_out: bool,
-    stdout: String,
-    stderr: String,
-}
-
-async fn execute(
-    mut command: tokio::process::Command,
-    limit: Duration,
-) -> std::io::Result<Finished> {
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    // Its own process group, so a kill reaches every process the scanner started.
-    #[cfg(unix)]
-    command.process_group(0);
-    let (mut child, tree) = saint_providers::process_tree::spawn(&mut command)?;
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
-    let read = tokio::spawn(async move {
-        let out = async {
-            match stdout {
-                Some(pipe) => read_limited(pipe, MAX_REPORT_BYTES).await,
-                None => Vec::new(),
-            }
-        };
-        let err = async {
-            match stderr {
-                Some(pipe) => read_limited(pipe, MAX_REPORT_BYTES).await,
-                None => Vec::new(),
-            }
-        };
-        tokio::join!(out, err)
-    });
-    let ended = tokio::time::timeout(limit, child.wait()).await;
-    let timed_out = ended.is_err();
-    let code = match ended {
-        Ok(status) => status?.code(),
-        Err(_) => {
-            kill_gate_tree(&mut child, &tree);
-            child.wait().await?;
-            None
-        }
-    };
-    // A process outside the tree could keep a pipe open; do not wait on it forever.
-    let reader = read.abort_handle();
-    let (out, err) = match tokio::time::timeout(KILL_DRAIN_GRACE, read).await {
-        Ok(read) => read.unwrap_or_default(),
-        Err(_) => {
-            reader.abort();
-            return Err(std::io::Error::other("Its output could not be read."));
-        }
-    };
-    Ok(Finished {
-        code,
-        timed_out,
-        stdout: String::from_utf8_lossy(&out).into_owned(),
-        stderr: String::from_utf8_lossy(&err).into_owned(),
-    })
-}
-
 /// bwrap's own messages when the system will not let it build a sandbox.
 fn sandbox_was_refused(stderr: &str) -> bool {
     let stderr = stderr.to_lowercase();
@@ -403,7 +337,8 @@ async fn run_binary(
     } else {
         ONLINE_TIMEOUT
     };
-    let finished = execute(command, limit).await?;
+    let finished =
+        bounded_command::run(command, tokio::time::sleep(limit), MAX_REPORT_BYTES).await?;
     let refused = egress
         .map(|egress| egress.refused())
         .filter(|hosts| !hosts.is_empty())
@@ -413,7 +348,7 @@ async fn run_binary(
         parts.join("; ")
     };
 
-    if finished.timed_out {
+    if finished.stopped {
         let summary = describe(vec![Some("Timed out before it finished.".into()), refused]);
         return Ok(Outcome::new(Status::Failed, summary));
     }

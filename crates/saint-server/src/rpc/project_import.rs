@@ -27,7 +27,7 @@ use uuid::Uuid;
 
 use super::{
     orchestration::{
-        dispatch_command_scoped, emit_domain_event, emit_shell_thread_upserted,
+        dispatch_command_scoped, emit_domain_event, emit_shell_thread_upserted, opencode,
         resolve_configured_binary,
     },
     server_and_provider::{codex_home, load_settings},
@@ -36,6 +36,7 @@ use crate::{rpc_ws::RpcError, AppState};
 
 const CODEX: &str = "codex";
 const CLAUDE: &str = "claudeAgent";
+const OPENCODE: &str = "opencode";
 const IMPORT_PROVIDERS: [&str; 2] = [CODEX, CLAUDE];
 const CATALOG_TTL: Duration = Duration::from_secs(30 * 60);
 const IMPORT_RUNTIME_MODE: &str = "approval-required";
@@ -1608,10 +1609,10 @@ struct ImportSource {
 }
 
 fn provider_display_name(provider: &str) -> &'static str {
-    if provider == CODEX {
-        "Codex"
-    } else {
-        "Claude"
+    match provider {
+        CODEX => "Codex",
+        OPENCODE => "OpenCode",
+        _ => "Claude",
     }
 }
 
@@ -2358,12 +2359,21 @@ fn finalize_imported_messages(
     messages
         .into_iter()
         .filter_map(|m| {
+            // The first message of a conversation that Saint started.
+            let text = if m.role == "user" {
+                crate::harness_policy::without_host_context(&m.text)
+            } else {
+                &m.text
+            };
+            if text.is_empty() {
+                return None;
+            }
             let created = m.created_at.unwrap_or(previous + 1).max(previous + 1);
             previous = created;
             Some(ImportedMessage {
                 message_id: m.message_id,
                 role: m.role.to_string(),
-                text: m.text,
+                text: text.to_string(),
                 created_at: iso_from_millis(created)?,
                 updated_at: iso_from_millis(created.max(m.updated_at.unwrap_or(created)))?,
             })
@@ -2464,6 +2474,28 @@ fn map_codex_turns(
         }
     }
     finalize_imported_messages(pending, imported_at)
+}
+
+fn map_opencode_messages(
+    thread_id: &str,
+    imported_at: &str,
+    said: Vec<opencode::SavedMessage>,
+) -> Vec<ImportedMessage> {
+    let pending = said.into_iter().enumerate().map(|(index, said)| {
+        let id = if said.id.is_empty() {
+            index.to_string()
+        } else {
+            said.id
+        };
+        PendingMessage {
+            message_id: format!("import:{thread_id}:opencode:{id}"),
+            role: if said.by_user { "user" } else { "assistant" },
+            text: said.text,
+            created_at: said.at,
+            updated_at: None,
+        }
+    });
+    finalize_imported_messages(pending.collect(), imported_at)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2877,7 +2909,12 @@ impl CodexAppServer {
         // requested thread is compacted. The notification can arrive first.
         let mut waiting = method == "thread/compact/start";
         let mut acknowledged = None;
-        let response = tokio::time::timeout(CODEX_RPC_TIMEOUT, async {
+        let limit = if waiting {
+            opencode::COMPACT_LIMIT
+        } else {
+            CODEX_RPC_TIMEOUT
+        };
+        let response = tokio::time::timeout(limit, async {
             loop {
                 let line = self
                     .lines
@@ -3648,7 +3685,7 @@ async fn compact_bound_thread(
     cwd: &Path,
     binding: ExistingBinding,
 ) -> Result<Value, RpcError> {
-    if binding.provider != CODEX {
+    if !matches!(binding.provider.as_str(), CODEX | OPENCODE) {
         return Err(RpcError::with_code(
             format!(
                 "Context compaction is unavailable for provider '{}'.",
@@ -3662,6 +3699,11 @@ async fn compact_bound_thread(
         return Err(import_error(
             "Wait for the conversation to become idle before compacting.",
         ));
+    }
+    if binding.provider == OPENCODE {
+        compact_opencode_thread(state, id, cwd, &binding).await?;
+        show_compaction(state, id);
+        return Ok(Value::Null);
     }
     let native = native_import_id(CODEX, &binding.cursor)
         .ok_or_else(|| import_error("Missing Codex resume thread ID."))?;
@@ -3684,7 +3726,47 @@ async fn compact_bound_thread(
     }
     .await;
     server.shutdown().await;
-    result.map_err(import_error)
+    let result = result.map_err(import_error)?;
+    show_compaction(state, id);
+    Ok(result)
+}
+
+/// The row that a compaction during a turn leaves too.
+fn show_compaction(state: &AppState, id: &str) {
+    let (tone, kind, summary, payload) = crate::codex_notices::compaction(true);
+    super::orchestration::emit_activity(state, id, "", tone, kind, &summary, payload);
+}
+
+async fn compact_opencode_thread(
+    state: &AppState,
+    id: &str,
+    cwd: &Path,
+    binding: &ExistingBinding,
+) -> Result<(), RpcError> {
+    let session = native_import_id(OPENCODE, &binding.cursor)
+        .ok_or_else(|| import_error("Missing OpenCode session ID."))?;
+    let thread = with_db(state, |db| db.get_thread_shell_json(id).map_err(sql_error))?;
+    let selection = thread.map(|mut thread| thread["modelSelection"].take());
+    let selection = selection.filter(|selection| selection["provider"] == OPENCODE);
+    let selection = selection.unwrap_or_default();
+    let model = selection["model"].as_str().unwrap_or_default();
+    let instance = binding.instance.as_deref().unwrap_or(OPENCODE);
+    let account = opencode_account(state, instance, Some(model))?;
+    opencode::compact(state, &account, &cwd.to_string_lossy(), &session, model)
+        .await
+        .map_err(import_error)
+}
+
+fn opencode_account(
+    state: &AppState,
+    instance: &str,
+    model: Option<&str>,
+) -> Result<opencode::Account, RpcError> {
+    let binary = resolve_configured_binary(state, OPENCODE, instance);
+    let (binary, _) =
+        binary.ok_or_else(|| import_error("OpenCode CLI is not installed on this host."))?;
+    let settings = load_settings(state);
+    opencode::Account::for_model(&settings, instance, binary, model).map_err(import_error)
 }
 
 #[tokio::test]
@@ -4179,6 +4261,7 @@ pub(super) async fn import_thread(state: &AppState, payload: &Value) -> Result<V
     let provider = match selection["provider"].as_str() {
         Some(CLAUDE) => CLAUDE,
         Some(CODEX) => CODEX,
+        Some(OPENCODE) => OPENCODE,
         _ => {
             return Err(RpcError::with_code(
                 "Thread import is unavailable for this provider.",
@@ -4223,6 +4306,14 @@ pub(super) async fn import_thread(state: &AppState, payload: &Value) -> Result<V
         (
             external.clone(),
             map_claude_messages(&id, &imported_at, &chain),
+        )
+    } else if provider == OPENCODE {
+        let account = opencode_account(state, instance, None)?;
+        let said = opencode::read(state, &account, &cwd, &external).await;
+        let said = said.map_err(import_error)?;
+        (
+            external.clone(),
+            map_opencode_messages(&id, &imported_at, said),
         )
     } else {
         source.home.map_err(import_error)?;

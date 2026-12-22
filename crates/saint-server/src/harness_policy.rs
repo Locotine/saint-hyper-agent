@@ -95,6 +95,15 @@ pub fn saint_host_context(capabilities: HarnessCapabilities) -> String {
     )
 }
 
+/// What the user wrote in a message that Saint sent with its context in front.
+pub fn without_host_context(message: &str) -> &str {
+    let after = message
+        .trim_start()
+        .strip_prefix("<saint_host_context>")
+        .and_then(|rest| rest.split_once("</saint_host_context>"));
+    after.map_or(message, |(_, said)| said.trim_start())
+}
+
 /// Claude's `--append-system-prompt` (TypeScript `buildEmbeddedClaudeSystemPromptAppend`).
 pub fn claude_system_prompt_append(capabilities: HarnessCapabilities) -> String {
     [
@@ -387,6 +396,12 @@ mod tests {
         let policy = render_saint_harness_policy(writable);
         assert!(policy.contains("saint_patch_symbol") && policy.contains("saint_run_check"));
         assert!(!HarnessCapabilities::for_provider("gemini", true, true).gateway_control);
-        assert!(saint_host_context(writable).starts_with("<saint_host_context>\n"));
+        let context = saint_host_context(writable);
+        assert!(context.starts_with("<saint_host_context>\n"));
+        assert_eq!(
+            without_host_context(&format!("{context}\n\nhello")),
+            "hello"
+        );
+        assert_eq!(without_host_context(" as is"), " as is");
     }
 }
