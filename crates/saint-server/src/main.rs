@@ -163,40 +163,12 @@ async fn shutdown_signal(state: AppState) {
         }
     };
 
-    let idle_exit = async move {
-        let idle_ms = std::env::var("SAINT_IDLE_EXIT_MS")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .filter(|&ms| ms > 0);
-        let Some(idle_ms) = idle_ms else {
-            std::future::pending::<()>().await;
-            return;
-        };
-        let idle_dur = std::time::Duration::from_millis(idle_ms);
-        let mut interval = tokio::time::interval(std::time::Duration::from_secs(10));
-        loop {
-            interval.tick().await;
-            let active = state
-                .active_ws_connections
-                .load(std::sync::atomic::Ordering::SeqCst);
-            if active > 0 {
-                continue;
-            }
-            let elapsed = state
-                .last_ws_activity_at
-                .lock()
-                .map(|t| t.elapsed())
-                .unwrap_or_default();
-            if elapsed >= idle_dur {
-                break;
-            }
-        }
-    };
+    let idle_exit = saint_server::idle_exit::wait(state);
 
     tokio::select! {
         _ = ctrl_c => tracing::info!("saint-server received SIGINT"),
         _ = terminate => tracing::info!("saint-server received SIGTERM"),
         _ = parent_stdin_eof => tracing::info!("saint-server parent stdin closed; shutting down"),
-        _ = idle_exit => tracing::info!("saint-server idle timeout reached with 0 active clients; shutting down"),
+        _ = idle_exit => tracing::info!("saint-server had no clients or work for a while; shutting down"),
     }
 }

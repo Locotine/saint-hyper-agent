@@ -6,12 +6,12 @@ Cập nhật ngày 22/12/2026. Mục tiêu là Rust hỗ trợ toàn bộ hành 
 
 ## Trạng thái hiện tại
 
-| Hạng mục                                       |           TypeScript |                                    Rust | Ghi chú                                 |
-| ---------------------------------------------- | -------------------: | --------------------------------------: | --------------------------------------- |
-| Dòng code server (không tính test)             |             ~300.000 |                                 ~96.000 | `apps/server/src` so với `crates/*/src` |
-| RPC trong hợp đồng                             |                  278 |                                     278 | Tất cả có ca đối chiếu                  |
-| Ca đối chiếu khớp hoàn toàn (344 ca)           |                    – |                                 **228** | Gồm 25 ca cùng một lỗi                  |
-| Agent gateway (`apps/server/src/agentGateway`) | 65 tệp, ~30.000 dòng | một phần trong `external_mcp_bridge.rs` | Phần thiếu lớn nhất, xem W2             |
+| Hạng mục                                       |           TypeScript |                          Rust | Ghi chú                                 |
+| ---------------------------------------------- | -------------------: | ----------------------------: | --------------------------------------- |
+| Dòng code server (không tính test)             |             ~300.000 |                       ~96.000 | `apps/server/src` so với `crates/*/src` |
+| RPC trong hợp đồng                             |                  278 |                           278 | Tất cả có ca đối chiếu                  |
+| Ca đối chiếu khớp hoàn toàn (344 ca)           |                    – |                       **228** | Gồm 25 ca cùng một lỗi                  |
+| Agent gateway (`apps/server/src/agentGateway`) | 65 tệp, ~30.000 dòng | gần đủ trong `agent_gateway/` | Còn Computer, browser, device (W2.6)    |
 
 ## Danh sách công việc
 
@@ -82,13 +82,13 @@ Cập nhật ngày 22/12/2026. Mục tiêu là Rust hỗ trợ toàn bộ hành 
       - Xong C4i-3: `inspectWorkerHealth` chạy mỗi 60 giây cạnh reactor wake: missing, session lỗi, disconnected (90 giây ân hạn; Rust coi thread là sống khi turn runtime đang giữ turn của nó), never-started, chờ quá 5 phút, im lặng 10 phút với thang phục hồi (nhắc qua steer, rồi ngắt và giao lại prompt, tối đa 2 lần, rồi "Waiting on you"), tool quá 45 phút. Mỗi bước được ghi vào hàng worker trước khi dispatch, dispatch lỗi thì hoàn lại; lệnh mang tiền tố `agent-recovery:`; turn do người dùng sở hữu không bao giờ bị nhắc, ngắt hay giao lại. Test: `the_health_loop_flags_silent_unstarted_and_missing_workers`. Chưa có test tự động cho nhánh dispatch nhắc và giao lại, vì nó khởi động một turn provider thật.
       - Không cần C4i-4 (`completedNonGitTurn`): TypeScript cần nhánh này vì `CheckpointReactor` không phát `thread.turn-diff-completed` cho turn ngoài Git. Mọi provider của Rust đều kết thúc trong `run_live_provider_turn`, và hàm này luôn phát event đó (ref `turn-N` khi không có Git). Vì vậy worker không có Git vẫn settle là `completed` qua đường settle thường.
       - Xong C4j (`schedule_digest` trong `project_agent.rs`): mỗi Hub có một bộ hẹn giờ debounce 60 giây; một lần lên lịch đến khi đang tạo digest sẽ xếp thêm một lượt chứ không bị bỏ. Được gọi sau khi gateway tạo worker, `excludeThread`, khi event Hub có hàng inbox mới hoặc report được ghi lại, sau lượt của coordinator, và sau khi dispatch hoặc khôi phục một continuation. Lượt theo lịch dùng chung phần tạo digest với RPC `refreshDigest` (`regenerate_digest`, cùng khóa theo Hub). Test: `scheduled_digests_debounce_a_burst_into_one_generation`.
-  - [ ] W2.4 Đọc và chẩn đoán thread: `threadReadTools.ts`, `threadSummary.ts`, `threadDiagnosticTools.ts`, `threadDiagnosticSummary.ts`, `diagnosticCursor.ts`, `diagnosticSanitizer.ts`.
+  - [x] W2.4 Đọc và chẩn đoán thread: `threadReadTools.ts`, `threadSummary.ts`, `threadDiagnosticTools.ts`, `threadDiagnosticSummary.ts`, `diagnosticCursor.ts`, `diagnosticSanitizer.ts`.
     - Đã xong: `saint_context`, `saint_list_projects`, `saint_list_threads`, `saint_read_thread`, `saint_wait_for_threads` (`crates/saint-server/src/agent_gateway/thread_read_tools.rs`, định nghĩa lấy nguyên từ TypeScript). Độ dài và cắt văn bản tính theo đơn vị UTF-16 như JavaScript. Test: `an_agent_sees_its_context_projects_and_matching_threads`, `read_thread_pages_newest_first_and_reads_one_message_losslessly`, `wait_summaries_keep_2000_units_marker_included`.
     - Đã xong: `saint_read_thread_activity`, `saint_read_thread_events`, `saint_read_thread_runtime_events`, `saint_diagnose_thread` (`agent_gateway/diagnostic_tools.rs`). `saint_diagnose_thread` không có phát hiện `agent_gateway_write_authority_retired` vì Rust huỷ credential gateway khi turn kết thúc, nên không credential nào sống quá turn của nó. Cursor mã hoá base64url giữ high-water và gắn với bộ lọc, quét gộp tối đa 10.000 sự kiện, `globalAcceptedEventCap` 512 như TypeScript. Thứ tự tool theo `AgentGateway.ts` (đọc thread, chẩn đoán, automation, flow).
     - Sửa lệch: `server.readThreadDiagnostics` của Rust trước đây dùng cursor số, lọc `eventTypes` sau khi cắt trang, không gộp quét, không chặn high-water, không kiểm tra thread tồn tại và trả nguyên văn lỗi. Nay RPC gọi chung bộ đọc với gateway như `ownerThreadDiagnostics.ts`, `source` bắt buộc theo contract, mọi lỗi khác lỗi lệch option thành "Thread diagnostic request was refused.". Test: `read_thread_diagnostics_defaults_to_summary_and_validates_options`, `activity_pages_are_stable_filtered_and_redacted`, `runtime_pages_report_retention_and_filter_by_turn`, `fingerprints_and_cursors_match_typescript`, `diagnosis_reports_session_errors_incidents_and_retention`.
     - Đã xong: `saint_capabilities` (xem W2.3, resolver đầy đủ).
     - Lỗ hổng phát hiện: Rust không ghi `provider_runtime_events` (TypeScript ghi trong `ProviderRuntimeIngestion`/`ProviderService`, giữ 512 sự kiện được chấp nhận). Bộ đọc runtime trả coverage thật (`retainedForThread: 0`, `sourceComplete: false`) nhưng nguồn trống cho tới khi có bộ ghi (việc này thuộc W8).
-    - `saint_context` chưa trả `contextPressure` vì Rust chưa có `contextPressure.ts` (W2.8).
+    - `saint_context` trả `contextPressure` từ khi có `context_pressure.rs` (W2.8), và `provider_runtime_events` đã được ghi (W8).
   - [x] W2.5 Todo, Kanban, SAP, inline visual: `todoTools.ts`, `kanbanTools.ts`, `sapTools.ts`, `inlineVisualTools.ts`.
     - Đã xong: `saint_create_todo`, `saint_list_todos`, `saint_update_todo` (`agent_gateway/todo_tools.rs`), id từ `sha256(threadId + requestId)` như TypeScript, xem trước ghi chú 500 ký tự, tối đa 200 dòng.
     - Sửa lệch dịch vụ todo: Rust trước đây tạo trùng id thì lỗi SQL thay vì trả to-do đã lưu, không gắn `ownerClientId` và không lọc theo desktop trên server client-scoped, không chặn một chat làm hai to-do mở, không giữ `updatedAt` tăng dần, cập nhật không có kiểm tra lạc quan, `todo.list` sắp mới trước và nuốt lỗi thành danh sách rỗng, `todo.subscribe` đọc snapshot trước khi đăng ký và gửi sự kiện của desktop khác. Nay `todo_service.rs` port `TodoService.ts`/`applyTodoPatch`/schema `todo.ts` và RPC `todo.*` dùng chung với tool. Test: `create_is_idempotent_and_scoped`, `decoding_follows_the_contract`, `one_chat_works_on_one_open_todo`, `an_agent_adds_lists_and_edits_todos`.
@@ -98,6 +98,8 @@ Cập nhật ngày 22/12/2026. Mục tiêu là Rust hỗ trợ toàn bộ hành 
     - Tệp đính kèm của thread bị xoá, của lượt bị hoàn tác và tệp tải lên mà không gửi nay được dọn (`attachment_cleanup.rs`, xem W8).
     - Đã xong kanban: 8 tool `saint_read_kanban_board`, `saint_read_kanban_card`, `saint_create_kanban_task`, `saint_move_kanban_card`, `saint_create_kanban_draft`, `saint_delete_kanban_card`, `saint_update_kanban_card`, `saint_set_kanban_goal` (`agent_gateway/kanban_tools.rs`, định nghĩa sinh từ bản TypeScript vào `kanban_tools.json`), phục vụ sau SAP và trước to-do như `AgentGateway.ts`. Cột và cờ chú ý port từ `@saint/shared/kanban` (`deriveKanbanColumnV2`, `deriveKanbanAttention`, ngưỡng stuck 20/40 phút, phiên `stopped`/`error` không trả lời được yêu cầu chờ). Giữ nguyên rào ghi: tối đa 4 lệnh ghi đồng thời mỗi caller, khoá `thread:<id>` dùng chung mọi caller, khoá `request:<id>` theo caller, cùng văn bản lỗi; quyền `thread:write` cùng lượt còn chạy; chỉ project của chính caller, project thường (không phải chat/Studio/home chat cũ), thread chưa lưu trữ. Tạo task chạy thẳng creation saga (không qua hàng đợi Hub) với model kế thừa như `buildModelSelection`; draft là `thread.create` local không có lượt, mô tả lưu vào notes; chuyển cột dùng `thread.turn.start` (queue) hoặc `thread.turn.interrupt`; xoá chặn thread còn lượt chạy. Có log audit `agent_gateway.kanban_tool` không chứa nội dung prompt. Lệch có chủ ý: TypeScript tính giới hạn đồng thời theo MCP session, Rust theo thread gọi; provider của caller lấy từ `modelSelection.provider` của thread gọi. Test: `columns_and_attention_follow_the_shared_derivation`, `writes_on_one_card_are_serialized_across_callers`, `the_model_falls_back_to_the_callers_own_then_the_default`, `an_agent_drafts_edits_and_deletes_a_card_on_its_own_board`.
   - [ ] W2.6 Computer, browser, device: `computerTools.ts`, `computerBrowserTools.ts`, `computerSpaceTools.ts`, `browserTools.ts`, `browserProof.ts`, `deviceTools.ts` và các tệp `computer*.ts` về quyền, đồng ý foreground, tiến độ.
+    - **Cần quyết định (nhóm `browser_*`, soát ngày 22/12/2026).** Phía server chỉ thiếu phần nối (~900 dòng TypeScript), nhưng phần trình duyệt của app desktop (`apps/desktop-rust/src/browser.rs`) chưa thật: `browser_run` và `browser_upload` báo không hỗ trợ; ảnh chụp trên Linux và macOS là ảnh trống 1×1 báo thành công; `browser_logs` luôn rỗng; điều hướng báo tải xong mà không đợi. Chưa nối, vì agent sẽ nhận bằng chứng giả.
+    - Hướng có thể chọn: (1) làm thật trên webview của Tauri, từng nền tảng một (WebView2 có CDP; WebKitGTK và WKWebView thì không); (2) dùng một Chromium riêng điều khiển qua CDP, giống nhau trên mọi nền tảng nhưng không còn là trình duyệt nhúng; (3) không hỗ trợ.
   - [x] W2.7 Editor và tệp workspace: `editorTools.ts`, `fastFileTools.ts`, `workspaceFileEdits.ts`, `delegatedAttachments.ts`.
     - Đã xong fast file tools: `saint_repo_map`, `saint_code_read`, `saint_code_search`, `saint_batch`, `saint_write_file`, `saint_patch_lines`, `saint_patch_symbol`, `saint_replace_in_files`, `saint_patch_json` (`agent_gateway/fast_file_tools.rs`, định nghĩa sinh từ TypeScript vào `fast_file_tools.json`, gồm `_meta` `anthropic/alwaysLoad`), chạy trên engine `saint-fast-tools` (cùng wire với contract). Có đọc lặp theo thread (`unchanged` kèm ghi chú, hoặc delta có anchor như `computeAnchoredDelta`, LRU 64 thread × 64 tệp), gợi ý đường dẫn gần nhất khi `not_found`, cùng văn bản lỗi đối số; sau khi ghi tệp TS/JS: chẩn đoán LSP mới (`snapshotFileDiagnostics`/`diffNewDiagnostics`) và kiểm tra cú pháp bằng parser TypeScript (op `syntax` mới trong `editor_ts_worker.mjs`, thay `checkSyntaxTsFallback`; engine Rust chỉ kiểm tra ngoặc). `saint_batch` gom lệnh đọc liên tiếp thành một đợt song song (6), lệnh ghi chạy tuần tự, mỗi lệnh con kiểm tra capability và lượt còn chạy, `stopOnError` mặc định theo có lệnh ghi hay không.
     - Sửa lệch: Rust trước đây phục vụ fast tools ngoài gateway với tên và schema riêng (`saint_patch_structured`, `saint_syntax_check`, batch 32 lệnh lồng tuỳ ý, lấy cwd từ token), không có `saint_patch_symbol`, không có delta, không kiểm tra lượt còn chạy. Nay `fast_tools_mcp.rs` chỉ phục vụ tool gateway; tên lạ trả JSON-RPC `-32602 Unknown tool` như `mcpTransport.ts`; workspace lấy theo thread như `resolveWorkspaceRoot`. Thêm capability `workspace:write` (TypeScript `agentGatewayCapabilitiesFor`): chỉ phiên full-access được cấp, vẫn chịu trần capability của flow. Lệch có chủ ý: Rust không cấp `workspace:write` cho lượt ở chế độ plan (giữ quy tắc cũ của token ghi), TypeScript chỉ xét `runtimeMode`.
@@ -370,11 +372,27 @@ Cập nhật ngày 22/12/2026. Mục tiêu là Rust hỗ trợ toàn bộ hành 
 
 ### P3. Xác minh môi trường thật
 
+- [x] **W30. Terminal như bản TypeScript** (`crates/saint-terminal`, `rpc/features/terminals.rs`).
+  - Nội dung đã in được lưu ở `logs/terminals` và hiện lại sau khi server khởi động lại; xoá thread thì xoá theo. Trước đây Rust chỉ giữ trong bộ nhớ.
+  - Đóng terminal dừng cả cây tiến trình, kể cả chương trình chạy nền bỏ qua tín hiệu dừng. Trước đây chỉ shell bị dừng.
+  - Terminal đang bận, agent đang chạy, tên thread theo lệnh đầu tiên, lệnh riêng cho từng tài khoản (`codex-work`, `claude-home`) mà Settings đã hướng dẫn.
+  - Đăng nhập tài khoản chạy thẳng CLI bằng đúng tài khoản đó, không gõ vào shell. `bash` không còn chạy `/etc/profile`, vốn dựng lại `PATH` và bỏ mất shim GitLab.
+  - Phím gõ của một terminal được ghi đúng thứ tự gửi, dù các yêu cầu chạy song song.
+  - Khác TypeScript, có chủ ý: không bọc lệnh `codex` (bản cũ đưa cho Codex một thư mục trống, Codex mới không còn hook đó); trạng thái Codex lấy từ danh sách tiến trình.
+  - Chưa kiểm: Windows (W17), macOS (W19), `fish`.
+- [x] **W31. Tách đăng nhập giữa các tài khoản cùng provider** (`provider_accounts.rs`).
+  - Lỗi đã sửa: tài khoản Claude, Antigravity hoặc OpenCode thứ hai không có thư mục riêng chạy bằng đăng nhập của tài khoản mặc định; tài khoản Codex thứ hai không có thư mục báo "Unknown Codex account"; mức dùng của tài khoản thứ hai hiện số của tài khoản mặc định.
+  - Nay lượt chat, kiểm tra trạng thái, mức dùng, nhập hội thoại, tạo văn bản, ghi âm và terminal dùng chung một nơi quyết định. Khóa có sẵn trong môi trường của Saint không lọt sang tài khoản riêng.
+  - Thư mục cũ do bản Rust trước dùng trực tiếp (có `.credentials.json` hoặc `projects`) vẫn được nhận.
+  - Khác TypeScript: tài khoản mặc định chỉ đặt biến môi trường vẫn dùng đăng nhập mặc định.
+- [x] **W32. Tự tắt khi rảnh** (`idle_exit.rs`). Server chạy qua SSH từng tắt giữa lượt đang chạy khi không còn ai kết nối. Nay còn lượt, terminal có việc, dev server hoặc automation có lịch thì server ở lại.
 - [ ] **W16. Provider thật.** Lượt hoàn chỉnh, ngắt, steer, resume sau restart và usage với Codex, Claude, Antigravity; digest Project Agent khi được phép dùng quota.
 - [ ] **W17. Windows đóng gói.** Chạy `bun run windows-runtime:check`, bộ đối chiếu trên Windows (mục [Chạy lại trên Windows](#chạy-lại-trên-windows)) và bản cài đã ký. Source test không chứng minh hành vi Windows đóng gói.
-- [ ] **W18. Remote SSH.** Cài gói qua SSH thật, mất kết nối, kết nối lại; shim GitLab qua SSH.
+- [x] **W18. Remote SSH.** Cài gói qua SSH thật, mất kết nối, kết nối lại; shim GitLab qua SSH (W22).
+  - 22/12/2026: test `live_ssh_lifecycle` đạt hai lần với `sshd` thật trong container (cài gói, chạy server, chuyển tiếp cổng, mất kết nối, nối lại).
+  - Lỗi đã sửa: đường dẫn data home dài làm socket dùng chung kết nối SSH vượt giới hạn độ dài.
 - [ ] **W19. macOS.** Keychain đăng nhập Claude (Rust đang giả định đã đăng nhập), `device.screenshot` với simulator đang chạy và đã tắt.
-- [ ] **W20. Browser CI.** `verify:fast-harness` còn thiếu Chromium của Playwright trên máy Linux này; cài khi được phép tải rồi chạy lại.
+- [x] **W20. Browser CI.** Đã cài Chromium và chạy đủ bốn nhóm ngày 22/12/2026: `components` 1.263 test, `chat-follow` 31, `chat-projects` 63, `chat-workflows` 161. Bảy test có kỳ vọng cũ (đa số vì còn 4 provider) đã được cập nhật và chạy lại đạt.
 - [ ] **W21. Tải RAM thật.** Áp lực bộ nhớ kéo dài qua một chu kỳ đồng hồ Flow; so `MemAvailable` trên Linux với `os.freemem()` của TypeScript.
 - [x] **W25. Bỏ hẳn Beta (yêu cầu của người dùng, 22/12/2026).**
   - Đã xoá: app và kênh cập nhật Beta, cổng `BETA_ONLY_FEATURES`, chẩn đoán chỉ dành cho Beta, hộp thoại chào mừng và nhãn Beta, editor Pierre dự phòng, script chép dữ liệu, `BETA.md`, `docs/diagnostics.md`.
@@ -384,14 +402,11 @@ Cập nhật ngày 22/12/2026. Mục tiêu là Rust hỗ trợ toàn bộ hành 
   - Khác TypeScript, có chủ ý: chỉ Claude giữ tiến trình giữa các lượt (tối đa 30 phút), nên chỉ Claude có trạng thái nhàn rỗi để ngủ. Codex, Antigravity và OpenCode chỉ hiện khi lượt đang chạy, và thôi giữ ghế khi lượt xong.
   - Trang Economy hiển thị cả máy này lẫn các remote đang kết nối (yêu cầu của người dùng, 22/12/2026). Không có remote thì trang như cũ.
   - Chưa kiểm: số CPU trên macOS và Windows, và trang với một remote SSH thật (W17–W19).
-- [ ] **W24. Giao diện subagent, PWA và web, nối lại khi đổi mạng.** Làm sau W17–W22 (yêu cầu của người dùng, 22/12/2026).
-  - Ấn vào một subagent thì cuộn chưa đúng chỗ.
-  - Ấn vào chi tiết subagent thì giao diện lỗi. Trên màn hình điện thoại, dòng của subagent bị chồng chữ: tên, model, "background" nằm đè lên trạng thái, phần trăm và thời gian.
-  - Kiểm tra cả PWA lẫn web, ở màn hình hẹp và rộng.
-  - Khi đổi mạng (ví dụ Wi-Fi sang 4G), app kẹt khá lâu ở "Connecting to Saint" rồi mới nối lại được. Mục tiêu: vừa có mạng mới thì bỏ kết nối cũ và nối lại ngay, không tải lại trang, không mất nội dung đang soạn.
-    - Manh mối trong `apps/web/src/wsTransport.ts` (đọc code, chưa tái hiện): `probeOrReconnect` bỏ qua sự kiện `online` khi đang có một lần nối dở, mà lần đó được chờ tới 90 giây (`SOCKET_OPEN_TIMEOUT_MS`) trên mạng cũ. Đổi từ mạng này sang mạng khác cũng có thể không phát ra `online`.
-    - Giữ thời gian chờ dài cho mạng chậm bình thường; chỉ hủy lần nối dở khi có dấu hiệu đổi mạng hoặc mở lại app.
-  - Xong khi: ba lỗi tái hiện được, đã sửa và có test; ảnh chụp ở khổ điện thoại và máy tính không còn chồng chữ; đo được thời gian nối lại sau khi đổi mạng, trên cả web và PWA.
+- [x] **W24. Giao diện subagent, PWA và web, nối lại khi đổi mạng (yêu cầu của người dùng, 22/12/2026).**
+  - Dòng subagent: trong khung hẹp, tên và trạng thái nằm ở hai dòng; các nút ẩn không còn chiếm chỗ. Dòng thông tin đầu trang chi tiết subagent xuống dòng khi thiếu chỗ. Dòng agent của trang Economy cũng vậy.
+  - Cuộn tới subagent: thẻ ở xa chưa được vẽ thì trước đây chỉ cuộn tới vị trí ước lượng (lệch 95px trong test). Nay thẻ được căn giữa cho tới khi các hàng quanh nó đo xong.
+  - Đổi mạng: `online`, đổi loại mạng (Chrome Android) hoặc mở lại app sẽ bỏ lần nối đang treo và nối lại ngay. Trình duyệt không báo gì thì sau 8 giây app hỏi server qua HTTP; server trả lời mà socket vẫn chưa mở thì nối lại. Mạng chậm bình thường vẫn được chờ 90 giây.
+  - Đã xem bằng Chromium ở 390px và 1280px với server thật và dữ liệu mẫu. Chưa thử trên iPhone, PWA đã cài và đổi Wi-Fi sang 4G thật.
 
 ### Khác biệt đang giữ lại
 

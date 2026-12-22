@@ -38,78 +38,17 @@ fn voice_codex_target(
         crate::voice_transcription::resolve_voice_instance(&settings, payload, |p, i| {
             provider_instance_enabled(&settings, p, i)
         })?;
-    let codex_home = codex_home(&settings, &instance_id).map_err(RpcError::new)?;
+    let environment = crate::provider_accounts::environment(&state.config, &settings, &instance_id);
+    crate::provider_accounts::codex_home(&state.config, &settings, &instance_id)
+        .map_err(RpcError::new)?;
     let (binary, _) = super::orchestration::resolve_configured_binary(state, "codex", &instance_id)
         .ok_or_else(|| RpcError::new("Codex CLI is not installed on this host."))?;
     Ok(crate::voice_transcription::VoiceCodexTarget {
         instance_id,
         binary,
-        codex_home,
+        environment,
         cwd: crate::voice_transcription::voice_cwd(payload, &state.config.home_dir),
     })
-}
-
-pub(crate) fn codex_home(
-    settings: &Value,
-    instance: &str,
-) -> Result<Option<PathBuf>, &'static str> {
-    let provider = &settings["providers"]["codex"];
-    let profile = &settings["providerInstances"][instance];
-    let config = &profile["config"];
-    let path = |value: &Value| {
-        value
-            .as_str()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(saint_providers::generic_cli::expand_tilde)
-    };
-    if config["enabled"] == false
-        || profile["enabled"] == false
-        || (profile["enabled"].is_null() && provider["enabled"] == false)
-    {
-        return Err("Codex is disabled.");
-    }
-    if !profile["driver"].is_null() && profile["driver"] != "codex" {
-        return Err("Invalid Codex instance.");
-    }
-    let from_environment =
-        || crate::provider_instances::environment_value(settings, instance, "CODEX_HOME");
-    if let Some(home) =
-        path(&config["homePath"]).or_else(|| path(&json!(from_environment())))
-    {
-        return Ok(Some(home));
-    }
-    let account_id = if instance == "codex" {
-        provider["selectedAccountId"].as_str().unwrap_or("default")
-    } else {
-        config["accountId"]
-            .as_str()
-            .or_else(|| instance.strip_prefix("codex_"))
-            .ok_or("Unknown Codex profile home.")?
-    };
-    if account_id == "default" && instance == "codex" {
-        return Ok(path(&provider["homePath"]));
-    }
-    // A missing account must never silently run against the default login.
-    let account = provider["accounts"]
-        .as_array()
-        .and_then(|accounts| {
-            accounts.iter().find(|account| {
-                // An id with other characters is part of its instance id only as a hash.
-                account["id"].as_str().is_some_and(|id| {
-                    id == account_id
-                        || crate::provider_instances::codex_account_instance_id(id) == instance
-                })
-            })
-        })
-        .ok_or("Unknown Codex account.")?;
-    if account["enabled"] == false {
-        return Err("Codex account is disabled.");
-    }
-    path(&account["homePath"])
-        .or_else(|| path(&account["shadowHomePath"]))
-        .map(Some)
-        .ok_or("Codex account has no configured home.")
 }
 
 fn codex_models(rows: &[Value]) -> Vec<Value> {
@@ -1137,10 +1076,10 @@ pub async fn handle(
             if requested == "codex" {
                 let instance = requested_instance.unwrap_or("codex");
                 let settings = load_settings(&state);
-                let home = match codex_home(&settings, instance) {
-                    Ok(home) => home,
-                    Err(error) => return RpcOutcome::Unary(Err(RpcError::new(error))),
-                };
+                let home = crate::provider_accounts::codex_home(&state.config, &settings, instance);
+                if let Err(error) = home {
+                    return RpcOutcome::Unary(Err(RpcError::new(error)));
+                }
                 let Some((bin, _)) =
                     super::orchestration::resolve_configured_binary(&state, "codex", instance)
                 else {
@@ -1150,7 +1089,7 @@ pub async fn handle(
                 };
                 let result = crate::provider_runtime::query_codex_catalog_or_limits(
                     &bin,
-                    home.as_deref(),
+                    &crate::provider_accounts::environment(&state.config, &settings, instance),
                     "model/list",
                 )
                 .await;
@@ -3844,7 +3783,12 @@ fn plugin_target(
     if home.is_none() && payload.get("instanceId").is_none() {
         home = payload["homePath"].as_str();
     }
-    Ok((provider, instance, enabled, home.map(str::to_owned)))
+    let mut home = home.map(str::to_owned);
+    if provider == "claudeAgent" {
+        let own = crate::provider_accounts::claude_config_dir(&state.config, &settings, &instance);
+        home = own.map(|dir| dir.to_string_lossy().into_owned()).or(home);
+    }
+    Ok((provider, instance, enabled, home))
 }
 
 fn handle_list_plugins(state: &AppState, payload: &Value) -> Result<Value, RpcError> {
@@ -4090,18 +4034,9 @@ async fn claude_initialize(
     else {
         return Err("Claude CLI is not installed on this host.".to_string());
     };
-    let instance_env = crate::provider_instances::environment(&settings, instance);
-    let config_dir = settings
-        .pointer(&format!("/providerInstances/{instance}/config/homePath"))
-        .or_else(|| settings.pointer(&format!("/providerInstances/{instance}/config/configDir")))
-        .or_else(|| settings.pointer("/providers/claudeAgent/homePath"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|hp| match hp.strip_prefix("~/") {
-            Some(rest) => home_dir.join(rest),
-            None => PathBuf::from(hp),
-        });
+    let instance_env = crate::provider_accounts::environment(&state.config, &settings, instance);
+    let config_dir =
+        crate::provider_accounts::claude_config_dir(&state.config, &settings, instance);
     let enable_artifacts = settings
         .pointer("/providers/claudeAgent/enableArtifacts")
         .and_then(Value::as_bool)
@@ -4139,9 +4074,6 @@ async fn claude_initialize(
     }
     for (name, value) in &instance_env {
         cmd.env(name, value);
-    }
-    if let Some(dir) = &config_dir {
-        cmd.env("CLAUDE_CONFIG_DIR", dir);
     }
     crate::provider_runtime::apply_claude_process_env(
         &mut cmd,
@@ -4434,21 +4366,6 @@ pub(crate) mod tests {
     fn profile_handles_match_legacy_slug_rules() {
         assert_eq!(super::profile_handle("Test-User_42"), "@testuser_42");
         assert_eq!(super::profile_handle("..."), "@saint");
-    }
-
-    #[test]
-    fn codex_catalog_and_turn_use_the_same_account() {
-        let settings = serde_json::json!({"providers":{"codex":{
-            "homePath":"base", "selectedAccountId":"work",
-            "accounts":[{"id":"work","homePath":"work-home"}]
-        }}});
-        for instance in ["codex", "codex_work"] {
-            assert_eq!(
-                super::codex_home(&settings, instance).unwrap(),
-                Some("work-home".into())
-            );
-        }
-        assert!(super::codex_home(&settings, "codex_missing").is_err());
     }
 
     #[test]

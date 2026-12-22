@@ -30,9 +30,9 @@ use super::{
         dispatch_command_scoped, emit_domain_event, emit_shell_thread_upserted, opencode,
         resolve_configured_binary,
     },
-    server_and_provider::{codex_home, load_settings},
+    server_and_provider::load_settings,
 };
-use crate::{rpc_ws::RpcError, AppState};
+use crate::{config::ServerConfig, provider_accounts::codex_home, rpc_ws::RpcError, AppState};
 
 const CODEX: &str = "codex";
 const CLAUDE: &str = "claudeAgent";
@@ -1652,50 +1652,33 @@ fn instance_display_name(instance_id: &str, raw: &Value) -> String {
     out
 }
 
-fn expand_home(value: &str, home_dir: &Path) -> PathBuf {
-    match value.strip_prefix("~/") {
-        Some(rest) => home_dir.join(rest),
-        None => PathBuf::from(value),
-    }
-}
-
 /// The Claude config dir the runtime launches `instance_id` with (`CLAUDE_CONFIG_DIR`).
-fn claude_config_dir(settings: &Value, instance_id: &str, home_dir: &Path) -> PathBuf {
-    let configured = settings
-        .pointer(&format!("/providerInstances/{instance_id}/config/homePath"))
-        .or_else(|| {
-            settings.pointer(&format!(
-                "/providerInstances/{instance_id}/config/configDir"
-            ))
-        })
-        .or_else(|| settings.pointer("/providers/claudeAgent/homePath"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+fn claude_config_dir(config: &ServerConfig, settings: &Value, instance_id: &str) -> PathBuf {
+    let configured = crate::provider_accounts::claude_config_dir(config, settings, instance_id);
     if let Some(dir) = configured {
-        return resolve_absolute(&expand_home(dir, home_dir));
+        return resolve_absolute(&dir);
     }
     match std::env::var("CLAUDE_CONFIG_DIR") {
         Ok(dir) if !dir.trim().is_empty() => resolve_absolute(Path::new(dir.trim())),
-        _ => home_dir.join(".claude"),
+        _ => config.home_dir.join(".claude"),
     }
 }
 
 fn codex_import_home(
+    config: &ServerConfig,
     settings: &Value,
     instance_id: &str,
-    home_dir: &Path,
 ) -> (Result<PathBuf, String>, Option<PathBuf>) {
-    match codex_home(settings, instance_id) {
+    match codex_home(config, settings, instance_id) {
         Ok(Some(home)) => (Ok(resolve_absolute(&home)), Some(home)),
         Ok(None) => {
             let home = match std::env::var("CODEX_HOME") {
                 Ok(dir) if !dir.trim().is_empty() => resolve_absolute(Path::new(dir.trim())),
-                _ => home_dir.join(".codex"),
+                _ => config.home_dir.join(".codex"),
             };
             (Ok(home), None)
         }
-        Err(message) => (Err(message.to_string()), None),
+        Err(message) => (Err(message), None),
     }
 }
 
@@ -1703,7 +1686,7 @@ fn codex_import_home(
 fn resolve_import_sources(
     settings: &Value,
     providers: &[&'static str],
-    home_dir: &Path,
+    config: &ServerConfig,
 ) -> Vec<ImportSource> {
     struct Instance {
         id: String,
@@ -1776,18 +1759,19 @@ fn resolve_import_sources(
             let account_label =
                 (!is_default).then(|| instance_display_name(&instance.id, &instance.raw));
             let (home, codex_home_env, codex_sqlite_home) = if *provider == CODEX {
-                let (home, env) = codex_import_home(settings, &instance.id, home_dir);
-                let sqlite = crate::provider_instances::environment_value(
+                let (home, env) = codex_import_home(config, settings, &instance.id);
+                let sqlite = crate::provider_accounts::environment_value(
+                    config,
                     settings,
                     &instance.id,
                     "CODEX_SQLITE_HOME",
                 )
-                    .or_else(|| std::env::var("CODEX_SQLITE_HOME").ok())
-                    .filter(|s| !s.trim().is_empty());
+                .or_else(|| std::env::var("CODEX_SQLITE_HOME").ok())
+                .filter(|s| !s.trim().is_empty());
                 (home, env, sqlite)
             } else {
                 (
-                    Ok(claude_config_dir(settings, &instance.id, home_dir)),
+                    Ok(claude_config_dir(config, settings, &instance.id)),
                     None,
                     None,
                 )
@@ -2846,6 +2830,12 @@ impl CodexAppServer {
         let (binary, _) = resolve_configured_binary(state, CODEX, instance_id)
             .ok_or_else(|| "The Codex CLI is not installed or not configured.".to_string())?;
         let mut cmd = crate::provider_runtime::build_spawn_command(&binary);
+        let settings = load_settings(state);
+        cmd.envs(crate::provider_accounts::environment(
+            &state.config,
+            &settings,
+            instance_id,
+        ));
         if let Some(home) = codex_home_env {
             cmd.env("CODEX_HOME", home);
         }
@@ -3183,7 +3173,7 @@ fn scan_catalog(
     scope: Option<&str>,
 ) -> Result<CatalogScan, RpcError> {
     let settings = load_settings(state);
-    let import_sources = resolve_import_sources(&settings, providers, &state.config.home_dir);
+    let import_sources = resolve_import_sources(&settings, providers, &state.config);
     let mut catalogs = Vec::new();
     let mut sources = Vec::new();
     let mut account_labels = HashMap::new();
@@ -3502,7 +3492,7 @@ async fn reserve_destination(
             .instance_id
             .clone()
             .unwrap_or_else(|| session.provider.to_string());
-        let source = resolve_import_sources(&settings, &[session.provider], &state.config.home_dir)
+        let source = resolve_import_sources(&settings, &[session.provider], &state.config)
             .into_iter()
             .find(|s| s.instance_id == instance_id)
             .ok_or_else(|| {
@@ -3708,7 +3698,7 @@ async fn compact_bound_thread(
     let native = native_import_id(CODEX, &binding.cursor)
         .ok_or_else(|| import_error("Missing Codex resume thread ID."))?;
     let instance = binding.instance.as_deref().unwrap_or(CODEX);
-    let home = codex_home(&load_settings(state), instance).map_err(import_error)?;
+    let home = codex_home(&state.config, &load_settings(state), instance).map_err(import_error)?;
     let mut server = CodexAppServer::start(state, instance, home.as_deref(), cwd.to_str())
         .await
         .map_err(import_error)?;
@@ -3766,7 +3756,8 @@ fn opencode_account(
     let (binary, _) =
         binary.ok_or_else(|| import_error("OpenCode CLI is not installed on this host."))?;
     let settings = load_settings(state);
-    opencode::Account::for_model(&settings, instance, binary, model).map_err(import_error)
+    opencode::Account::for_model(&state.config, &settings, instance, binary, model)
+        .map_err(import_error)
 }
 
 #[tokio::test]
@@ -4275,7 +4266,7 @@ pub(super) async fn import_thread(state: &AppState, payload: &Value) -> Result<V
         .unwrap_or(IMPORT_RUNTIME_MODE);
     let settings = load_settings(state);
     ensure_provider_enabled(&settings, provider)?;
-    let source = resolve_import_sources(&settings, &[provider], &state.config.home_dir)
+    let source = resolve_import_sources(&settings, &[provider], &state.config)
         .into_iter()
         .find(|s| s.instance_id == instance)
         .ok_or_else(|| import_error("Provider instance unavailable."))?;
@@ -4458,7 +4449,7 @@ pub(super) async fn load_project_import_history(
             .copied()
             .find(|p| *p == history.provider)
             .ok_or_else(|| import_error("This imported history page is unavailable."))?;
-        let source = resolve_import_sources(&settings, &[provider], &state.config.home_dir)
+        let source = resolve_import_sources(&settings, &[provider], &state.config)
             .into_iter()
             .find(|s| s.instance_id == history.provider_instance_id)
             .ok_or_else(|| {

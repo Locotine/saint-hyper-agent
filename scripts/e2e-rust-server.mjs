@@ -575,7 +575,7 @@ async function runCoreSuite() {
       "WS server.getConfig / getSettings / updateSettings / getEnvironment / getRuntimeStatus / getDiagnostics",
       async () => {
         const cfg = await ws.call("server.getConfig");
-        if (cfg.providers.length !== 10 || !cfg.homeDir || !cfg.worktreesDir)
+        if (cfg.providers.length !== 4 || !cfg.homeDir || !cfg.worktreesDir)
           throw new Error("Invalid config");
         const envInfo = await ws.call("server.getEnvironment");
         if (!envInfo.platform?.os || !envInfo.platform?.arch)

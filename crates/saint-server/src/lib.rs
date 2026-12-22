@@ -30,6 +30,7 @@ pub(crate) mod token_usage;
 mod hub_outputs;
 pub mod http_native;
 pub mod keybindings;
+pub mod idle_exit;
 mod keep_awake;
 pub mod orchestration_routes;
 pub mod path_env;
@@ -40,6 +41,7 @@ pub(crate) mod project_agent_documents;
 pub mod project_agent_library;
 pub(crate) mod provider_health;
 pub(crate) mod provider_instances;
+mod provider_accounts;
 mod claude_cache;
 pub mod cyber_security;
 mod local_servers;
@@ -385,9 +387,9 @@ impl AppState {
                 .map(|u| u.trim_end_matches('/').to_string()),
             db_path,
             db,
+            terminal: TerminalManager::saved_in(config.logs_dir.join("terminals")),
             config: Arc::new(config),
             auth: Arc::new(AuthRuntime::default()),
-            terminal: TerminalManager::new(),
             events: EventBus::default(),
             keep_awake: keep_awake::Runtime::default(),
             started_at: std::time::Instant::now(),

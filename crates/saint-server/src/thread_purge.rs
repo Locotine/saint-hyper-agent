@@ -567,6 +567,12 @@ pub(crate) async fn purge_thread(state: &AppState, thread_id: &str) -> Result<bo
         tx.commit().map_err(|e| e.to_string())?;
         cleanup
     };
+    for scope in crate::thread_lifecycle::terminal_scope_ids(thread_id) {
+        // What its terminals printed goes with it.
+        if let Err(err) = state.terminal.close_with_options(&scope, None, false, true) {
+            tracing::debug!(thread_id, %err, "could not delete the terminal history of a thread");
+        }
+    }
     let thread = thread_id.to_string();
     let deleted = tokio::task::spawn_blocking(move || delete_checkpoint_refs(&thread, &cleanup))
         .await

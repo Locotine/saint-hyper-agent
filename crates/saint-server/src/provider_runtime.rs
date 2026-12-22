@@ -684,6 +684,15 @@ pub fn apply_claude_process_env(
             .iter()
             .any(|(name, value)| name == key && !value.trim().is_empty())
     };
+    if let Some(dir) = config_dir_override {
+        // An account with a folder of its own never uses what Saint was started with.
+        cmd.env("CLAUDE_CONFIG_DIR", dir);
+        for name in crate::provider_accounts::ambient_sign_in("claudeAgent") {
+            if name != "CLAUDE_CONFIG_DIR" && !account_sets(&name) {
+                cmd.env_remove(name);
+            }
+        }
+    }
     let external_auth = CLAUDE_EXTERNAL_AUTH_ENV_KEYS.iter().any(|k| {
         std::env::var(k).ok().is_some_and(|v| !v.trim().is_empty()) || account_sets(k)
     });
@@ -1101,6 +1110,8 @@ fn now_iso_millis() -> String {
 // ---------------------------------------------------------------------------
 
 pub struct CodexAppServerTurnParams<'a> {
+    /// Everything set for the account, its Codex home included.
+    pub environment: Vec<(String, String)>,
     pub additional_directories: &'a [String],
     pub state: &'a Arc<AppState>,
     pub bin_path: &'a Path,
@@ -1170,9 +1181,7 @@ where
         .clone()
         .or_else(|| std::env::var_os("CODEX_HOME").map(PathBuf::from))
         .unwrap_or_else(|| params.state.config.home_dir.join(".codex"));
-    if let Some(ref home) = params.codex_home {
-        cmd.env("CODEX_HOME", home);
-    }
+    cmd.envs(params.environment.iter().map(|(name, value)| (name, value)));
     if let (Some(url), Some(token)) = (params.fast_tools_mcp_url, params.fast_tools_mcp_token) {
         cmd.args([
             "-c",
@@ -1969,19 +1978,20 @@ where
 
 /// Queries `account/rateLimits/read` via a short-lived `codex app-server` subprocess
 /// (used by Phase B Codex `resetCredits` usage parity).
-pub async fn query_codex_rate_limits(bin_path: &Path, codex_home: Option<&Path>) -> Option<Value> {
-    query_codex_catalog_or_limits(bin_path, codex_home, "account/rateLimits/read").await
+pub async fn query_codex_rate_limits(
+    bin_path: &Path,
+    environment: &[(String, String)],
+) -> Option<Value> {
+    query_codex_catalog_or_limits(bin_path, environment, "account/rateLimits/read").await
 }
 
 pub async fn query_codex_catalog_or_limits(
     bin_path: &Path,
-    codex_home: Option<&Path>,
+    environment: &[(String, String)],
     method: &str,
 ) -> Option<Value> {
     let mut cmd = build_spawn_command(bin_path);
-    if let Some(home) = codex_home {
-        cmd.env("CODEX_HOME", home);
-    }
+    cmd.envs(environment.iter().map(|(name, value)| (name, value)));
     cmd.arg("app-server")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

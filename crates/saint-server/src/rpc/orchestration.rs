@@ -5332,7 +5332,7 @@ fn build_provider_command(
     attachments_dir: &Path,
     additional_directories: &[String],
     settings: &Value,
-    home_dir: &Path,
+    config: &crate::config::ServerConfig,
     fast_tools_mcp: Option<&FastToolsMcpTurnConfig>,
 ) -> (Command, Option<String>) {
     let mut cmd = crate::provider_runtime::build_spawn_command(bin_path);
@@ -5343,7 +5343,7 @@ fn build_provider_command(
         .kill_on_drop(true);
 
     // Apply per-instance environment overrides from settings (excluding redacted placeholders).
-    let instance_env = crate::provider_instances::environment(settings, instance_id);
+    let instance_env = crate::provider_accounts::environment(config, settings, instance_id);
     for (name, value) in &instance_env {
         cmd.env(name, value);
     }
@@ -5373,35 +5373,16 @@ fn build_provider_command(
 
     match provider {
         "claudeAgent" => {
-            let instance_home = settings
-                .pointer(&format!("/providerInstances/{instance_id}/config/homePath"))
-                .or_else(|| {
-                    settings.pointer(&format!(
-                        "/providerInstances/{instance_id}/config/configDir"
-                    ))
-                })
-                .or_else(|| settings.pointer("/providers/claudeAgent/homePath"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            let mut config_dir_override: Option<PathBuf> = None;
-            if let Some(hp) = instance_home {
-                let expanded = if let Some(rest) = hp.strip_prefix("~/") {
-                    home_dir.join(rest)
-                } else {
-                    PathBuf::from(hp)
-                };
-                cmd.env("CLAUDE_CONFIG_DIR", &expanded);
-                config_dir_override = Some(expanded);
-            }
+            let config_dir =
+                crate::provider_accounts::claude_config_dir(config, settings, instance_id);
             let enable_artifacts = settings
                 .pointer("/providers/claudeAgent/enableArtifacts")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             crate::provider_runtime::apply_claude_process_env(
                 &mut cmd,
-                home_dir,
-                config_dir_override.as_deref(),
+                &config.home_dir,
+                config_dir.as_deref(),
                 &instance_env,
                 enable_artifacts,
             );
@@ -5502,9 +5483,6 @@ fn build_provider_command(
             cmd.args(["--output-format", "stream-json", "-p", &effective_prompt]);
         }
         "codex" => {
-            if let Ok(Some(home)) = super::server_and_provider::codex_home(settings, instance_id) {
-                cmd.env("CODEX_HOME", home);
-            }
             cmd.stdin(Stdio::piped());
             let codex_prompt =
                 if effective_prompt.trim().is_empty() && !image_attachments.is_empty() {
@@ -5539,11 +5517,12 @@ fn build_provider_command(
                 ]);
                 cmd.env(super::server_and_provider::mcp::CODEX_GATEWAY_TOKEN_ENV, &mcp.token);
                 super::server_and_provider::mcp::configure_codex(&mut cmd, &mcp.connectors);
-                let codex_home = super::server_and_provider::codex_home(settings, instance_id)
-                    .ok()
-                    .flatten()
-                    .or_else(|| std::env::var_os("CODEX_HOME").map(PathBuf::from))
-                    .unwrap_or_else(|| home_dir.join(".codex"));
+                let codex_home =
+                    crate::provider_accounts::codex_home(config, settings, instance_id)
+                        .ok()
+                        .flatten()
+                        .or_else(|| std::env::var_os("CODEX_HOME").map(PathBuf::from))
+                        .unwrap_or_else(|| config.home_dir.join(".codex"));
                 super::server_and_provider::mcp::exclude_gateway_token_from_codex_shells(
                     &mut cmd,
                     &codex_home,
@@ -5904,6 +5883,7 @@ async fn run_live_provider_turn(mut req: LiveTurnRequest) {
             let gateway = gateway.map(|mcp| (mcp.url.as_str(), mcp.token.as_str()));
             let outcome = if provider == "opencode" {
                 let account = opencode::Account::for_model(
+                    &req.state.config,
                     &settings,
                     &instance_id,
                     bin_path.clone(),
@@ -5942,7 +5922,11 @@ async fn run_live_provider_turn(mut req: LiveTurnRequest) {
                 let turn = acp::AcpTurn {
                     state: &req.state,
                     binary: &bin_path,
-                    environment: crate::provider_instances::environment(&settings, &instance_id),
+                    environment: crate::provider_accounts::environment(
+                        &req.state.config,
+                        &settings,
+                        &instance_id,
+                    ),
                     thread_id: &req.thread_id,
                     turn_id: &req.turn_id,
                     cwd: req.cwd.as_deref(),
@@ -6001,10 +5985,12 @@ async fn run_live_provider_turn(mut req: LiveTurnRequest) {
         // 2. Codex `app-server` JSON-RPC path (live steer, interactive approvals, native localImage).
         //    Falls back cleanly to `codex exec --json` if `app-server` cannot start/initialize.
         if provider == "codex" {
-            let codex_home = match super::server_and_provider::codex_home(&settings, &instance_id) {
+            let config = &req.state.config;
+            let codex_home = crate::provider_accounts::codex_home(config, &settings, &instance_id);
+            let codex_home = match codex_home {
                 Ok(home) => home,
                 Err(error) => {
-                    stream_error = Some(error.to_string());
+                    stream_error = Some(error);
                     break;
                 }
             };
@@ -6016,6 +6002,7 @@ async fn run_live_provider_turn(mut req: LiveTurnRequest) {
                 turn_id: &req.turn_id,
                 cwd: req.cwd.as_deref(),
                 codex_home,
+                environment: crate::provider_accounts::environment(config, &settings, &instance_id),
                 fast_mode: req
                     .model_selection
                     .pointer("/options/fastMode")
@@ -6102,7 +6089,7 @@ async fn run_live_provider_turn(mut req: LiveTurnRequest) {
             &req.state.config.attachments_dir,
             &req.additional_directories,
             &settings,
-            &req.state.config.home_dir,
+            &req.state.config,
             fast_tools_mcp.as_ref(),
         );
         // The gateway token reaches each provider only through its own MCP config (Claude

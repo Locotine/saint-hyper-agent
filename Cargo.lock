@@ -2261,11 +2261,16 @@ dependencies = [
 name = "saint-terminal"
 version = "1.6.3"
 dependencies = [
+ "base64 0.22.1",
  "chrono",
+ "libc",
  "portable-pty",
  "serde",
+ "serde_json",
  "thiserror 2.0.21",
  "tokio",
+ "tracing",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

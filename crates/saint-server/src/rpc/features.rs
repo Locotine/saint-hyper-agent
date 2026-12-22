@@ -8,8 +8,7 @@ use std::{
 
 use chrono::Utc;
 use saint_sqlite::repo_features::{AutomationCreateParams, AutomationUpdateParams};
-use saint_terminal::TerminalOpenOptions;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use tokio::sync::{broadcast, mpsc};
 use uuid::Uuid;
 
@@ -356,229 +355,9 @@ pub async fn handle_with_scope(
         }
 
         // --- Terminal PTY ---
-        "terminal.open" => {
-            let thread_id = payload
-                .get("threadId")
-                .and_then(Value::as_str)
-                .unwrap_or("default")
-                .to_string();
-            let terminal_id = payload
-                .get("terminalId")
-                .and_then(Value::as_str)
-                .unwrap_or("default")
-                .to_string();
-            let cwd = payload
-                .get("cwd")
-                .and_then(Value::as_str)
-                .unwrap_or(".")
-                .to_string();
-            let cols = payload.get("cols").and_then(Value::as_u64).unwrap_or(120) as u16;
-            let rows = payload.get("rows").and_then(Value::as_u64).unwrap_or(32) as u16;
-            let shell = payload
-                .get("shell")
-                .and_then(Value::as_str)
-                .map(ToString::to_string);
-            let stream_output = payload
-                .get("streamOutput")
-                .and_then(Value::as_bool)
-                .unwrap_or(true);
-            let mut env_map = state.gitlab_auth.child_env_for_scope(scope_ref).await;
-            if let Some(obj) = payload.get("env").and_then(Value::as_object) {
-                for (k, v) in obj {
-                    if let Some(s) = v.as_str() {
-                        env_map.insert(k.clone(), s.to_string());
-                    }
-                }
-            }
-            let initial_command = payload
-                .get("initialCommand")
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-                .map(ToString::to_string)
-                .or_else(|| {
-                    payload
-                        .get("providerAuthInstanceId")
-                        .and_then(Value::as_str)
-                        .and_then(|inst_id| resolve_provider_auth_command(&state, inst_id))
-                });
-            let res = state
-                .terminal
-                .open(TerminalOpenOptions {
-                    thread_id,
-                    terminal_id,
-                    cwd,
-                    shell,
-                    cols,
-                    rows,
-                    env: if env_map.is_empty() {
-                        None
-                    } else {
-                        Some(env_map)
-                    },
-                    initial_command,
-                    stream_output,
-                })
-                .map(|s| serde_json::to_value(s).unwrap_or_else(|_| json!({})))
-                .map_err(|e| RpcError::new(e.to_string()));
-            RpcOutcome::Unary(res)
-        }
-        "terminal.write" => {
-            let thread_id = payload
-                .get("threadId")
-                .and_then(Value::as_str)
-                .unwrap_or("default");
-            let terminal_id = payload
-                .get("terminalId")
-                .and_then(Value::as_str)
-                .unwrap_or("default");
-            let data = payload.get("data").and_then(Value::as_str).unwrap_or("");
-            let only_if_idle = payload
-                .get("onlyIfIdle")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            RpcOutcome::Unary(
-                state
-                    .terminal
-                    .write_with_options(thread_id, terminal_id, data, only_if_idle)
-                    .map(|_| Value::Null)
-                    .map_err(|e| match e {
-                        saint_terminal::TerminalError::Busy(msg) => {
-                            RpcError::with_code(msg, "TERMINAL_BUSY")
-                        }
-                        other => RpcError::new(other.to_string()),
-                    }),
-            )
-        }
-        "terminal.resize" => {
-            let thread_id = payload
-                .get("threadId")
-                .and_then(Value::as_str)
-                .unwrap_or("default");
-            let terminal_id = payload
-                .get("terminalId")
-                .and_then(Value::as_str)
-                .unwrap_or("default");
-            let cols = payload.get("cols").and_then(Value::as_u64).unwrap_or(120) as u16;
-            let rows = payload.get("rows").and_then(Value::as_u64).unwrap_or(32) as u16;
-            RpcOutcome::Unary(
-                state
-                    .terminal
-                    .resize(thread_id, terminal_id, cols, rows)
-                    .map(|_| Value::Null)
-                    .map_err(|e| RpcError::new(e.to_string())),
-            )
-        }
-        "terminal.clear" => {
-            let thread_id = payload
-                .get("threadId")
-                .and_then(Value::as_str)
-                .unwrap_or("default");
-            let terminal_id = payload
-                .get("terminalId")
-                .and_then(Value::as_str)
-                .unwrap_or("default");
-            RpcOutcome::Unary(
-                state
-                    .terminal
-                    .clear(thread_id, terminal_id)
-                    .map(|_| Value::Null)
-                    .map_err(|e| RpcError::new(e.to_string())),
-            )
-        }
-        "terminal.restart" => {
-            let thread_id = payload
-                .get("threadId")
-                .and_then(Value::as_str)
-                .unwrap_or("default");
-            let terminal_id = payload
-                .get("terminalId")
-                .and_then(Value::as_str)
-                .unwrap_or("default");
-            let cwd = payload
-                .get("cwd")
-                .and_then(Value::as_str)
-                .map(ToString::to_string);
-            let cols = payload
-                .get("cols")
-                .and_then(Value::as_u64)
-                .map(|v| v as u16);
-            let rows = payload
-                .get("rows")
-                .and_then(Value::as_u64)
-                .map(|v| v as u16);
-            let mut env_map = state.gitlab_auth.child_env_for_scope(scope_ref).await;
-            if let Some(obj) = payload.get("env").and_then(Value::as_object) {
-                for (k, v) in obj {
-                    if let Some(s) = v.as_str() {
-                        env_map.insert(k.clone(), s.to_string());
-                    }
-                }
-            }
-            RpcOutcome::Unary(
-                state
-                    .terminal
-                    .restart_with_env(
-                        thread_id,
-                        terminal_id,
-                        cwd,
-                        cols,
-                        rows,
-                        if env_map.is_empty() {
-                            None
-                        } else {
-                            Some(env_map)
-                        },
-                    )
-                    .map(|s| serde_json::to_value(s).unwrap_or_else(|_| json!({})))
-                    .map_err(|e| RpcError::new(e.to_string())),
-            )
-        }
-        "terminal.close" => {
-            let thread_id = payload
-                .get("threadId")
-                .and_then(Value::as_str)
-                .unwrap_or("default");
-            let terminal_id = payload.get("terminalId").and_then(Value::as_str);
-            let only_if_idle = payload
-                .get("onlyIfIdle")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            RpcOutcome::Unary(
-                state
-                    .terminal
-                    .close_with_options(thread_id, terminal_id, only_if_idle)
-                    .map(|_| Value::Null)
-                    .map_err(|e| match e {
-                        saint_terminal::TerminalError::Busy(msg) => {
-                            RpcError::with_code(msg, "TERMINAL_BUSY")
-                        }
-                        other => RpcError::new(other.to_string()),
-                    }),
-            )
-        }
-        "terminal.ackOutput" => {
-            let res = (|| {
-                let thread_id = req_str(&payload, "threadId")?;
-                let terminal_id = payload
-                    .get("terminalId")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("default");
-                let bytes = payload
-                    .get("bytes")
-                    .and_then(Value::as_u64)
-                    .filter(|b| *b >= 1)
-                    .ok_or_else(|| {
-                        RpcError::with_code("bytes must be a positive integer", "INVALID_INPUT")
-                    })? as usize;
-                state
-                    .terminal
-                    .ack_output(thread_id, terminal_id, bytes)
-                    .map_err(|e| RpcError::new(e.to_string()))?;
-                Ok(Value::Null)
-            })();
-            RpcOutcome::Unary(res)
+        "terminal.open" | "terminal.write" | "terminal.resize" | "terminal.clear"
+        | "terminal.restart" | "terminal.close" | "terminal.ackOutput" => {
+            RpcOutcome::Unary(terminals::handle(&state, method, &payload, scope_ref).await)
         }
 
         // --- Todos ---
@@ -1768,32 +1547,6 @@ pub fn spawn_automation_scheduler(state: AppState) {
     });
 }
 
-fn resolve_provider_auth_command(state: &AppState, instance_id: &str) -> Option<String> {
-    let settings = state.settings_cache.read().ok().and_then(|g| g.clone());
-    let provider_kind = settings
-        .as_ref()
-        .and_then(|s| s.get("providerInstances"))
-        .and_then(Value::as_object)
-        .and_then(|map| map.get(instance_id))
-        .and_then(|inst| {
-            inst.get("driver")
-                .or_else(|| inst.get("provider"))
-                .and_then(Value::as_str)
-                .map(ToString::to_string)
-        })
-        .unwrap_or_else(|| instance_id.to_string());
-
-    let cmd = match provider_kind.as_str() {
-        "claudeAgent" | "claude" => "claude",
-        "codex" => "codex login",
-        "antigravity" | "gemini" => "agy",
-        "opencode" => "opencode auth login",
-        "copilot" => "gh auth login",
-        _ => return None,
-    };
-    Some(cmd.to_string())
-}
-
 // ---------------------------------------------------------------------------
 // Flow engine: the scheduler, node turn handling, and run controls of the
 // TypeScript `FlowService`, persisted in `flow_runs` / `flow_nodes` and recorded
@@ -1810,6 +1563,7 @@ const FLOW_ACTOR: &str = "saint";
 const FLOW_USER: &str = "user";
 
 mod automation_envelope;
+mod terminals;
 pub(crate) mod automation_environment;
 pub(crate) mod flow_gate;
 

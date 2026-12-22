@@ -67,13 +67,18 @@ pub(crate) struct Account {
 }
 
 impl Account {
-    pub fn of(settings: &Value, instance_id: &str, binary: PathBuf) -> Self {
+    pub fn of(
+        config: &crate::config::ServerConfig,
+        settings: &Value,
+        instance_id: &str,
+        binary: PathBuf,
+    ) -> Self {
         let own = &settings["providerInstances"][instance_id]["config"];
         let shared = &settings["providers"]["opencode"];
         let web_sockets = "experimentalWebSockets";
         Self {
             binary,
-            environment: crate::provider_instances::environment(settings, instance_id),
+            environment: crate::provider_accounts::environment(config, settings, instance_id),
             external: Self::external(settings, instance_id),
             experimental_web_sockets: own.get(web_sockets).unwrap_or(&shared[web_sockets]) == true,
         }
@@ -81,12 +86,13 @@ impl Account {
 
     /// [`Self::of`] with what a model on the account's own server needs.
     pub fn for_model(
+        config: &crate::config::ServerConfig,
         settings: &Value,
         instance_id: &str,
         binary: PathBuf,
         model: Option<&str>,
     ) -> Result<Self, String> {
-        let mut account = Self::of(settings, instance_id, binary);
+        let mut account = Self::of(config, settings, instance_id, binary);
         let variables = crate::self_hosted_models::turn_env(settings, instance_id, model)?;
         if account.external.is_some() && !variables.is_empty() {
             return Err("Self-hosted models need the OpenCode server that Saint starts. Clear the server URL of this OpenCode account to use one.".into());

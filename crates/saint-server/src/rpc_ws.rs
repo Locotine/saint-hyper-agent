@@ -455,6 +455,9 @@ async fn serve_ws_loop(
     let active_tasks: Arc<tokio::sync::Mutex<HashMap<String, JoinHandle<()>>>> =
         Arc::new(tokio::sync::Mutex::new(HashMap::new()));
 
+    // Requests run side by side, but what is typed into a terminal must arrive in order.
+    let mut typing: HashMap<String, tokio::sync::oneshot::Receiver<()>> = HashMap::new();
+
     loop {
         let next_msg = if let Some(ref mut rrx) = revoke_rx {
             tokio::select! {
@@ -637,8 +640,28 @@ async fn serve_ws_loop(
                             let req_id_c = req_id.clone();
                             let scope_c = client_scope.clone();
                             let tasks_c = active_tasks.clone();
+                            let turn = (method == "terminal.write").then(|| {
+                                typing.retain(|_, typed| {
+                                    typed.try_recv()
+                                        == Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+                                });
+                                let terminal =
+                                    json!([payload["threadId"], payload["terminalId"]]).to_string();
+                                let (typed, wait) = tokio::sync::oneshot::channel();
+                                (typing.insert(terminal, wait), typed)
+                            });
                             let mut tasks_guard = active_tasks.lock().await;
                             let handle = tokio::spawn(async move {
+                                // Dropped when this write is done, which lets the next one go.
+                                let _typed = match turn {
+                                    Some((before, typed)) => {
+                                        if let Some(before) = before {
+                                            let _ = before.await;
+                                        }
+                                        Some(typed)
+                                    }
+                                    None => None,
+                                };
                                 let outcome = crate::rpc::dispatch_with_scope(
                                     state_c,
                                     method,

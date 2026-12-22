@@ -334,7 +334,7 @@ async fn run(
         return ("failed", message, None);
     };
     let mut command = build_spawn_command(&program);
-    let environment = provider_instances::environment(settings, &target.1);
+    let environment = crate::provider_accounts::environment(&state.config, settings, &target.1);
     for (name, value) in &environment {
         command.env(name, value);
     }

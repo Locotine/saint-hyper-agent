@@ -141,8 +141,9 @@ impl Git<'_> {
         while out.is_some() || err.is_some() {
             let (stream, line) = tokio::select! {
                 biased;
-                line = next_line(&mut out) => ("stdout", line),
+                // Git passes on what hooks print as errors, and prints its own summary after them.
                 line = next_line(&mut err) => ("stderr", line),
+                line = next_line(&mut out) => ("stdout", line),
                 _ = poll.tick() => {
                     // A hook's last lines may arrive just after its end was written.
                     end_waits = hooks.publish(publisher, end_waits).await;

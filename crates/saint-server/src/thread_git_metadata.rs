@@ -70,7 +70,7 @@ struct Observed {
     branch: Option<String>,
 }
 
-fn thread_shell(state: &AppState, thread_id: &str) -> Option<Value> {
+pub(crate) fn thread_shell(state: &AppState, thread_id: &str) -> Option<Value> {
     let db = state.db.as_ref()?.lock().ok()?;
     db.get_thread_shell_json(thread_id).ok().flatten()
 }

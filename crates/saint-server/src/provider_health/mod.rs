@@ -12,18 +12,18 @@ use std::time::Duration;
 use saint_contracts::ProviderKind;
 use saint_providers::generic_cli::{
     allowed_providers_from_env, append_custom_models, default_binary_for_provider,
-    default_models_for_provider, display_name_for_provider, expand_tilde,
-    parse_antigravity_model_lines, strip_ansi, ProviderModelInfo,
+    default_models_for_provider, display_name_for_provider, parse_antigravity_model_lines,
+    strip_ansi, ProviderModelInfo,
 };
 use serde_json::{json, Value};
 
 use crate::bounded_command::{self, Finished};
+use crate::provider_accounts::codex_home;
 use crate::provider_instances::{self, ProviderInstance};
 use crate::provider_runtime::{
     apply_claude_process_env, build_spawn_command, claude_credentials_are_usable,
 };
 use crate::rpc::orchestration::resolve_configured_binary;
-use crate::rpc::server_and_provider::codex_home;
 use crate::AppState;
 
 const PROBE_LIMIT: Duration = Duration::from_secs(10);
@@ -112,7 +112,11 @@ impl<'a> Account<'a> {
             requested: requested_binary(settings, kind, &instance.instance_id),
             binary: resolve_configured_binary(state, kind.as_str(), &instance.instance_id)
                 .map(|(path, _)| path),
-            environment: provider_instances::environment(settings, &instance.instance_id),
+            environment: crate::provider_accounts::environment(
+                &state.config,
+                settings,
+                &instance.instance_id,
+            ),
         })
     }
 
@@ -202,17 +206,15 @@ impl<'a> Account<'a> {
     }
 
     async fn check_codex(&self, binary: &Path) -> Health {
-        let home = match codex_home(self.settings, &self.instance.instance_id) {
+        let home = match codex_home(
+            &self.state.config,
+            self.settings,
+            &self.instance.instance_id,
+        ) {
             Ok(home) => home,
             Err(message) => return Health::broken(message),
         };
-        let command = || {
-            let mut command = self.command(binary);
-            if let Some(home) = &home {
-                command.env("CODEX_HOME", home);
-            }
-            command
-        };
+        let command = || self.command(binary);
         let version = match self.version(command()).await {
             Ok(Some(version)) => version,
             Ok(None) => return Health::broken(format!("Codex CLI version check succeeded but returned an unrecognized version. Saint requires a verifiable v{MINIMUM_CODEX} or newer installation; upgrade or reinstall Codex and restart Saint.")),
@@ -267,24 +269,14 @@ impl<'a> Account<'a> {
     }
 
     async fn check_claude(&self, binary: &Path) -> Health {
-        let config = &self.settings["providerInstances"][&self.instance.instance_id]["config"];
-        let shared = &self.settings["providers"]["claudeAgent"];
-        // As a turn chooses it.
-        let config_dir = [
-            &config["homePath"],
-            &config["configDir"],
-            &shared["homePath"],
-        ]
-        .into_iter()
-        .filter_map(|value| value.as_str().map(str::trim))
-        .find(|value| !value.is_empty())
-        .map(expand_tilde);
+        let config_dir = crate::provider_accounts::claude_config_dir(
+            &self.state.config,
+            self.settings,
+            &self.instance.instance_id,
+        );
         let command = || {
             let mut command = self.command(binary);
             command.env_remove("CLAUDECODE");
-            if let Some(dir) = &config_dir {
-                command.env("CLAUDE_CONFIG_DIR", dir);
-            }
             apply_claude_process_env(
                 &mut command,
                 &self.state.config.home_dir,
@@ -467,12 +459,15 @@ impl<'a> Account<'a> {
     }
 }
 
-async fn probe(mut command: tokio::process::Command, args: &[&str]) -> std::io::Result<Finished> {
+pub(crate) async fn probe(
+    mut command: tokio::process::Command,
+    args: &[&str],
+) -> std::io::Result<Finished> {
     command.args(args);
     bounded_command::run(command, tokio::time::sleep(PROBE_LIMIT), MAX_PROBE_BYTES).await
 }
 
-fn printed(finished: &Finished) -> String {
+pub(crate) fn printed(finished: &Finished) -> String {
     strip_ansi(&format!("{}\n{}", finished.stdout, finished.stderr))
 }
 

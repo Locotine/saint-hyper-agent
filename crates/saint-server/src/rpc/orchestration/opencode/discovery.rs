@@ -37,7 +37,7 @@ pub(crate) async fn offers(
     let settings = crate::rpc::server_and_provider::load_settings(state);
     let found = super::super::resolve_configured_binary(state, "opencode", instance_id);
     let (binary, _) = found.ok_or_else(|| format!("{NAME} CLI is not installed on this host."))?;
-    let account = Account::of(&settings, instance_id, binary);
+    let account = Account::of(&state.config, &settings, instance_id, binary);
     let key = json!([
         instance_id,
         account.binary,

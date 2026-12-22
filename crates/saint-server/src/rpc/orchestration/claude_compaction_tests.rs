@@ -83,7 +83,7 @@ fn fixture(on: bool) -> Fixture {
     let f = provider_fixture("claudeAgent", MODEL, FAKE_CLAUDE, "full-access");
     let settings = json!({
         "backgroundCompactionEnabled": on,
-        "providers": { "claudeAgent": { "binaryPath": f.cli, "homePath": f.root.join("cfg") } },
+        "providers": { "claudeAgent": { "binaryPath": f.cli, "configDir": f.root.join("cfg") } },
     });
     crate::rpc::server_and_provider::save_settings(&f.state, &settings).unwrap();
     f

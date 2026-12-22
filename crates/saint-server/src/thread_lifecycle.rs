@@ -90,7 +90,8 @@ mod tests {
                 rows: 24,
                 env: None,
                 initial_command: None,
-                stream_output: false,
+                stream_output: Some(false),
+                sign_in: None,
             })
             .expect("open pty");
     }

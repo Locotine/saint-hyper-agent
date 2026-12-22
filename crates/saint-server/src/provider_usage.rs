@@ -245,26 +245,20 @@ struct UsageTarget {
     env_overrides: HashMap<String, String>,
 }
 
-fn extract_instance_home_path(val: Option<&Value>) -> Option<String> {
-    let v = val?;
-    for ptr in [
-        "/config/homePath",
-        "/config/configDir",
-        "/config/profileDir",
-        "/config/shadowHomePath",
-        "/homePath",
-        "/configDir",
-    ] {
-        if let Some(s) = v
-            .pointer(ptr)
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            return Some(s.to_string());
-        }
+/// Where the account keeps its sign-in, when that is not where the CLI looks by itself.
+fn account_home(state: &AppState, settings: &Value, provider: &str, id: &str) -> Option<PathBuf> {
+    use crate::provider_accounts::{claude_config_dir, codex_home, environment_value};
+    let config = &state.config;
+    match provider {
+        "claudeAgent" => claude_config_dir(config, settings, id),
+        // An account that cannot run has no sign-in; it must not show the default one's.
+        "codex" => codex_home(config, settings, id)
+            .unwrap_or_else(|_| Some(config.state_dir.join("no-such-account"))),
+        "antigravity" => environment_value(config, settings, id, "HOME")
+            .map(|home| Path::new(&home).join(".gemini")),
+        _ => environment_value(config, settings, id, "XDG_DATA_HOME")
+            .map(|data| Path::new(&data).join("opencode")),
     }
-    None
 }
 
 const CLAUDE_USAGE_NEEDS_AUTH_DETAIL: &str = "No Claude usage credentials were found. A token supplied by a wrapper may support chats without access to usage. Sign in with `claude auth login` for this account to enable usage.";
@@ -272,9 +266,12 @@ const CLAUDE_USAGE_NEEDS_AUTH_DETAIL: &str = "No Claude usage credentials were f
 fn resolve_usage_targets(state: &AppState, filter_provider: Option<&str>) -> Vec<UsageTarget> {
     let settings = load_settings(state);
     let account_env = |id: &str| -> HashMap<String, String> {
-        crate::provider_instances::environment(&settings, id)
+        crate::provider_accounts::environment(&state.config, &settings, id)
             .into_iter()
             .collect()
+    };
+    let account_home = |provider: &str, id: &str| {
+        account_home(state, &settings, provider, id).map(|dir| dir.to_string_lossy().into_owned())
     };
     let providers_obj = settings.get("providers").and_then(Value::as_object);
     let instances_obj = settings.get("providerInstances").and_then(Value::as_object);
@@ -318,8 +315,7 @@ fn resolve_usage_targets(state: &AppState, filter_provider: Option<&str>) -> Vec
         if !enabled {
             continue;
         }
-        let home_path =
-            extract_instance_home_path(inst_override).or_else(|| extract_instance_home_path(cfg));
+        let home_path = account_home(key, key);
         let env_overrides = account_env(key);
         // Every enabled provider with a usage fetcher gets a row, as in TS: fetchers report
         // `needs-auth` when credentials are missing, whether or not the CLI is on PATH.
@@ -353,11 +349,12 @@ fn resolve_usage_targets(state: &AppState, filter_provider: Option<&str>) -> Vec
                 if !seen_instances.insert(acc_id.to_string()) {
                     continue;
                 }
+                let instance = crate::provider_instances::codex_account_instance_id(acc_id);
                 targets.push(UsageTarget {
                     provider: "codex".to_string(),
                     instance_id: acc_id.to_string(),
-                    home_path: extract_instance_home_path(Some(acc)),
-                    env_overrides: HashMap::new(),
+                    home_path: account_home("codex", &instance),
+                    env_overrides: account_env(&instance),
                 });
             }
         }
@@ -392,7 +389,7 @@ fn resolve_usage_targets(state: &AppState, filter_provider: Option<&str>) -> Vec
             targets.push(UsageTarget {
                 provider: driver.to_string(),
                 instance_id: inst_id.clone(),
-                home_path: extract_instance_home_path(Some(inst)),
+                home_path: account_home(driver, inst_id),
                 env_overrides: account_env(inst_id),
             });
         }
@@ -563,7 +560,7 @@ async fn fetch_target_usage_cached(
         "codex" => codex_credential_paths(home, target.home_path.as_deref()),
         "claudeAgent" => claude_credential_paths(home, target.home_path.as_deref()),
         "antigravity" => {
-            let (mut agy, cli) = gemini_credential_paths(&state);
+            let (mut agy, cli) = gemini_credential_paths(&state, target.home_path.as_deref());
             agy.extend(cli);
             agy
         }
@@ -732,11 +729,12 @@ async fn read_macos_keychain_json(service: &str) -> Option<Value> {
 }
 
 fn claude_credential_paths(home_dir: &Path, custom_home: Option<&str>) -> Vec<PathBuf> {
-    let mut paths = Vec::new();
-
-    if let Some(h) = custom_home.map(str::trim).filter(|s| !s.is_empty()) {
-        paths.push(expand_tilde(h, home_dir).join(".credentials.json"));
+    // Another account's sign-in would show another account's usage.
+    let own = custom_home.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(h) = own {
+        return vec![expand_tilde(h, home_dir).join(".credentials.json")];
     }
+    let mut paths = Vec::new();
     if let Ok(dir) = std::env::var("CLAUDE_SECURESTORAGE_CONFIG_DIR") {
         let dir_path = if dir.trim().is_empty() {
             home_dir.join(".claude")
@@ -792,7 +790,11 @@ async fn resolve_claude_creds(home_dir: &Path, custom_home: Option<&str>) -> Vec
             }
         }
     }
-    if let Some(val) = read_macos_keychain_json("Claude Code-credentials").await {
+    let shared = match custom_home {
+        Some(_) => None,
+        None => read_macos_keychain_json("Claude Code-credentials").await,
+    };
+    if let Some(val) = shared {
         if let Some(creds) = parse_claude_creds(&val) {
             candidates.push(creds);
         }
@@ -933,8 +935,9 @@ async fn fetch_claude_usage(state: &AppState, target: &UsageTarget) -> Value {
             .await
             .unwrap_or_default();
 
-    if std::env::var("CLAUDE_CODE_OAUTH_TOKEN")
-        .ok()
+    let token = target.env_overrides.get("CLAUDE_CODE_OAUTH_TOKEN").cloned();
+    if token
+        .or_else(|| std::env::var("CLAUDE_CODE_OAUTH_TOKEN").ok())
         .is_some_and(|v| !v.trim().is_empty())
     {
         return build_snapshot(
@@ -1470,7 +1473,12 @@ fn read_windows_generic_credential(target: &str) -> Option<String> {
     result
 }
 
-fn gemini_credential_paths(state: &AppState) -> (Vec<PathBuf>, Vec<PathBuf>) {
+fn gemini_credential_paths(state: &AppState, own: Option<&str>) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    if let Some(home) = own.map(Path::new) {
+        let agy = home.join("antigravity-cli");
+        let agy = ["antigravity-oauth-token", "oauth_creds.json"].map(|name| agy.join(name));
+        return (agy.into(), vec![home.join("oauth_creds.json")]);
+    }
     let default_gemini_home = state.config.home_dir.join(".gemini");
     let gemini_home = std::env::var("GEMINI_CONFIG_DIR")
         .ok()
@@ -1499,8 +1507,8 @@ fn gemini_credential_paths(state: &AppState) -> (Vec<PathBuf>, Vec<PathBuf>) {
     (agy_files, gemini_cli_paths)
 }
 
-async fn resolve_gemini_creds(state: &AppState) -> Option<GeminiOAuthCreds> {
-    let (agy_files, gemini_cli_paths) = gemini_credential_paths(state);
+async fn resolve_gemini_creds(state: &AppState, own: Option<&str>) -> Option<GeminiOAuthCreds> {
+    let (agy_files, gemini_cli_paths) = gemini_credential_paths(state, own);
     for p in &agy_files {
         if let Ok(raw) = tokio::fs::read_to_string(p).await {
             if let Ok(val) = serde_json::from_str::<Value>(&raw) {
@@ -1513,7 +1521,12 @@ async fn resolve_gemini_creds(state: &AppState) -> Option<GeminiOAuthCreds> {
         }
     }
 
-    if let Some(val) = read_agy_os_keyring(state).await {
+    // The system keyring has the user's own sign-in only; other accounts keep theirs in a file.
+    let shared = match own {
+        Some(_) => None,
+        None => read_agy_os_keyring(state).await,
+    };
+    if let Some(val) = shared {
         if let Some(c) = parse_gemini_creds(
             agy_files[0].clone(),
             GoogleOAuthClientKind::Antigravity,
@@ -1845,9 +1858,10 @@ async fn fetch_antigravity_usage(state: &AppState, target: &UsageTarget) -> Valu
         tokio::task::spawn_blocking(move || scan_antigravity_local_usage_lines(&home_for_scan).0)
             .await
             .unwrap_or_default();
-    let Some(mut creds) = resolve_gemini_creds(state).await else {
-        if std::env::var("GEMINI_API_KEY")
-            .ok()
+    let Some(mut creds) = resolve_gemini_creds(state, target.home_path.as_deref()).await else {
+        let key = target.env_overrides.get("GEMINI_API_KEY").cloned();
+        if key
+            .or_else(|| std::env::var("GEMINI_API_KEY").ok())
             .is_some_and(|v| !v.trim().is_empty())
         {
             let mut lines = vec![json!({
@@ -2232,10 +2246,12 @@ fn decode_jwt_exp_ms(token: &str) -> Option<i64> {
 }
 
 fn codex_credential_paths(home_dir: &Path, custom_home: Option<&str>) -> Vec<PathBuf> {
-    let mut paths = Vec::new();
-    if let Some(h) = custom_home.map(str::trim).filter(|s| !s.is_empty()) {
-        paths.push(expand_tilde(h, home_dir).join("auth.json"));
+    // Another account's sign-in would show another account's usage.
+    let own = custom_home.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(h) = own {
+        return vec![expand_tilde(h, home_dir).join("auth.json")];
     }
+    let mut paths = Vec::new();
     if let Ok(ch) = std::env::var("CODEX_HOME") {
         if !ch.trim().is_empty() {
             paths.push(expand_tilde(ch.trim(), home_dir).join("auth.json"));
@@ -2741,11 +2757,8 @@ async fn fetch_codex_usage(state: &AppState, target: &UsageTarget) -> Value {
             .filter(|s| !s.is_empty())
             .unwrap_or("codex");
         if let Some(bin_path) = saint_providers::generic_cli::resolve_binary_path(bin_name) {
-            let home_override = target
-                .home_path
-                .as_deref()
-                .map(|h| expand_tilde(h, &state.config.home_dir));
-            crate::provider_runtime::query_codex_rate_limits(&bin_path, home_override.as_deref())
+            let environment: Vec<_> = target.env_overrides.clone().into_iter().collect();
+            crate::provider_runtime::query_codex_rate_limits(&bin_path, &environment)
                 .await
                 // The credits of another account must not be offered for this one.
                 .filter(|v| account_id.is_some() && v["accountId"].as_str() == account_id.as_deref())
@@ -2810,6 +2823,11 @@ pub async fn consume_codex_reset_credit(
     let mut cmd = crate::provider_runtime::build_spawn_command(&executable);
     let mut child = cmd
         .arg("app-server")
+        .envs(crate::provider_accounts::environment(
+            &state.config,
+            &settings,
+            "codex",
+        ))
         .current_dir(&state.config.home_dir)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -2938,20 +2956,22 @@ async fn fetch_opencode_usage(state: &AppState, target: &UsageTarget) -> Value {
     if let Some(ref hp) = target.home_path {
         paths.push(expand_tilde(hp, &state.config.home_dir).join("auth.json"));
     }
-    if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
-        if !xdg.trim().is_empty() {
-            paths.push(PathBuf::from(xdg.trim()).join("opencode/auth.json"));
+    if target.home_path.is_none() {
+        if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
+            if !xdg.trim().is_empty() {
+                paths.push(PathBuf::from(xdg.trim()).join("opencode/auth.json"));
+            }
         }
-    }
-    paths.push(
-        state
-            .config
-            .home_dir
-            .join(".local/share/opencode/auth.json"),
-    );
-    #[cfg(windows)]
-    if let Ok(appdata) = std::env::var("APPDATA") {
-        paths.push(PathBuf::from(appdata).join("opencode/auth.json"));
+        paths.push(
+            state
+                .config
+                .home_dir
+                .join(".local/share/opencode/auth.json"),
+        );
+        #[cfg(windows)]
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            paths.push(PathBuf::from(appdata).join("opencode/auth.json"));
+        }
     }
 
     let mut api_key: Option<String> = None;
@@ -3477,6 +3497,42 @@ mod tests {
         let mut other = usage(json!(99));
         other["rateLimitsByLimitId"] = json!({"other":{"primary":{"usedPercent":99}}});
         assert_eq!(can_use(other), Value::Null);
+    }
+
+    #[tokio::test]
+    async fn usage_is_read_with_the_sign_in_of_its_own_account_only() {
+        use crate::rpc::server_and_provider::{save_settings, tests::isolated_state};
+        let (state, root) = isolated_state();
+        std::fs::create_dir_all(&state.config.state_dir).unwrap();
+        let settings = json!({
+            "providers": { "codex": { "accounts": [{ "id": "work" }] } },
+            "providerInstances": {
+                "claude_two": { "driver": "claudeAgent" },
+                "agy_two": { "driver": "antigravity" },
+                "oc_two": { "driver": "opencode" },
+            },
+        });
+        save_settings(&state, &settings).unwrap();
+        let targets = resolve_usage_targets(&state, None);
+        let home = |id: &str| {
+            let target = targets.iter().find(|target| target.instance_id == id);
+            target.unwrap_or_else(|| panic!("{id}")).home_path.clone()
+        };
+        for (id, own) in [("claudeAgent", "claude_two"), ("codex", "work")] {
+            assert_eq!(home(id), None);
+            let own = home(own).unwrap();
+            assert!(Path::new(&own).starts_with(&state.config.base_dir), "{own}");
+            let paths = [
+                claude_credential_paths(&root, Some(&own)),
+                codex_credential_paths(&root, Some(&own)),
+            ];
+            for path in paths.concat() {
+                assert!(path.starts_with(&own), "{}", path.display());
+            }
+        }
+        assert!(home("agy_two").unwrap().ends_with(".gemini"));
+        assert!(home("oc_two").unwrap().ends_with("opencode"));
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[tokio::test]

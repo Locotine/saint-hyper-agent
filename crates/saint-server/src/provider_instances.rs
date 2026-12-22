@@ -318,6 +318,13 @@ fn display_name(instance_id: &str, driver: &str, raw: &Value) -> String {
     out
 }
 
+/// The settings of one account, with what it takes over from its provider.
+pub(crate) fn config_of(settings: &Value, instance_id: &str) -> Option<Value> {
+    let all = derive_config_map(settings);
+    let found = all.into_iter().find(|(id, _)| id == instance_id)?;
+    Some(found.1["config"].clone())
+}
+
 /// TypeScript `deriveProviderInstances`.
 pub(crate) fn derive_provider_instances(settings: &Value) -> Vec<ProviderInstance> {
     derive_config_map(settings)

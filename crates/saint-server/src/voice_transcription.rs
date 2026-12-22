@@ -161,7 +161,8 @@ fn invalid_input(field: &str) -> RpcError {
 pub struct VoiceCodexTarget {
     pub instance_id: String,
     pub binary: PathBuf,
-    pub codex_home: Option<PathBuf>,
+    /// Everything set for the account, its Codex home included.
+    pub environment: Vec<(String, String)>,
     pub cwd: PathBuf,
 }
 
@@ -411,10 +412,7 @@ fn auth_cache_key(target: &VoiceCodexTarget) -> String {
     json!([
         target.instance_id,
         target.binary.to_string_lossy(),
-        target
-            .codex_home
-            .as_ref()
-            .map(|p| p.to_string_lossy().to_string()),
+        target.environment,
     ])
     .to_string()
 }
@@ -464,9 +462,7 @@ pub fn token_from_auth_status(status: &Value) -> Result<String, String> {
 /// token, retrying once with a forced refresh when no token comes back.
 async fn load_auth(target: &VoiceCodexTarget, refresh: bool) -> Result<String, String> {
     let mut cmd = crate::provider_runtime::build_spawn_command(&target.binary);
-    if let Some(home) = &target.codex_home {
-        cmd.env("CODEX_HOME", home);
-    }
+    cmd.envs(target.environment.iter().map(|(name, value)| (name, value)));
     if target.cwd.is_dir() {
         cmd.current_dir(&target.cwd);
     }

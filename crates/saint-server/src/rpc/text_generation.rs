@@ -1,5 +1,5 @@
 //! One-shot generation never opens a thread or runs in the user's repository.
-use super::server_and_provider::{codex_home, load_settings};
+use super::server_and_provider::load_settings;
 use crate::{rpc_ws::RpcError, AppState};
 use serde_json::{json, Value};
 use std::{
@@ -444,35 +444,11 @@ pub(super) async fn write(
         {
             return Err(RpcError::new("Unknown or disabled Claude profile."));
         }
-        let configured = [
-            &config["homePath"],
-            &config["configDir"],
-            &json!(crate::provider_instances::environment_value(
-                &settings,
-                instance,
-                "CLAUDE_CONFIG_DIR"
-            )),
-        ]
-        .into_iter()
-        .filter_map(Value::as_str)
-        .map(str::trim)
-        .find(|path| !path.is_empty())
-        .map(saint_providers::generic_cli::expand_tilde);
-        if instance == provider {
-            configured
-                .or_else(|| {
-                    settings["providers"]["claudeAgent"]["homePath"]
-                        .as_str()
-                        .filter(|p| !p.trim().is_empty())
-                        .map(saint_providers::generic_cli::expand_tilde)
-                })
-                .or_else(|| std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from))
-                .unwrap_or_else(|| state.config.home_dir.join(".claude"))
-        } else {
-            configured.ok_or_else(|| RpcError::new("Missing Claude profile directory."))?
-        }
+        crate::provider_accounts::claude_config_dir(&state.config, &settings, instance)
+            .or_else(|| std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from))
+            .unwrap_or_else(|| state.config.home_dir.join(".claude"))
     } else {
-        codex_home(&settings, instance)
+        crate::provider_accounts::codex_home(&state.config, &settings, instance)
             .map_err(RpcError::new)?
             .or_else(|| std::env::var_os("CODEX_HOME").map(PathBuf::from))
             .unwrap_or_else(|| state.config.home_dir.join(".codex"))
@@ -488,7 +464,7 @@ pub(super) async fn write(
     }
     let (bin, _) = super::orchestration::resolve_configured_binary(state, provider, instance)
         .ok_or_else(|| RpcError::new(format!("Missing CLI for {provider}.")))?;
-    let environment = crate::provider_instances::environment(&settings, instance);
+    let environment = crate::provider_accounts::environment(&state.config, &settings, instance);
     let own = environment.clone();
     // A second account must not fall back to the credentials Saint itself was started with.
     let lookup = move |name: &str| {
@@ -531,8 +507,8 @@ async fn opencode(
     }
     let (bin, _) = super::orchestration::resolve_configured_binary(state, "opencode", instance)
         .ok_or_else(|| RpcError::new("Missing CLI for opencode."))?;
-    let account =
-        Account::for_model(settings, instance, bin, Some(model)).map_err(RpcError::new)?;
+    let account = Account::for_model(&state.config, settings, instance, bin, Some(model))
+        .map_err(RpcError::new)?;
     let scratch = Scratch::create("generation").map_err(io)?;
     let question = Question {
         title: &format!("Saint {field}"),

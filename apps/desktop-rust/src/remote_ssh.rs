@@ -2488,7 +2488,8 @@ impl RemoteSshManager {
                 parse_resolved_control_path(&String::from_utf8_lossy(&output.stdout))
             })
             .filter(|socket| {
-                is_stale_control_socket_candidate(socket, &self.paths.state_dir.join("ssh"))
+                self.control_dir()
+                    .is_some_and(|dir| is_stale_control_socket_candidate(socket, &dir))
             });
         if resolved.is_none() {
             eprintln!(
@@ -5289,6 +5290,10 @@ mod tests {
         let control = mgr.control_dir().expect("expected /tmp fallback control dir");
         assert!(control.to_string_lossy().starts_with("/tmp/saint-ssh-"));
         assert!(control.to_string_lossy().len() + 1 + 40 <= MAX_CONTROL_PATH_LENGTH);
+        let entry: DesktopRemoteSshSavedHost =
+            serde_json::from_value(serde_json::json!({"host":"saint-example-host"})).unwrap();
+        let socket = mgr.resolve_control_path(&entry).expect("a shared socket");
+        assert_eq!(socket.parent(), Some(control.as_path()));
         let _ = std::fs::remove_dir_all(&base);
     }
 
