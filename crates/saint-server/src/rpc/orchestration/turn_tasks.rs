@@ -265,7 +265,7 @@ impl CodexTasks {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::super::{
         claude_live::tests::{provider_fixture, Fixture, THREAD},

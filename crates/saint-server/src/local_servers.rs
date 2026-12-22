@@ -865,11 +865,9 @@ async fn read_processes() -> Processes {
     let script = "$ErrorActionPreference='SilentlyContinue';\
         $p=Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,Name,CommandLine;\
         if($null -ne $p){[Console]::Out.Write(($p | ConvertTo-Json -Compress))}";
-    let output = run(
-        &powershell,
-        &["-NoProfile", "-NonInteractive", "-Command", script],
-    );
-    parse_windows_processes(&output.await.unwrap_or_default())
+    let args = ["-NoProfile", "-NonInteractive", "-Command", script];
+    let output = run(&powershell, &args).await;
+    parse_windows_processes(&output.unwrap_or_default())
 }
 
 #[cfg(not(windows))]

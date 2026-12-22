@@ -30,3 +30,17 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Cargo build release (saint-server)
         run: cargo build --release -p saint-server
+
+  # The tests run on Linux only, so this is what notices code that Windows or macOS cannot build.
+  other_platforms:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, macos-15]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Cargo check
+        run: cargo check --workspace --all-targets --locked
