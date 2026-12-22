@@ -181,6 +181,8 @@ pub struct AppState {
     pub local_file_preview_grants:
         Arc<std::sync::Mutex<std::collections::HashMap<String, (PathBuf, std::time::Instant)>>>,
     fast_tools_grants: fast_tools_mcp::Grants,
+    /// Claude processes waiting for their thread's next turn.
+    pub(crate) claude_processes: Arc<rpc::orchestration::claude_live::ClaudeProcesses>,
     /// Upstream sessions and tool lists of MCP connectors, for Code Mode.
     connector_bridge: Arc<agent_gateway::code_mode::ConnectorBridge>,
     mcp_oauth: Arc<rpc::server_and_provider::mcp::oauth::Runtime>,
@@ -383,6 +385,7 @@ impl AppState {
                 std::collections::HashMap::new(),
             )),
             fast_tools_grants: Default::default(),
+            claude_processes: Default::default(),
             connector_bridge: Default::default(),
             mcp_oauth: Default::default(),
         }

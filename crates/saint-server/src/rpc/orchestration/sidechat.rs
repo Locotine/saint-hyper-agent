@@ -281,15 +281,13 @@ pub(crate) async fn apply_sidechat_expire(
     Ok(json!({ "sequence": seq }))
 }
 
-/// The TypeScript reactor stops the provider session of an expired side chat. Rust runs one
-/// provider process per turn (and expiry requires no running turn), so unloading drops the
-/// queued turns and the cached Claude session id; the projected session row is left as is.
+/// The TypeScript reactor stops the provider session of an expired side chat. Expiry requires
+/// no running turn, so unloading drops the queued turns, the cached Claude session id and the
+/// idle Claude process; the projected session row is left as is.
 async fn unload_expired_sidechat_session(state: &Arc<AppState>, thread_id: &str) {
     state.turn_runtime.clear_queued_turns(thread_id).await;
     super::cancel_active_turn(state, thread_id).await;
-    if let Ok(mut sessions) = state.claude_sessions.lock() {
-        sessions.remove(thread_id);
-    }
+    super::forget_claude_session(state, thread_id);
 }
 
 // ---------------------------------------------------------------------------

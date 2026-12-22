@@ -603,6 +603,11 @@ async fn wait_for_purge_fence(state: &AppState, thread_id: &str) -> bool {
 /// TypeScript `cleanupThreadBeforePurge`: the provider work and terminals of the thread.
 async fn cleanup_before_purge(state: &AppState, thread_id: &str) {
     state.turn_runtime.clear_queued_turns(thread_id).await;
+    if let Ok(mut sessions) = state.claude_sessions.lock() {
+        sessions.remove(thread_id);
+    }
+    // Before the worktree goes: the process works in it.
+    state.claude_processes.retire_and_wait(thread_id).await;
     crate::rpc::orchestration::cancel_active_turn(state, thread_id).await;
     for scope in crate::thread_lifecycle::terminal_scope_ids(thread_id) {
         if let Err(err) = state.terminal.close(&scope, None) {

@@ -1,6 +1,6 @@
 # Roadmap chuyển Saint Server từ TypeScript sang Rust
 
-Cập nhật ngày 21/12/2026. Mục tiêu là Rust hỗ trợ toàn bộ hành vi TypeScript mà ứng dụng cần, giữ các tính năng Rust đã có và tuân thủ [hợp đồng hiện tại](../../packages/contracts/src/rpc.ts). Tham chiếu TypeScript là checkout `5061638e784b2e0ffceea2946bc30e7baaf32e84`, ngay trước khi xoá `apps/server`.
+Cập nhật ngày 22/12/2026. Mục tiêu là Rust hỗ trợ toàn bộ hành vi TypeScript mà ứng dụng cần, giữ các tính năng Rust đã có và tuân thủ [hợp đồng hiện tại](../../packages/contracts/src/rpc.ts). Tham chiếu TypeScript là checkout `5061638e784b2e0ffceea2946bc30e7baaf32e84`, ngay trước khi xoá `apps/server`.
 
 **Migration chưa xong.** Bộ đối chiếu 318 ca chỉ đo phản hồi RPC trong môi trường cô lập với backend Computer giả, nên không chứng minh được provider thật, agent gateway, Windows đóng gói hay SSH. Mục [Danh sách công việc](#danh-sách-công-việc) dưới đây là toàn bộ việc còn lại. Làm theo thứ tự ưu tiên, đánh dấu `[x]` khi đạt tiêu chí xong, và ghi bằng chứng vào mục lịch sử.
 
@@ -166,11 +166,14 @@ Cập nhật ngày 21/12/2026. Mục tiêu là Rust hỗ trợ toàn bộ hành 
   - Phụ thuộc W2.1, vì envelope yêu cầu agent gọi các tool automation. Không gửi envelope trước khi có tool.
   - Bằng chứng: `crates/saint-server/src/rpc/features/automation_envelope.rs`, gọi trong `start_automation` với memory và lần chạy xong gần nhất (`latest_finished_automation_run_at`). Test `automation_run_envelope_matches_typescript_byte_for_byte` so từng byte với output của TypeScript cho cả ba mode; `automation_runs_get_their_own_worktree_and_need_consent_for_the_checkout` kiểm tra lượt thật gửi envelope.
   - Xong khi: tin nhắn người dùng của lượt automation giống TypeScript theo từng chế độ (`standalone`, `dedicated`, `heartbeat`), memory bị cắt ở 8 KiB như TypeScript, và có test.
-- [ ] **W4. Vòng đời phiên Claude.** TypeScript giữ phiên Claude sống giữa các lượt và phát `session.started`, `session.configured` (activity `context-window.configured`), `thread.session-set` trạng thái `ready` trước và sau lượt. Rust chạy một tiến trình cho mỗi lượt, chuyển thẳng sang `running`. Đây là nguyên nhân chính khiến `replayEvents`, `getSnapshot`, `dispatchCommand` và stream sự kiện miền còn lệch số thứ tự.
-  - TypeScript: `provider/Layers/ClaudeAdapter.ts`, `orchestration/providerRuntimeActivityProjection.ts`, `provider/Layers/ProviderSessionDirectory.ts`, `ProviderSessionReaper.ts`.
-  - Rust: `crates/saint-server/src/rpc/orchestration.rs` (`run_live_provider_turn`), `provider_runtime.rs`.
-  - Gồm: áp dụng tuỳ chọn `autoCompactWindow` (Rust đang bỏ qua), phát `context-window.configured` với `maxTokens` hoặc `cleared`, đọc context usage cả khi lượt hoàn tất bình thường (hiện chỉ đọc khi huỷ).
-  - Xong khi: chuỗi sự kiện của một lượt Claude, một lượt bị ngắt và một lượt automation giống TypeScript về loại, thứ tự và payload; reconnect và restart không mất phiên.
+- [x] **W4. Vòng đời phiên Claude.** Xong ngày 22/12/2026. Mỗi thread giữ một tiến trình Claude sống giữa các lượt và phát cùng chuỗi sự kiện như TypeScript.
+  - Rust: `rpc/orchestration/claude_live.rs` (tiến trình, tuỳ chọn, usage, registry), `rpc/orchestration.rs` (`run_live_provider_turn`, `announce_claude_turn`).
+  - Sự kiện. Phiên mới: `starting` → `ready` → `context-window.configured` → `ready` → `running` (có turn) → `turn.started`. Phiên đang sẵn sàng: `running` → `running` (có turn); `context-window.configured` chỉ phát lại khi đổi model.
+  - Tiến trình. Model, effort, thinking, fast mode và quyền đổi ngay trong tiến trình đang chạy. Đổi `autoCompactWindow`, môi trường hoặc tham số cố định thì mở tiến trình mới với `--resume`. Nhàn rỗi 30 phút thì dừng. Stop, revert, xoá thread, archive và xoá worktree đều dừng tiến trình.
+  - Usage. `turn.completed` có `modelUsage`, `mainLoopTokens`, `tokenAccountingVersion` và `totalCostUsd` của riêng lượt đó, nên Stats đếm được token Claude.
+  - Bằng chứng: 8 test trong `claude_live_tests.rs` với CLI Claude giả: lượt thường, đổi tuỳ chọn, bị ngắt, tiến trình chết, dừng phiên, hết hạn nhàn rỗi, automation sau khi restart server, xoá thư mục. Chuỗi sự kiện mong đợi lấy từ việc đọc mã TypeScript. Các control request đã thử với CLI Claude 2.1.353 mà không gửi prompt.
+  - Chưa kiểm tra: lượt Claude thật (W16) và bộ đối chiếu 318 ca chưa chạy lại (W15).
+  - Khác TypeScript, giữ lại: TypeScript phát thêm một `ready` trùng với thứ tự không cố định, Rust gộp; tiến trình còn tác vụ nền thì đóng khi hết lượt thay vì giữ và tự sinh lượt; chờ Claude trả lời lệnh ngắt 3 giây thay vì 10 giây; `result` đầu tiên sau `--resume` chỉ dùng làm mốc, nên lượt đó không có `modelUsage` và `totalCostUsd`.
 - [ ] **W5. Computer control theo lượt.** TypeScript ghi `computerControlMode`, `enableComputerControl`, `computerControlGeneration` vào `thread.turn-start-requested` và bật tool Computer cho lượt khi người dùng yêu cầu. Rust chưa có, nên cũng chưa ghi các trường này.
   - TypeScript: `computer/computerActivation.ts`, `packages/shared/src/computerInvocation.ts`, `orchestration/decider.ts`.
   - Phụ thuộc W2.6. Xong khi: ba chế độ `off`, `request`, `chat` cho cùng payload và cùng tập tool như TypeScript.
@@ -188,7 +191,7 @@ Cập nhật ngày 21/12/2026. Mục tiêu là Rust hỗ trợ toàn bộ hành 
     - ACP `usage_update`: `tokenUsageSnapshotFromAcpUsageUpdate`, `usageSessionId` là session ACP.
     - Claude `message_start`: snapshot từng lần gọi (`normalizeClaudeTokenUsage`, `tokenAccountingVersion: 1`), đo theo context window lớn nhất mà `result` báo trong process. Vẫn giữ `usage` thô vì flow accounting cộng theo lượt.
     - Claude cuối lượt: đọc `get_context_usage` như TS (trước chỉ đọc khi huỷ). Snapshot có `compactsAutomatically`, token đầu vào/cache/đầu ra và `provider`.
-    - Còn lệch: summary vẫn là "Context usage updated"/"Claude usage updated" thay vì "Context window updated" của TS (chữ hiển thị, chưa đổi khi chưa được phép). Claude chưa có `claudeCache` và activity `turn.completed` chưa có `modelUsage`/`tokenAccountingVersion`, nên Stats của Claude (`token_delta_ctes.sql`) chưa đếm được. Việc này đi cùng W4.
+    - Còn lệch: summary vẫn là "Context usage updated"/"Claude usage updated" thay vì "Context window updated" của TS (chữ hiển thị, chưa đổi khi chưa được phép). Claude chưa có `claudeCache` (tỉ lệ cache trong Stats và phần xem cache trên web) và chưa có luồng duyệt `canUseTool`.
   - Xong khi: mỗi provider có bảng so sánh model, effort, approval, steer, hủy, resume và usage; khác biệt nào giữ lại thì ghi lý do.
 - [ ] **W9. Text generation không cần đăng nhập bằng tệp.** Digest của Project Agent trong Rust từ chối khi Codex không có đăng nhập bằng tệp (`Codex file-based login required for isolated text generation.`). TypeScript vẫn gọi Codex CLI. Kiểm tra lý do cô lập trong Rust còn đúng không, rồi chọn một hành vi và ghi lại.
 - [ ] **W10. Liên kết tin nhắn người dùng với lượt.** TypeScript ghi `turnId: null` cho tin nhắn người dùng và nối lượt qua `pending_message_id`. Rust ghi `turnId` của lượt vào tin nhắn, và `project_agent_wake.rs`, revert (`orchestration.rs`) đang dựa vào giá trị này. Chuyển sang cách của TypeScript cần sửa các chỗ đọc đó trước.
@@ -294,7 +297,7 @@ Rust ở `f112552df` kèm các thay đổi chưa commit của đợt này. Cùng
 - **Ledger.** `ledger.export` giữ thứ tự khoá của TypeScript.
 - **Automation.** Thread theo lượt có tiêu đề `"<tên> - <thời điểm>"` và `creationSource: "automation_run"`; thread `dedicated` giữ tên. Worktree vẫn thiếu (W1).
 - **Script.** Thứ tự project tạo cùng mili-giây được cố định; thread Flow `flow-<hex>` được thay nhãn; PID, commit SHA, `mtimeMs`, `timestampMs` và `agentWorkMs` dương được thay nhãn theo loại. Mỗi phép chuẩn hoá có test trong `scripts/`.
-- **Còn lệch chính.** Vòng đời phiên Claude (W4) làm lệch số thứ tự sự kiện ở `replayEvents`, `getSnapshot`, `dispatchCommand`, `subscribeDomainEvents` và các snapshot. Computer lệch do thiếu backend giả (W6).
+- **Còn lệch chính.** Lần đo này trước khi W4 xong: vòng đời phiên Claude (W4) làm lệch số thứ tự sự kiện ở `replayEvents`, `getSnapshot`, `dispatchCommand`, `subscribeDomainEvents` và các snapshot. Computer lệch do thiếu backend giả (W6).
 
 ### Đối chiếu Linux sau đợt Flow, Provider, Config và Git ngày 21/12/2026
 

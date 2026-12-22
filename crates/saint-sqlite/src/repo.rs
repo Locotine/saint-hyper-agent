@@ -1768,7 +1768,7 @@ impl SqliteStore {
                ((?2 = 'idle' AND status = 'hibernated') OR
                 (?2 = 'hibernated' AND status NOT IN ('stopped','hibernated','closed')
                  AND NOT EXISTS (SELECT 1 FROM projection_thread_sessions
-                     WHERE thread_id = ?1 AND (status = 'running' OR active_turn_id IS NOT NULL))))",
+                     WHERE thread_id = ?1 AND (status IN ('running', 'starting') OR active_turn_id IS NOT NULL))))",
             params![thread_id, if hibernate { "hibernated" } else { "idle" }, now],
         )?;
         Ok(changed > 0)
@@ -1778,7 +1778,7 @@ impl SqliteStore {
     /// provider runtime. Idle bindings occupy a seat until stopped or hibernated.
     pub fn economy_seat_ids(&self) -> Result<Vec<String>, SqliteStoreError> {
         let mut stmt = self.conn.prepare(
-            "SELECT thread_id FROM projection_thread_sessions WHERE status = 'running'
+            "SELECT thread_id FROM projection_thread_sessions WHERE status IN ('running', 'starting')
              UNION
              SELECT r.thread_id FROM provider_session_runtime r
              LEFT JOIN projection_thread_sessions p ON p.thread_id = r.thread_id

@@ -54,6 +54,33 @@ pub(super) fn strip_context_window_suffix(model: &str) -> &str {
     }
 }
 
+/// Tokens of an explicit auto-compact window (TypeScript `resolveSelectedClaudeAutoCompactWindow`).
+/// The model's own window is `None`, so Claude Code applies its tuning and user settings.
+pub(crate) fn claude_auto_compact_window(model: &str, selected: &str) -> Option<u64> {
+    let caps = get_model_capabilities("claudeAgent", model);
+    let option = caps["autoCompactWindowOptions"]
+        .as_array()?
+        .iter()
+        .find(|option| option["value"] == selected)?;
+    if option["isDefault"] == true {
+        return None;
+    }
+    match selected {
+        "200k" => Some(200_000),
+        "1m" => Some(1_000_000),
+        _ => None,
+    }
+}
+
+/// TypeScript `resolveApiModelId`: an explicit 1M window is part of the model id.
+pub(crate) fn claude_api_model_id(model: &str, window: Option<u64>) -> String {
+    if window == Some(1_000_000) && context_window_suffix(model).is_none() {
+        format!("{model}[1m]")
+    } else {
+        model.to_string()
+    }
+}
+
 /// TypeScript `normalizeModelSlug`.
 fn normalize_model_slug(model: &str, provider: &str) -> Option<String> {
     let trimmed = model.trim();

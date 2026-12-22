@@ -194,6 +194,7 @@ pub(super) fn handle(
                     .set_thread_archived_at(target, true, now)
                     .map_err(db_error)?;
             }
+            state.claude_processes.stop_idle(target);
             sequence = emit_domain_event(
                 state,
                 "thread",

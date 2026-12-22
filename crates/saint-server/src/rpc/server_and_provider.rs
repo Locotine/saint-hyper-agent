@@ -1570,6 +1570,9 @@ pub async fn handle(
                 Some(Err(e)) => return RpcOutcome::Unary(Err(RpcError::new(e.to_string()))),
                 None => return RpcOutcome::Unary(Err(RpcError::new("Session database unavailable."))),
             }
+            if action == "hibernate" {
+                state.claude_processes.stop_idle(thread_id);
+            }
             RpcOutcome::Unary(build_economy_status(&state).await)
         }
 

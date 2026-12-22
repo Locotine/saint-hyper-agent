@@ -671,10 +671,11 @@ pub(crate) async fn remove_worktree_for_rpc(
         Some(cleanup) => Some(check_archive_cleanup(state, cleanup).await?),
         None => None,
     };
+    let path = Path::new(worktree_path);
+    state.claude_processes.release_dir(path).await;
     let _serialized = PRUNE_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let path = Path::new(worktree_path);
     if let Some(cleanup) = &cleanup {
         check_archive_worktree(state, cleanup, path)?;
     }

@@ -27,6 +27,7 @@ use crate::{
     AppState,
 };
 
+pub(crate) mod claude_live;
 pub(crate) mod client_thread_commands;
 pub(crate) mod native_subagents;
 pub mod sidechat;
@@ -1095,6 +1096,8 @@ pub(crate) async fn dispatch_command_scoped(
                 .ok_or_else(|| RpcError::new("Missing threadId."))?;
             thread_archive::prepare_delete(&state, cmd_type, thread_id, command_id, &now)?;
             state.turn_runtime.clear_queued_turns(thread_id).await;
+            // The cleanup below stops the idle process.
+            state.claude_processes.invalidate(thread_id);
             cancel_active_turn(&state, thread_id).await;
             if let Some(db) = &state.db {
                 let _ = db.lock().unwrap().soft_delete_thread(thread_id);
@@ -1164,10 +1167,9 @@ pub(crate) async fn dispatch_command_scoped(
                 .and_then(Value::as_str)
                 .ok_or_else(|| RpcError::new("Missing threadId."))?;
             state.turn_runtime.clear_queued_turns(thread_id).await;
+            // First, so the cancelled turn stops its Claude process instead of keeping it.
+            forget_claude_session(&state, thread_id);
             let had_active = cancel_active_turn(&state, thread_id).await;
-            if let Ok(mut map) = state.claude_sessions.lock() {
-                map.remove(thread_id);
-            }
             // Still settle the cancelled turn if persistence fails, but don't issue
             // a successful receipt that would allow a restart with stale resume state.
             let cleared = state
@@ -1412,9 +1414,7 @@ pub(crate) async fn dispatch_command_scoped(
                 } else {
                     (Vec::new(), Vec::new())
                 };
-                if let Ok(mut map) = state.claude_sessions.lock() {
-                    map.remove(thread_id);
-                }
+                forget_claude_session(&state, thread_id);
                 let _ = emit_domain_event(
                     &state,
                     "thread",
@@ -1864,7 +1864,9 @@ pub(crate) async fn dispatch_command_scoped(
                 return Ok(json!({ "sequence": seq }));
             }
 
-            // 1. Persist user message, running turn, and running session in SQLite.
+            // 1. Persist user message, running turn, and its session in SQLite.
+            let (mut session_status, mut session_turn_id) =
+                turn_start_session(None, thread_id, &provider, &provider_instance_id, &turn_id);
             if let Some(db_mutex) = &state.db {
                 let db = db_mutex.lock().unwrap();
                 let att_json = (!attachments.is_empty())
@@ -1909,13 +1911,20 @@ pub(crate) async fn dispatch_command_scoped(
                     "[]",
                 );
                 let _ = db.update_thread_latest_turn(thread_id, Some(&turn_id), &now);
+                (session_status, session_turn_id) = turn_start_session(
+                    Some(&db),
+                    thread_id,
+                    &provider,
+                    &provider_instance_id,
+                    &turn_id,
+                );
                 let _ = db.upsert_thread_session(
                     thread_id,
-                    "running",
+                    session_status,
                     Some(&provider),
                     Some(&provider_instance_id),
                     &effective_runtime_mode,
-                    Some(&turn_id),
+                    session_turn_id,
                     None,
                     &now,
                 );
@@ -1985,11 +1994,11 @@ pub(crate) async fn dispatch_command_scoped(
                     "threadId": thread_id,
                     "session": {
                         "threadId": thread_id,
-                        "status": "running",
+                        "status": session_status,
                         "providerName": provider,
                         "providerInstanceId": provider_instance_id,
                         "runtimeMode": effective_runtime_mode,
-                        "activeTurnId": turn_id,
+                        "activeTurnId": session_turn_id,
                         "lastError": Value::Null,
                         "lastActivityAt": now,
                         "lastProgressAt": now,
@@ -2049,6 +2058,7 @@ pub(crate) async fn dispatch_command_scoped(
                     all_attachment_paths,
                     cwd: effective_cwd,
                     additional_directories,
+                    requested_at: now.to_string(),
                 };
                 tokio::spawn(async move {
                     run_live_provider_turn(req).await;
@@ -2171,9 +2181,7 @@ pub(crate) async fn dispatch_command_scoped(
                     let _ = db.clear_provider_session_runtime(thread_id);
                 }
             }
-            if let Ok(mut map) = state.claude_sessions.lock() {
-                map.remove(thread_id);
-            }
+            forget_claude_session(&state, thread_id);
             let seq = emit_domain_event(
                 &state,
                 "thread",
@@ -2242,9 +2250,7 @@ pub(crate) async fn dispatch_command_scoped(
             } else {
                 (Vec::new(), Vec::new())
             };
-            if let Ok(mut map) = state.claude_sessions.lock() {
-                map.remove(thread_id);
-            }
+            forget_claude_session(&state, thread_id);
             let seq = emit_domain_event(
                 &state,
                 "thread",
@@ -3214,6 +3220,13 @@ fn start_queued_turn_execution(
         .map(ToString::to_string)
         .unwrap_or_else(|| provider.clone());
 
+    let (mut session_status, mut session_turn_id) = turn_start_session(
+        None,
+        thread_id,
+        &provider,
+        &provider_instance_id,
+        &queued.turn_id,
+    );
     if let Some(db_mutex) = &state.db {
         if let Ok(db) = db_mutex.lock() {
             let _ = db.upsert_projection_turn(
@@ -3231,13 +3244,20 @@ fn start_queued_turn_execution(
                 "[]",
             );
             let _ = db.update_thread_latest_turn(thread_id, Some(&queued.turn_id), &now);
+            (session_status, session_turn_id) = turn_start_session(
+                Some(&db),
+                thread_id,
+                &provider,
+                &provider_instance_id,
+                &queued.turn_id,
+            );
             let _ = db.upsert_thread_session(
                 thread_id,
-                "running",
+                session_status,
                 Some(&provider),
                 Some(&provider_instance_id),
                 &queued.runtime_mode,
-                Some(&queued.turn_id),
+                session_turn_id,
                 None,
                 &now,
             );
@@ -3271,11 +3291,11 @@ fn start_queued_turn_execution(
             "threadId": thread_id,
             "session": {
                 "threadId": thread_id,
-                "status": "running",
+                "status": session_status,
                 "providerName": provider,
                 "providerInstanceId": provider_instance_id,
                 "runtimeMode": queued.runtime_mode,
-                "activeTurnId": queued.turn_id,
+                "activeTurnId": session_turn_id,
                 "lastError": Value::Null,
                 "lastActivityAt": now,
                 "lastProgressAt": now,
@@ -3298,6 +3318,7 @@ fn start_queued_turn_execution(
         all_attachment_paths: queued.all_attachment_paths,
         cwd: queued.cwd,
         additional_directories: queued.additional_directories,
+        requested_at: now.to_string(),
     };
     tokio::spawn(async move {
         run_live_provider_turn(req).await;
@@ -3335,6 +3356,160 @@ fn existing_thread_session_meta(
         .and_then(Value::as_str)
         .map(ToString::to_string);
     (prov, inst, rmode)
+}
+
+/// The session a turn starts from (TypeScript `deriveTurnStartSession`): a Claude session that
+/// is ready for the same provider goes straight to `running`, any other is `starting`, and the
+/// turn becomes active once Claude has it. Other providers run one process per turn, so their
+/// turn is active at once.
+fn turn_start_session<'a>(
+    db: Option<&saint_sqlite::SqliteStore>,
+    thread_id: &str,
+    provider: &str,
+    instance_id: &str,
+    turn_id: &'a str,
+) -> (&'static str, Option<&'a str>) {
+    if provider != "claudeAgent" {
+        return ("running", Some(turn_id));
+    }
+    let session = db
+        .and_then(|db| db.get_thread_shell_json(thread_id).ok().flatten())
+        .map(|thread| thread["session"].clone())
+        .unwrap_or_default();
+    let warm = session["status"] == "ready"
+        && session["providerName"] == provider
+        && session["providerInstanceId"]
+            .as_str()
+            .map_or(true, |bound| bound == instance_id);
+    (if warm { "running" } else { "starting" }, None)
+}
+
+/// How the process that runs a Claude turn came to be.
+#[derive(Clone, Copy, PartialEq)]
+enum ClaudeStart {
+    New,
+    Live { model_changed: bool },
+}
+
+/// Publishes what TypeScript projects between a Claude turn's request and its first output:
+/// `session.started`, `session.configured` and `session.state.changed` of a new process (or
+/// `session.configured` after a model switch), then `turn.started`.
+fn announce_claude_turn(
+    req: &LiveTurnRequest,
+    instance_id: &str,
+    model: Option<&str>,
+    auto_compact_window: Option<u64>,
+    start: ClaudeStart,
+) {
+    let provider = "claudeAgent";
+    let session_set = |status: &str, turn_id: Option<&str>, at: &str| {
+        emit_domain_event(
+            &req.state,
+            "thread",
+            &req.thread_id,
+            "thread.session-set",
+            None,
+            json!({
+                "threadId": req.thread_id,
+                "session": {
+                    "threadId": req.thread_id,
+                    "status": status,
+                    "providerName": provider,
+                    "providerInstanceId": instance_id,
+                    "runtimeMode": req.runtime_mode,
+                    "activeTurnId": turn_id,
+                    "lastError": Value::Null,
+                    "lastActivityAt": at,
+                    "lastProgressAt": at,
+                    "updatedAt": at,
+                }
+            }),
+        )
+    };
+    // The turn row already exists here, and clients settle a running turn on a `ready` session
+    // unless that session predates it. The stored session stays `starting` for the same reason.
+    let before_turn = chrono::DateTime::parse_from_rfc3339(&req.requested_at)
+        .map(|at| at.with_timezone(&Utc) - chrono::Duration::milliseconds(1))
+        .unwrap_or_else(|_| Utc::now())
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    if start == ClaudeStart::New {
+        session_set("ready", None, &before_turn);
+    }
+    if start != (ClaudeStart::Live { model_changed: false }) {
+        emit_activity_record(
+            &req.state,
+            &req.thread_id,
+            None,
+            &Uuid::new_v4().to_string(),
+            &now_iso(),
+            "info",
+            "context-window.configured",
+            "Context window configured",
+            auto_compact_window.map_or_else(
+                || json!({ "cleared": true }),
+                |tokens| json!({ "maxTokens": tokens }),
+            ),
+        );
+    }
+    if start == ClaudeStart::New {
+        session_set("ready", None, &before_turn);
+    }
+
+    let now = now_iso();
+    if let Some(db) = &req.state.db {
+        if let Ok(db) = db.lock() {
+            let _ = db.upsert_thread_session(
+                &req.thread_id,
+                "running",
+                Some(provider),
+                Some(instance_id),
+                &req.runtime_mode,
+                Some(&req.turn_id),
+                None,
+                &now,
+            );
+        }
+    }
+    let seq = session_set("running", Some(&req.turn_id), &now);
+    emit_shell_thread_upserted(&req.state, &req.thread_id, seq);
+    emit_turn_started_activity(&req.state, &req.thread_id, &req.turn_id, provider, model);
+}
+
+/// Publishes Claude's fast-mode state when it differs from the last one (TypeScript
+/// `claudeFastModeSignature` and `buildFastModeStatePayload`).
+fn fast_mode_change(known: &mut Option<Value>, line: &Value) -> Option<Value> {
+    let state = line["fast_mode_state"]
+        .as_str()
+        .filter(|state| matches!(*state, "on" | "off" | "cooldown"))?;
+    let mut payload = json!({ "state": state });
+    if let Some(reason) = line["fast_mode_disabled_reason"].as_str().filter(|r| !r.is_empty()) {
+        payload["disabledReason"] = json!(reason);
+    }
+    if known.as_ref() == Some(&payload) {
+        return None;
+    }
+    *known = Some(payload.clone());
+    Some(payload)
+}
+
+fn emit_fast_mode_state(state: &AppState, thread_id: &str, turn_id: &str, payload: Value) {
+    emit_activity(
+        state,
+        thread_id,
+        turn_id,
+        "info",
+        "fast-mode.state",
+        "Fast mode state reported",
+        payload,
+    );
+}
+
+/// Drops a thread's Claude conversation: the cached session id and the live process holding it.
+pub(crate) fn forget_claude_session(state: &AppState, thread_id: &str) {
+    if let Ok(mut sessions) = state.claude_sessions.lock() {
+        sessions.remove(thread_id);
+    }
+    state.claude_processes.retire(thread_id);
 }
 
 fn settle_thread_session(
@@ -4163,6 +4338,8 @@ struct LiveTurnRequest {
     all_attachment_paths: Vec<PathBuf>,
     cwd: Option<String>,
     additional_directories: Vec<String>,
+    /// When the turn's row was created.
+    requested_at: String,
 }
 
 fn project_folders(
@@ -4373,7 +4550,7 @@ fn emit_activity(
     emit_activity_record(
         state,
         thread_id,
-        turn_id,
+        Some(turn_id),
         &act_id,
         &created_at,
         tone,
@@ -4408,11 +4585,11 @@ fn emit_turn_started_activity(
 
 /// Terminal `turn.completed` lifecycle row. The web reads its `state` for the turn's
 /// outcome, its `totalCostUsd` for the thread cost, and its `errorMessage` for the failure
-/// reason. `turn_state` is the projected turn state (`completed`/`error`/`interrupted`).
+/// reason. `accounting` holds Claude's token and cost fields, which token stats read. `turn_state` is the projected turn state (`completed`/`error`/`interrupted`).
 fn turn_completed_activity(
     provider: &str,
     turn_state: &str,
-    total_cost_usd: Option<f64>,
+    accounting: Option<Value>,
     error_message: Option<&str>,
 ) -> (&'static str, &'static str, Value) {
     let (state, tone, summary) = match turn_state {
@@ -4424,8 +4601,8 @@ fn turn_completed_activity(
     if provider == "claudeAgent" {
         payload["provider"] = json!(provider);
     }
-    if let Some(cost) = total_cost_usd.filter(|c| c.is_finite()) {
-        payload["totalCostUsd"] = json!(cost);
+    if let (Some(Value::Object(fields)), Some(payload)) = (accounting, payload.as_object_mut()) {
+        payload.extend(fields);
     }
     if state == "failed" {
         if let Some(msg) = error_message.map(str::trim).filter(|m| !m.is_empty()) {
@@ -4441,11 +4618,11 @@ fn emit_turn_completed_activity(
     turn_id: &str,
     provider: &str,
     turn_state: &str,
-    total_cost_usd: Option<f64>,
+    accounting: Option<Value>,
     error_message: Option<&str>,
 ) {
     let (tone, summary, payload) =
-        turn_completed_activity(provider, turn_state, total_cost_usd, error_message);
+        turn_completed_activity(provider, turn_state, accounting, error_message);
     emit_activity(
         state,
         thread_id,
@@ -4467,7 +4644,7 @@ fn emit_reasoning_activity(
     emit_activity_record(
         state,
         thread_id,
-        turn_id,
+        Some(turn_id),
         &row.id,
         &row.created_at,
         crate::provider_runtime::REASONING_ACTIVITY_TONE,
@@ -4481,7 +4658,7 @@ fn emit_reasoning_activity(
 fn emit_activity_record(
     state: &AppState,
     thread_id: &str,
-    turn_id: &str,
+    turn_id: Option<&str>,
     act_id: &str,
     created_at: &str,
     tone: &str,
@@ -4494,7 +4671,7 @@ fn emit_activity_record(
             let _ = guard.insert_thread_activity(
                 act_id,
                 thread_id,
-                Some(turn_id),
+                turn_id,
                 tone,
                 kind,
                 summary,
@@ -4536,10 +4713,9 @@ async fn write_claude_steer(pipe: &mut tokio::process::ChildStdin, text: &str) -
 const CLAUDE_CONTEXT_USAGE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1_000);
 
 /// Asks a live Claude process for its context usage (TypeScript `readClaudeContextUsage` with
-/// `detail: "summary"`) and returns the `context-window.updated` payload. An interrupted turn
-/// gets no `result`, so this is the only spend it reports. Other stdout lines that arrive
-/// meanwhile are dropped: the caller is about to stop the process. `None` on any failure or
-/// after the timeout, which never blocks cancellation for longer than that.
+/// `detail: "summary"`) and returns the `context-window.updated` payload. Other stdout lines
+/// that arrive meanwhile are dropped: the turn is over. `None` on any failure or after the
+/// timeout, which never blocks cancellation for longer than that.
 async fn read_claude_context_usage<W, R>(
     pipe: &mut W,
     lines: &mut tokio::io::Lines<R>,
@@ -4549,39 +4725,9 @@ where
     W: tokio::io::AsyncWrite + Unpin,
     R: tokio::io::AsyncBufRead + Unpin,
 {
-    use tokio::io::AsyncWriteExt;
-    let request_id = format!("context-usage-{}", Uuid::new_v4());
-    let mut frame = json!({
-        "type": "control_request",
-        "request_id": request_id,
-        "request": { "subtype": "get_context_usage", "detail": "summary" },
-    })
-    .to_string();
-    frame.push('\n');
-    let deadline = tokio::time::Instant::now() + timeout;
-    let exchange = async {
-        pipe.write_all(frame.as_bytes()).await.ok()?;
-        pipe.flush().await.ok()?;
-        loop {
-            let line = lines.next_line().await.ok()??;
-            let Ok(val) = serde_json::from_str::<Value>(line.trim()) else {
-                continue;
-            };
-            if val["type"].as_str() != Some("control_response")
-                || val.pointer("/response/request_id").and_then(Value::as_str)
-                    != Some(request_id.as_str())
-            {
-                continue;
-            }
-            if val.pointer("/response/subtype").and_then(Value::as_str) != Some("success") {
-                return None;
-            }
-            return val
-                .pointer("/response/response")
-                .and_then(claude_context_usage_snapshot);
-        }
-    };
-    tokio::time::timeout_at(deadline, exchange).await.ok().flatten()
+    let request = json!({ "subtype": "get_context_usage", "detail": "summary" });
+    let usage = claude_live::control_request(pipe, lines, request, timeout).await?;
+    claude_context_usage_snapshot(&usage)
 }
 
 /// TypeScript `snapshotFromClaudeContextUsage` without a processed-token total.
@@ -4711,6 +4857,42 @@ struct FastToolsMcpTurnConfig {
     temp_config_path: Option<PathBuf>,
     /// The session may write workspace files through Saint tools (`workspace:write`).
     writable: bool,
+}
+
+impl FastToolsMcpTurnConfig {
+    /// Between turns the token of a live Claude process has no turn to act for: requests still
+    /// running are cancelled (TypeScript `cancelAgentGatewayTurn`) and it loses write access.
+    fn suspend(&self) {
+        self.update_grant(|grant| {
+            grant.writable = false;
+            if let Some(caller) = &mut grant.caller {
+                caller.turn_id = None;
+                caller.workspace_write = false;
+            }
+        });
+        crate::fast_tools_mcp::cancel_in_flight_requests(&self.token);
+    }
+
+    /// Lets this token act for the turn `turn` was prepared for, with that turn's access.
+    fn resume_for(&self, turn: &Self) {
+        let next = self
+            .state
+            .fast_tools_grants
+            .lock()
+            .ok()
+            .and_then(|grants| grants.get(&turn.token).cloned());
+        if let Some(next) = next {
+            self.update_grant(|grant| *grant = next);
+        }
+    }
+
+    fn update_grant(&self, update: impl FnOnce(&mut crate::fast_tools_mcp::Grant)) {
+        if let Ok(mut grants) = self.state.fast_tools_grants.lock() {
+            if let Some(grant) = grants.get_mut(&self.token) {
+                update(grant);
+            }
+        }
+    }
 }
 
 impl Drop for FastToolsMcpTurnConfig {
@@ -4882,7 +5064,7 @@ fn build_provider_command(
     instance_id: &str,
     model: Option<&str>,
     effort: Option<&str>,
-    model_options: Option<&serde_json::Map<String, Value>>,
+    claude: &claude_live::ClaudeOptions,
     runtime_mode: &str,
     interaction_mode: &str,
     resume_id: Option<&str>,
@@ -5016,47 +5198,26 @@ fn build_provider_command(
             ) {
                 cmd.arg("--agents").arg(path);
             }
-            if let Some(m) = model.filter(|m| !m.is_empty() && *m != "default" && *m != "auto") {
+            if let Some(m) = &claude.model {
                 cmd.args(["--model", m]);
             }
-            if let Some(eff) =
-                effort.filter(|e| matches!(*e, "low" | "medium" | "high" | "xhigh" | "max"))
-            {
-                cmd.args(["--effort", eff]);
+            // Every other level is a setting, because a live process can change those.
+            if claude.max_effort {
+                cmd.args(["--effort", "max"]);
             }
             // Claude Code omits thinking text in print mode unless a display is requested.
-            let thinking_disabled = model_options
-                .and_then(|opts| opts.get("thinking"))
-                .and_then(Value::as_bool)
-                == Some(false);
-            if !thinking_disabled && !claude_rejects_thinking_display(bin_path) {
+            if claude.thinking != Some(false) && !claude_rejects_thinking_display(bin_path) {
                 cmd.args(["--thinking-display", "summarized"]);
             }
-            // Forward fastMode / thinking settings via `--settings` when explicitly configured.
-            let mut claude_settings_obj = serde_json::Map::new();
-            if let Some(opts) = model_options {
-                if let Some(fm) = opts.get("fastMode").and_then(Value::as_bool) {
-                    claude_settings_obj.insert("fastMode".to_string(), Value::Bool(fm));
-                }
-                if let Some(th) = opts.get("thinking").and_then(Value::as_bool) {
-                    claude_settings_obj
-                        .insert("alwaysThinkingEnabled".to_string(), Value::Bool(th));
-                }
-            }
-            if !claude_settings_obj.is_empty() {
-                cmd.args([
-                    "--settings",
-                    &Value::Object(claude_settings_obj).to_string(),
-                ]);
-            }
-            if interaction_mode == "plan" {
-                cmd.args(["--permission-mode", "plan"]);
-            } else if runtime_mode == "full-access" {
+            cmd.args(["--settings", &claude.spawn_settings().to_string()]);
+            if claude.permission_mode == "bypassPermissions" {
                 cmd.arg("--dangerously-skip-permissions");
-            } else if runtime_mode == "auto" {
-                cmd.args(["--permission-mode", "auto"]);
             } else {
-                cmd.args(["--permission-mode", "default"]);
+                cmd.args(["--permission-mode", claude.permission_mode]);
+                if runtime_mode == "full-access" {
+                    // A full-access thread in plan mode returns to full access in this process.
+                    cmd.arg("--allow-dangerously-skip-permissions");
+                }
             }
             if let Some(mcp) = fast_tools_mcp {
                 if let Some(cfg_path) = &mcp.temp_config_path {
@@ -5255,21 +5416,41 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
             },
         )
         .await;
-    emit_turn_started_activity(
-        &req.state,
-        &req.thread_id,
-        &req.turn_id,
-        &provider,
-        model.as_deref(),
-    );
+    if provider != "claudeAgent" {
+        emit_turn_started_activity(
+            &req.state,
+            &req.thread_id,
+            &req.turn_id,
+            &provider,
+            model.as_deref(),
+        );
+    }
 
     let settings = load_settings(&req.state);
     let mut current_resume_id = load_persisted_resume_id(&req.state, &req.thread_id, &provider);
-    // Claude reports the process's cumulative `total_cost_usd` on each `result`; the last
-    // one is the turn's cost and goes on the `turn.completed` row.
-    let mut claude_total_cost_usd: Option<f64> = None;
-    // The largest Claude context window a result reported in this turn's process.
-    let mut claude_context_window: Option<f64> = None;
+    let claude_options = claude_live::ClaudeOptions::new(
+        model.as_deref(),
+        effort.as_deref(),
+        req.model_selection.get("options").and_then(Value::as_object),
+        &req.runtime_mode,
+        &req.interaction_mode,
+    );
+    let claude_processes = req.state.claude_processes.clone();
+    let mut claude_generation = claude_processes.generation(&req.thread_id);
+    // The process the thread's previous turn left running.
+    let mut idle_claude = if provider == "claudeAgent" {
+        claude_processes.claim(&req.thread_id).await
+    } else {
+        None
+    };
+    // This turn's process, once the turn is over and it can serve the next one.
+    let mut settled_claude: Option<claude_live::ClaudeProcess> = None;
+    // Claude's token and cost fields for the `turn.completed` row.
+    let mut claude_accounting: Option<Value> = None;
+    let mut claude_announced = false;
+    // A fast-mode state a result reported; TypeScript publishes it after `turn.completed`.
+    let mut claude_fast_mode: Option<Value> = None;
+    let mut retried = false;
 
     let mut assistant_msg_id = format!("msg-{}", Uuid::new_v4());
     let mut assistant_created_at = now_iso();
@@ -5279,14 +5460,14 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
     let mut claude_results_seen: usize;
     let mut claude_sealed_output: bool;
     let mut accumulated_text = String::new();
-    let mut final_result_text: Option<String> = None;
-    let mut stream_error: Option<String> = None;
+    let mut final_result_text: Option<String>;
+    let mut stream_error: Option<String>;
     let mut interrupted = false;
-    let mut emitted_streaming_delta = false;
+    let mut emitted_streaming_delta;
     let mut reasoning =
         crate::provider_runtime::ReasoningTracker::new(&req.thread_id, &req.turn_id);
     let mut claude_thinking_streamed = false;
-    let mut observed_resume_id: Option<String> = None;
+    let mut observed_resume_id: Option<String>;
     let mut exit_status: std::io::Result<std::process::ExitStatus> =
         Err(std::io::Error::other("provider turn did not run"));
     let mut stderr_text = String::new();
@@ -5347,7 +5528,7 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
         );
     };
 
-    for attempt in 0..2 {
+    loop {
         accumulated_text.clear();
         final_result_text = None;
         stream_error = None;
@@ -5360,7 +5541,7 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
         // TypeScript `agentGatewayCapabilitiesFor`: only a full-access session may let
         // Saint-owned tools write workspace files.
         let writable = req.runtime_mode == "full-access" && req.interaction_mode != "plan";
-        let fast_tools_mcp = prepare_fast_tools_mcp_config(
+        let mut fast_tools_mcp = prepare_fast_tools_mcp_config(
             &provider,
             &req.state,
             writable,
@@ -5537,17 +5718,13 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
             }
         }
 
-        let model_options = req
-            .model_selection
-            .get("options")
-            .and_then(Value::as_object);
         let (mut cmd, stdin_payload) = build_provider_command(
             &bin_path,
             &provider,
             &instance_id,
             model.as_deref(),
             effort.as_deref(),
-            model_options,
+            &claude_options,
             &req.runtime_mode,
             &req.interaction_mode,
             current_resume_id.as_deref(),
@@ -5573,99 +5750,195 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
             cmd.env(k, v);
         }
 
-        // Stop the whole tree (npm shim -> node) with the child, not just the shim.
-        let (mut child, _tree) = match saint_providers::process_tree::spawn(&mut cmd) {
-            Ok(spawned) => spawned,
-            Err(err) => {
-                req.state
-                    .turn_runtime
-                    .finish_active_turn(&req.state, &req.thread_id, &req.turn_id)
-                    .await;
-                req.state
-                    .active_turn_cancels
-                    .lock()
-                    .await
-                    .remove(&req.thread_id);
-                let err_msg = format!("Failed to start {provider} ({}): {err}", bin_path.display());
-                emit_activity(
-                    &req.state,
-                    &req.thread_id,
-                    &req.turn_id,
-                    "error",
-                    "runtime.error",
-                    &err_msg,
-                    json!({ "provider": provider }),
-                );
-                emit_turn_completed_activity(
-                    &req.state,
-                    &req.thread_id,
-                    &req.turn_id,
-                    &provider,
-                    "error",
-                    claude_total_cost_usd,
-                    Some(&err_msg),
-                );
-                settle_thread_session(
-                    &req.state,
-                    &req.thread_id,
-                    "error",
-                    Some(&provider),
-                    Some(&instance_id),
-                    Some(&req.runtime_mode),
-                    Some(&err_msg),
-                );
-                return;
-            }
-        };
-
-        let mut claude_live_stdin: Option<tokio::process::ChildStdin> = None;
-        if let Some(payload_str) = stdin_payload {
-            if let Some(mut stdin_pipe) = child.stdin.take() {
-                if provider == "claudeAgent" {
-                    use tokio::io::AsyncWriteExt;
-                    let _ = stdin_pipe.write_all(payload_str.as_bytes()).await;
-                    let _ = stdin_pipe.flush().await;
-                    // Keep Claude stream-json stdin open so mid-turn `steer` messages can be
-                    // injected live without interrupting the running turn!
-                    claude_live_stdin = Some(stdin_pipe);
-                } else {
-                    tokio::spawn(async move {
-                        use tokio::io::AsyncWriteExt;
-                        let _ = stdin_pipe.write_all(payload_str.as_bytes()).await;
-                        let _ = stdin_pipe.shutdown().await;
-                    });
+        // Everything a Claude process is given for good, to tell whether a live one still fits.
+        let claude_launch = (provider == "claudeAgent").then(|| {
+            let attachments_dir = &req.state.config.attachments_dir;
+            let fixed = json!({
+                "runtimeMode": req.runtime_mode,
+                "instanceId": instance_id,
+                "gateway": fast_tools_mcp.is_some(),
+                "launchArgs": settings.pointer("/providers/claudeAgent/launchArgs"),
+            });
+            let equipment = claude_live::ClaudeEquipment {
+                thinking_display: claude_options.thinking != Some(false)
+                    && !claude_rejects_thinking_display(&bin_path),
+                attachments: !req.all_attachment_paths.is_empty() && attachments_dir.is_dir(),
+                writable,
+                connectors: fast_tools_mcp
+                    .as_ref()
+                    .map(|mcp| mcp.connectors.clone())
+                    .unwrap_or_default(),
+            };
+            let fingerprint =
+                claude_live::launch_fingerprint(&cmd, &claude_options, attachments_dir, &fixed);
+            (fingerprint, equipment)
+        });
+        let mut live_claude: Option<(claude_live::ClaudeProcess, bool)> = None;
+        if let (Some((fingerprint, equipment)), Some(mut process)) =
+            (&claude_launch, idle_claude.take())
+        {
+            let fits = process.session.session_id == current_resume_id
+                && process.accepts(fingerprint, equipment, claude_generation);
+            let applied = if fits {
+                process.apply_options(&claude_options).await
+            } else {
+                None
+            };
+            match applied {
+                Some(model_changed) => {
+                    if let (Some(live), Some(turn)) = (&process.session.mcp, &fast_tools_mcp) {
+                        live.resume_for(turn);
+                    }
+                    live_claude = Some((process, model_changed));
                 }
+                // The new process resumes the same conversation, so this one has to be gone.
+                None => process.shutdown().await,
             }
         }
 
-        let stdout = child.stdout.take();
-        let stderr = child.stderr.take();
-
-        // Collect stderr concurrently so pipe buffers never deadlock.
-        let stderr_task = tokio::spawn(async move {
-            let mut buf = String::new();
-            if let Some(err_stream) = stderr {
-                let mut lines = BufReader::new(err_stream).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    if buf.len() < 16_384 {
-                        buf.push_str(&line);
-                        buf.push('\n');
-                    }
+        let reused_claude = live_claude.is_some();
+        let mut claude_live_stdin: Option<tokio::process::ChildStdin> = None;
+        let mut claude_session: Option<claude_live::ClaudeSession> = None;
+        let mut claude_start = ClaudeStart::New;
+        let (mut child, tree, mut stdout_lines, stderr, stderr_task);
+        if let Some((process, model_changed)) = live_claude {
+            claude_start = ClaudeStart::Live { model_changed };
+            claude_live_stdin = Some(process.stdin);
+            claude_session = Some(process.session);
+            child = process.child;
+            tree = process.tree;
+            stdout_lines = Some(process.lines);
+            stderr = process.stderr;
+            stderr_task = process.stderr_task;
+        } else {
+            // Stop the whole tree (npm shim -> node) with the child, not just the shim.
+            (child, tree) = match saint_providers::process_tree::spawn(&mut cmd) {
+                Ok(spawned) => spawned,
+                Err(err) => {
+                    req.state
+                        .turn_runtime
+                        .finish_active_turn(&req.state, &req.thread_id, &req.turn_id)
+                        .await;
+                    req.state
+                        .active_turn_cancels
+                        .lock()
+                        .await
+                        .remove(&req.thread_id);
+                    let err_msg = format!("Failed to start {provider} ({}): {err}", bin_path.display());
+                    emit_activity(
+                        &req.state,
+                        &req.thread_id,
+                        &req.turn_id,
+                        "error",
+                        "runtime.error",
+                        &err_msg,
+                        json!({ "provider": provider }),
+                    );
+                    emit_turn_completed_activity(
+                        &req.state,
+                        &req.thread_id,
+                        &req.turn_id,
+                        &provider,
+                        "error",
+                        None,
+                        Some(&err_msg),
+                    );
+                    settle_thread_session(
+                        &req.state,
+                        &req.thread_id,
+                        "error",
+                        Some(&provider),
+                        Some(&instance_id),
+                        Some(&req.runtime_mode),
+                        Some(&err_msg),
+                    );
+                    return;
                 }
-            }
-            buf
-        });
+            };
 
-        if let Some(out_stream) = stdout {
-            let mut lines = BufReader::new(out_stream).lines();
+            // Read stderr concurrently so pipe buffers never deadlock.
+            (stderr, stderr_task) = claude_live::StderrTail::collect(child.stderr.take());
+            stdout_lines = child.stdout.take().map(|out| BufReader::new(out).lines());
+            if let Some((fingerprint, equipment)) = claude_launch {
+                claude_session = Some(claude_live::ClaudeSession {
+                    fingerprint,
+                    equipment,
+                    options: claude_options.clone(),
+                    usage: claude_live::ClaudeUsage::new(current_resume_id.is_some()),
+                    context_window: None,
+                    fast_mode: None,
+                    background_tasks: 0,
+                    mcp: fast_tools_mcp.take(),
+                    generation: claude_generation,
+                    cwd: req.cwd.as_ref().map(PathBuf::from),
+                    session_id: None,
+                });
+            }
+        }
+
+        if provider == "claudeAgent" && !claude_announced {
+            claude_announced = true;
+            announce_claude_turn(
+                &req,
+                &instance_id,
+                model.as_deref(),
+                claude_options.auto_compact_window,
+                claude_start,
+            );
+        }
+        if let Some(payload_str) = stdin_payload {
+            use tokio::io::AsyncWriteExt;
+            if provider == "claudeAgent" {
+                // Claude's stream-json stdin stays open so mid-turn `steer` messages, and the
+                // thread's next turns, reach the same process.
+                if claude_live_stdin.is_none() {
+                    claude_live_stdin = child.stdin.take();
+                }
+                if let Some(stdin_pipe) = claude_live_stdin.as_mut() {
+                    let _ = stdin_pipe.write_all(payload_str.as_bytes()).await;
+                    let _ = stdin_pipe.flush().await;
+                }
+            } else if let Some(mut stdin_pipe) = child.stdin.take() {
+                tokio::spawn(async move {
+                    let _ = stdin_pipe.write_all(payload_str.as_bytes()).await;
+                    let _ = stdin_pipe.shutdown().await;
+                });
+            }
+        }
+        // Whether the turn left the process ready for another one.
+        let mut claude_reusable = false;
+        // A login or billing failure: the process keeps the credentials it started with.
+        let mut claude_account_error = false;
+
+        if let Some(lines) = stdout_lines.as_mut() {
             loop {
                 tokio::select! {
                     _ = &mut cancel_rx => {
                         interrupted = true;
-                        if let Some(mut pipe) = claude_live_stdin.take() {
+                        if let (Some(mut pipe), Some(session)) =
+                            (claude_live_stdin.take(), claude_session.as_mut())
+                        {
+                            // Claude can go on after an interrupt, unless its conversation was
+                            // dropped, a steer still waits, or a background task would answer.
+                            let keep = session.background_tasks == 0
+                                && claude_results_expected == claude_results_seen + 1
+                                && claude_processes.generation(&req.thread_id) == claude_generation;
+                            if keep {
+                                if let Some(result) = claude_live::interrupt(
+                                    &mut pipe,
+                                    lines,
+                                    &mut session.usage,
+                                    claude_live::INTERRUPT_TIMEOUT,
+                                )
+                                .await
+                                {
+                                    session.usage.on_result(&result);
+                                    claude_reusable = true;
+                                }
+                            }
                             if let Some(snapshot) = read_claude_context_usage(
                                 &mut pipe,
-                                &mut lines,
+                                lines,
                                 CLAUDE_CONTEXT_USAGE_TIMEOUT,
                             )
                             .await
@@ -5675,8 +5948,11 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
                                     "context-window.updated", "Claude usage updated", snapshot,
                                 );
                             }
+                            claude_live_stdin = Some(pipe);
                         }
-                        let _ = child.kill().await;
+                        if !claude_reusable {
+                            let _ = child.kill().await;
+                        }
                         break;
                     }
                     Some(steer_text) = steer_rx.recv(), if claude_live_stdin.is_some() => {
@@ -5731,7 +6007,7 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
                                                             // flow accounting sums per turn.
                                                             let mut payload = crate::token_usage::normalize_claude_token_usage(
                                                                 usage,
-                                                                claude_context_window,
+                                                                claude_session.as_ref().and_then(|s| s.context_window),
                                                             )
                                                             .and_then(|snapshot| {
                                                                 crate::token_usage::context_window_payload(
@@ -5807,7 +6083,35 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
                                                         }
                                                     }
                                                 }
+                                                "system" => {
+                                                    if let Some(session) = claude_session.as_mut() {
+                                                        match val["subtype"].as_str() {
+                                                            Some("init") => {
+                                                                if let Some(state) = fast_mode_change(&mut session.fast_mode, &val) {
+                                                                    emit_fast_mode_state(&req.state, &req.thread_id, &req.turn_id, state);
+                                                                }
+                                                            }
+                                                            // The full list of what still runs in the background.
+                                                            Some("background_tasks_changed") => {
+                                                                session.background_tasks =
+                                                                    val["tasks"].as_array().map_or(0, Vec::len);
+                                                            }
+                                                            _ => {}
+                                                        }
+                                                    }
+                                                }
+                                                "conversation_reset" => {
+                                                    if let Some(session) = claude_session.as_mut() {
+                                                        session.usage.conversation_reset();
+                                                    }
+                                                }
                                                 "assistant" => {
+                                                    if let Some(session) = claude_session.as_mut() {
+                                                        session.usage.on_assistant(&val);
+                                                    }
+                                                    claude_account_error |= val["error"]
+                                                        .as_str()
+                                                        .is_some_and(claude_live::is_account_error);
                                                     if let Some(blocks) = val.pointer("/message/content").and_then(Value::as_array) {
                                                         for blk in blocks {
                                                             let btype = blk.get("type").and_then(Value::as_str).unwrap_or("");
@@ -5897,20 +6201,25 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
                                                     }
                                                 }
                                                 "result" => {
-                                                    if let Some(cost) = val.get("total_cost_usd").and_then(Value::as_f64) {
-                                                        claude_total_cost_usd = Some(cost);
+                                                    if let Some(session) = claude_session.as_mut() {
+                                                        session.usage.on_result(&val);
+                                                        claude_fast_mode = fast_mode_change(&mut session.fast_mode, &val)
+                                                            .or(claude_fast_mode.take());
+                                                        // TypeScript `maxClaudeContextWindowFromModelUsage`: later calls
+                                                        // in this process are measured against the largest window.
+                                                        let window = val["modelUsage"]
+                                                            .as_object()
+                                                            .into_iter()
+                                                            .flat_map(|models| models.values())
+                                                            .filter_map(|m| m["contextWindow"].as_f64())
+                                                            .filter(|w| w.is_finite() && *w > 0.0)
+                                                            .reduce(f64::max);
+                                                        session.context_window = match (session.context_window, window) {
+                                                            (Some(known), Some(window)) => Some(known.max(window)),
+                                                            (known, window) => known.or(window),
+                                                        };
                                                     }
-                                                    // TypeScript `maxClaudeContextWindowFromModelUsage`: later calls
-                                                    // in this process are measured against the largest window.
-                                                    if let Some(window) = val.get("modelUsage").and_then(Value::as_object).and_then(|models| {
-                                                        models
-                                                            .values()
-                                                            .filter_map(|m| m["contextWindow"].as_f64().filter(|w| w.is_finite() && *w > 0.0))
-                                                            .reduce(f64::max)
-                                                    }) {
-                                                        claude_context_window = Some(claude_context_window.map_or(window, |known| known.max(window)));
-                                                    }
-                                                    if let Some(usage) = val.get("usage").or_else(|| val.get("modelUsage")) {
+                                                    if let Some(usage) = val.get("usage") {
                                                         emit_activity(
                                                             &req.state,
                                                             &req.thread_id,
@@ -5918,11 +6227,7 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
                                                             "info",
                                                             "context-window.updated",
                                                             "Claude usage updated",
-                                                            json!({
-                                                                "usage": usage,
-                                                                "modelUsage": val.get("modelUsage").cloned().unwrap_or(Value::Null),
-                                                                "totalCostUsd": val.get("total_cost_usd").cloned().unwrap_or(Value::Null),
-                                                            }),
+                                                            json!({ "usage": usage }),
                                                         );
                                                     }
                                                     if val.get("is_error").and_then(Value::as_bool) == Some(true) {
@@ -5958,7 +6263,7 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
                                                     claude_results_seen += 1;
                                                     if claude_results_seen >= claude_results_expected {
                                                         // Last expected answer: hand over any steer that raced in,
-                                                        // otherwise close stdin so the CLI exits and the turn ends.
+                                                        // otherwise the turn ends and the process waits for the next.
                                                         let mut wrote_steer = false;
                                                         while let Ok(steer_text) = steer_rx.try_recv() {
                                                             if let Some(ref mut pipe) = claude_live_stdin {
@@ -5976,7 +6281,7 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
                                                             if let Some(mut pipe) = claude_live_stdin.take() {
                                                                 if let Some(snapshot) = read_claude_context_usage(
                                                                     &mut pipe,
-                                                                    &mut lines,
+                                                                    lines,
                                                                     CLAUDE_CONTEXT_USAGE_TIMEOUT,
                                                                 )
                                                                 .await
@@ -5985,6 +6290,17 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
                                                                         &req.state, &req.thread_id, &req.turn_id, "info",
                                                                         "context-window.updated", "Claude usage updated", snapshot,
                                                                     );
+                                                                }
+                                                                // Closing stdin lets background tasks report in this
+                                                                // turn before the CLI exits.
+                                                                if !claude_account_error
+                                                                    && claude_session
+                                                                        .as_ref()
+                                                                        .is_some_and(|s| s.background_tasks == 0)
+                                                                {
+                                                                    claude_live_stdin = Some(pipe);
+                                                                    claude_reusable = true;
+                                                                    break;
                                                                 }
                                                             }
                                                         }
@@ -6220,9 +6536,15 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
             }
         }
 
-        drop(claude_live_stdin.take());
-        exit_status = child.wait().await;
-        stderr_text = stderr_task.await.unwrap_or_default();
+        if claude_reusable {
+            exit_status = Ok(std::process::ExitStatus::default());
+        } else {
+            drop(claude_live_stdin.take());
+            exit_status = child.wait().await;
+        }
+        claude_accounting = claude_session
+            .as_mut()
+            .map(|session| session.usage.finish_turn());
 
         // Self-heal stale/unpersisted resume IDs (e.g., if turn 1 was interrupted before the CLI
         // saved a session file): clear the stale cursor and retry once as a fresh session.
@@ -6231,20 +6553,61 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
             && accumulated_text.trim().is_empty()
             && final_result_text.is_none()
             && (stream_error.is_some() || exit_status.as_ref().map_or(true, |st| !st.success()));
+        // A live process can die while it waits. Its conversation is intact, so a new process
+        // resumes it; nothing of this turn was answered yet.
+        let died_idle = reused_claude
+            && !interrupted
+            && !claude_reusable
+            && claude_results_seen == 0
+            && !claude_sealed_output
+            && accumulated_text.trim().is_empty();
+        if let (true, false, Some(stdin), Some(lines), Some(mut session)) = (
+            claude_reusable,
+            failed_before_output,
+            claude_live_stdin.take(),
+            stdout_lines.take(),
+            claude_session.take(),
+        ) {
+            if observed_resume_id.is_some() {
+                session.session_id.clone_from(&observed_resume_id);
+            }
+            stderr_text = stderr.take();
+            settled_claude = Some(claude_live::ClaudeProcess {
+                child,
+                tree,
+                stdin,
+                lines,
+                stderr,
+                stderr_task,
+                session,
+            });
+            break;
+        }
+        // A process that answered but cannot be kept has its stdin closed above.
+        if claude_reusable {
+            tree.kill();
+            let _ = child.kill().await;
+        }
+        let _ = stderr_task.await;
+        stderr_text = stderr.take();
+        if died_idle {
+            continue;
+        }
         // Older Claude CLIs do not know `--thinking-display`; remember that and retry without it.
-        if attempt == 0
+        if !retried
             && provider == "claudeAgent"
             && failed_before_output
             && is_unknown_thinking_display_error(&stderr_text)
         {
+            retried = true;
             remember_claude_rejects_thinking_display(&bin_path);
             continue;
         }
-        if attempt == 0 && current_resume_id.is_some() && failed_before_output {
+        if !retried && !reused_claude && current_resume_id.is_some() && failed_before_output {
+            retried = true;
             if provider == "claudeAgent" {
-                if let Ok(mut map) = req.state.claude_sessions.lock() {
-                    map.remove(&req.thread_id);
-                }
+                forget_claude_session(&req.state, &req.thread_id);
+                claude_generation = claude_processes.generation(&req.thread_id);
             }
             if let Some(db) = &req.state.db {
                 if let Ok(guard) = db.lock() {
@@ -6265,6 +6628,30 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
     };
     if let Some(row) = reasoning.settle(reasoning_status) {
         emit_reasoning_activity(&req.state, &req.thread_id, &req.turn_id, &row);
+    }
+
+    // The conversation was dropped (stop, revert, delete) while this turn ran, so neither its
+    // resume cursor nor its process may reach the next turn.
+    let conversation_dropped = provider == "claudeAgent"
+        && claude_processes.generation(&req.thread_id) != claude_generation;
+    // Before the turn is released: the next one may start right after and looks for both.
+    if let Some(process) = settled_claude.take() {
+        if let Some(sid) = process
+            .session
+            .session_id
+            .as_deref()
+            .filter(|_| !conversation_dropped)
+        {
+            save_persisted_resume_id(
+                &req.state,
+                &req.thread_id,
+                &provider,
+                &instance_id,
+                &req.runtime_mode,
+                sid,
+            );
+        }
+        claude_live::park(&req.state, &req.thread_id, process);
     }
 
     req.state
@@ -6312,7 +6699,9 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
     // Only persist a newly observed session/conversation ID once the turn actually succeeded or
     // produced output so an interrupted first turn never poisons subsequent turns with a dead `--resume`.
     if let Some(ref sid) = observed_resume_id {
-        if turn_state == "completed" || !final_text.trim().is_empty() {
+        if !conversation_dropped
+            && (turn_state == "completed" || !final_text.trim().is_empty())
+        {
             save_persisted_resume_id(
                 &req.state,
                 &req.thread_id,
@@ -6461,9 +6850,12 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
         &req.turn_id,
         &provider,
         turn_state,
-        claude_total_cost_usd,
+        claude_accounting,
         last_error.as_deref(),
     );
+    if let Some(state) = claude_fast_mode {
+        emit_fast_mode_state(&req.state, &req.thread_id, &req.turn_id, state);
+    }
 
     emit_domain_event(
         &req.state,
@@ -7325,7 +7717,12 @@ mod ts_parity_tests {
     #[test]
     fn turn_completed_activity_matches_ts_projection() {
         let (tone, summary, payload) =
-            turn_completed_activity("claudeAgent", "completed", Some(0.0125), None);
+            turn_completed_activity(
+                "claudeAgent",
+                "completed",
+                Some(json!({ "totalCostUsd": 0.0125 })),
+                None,
+            );
         assert_eq!((tone, summary), ("info", "Turn completed"));
         assert_eq!(
             payload,
@@ -7352,7 +7749,7 @@ mod ts_parity_tests {
             json!({ "state": "interrupted", "provider": "claudeAgent" })
         );
 
-        let (_, _, payload) = turn_completed_activity("codex", "completed", Some(f64::NAN), None);
+        let (_, _, payload) = turn_completed_activity("codex", "completed", None, None);
         assert_eq!(payload, json!({ "state": "completed" }));
     }
 
@@ -7571,7 +7968,7 @@ mod claude_context_usage_tests {
         let mut sent = BufReader::new(claude_in).lines();
         let frame: Value = serde_json::from_str(&sent.next_line().await.unwrap().unwrap()).unwrap();
         assert_eq!(frame["type"], "control_request");
-        assert!(frame["request_id"].as_str().unwrap().starts_with("context-usage-"));
+        assert!(frame["request_id"].as_str().unwrap().starts_with("saint-"));
         assert_eq!(
             frame["request"],
             json!({ "subtype": "get_context_usage", "detail": "summary" })

@@ -4295,9 +4295,7 @@ pub(super) async fn import_thread(state: &AppState, payload: &Value) -> Result<V
             cwd: Some(&cwd),
         },
     )?;
-    if let Ok(mut sessions) = state.claude_sessions.lock() {
-        sessions.remove(&id);
-    }
+    crate::rpc::orchestration::forget_claude_session(state, &id);
     set_session_stopped(state, &id, provider, instance, mode)?;
     Ok(json!({"threadId":id}))
 }
