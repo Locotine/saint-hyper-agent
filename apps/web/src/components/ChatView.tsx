@@ -2432,6 +2432,8 @@ export default function ChatView({
     isMacNavigatorPlatform(),
   );
   const [isContextWindowMeterOpen, setIsContextWindowMeterOpen] = useState(false);
+  // The Environment panel has the same "Compact now" action as the meter.
+  const [isContextInEnvironmentPanel, setIsContextInEnvironmentPanel] = useState(false);
   const {
     mentionTriggerQuery,
     isLocalFolderBrowserOpen,
@@ -2457,7 +2459,9 @@ export default function ChatView({
     gitCwd,
     discoverNativeCompaction:
       selectedProvider === "claudeAgent" &&
-      (isContextWindowMeterOpen || activeThread?.claudeCacheReview != null),
+      (isContextWindowMeterOpen ||
+        isContextInEnvironmentPanel ||
+        activeThread?.claudeCacheReview != null),
   });
   const canRequestNativeClaudeCompaction =
     selectedProvider === "claudeAgent" &&
@@ -3434,6 +3438,9 @@ export default function ChatView({
     environmentEnabled,
     environmentPanelOpen,
   });
+  useEffect(() => {
+    setIsContextInEnvironmentPanel(environmentPanelVisible);
+  }, [environmentPanelVisible]);
   const projectPanelEnabled = resolveProjectPanelEnabled({
     environmentEnabled,
     isGroupContainer,
