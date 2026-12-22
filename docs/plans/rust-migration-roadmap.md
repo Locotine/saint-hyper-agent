@@ -24,7 +24,7 @@ Cập nhật ngày 22/12/2026. Mục tiêu là Rust hỗ trợ toàn bộ hành 
   - Bằng chứng: test `automation_environment_matches_typescript_for_each_worktree_mode` (`worktree`/`auto` ngoài repo, `auto` có và không có xác nhận, huỷ trước worktree, dọn branch), `automation_runs_get_their_own_worktree_and_need_consent_for_the_checkout` (`thread.created` có `envMode: "worktree"`, `associatedWorktree*`, thay đổi chưa commit được mang sang, `local` thiếu xác nhận bị từ chối, setup lỗi không để lại worktree), cùng ba test đơn vị trong module.
   - Khác TypeScript: lỗi Git trả nguyên văn thông báo của git sau tiền tố `Failed to create automation worktree:`, còn TypeScript đi qua `detailedErrorMessage`.
 
-- [ ] **W22. Git shim lồng nhau khi máy chưa cài `glab`.** Gốc lỗi đã rõ và bản Rust đã có test. Chỉ còn kiểm tra qua Remote SSH thật.
+- [x] **W22. Git shim lồng nhau khi máy chưa cài `glab`.** Gốc lỗi đã rõ, bản Rust có test và đã kiểm tra qua SSH thật (22/12/2026).
   - Gốc lỗi, ở TypeScript: shim được cài khi máy có `gitlab-login` (không xét `glab`), và lần nào cũng ghi thêm wrapper `glab`. Thiếu `glab` thật thì `findRealBinary` trong `git-shim.mjs` trả về tên trần `"glab"`. `spawnSync` tra lại PATH, gặp chính wrapper của nó ở đầu PATH, và tự sinh tiến trình mới mãi không dừng.
   - Tái hiện ngày 21/12/2026: chạy `GitLabLoginSessionStore.ensureShimReady()` của bản TS tham chiếu (`5061638e7`) với `gitlab-login` giả trên máy không có `glab`. Lệnh `glab --version` sinh 61 tiến trình lồng nhau trong 3 giây cho tới khi chạm giới hạn luồng, bun crash, lệnh thoát 124 do timeout.
   - Rust (`crates/saint-server/src/gitlab_auth.rs`) không lặp:
@@ -34,7 +34,7 @@ Cập nhật ngày 22/12/2026. Mục tiêu là Rust hỗ trợ toàn bộ hành 
     - `shim_path` gỡ các thư mục shim kế thừa khỏi PATH của tiến trình con.
   - Test `glab_without_a_real_binary_fails_fast_instead_of_nesting` dựng bốn cách sắp PATH (shim Rust đứng trước thư mục shim TS cũ, server TS chạy dưới Saint đứng trước shim Rust, shim kiểu mise/asdf đứng trước hoặc sau). Cả bốn trả 127 ngay, shim Rust chạy tối đa 2 lần, và mọi script giả có cầu chì 20 lần gọi. Khi tạm đổi wrapper sang fallback kiểu TS, test fail.
   - Test chập chờn `shim_skips_inherited_runners_and_aliases` là lỗi riêng của test: `ETXTBSY` khi một test khác fork đúng lúc script vừa ghi xong. Đã sửa bằng `output_of`, thử lại khi gặp `ETXTBSY`. Chạy cả bộ saint-server 3 lần liền: 255/255 mỗi lần.
-  - Còn lại: kiểm tra qua Remote SSH thật. Máy chủ từ xa chạy bundle Rust `saint-server`, cùng mã trên. Nếu admin vẫn gặp lỗi, cần biết họ dùng bản app nào: các bản còn server TypeScript vẫn mang lỗi này.
+  - Đã kiểm tra trong terminal Saint của một máy SSH có `gitlab-login` mà không có `glab`: lệnh đi qua shim, in `glab: command not found`, thoát 127 sau 0,01 giây, không còn tiến trình `glab` nào. Nếu admin vẫn gặp lỗi, cần biết họ dùng bản app nào: các bản còn server TypeScript vẫn mang lỗi này.
 
 ### P1. Tính năng còn thiếu
 
@@ -393,7 +393,9 @@ Cập nhật ngày 22/12/2026. Mục tiêu là Rust hỗ trợ toàn bộ hành 
   - Lỗi đã sửa: đường dẫn data home dài làm socket dùng chung kết nối SSH vượt giới hạn độ dài.
 - [ ] **W19. macOS.** Keychain đăng nhập Claude (Rust đang giả định đã đăng nhập), `device.screenshot` với simulator đang chạy và đã tắt.
 - [x] **W20. Browser CI.** Đã cài Chromium và chạy đủ bốn nhóm ngày 22/12/2026: `components` 1.263 test, `chat-follow` 31, `chat-projects` 63, `chat-workflows` 161. Bảy test có kỳ vọng cũ (đa số vì còn 4 provider) đã được cập nhật và chạy lại đạt.
-- [ ] **W21. Tải RAM thật.** Áp lực bộ nhớ kéo dài qua một chu kỳ đồng hồ Flow; so `MemAvailable` trên Linux với `os.freemem()` của TypeScript.
+- [x] **W21. Tải RAM thật.** Xong ngày 22/12/2026.
+  - Cấp phát ~2 GB thật (53% lên 67%, ngưỡng cảnh báo đặt 61%) trong 100 giây: bước `reproduce` giữ `ready`, không đổi revision, không tạo thread. Trả RAM thì bước chạy đúng một lần trong 10 giây.
+  - `os.freemem()` của TypeScript và `MemAvailable` cho cùng số trên Linux.
 - [x] **W25. Bỏ hẳn Beta (yêu cầu của người dùng, 22/12/2026).**
   - Đã xoá: app và kênh cập nhật Beta, cổng `BETA_ONLY_FEATURES`, chẩn đoán chỉ dành cho Beta, hộp thoại chào mừng và nhãn Beta, editor Pierre dự phòng, script chép dữ liệu, `BETA.md`, `docs/diagnostics.md`.
   - Mọi tính năng từng là Beta (Hub, Inbox, Tasks, Connectors, editor, Auto-fix CI, hình trong câu trả lời, Remote SSH, vệt âm thanh) luôn bật, không còn chỗ nào kiểm tra kênh.
@@ -527,7 +529,7 @@ Hai lần đo đầu cho cùng kết quả 164 ca khớp, không có ca nào đ�
 - Khi bộ lập lịch chọn bước để chạy, Rust dùng cùng ngưỡng với `economy.status`. Mặc định cảnh báo ở 85% RAM và mức nghiêm trọng ở 95%. Trên Linux, chỉ số chờ bộ nhớ PSI `some avg10` từ 10% hoặc 40% cũng kích hoạt hai mức này. Mỗi lần lập lịch chỉ lấy một mẫu RAM khi có bước cần chạy.
 - Khi RAM chịu áp lực hoặc đã đạt `seatCap`, bước giữ trạng thái `ready` và lý do chờ. Không tạo worktree, thread hay tăng số lần thử. Đồng hồ Flow hiện có xét lại mỗi phút đối với run đang chạy. Nếu lý do chờ không đổi, server giữ nguyên revision của bước. Luồng này áp dụng cho quyết định `Spawn` tự động.
 - Server kiểm tra lại chỗ trống giữa các bước. Một thread chỉ tính một lần dù có mặt trong runtime và SQLite. Phiên idle còn gắn với provider vẫn giữ chỗ. Hibernate hoặc dừng phiên giải phóng chỗ. `seatCap: 0` chặn mọi bước mới, `null` bỏ giới hạn số chỗ.
-- Test Rust dùng mẫu RAM kiểm soát được, gọi trực tiếp bộ lập lịch sau khi tài nguyên phục hồi và kiểm tra bước chỉ khởi chạy một lần. Test WebSocket trên server độc lập đặt giới hạn 0, xác nhận bước chưa tạo thread, huỷ Flow rồi khôi phục giới hạn ban đầu. Chưa kiểm tra áp lực RAM thật kéo dài qua một chu kỳ đồng hồ.
+- Test Rust dùng mẫu RAM kiểm soát được, gọi trực tiếp bộ lập lịch sau khi tài nguyên phục hồi và kiểm tra bước chỉ khởi chạy một lần. Test WebSocket trên server độc lập đặt giới hạn 0, xác nhận bước chưa tạo thread, huỷ Flow rồi khôi phục giới hạn ban đầu. Áp lực RAM thật qua một chu kỳ đồng hồ: xem W21.
 
 ### Đối chiếu Flow và config trên Linux ngày 21/12/2026
 
