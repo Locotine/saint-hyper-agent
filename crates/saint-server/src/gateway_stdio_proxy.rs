@@ -298,6 +298,7 @@ mod tests {
             crate::fast_tools_mcp::Grant {
                 writable: false,
                 connectors: Vec::new(),
+                code_mode_connectors: Vec::new(),
                 caller: None,
                 provider: None,
             },

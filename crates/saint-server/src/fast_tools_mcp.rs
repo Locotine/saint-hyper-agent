@@ -19,6 +19,7 @@ use axum::Json;
 use serde_json::{json, Value};
 use tokio::task::AbortHandle;
 
+use crate::agent_gateway::code_mode::{is_code_mode_tool, CodeMode};
 use crate::AppState;
 
 const MCP_DEFAULT_PROTOCOL_VERSION: &str = "2025-06-18";
@@ -70,6 +71,9 @@ pub(crate) type Grants = Arc<std::sync::Mutex<HashMap<String, Grant>>>;
 pub(crate) struct Grant {
     pub writable: bool,
     pub connectors: Vec<(String, String)>,
+    /// `(server name, connector id)` of every connector connected when the token was minted;
+    /// Code Mode reaches them, read-only unless the session has full access.
+    pub code_mode_connectors: Vec<(String, String)>,
     /// The provider turn this token was minted for; agent gateway tools act as it.
     pub caller: Option<crate::agent_gateway::GatewayCaller>,
     /// The provider whose session the token was minted for.
@@ -256,11 +260,17 @@ fn negotiate_protocol_version(requested: &Value) -> &'static str {
 
 async fn handle_request(
     state: &Arc<AppState>,
+    token: &str,
     grant: &Grant,
     id: &Value,
     method: &str,
     params: Value,
 ) -> Value {
+    let upstream = crate::rpc::server_and_provider::mcp::SessionUpstream { state, token };
+    let code_mode = grant
+        .caller
+        .as_ref()
+        .map(|caller| CodeMode::new(state, caller, &grant.code_mode_connectors, &upstream));
     match method {
         "initialize" => rpc_result(
             id,
@@ -272,10 +282,13 @@ async fn handle_request(
             }),
         ),
         "ping" => rpc_result(id, json!({})),
-        "tools/list" => rpc_result(
-            id,
-            json!({ "tools": crate::agent_gateway::definitions(state, grant.caller.as_ref()) }),
-        ),
+        "tools/list" => {
+            let mut tools = crate::agent_gateway::definitions(state, grant.caller.as_ref());
+            if let Some(code_mode) = &code_mode {
+                tools.extend(code_mode.definitions().await);
+            }
+            rpc_result(id, json!({ "tools": tools }))
+        }
         "tools/call" => {
             let Some(tool_name) = params.get("name").and_then(Value::as_str) else {
                 return rpc_error(id, JSON_RPC_INVALID_PARAMS, "Missing tool name.");
@@ -299,9 +312,16 @@ async fn handle_request(
                 }
             }
             let tool_name = tool_name.as_str();
-            match crate::agent_gateway::call(state, grant.caller.as_ref(), tool_name, arguments)
-                .await
-            {
+            let result = match &code_mode {
+                Some(code_mode) if is_code_mode_tool(tool_name) => {
+                    Some(code_mode.call(tool_name, &arguments).await)
+                }
+                _ => {
+                    crate::agent_gateway::call(state, grant.caller.as_ref(), tool_name, arguments)
+                        .await
+                }
+            };
+            match result {
                 Some(mut result) => {
                     // TypeScript `resolveContextPressureHint`: a successful result may carry the
                     // fork-continue suggestion.
@@ -454,8 +474,9 @@ pub async fn post_mcp_fast_tools(
         match message {
             Message::Request { id, method, params } => {
                 let (state, grant, task_id) = (state.clone(), grant.clone(), id.clone());
+                let session = token.clone();
                 let handle = tokio::spawn(async move {
-                    handle_request(&state, &grant, &task_id, &method, params).await
+                    handle_request(&state, &session, &grant, &task_id, &method, params).await
                 });
                 let sequence = register_in_flight(&token, request_key(&id), handle.abort_handle());
                 slots.push(Slot::Running {
@@ -557,6 +578,7 @@ mod tests {
         let grant = Grant {
             writable: false,
             connectors: Vec::new(),
+            code_mode_connectors: Vec::new(),
             caller: None,
             provider: None,
         };
@@ -647,6 +669,7 @@ mod tests {
         let grant = Grant {
             writable: true,
             connectors: Vec::new(),
+            code_mode_connectors: Vec::new(),
             caller: Some(caller),
             provider: None,
         };
@@ -659,6 +682,34 @@ mod tests {
         let text = |body: &Value| -> Value {
             serde_json::from_str(body["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
         };
+
+        let list = json!({"jsonrpc":"2.0","id":1,"method":"tools/list"});
+        let (_, body) = post(&state, "tok", list).await;
+        let listed: Vec<&str> = body["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|tool| tool["name"].as_str())
+            .collect();
+        assert_eq!(
+            listed[listed.len() - 4..],
+            [
+                "saint_tools",
+                "saint_tool_call",
+                "saint_api_search",
+                "saint_api_execute"
+            ]
+        );
+        // A snippet reaches a hidden tool, also when Code Mode itself is dispatched.
+        let snippet = json!({"code": "Array.isArray((await api.saint.todos.listTodos()).todos)"});
+        let nested = json!({"name": "saint_api_execute", "arguments": snippet});
+        for request in [
+            call("saint_api_execute", snippet.clone()),
+            call("saint_tool_call", nested),
+        ] {
+            let (_, body) = post(&state, "tok", request).await;
+            assert_eq!(text(&body)["result"], true, "{body}");
+        }
 
         let (_, body) = post(&state, "tok", call("saint_tools", json!({}))).await;
         let groups = text(&body)["groups"].clone();

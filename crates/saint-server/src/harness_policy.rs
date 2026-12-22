@@ -3,8 +3,8 @@
 //! `@saint/shared/agentMentions`).
 //!
 //! The policy is truthful about this server: sessions with the thread-scoped Saint gateway get
-//! the gateway-control rules, but only for tools this server serves (no Code Mode, browser,
-//! device, or E2E review tools). Sessions without it are told
+//! the gateway-control rules, but only for tools this server serves (no browser, device, or
+//! E2E review tools). Sessions without it are told
 //! they cannot create or change Saint threads, projects, or automations.
 
 use serde_json::{json, Map, Value};
@@ -60,6 +60,7 @@ fn gateway_control_lines(workspace_write: bool) -> Vec<&'static str> {
     // Every session gets grouped tool disclosure (TypeScript's default).
     lines.push("Hidden tool groups: inspect exact schemas via saint_tools {group}, then invoke via saint_tool_call {name, arguments}.");
     lines.extend([
+        "For multi-step queries, joins, or api.connectors.*, call saint_api_execute directly via its inline API index (use saint_api_search only if unlisted).",
         "Give a completion report: outcome, checks, limitations. No secrets or invented proof.",
         "Diagnose threads with saint_list_threads, saint_read_thread, saint_read_thread_activity, saint_read_thread_events, saint_read_thread_runtime_events, and saint_diagnose_thread before SQLite or process logs.",
         "After creating a pull request for the current thread's own deliverable, call saint_set_thread_pull_request; never for one the thread only reviews, references, or discusses.",
@@ -394,7 +395,6 @@ mod tests {
         // Tools this server does not serve are never advertised.
         assert!(policy.contains("saint_tool_call {name, arguments}"));
         for missing in [
-            "saint_api_execute",
             "browser_",
             "device_",
             "saint_e2e_review",

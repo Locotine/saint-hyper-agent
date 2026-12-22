@@ -489,6 +489,14 @@ pub(crate) fn endpoints(state: &AppState) -> Vec<(String, String)> {
         .collect()
 }
 
+/// `(server name, connector id)` of every connected server.
+pub(crate) fn connector_ids(state: &AppState) -> Vec<(String, String)> {
+    registrations(state)
+        .into_iter()
+        .map(|(name, id, _)| (name, id))
+        .collect()
+}
+
 /// The environment variable that carries the gateway token to Codex.
 pub(crate) const CODEX_GATEWAY_TOKEN_ENV: &str = "SAINT_AGENT_GATEWAY_TOKEN";
 
@@ -561,10 +569,25 @@ pub(crate) async fn forward(
         return Err(StatusCode::FORBIDDEN);
     }
     let authorize = || authorize_connector(&state, &id, &headers);
+    forward_authorized(&state, &id, method, &headers, body, &authorize).await
+}
+
+/// Whether the session that sends a connector request may still do so, checked again before
+/// every step that reaches the network.
+type Authorize<'a> = dyn Fn() -> Result<(), StatusCode> + Send + Sync + 'a;
+
+async fn forward_authorized(
+    state: &AppState,
+    id: &str,
+    method: Method,
+    headers: &HeaderMap,
+    body: Bytes,
+    authorize: &Authorize<'_>,
+) -> Result<Response, StatusCode> {
     authorize()?;
     let active = reserve_request().await?;
     authorize()?;
-    let entry = oauth::find(&state, "connectorId", &id)
+    let entry = oauth::find(state, "connectorId", id)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     if entry.is_null() {
@@ -586,7 +609,7 @@ pub(crate) async fn forward(
         headers.clone(),
         body.clone(),
         active,
-        Some((&state, &id)),
+        Some((state, id, authorize)),
     )
     .await;
     if matches!(result, Err(StatusCode::UNAUTHORIZED))
@@ -645,6 +668,126 @@ fn authorize_connector(state: &AppState, id: &str, headers: &HeaderMap) -> Resul
     Ok(())
 }
 
+/// Connector requests a Code Mode snippet makes with a session's gateway token. The token may
+/// reach the connectors that were connected when it was minted, until its turn ends.
+pub(crate) struct SessionUpstream<'a> {
+    pub state: &'a Arc<AppState>,
+    pub token: &'a str,
+}
+
+impl crate::agent_gateway::code_mode::Upstream for SessionUpstream<'_> {
+    fn send<'a>(
+        &'a self,
+        connector_id: &'a str,
+        session_id: Option<String>,
+        body: Value,
+    ) -> crate::agent_gateway::code_mode::UpstreamFuture<'a> {
+        Box::pin(async move {
+            let authorize = || {
+                let grants = self.state.fast_tools_grants.lock();
+                let grants = grants.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                let granted = grants.get(self.token).is_some_and(|grant| {
+                    grant
+                        .code_mode_connectors
+                        .iter()
+                        .any(|(_, id)| id == connector_id)
+                });
+                if granted && available(self.state) {
+                    Ok(())
+                } else {
+                    Err(StatusCode::UNAUTHORIZED)
+                }
+            };
+            let mut headers = HeaderMap::new();
+            headers.insert("mcp-protocol-version", "2025-06-18".parse().unwrap());
+            if let Some(session) = session_id.and_then(|id| id.parse().ok()) {
+                headers.insert("mcp-session-id", session);
+            }
+            let request_id = body["id"].clone();
+            let body = Bytes::from(body.to_string());
+            let response = forward_authorized(
+                self.state,
+                connector_id,
+                Method::POST,
+                &headers,
+                body,
+                &authorize,
+            )
+            .await
+            .map_err(|status| format!("Connector request failed: HTTP {status}."))?;
+            read_reply(response, &request_id).await
+        })
+    }
+}
+
+/// Reads a connector's answer: a JSON body, or the event of an SSE stream that answers
+/// `request_id`. A stream the server keeps open is not read past that event.
+async fn read_reply(
+    response: Response,
+    request_id: &Value,
+) -> Result<crate::agent_gateway::code_mode::UpstreamReply, String> {
+    use futures_util::StreamExt;
+    let (parts, body) = response.into_parts();
+    let status = parts.status.as_u16();
+    let header = |name: &str| Some(parts.headers.get(name)?.to_str().ok()?.to_string());
+    let session_id = header("mcp-session-id");
+    let sse = header("content-type").is_some_and(|mime| mime.starts_with("text/event-stream"));
+    let mut data: Vec<u8> = Vec::new();
+    let mut event: Vec<u8> = Vec::new();
+    let mut line_start = 0;
+    let mut message = None;
+    let mut chunks = body.into_data_stream();
+    'read: while let Some(chunk) = chunks.next().await {
+        let chunk = chunk.map_err(|error| format!("Connector HTTP {status}: {error}"))?;
+        let scanned = data.len();
+        data.extend_from_slice(&chunk);
+        if !sse {
+            continue;
+        }
+        for at in scanned..data.len() {
+            if data[at] != b'\n' {
+                continue;
+            }
+            let line = &data[line_start..at];
+            line_start = at + 1;
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            if let Some(value) = line.strip_prefix(b"data:") {
+                event.extend_from_slice(value);
+                event.push(b'\n');
+            } else if line.is_empty() {
+                message = answer_to(&event, request_id);
+                if message.is_some() {
+                    break 'read;
+                }
+                event.clear();
+            }
+        }
+    }
+    if message.is_none() {
+        message = answer_to(if sse { &event } else { &data }, request_id);
+    }
+    Ok(crate::agent_gateway::code_mode::UpstreamReply {
+        status,
+        session_id,
+        message,
+    })
+}
+
+/// The JSON-RPC response to `request_id` in a body, which may be a batch. An error without an
+/// id answers whatever was asked.
+fn answer_to(body: &[u8], request_id: &Value) -> Option<Value> {
+    let parsed: Value = serde_json::from_slice(body).ok()?;
+    let messages = match parsed {
+        Value::Array(items) => items,
+        single => vec![single],
+    };
+    messages.into_iter().find(|message| {
+        (message.get("result").is_some() && message["id"] == *request_id)
+            || (message.get("error").is_some()
+                && (message["id"] == *request_id || message["id"].is_null()))
+    })
+}
+
 async fn reserve_request() -> Result<tokio::sync::SemaphorePermit<'static>, StatusCode> {
     use tokio::sync::Semaphore;
     // ponytail: shared across connectors; split per origin if busy servers starve others.
@@ -668,7 +811,7 @@ async fn relay(
     headers: HeaderMap,
     body: Bytes,
     active: tokio::sync::SemaphorePermit<'static>,
-    connector: Option<(&AppState, &str)>,
+    connector: Option<(&AppState, &str, &Authorize<'_>)>,
 ) -> Result<Response, StatusCode> {
     use futures_util::StreamExt;
     let mut request = client
@@ -691,8 +834,8 @@ async fn relay(
         }
     }
     let send = |token: Option<&str>| {
-        if let Some((state, id)) = connector {
-            authorize_connector(state, id, &headers)?;
+        if let Some((_, _, authorize)) = connector {
+            authorize()?;
         }
         let request = request
             .try_clone()
@@ -703,7 +846,7 @@ async fn relay(
             request
         })
     };
-    let token = if let Some((state, id)) = connector {
+    let token = if let Some((state, id, _)) = connector {
         oauth::access(state, id, &url, None).await?
     } else {
         None
@@ -713,7 +856,7 @@ async fn relay(
         .await
         .map_err(|_| StatusCode::BAD_GATEWAY)?;
     if response.status() == StatusCode::UNAUTHORIZED {
-        if let (Some((state, id)), Some(old)) = (connector, token) {
+        if let (Some((state, id, _)), Some(old)) = (connector, token) {
             let fresh = oauth::access(state, id, &url, Some(&old))
                 .await?
                 .ok_or(StatusCode::UNAUTHORIZED)?;
@@ -745,7 +888,8 @@ async fn relay(
         .map(str::trim);
     if matches!(mime, Some("application/json" | "text/event-stream")) {
         output = output.header("content-type", mime.unwrap_or_default());
-    } else if !matches!(response.status().as_u16(), 202 | 204) && method == Method::POST {
+    // A 404 says the MCP session is gone, whatever its body is; the client opens a new one.
+    } else if !matches!(response.status().as_u16(), 202 | 204 | 404) && method == Method::POST {
         return Err(StatusCode::BAD_GATEWAY);
     } else {
         return output
@@ -852,6 +996,75 @@ mod tests {
             serde_json::from_slice::<Value>(&body).unwrap()
         );
         task.abort();
+    }
+
+    #[tokio::test]
+    async fn relay_keeps_the_status_of_an_expired_session() {
+        use axum::{routing::post, Router};
+        let app = Router::new()
+            .route(
+                "/404",
+                post(|| async { (StatusCode::NOT_FOUND, "Session expired") }),
+            )
+            .route(
+                "/500",
+                post(|| async { (StatusCode::INTERNAL_SERVER_ERROR, "Oops") }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        for (route, expected) in [
+            ("404", Ok(StatusCode::NOT_FOUND)),
+            ("500", Err(StatusCode::BAD_GATEWAY)),
+        ] {
+            let result = relay(
+                Client::builder().no_proxy().build().unwrap(),
+                Url::parse(&format!("http://{address}/{route}")).unwrap(),
+                Method::POST,
+                HeaderMap::new(),
+                Bytes::from_static(br#"{"jsonrpc":"2.0","method":"tools/list","id":1}"#),
+                reserve_request().await.unwrap(),
+                None,
+            )
+            .await;
+            assert_eq!(result.map(|r| r.status()), expected);
+        }
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn replies_are_read_from_json_and_open_event_streams() {
+        use axum::response::IntoResponse;
+        let id = json!("cm-1");
+        let answer = json!({"jsonrpc":"2.0","id":"cm-1","result":{"ok":true}});
+        let reply = read_reply(axum::Json(answer.clone()).into_response(), &id).await;
+        assert_eq!(reply.unwrap().message, Some(answer.clone()));
+
+        let events = [
+            "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\n\n".to_string(),
+            "data: {\"jsonrpc\":\"2.0\",\"id\":\"other\",\"result\":{}}\r\n\r\n".to_string(),
+            format!("event: message\r\ndata: {answer}\r\n\r"),
+            "\n".to_string(),
+        ];
+        // The stream never ends by itself.
+        let stream = futures_util::StreamExt::chain(
+            futures_util::stream::iter(events.map(Ok::<_, std::io::Error>)),
+            futures_util::stream::pending(),
+        );
+        let response = Response::builder()
+            .header("content-type", "text/event-stream")
+            .header("mcp-session-id", "s-1")
+            .body(Body::from_stream(stream))
+            .unwrap();
+        let reply = tokio::time::timeout(Duration::from_secs(5), read_reply(response, &id))
+            .await
+            .expect("must stop at the answer")
+            .unwrap();
+        assert_eq!(reply.message, Some(answer));
+        assert_eq!(reply.session_id.as_deref(), Some("s-1"));
+
+        let empty = StatusCode::ACCEPTED.into_response();
+        assert_eq!(read_reply(empty, &Value::Null).await.unwrap().message, None);
     }
 
     #[tokio::test]

@@ -21,6 +21,7 @@ pub(crate) use diagnostic_tools::read_owner_page as read_owner_thread_diagnostic
 pub(crate) use hub_work::spawn_hub_work_queue;
 pub(crate) use thread_read_tools::is_ordinary_project;
 mod check_log;
+pub(crate) mod code_mode;
 mod diagnostic_tools;
 mod editor_tools;
 mod fast_file_tools;

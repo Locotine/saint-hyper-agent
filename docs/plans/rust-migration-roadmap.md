@@ -120,7 +120,7 @@ Cập nhật ngày 21/12/2026. Mục tiêu là Rust hỗ trợ toàn bộ hành 
          - Bỏ việc gán `SAINT_FAST_TOOLS_MCP_URL`/`TOKEN` vào env của mọi provider. Claude vẫn nhận token qua header của `--mcp-config`.
          - Test: `the_gateway_token_is_excluded_and_user_excludes_are_kept`.
       2. [x] `harness_policy.rs` render các dòng điều khiển gateway khi provider nằm trong `PROVIDERS_WITH_THREAD_SCOPED_SAINT_MCP` và gateway được mount. Dòng workspace dựa vào `workspace:write`, có thêm `saint_patch_symbol`/`saint_run_check`. Đã bỏ gợi ý riêng của Rust cho codex/antigravity.
-         - Chỉ khác TS ở các dòng nhắc tới tool Rust chưa phục vụ: `saint_api_execute`, `browser_*`, `device_*`, `saint_e2e_review`, phần `browser_screenshot` của dòng completion report. Thêm lại khi các tool đó được port (W2.6 và mục 8 bên dưới).
+         - Chỉ khác TS ở các dòng nhắc tới tool Rust chưa phục vụ: `browser_*`, `device_*`, `saint_e2e_review`, phần `browser_screenshot` của dòng completion report. Thêm lại khi các tool đó được port (W2.6 và mục 8 bên dưới).
       3. [x] Transport MCP (`fast_tools_mcp.rs`) theo `httpRoute.ts`/`mcpTransport.ts`/`protocol.ts`:
          - Batch tối đa 50 thông điệp, chạy đồng thời. Lỗi rỗng, quá 50 hoặc trùng id trả 400.
          - Phân loại thông điệp như `parseMcpMessage`. Thông điệp sai: -32600 "Invalid JSON-RPC message.".
@@ -151,7 +151,13 @@ Cập nhật ngày 21/12/2026. Mục tiêu là Rust hỗ trợ toàn bộ hành 
          - Rust chạy một process provider cho mỗi lượt (`kill_on_drop`), nên token theo lượt sống đúng bằng process. TS cần lease theo phiên vì process của nó sống qua nhiều lượt.
          - Lượt kết thúc (kể cả Stop) thì grant bị xoá và mọi request đang chạy của token bị huỷ (`cancel_in_flight_requests`), như cancel-turn barrier của TS.
          - Write vẫn bị chặn theo lượt đang chạy (`assertCallerTurnActive`).
-      8. `codeMode/` (`saint_api_search`, `saint_api_execute`): cần một engine JS. Rust chưa có engine nào; phải thêm crate như `rquickjs`, cần quyết định trước khi làm.
+      8. [x] `codeMode/` (`agent_gateway/code_mode/`): `saint_api_search` và `saint_api_execute`, chạy trên `rquickjs` 0.15 (QuickJS-NG native).
+         - Giới hạn như TS: heap 32 MiB, stack 512 KiB, 2 s CPU mỗi đoạn đồng bộ, 30 s mặc định (tối đa 120 s), 50 lời gọi API, 8 lời gọi song song. Snippet không có mạng, file, module hay timer.
+         - Mỗi lời gọi `api.saint.*` đi qua `agent_gateway::call`, nên quyền và kiểm tra lượt đang chạy giống gọi trực tiếp. Tool connector không phải read-only cần phiên full-access.
+         - Connector ghim theo token lúc cấp (`Grant.code_mode_connectors`), dùng chung đường `mcp::forward`. Kết quả trên 8 KiB vào Ledger.
+         - Lệch với TS: chỉ nhận JavaScript thuần, có chú thích kiểu thì trả `code_invalid` (TS dùng trình biên dịch TypeScript để bỏ kiểu). QuickJS chạy native trong process server, không bọc WASM như TS. Tham số trong chữ ký xếp theo bảng chữ cái.
+         - [ ] Bỏ kiểu TypeScript trong snippet: cần thêm parser (ví dụ `oxc`), chờ quyết định.
+         - [ ] Code Mode trên gateway ngoài (`ExternalMcpGateway`) và server stdio của `McpHub`.
       9. `approvalGate.ts`, `toolGuidanceCadence.ts`: làm cùng W2.6.
   - Rust: `crates/saint-server/src/external_mcp_bridge.rs`, `fast_tools_mcp.rs`, `harness_policy.rs`.
   - Xong khi (mỗi nhóm): `tools/list` có cùng tên và schema đầu vào như TypeScript; mỗi tool có test thành công, từ chối quyền và lỗi đầu vào; tool ghi dữ liệu đi qua cùng cổng duyệt như TypeScript; một lượt provider thật gọi được tool đó.

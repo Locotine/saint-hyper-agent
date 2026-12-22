@@ -948,6 +948,7 @@ mod tests {
                 writable: true,
                 caller: None,
                 provider: None,
+                code_mode_connectors: Vec::new(),
                 connectors: vec![(
                     "test_connector".into(),
                     format!(
@@ -960,16 +961,17 @@ mod tests {
         let call = || async {
             let mut headers = HeaderMap::new();
             headers.insert("authorization", "Bearer local".parse().unwrap());
+            let authorize = || super::super::authorize_connector(&app, id, &headers);
             let response = relay(
                 client(&app, &url).await.unwrap(),
                 url.clone(),
                 Method::POST,
-                headers,
+                headers.clone(),
                 axum::body::Bytes::from_static(
                     br#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
                 ),
                 reserve_request().await.unwrap(),
-                Some((&app, id)),
+                Some((&app, id, &authorize)),
             )
             .await
             .unwrap();

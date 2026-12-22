@@ -4782,6 +4782,7 @@ fn prepare_fast_tools_mcp_config(
         crate::fast_tools_mcp::Grant {
             writable,
             connectors: connectors.clone(),
+            code_mode_connectors: super::server_and_provider::mcp::connector_ids(state),
             caller,
             provider: Some(provider.to_string()),
         },

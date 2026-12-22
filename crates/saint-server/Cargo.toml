@@ -24,6 +24,9 @@ mime_guess = { workspace = true }
 rand = { workspace = true }
 regex = "1"
 reqwest = { workspace = true, features = ["multipart"] }
+# QuickJS-NG for Code Mode (`saint_api_execute`). No loader or dyn-load features, so guest
+# code gets no modules, files, or network.
+rquickjs = "0.15"
 rusqlite = { workspace = true }
 saint-contracts = { path = "../saint-contracts" }
 saint-core = { path = "../saint-core" }
