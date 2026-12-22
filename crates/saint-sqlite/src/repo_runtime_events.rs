@@ -121,26 +121,6 @@ impl SqliteStore {
             .optional()?
             .and_then(|(provider, instance)| Some((provider?, instance))))
     }
-
-    /// The type an item was started with; later provider updates may leave it out.
-    pub fn runtime_item_type(
-        &self,
-        thread_id: &str,
-        item_id: &str,
-    ) -> Result<Option<String>, SqliteStoreError> {
-        Ok(self
-            .conn
-            .query_row(
-                "SELECT json_extract(event_json, '$.payload.itemType')
-                 FROM provider_runtime_events
-                 WHERE thread_id = ?1 AND event_type = 'item.started'
-                   AND json_extract(event_json, '$.itemId') = ?2
-                 ORDER BY sequence DESC LIMIT 1",
-                [thread_id, item_id],
-                |row| row.get(0),
-            )
-            .optional()?)
-    }
 }
 
 fn sweep(conn: &rusqlite::Connection) -> rusqlite::Result<usize> {

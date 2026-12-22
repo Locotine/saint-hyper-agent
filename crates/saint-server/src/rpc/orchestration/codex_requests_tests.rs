@@ -151,6 +151,9 @@ for line in sys.stdin:
                     answer = json.loads(sys.stdin.readline())
                     if answer.get("id") == id: break
                 note("answer", answer["result"]["decision"])
+            tell("item/started", {"item": {"type": "commandExecution", "id": "c", "command": "ls"}})
+            tell("item/completed", {"item": {"type": "commandExecution", "id": "c", "command": "ls", "aggregatedOutput": "a.rs"}})
+            tell("item/completed", {"item": {"type": "imageGeneration", "id": "g", "result": "AAAA", "savedPath": "/h/g.png"}})
         tell("item/agentMessage/delta", {"itemId": "m1", "delta": "finished"})
         tell("turn/completed", {"turn": {"id": "codex-turn", "status": "completed"}})
     elif "id" in msg and method:
@@ -187,6 +190,16 @@ async fn codex_plans_first_and_remembers_a_session_wide_approval() {
     )
     .await;
     f.wait("work", |f| f.turns_completed() == 2).await;
+    let done = f.payloads("tool.completed");
+    assert_eq!(done[0]["itemType"], "command_execution");
+    assert_eq!(done[0]["data"]["item"]["aggregatedOutput"], "a.rs");
+    assert_eq!(done[1]["data"]["path"], "/h/g.png");
+    let said = {
+        let db = f.state.db.as_ref().unwrap().lock().unwrap();
+        db.list_thread_messages_json(THREAD).unwrap()
+    };
+    let said = said.last().unwrap()["text"].as_str().unwrap().to_string();
+    assert_eq!(said, "finished\n\n![Generated image](/h/g.png)");
     // The next turn is a new process, and still does not ask.
     f.send("again", json!({ "interactionMode": "default" }))
         .await;

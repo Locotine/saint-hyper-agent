@@ -216,7 +216,9 @@ Cập nhật ngày 22/12/2026. Mục tiêu là Rust hỗ trợ toàn bộ hành 
     - Codex nhận `collaborationMode`; kế hoạch được lưu; không rơi về `codex exec` khi đang lập kế hoạch vì chế độ đó sẽ thực thi luôn.
     - Codex còn ghi giới hạn tài khoản, đổi model, cảnh báo, thử lại và nén ngữ cảnh. Steer bị Codex từ chối không còn làm hỏng cả lượt.
     - Khác TypeScript, giữ lại: `reasoning_effort` theo cấu hình của người dùng thay vì ép `medium`; "cho phép cả phiên" của Codex chỉ tự trả lời các yêu cầu sau (hết hạn sau 30 phút không dùng, hoặc khi đổi chế độ chạy) chứ không chuyển sandbox sang toàn quyền.
-  - [ ] Hàng công cụ: lưu `itemType`, `status`, `title`, `detail`, `data` như TypeScript cho Claude, Codex và ACP. Hiện hàng hoàn tất của Claude không có kết quả lệnh.
+  - [x] Hàng công cụ (`tool_rows.rs`): Claude, Codex và ACP lưu `itemType`, `status`, `title`, `detail`, `data` như TypeScript, gồm kết quả lệnh và `tool.updated` của ACP. Ảnh do Codex tạo được chèn vào câu trả lời cuối lượt.
+    - Khác TypeScript, giữ lại: ACP ghi tối đa một `tool.updated` mỗi giây cho mỗi lệnh gọi; tham số có khóa bí mật bị che trong `detail`; ảnh mà Codex không báo đường dẫn thì không đoán đường dẫn.
+    - Chưa có: bản sao ảnh vào thư mục Studio (`studio.outputs.captured`).
   - [ ] Claude: `task.started`/`updated`/`completed`, `tool.progress`, `tool.summary`, `auth.status`, nén ngữ cảnh, `api_retry`, hook, giới hạn tài khoản.
   - [ ] ACP: chế độ kế hoạch (`session/set_mode`), kế hoạch đề xuất của Droid, Grok, Cursor, Antigravity.
   - [ ] OpenCode và Pi: hiện chạy CLI một lần mỗi lượt, không nối tiếp phiên, không có gateway.

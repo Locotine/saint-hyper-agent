@@ -1422,6 +1422,7 @@ where
     let mut prompt_req_id: Option<u64> = None;
     let mut available_models: Vec<Value> = Vec::new();
     let mut suppress_load_replay = false;
+    let mut tool_calls = crate::tool_rows::AcpCalls::default();
 
     loop {
         tokio::select! {
@@ -1581,25 +1582,17 @@ where
                                     }
                                     "tool_call" | "tool_call_update" => {
                                         segment.mark_break();
-                                        let title = update
-                                            .get("title")
-                                            .and_then(Value::as_str)
-                                            .unwrap_or("Tool call");
-                                        let status = update.get("status").and_then(Value::as_str).unwrap_or("");
-                                        let kind = if matches!(status, "completed" | "failed") {
-                                            "tool.completed"
-                                        } else {
-                                            "tool.started"
-                                        };
-                                        emit_act(
-                                            params.state,
-                                            params.thread_id,
-                                            params.turn_id,
-                                            if status == "failed" { "error" } else { "tool" },
-                                            kind,
-                                            title,
-                                            update.clone(),
-                                        );
+                                        if let Some(row) = tool_calls.on_update(update, std::time::Instant::now()) {
+                                            emit_act(
+                                                params.state,
+                                                params.thread_id,
+                                                params.turn_id,
+                                                "tool",
+                                                row.kind,
+                                                &row.summary,
+                                                row.payload,
+                                            );
+                                        }
                                     }
                                     "plan" => {
                                         if let Some(tasks) = crate::task_lists::from_acp_plan(update) {
@@ -1881,28 +1874,6 @@ fn map_codex_runtime_mode(runtime_mode: &str) -> (&'static str, &'static str, &'
     }
 }
 
-/// Summary of the tool row a Codex item shows, or `None` for items that are not tool calls.
-pub(crate) fn codex_tool_activity_summary(item_type: &str, item: &Value) -> Option<String> {
-    Some(match item_type {
-        "commandExecution" | "command_execution" => format!(
-            "Ran {}",
-            item.get("command")
-                .and_then(Value::as_str)
-                .unwrap_or("command")
-        ),
-        "fileChange" | "file_change" => "Edited files".to_string(),
-        "mcpToolCall" | "mcp_tool_call" => format!(
-            "Called {}",
-            item.get("tool")
-                .and_then(Value::as_str)
-                .unwrap_or("MCP tool")
-        ),
-        "webSearch" | "web_search" => "Searched web".to_string(),
-        "collabAgentToolCall" | "collabToolCall" | "subAgentActivity" => "Subagent".to_string(),
-        _ => return None,
-    })
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_codex_app_server_turn<FDelta, FAct, FReason, FSeal>(
     params: &CodexAppServerTurnParams<'_>,
@@ -1927,6 +1898,7 @@ where
 {
     // Reasoning item and summary part currently streaming; a new part is a new paragraph.
     let mut current_reasoning: Option<(String, i64)> = None;
+    let mut generated_images: Vec<String> = Vec::new();
     // Each Codex `agentMessage` item is its own message.
     let mut current_text_item: Option<String> = None;
     let mut cmd = build_spawn_command(params.bin_path);
@@ -2392,15 +2364,21 @@ where
                                             }
                                             current_reasoning = None;
                                         }
-                                        if let Some(summary) = codex_tool_activity_summary(itype, item) {
+                                        let completed = method == "item/completed";
+                                        if let Some(row) = crate::tool_rows::codex_row(completed, &val["params"]) {
                                             emit_act(
                                                 params.state,
                                                 params.thread_id,
                                                 params.turn_id,
                                                 "tool",
-                                                if method == "item/completed" { "tool.completed" } else { "tool.started" },
-                                                &summary,
-                                                item.clone(),
+                                                row.kind,
+                                                &row.summary,
+                                                row.payload,
+                                            );
+                                        }
+                                        if completed {
+                                            generated_images.extend(
+                                                crate::tool_rows::codex_generated_image(item).map(str::to_string),
                                             );
                                         }
                                     }
@@ -2429,6 +2407,25 @@ where
                                         .and_then(Value::as_str)
                                         .unwrap_or("completed");
                                     let _ = child.kill().await;
+                                    if let Some(images) =
+                                        crate::tool_rows::generated_images_markdown(&generated_images, accumulated_text)
+                                    {
+                                        let delta = if accumulated_text.trim().is_empty() {
+                                            images
+                                        } else {
+                                            format!("\n\n{images}")
+                                        };
+                                        accumulated_text.push_str(&delta);
+                                        emit_delta(
+                                            params.state,
+                                            params.thread_id,
+                                            params.turn_id,
+                                            &segment.msg_id,
+                                            &segment.created_at,
+                                            &delta,
+                                            accumulated_text,
+                                        );
+                                    }
                                     if status == "interrupted" {
                                         return CodexTurnOutcome::Interrupted;
                                     }

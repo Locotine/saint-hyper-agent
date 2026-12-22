@@ -4624,6 +4624,15 @@ pub(crate) fn emit_tasks(state: &AppState, thread_id: &str, turn_id: &str, tasks
     emit_activity(state, thread_id, turn_id, "info", KIND, SUMMARY, tasks);
 }
 
+fn emit_tool_row(
+    state: &AppState,
+    thread_id: &str,
+    turn_id: &str,
+    row: crate::tool_rows::ToolRow,
+) {
+    emit_activity(state, thread_id, turn_id, "tool", row.kind, &row.summary, row.payload);
+}
+
 pub(crate) fn emit_activity(
     state: &AppState,
     thread_id: &str,
@@ -6054,9 +6063,7 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
         // A login or billing failure: the process keeps the credentials it started with.
         let mut claude_account_error = false;
         let mut claude_requests = claude_requests::ClaudeRequests::default();
-        let mut claude_surfaced_tools: HashSet<String> = HashSet::new();
-        // Task tool calls that wait for their result: `tool use id -> (tool, input)`.
-        let mut claude_task_calls: std::collections::HashMap<String, (String, Value)> = Default::default();
+        let mut claude_calls = crate::tool_rows::ClaudeCalls::default();
         let asker = claude_requests::Asker {
             state: &req.state,
             thread_id: &req.thread_id,
@@ -6304,40 +6311,17 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
                                                                 let tool_name = blk.get("name").and_then(Value::as_str).unwrap_or("tool");
                                                                 let input = blk.get("input").cloned().unwrap_or_else(|| json!({}));
                                                                 if claude_requests::is_client_surfaced_tool(tool_name) {
-                                                                    claude_surfaced_tools
-                                                                        .extend(blk["id"].as_str().map(str::to_string));
                                                                     continue;
                                                                 }
                                                                 // A subagent keeps its own list.
-                                                                if val["parent_tool_use_id"].is_null() {
-                                                                    if tool_name == "TodoWrite" {
-                                                                        if let Some(tasks) = crate::task_lists::from_claude_todos(&input) {
-                                                                            emit_tasks(&req.state, &req.thread_id, &req.turn_id, tasks);
-                                                                        }
-                                                                    } else if let (true, Some(id)) = (
-                                                                        crate::task_lists::ClaudeTasks::is_tool(tool_name),
-                                                                        blk["id"].as_str(),
-                                                                    ) {
-                                                                        claude_task_calls.insert(
-                                                                            id.to_string(),
-                                                                            (tool_name.to_string(), input.clone()),
-                                                                        );
+                                                                if val["parent_tool_use_id"].is_null() && tool_name == "TodoWrite" {
+                                                                    if let Some(tasks) = crate::task_lists::from_claude_todos(&input) {
+                                                                        emit_tasks(&req.state, &req.thread_id, &req.turn_id, tasks);
                                                                     }
                                                                 }
-                                                                let summary = summarize_tool_use(tool_name, &input);
-                                                                emit_activity(
-                                                                    &req.state,
-                                                                    &req.thread_id,
-                                                                    &req.turn_id,
-                                                                    "tool",
-                                                                    "tool.started",
-                                                                    &summary,
-                                                                    json!({
-                                                                        "toolName": tool_name,
-                                                                        "input": input,
-                                                                        "toolUseId": blk.get("id").and_then(Value::as_str),
-                                                                    }),
-                                                                );
+                                                                if let Some(row) = claude_calls.started(blk) {
+                                                                    emit_tool_row(&req.state, &req.thread_id, &req.turn_id, row);
+                                                                }
                                                                 native_subagents::handle_claude_tool_use(&req.state, &mut subagents, blk, None);
                                                             } else if btype == "text" && !emitted_streaming_delta {
                                                                 if let Some(txt) = blk.get("text").and_then(Value::as_str) {
@@ -6378,28 +6362,18 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
                                                     if let Some(blocks) = val.pointer("/message/content").and_then(Value::as_array) {
                                                         for blk in blocks {
                                                             if blk.get("type").and_then(Value::as_str) == Some("tool_result") {
-                                                                let tool_use_id = blk.get("tool_use_id").and_then(Value::as_str);
-                                                                if tool_use_id.is_some_and(|id| claude_surfaced_tools.contains(id)) {
+                                                                let Some(done) = claude_calls.finished(blk, &val["tool_use_result"]) else {
                                                                     continue;
+                                                                };
+                                                                if let Some(row) = done.row {
+                                                                    emit_tool_row(&req.state, &req.thread_id, &req.turn_id, row);
                                                                 }
-                                                                let is_err = blk.get("is_error").and_then(Value::as_bool).unwrap_or(false);
-                                                                emit_activity(
-                                                                    &req.state,
-                                                                    &req.thread_id,
-                                                                    &req.turn_id,
-                                                                    if is_err { "error" } else { "tool" },
-                                                                    "tool.completed",
-                                                                    if is_err { "Tool failed" } else { "Tool completed" },
-                                                                    json!({
-                                                                        "toolUseId": tool_use_id,
-                                                                        "isError": is_err,
-                                                                    }),
-                                                                );
-                                                                let call = tool_use_id.and_then(|id| claude_task_calls.remove(id));
-                                                                if let (false, Some((tool, input))) = (is_err, call) {
-                                                                    if claude_tasks.apply(&tool, &input, &val["tool_use_result"], &blk["content"]) {
-                                                                        emit_tasks(&req.state, &req.thread_id, &req.turn_id, claude_tasks.payload());
-                                                                    }
+                                                                if blk["is_error"] != true
+                                                                    && val["parent_tool_use_id"].is_null()
+                                                                    && crate::task_lists::ClaudeTasks::is_tool(&done.tool)
+                                                                    && claude_tasks.apply(&done.tool, &done.input, &val["tool_use_result"], &blk["content"])
+                                                                {
+                                                                    emit_tasks(&req.state, &req.thread_id, &req.turn_id, claude_tasks.payload());
                                                                 }
                                                             }
                                                         }
@@ -6576,20 +6550,9 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
                                                     if let Some(blocks) = val.pointer("/message/content").and_then(Value::as_array) {
                                                         for blk in blocks {
                                                             if blk.get("type").and_then(Value::as_str) == Some("tool_result") {
-                                                                let tool_use_id = blk.get("tool_use_id").and_then(Value::as_str);
-                                                                let is_err = blk.get("is_error").and_then(Value::as_bool).unwrap_or(false);
-                                                                emit_activity(
-                                                                    &req.state,
-                                                                    &req.thread_id,
-                                                                    &req.turn_id,
-                                                                    if is_err { "error" } else { "tool" },
-                                                                    "tool.completed",
-                                                                    if is_err { "Tool failed" } else { "Tool completed" },
-                                                                    json!({
-                                                                        "toolUseId": tool_use_id,
-                                                                        "isError": is_err,
-                                                                    }),
-                                                                );
+                                                                if let Some(row) = crate::tool_rows::unnamed_result(blk) {
+                                                                    emit_tool_row(&req.state, &req.thread_id, &req.turn_id, row);
+                                                                }
                                                             }
                                                         }
                                                     }
@@ -6663,28 +6626,11 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
                                                                 }
                                                             }
                                                         }
-                                                    } else if matches!(itype, "command_execution" | "file_change" | "mcp_tool_call" | "web_search") {
-                                                        let summary = match itype {
-                                                            "command_execution" => format!(
-                                                                "Ran {}",
-                                                                item.get("command").and_then(Value::as_str).unwrap_or("command")
-                                                            ),
-                                                            "file_change" => "Edited files".to_string(),
-                                                            "mcp_tool_call" => format!(
-                                                                "Called {}",
-                                                                item.get("tool").and_then(Value::as_str).unwrap_or("MCP tool")
-                                                            ),
-                                                            _ => "Searched web".to_string(),
-                                                        };
-                                                        emit_activity(
-                                                            &req.state,
-                                                            &req.thread_id,
-                                                            &req.turn_id,
-                                                            "tool",
-                                                            if ev_type == "item.completed" { "tool.completed" } else { "tool.started" },
-                                                            &summary,
-                                                            item.clone(),
-                                                        );
+                                                    } else if let Some(row) = crate::tool_rows::codex_row(
+                                                        ev_type == "item.completed",
+                                                        &json!({ "item": item }),
+                                                    ) {
+                                                        emit_tool_row(&req.state, &req.thread_id, &req.turn_id, row);
                                                     }
                                                 }
                                             } else if ev_type == "error" || ev_type == "turn.failed" {
@@ -6750,6 +6696,10 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
         claude_accounting = claude_session
             .as_mut()
             .map(|session| session.usage.finish_turn());
+        let finished = !interrupted && stream_error.is_none();
+        for row in claude_calls.close(finished) {
+            emit_tool_row(&req.state, &req.thread_id, &req.turn_id, row);
+        }
 
         // Self-heal stale/unpersisted resume IDs (e.g., if turn 1 was interrupted before the CLI
         // saved a session file): clear the stale cursor and retry once as a fresh session.
@@ -6829,7 +6779,14 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
         }
         break;
     }
-    child_streams.flush(&req.state, &seal_segment_message, &emit_reasoning_activity);
+    let finished = !interrupted && stream_error.is_none();
+    child_streams.flush(
+        &req.state,
+        finished,
+        &seal_segment_message,
+        &emit_reasoning_activity,
+        &emit_activity,
+    );
 
     let reasoning_status = if interrupted || stream_error.is_some() {
         "failed"
@@ -7137,24 +7094,6 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
         let next_tid = req.thread_id.clone();
         start_queued_turn_execution(next_state, &next_tid, next_queued);
     }
-}
-
-fn summarize_tool_use(tool_name: &str, input: &Value) -> String {
-    if let Some(cmd) = input.get("command").and_then(Value::as_str) {
-        let short: String = cmd.chars().take(80).collect();
-        return format!("{tool_name}: {short}");
-    }
-    if let Some(path) = input
-        .get("file_path")
-        .or_else(|| input.get("path"))
-        .and_then(Value::as_str)
-    {
-        return format!("{tool_name}: {path}");
-    }
-    if let Some(pattern) = input.get("pattern").and_then(Value::as_str) {
-        return format!("{tool_name}: {pattern}");
-    }
-    format!("Using {tool_name}")
 }
 
 fn is_inline_visual_id(value: &str) -> bool {

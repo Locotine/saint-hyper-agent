@@ -13,7 +13,6 @@ use saint_sqlite::{repo_runtime_events::NewRuntimeEvent, SqliteStore};
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
-const IMAGE_TOOLS: [&str; 3] = ["image_gen", "image_edit", "generate_image"];
 const MAX_EVENT_BYTES: usize = 2 * 1024 * 1024;
 const MAX_STRING_BYTES: usize = 64 * 1024;
 
@@ -46,15 +45,7 @@ pub(crate) fn record_activity(
     summary: &str,
     payload: &Value,
 ) {
-    if let Some(mut event) = activity_event(kind, summary, payload) {
-        if event.kind == "item.completed" && event.payload["itemType"].is_null() {
-            // Claude's tool results carry only the id of the call they answer.
-            let started = event
-                .item_id
-                .as_deref()
-                .and_then(|id| db.runtime_item_type(thread_id, id).ok().flatten());
-            event.payload["itemType"] = json!(started.as_deref().unwrap_or("dynamic_tool_call"));
-        }
+    if let Some(event) = activity_event(kind, summary, payload) {
         append(db, thread_id, turn_id, created_at, event);
     }
 }
@@ -154,7 +145,9 @@ fn activity_event(kind: &str, summary: &str, payload: &Value) -> Option<RuntimeE
         Value::Object(fields)
     };
     Some(match kind {
-        "tool.started" | "tool.completed" => tool_event(kind == "tool.completed", summary, payload),
+        "tool.started" => tool_event("item.started", payload),
+        "tool.updated" => tool_event("item.updated", payload),
+        "tool.completed" => tool_event("item.completed", payload),
         // A reasoning row is updated in place while it streams; only its last state counts.
         crate::provider_runtime::REASONING_ACTIVITY_KIND
             if summary == crate::provider_runtime::REASONING_ACTIVITY_SUMMARY
@@ -218,124 +211,10 @@ fn request_event(kind: &'static str, activity: &Value, payload: Value) -> Runtim
     event
 }
 
-/// Tool activities carry each provider's own item: Claude's tool use, an ACP tool call, or a
-/// Codex item.
-fn tool_event(completed: bool, summary: &str, item: &Value) -> RuntimeEvent {
-    let native_type = item["type"].as_str();
-    let item_type = if let Some(tool) = item["toolName"].as_str() {
-        Some(claude_item_type(tool))
-    } else if item["sessionUpdate"].is_string() || item["toolCallId"].is_string() {
-        // An update may leave the kind out; the call that opened the item had it.
-        match item["kind"].as_str() {
-            None if completed => None,
-            kind => Some(acp_item_type(kind)),
-        }
-    } else {
-        native_type.map(codex_item_type)
-    };
-    let failed = item["isError"] == true
-        || matches!(item["status"].as_str(), Some("failed" | "error"))
-        || item["exitCode"].as_i64().is_some_and(|code| code != 0);
-    let status = match (completed, item["status"].as_str()) {
-        (false, _) => "inProgress",
-        (true, Some("declined")) => "declined",
-        (true, _) if failed => "failed",
-        (true, _) => "completed",
-    };
-    let mut payload = json!({ "itemType": item_type, "status": status, "data": item });
-    if let Some(title) = text(&json!(summary)) {
-        payload["title"] = json!(title);
-    }
-    let mut event = RuntimeEvent::new(
-        if completed {
-            "item.completed"
-        } else {
-            "item.started"
-        },
-        payload,
-    );
-    event.item_id = ["toolUseId", "toolCallId", "id"]
-        .iter()
-        .find_map(|key| text(&item[*key]));
+fn tool_event(kind: &'static str, payload: &Value) -> RuntimeEvent {
+    let mut event = RuntimeEvent::new(kind, payload.clone());
+    event.item_id = crate::tool_rows::call_id(payload).map(ToString::to_string);
     event
-}
-
-/// TypeScript `classifyToolItemType`.
-pub(crate) fn claude_item_type(tool: &str) -> &'static str {
-    let name = tool.to_lowercase();
-    let has = |parts: &[&str]| parts.iter().any(|part| name.contains(part));
-    let native = name
-        .strip_prefix("mcp__")
-        .and_then(|rest| rest.split_once("__"))
-        .filter(|(server, _)| !server.is_empty())
-        .map_or(name.as_str(), |(_, tool)| tool);
-    if IMAGE_TOOLS.contains(&native.trim()) {
-        "image_generation"
-    } else if has(&["todo"])
-        || matches!(
-            name.as_str(),
-            "taskcreate" | "taskupdate" | "taskget" | "tasklist"
-        )
-    {
-        "plan"
-    } else if name == "task" || has(&["agent"]) {
-        "collab_agent_tool_call"
-    } else if has(&["bash", "command", "shell", "terminal"]) {
-        "command_execution"
-    } else if has(&[
-        "edit", "write", "file", "patch", "replace", "create", "delete",
-    ]) {
-        "file_change"
-    } else if has(&["mcp"]) {
-        "mcp_tool_call"
-    } else if has(&["websearch", "web search"]) {
-        "web_search"
-    } else if has(&["image"]) {
-        "image_view"
-    } else {
-        "dynamic_tool_call"
-    }
-}
-
-/// TypeScript `canonicalItemTypeFromAcpToolKind`.
-fn acp_item_type(kind: Option<&str>) -> &'static str {
-    match kind {
-        Some("execute") => "command_execution",
-        Some("edit" | "delete" | "move") => "file_change",
-        Some("fetch") => "web_search",
-        _ => "dynamic_tool_call",
-    }
-}
-
-/// TypeScript `toCanonicalItemType`, for the item types that become tool activities.
-fn codex_item_type(raw: &str) -> &'static str {
-    let name: String = raw
-        .chars()
-        .filter(char::is_ascii_alphanumeric)
-        .collect::<String>()
-        .to_lowercase();
-    let has = |part: &str| name.contains(part);
-    if has("imagegeneration") {
-        "image_generation"
-    } else if has("plan") || has("todo") {
-        "plan"
-    } else if has("command") {
-        "command_execution"
-    } else if has("filechange") || has("patch") || has("edit") {
-        "file_change"
-    } else if has("mcp") {
-        "mcp_tool_call"
-    } else if has("dynamictool") {
-        "dynamic_tool_call"
-    } else if has("collab") {
-        "collab_agent_tool_call"
-    } else if has("websearch") {
-        "web_search"
-    } else if has("image") {
-        "image_view"
-    } else {
-        "unknown"
-    }
 }
 
 fn append(
@@ -459,74 +338,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tools_get_the_item_type_of_their_provider() {
-        let kind = |payload: Value| {
-            activity_event("tool.started", "Tool", &payload)
-                .unwrap()
-                .payload["itemType"]
-                .clone()
-        };
-        for (tool, expected) in [
-            ("Bash", "command_execution"),
-            ("Edit", "file_change"),
-            ("TodoWrite", "plan"),
-            ("Task", "collab_agent_tool_call"),
-            ("mcp__saint__saint_code_read", "mcp_tool_call"),
-            ("mcp__x__image_gen", "image_generation"),
-            ("WebSearch", "web_search"),
-            ("Read", "dynamic_tool_call"),
-        ] {
-            assert_eq!(
-                kind(json!({ "toolName": tool, "toolUseId": "u" })),
-                expected,
-                "{tool}"
-            );
-        }
-        assert_eq!(
-            kind(json!({ "sessionUpdate": "tool_call", "toolCallId": "c", "kind": "execute" })),
-            "command_execution"
-        );
-        for (native, expected) in [
-            ("commandExecution", "command_execution"),
-            ("file_change", "file_change"),
-            ("mcpToolCall", "mcp_tool_call"),
-            ("webSearch", "web_search"),
-        ] {
-            assert_eq!(
-                kind(json!({ "type": native, "id": "i" })),
-                expected,
-                "{native}"
-            );
-        }
-    }
-
-    #[test]
-    fn finished_tools_report_how_they_ended() {
-        let status = |payload: Value| {
-            activity_event("tool.completed", "Tool", &payload)
-                .unwrap()
-                .payload["status"]
-                .clone()
-        };
-        assert_eq!(
-            status(json!({ "toolUseId": "u", "isError": false })),
-            "completed"
-        );
-        assert_eq!(
-            status(json!({ "toolUseId": "u", "isError": true })),
-            "failed"
-        );
-        assert_eq!(
-            status(json!({ "type": "fileChange", "status": "declined" })),
-            "declined"
-        );
-        assert_eq!(
-            status(json!({ "type": "commandExecution", "exitCode": 2 })),
-            "failed"
-        );
-    }
-
-    #[test]
     fn only_settled_reasoning_and_real_usage_are_recorded() {
         let reasoning = |status: &str| {
             activity_event(
@@ -591,18 +402,18 @@ mod tests {
             };
             record(
                 "tool.started",
-                "Ran ls",
-                json!({ "toolName": "Bash", "input": { "command": "ls" }, "toolUseId": "u1" }),
+                "Command run started",
+                json!({ "itemType": "command_execution", "data": { "toolCallId": "u1" } }),
+            );
+            record(
+                "tool.updated",
+                "Command run",
+                json!({ "itemType": "command_execution", "data": { "toolCallId": "u1" } }),
             );
             record(
                 "tool.completed",
-                "Tool completed",
-                json!({ "toolUseId": "u1", "isError": false }),
-            );
-            record(
-                "tool.completed",
-                "Tool completed",
-                json!({ "toolUseId": "lost", "isError": true }),
+                "Command run",
+                json!({ "itemType": "command_execution", "data": { "toolCallId": "u1" } }),
             );
             record(
                 "approval.requested",
@@ -618,29 +429,18 @@ mod tests {
             record(
                 "tool.started",
                 "Big",
-                json!({ "toolName": "Read", "input": huge, "toolUseId": "u2" }),
+                json!({ "itemType": "dynamic_tool_call", "data": { "input": huge } }),
             );
             let many = vec!["x".repeat(MAX_STRING_BYTES); 64];
             record(
                 "tool.started",
                 "Bigger",
-                json!({ "toolName": "Read", "input": many, "toolUseId": "u3" }),
+                json!({ "itemType": "dynamic_tool_call", "data": { "input": many } }),
             );
         }
         let journal = f.journal();
-        let types: Vec<&Value> = journal
-            .iter()
-            .map(|e| &e["payload"]["itemType"])
-            .take(3)
-            .collect();
-        assert_eq!(
-            types,
-            [
-                "command_execution",
-                "command_execution",
-                "dynamic_tool_call"
-            ]
-        );
+        let types: Vec<&Value> = journal.iter().map(|e| &e["type"]).take(3).collect();
+        assert_eq!(types, ["item.started", "item.updated", "item.completed"]);
         assert_eq!(journal[0]["itemId"], "u1");
         assert_eq!(journal[0]["provider"], "claudeAgent");
         assert_eq!(journal[3]["requestId"], "r");

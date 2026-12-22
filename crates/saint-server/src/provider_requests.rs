@@ -56,7 +56,7 @@ pub(crate) fn claude_request_type(tool: &str) -> &'static str {
     {
         return "file_read_approval";
     }
-    match crate::runtime_journal::claude_item_type(tool) {
+    match crate::tool_rows::claude_item_type(tool) {
         "command_execution" => "command_execution_approval",
         "file_change" => "file_change_approval",
         _ => "tool_approval",

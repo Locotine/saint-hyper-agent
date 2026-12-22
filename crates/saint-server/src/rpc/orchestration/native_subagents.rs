@@ -14,7 +14,7 @@ use uuid::Uuid;
 
 use super::{
     apply_thread_create, apply_thread_meta_update, emit_domain_event, emit_shell_thread_upserted,
-    record_command_receipt, summarize_tool_use,
+    record_command_receipt,
 };
 use crate::provider_runtime::{
     AssistantSegment, ReasoningActivity, ReasoningTracker, SealedSegment,
@@ -1169,6 +1169,7 @@ pub(crate) struct ChildConversationStream {
     current_reasoning: Option<(String, i64)>,
     streamed_text: bool,
     thinking_streamed: bool,
+    calls: crate::tool_rows::ClaudeCalls,
 }
 
 impl ChildConversationStream {
@@ -1182,6 +1183,7 @@ impl ChildConversationStream {
             current_reasoning: None,
             streamed_text: false,
             thinking_streamed: false,
+            calls: Default::default(),
         }
     }
 
@@ -1310,18 +1312,25 @@ impl ChildConversationStreams {
             .or_insert_with(|| ChildConversationStream::new(child_thread_id, &turn_id))
     }
 
-    /// Finalizes every child's open message and reasoning row at the end of the turn.
-    pub(crate) fn flush<FSeal, FReason>(
+    /// Finalizes every child's open message, reasoning row and tool calls at the end of the turn.
+    pub(crate) fn flush<FSeal, FReason, FAct>(
         &mut self,
         state: &AppState,
+        finished: bool,
         seal: &FSeal,
         emit_reasoning: &FReason,
+        emit_act: &FAct,
     ) where
         FSeal: Fn(&AppState, &str, &str, &SealedSegment),
         FReason: Fn(&AppState, &str, &str, &ReasoningActivity),
+        FAct: Fn(&AppState, &str, &str, &str, &str, &str, Value),
     {
-        for (_, mut stream) in self.streams.drain() {
+        for (child, mut stream) in self.streams.drain() {
             stream.settle_reasoning(state, &self.turn_id, emit_reasoning);
+            for row in stream.calls.close(finished) {
+                let turn_id = &self.turn_id;
+                emit_act(state, &child, turn_id, "tool", row.kind, &row.summary, row.payload);
+            }
             stream.seal_text(state, &self.turn_id, seal);
         }
     }
@@ -1663,22 +1672,16 @@ pub(crate) fn handle_codex_child_notification<FDelta, FAct, FReason, FSeal>(
                     if !completed {
                         stream.settle_reasoning(state, &turn_id, emit_reasoning);
                     }
-                    if let Some(summary) =
-                        crate::provider_runtime::codex_tool_activity_summary(item_type, item)
-                    {
+                    if let Some(row) = crate::tool_rows::codex_row(completed, params) {
                         stream.mark_break();
                         emit_act(
                             state,
                             child_thread_id,
                             &turn_id,
                             "tool",
-                            if completed {
-                                "tool.completed"
-                            } else {
-                                "tool.started"
-                            },
-                            &summary,
-                            item.clone(),
+                            row.kind,
+                            &row.summary,
+                            row.payload,
                         );
                     }
                 }
@@ -1896,21 +1899,17 @@ pub(crate) fn handle_claude_child_line<FDelta, FAct, FReason, FSeal>(
                     }
                     "tool_use" => {
                         stream.mark_break();
-                        let tool_name = block.get("name").and_then(Value::as_str).unwrap_or("tool");
-                        let input = block.get("input").cloned().unwrap_or_else(|| json!({}));
-                        emit_act(
-                            state,
-                            &child_thread_id,
-                            &turn_id,
-                            "tool",
-                            "tool.started",
-                            &summarize_tool_use(tool_name, &input),
-                            json!({
-                                "toolName": tool_name,
-                                "input": input,
-                                "toolUseId": block.get("id").and_then(Value::as_str),
-                            }),
-                        );
+                        if let Some(row) = stream.calls.started(block) {
+                            emit_act(
+                                state,
+                                &child_thread_id,
+                                &turn_id,
+                                "tool",
+                                row.kind,
+                                &row.summary,
+                                row.payload,
+                            );
+                        }
                         // A subagent launching its own subagent: the nested child hangs off
                         // the main thread with this child as its source.
                         handle_claude_tool_use(state, subagents, block, Some(tool_use_id));
@@ -1939,27 +1938,20 @@ pub(crate) fn handle_claude_child_line<FDelta, FAct, FReason, FSeal>(
                 if block.get("type").and_then(Value::as_str) != Some("tool_result") {
                     continue;
                 }
-                let is_error = block
-                    .get("is_error")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                streams.stream(&child_thread_id).mark_break();
-                emit_act(
+                let stream = streams.stream(&child_thread_id);
+                stream.mark_break();
+                let done = stream.calls.finished(block, &line["tool_use_result"]);
+                if let Some(row) = done.and_then(|done| done.row) {
+                    emit_act(
                     state,
                     &child_thread_id,
                     &turn_id,
-                    if is_error { "error" } else { "tool" },
-                    "tool.completed",
-                    if is_error {
-                        "Tool failed"
-                    } else {
-                        "Tool completed"
-                    },
-                    json!({
-                        "toolUseId": block.get("tool_use_id").and_then(Value::as_str),
-                        "isError": is_error,
-                    }),
+                    "tool",
+                    row.kind,
+                    &row.summary,
+                    row.payload,
                 );
+                }
             }
         }
         _ => {}
@@ -2455,7 +2447,7 @@ mod tests {
                 &seal,
             );
         }
-        streams.flush(&state, &seal, &emit_reason);
+        streams.flush(&state, true, &seal, &emit_reason, &emit_act);
         assert_eq!(
             claude_parent_tool_use_id(&json!({ "type": "assistant", "message": {} })),
             None
@@ -2475,10 +2467,9 @@ mod tests {
             .filter(|(t, _)| *t == child)
             .map(|(_, k)| k.clone())
             .collect();
-        assert_eq!(
-            kinds,
-            vec!["tool.started", "tool.started", "tool.completed"]
-        );
+        // The nested agent never answered, so the end of the turn closes it.
+        let expected = ["tool.started", "tool.started", "tool.completed", "tool.completed"];
+        assert_eq!(kinds, expected);
         let briefs = messages(&state, &child);
         assert_eq!(briefs.len(), 1);
         assert_eq!(briefs[0]["text"], "Map the crate");

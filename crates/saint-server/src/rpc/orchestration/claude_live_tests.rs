@@ -707,3 +707,18 @@ async fn tasks_and_the_conversation_survive_a_new_process() {
         .collect();
     assert_eq!(resumed, [true, true]);
 }
+
+#[tokio::test]
+async fn a_tool_row_keeps_what_the_tool_answered() {
+    let f = fixture();
+    let call = json!(["Bash", { "command": "ls" }, { "stdout": "a.rs" }]);
+    f.send(&format!("task {call}"), json!({})).await;
+    f.wait("tool", |f| f.turns_completed() == 1).await;
+    let started = &f.payloads("tool.started")[0];
+    let done = &f.payloads("tool.completed")[0];
+    assert_eq!(started["status"], "inProgress");
+    assert_eq!(done["status"], "completed");
+    assert_eq!(done["detail"], "Bash: ls");
+    assert_eq!(done["data"]["toolCallId"], started["data"]["toolCallId"]);
+    assert_eq!(done["data"]["result"]["type"], "tool_result");
+}

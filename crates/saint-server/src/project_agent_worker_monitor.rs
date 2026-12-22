@@ -950,15 +950,6 @@ pub(super) enum RuntimeSignal<'a> {
     SessionExited,
 }
 
-/// The provider's id for a tool call: Claude's `toolUseId`, an ACP `toolCallId`, or a Codex
-/// item `id`.
-fn tool_item_id(payload: &Value) -> Option<&str> {
-    ["toolUseId", "toolCallId", "id"]
-        .iter()
-        .find_map(|key| payload[*key].as_str())
-        .filter(|id| !id.is_empty())
-}
-
 /// Classifies a domain event the provider runtime emitted. Rust has no separate runtime event
 /// stream: runtime output reaches orchestration as `thread.message-sent` (assistant text),
 /// `thread.activity-appended` (tools, reasoning, turn lifecycle, requests) and
@@ -990,14 +981,14 @@ pub(super) fn runtime_signals(event: &Value) -> Vec<RuntimeSignal<'_>> {
             match activity["kind"].as_str() {
                 Some("tool.started") => {
                     let mut signals = vec![RuntimeSignal::Activity { progress: true }];
-                    if let Some(item_id) = item.and_then(tool_item_id) {
+                    if let Some(item_id) = item.and_then(crate::tool_rows::call_id) {
                         signals.push(RuntimeSignal::ToolStarted { item_id, turn_id });
                     }
                     signals
                 }
                 Some("tool.completed") => {
                     let mut signals = vec![RuntimeSignal::Activity { progress: true }];
-                    if let Some(item_id) = item.and_then(tool_item_id) {
+                    if let Some(item_id) = item.and_then(crate::tool_rows::call_id) {
                         signals.push(RuntimeSignal::ToolFinished { item_id });
                     }
                     signals
@@ -1013,7 +1004,10 @@ pub(super) fn runtime_signals(event: &Value) -> Vec<RuntimeSignal<'_>> {
                     RuntimeSignal::Activity { progress: true },
                     RuntimeSignal::TurnEnded,
                 ],
-                Some(kind) if kind == crate::provider_runtime::REASONING_ACTIVITY_KIND => {
+                Some(kind)
+                    if kind == "tool.updated"
+                        || kind == crate::provider_runtime::REASONING_ACTIVITY_KIND =>
+                {
                     vec![RuntimeSignal::Activity { progress: true }]
                 }
                 Some(_) => vec![RuntimeSignal::Activity { progress: false }],
