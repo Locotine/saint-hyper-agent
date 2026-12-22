@@ -1,0 +1,136 @@
+//! What a server process that ended left open.
+
+use rusqlite::params;
+use serde_json::Value;
+
+use crate::{SqliteStore, SqliteStoreError};
+
+/// A request the user never answered.
+pub struct OpenInteraction {
+    pub thread_id: String,
+    pub turn_id: Option<String>,
+    /// `approval` or `userInput`.
+    pub kind: String,
+    pub request_id: String,
+    /// What an approval was for, as its card says.
+    pub request_type: Option<String>,
+}
+
+/// A thread whose session or turn still counts as running.
+pub struct RunningThread {
+    pub thread_id: String,
+    pub status: Option<String>,
+    pub provider_name: Option<String>,
+    pub provider_instance_id: Option<String>,
+    pub runtime_mode: Option<String>,
+    pub last_error: Option<String>,
+    pub has_open_turn: bool,
+}
+
+/// A row that opens, moves or ends a provider task.
+pub struct TaskActivity {
+    pub thread_id: String,
+    pub turn_id: Option<String>,
+    pub kind: String,
+    pub payload: Value,
+}
+
+impl SqliteStore {
+    pub fn open_interactions(&self) -> Result<Vec<OpenInteraction>, SqliteStoreError> {
+        let mut rows = self.conn.prepare(
+            "SELECT i.thread_id, i.turn_id, i.interaction_kind, i.request_id,
+                    (SELECT json_extract(a.payload_json, '$.requestType')
+                     FROM projection_thread_activities a
+                     WHERE a.kind = 'approval.requested' AND a.thread_id = i.thread_id
+                       AND json_extract(a.payload_json, '$.requestId') = i.request_id
+                     LIMIT 1)
+             FROM projection_pending_interactions i
+             WHERE i.status IN ('pending', 'responding', 'retryable')
+             ORDER BY i.created_at",
+        )?;
+        let rows = rows.query_map([], |row| {
+            Ok(OpenInteraction {
+                thread_id: row.get(0)?,
+                turn_id: row.get(1)?,
+                kind: row.get(2)?,
+                request_id: row.get(3)?,
+                request_type: row.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn threads_left_running(&self) -> Result<Vec<RunningThread>, SqliteStoreError> {
+        let mut rows = self.conn.prepare(
+            "SELECT * FROM (
+                SELECT t.thread_id, s.status, s.provider_name, s.provider_instance_id,
+                       COALESCE(s.runtime_mode, t.runtime_mode), s.last_error, s.active_turn_id,
+                       EXISTS(SELECT 1 FROM projection_turns r
+                              WHERE r.thread_id = t.thread_id AND r.state = 'running') AS open_turn
+                FROM projection_threads t
+                LEFT JOIN projection_thread_sessions s ON s.thread_id = t.thread_id
+                WHERE t.deleted_at IS NULL)
+             WHERE open_turn OR active_turn_id IS NOT NULL
+                OR status IN ('running', 'starting', 'connecting')",
+        )?;
+        let rows = rows.query_map([], |row| {
+            Ok(RunningThread {
+                thread_id: row.get(0)?,
+                status: row.get(1)?,
+                provider_name: row.get(2)?,
+                provider_instance_id: row.get(3)?,
+                runtime_mode: row.get(4)?,
+                last_error: row.get(5)?,
+                has_open_turn: row.get(7)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn interrupt_open_turns(&self, thread_id: &str) -> Result<usize, SqliteStoreError> {
+        Ok(self.conn.execute(
+            "UPDATE projection_turns SET state = 'interrupted', completed_at = COALESCE(completed_at, ?2)
+             WHERE thread_id = ?1 AND state = 'running'",
+            params![thread_id, crate::repo::now_iso()],
+        )?)
+    }
+
+    /// What file changes and Hub listings of a thread reported, newest first.
+    pub fn list_file_change_payloads(
+        &self,
+        thread_id: &str,
+    ) -> Result<Vec<Value>, SqliteStoreError> {
+        let mut rows = self.conn.prepare(
+            "SELECT payload_json FROM projection_thread_activities
+             WHERE thread_id = ?1 AND (kind = 'studio.outputs.captured'
+                OR (kind = 'tool.completed' AND json_extract(payload_json, '$.itemType') = 'file_change'))
+             ORDER BY created_at DESC, rowid DESC LIMIT 2000",
+        )?;
+        let rows = rows.query_map([thread_id], |row| row.get::<_, String>(0))?;
+        rows.map(|row| Ok(serde_json::from_str(&row?).unwrap_or_default()))
+            .collect()
+    }
+
+    /// Oldest first within each thread.
+    pub fn task_activities(&self) -> Result<Vec<TaskActivity>, SqliteStoreError> {
+        let mut rows = self.conn.prepare(
+            "SELECT a.thread_id, a.turn_id, a.kind, a.payload_json
+             FROM projection_thread_activities a
+             JOIN projection_threads t ON t.thread_id = a.thread_id AND t.deleted_at IS NULL
+             WHERE a.kind IN ('task.started', 'task.updated', 'task.completed')
+                OR (a.kind = 'runtime.warning'
+                    AND json_extract(a.payload_json, '$.nativeEventType') = 'background_tasks_changed')
+             ORDER BY a.thread_id, a.sequence IS NOT NULL, a.sequence, a.created_at, a.rowid",
+        )?;
+        let rows = rows.query_map([], |row| {
+            let payload: String = row.get(3)?;
+            Ok(TaskActivity {
+                thread_id: row.get(0)?,
+                turn_id: row.get(1)?,
+                kind: row.get(2)?,
+                payload: serde_json::from_str(&payload).unwrap_or_default(),
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+}

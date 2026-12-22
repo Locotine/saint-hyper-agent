@@ -1,0 +1,290 @@
+//! Settles what the previous server process left open (TypeScript
+//! `startupTurnReconciliation.ts`). Provider processes end with the server, so nothing else would
+//! ever finish a turn, answer a request or end a task that was open when it was killed, and the
+//! thread would look busy for good.
+
+use std::collections::BTreeMap;
+
+use serde_json::{json, Value};
+
+use super::{emit_activity, seal_assistant_message, settle_thread_session};
+use crate::AppState;
+
+fn text<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
+    let text = value[key].as_str().map(str::trim)?;
+    (!text.is_empty()).then_some(text)
+}
+
+/// Runs before the server accepts requests, while no turn of its own exists.
+pub fn settle_previous_process(state: &AppState) -> Result<(), saint_sqlite::SqliteStoreError> {
+    let Some(db) = &state.db else {
+        return Ok(());
+    };
+    let (requests, threads, activities) = {
+        let db = db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let requests = db.open_interactions()?;
+        db.close_interactions(None)?;
+        (requests, db.threads_left_running()?, db.task_activities()?)
+    };
+    for request in &requests {
+        let approval = request.kind == "approval";
+        let request_type = request.request_type.as_deref().unwrap_or("tool_approval");
+        crate::provider_runtime::emit_withdrawn(
+            state,
+            &request.thread_id,
+            request.turn_id.as_deref().unwrap_or_default(),
+            &request.request_id,
+            approval.then_some(request_type),
+        );
+    }
+    let tasks = open_tasks(&activities);
+    for ((thread_id, task_id), task) in &tasks {
+        let mut payload = json!({ "taskId": task_id, "status": "stopped" });
+        for key in ["toolUseId", "workflowTaskId"] {
+            if let Some(id) = text(&task.payload, key) {
+                payload[key] = json!(id);
+            }
+        }
+        let turn_id = task.turn_id.unwrap_or_default();
+        let (kind, summary) = ("task.completed", "Task stopped");
+        emit_activity(state, thread_id, turn_id, "info", kind, summary, payload);
+    }
+    for thread in &threads {
+        let messages = db
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .list_thread_messages_json(&thread.thread_id)?;
+        let unfinished = messages
+            .iter()
+            .filter(|message| message["role"] == "assistant" && message["streaming"] == true);
+        for message in unfinished {
+            let field = |key| message[key].as_str().unwrap_or_default();
+            seal_assistant_message(
+                state,
+                &thread.thread_id,
+                field("turnId"),
+                field("id"),
+                field("createdAt"),
+                field("text"),
+            );
+        }
+        // A session that ended keeps how it did; only its turn is still named.
+        let (status, error) = match thread.status.as_deref() {
+            Some(status) if !thread.has_open_turn && !is_working(status) => {
+                (status, thread.last_error.as_deref())
+            }
+            _ => ("interrupted", None),
+        };
+        settle_thread_session(
+            state,
+            &thread.thread_id,
+            status,
+            thread.provider_name.as_deref(),
+            thread.provider_instance_id.as_deref(),
+            thread.runtime_mode.as_deref(),
+            error,
+        );
+        let db = db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        db.interrupt_open_turns(&thread.thread_id)?;
+    }
+    if !(requests.is_empty() && threads.is_empty() && tasks.is_empty()) {
+        tracing::info!(
+            requests = requests.len(),
+            threads = threads.len(),
+            tasks = tasks.len(),
+            "Settled what the previous server process left open"
+        );
+    }
+    Ok(())
+}
+
+fn is_working(status: &str) -> bool {
+    matches!(status, "running" | "starting" | "connecting")
+}
+
+struct Task<'a> {
+    turn_id: Option<&'a str>,
+    payload: Value,
+}
+
+/// The tasks without an end, by thread and task id. Follows what the web counts as open work: a
+/// start or a move to the background opens a task, an end or a pause closes it.
+fn open_tasks(
+    activities: &[saint_sqlite::repo_startup::TaskActivity],
+) -> BTreeMap<(&str, String), Task<'_>> {
+    let mut open: BTreeMap<(&str, String), Task<'_>> = BTreeMap::new();
+    for activity in activities {
+        let payload = &activity.payload;
+        let turn_id = activity.turn_id.as_deref();
+        let key = |id: &str| (activity.thread_id.as_str(), id.to_string());
+        let unnamed = || Task {
+            turn_id,
+            payload: Value::Null,
+        };
+        if activity.kind == "runtime.warning" {
+            let listed = payload.pointer("/data/tasks").and_then(Value::as_array);
+            for task in listed.into_iter().flatten() {
+                if let Some(id) = text(task, "task_id") {
+                    open.entry(key(id)).or_insert_with(unnamed);
+                }
+            }
+            continue;
+        }
+        let Some(id) = text(payload, "taskId") else {
+            continue;
+        };
+        let ended = matches!(
+            payload["status"].as_str(),
+            Some("completed" | "failed" | "killed" | "paused")
+        );
+        match activity.kind.as_str() {
+            "task.started" => {
+                let payload = payload.clone();
+                open.insert(key(id), Task { turn_id, payload });
+            }
+            "task.completed" => {
+                open.remove(&key(id));
+            }
+            "task.updated" if ended => {
+                open.remove(&key(id));
+            }
+            "task.updated" if payload["isBackgrounded"] == true => {
+                open.entry(key(id)).or_insert_with(unnamed);
+            }
+            _ => {}
+        }
+    }
+    open
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::super::claude_live::tests::{provider_fixture, Fixture, THREAD};
+    use super::*;
+
+    fn seeded(status: &str, turn: &str) -> Fixture {
+        let f = provider_fixture("codex", "gpt", "#!/bin/sh\n", "approval-required");
+        let at = "2026-01-01T00:00:00.000Z";
+        {
+            let db = f.state.db.as_ref().unwrap().lock().unwrap();
+            db.upsert_thread_session(
+                THREAD,
+                status,
+                Some("codex"),
+                Some("codex"),
+                "approval-required",
+                Some("turn-2"),
+                Some("quota"),
+                at,
+            )
+            .unwrap();
+            for (id, state) in [("turn-1", turn), ("turn-2", turn)] {
+                db.upsert_projection_turn(
+                    THREAD,
+                    id,
+                    None,
+                    None,
+                    state,
+                    at,
+                    Some(at),
+                    None,
+                    None,
+                    None,
+                    None,
+                    "[]",
+                )
+                .unwrap();
+            }
+            db.upsert_thread_message_full(
+                THREAD,
+                "m-1",
+                Some("turn-2"),
+                "assistant",
+                "half an ans",
+                turn == "running",
+                None,
+                None,
+                None,
+                "native",
+                None,
+                None,
+                at,
+                at,
+            )
+            .unwrap();
+        }
+        f
+    }
+
+    fn row(f: &Fixture, kind: &str, payload: Value) {
+        emit_activity(&f.state, THREAD, "turn-2", "info", kind, kind, payload);
+    }
+
+    #[tokio::test]
+    async fn a_killed_server_leaves_nothing_running() {
+        let f = seeded("running", "running");
+        let runtime = &f.state.turn_runtime;
+        let (cancel, _stop) = tokio::sync::oneshot::channel();
+        runtime
+            .register_active_turn(&f.state, THREAD, "turn-2", cancel, None)
+            .await;
+        let kind = "file_change_approval";
+        let _answer = runtime
+            .register_pending_approval(&f.state, THREAD, "turn-2", "apr-1", kind)
+            .await;
+        let asked = crate::provider_requests::approval_requested("apr-1", kind, None, &json!({}));
+        row(&f, "approval.requested", asked);
+        row(
+            &f,
+            "task.started",
+            json!({ "taskId": "a", "toolUseId": "tool-a" }),
+        );
+        row(&f, "task.started", json!({ "taskId": "b" }));
+        row(&f, "task.completed", json!({ "taskId": "b" }));
+        row(
+            &f,
+            "task.updated",
+            json!({ "taskId": "c", "isBackgrounded": true }),
+        );
+
+        settle_previous_process(&f.state).unwrap();
+        {
+            let db = f.state.db.as_ref().unwrap().lock().unwrap();
+            let shell = db.get_thread_shell_json(THREAD).unwrap().unwrap();
+            assert_eq!(shell["session"]["status"], "interrupted");
+            assert!(shell["session"]["activeTurnId"].is_null());
+            assert_eq!(shell["latestTurn"]["state"], "interrupted");
+            assert!(shell["latestTurn"]["completedAt"].is_string());
+            let messages = db.list_thread_messages_json(THREAD).unwrap();
+            assert_eq!(messages[0]["text"], "half an ans");
+            assert_eq!(messages[0]["streaming"], false);
+            assert!(db.threads_left_running().unwrap().is_empty());
+        }
+        let resolved = f.payloads("approval.resolved");
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0]["requestType"], kind);
+        let ended = f.payloads("task.completed");
+        assert_eq!(ended.len(), 3);
+        assert_eq!(
+            ended[1],
+            json!({ "taskId": "a", "status": "stopped", "toolUseId": "tool-a" })
+        );
+        assert_eq!(ended[2]["taskId"], "c");
+
+        // The next start finds nothing more to do.
+        let rows = f.events().len();
+        settle_previous_process(&f.state).unwrap();
+        assert_eq!(f.events().len(), rows);
+    }
+
+    #[tokio::test]
+    async fn a_session_that_failed_keeps_its_error() {
+        let f = seeded("error", "error");
+        settle_previous_process(&f.state).unwrap();
+        let db = f.state.db.as_ref().unwrap().lock().unwrap();
+        let shell = db.get_thread_shell_json(THREAD).unwrap().unwrap();
+        assert_eq!(shell["session"]["status"], "error");
+        assert_eq!(shell["session"]["lastError"], "quota");
+        assert!(shell["session"]["activeTurnId"].is_null());
+    }
+}

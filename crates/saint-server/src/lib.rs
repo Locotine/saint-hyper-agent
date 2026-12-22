@@ -20,6 +20,7 @@ pub mod gitlab_auth;
 pub mod harness_policy;
 mod tool_rows;
 pub(crate) mod token_usage;
+mod hub_outputs;
 pub mod http_native;
 pub mod keybindings;
 mod keep_awake;

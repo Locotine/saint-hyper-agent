@@ -701,7 +701,7 @@ fn codex_generated_image_roots(home_dir: &Path) -> Vec<PathBuf> {
     vec![home.join("generated_images")]
 }
 
-fn is_supported_local_image_path(path: &Path) -> bool {
+pub(crate) fn is_supported_local_image_path(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
         .map(str::to_ascii_lowercase)

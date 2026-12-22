@@ -1495,44 +1495,11 @@ pub async fn handle(
             RpcOutcome::Unary(build_recap(&state, &from, &to, &boundaries))
         }
         "studio.listThreadOutputs" => {
-            let thread_id = payload
-                .get("threadId")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let mut entries = Vec::new();
-            let root = &state.config.studio_workspace_root;
-            let dir = if thread_id.is_empty() {
-                root.clone()
-            } else {
-                root.join(thread_id)
-            };
-            if let Ok(rd) = std::fs::read_dir(&dir) {
-                for entry in rd.flatten().take(200) {
-                    if let Ok(meta) = entry.metadata() {
-                        if meta.is_file() {
-                            let full_path = entry.path();
-                            let rel = full_path
-                                .strip_prefix(root)
-                                .unwrap_or(&full_path)
-                                .to_string_lossy()
-                                .replace('\\', "/");
-                            let modified_at = meta
-                                .modified()
-                                .ok()
-                                .map(chrono::DateTime::<Utc>::from)
-                                .unwrap_or_else(Utc::now)
-                                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-                            entries.push(json!({
-                                "name": entry.file_name().to_string_lossy(),
-                                "relativePath": rel,
-                                "fullPath": full_path.to_string_lossy(),
-                                "modifiedAt": modified_at,
-                            }));
-                        }
-                    }
-                }
-            }
-            RpcOutcome::Unary(Ok(json!({ "entries": entries })))
+            let thread_id = payload["threadId"].as_str().unwrap_or_default();
+            RpcOutcome::Unary(
+                crate::hub_outputs::list(&state, thread_id)
+                    .map_err(|e| RpcError::new(format!("Failed to list studio thread outputs: {e}"))),
+            )
         }
         "economy.status" => RpcOutcome::Unary(build_economy_status(&state).await),
         "economy.update" => {

@@ -114,7 +114,7 @@ pub(crate) fn settle_response(
 
 /// Publishes that a request closed without an answer: an approval when it has a request type,
 /// else a question.
-fn emit_withdrawn(
+pub(crate) fn emit_withdrawn(
     state: &AppState,
     thread_id: &str,
     turn_id: &str,
@@ -1274,6 +1274,11 @@ where
     // Each Codex `agentMessage` item is its own message.
     let mut current_text_item: Option<String> = None;
     let mut cmd = build_spawn_command(params.bin_path);
+    let codex_home = params
+        .codex_home
+        .clone()
+        .or_else(|| std::env::var_os("CODEX_HOME").map(PathBuf::from))
+        .unwrap_or_else(|| params.state.config.home_dir.join(".codex"));
     if let Some(ref home) = params.codex_home {
         cmd.env("CODEX_HOME", home);
     }
@@ -1289,11 +1294,6 @@ where
         ]);
         cmd.env(crate::rpc::server_and_provider::mcp::CODEX_GATEWAY_TOKEN_ENV, token);
         crate::rpc::server_and_provider::mcp::configure_codex(&mut cmd, params.connectors);
-        let codex_home = params
-            .codex_home
-            .clone()
-            .or_else(|| std::env::var_os("CODEX_HOME").map(PathBuf::from))
-            .unwrap_or_else(|| params.state.config.home_dir.join(".codex"));
         crate::rpc::server_and_provider::mcp::exclude_gateway_token_from_codex_shells(
             &mut cmd,
             &codex_home,
@@ -1749,9 +1749,17 @@ where
                                             );
                                         }
                                         if completed {
-                                            generated_images.extend(
-                                                crate::tool_rows::codex_generated_image(item).map(str::to_string),
-                                            );
+                                            if let Some(image) = crate::tool_rows::codex_generated_image(item) {
+                                                let kept = crate::hub_outputs::keep_generated_image(
+                                                    params.state,
+                                                    params.thread_id,
+                                                    params.turn_id,
+                                                    image,
+                                                    &codex_home,
+                                                )
+                                                .await;
+                                                generated_images.push(kept.unwrap_or_else(|| image.to_string()));
+                                            }
                                         }
                                     }
                                 }

@@ -64,6 +64,8 @@ for line in sys.stdin:
         continue
     if "background" in text:
         out({"type": "system", "subtype": "background_tasks_changed", "tasks": [{"task_id": "b1"}]})
+    if "save-file" in text:
+        open("made.md", "w").write(text)
     if "login" in text:
         out({"type": "assistant", "error": "authentication_failed", "message": {"content": [{"type": "text", "text": "Not logged in"}]}})
         result(is_error=True, result="Not logged in")
@@ -151,6 +153,17 @@ pub(crate) fn provider_fixture(
 }
 
 impl Fixture {
+    /// Turns the thread into a chat of a Hub that lives in `folder`.
+    pub fn use_hub(&self, folder: &Path) {
+        let now = now_iso();
+        let folder = folder.to_str().unwrap();
+        let db = self.state.db.as_ref().unwrap().lock().unwrap();
+        db.upsert_project(
+            "p-1", "group", "Hub", folder, None, "[]", false, None, &now, &now,
+        )
+        .unwrap();
+    }
+
     /// Sends a prompt; `extra` overrides fields of the command.
     pub async fn send(&self, text: &str, extra: Value) {
         let id = Uuid::new_v4().to_string();
@@ -197,7 +210,7 @@ impl Fixture {
         .unwrap();
     }
 
-    fn events(&self) -> Vec<Value> {
+    pub fn events(&self) -> Vec<Value> {
         replay_events(&self.state, 0, Some(THREAD))
             .unwrap()
             .as_array()

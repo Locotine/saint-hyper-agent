@@ -38,6 +38,7 @@ mod codex_requests_tests;
 mod opencode_tests;
 pub(crate) mod client_thread_commands;
 pub(crate) mod native_subagents;
+pub mod startup_recovery;
 mod user_requests;
 pub mod sidechat;
 mod thread_archive;
@@ -793,6 +794,12 @@ pub(crate) async fn dispatch_command_scoped(
                 let p = Path::new(raw_root);
                 if !p.exists() && create_if_missing {
                     let _ = std::fs::create_dir_all(p);
+                }
+                let chats = &state.config.chat_workspace_root;
+                if kind == "chat" && create_if_missing && p != chats && p.starts_with(chats) {
+                    for folder in ["work", "outputs"] {
+                        let _ = std::fs::create_dir_all(p.join(folder));
+                    }
                 }
                 if !p.exists() {
                     return Err(RpcError::with_code(
@@ -4699,7 +4706,7 @@ pub(crate) fn emit_activity(
     emit_activity_record(
         state,
         thread_id,
-        Some(turn_id),
+        Some(turn_id).filter(|id| !id.is_empty()),
         &act_id,
         &created_at,
         tone,
@@ -5708,9 +5715,21 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
             Some(&req.runtime_mode),
             Some(&err_msg),
         );
+        emit_turn_completed_activity(
+            &req.state,
+            &req.thread_id,
+            &req.turn_id,
+            &provider,
+            "error",
+            None,
+            Some(&err_msg),
+        );
+        start_next_queued_turn(&req).await;
         return;
     };
 
+    let hub_baseline =
+        crate::hub_outputs::Baseline::take(&req.state, &req.thread_id, &req.turn_id).await;
     let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
     let (steer_tx, mut steer_rx) = mpsc::unbounded_channel::<String>();
     req.state
@@ -7391,6 +7410,11 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
     if let Some(checkout) = checkout {
         checkout.refresh(None).await;
     }
+    if let Some(baseline) = hub_baseline {
+        baseline
+            .record(&req.state, &req.thread_id, &req.turn_id)
+            .await;
+    }
 
     emit_domain_event(
         &req.state,
@@ -7422,6 +7446,10 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
     // Drain the next queued turn sequentially — including steer-queued turns that requested
     // interruption of a non-native-steering provider (`antigravity`, ACP, etc.).
     // (`thread.session.stop` and `thread.delete` clear the queue before cancelling.)
+    start_next_queued_turn(&req).await;
+}
+
+async fn start_next_queued_turn(req: &LiveTurnRequest) {
     if let Some(next_queued) = req
         .state
         .turn_runtime
