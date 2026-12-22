@@ -79,9 +79,15 @@ fn record_interaction(
         tracing::error!("Pending request database unavailable");
         return false;
     };
-    db.record_interaction(thread, turn, kind, request, status, decision, command)
+    let saved = db
+        .record_interaction(thread, turn, kind, request, status, decision, command)
         .inspect_err(|error| tracing::error!(%error, "Failed to persist pending request"))
-        .unwrap_or(false)
+        .unwrap_or(false);
+    drop(db);
+    if saved && matches!(status, "pending" | "responding") {
+        crate::rpc::features::track_waiting_run(state, thread, turn);
+    }
+    saved
 }
 
 pub(crate) fn settle_response(
@@ -1214,7 +1220,7 @@ where
     }
 
     // Stop the whole tree (npm shim -> node) with the child, not just the shim.
-    let (mut child, _tree) = match spawn_agent(params.state, &mut cmd) {
+    let (mut child, tree) = match spawn_agent(params.state, &mut cmd) {
         Ok(spawned) => spawned,
         Err(e) => {
             return CodexTurnOutcome::FallbackToExec(format!(
@@ -1285,15 +1291,17 @@ where
     let mut steer_req_ids: HashSet<u64> = HashSet::new();
     let mut tasks = CodexTasks::default();
     // The gateway authorizes the calls of an active group's coordinator itself.
-    let saint_tools_allowed = !params.plan_mode
-        && params.state.db.as_ref().and_then(|db| db.lock().ok()).is_some_and(|db| {
-            db.is_active_project_agent_coordinator(params.thread_id)
-                .unwrap_or(false)
-        });
+    let saint_tools = if params.plan_mode {
+        requests::SaintTools::Ask
+    } else {
+        requests::SaintTools::of(params.state, params.thread_id, params.turn_id)
+    };
 
     loop {
         tokio::select! {
             _ = &mut *cancel_rx => {
+                // Codex runs each command in a session of its own and may leave it running.
+                let members = tree.members();
                 if let (Some(ref ptid), Some(ref pturn)) = (&provider_thread_id, &provider_turn_id) {
                     let int_id = next_id;
                     let _ = send_rpc(&mut stdin, json!({
@@ -1305,6 +1313,7 @@ where
                     tokio::time::sleep(Duration::from_millis(120)).await;
                 }
                 let _ = child.kill().await;
+                members.kill();
                 return CodexTurnOutcome::Interrupted;
             }
             Some(request) = tasks_rx.recv() => {
@@ -1416,7 +1425,7 @@ where
                                         let request_type = requests::codex_request_type(method);
                                         let req_id = format!("apr-{}", Uuid::new_v4());
                                         let unasked = params.runtime_mode == "full-access"
-                                            || (saint_tools_allowed && requests::is_saint_tool_approval(method, &request))
+                                            || requests::saint_tool_of_approval(method, &request).is_some_and(|tool| saint_tools.allow(tool))
                                             || (requests::widens_session(request_type)
                                                 && params.state.turn_runtime.use_session_grant(params.thread_id, params.runtime_mode));
                                         let decision = if unasked {
@@ -1427,6 +1436,7 @@ where
                                                 .turn_runtime
                                                 .register_pending_approval(params.state, params.thread_id, params.turn_id, &req_id, request_type)
                                                 .await else {
+                                                    tree.kill();
                                                     let _ = child.kill().await;
                                                     return CodexTurnOutcome::Interrupted;
                                                 };
@@ -1453,6 +1463,7 @@ where
                                                 // Cancelling also answers the request with "cancel".
                                                 biased;
                                                 _ = &mut *cancel_rx => {
+                                                    tree.kill();
                                                     let _ = child.kill().await;
                                                     return CodexTurnOutcome::Interrupted;
                                                 }
@@ -1517,6 +1528,7 @@ where
                                             .turn_runtime
                                             .register_pending_user_input(params.state, params.thread_id, params.turn_id, &req_id)
                                             .await else {
+                                                tree.kill();
                                                 let _ = child.kill().await;
                                                 return CodexTurnOutcome::Interrupted;
                                             };
@@ -1534,12 +1546,14 @@ where
                                         );
                                         let answers = tokio::select! {
                                             _ = &mut *cancel_rx => {
+                                                tree.kill();
                                                 let _ = child.kill().await;
                                                 return CodexTurnOutcome::Interrupted;
                                             }
                                             res = rx => match res {
                                                 Ok(value) => value,
                                                 Err(_) => {
+                                                    tree.kill();
                                                     let _ = child.kill().await;
                                                     return CodexTurnOutcome::Interrupted;
                                                 }

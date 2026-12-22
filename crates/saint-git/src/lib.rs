@@ -7,6 +7,9 @@ use std::process::Command;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+mod diff;
+pub use diff::*;
+
 #[derive(Debug, Error)]
 pub enum GitError {
     #[error("git command failed to spawn: {0}")]
@@ -357,6 +360,45 @@ pub fn git_publish_branch(
     run_git_with_env(cwd, &["push", "-u", "origin", branch], extra_env)
 }
 
+/// Renames the branch checked out in a worktree, to `wanted` or the first `wanted-N` that is
+/// free, and returns the name. `None` when another branch is checked out by now. The new name
+/// is published only when the old one was.
+pub fn git_rename_worktree_branch(
+    cwd: &Path,
+    old: &str,
+    wanted: &str,
+    env: &HashMap<String, String>,
+) -> Result<Option<String>, GitError> {
+    if run_git(cwd, &["symbolic-ref", "--quiet", "--short", "HEAD"])?.trim() != old {
+        return Ok(None);
+    }
+    let exists = |name: &str| {
+        let name = format!("refs/heads/{name}");
+        run_git(cwd, &["show-ref", "--verify", "--quiet", &name]).is_ok()
+    };
+    let names = (0..=100).map(|n| match n {
+        0 => wanted.to_string(),
+        n => format!("{wanted}-{n}"),
+    });
+    let name = names.into_iter().find(|name| !exists(name));
+    let name = name.ok_or_else(|| GitError::CommandFailed {
+        code: None,
+        stderr: format!("No free name like '{wanted}'."),
+    })?;
+    let remote = run_git(cwd, &["config", "--get", &format!("branch.{old}.remote")])
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let copy = format!("refs/remotes/{remote}/{old}");
+    let published = run_git(cwd, &["show-ref", "--verify", "--quiet", &copy]).is_ok();
+    run_git(cwd, &["branch", "-m", "--", old, &name])?;
+    if published {
+        // The rename stands even when the remote cannot be reached now.
+        let _ = git_push_with_env(cwd, Some(&remote), Some(&name), true, Some(env));
+    }
+    Ok(Some(name))
+}
+
 pub fn git_pull_with_env(
     cwd: &Path,
     extra_env: Option<&HashMap<String, String>>,
@@ -629,149 +671,6 @@ pub fn git_unstage_files(cwd: &Path, paths: &[String]) -> Result<(), GitError> {
     Ok(())
 }
 
-pub fn git_read_working_tree_diff(cwd: &Path) -> Result<String, GitError> {
-    git_read_working_tree_diff_scoped(cwd, "workingTree", None, None)
-}
-
-pub fn git_read_working_tree_diff_scoped(
-    cwd: &Path,
-    scope: &str,
-    compare_ref: Option<&str>,
-    file_path: Option<&str>,
-) -> Result<String, GitError> {
-    let mut args: Vec<&str> = vec!["diff", "--no-ext-diff", "-M"];
-    match scope {
-        "staged" => args.push("--cached"),
-        "unstaged" => {}
-        "ref" => {
-            if let Some(r) = compare_ref.filter(|s| !s.is_empty() && !s.starts_with('-')) {
-                args.push(r);
-            } else {
-                args.push("HEAD");
-            }
-        }
-        "branch" => {
-            let base_opt = run_git(cwd, &["merge-base", "HEAD", "@{upstream}"])
-                .ok()
-                .or_else(|| {
-                    let def = git_default_branch_name(cwd)?;
-                    run_git(cwd, &["merge-base", "HEAD", &format!("origin/{def}")])
-                        .ok()
-                        .or_else(|| run_git(cwd, &["merge-base", "HEAD", &def]).ok())
-                });
-            if let Some(base) = base_opt {
-                let base_trimmed = base.trim().to_string();
-                let mut owned_args: Vec<String> = vec![
-                    "diff".into(),
-                    "--no-ext-diff".into(),
-                    "-M".into(),
-                    base_trimmed,
-                ];
-                if let Some(fp) = file_path.filter(|s| !s.is_empty()) {
-                    owned_args.push("--".into());
-                    owned_args.push(fp.into());
-                }
-                let refs: Vec<&str> = owned_args.iter().map(String::as_str).collect();
-                return Ok(run_git(cwd, &refs).unwrap_or_default());
-            }
-            args.push("HEAD");
-        }
-        _ => {
-            // Default `workingTree`: diff HEAD against working tree when HEAD exists;
-            // fall back to staged + unstaged on unborn branches.
-            if run_git(cwd, &["rev-parse", "--verify", "HEAD"]).is_ok() {
-                args.push("HEAD");
-            } else {
-                let mut staged_args = vec!["diff", "--no-ext-diff", "-M", "--cached"];
-                let mut unstaged_args = vec!["diff", "--no-ext-diff", "-M"];
-                if let Some(fp) = file_path.filter(|s| !s.is_empty()) {
-                    staged_args.push("--");
-                    staged_args.push(fp);
-                    unstaged_args.push("--");
-                    unstaged_args.push(fp);
-                }
-                let staged = run_git(cwd, &staged_args).unwrap_or_default();
-                let unstaged = run_git(cwd, &unstaged_args).unwrap_or_default();
-                let mut combined = String::new();
-                if !staged.is_empty() {
-                    combined.push_str(&staged);
-                }
-                if !unstaged.is_empty() {
-                    if !combined.is_empty() && !combined.ends_with('\n') {
-                        combined.push('\n');
-                    }
-                    combined.push_str(&unstaged);
-                }
-                return Ok(combined);
-            }
-        }
-    }
-    if let Some(fp) = file_path.filter(|s| !s.is_empty()) {
-        args.push("--");
-        args.push(fp);
-    }
-    Ok(run_git(cwd, &args).unwrap_or_default())
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct GitDiffStats {
-    pub files_changed: u32,
-    pub insertions: u32,
-    pub deletions: u32,
-}
-
-fn parse_numstat(out: &str) -> GitDiffStats {
-    let mut files_changed = 0u32;
-    let mut insertions = 0u32;
-    let mut deletions = 0u32;
-    for line in out.lines() {
-        let mut parts = line.split('\t');
-        let ins = parts.next().unwrap_or("0").parse::<u32>().unwrap_or(0);
-        let del = parts.next().unwrap_or("0").parse::<u32>().unwrap_or(0);
-        if parts.next().is_some() {
-            files_changed += 1;
-            insertions += ins;
-            deletions += del;
-        }
-    }
-    GitDiffStats {
-        files_changed,
-        insertions,
-        deletions,
-    }
-}
-
-pub fn git_working_tree_diff_stats(cwd: &Path) -> Result<GitDiffStats, GitError> {
-    git_working_tree_diff_stats_scoped(cwd, "workingTree", None)
-}
-
-pub fn git_working_tree_diff_stats_scoped(
-    cwd: &Path,
-    scope: &str,
-    compare_ref: Option<&str>,
-) -> Result<GitDiffStats, GitError> {
-    let out = match scope {
-        "staged" => run_git(cwd, &["diff", "--cached", "--numstat"]).unwrap_or_default(),
-        "unstaged" => run_git(cwd, &["diff", "--numstat"]).unwrap_or_default(),
-        "ref" => {
-            let r = compare_ref.filter(|s| !s.is_empty() && !s.starts_with('-')).unwrap_or("HEAD");
-            run_git(cwd, &["diff", r, "--numstat"]).unwrap_or_default()
-        }
-        "branch" => {
-            if let Ok(base) = run_git(cwd, &["merge-base", "HEAD", "@{upstream}"]) {
-                run_git(cwd, &["diff", base.trim(), "--numstat"]).unwrap_or_default()
-            } else {
-                run_git(cwd, &["diff", "HEAD", "--numstat"]).unwrap_or_default()
-            }
-        }
-        _ => run_git(cwd, &["diff", "HEAD", "--numstat"])
-            .or_else(|_| run_git(cwd, &["diff", "--numstat"]))
-            .unwrap_or_default(),
-    };
-    Ok(parse_numstat(&out))
-}
-
 pub fn git_read_file_at_rev(cwd: &Path, rev: &str, relative_path: &str) -> Result<String, GitError> {
     let spec = format!("{rev}:{relative_path}");
     run_git(cwd, &["show", &spec])
@@ -820,6 +719,14 @@ pub fn git_resolve_commit(cwd: &Path, rev: &str) -> Result<String, GitError> {
     })
 }
 
+/// Whether a path is not one inside the workspace, relative to it.
+fn escapes_workspace(path: &str) -> bool {
+    path.is_empty()
+        || path.starts_with(['/', '\\'])
+        || Path::new(path).is_absolute()
+        || path.split(['/', '\\']).any(|seg| seg == "..")
+}
+
 /// Merge base of `HEAD` with its upstream, or with the default branch when there is no
 /// upstream. Same base as the `branch` scope of the working-tree diff.
 fn git_branch_merge_base(cwd: &Path) -> Option<String> {
@@ -847,11 +754,7 @@ pub fn git_read_file_at_rev_detailed(
     file_path: &str,
 ) -> Result<GitFileAtRev, GitError> {
     let normalized = file_path.trim().replace('\\', "/");
-    let escapes_workspace = normalized.is_empty()
-        || normalized.starts_with('/')
-        || Path::new(&normalized).is_absolute()
-        || normalized.split('/').any(|seg| seg == "..");
-    if escapes_workspace {
+    if escapes_workspace(&normalized) {
         return Err(file_at_rev_error(
             "File path must be a workspace-relative path.",
         ));

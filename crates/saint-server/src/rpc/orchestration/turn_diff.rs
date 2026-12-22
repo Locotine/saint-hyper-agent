@@ -77,7 +77,7 @@ async fn between(
             format!("Checkpoint diff is not available yet for turn {from}."),
         ));
     }
-    let (_, _, _, cwd, _) = resolve_thread_execution_context(state, thread_id, payload);
+    let (_, _, _, cwd) = resolve_thread_execution_context(state, thread_id, payload);
     let cwd = cwd.map(PathBuf::from).ok_or_else(|| {
         format!("Workspace path missing for thread '{thread_id}' when computing turn diff.")
     })?;

@@ -97,6 +97,9 @@ initGitRepo(repo);
 const env = { ...process.env };
 delete env.SAINT_AUTH_TOKEN;
 delete env.SAINT_RUST_UPSTREAM_URL;
+// Chats, hubs and Studio live in the user's Documents folder, wherever SAINT_HOME points.
+env.HOME = home;
+env.USERPROFILE = home;
 env.SAINT_HOME = home;
 env.SAINT_STATE_DIR = home;
 env.SAINT_NO_BROWSER = "1";

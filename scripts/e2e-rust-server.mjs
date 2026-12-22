@@ -193,6 +193,12 @@ function cleanEnv(homeDir) {
   env.SAINT_DESKTOP_PARENT_STDIN = "1";
   delete env.SAINT_IDLE_EXIT_MS;
   delete env.SAINT_CLIENT_SCOPED;
+  // Chats, hubs and Studio live in the user's Documents folder, wherever SAINT_HOME points.
+  // The live provider turns still use the accounts signed in on this computer.
+  env.CLAUDE_CONFIG_DIR ??= path.join(os.homedir(), ".claude");
+  env.CODEX_HOME ??= path.join(os.homedir(), ".codex");
+  env.HOME = homeDir;
+  env.USERPROFILE = homeDir;
   env.SAINT_HOME = homeDir;
   env.SAINT_STATE_DIR = homeDir;
   env.SAINT_NO_BROWSER = "1";
@@ -968,11 +974,12 @@ async function runCoreSuite() {
           threadId: "thread-1",
         });
         const msgs = detail?.thread?.messages ?? detail?.messages ?? [];
-        const turnId = msgs.find((m) => m.id === "msg-live-user-1")?.turnId;
+        // A user message names no turn; the reply is what follows it.
+        const sent = msgs.findIndex((m) => m.id === "msg-live-user-1");
         const found = msgs.find(
-          (m) =>
-            turnId &&
-            m.turnId === turnId &&
+          (m, index) =>
+            sent !== -1 &&
+            index > sent &&
             m.role === "assistant" &&
             m.streaming === false &&
             typeof m.text === "string" &&

@@ -33,6 +33,7 @@ pub(crate) mod opencode;
 pub(crate) mod cache_review;
 mod claude_compaction;
 mod effort_router;
+mod first_turn_names;
 pub mod goals;
 pub(crate) mod claude_inspect;
 pub(crate) mod claude_live;
@@ -432,24 +433,62 @@ fn thread_history_revision_sequence(
         .map_err(snapshot_error)
 }
 
-fn slugify(input: &str) -> String {
-    let mut out = String::new();
-    let mut prev_dash = false;
-    for ch in input.chars() {
-        if ch.is_ascii_alphanumeric() {
-            out.push(ch.to_ascii_lowercase());
-            prev_dash = false;
-        } else if !prev_dash && !out.is_empty() {
-            out.push('-');
-            prev_dash = true;
-        }
+/// The words of `input` in lowercase ASCII letters and digits. Accents are dropped, not the
+/// letters under them: "Hub thử" is `hub`, `thu`.
+pub(crate) fn ascii_words(input: &str) -> Vec<String> {
+    use unicode_normalization::{char::is_combining_mark, UnicodeNormalization};
+    let plain: String = input
+        .nfkd()
+        .filter(|c| !is_combining_mark(*c))
+        .map(|c| if matches!(c, 'đ' | 'Đ') { 'd' } else { c })
+        .collect();
+    plain
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect()
+}
+
+/// TypeScript `slugifyGroupTitle`.
+fn slugify_group_title(title: &str) -> String {
+    let mut slug = ascii_words(title).join("-");
+    slug.truncate(72);
+    match slug.trim_end_matches('-') {
+        "" => "group".to_string(),
+        slug => slug.to_string(),
     }
-    let trimmed = out.trim_matches('-');
-    if trimmed.is_empty() {
-        "hub".to_string()
-    } else {
-        trimmed.to_string()
+}
+
+/// The first folder for a hub called `title` that no other hub has and that is not there yet:
+/// titles may repeat, folders may not be shared (TypeScript `resolveGroupWorkspaceRoot`).
+fn free_group_root(state: &AppState, title: &str) -> Result<PathBuf, RpcError> {
+    let groups_root = &state.config.groups_workspace_root;
+    let mut taken: HashSet<String> = std::fs::read_dir(groups_root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().to_lowercase())
+        .collect();
+    if let Some(db) = &state.db {
+        let projects = db
+            .lock()
+            .unwrap()
+            .list_projects()
+            .map_err(|e| RpcError::new(e.to_string()))?;
+        taken.extend(projects.iter().filter_map(|project| {
+            let root = Path::new(&project.workspace_root);
+            (project.kind == "group" && root.parent() == Some(groups_root))
+                .then(|| root.file_name())
+                .flatten()
+                .map(|name| name.to_string_lossy().to_lowercase())
+        }));
     }
+    let base = slugify_group_title(title);
+    let name = std::iter::once(base.clone())
+        .chain((2..).map(|n| format!("{base}-{n}")))
+        .find(|name| !taken.contains(name))
+        .expect("numbers do not run out");
+    Ok(groups_root.join(name))
 }
 
 pub(super) fn record_command_receipt(
@@ -783,22 +822,14 @@ pub(crate) async fn dispatch_command_scoped(
 
             let folders = project_folders(kind, raw_root, payload.get("additionalFolders"))?;
             let workspace_root = if kind == "group" {
-                let groups_root = &state.config.groups_workspace_root;
-                let _ = std::fs::create_dir_all(groups_root);
-                let base_slug = slugify(title);
-                let mut candidate = groups_root.join(&base_slug);
-                if candidate.exists() && !create_if_missing {
-                    let mut n = 2;
-                    while groups_root.join(format!("{base_slug}-{n}")).exists() {
-                        n += 1;
-                    }
-                    candidate = groups_root.join(format!("{base_slug}-{n}"));
-                }
-                // TS prepareGroupWorkspaceRoot: a reused folder also gets any missing
-                // instruction files; existing ones are never overwritten.
-                if std::fs::create_dir_all(&candidate).is_ok() {
-                    crate::project_agent::ensure_group_workspace_instructions(&candidate);
-                }
+                let candidate = free_group_root(&state, title)?;
+                std::fs::create_dir_all(&candidate).map_err(|e| {
+                    RpcError::new(format!(
+                        "Could not create the hub folder {}: {e}",
+                        candidate.display()
+                    ))
+                })?;
+                crate::project_agent::ensure_group_workspace_instructions(&candidate);
                 normalize_display_path(&std::fs::canonicalize(&candidate).unwrap_or(candidate))
             } else {
                 let p = Path::new(raw_root);
@@ -1402,7 +1433,6 @@ pub(crate) async fn dispatch_command_scoped(
                 effective_runtime_mode,
                 effective_interaction_mode,
                 effective_cwd,
-                current_title,
             ) = resolve_thread_execution_context(&state, thread_id, &payload);
 
             let provider = effective_model_selection
@@ -2129,31 +2159,16 @@ pub(crate) async fn dispatch_command_scoped(
                 attachment_cleanup::release(&state, thread_id, attachment_cleanup::Release::Unused);
             }
 
-            // Auto-title brand-new threads from the first user prompt.
-            if current_title == "New thread" || current_title.trim().is_empty() {
-                let subject = goals::subject(&message_id, message_text);
-                if let Some(derived) = derive_thread_title_from_text(subject) {
-                    if let Some(db) = &state.db {
-                        let _ = db
-                            .lock()
-                            .unwrap()
-                            .update_thread_title_if_live(thread_id, &derived);
-                    }
-                    let title_seq = emit_domain_event(
-                        &state,
-                        "thread",
-                        thread_id,
-                        "thread.meta-updated",
-                        None,
-                        json!({
-                            "threadId": thread_id,
-                            "title": derived,
-                            "updatedAt": now_iso(),
-                        }),
-                    );
-                    emit_shell_thread_upserted(&state, thread_id, title_seq);
-                }
-            }
+            first_turn_names::spawn(
+                &state,
+                thread_id,
+                first_turn_names::FirstMessage {
+                    id: message_id.clone(),
+                    text: message_text.to_string(),
+                    attachments: attachments.clone(),
+                    model_selection: effective_model_selection.clone(),
+                },
+            );
 
             let delegated = crate::agent_gateway::claim_creator_context(
                 &state,
@@ -3079,7 +3094,7 @@ fn resolve_thread_execution_context(
     state: &AppState,
     thread_id: &str,
     payload: &Value,
-) -> (Value, String, String, Option<String>, String) {
+) -> (Value, String, String, Option<String>) {
     let mut model_selection = payload.get("modelSelection").cloned();
     let mut runtime_mode = payload
         .get("runtimeMode")
@@ -3090,12 +3105,10 @@ fn resolve_thread_execution_context(
         .and_then(Value::as_str)
         .map(ToString::to_string);
     let mut cwd: Option<String> = None;
-    let mut title = String::new();
 
     if let Some(db_mutex) = &state.db {
         if let Ok(db) = db_mutex.lock() {
             if let Ok(Some(thread)) = db.get_thread_json(thread_id) {
-                title = thread["title"].as_str().unwrap_or("").to_string();
                 if model_selection.is_none() {
                     if let Some(ms) = thread.get("modelSelection").filter(|v| v.is_object()) {
                         model_selection = Some(ms.clone());
@@ -3136,7 +3149,6 @@ fn resolve_thread_execution_context(
         runtime_mode.unwrap_or_else(|| "full-access".to_string()),
         interaction_mode.unwrap_or_else(|| "default".to_string()),
         cwd,
-        title,
     )
 }
 
@@ -4250,7 +4262,7 @@ pub async fn handle_with_scope(
             RpcOutcome::Unary(handle_settle_turn_dispatch(&state, &payload))
         }
         "orchestration.regenerateThreadTitle" => {
-            RpcOutcome::Unary(handle_regenerate_thread_title(&state, &payload))
+            RpcOutcome::Unary(first_turn_names::regenerate(&state, &payload).await)
         }
         other => RpcOutcome::Unary(Err(RpcError::with_code(
             format!("Unsupported orchestration RPC: {other}"),
@@ -6308,11 +6320,11 @@ async fn run_live_provider_turn(mut req: LiveTurnRequest) {
             thread_id: &req.thread_id,
             turn_id: &req.turn_id,
             runtime_mode: &req.runtime_mode,
-            allow_saint_tools: provider == "claudeAgent"
-                && req.state.db.as_ref().and_then(|db| db.lock().ok()).is_some_and(|db| {
-                    db.is_active_project_agent_coordinator(&req.thread_id)
-                        .unwrap_or(false)
-                }),
+            saint_tools: crate::provider_requests::SaintTools::of(
+                &req.state,
+                &req.thread_id,
+                &req.turn_id,
+            ),
         };
 
         if let Some(lines) = stdout_lines.as_mut() {
@@ -6320,6 +6332,8 @@ async fn run_live_provider_turn(mut req: LiveTurnRequest) {
                 tokio::select! {
                     _ = &mut cancel_rx => {
                         interrupted = true;
+                        // Before it is asked to stop: a command it leaves behind is lost then.
+                        let members = tree.members();
                         if let (Some(mut pipe), Some(session)) =
                             (claude_live_stdin.take(), claude_session.as_mut())
                         {
@@ -6358,6 +6372,7 @@ async fn run_live_provider_turn(mut req: LiveTurnRequest) {
                         }
                         if !claude_reusable {
                             let _ = child.kill().await;
+                            members.kill();
                         }
                         break;
                     }
@@ -7715,119 +7730,6 @@ fn handle_settle_turn_dispatch(state: &AppState, payload: &Value) -> Result<Valu
     }))
 }
 
-fn derive_thread_title_from_text(raw: &str) -> Option<String> {
-    let first_line = raw.lines().map(str::trim).find(|line| !line.is_empty())?;
-    let cleaned = first_line
-        .trim_start_matches(['#', '>', '-', '*', '`'])
-        .trim();
-    let normalized = normalize_whitespace(cleaned);
-    if normalized.is_empty() {
-        return None;
-    }
-    let mut chars: Vec<char> = normalized.chars().collect();
-    if chars.len() > 72 {
-        chars.truncate(72);
-        while chars.last().is_some_and(|c| !c.is_whitespace()) && chars.len() > 24 {
-            chars.pop();
-        }
-    }
-    let candidate: String = chars.into_iter().collect();
-    let final_title = candidate
-        .trim()
-        .trim_end_matches(['.', ':', ';', ','])
-        .trim();
-    (!final_title.is_empty()).then(|| final_title.to_string())
-}
-
-fn handle_regenerate_thread_title(state: &AppState, payload: &Value) -> Result<Value, RpcError> {
-    let thread_id = payload
-        .get("threadId")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| RpcError::with_code("threadId is required", "INVALID_INPUT"))?;
-    let db = state
-        .db
-        .as_ref()
-        .ok_or_else(|| RpcError::new("Database unavailable"))?;
-    let (current_title, before_seq, context_text) = {
-        let guard = db
-            .lock()
-            .map_err(|_| RpcError::new("Database lock poisoned"))?;
-        let thread = guard
-            .get_thread_json(thread_id)
-            .map_err(|e| RpcError::new(e.to_string()))?
-            .ok_or_else(|| {
-                RpcError::with_code(format!("Thread not found: {thread_id}"), "NOT_FOUND")
-            })?;
-        let current_title = thread["title"].as_str().unwrap_or("").to_string();
-        let before_seq = guard
-            .get_thread_high_water_sequence(thread_id)
-            .map_err(|e| RpcError::new(e.to_string()))?;
-        let messages = guard
-            .list_thread_messages_json(thread_id)
-            .map_err(|e| RpcError::new(e.to_string()))?;
-        let first_user = messages
-            .iter()
-            .find(|m| {
-                m["role"].as_str() == Some("user")
-                    && m["text"].as_str().is_some_and(|t| !t.trim().is_empty())
-            })
-            .and_then(|m| m["text"].as_str().map(ToString::to_string));
-        let fallback_any = first_user.or_else(|| {
-            messages
-                .iter()
-                .find(|m| m["text"].as_str().is_some_and(|t| !t.trim().is_empty()))
-                .and_then(|m| m["text"].as_str().map(ToString::to_string))
-        });
-        (current_title, before_seq, fallback_any)
-    };
-
-    let Some(next_title) = context_text
-        .as_deref()
-        .and_then(derive_thread_title_from_text)
-    else {
-        return Ok(json!({ "status": "no-context", "title": Value::Null }));
-    };
-    if next_title == current_title {
-        return Ok(json!({ "status": "unchanged", "title": current_title }));
-    }
-
-    {
-        let guard = db
-            .lock()
-            .map_err(|_| RpcError::new("Database lock poisoned"))?;
-        let after_seq = guard
-            .get_thread_high_water_sequence(thread_id)
-            .map_err(|e| RpcError::new(e.to_string()))?;
-        if after_seq != before_seq {
-            return Ok(json!({ "status": "stale", "title": Value::Null }));
-        }
-        let updated = guard
-            .update_thread_title_if_live(thread_id, &next_title)
-            .map_err(|e| RpcError::new(e.to_string()))?;
-        if !updated {
-            return Ok(json!({ "status": "stale", "title": Value::Null }));
-        }
-    }
-
-    let updated_at = now_iso();
-    let seq = emit_domain_event(
-        state,
-        "thread",
-        thread_id,
-        "thread.meta-updated",
-        None,
-        json!({
-            "threadId": thread_id,
-            "title": next_title,
-            "updatedAt": updated_at,
-        }),
-    );
-    emit_shell_thread_upserted(state, thread_id, seq);
-    Ok(json!({ "status": "renamed", "title": next_title }))
-}
-
 #[cfg(test)]
 mod claude_flag_tests {
     use super::*;
@@ -8031,56 +7933,6 @@ mod search_tests {
         .expect("settle accepted");
         assert_eq!(accepted["status"], "accepted");
         assert_eq!(accepted["sequence"], 42);
-    }
-
-    #[test]
-    fn regenerate_thread_title_handles_no_context_renamed_and_unchanged() {
-        let state = AppState::with_db(None, None);
-        let now = now_iso();
-        {
-            let db = state.db.as_ref().unwrap().lock().unwrap();
-            db.upsert_thread(
-                "t-title",
-                "p-1",
-                "New thread",
-                r#"{"provider":"codex","model":"gpt-5.4"}"#,
-                "approval-required",
-                "default",
-                None,
-                None,
-                "local",
-                &now,
-                &now,
-            )
-            .expect("seed thread");
-        }
-        let empty = handle_regenerate_thread_title(&state, &json!({ "threadId": "t-title" }))
-            .expect("no-context");
-        assert_eq!(empty["status"], "no-context");
-        assert_eq!(empty["title"], Value::Null);
-
-        {
-            let db = state.db.as_ref().unwrap().lock().unwrap();
-            db.insert_thread_message(
-                "t-title",
-                "m-1",
-                Some("turn-1"),
-                "user",
-                "# Fix WebSocket reconnect timeout\nDetails here.",
-                false,
-                &now,
-            )
-            .expect("seed msg");
-        }
-        let renamed = handle_regenerate_thread_title(&state, &json!({ "threadId": "t-title" }))
-            .expect("renamed");
-        assert_eq!(renamed["status"], "renamed");
-        assert_eq!(renamed["title"], "Fix WebSocket reconnect timeout");
-
-        let unchanged = handle_regenerate_thread_title(&state, &json!({ "threadId": "t-title" }))
-            .expect("unchanged");
-        assert_eq!(unchanged["status"], "unchanged");
-        assert_eq!(unchanged["title"], "Fix WebSocket reconnect timeout");
     }
 
     #[test]

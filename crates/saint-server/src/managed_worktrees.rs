@@ -680,14 +680,18 @@ pub(crate) async fn remove_worktree_for_rpc(
         check_archive_worktree(state, cleanup, path)?;
     }
     let archive = cleanup.is_some();
-    remove_worktree(
-        cwd,
-        worktree_path,
-        force && !archive,
-        reclaim_temporary_branch && !archive,
-    )?;
     let worktrees_dir = &state.config.worktrees_dir;
-    if is_managed_worktree_path(worktrees_dir, path) {
+    let managed = is_managed_worktree_path(worktrees_dir, path);
+    // Deleting a thread reclaims its managed worktree here, and the client then asks for the same.
+    if !managed || path.exists() {
+        remove_worktree(
+            cwd,
+            worktree_path,
+            force && !archive,
+            reclaim_temporary_branch && !archive,
+        )?;
+    }
+    if managed {
         if archive {
             discard_empty_parent(worktrees_dir, path);
         } else {
@@ -1116,6 +1120,10 @@ mod tests {
         );
         remove(wt_a.clone(), cleanup("a", seq_a)).await.unwrap();
         assert!(!Path::new(&wt_a).exists());
+        // Asking again is no failure, but only for a worktree that can have been one of ours.
+        remove(wt_a.clone(), None).await.unwrap();
+        let elsewhere = repo.join("no-such-worktree").to_string_lossy().into_owned();
+        assert!(remove(elsewhere, None).await.is_err());
         assert!(!state.config.worktrees_dir.join("a").exists());
         // Archive cleanup never reclaims the branch.
         assert!(!git_ok(&repo, &["branch", "--list", "saint/0123abcd"])

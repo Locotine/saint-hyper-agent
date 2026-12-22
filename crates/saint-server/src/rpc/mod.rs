@@ -14,6 +14,7 @@ pub(crate) mod project_scripts;
 pub mod projects_and_git;
 pub mod server_and_provider;
 pub(crate) mod text_generation;
+mod text_prompts;
 
 use std::sync::Arc;
 

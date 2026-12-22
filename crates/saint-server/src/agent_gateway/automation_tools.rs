@@ -1261,24 +1261,26 @@ mod tests {
             .map(|tool| tool.definition.clone())
             .collect();
         // TypeScript order: 6 thread reads, 4 diagnostics, 2 creations, 6 thread writes,
-        // 7 automations, flows, Sap, the 9 editor tools, the 4 read-only fast file tools, 8 kanban tools and the rest, then the project agent and
+        // 7 automations, flows, Sap, the 13 browser tools and the E2E workflow, the 9 editor tools, the 4 read-only fast file tools, 8 kanban tools and the rest, then the project agent and
         // Hub tools.
-        assert_eq!(served.len(), 75);
-        assert_eq!(served[60]["name"], "saint_project_get_overview");
-        assert_eq!(served[65]["name"], "saint_project_context");
-        assert_eq!(served[71]["name"], "saint_project_list_threads");
-        assert_eq!(served[72]["name"], "saint_hub_list_work");
-        assert_eq!(served[74]["name"], "saint_hub_cancel_work");
-        assert_eq!(served[59]["name"], "saint_show_visual");
+        assert_eq!(served.len(), 89);
+        assert_eq!(served[74]["name"], "saint_project_get_overview");
+        assert_eq!(served[79]["name"], "saint_project_context");
+        assert_eq!(served[85]["name"], "saint_project_list_threads");
+        assert_eq!(served[86]["name"], "saint_hub_list_work");
+        assert_eq!(served[88]["name"], "saint_hub_cancel_work");
+        assert_eq!(served[73]["name"], "saint_show_visual");
         assert_eq!(served[30]["name"], "saint_ask");
-        assert_eq!(served[58]["name"], "saint_update_todo");
-        assert_eq!(served[35]["name"], "saint_lsp_diagnostics");
-        assert_eq!(served[40]["name"], "saint_debug_start");
-        assert_eq!(served[43]["name"], "saint_debug_poll");
-        assert_eq!(served[44]["name"], "saint_repo_map");
-        assert_eq!(served[47]["name"], "saint_batch");
-        assert_eq!(served[48]["name"], "saint_read_kanban_board");
-        assert_eq!(served[55]["name"], "saint_set_kanban_goal");
+        assert_eq!(served[72]["name"], "saint_update_todo");
+        assert_eq!(served[35]["name"], "browser_status");
+        assert_eq!(served[48]["name"], "saint_e2e_review");
+        assert_eq!(served[49]["name"], "saint_lsp_diagnostics");
+        assert_eq!(served[54]["name"], "saint_debug_start");
+        assert_eq!(served[57]["name"], "saint_debug_poll");
+        assert_eq!(served[58]["name"], "saint_repo_map");
+        assert_eq!(served[61]["name"], "saint_batch");
+        assert_eq!(served[62]["name"], "saint_read_kanban_board");
+        assert_eq!(served[69]["name"], "saint_set_kanban_goal");
         assert_eq!(served[0]["name"], "saint_context");
         assert_eq!(served[1]["name"], "saint_capabilities");
         assert_eq!(served[6]["name"], "saint_read_thread_activity");

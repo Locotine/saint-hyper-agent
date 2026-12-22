@@ -1,0 +1,14 @@
+[package]
+name = "saint-script"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Runs agent-written JavaScript in a limited QuickJS sandbox"
+
+[dependencies]
+futures-util.workspace = true
+rquickjs = "0.15"
+serde_json.workspace = true
+tokio.workspace = true

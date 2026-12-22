@@ -75,7 +75,7 @@ mod tests {
 
     #[test]
     fn deep_nesting_fits_the_stack_and_stays_small() {
-        let depth = super::super::sandbox::MAX_CODE_BYTES / 2;
+        let depth = saint_script::MAX_CODE_BYTES / 2;
         let nested = move |open: &str, close: &str| {
             format!("({}1{})", open.repeat(depth), close.repeat(depth))
         };

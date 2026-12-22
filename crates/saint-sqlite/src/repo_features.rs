@@ -365,6 +365,13 @@ fn decode_automation_run_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
     }))
 }
 
+const WAITING_SUMMARY: &str = "Automation run is waiting for input or approval.";
+
+/// Whether a stored result only says that its run waits for the user.
+fn is_waiting_result(raw: &str) -> bool {
+    serde_json::from_str::<Value>(raw).is_ok_and(|result| result["summary"] == WAITING_SUMMARY)
+}
+
 /// The result of a successful run (TypeScript `successfulRunResult`). A decision, title or
 /// summary the run reported with `saint_report_automation_result` wins; otherwise a run that
 /// continues a thread stays silent unless it said something, and a run with its own thread
@@ -596,9 +603,16 @@ impl SqliteStore {
             .mode
             .clone()
             .unwrap_or_else(|| current["mode"].as_str().unwrap_or("standalone").to_string());
-        let target_thread_id = match &p.target_thread_id {
-            Some(v) => v.clone(),
-            None => current["targetThreadId"].as_str().map(ToString::to_string),
+        // Another mode releases the thread: it needs none, one the caller names, or its own.
+        // A dedicated automation made its thread, so only a change of mode takes it away.
+        let kept = current["targetThreadId"].as_str().map(ToString::to_string);
+        let same_mode = current["mode"] == mode.as_str();
+        let target_thread_id = match (&p.target_thread_id, mode.as_str()) {
+            (_, "dedicated") if same_mode => kept,
+            (_, "dedicated") => None,
+            (Some(v), _) => v.clone(),
+            (None, _) if same_mode => kept,
+            (None, _) => None,
         };
         let proposal_state = match &p.proposal_state {
             Some(v) => v.clone(),
@@ -853,6 +867,38 @@ impl SqliteStore {
         }))
     }
 
+    /// Keeps the thread a dedicated automation made: later runs go on in it.
+    pub fn set_automation_thread(&self, id: &str, thread: &str) -> Result<(), SqliteStoreError> {
+        self.conn.execute(
+            "UPDATE automation_definitions SET target_thread_id=?2, updated_at=?3
+             WHERE automation_id=?1 AND mode='dedicated'",
+            params![id, thread, now_iso()],
+        )?;
+        Ok(())
+    }
+
+    /// Why a scheduled run cannot go on in `thread` now, apart from what the thread itself
+    /// is doing: another automation is at work in it, or may be about to stop.
+    pub fn automation_thread_claim(
+        &self,
+        thread: &str,
+    ) -> Result<Option<&'static str>, SqliteStoreError> {
+        let active: bool = self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM automation_runs WHERE thread_id=?1
+               AND status IN ('running','pending','claimed','waiting-for-approval'))",
+            params![thread],
+            |r| r.get(0),
+        )?;
+        if active {
+            return Ok(Some("Target thread has an active automation run."));
+        }
+        let checked = self.automation_runs_to_check_for_stop()?;
+        Ok(checked
+            .iter()
+            .any(|(_, run)| run["threadId"] == thread)
+            .then_some("Target thread has a pending automation stop evaluation."))
+    }
+
     pub fn disable_exhausted_automation(&self, id: &str) -> Result<bool, SqliteStoreError> {
         Ok(self.conn.execute("UPDATE automation_definitions SET enabled=0,next_run_at=NULL,disabled_reason='max-iterations',disabled_at=?2,updated_at=?2 WHERE automation_id=?1 AND enabled=1 AND iteration_count>=max_iterations",params![id,now_iso()])?>0)
     }
@@ -1041,6 +1087,103 @@ impl SqliteStore {
         Ok(changed)
     }
 
+    /// Runs at work longer than their automation allows.
+    pub fn automation_runs_over_time(&self) -> Result<Vec<(Value, i64)>, SqliteStoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT r.run_id, d.max_runtime_seconds FROM automation_runs r
+             JOIN automation_definitions d ON d.automation_id = r.automation_id
+             WHERE r.status IN ('running','waiting-for-approval')
+               AND (julianday(?1) - julianday(r.started_at)) * 86400 >= d.max_runtime_seconds",
+        )?;
+        let found = stmt
+            .query_map(params![now_iso()], |r| {
+                Ok((r.get::<_, String>(0)?, r.get(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut runs = Vec::new();
+        for (id, limit) in found {
+            runs.extend(self.get_automation_run_json(&id)?.map(|run| (run, limit)));
+        }
+        Ok(runs)
+    }
+
+    /// Ends the runs the previous server process left at work. One whose turn never started
+    /// would otherwise hold back every later run of its automation. Returns how many ended.
+    pub fn interrupt_abandoned_automation_runs(&self) -> Result<usize, SqliteStoreError> {
+        let settled = self.settle_automation_turns(None)?.len();
+        let mut stmt = self.conn.prepare(
+            "SELECT run_id FROM automation_runs
+             WHERE status IN ('running','pending','claimed','waiting-for-approval')",
+        )?;
+        let left = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        for run in &left {
+            let summary = "Automation run was interrupted during recovery.";
+            self.conn.execute(
+                "UPDATE automation_runs SET status='running'
+                 WHERE run_id=?1 AND status IN ('pending','claimed')",
+                params![run],
+            )?;
+            self.finish_automation_run(run, None, "interrupted", Some(summary))?;
+        }
+        Ok(settled + left.len())
+    }
+
+    /// Moves the run a turn belongs to between running and waiting for the user (TypeScript
+    /// `reconcileThread`). Returns the run when its status changed.
+    pub fn track_waiting_automation_run(
+        &self,
+        thread: &str,
+        turn: &str,
+    ) -> Result<Option<Value>, SqliteStoreError> {
+        let found = self
+            .conn
+            .query_row(
+                "SELECT r.run_id, r.status, r.result_json,
+                   EXISTS (SELECT 1 FROM projection_pending_interactions i
+                     WHERE i.thread_id=t.thread_id AND i.turn_id=t.turn_id
+                     AND i.status IN ('pending','retryable'))
+                 FROM automation_runs r JOIN projection_turns t
+                   ON t.thread_id=r.thread_id AND t.pending_message_id=r.message_id
+                 WHERE r.thread_id=?1 AND t.turn_id=?2
+                 AND r.status IN ('running','waiting-for-approval')",
+                params![thread, turn],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                        r.get::<_, bool>(3)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((run, status, result, waits)) = found else {
+            return Ok(None);
+        };
+        let next = if waits {
+            "waiting-for-approval"
+        } else {
+            "running"
+        };
+        if status == next {
+            return Ok(None);
+        }
+        // What the run already reported about itself stays.
+        let reported = result.filter(|raw| !is_waiting_result(raw));
+        let result = reported.or_else(|| {
+            waits.then(|| {
+                json!({"outcome":"needs-attention","severity":"warning","summary":WAITING_SUMMARY,"unread":true,"archivedAt":null}).to_string()
+            })
+        });
+        self.conn.execute(
+            "UPDATE automation_runs SET status=?1, turn_id=?2, result_json=?3, updated_at=?4 WHERE run_id=?5",
+            params![next, turn, result, now_iso(), run],
+        )?;
+        self.get_automation_run_json(&run)
+    }
+
     pub fn finish_automation_run(
         &self,
         run_id: &str,
@@ -1069,6 +1212,7 @@ impl SqliteStore {
                     .unwrap_or_else(|| ("standalone".into(), "all".into(), None));
                 let reported = current
                     .as_deref()
+                    .filter(|raw| !is_waiting_result(raw))
                     .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
                     .filter(Value::is_object);
                 succeeded_run_result(&mode, &policy, reported, summary.as_deref())
@@ -1087,7 +1231,27 @@ impl SqliteStore {
         if status != "interrupted" {
             self.conn.execute("UPDATE automation_definitions SET consecutive_failure_count=CASE WHEN ?1='failed' THEN consecutive_failure_count+1 ELSE 0 END,updated_at=?2 WHERE automation_id=(SELECT automation_id FROM automation_runs WHERE run_id=?3)",params![status,now,run_id])?;
             if status == "failed" {
-                self.conn.execute("UPDATE automation_definitions SET enabled=0,disabled_reason='failures',disabled_at=?1,next_run_at=NULL WHERE enabled=1 AND consecutive_failure_count>=stop_after_consecutive_failures AND automation_id=(SELECT automation_id FROM automation_runs WHERE run_id=?2)",params![now,run_id])?;
+                let stopped = self.conn.execute("UPDATE automation_definitions SET enabled=0,disabled_reason='failures',disabled_at=?1,next_run_at=NULL WHERE enabled=1 AND consecutive_failure_count>=stop_after_consecutive_failures AND automation_id=(SELECT automation_id FROM automation_runs WHERE run_id=?2)",params![now,run_id])?;
+                if stopped > 0 {
+                    let failures: i64 = self.conn.query_row(
+                        "SELECT d.consecutive_failure_count FROM automation_definitions d
+                         JOIN automation_runs r ON r.automation_id = d.automation_id
+                         WHERE r.run_id = ?1",
+                        params![run_id],
+                        |r| r.get(0),
+                    )?;
+                    let mut result = result;
+                    // Room for the notice within the 2,000 characters of a summary.
+                    let said = result["summary"].as_str().unwrap_or_default();
+                    let said: String = said.chars().take(1_900).collect();
+                    result["summary"] = json!(format!(
+                        "{said}\n\nAutomation was stopped after {failures} consecutive failed runs."
+                    ));
+                    self.conn.execute(
+                        "UPDATE automation_runs SET result_json=?1 WHERE run_id=?2",
+                        params![result.to_string(), run_id],
+                    )?;
+                }
             }
         }
         tx.commit()?;
@@ -1125,6 +1289,105 @@ impl SqliteStore {
             )
             .optional()
             .map_err(Into::into)
+    }
+
+    /// The latest successful run of each automation whose stop condition was not checked
+    /// against it (TypeScript `listRunsNeedingCompletionEvaluation`, which read older runs too:
+    /// only the last one says whether to go on). In every mode, unlike the view for heartbeats.
+    pub fn automation_runs_to_check_for_stop(
+        &self,
+    ) -> Result<Vec<(Value, Value)>, SqliteStoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT r.automation_id, r.run_id FROM automation_runs r
+             JOIN automation_definitions d ON d.automation_id = r.automation_id
+             WHERE r.status = 'succeeded' AND d.enabled = 1 AND d.archived_at IS NULL
+               AND json_extract(d.completion_policy_json, '$.type') = 'ai-evaluated'
+               AND json_type(r.result_json, '$.completionEvaluation') IS NULL
+               AND (json_extract(r.permission_snapshot_json, '$.completionPolicyVersion')
+                      = d.completion_policy_version
+                    OR (json_type(r.permission_snapshot_json, '$.completionPolicyVersion') IS NULL
+                        AND COALESCE(r.started_at, r.created_at)
+                          > COALESCE(d.completion_policy_updated_at, d.updated_at)))
+               AND r.run_id = (SELECT l.run_id FROM automation_runs l
+                 WHERE l.automation_id = r.automation_id AND l.status = 'succeeded'
+                 ORDER BY l.finished_at DESC, l.run_id DESC LIMIT 1)
+             ORDER BY r.finished_at, r.run_id LIMIT 100",
+        )?;
+        let found = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut due = Vec::new();
+        for (automation, run) in found {
+            let definition = self.get_automation_json(&automation)?;
+            if let (Some(definition), Some(run)) = (definition, self.get_automation_run_json(&run)?)
+            {
+                due.push((definition, run));
+            }
+        }
+        Ok(due)
+    }
+
+    /// Saves what the stop check of a run found, and turns its automation off when it says
+    /// stop. An automation the user changed meanwhile keeps running. Returns the run, and
+    /// whether the automation stopped.
+    pub fn record_automation_stop_check(
+        &self,
+        definition: &Value,
+        run_id: &str,
+        evaluation: &Value,
+        failed: bool,
+    ) -> Result<Option<(Value, bool)>, SqliteStoreError> {
+        let tx = self.conn.unchecked_transaction()?;
+        let id = definition["id"].as_str().unwrap_or_default();
+        let Some(run) = self.get_automation_run_json(run_id)? else {
+            return Ok(None);
+        };
+        let now = now_iso();
+        let current = self.get_automation_json(id)?.unwrap_or(Value::Null);
+        let same = current["enabled"] == true
+            && current["archivedAt"].is_null()
+            && ["completionPolicyVersion", "prompt"]
+                .iter()
+                .all(|key| current[*key] == definition[*key]);
+        let mut evaluation = evaluation.clone();
+        if !same {
+            evaluation["stopMatched"] = json!(false);
+            evaluation["reason"] = json!(
+                "Stop check ignored because the automation changed before evaluation finished."
+            );
+        }
+        let threshold = current["completionPolicy"]["confidenceThreshold"]
+            .as_f64()
+            .unwrap_or(1.0);
+        let confident = evaluation["confidence"].as_f64().unwrap_or(0.0) >= threshold;
+        let stops = evaluation["stopMatched"] == true && confident;
+        if stops {
+            self.conn.execute(
+                "UPDATE automation_definitions SET enabled=0, next_run_at=NULL,
+                   disabled_reason='completion', disabled_at=?2, updated_at=?2
+                 WHERE automation_id=?1",
+                params![id, now],
+            )?;
+        }
+        let mut result = match run["result"].is_object() {
+            true => run["result"].clone(),
+            false => json!({"outcome":"unknown","unread":true,"archivedAt":null}),
+        };
+        let reason = evaluation["reason"].as_str().unwrap_or_default();
+        result["summary"] = match stops {
+            true => json!(format!("Stopped: {reason}")),
+            false => json!(reason),
+        };
+        if stops {
+            result["outcome"] = json!("no-findings");
+            result["severity"] = json!("info");
+        } else if failed && same {
+            result["severity"] = json!("warning");
+        }
+        result["completionEvaluation"] = evaluation;
+        let saved = self.set_automation_run_result(run_id, &result)?;
+        tx.commit()?;
+        Ok(saved.map(|run| (run, stops)))
     }
 
     /// Replaces a run's result (TypeScript `markRunResult`).
@@ -2571,6 +2834,46 @@ mod tests {
         };
         record("foreign", "another-message");
         assert!(store.settle_automation_turns(None).unwrap().is_empty());
+        let asks = |status: &str| {
+            store
+                .record_interaction(
+                    "scheduled-thread",
+                    "own",
+                    "approval",
+                    "r",
+                    status,
+                    None,
+                    None,
+                )
+                .unwrap()
+        };
+        let mut waits = Vec::new();
+        for status in ["pending", "responding"] {
+            store
+                .upsert_projection_turn(
+                    "scheduled-thread",
+                    "own",
+                    Some("own-message"),
+                    None,
+                    "running",
+                    due,
+                    Some(due),
+                    None,
+                    None,
+                    None,
+                    None,
+                    "[]",
+                )
+                .unwrap();
+            assert!(asks(status));
+            let track = || store.track_waiting_automation_run("scheduled-thread", "own");
+            waits.push(track().unwrap().expect("status changed"));
+            assert!(track().unwrap().is_none());
+        }
+        assert_eq!(waits[0]["status"], "waiting-for-approval");
+        assert_eq!(waits[0]["result"]["outcome"], "needs-attention");
+        assert_eq!(waits[1]["status"], "running");
+        assert!(waits[1]["result"].is_null());
         record("own", "own-message");
         let done = store
             .settle_automation_turns(Some("scheduled-thread"))

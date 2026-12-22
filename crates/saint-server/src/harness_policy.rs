@@ -3,8 +3,7 @@
 //! `@saint/shared/agentMentions`).
 //!
 //! The policy is truthful about this server: sessions with the thread-scoped Saint gateway get
-//! the gateway-control rules, but only for tools this server serves (no browser, device, or
-//! E2E review tools). Sessions without it are told
+//! the gateway-control rules, but only for tools this server serves (no device tools). Sessions without it are told
 //! they cannot create or change Saint threads, projects, or automations.
 
 use serde_json::{json, Map, Value};
@@ -46,7 +45,9 @@ fn gateway_control_lines(workspace_write: bool) -> Vec<&'static str> {
     lines.push("Hidden tool groups: inspect exact schemas via saint_tools {group}, then invoke via saint_tool_call {name, arguments}.");
     lines.extend([
         "For multi-step queries, joins, or api.connectors.*, call saint_api_execute directly via its inline API index (use saint_api_search only if unlisted).",
-        "Give a completion report: outcome, checks, limitations. No secrets or invented proof.",
+        "Give a completion report: outcome, checks, limitations. Inspect browser_screenshot({kind:'proof'}); embed artifactPath as ![Result description](/absolute/path.png), also for generated images. No secrets or invented proof; skip open-only proof.",
+        "When explicitly asked for E2E/end-to-end tests, call saint_e2e_review. Do not load it for unrelated work.",
+        "For any-language requests involving Saint's integrated, embedded, or in-app browser, use browser_* autonomously as its canonical, complete control surface; never substitute Chrome, Computer Use, Playwright, OS-automation tools/skills, or change the user's active chat. Detailed rules live in each tool description.",
         "Diagnose threads with saint_list_threads, saint_read_thread, saint_read_thread_activity, saint_read_thread_events, saint_read_thread_runtime_events, and saint_diagnose_thread before SQLite or process logs.",
         "After creating a pull request for the current thread's own deliverable, call saint_set_thread_pull_request; never for one the thread only reviews, references, or discusses.",
         "Provider-native subagent or Task tools do not create Saint threads and must not substitute for an explicit request to create Saint threads.",
@@ -387,9 +388,8 @@ mod tests {
         assert!(!policy.contains("saint_repo_map"));
         // Tools this server does not serve are never advertised.
         assert!(policy.contains("saint_tool_call {name, arguments}"));
-        for missing in ["browser_", "device_", "saint_e2e_review"] {
-            assert!(!policy.contains(missing), "{missing}");
-        }
+        assert!(!policy.contains("device_"));
+        assert!(policy.contains("browser_*") && policy.contains("saint_e2e_review"));
 
         let writable = HarnessCapabilities::for_provider("claudeAgent", true, true);
         let policy = render_saint_harness_policy(writable);

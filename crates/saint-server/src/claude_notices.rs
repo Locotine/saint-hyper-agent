@@ -424,6 +424,8 @@ impl ClaudeNotices {
 
     fn on_tool_progress(&mut self, line: &Value, calls: &impl OpenCalls) -> Option<Notice> {
         let id = line["tool_use_id"].as_str()?;
+        // Newer CLIs number the signs of life of a quiet command: `<call>-heartbeat-0`.
+        let id = id.split_once("-heartbeat-").map_or(id, |(call, _)| call);
         let parent = line["parent_tool_use_id"].as_str();
         let caller = calls.by_id(id).or_else(|| calls.by_id(parent?))?;
         let tool = text(&line["tool_name"]);
@@ -690,6 +692,8 @@ mod tests {
         let row = on(progress("nested")).unwrap();
         assert_eq!(row.child.as_deref(), Some("child"));
         assert_eq!(row.id.as_deref(), Some("provider-command-progress:nested"));
+        let quiet = on(progress("nested-heartbeat-0")).unwrap();
+        assert_eq!(quiet.payload["data"]["toolUseId"], "nested");
         assert_eq!(
             on(system("compact_boundary", json!({}))).unwrap().payload["state"],
             "compacted"

@@ -11,7 +11,10 @@
 //!   a turn also stops that child's descendants.
 //! - [`detached_creation_flags`] is for programs that must outlive the server, such as an editor.
 //!
-//! On other platforms these are no-ops: open handles there do not block deleting a directory.
+//! Elsewhere nothing ties a tree together: an agent starts each shell command in a session of its
+//! own, and a command whose parent died belongs to nobody. There [`ChildTree::members`] writes
+//! the tree down while it is whole, and [`Members::kill`] stops what is left of it. Dropping a
+//! [`ChildTree`] stops nothing there.
 
 /// Contains the current process and its future descendants in a kill-on-close job.
 /// Returns `false` if containment is unavailable; the caller keeps running without it.
@@ -49,11 +52,42 @@ pub fn spawn_agent(
     imp::spawn(cmd, lower)
 }
 
-/// Kills a child's whole process tree when dropped or when [`ChildTree::kill`] is called.
-/// Hold it for as long as the child it was attached to.
+/// Kills a child's whole process tree when [`ChildTree::kill`] is called and, on Windows, when
+/// dropped. Hold it for as long as the child it was attached to.
 pub struct ChildTree {
     #[cfg_attr(not(windows), allow(dead_code))]
     job: Option<imp::Job>,
+    #[cfg(unix)]
+    root: Option<unix_tree::Process>,
+}
+
+/// The processes of a tree at one moment. Empty on Windows, where the job knows them.
+#[must_use]
+#[derive(Default)]
+pub struct Members {
+    #[cfg(unix)]
+    processes: Vec<unix_tree::Process>,
+}
+
+impl Members {
+    /// The tree below a process that is running now.
+    pub fn of(pid: u32) -> Self {
+        #[cfg(not(unix))]
+        let _ = pid;
+        Self {
+            #[cfg(unix)]
+            processes: unix_tree::Process::running(pid)
+                .iter()
+                .flat_map(unix_tree::members)
+                .collect(),
+        }
+    }
+
+    /// Stops those that still run, and what they started since.
+    pub fn kill(&self) {
+        #[cfg(unix)]
+        unix_tree::kill(&self.processes);
+    }
 }
 
 impl ChildTree {
@@ -64,6 +98,17 @@ impl ChildTree {
     pub fn attach(child: &tokio::process::Child) -> Self {
         Self {
             job: imp::attach_child(child),
+            #[cfg(unix)]
+            root: child.id().and_then(unix_tree::Process::running),
+        }
+    }
+
+    /// Who is in the tree now. Take it before asking the child to stop: what the child leaves
+    /// behind can no longer be found afterwards.
+    pub fn members(&self) -> Members {
+        Members {
+            #[cfg(unix)]
+            processes: self.root.iter().flat_map(unix_tree::members).collect(),
         }
     }
 
@@ -73,6 +118,8 @@ impl ChildTree {
         if let Some(job) = &self.job {
             job.terminate();
         }
+        #[cfg(unix)]
+        self.members().kill();
     }
 }
 
@@ -271,7 +318,9 @@ mod imp {
         }
         #[cfg(not(unix))]
         let _ = lower;
-        Ok((cmd.spawn()?, super::ChildTree { job: None }))
+        let child = cmd.spawn()?;
+        let tree = super::ChildTree::attach(&child);
+        Ok((child, tree))
     }
 
     pub fn contain_current_process() -> bool {
@@ -288,6 +337,185 @@ mod imp {
 
     pub fn attach_child(_child: &tokio::process::Child) -> Option<Job> {
         None
+    }
+}
+
+#[cfg(unix)]
+mod unix_tree {
+    use std::collections::HashMap;
+
+    /// A process id with the time it started, so a reused id is not taken for it.
+    #[derive(Clone, PartialEq, Eq)]
+    pub struct Process {
+        pid: u32,
+        started: String,
+    }
+
+    impl Process {
+        #[cfg(target_os = "linux")]
+        pub fn running(pid: u32) -> Option<Self> {
+            let (_, started) = stat(pid)?;
+            Some(Self { pid, started })
+        }
+
+        #[cfg(not(target_os = "linux"))]
+        pub fn running(pid: u32) -> Option<Self> {
+            let (_, started) = table().remove(&pid)?;
+            Some(Self { pid, started })
+        }
+
+        fn signal(&self, signal: libc::c_int) {
+            // SAFETY: a plain system call; the id was just seen in the process table.
+            unsafe {
+                libc::kill(self.pid as libc::pid_t, signal);
+            }
+        }
+    }
+
+    /// Every process: its parent and when it started.
+    type Table = HashMap<u32, (u32, String)>;
+
+    #[cfg(target_os = "linux")]
+    fn stat(pid: u32) -> Option<(u32, String)> {
+        let line = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        // The name, in brackets, may hold spaces and brackets itself.
+        let mut fields = line.rsplit_once(')')?.1.split_whitespace();
+        // A process that ended but was not collected has nothing left to stop.
+        let gone = matches!(fields.next()?, "Z" | "X");
+        let parent = fields.next()?.parse().ok()?;
+        (!gone).then_some(())?;
+        Some((parent, fields.nth(17)?.to_string()))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn table() -> Table {
+        let ids = std::fs::read_dir("/proc").into_iter().flatten().flatten();
+        ids.filter_map(|entry| entry.file_name().to_str()?.parse().ok())
+            .filter_map(|pid| Some((pid, stat(pid)?)))
+            .collect()
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn table() -> Table {
+        let listed = std::process::Command::new("ps")
+            .args(["-axo", "pid=,ppid=,lstart="])
+            .env("LC_ALL", "C")
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output();
+        let listed = listed.map(|output| output.stdout).unwrap_or_default();
+        let rows = String::from_utf8_lossy(&listed).into_owned();
+        let rows = rows.lines().filter_map(|row| {
+            let mut fields = row.split_whitespace();
+            let pid = fields.next()?.parse().ok()?;
+            let parent = fields.next()?.parse().ok()?;
+            Some((pid, (parent, fields.collect::<Vec<_>>().join(" "))))
+        });
+        rows.collect()
+    }
+
+    /// Those of `roots` that still run, and everything below them.
+    fn below(roots: &[Process], table: &Table) -> Vec<Process> {
+        let mut found: Vec<Process> = Vec::new();
+        for root in roots {
+            let same = table
+                .get(&root.pid)
+                .is_some_and(|(_, at)| *at == root.started);
+            if same && !found.contains(root) {
+                found.push(root.clone());
+            }
+        }
+        let mut next = 0;
+        while next < found.len() {
+            let parent = found[next].pid;
+            next += 1;
+            for (pid, (above, started)) in table {
+                if *above == parent && !found.iter().any(|process| process.pid == *pid) {
+                    found.push(Process {
+                        pid: *pid,
+                        started: started.clone(),
+                    });
+                }
+            }
+        }
+        found
+    }
+
+    pub fn members(root: &Process) -> Vec<Process> {
+        below(std::slice::from_ref(root), &table())
+    }
+
+    pub fn kill(processes: &[Process]) {
+        // Held still first, so nothing starts a process while the tree is being read.
+        let mut held: Vec<Process> = Vec::new();
+        for _ in 0..5 {
+            let found = below(processes, &table());
+            let new: Vec<_> = found.into_iter().filter(|p| !held.contains(p)).collect();
+            if new.is_empty() {
+                break;
+            }
+            for process in new {
+                process.signal(libc::SIGSTOP);
+                held.push(process);
+            }
+        }
+        for process in &held {
+            process.signal(libc::SIGKILL);
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod unix_tests {
+    use super::*;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+    use tokio::io::AsyncBufReadExt;
+
+    fn alive(pid: u32) -> bool {
+        unix_tree::Process::running(pid).is_some()
+    }
+
+    async fn assert_exits(pid: u32) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while alive(pid) {
+            assert!(Instant::now() < deadline, "{pid} survived");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// Like an agent that runs a command: the command is below a shell of its own.
+    async fn agent() -> (tokio::process::Child, ChildTree, u32) {
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.args(["-c", "sh -c 'sleep 60 & echo $!; wait' & wait"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true);
+        let (mut child, tree) = spawn(&mut cmd).expect("spawn");
+        let mut lines = tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
+        let pid = lines.next_line().await.unwrap().unwrap();
+        (child, tree, pid.trim().parse().unwrap())
+    }
+
+    #[tokio::test]
+    async fn kill_reaches_what_the_command_started() {
+        let (mut child, tree, command) = agent().await;
+        assert!(alive(command));
+        tree.kill();
+        assert!(!child.wait().await.unwrap().success());
+        assert_exits(command).await;
+    }
+
+    #[tokio::test]
+    async fn members_are_stopped_after_their_parents_are_gone() {
+        let (mut child, tree, command) = agent().await;
+        let members = tree.members();
+        child.kill().await.unwrap();
+        // The agent is gone, so its tree no longer leads to the command.
+        assert!(alive(command));
+        members.kill();
+        assert_exits(command).await;
+        drop(tree);
     }
 }
 

@@ -30,10 +30,9 @@ const JSON_RPC_PARSE_ERROR: i64 = -32700;
 pub(crate) const JSON_RPC_INVALID_REQUEST: i64 = -32600;
 pub(crate) const JSON_RPC_METHOD_NOT_FOUND: i64 = -32601;
 pub(crate) const JSON_RPC_INVALID_PARAMS: i64 = -32602;
-/// TypeScript `AGENT_GATEWAY_INSTRUCTIONS`, without its `browser_*` sentence: this server
-/// serves no browser tools.
+/// TypeScript `AGENT_GATEWAY_INSTRUCTIONS`.
 const MCP_INSTRUCTIONS: &str =
-    "Saint tools are thread-scoped. Follow the provider-delivered <saint_host_context> for full policy.";
+    "Saint tools are thread-scoped. Use browser_* only for Saint's shared in-app browser runtime; follow the provider-delivered <saint_host_context> for full policy.";
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     let mut diff = a.len() ^ b.len();

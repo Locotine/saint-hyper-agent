@@ -3320,6 +3320,33 @@ mod tests {
         (AppState::from_config(cfg), tmp)
     }
 
+    #[tokio::test]
+    async fn hubs_with_the_same_title_get_a_folder_each() {
+        let (state, tmp) = isolated_state();
+        let mut roots = Vec::new();
+        for (id, title) in [("a", "Đội Hub thử"), ("b", "đội hub thử"), ("c", "日本")] {
+            crate::rpc::orchestration::dispatch_command(
+                state.clone().into(),
+                json!({
+                    "type": "project.create", "commandId": format!("create-{id}"), "projectId": id,
+                    "kind": "group", "title": title, "workspaceRoot": "/elsewhere",
+                    "createWorkspaceRootIfMissing": true,
+                }),
+            )
+            .await
+            .unwrap();
+            let db = state.db.as_ref().unwrap().lock().unwrap();
+            let project = db.get_project_json(id).unwrap().unwrap();
+            roots.push(project["workspaceRoot"].as_str().unwrap().to_string());
+            assert!(std::path::Path::new(&roots[roots.len() - 1])
+                .join("AGENTS.md")
+                .is_file());
+        }
+        let names: Vec<&str> = roots.iter().filter_map(|r| r.rsplit('/').next()).collect();
+        assert_eq!(names, ["doi-hub-thu", "doi-hub-thu-2", "group"]);
+        let _ = std::fs::remove_dir_all(tmp);
+    }
+
     /// Registers group project `hub-1` and configures its coordinator; returns the
     /// coordinator thread and heartbeat automation ids.
     async fn configured_hub(state: &AppState, tmp: &std::path::Path) -> (String, String) {

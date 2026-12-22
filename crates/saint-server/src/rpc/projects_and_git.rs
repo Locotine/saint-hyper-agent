@@ -1547,28 +1547,20 @@ pub async fn handle_with_scope(
                 .get("filePath")
                 .and_then(Value::as_str)
                 .map(ToString::to_string);
+            const MAX_DIFF_BYTES: usize = 2_000_000;
             let diff = tokio::task::spawn_blocking(move || {
-                saint_git::git_read_working_tree_diff_scoped(
+                saint_git::git_read_working_tree_diff(
                     Path::new(&cwd),
                     &scope,
                     compare_ref.as_deref(),
                     file_path.as_deref(),
+                    MAX_DIFF_BYTES,
                 )
             })
             .await
             .map_err(|e| RpcError::new(e.to_string()))?
             .map_err(|e| RpcError::new(e.to_string()))?;
-            const MAX_DIFF_BYTES: usize = 2_000_000;
-            let (patch, truncated) = if diff.len() > MAX_DIFF_BYTES {
-                let mut end = MAX_DIFF_BYTES;
-                while end > 0 && !diff.is_char_boundary(end) {
-                    end -= 1;
-                }
-                (diff[..end].to_string(), true)
-            } else {
-                (diff, false)
-            };
-            Ok(json!({ "patch": patch, "truncated": truncated }))
+            Ok(json!({ "patch": diff.patch, "truncated": diff.truncated }))
         }
         "git.workingTreeDiffStats" => {
             let cwd = req_str(&payload, "cwd")?.to_string();
@@ -1582,7 +1574,7 @@ pub async fn handle_with_scope(
                 .and_then(Value::as_str)
                 .map(ToString::to_string);
             let stats = tokio::task::spawn_blocking(move || {
-                saint_git::git_working_tree_diff_stats_scoped(
+                saint_git::git_working_tree_diff_stats(
                     Path::new(&cwd),
                     &scope,
                     compare_ref.as_deref(),

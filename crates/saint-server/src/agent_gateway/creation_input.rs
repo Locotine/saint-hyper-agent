@@ -844,7 +844,7 @@ fn trim_title_token(token: &str) -> &str {
 }
 
 /// TypeScript `buildPromptThreadTitleFallback`.
-pub(super) fn prompt_title_fallback(message: &str) -> String {
+pub(crate) fn prompt_title_fallback(message: &str) -> String {
     let words: Vec<&str> = message
         .split(is_js_space)
         .filter(|w| !w.is_empty())

@@ -10,13 +10,7 @@ const COMPACT_TRIGGER_CHARS: usize = 240;
 const COMPACT_HEAD_CHARS: usize = 120;
 const COMPACT_TAIL_CHARS: usize = 60;
 
-/// The first `max` characters, with `…` when something was cut.
-pub(super) fn clip(text: &str, max: usize) -> String {
-    match text.char_indices().nth(max) {
-        Some((end, _)) => format!("{}…", &text[..end]),
-        None => text.to_string(),
-    }
-}
+pub(super) use saint_script::clip;
 
 /// Middle-clips long strings, counting them; ids, keys, and numbers stay whole.
 fn compact_strings(value: &Value, clipped: &mut usize) -> Value {

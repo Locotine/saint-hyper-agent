@@ -1175,6 +1175,98 @@ pub(super) fn settle_automation_turns(state: &AppState, thread: Option<&str>) {
         }
         Err(err) => tracing::warn!(%err,"Could not settle automation turns"),
     }
+    drop(db);
+    automation_stop::spawn_due(state);
+}
+
+/// A run whose turn asks the user something shows that it waits, and runs on once answered.
+pub(crate) fn track_waiting_run(state: &AppState, thread: &str, turn: &str) {
+    let Some(db) = state.db.as_ref().and_then(|db| db.lock().ok()) else {
+        return;
+    };
+    match db.track_waiting_automation_run(thread, turn) {
+        Ok(Some(run)) => publish_finished_run(state, &db, run),
+        Ok(None) => {}
+        Err(err) => tracing::warn!(%err, "Could not update a waiting automation run"),
+    }
+}
+
+/// How late a scheduled run may start before it counts as missed. The scheduler looks
+/// every 30 seconds, so a run is always a little late.
+const AUTOMATION_MISSED_AFTER: chrono::TimeDelta = chrono::TimeDelta::seconds(60);
+/// How long a scheduled run waits for its thread to be free.
+const AUTOMATION_THREAD_WAIT: chrono::TimeDelta = chrono::TimeDelta::minutes(10);
+
+fn late_by(planned: &str, now: &str, limit: chrono::TimeDelta) -> bool {
+    let at = |time: &str| chrono::DateTime::parse_from_rfc3339(time).ok();
+    at(planned)
+        .zip(at(now))
+        .is_some_and(|(planned, now)| now - planned > limit)
+}
+
+/// The thread the runs of an automation go on in. One that no longer exists does not count
+/// for a dedicated automation, which then makes another.
+fn automation_thread(db: &saint_sqlite::SqliteStore, def: &Value) -> Option<String> {
+    let thread = def["targetThreadId"].as_str()?;
+    match def["mode"].as_str() {
+        Some("heartbeat") => Some(thread.to_string()),
+        Some("dedicated") => {
+            let found = db.get_thread_json(thread).ok().flatten();
+            let live = found.is_some_and(|thread| thread["deletedAt"].is_null());
+            live.then(|| thread.to_string())
+        }
+        _ => None,
+    }
+}
+
+/// Why the provider of an automation cannot run.
+fn automation_provider_off(state: &AppState, def: &Value) -> Option<String> {
+    let provider = def.pointer("/modelSelection/provider")?.as_str()?;
+    let instance = def.pointer("/modelSelection/instanceId");
+    let instance = instance.and_then(Value::as_str).unwrap_or(provider);
+    let settings = super::server_and_provider::load_settings(state);
+    (!super::server_and_provider::provider_instance_enabled(&settings, provider, instance))
+        .then(|| format!("Provider instance '{instance}' is disabled in Saint settings."))
+}
+
+/// A scheduled run that has to wait, with the reason once it waited too long.
+enum Occurrence {
+    Run,
+    Wait,
+    Skip(String),
+}
+
+fn scheduled_occurrence(
+    state: &AppState,
+    db: &saint_sqlite::SqliteStore,
+    def: &Value,
+    planned: &str,
+    now: &str,
+) -> Result<Occurrence, RpcError> {
+    if def["misfirePolicy"] == "skip" && late_by(planned, now, AUTOMATION_MISSED_AFTER) {
+        return Ok(Occurrence::Skip("Scheduled occurrence was missed.".into()));
+    }
+    if let Some(reason) = automation_provider_off(state, def) {
+        // A run asked for once is kept until the provider is on again.
+        return Ok(
+            match def.pointer("/schedule/type") == Some(&json!("once")) {
+                true => Occurrence::Wait,
+                false => Occurrence::Skip(reason),
+            },
+        );
+    }
+    let id = def["id"].as_str().unwrap_or_default();
+    let Some(thread) = automation_thread(db, def) else {
+        return Ok(Occurrence::Run);
+    };
+    let reason = crate::project_agent::wake::continuation_deferral(db, id, &thread);
+    Ok(match reason.map_err(RpcError::new)? {
+        None => Occurrence::Run,
+        Some(reason) if late_by(planned, now, AUTOMATION_THREAD_WAIT) => {
+            Occurrence::Skip(reason.into())
+        }
+        Some(_) => Occurrence::Wait,
+    })
 }
 
 const AUTOMATION_CANCELLED_BEFORE_WORKTREE: &str =
@@ -1225,7 +1317,7 @@ fn start_automation(
         ));
     }
     let mode = def["mode"].as_str().unwrap_or("standalone");
-    let target_thread = def["targetThreadId"].as_str().map(ToString::to_string);
+    let target_thread = automation_thread(&guard, &def);
     if mode == "heartbeat" && target_thread.is_none() {
         return Err(RpcError::with_code(
             "Heartbeat automation has no target thread to continue.",
@@ -1264,7 +1356,7 @@ fn start_automation(
         "allowedCapabilities": caps,
         "createdAt": now_iso(),
     });
-    let mut skip = false;
+    let mut skipped = None;
     let next;
     let occurrence = if let Some(now) = due {
         let planned = def["nextRunAt"]
@@ -1283,7 +1375,11 @@ fn start_automation(
             }
             return Err(RpcError::new("Maximum automation iterations reached."));
         }
-        skip = planned < now && def["misfirePolicy"] == "skip";
+        match scheduled_occurrence(state, &guard, &def, planned, now)? {
+            Occurrence::Run => {}
+            Occurrence::Wait => return Ok(json!({ "run": null })),
+            Occurrence::Skip(reason) => skipped = Some(reason),
+        }
         let slot = if def["misfirePolicy"] == "run-latest" {
             now
         } else {
@@ -1292,9 +1388,16 @@ fn start_automation(
         next = super::schedule::next(&guard, automation_id, &def["schedule"], slot, now)?;
         Some((planned, slot, next.as_deref()))
     } else {
+        if let Some(reason) = automation_provider_off(state, &def) {
+            return Err(RpcError::with_code(
+                format!("Automation is paused because {reason}"),
+                "INVALID_INPUT",
+            ));
+        }
         None
     };
-    let run = guard
+    let skip = skipped.is_some();
+    let mut run = guard
         .create_automation_run(
             &run_id,
             automation_id,
@@ -1302,12 +1405,20 @@ fn start_automation(
             (!skip).then_some(thread_id.as_str()),
             occurrence,
             if skip { "skipped" } else { "running" },
-            (!skip).then_some(create_cmd_id.as_str()),
+            (!skip && needs_thread_create).then_some(create_cmd_id.as_str()),
             (!skip).then_some(turn_cmd_id.as_str()),
             (!skip).then_some(msg_id.as_str()),
             &perm.to_string(),
         )
         .map_err(|e| RpcError::new(e.to_string()))?;
+    if let Some(reason) = skipped {
+        let mut result = run["result"].clone();
+        result["summary"] = json!(reason);
+        let saved = guard.set_automation_run_result(&run_id, &result);
+        run = saved
+            .map_err(|e| RpcError::new(e.to_string()))?
+            .unwrap_or(run);
+    }
     if let Ok(Some(updated_def)) = guard.get_automation_json(automation_id) {
         let _ = state.events.automations.send(json!({
             "type": "definition-upserted",
@@ -1362,6 +1473,11 @@ fn start_automation(
     let turn_cmd_owned = turn_cmd_id.clone();
     let msg_id_owned = msg_id.clone();
     tokio::spawn(async move {
+        let status_of = |db: &saint_sqlite::SqliteStore, run_id: &str| {
+            db.get_automation_run_json(run_id)
+                .map_err(|e| RpcError::new(e.to_string()))?
+                .ok_or_else(|| RpcError::new("Automation run missing"))
+        };
         let status = || -> Result<Value, RpcError> {
             let db = state_exec
                 .db
@@ -1369,9 +1485,7 @@ fn start_automation(
                 .ok_or_else(|| RpcError::new("DB unavailable"))?
                 .lock()
                 .map_err(|_| RpcError::new("Database lock poisoned"))?;
-            db.get_automation_run_json(&run_id)
-                .map_err(|e| RpcError::new(e.to_string()))?
-                .ok_or_else(|| RpcError::new("Automation run missing"))
+            status_of(&db, &run_id)
         };
         let dispatched: Result<(), RpcError> = async {
             if status()?["status"] != "running" {
@@ -1444,6 +1558,15 @@ fn start_automation(
                         .await;
                     return Err(err);
                 }
+                if owns_thread {
+                    let id = auto_definition["id"].as_str().unwrap_or_default();
+                    let db = state_exec.db.as_ref().and_then(|db| db.lock().ok());
+                    if let Some(db) = db {
+                        db.set_automation_thread(id, &auto_thread_id)
+                            .map_err(|e| RpcError::new(e.to_string()))?;
+                        publish_finished_run(&state_exec, &db, status_of(&db, &run_id)?);
+                    }
+                }
             }
             if status()?["status"] == "running" {
                 let turn_cmd = json!({
@@ -1488,6 +1611,37 @@ fn start_automation(
     Ok(json!({ "run": run }))
 }
 
+/// Fails the runs that take longer than their automation allows, and stops their turns.
+async fn stop_automation_runs_over_time(state: &AppState) {
+    let mut stopped = Vec::new();
+    if let Some(db) = state.db.as_ref().and_then(|db| db.lock().ok()) {
+        let late = db.automation_runs_over_time().unwrap_or_else(|error| {
+            tracing::warn!(%error, "Could not list automation runs over time");
+            Vec::new()
+        });
+        for (run, limit) in late {
+            let id = run["id"].as_str().unwrap_or_default();
+            let summary = format!("Automation run exceeded its {limit}-second runtime limit.");
+            match db.finish_automation_run(id, None, "failed", Some(&summary)) {
+                Ok(Some(run)) => {
+                    publish_finished_run(state, &db, run.clone());
+                    stopped.push(run);
+                }
+                Ok(None) => {}
+                Err(error) => tracing::warn!(%error, "Could not end an automation run over time"),
+            }
+        }
+    }
+    for run in stopped {
+        let place = run["threadId"].as_str().zip(run["messageId"].as_str());
+        if let Some((thread, message)) = place {
+            if let Err(error) = interrupt_automation_message(state, thread, message).await {
+                tracing::warn!(error = %error.message, "Could not stop an automation turn");
+            }
+        }
+    }
+}
+
 /// Background scheduler that polls due enabled automations every 30s and triggers runs.
 pub fn spawn_automation_scheduler(state: AppState) {
     // Started here because main.rs only starts this scheduler: flows left running before a
@@ -1522,6 +1676,7 @@ pub fn spawn_automation_scheduler(state: AppState) {
             interval.tick().await;
             let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
             settle_automation_turns(&state, None);
+            stop_automation_runs_over_time(&state).await;
             let due_ids: Vec<String> = state
                 .db
                 .as_ref()
@@ -1534,6 +1689,7 @@ pub fn spawn_automation_scheduler(state: AppState) {
                         && a.next_run_at
                             .as_deref()
                             .is_some_and(|next| !next.is_empty() && next <= now.as_str())
+                        && !automation_stop::is_checking(&a.automation_id)
                 })
                 .map(|a| a.automation_id)
                 .collect();
@@ -1563,6 +1719,7 @@ const FLOW_ACTOR: &str = "saint";
 const FLOW_USER: &str = "user";
 
 mod automation_envelope;
+mod automation_stop;
 mod terminals;
 pub(crate) mod automation_environment;
 pub(crate) mod flow_gate;
@@ -5406,6 +5563,136 @@ pub(crate) mod tests {
             RpcOutcome::Unary(res) => res,
             RpcOutcome::Stream(_) => panic!("expected unary outcome for {method}"),
         }
+    }
+
+    #[tokio::test]
+    async fn automation_runs_end_after_their_time_or_with_their_server() {
+        let (state, tmp) = test_state();
+        gate_project(&state, &tmp);
+        let limits = json!({
+            "maxRuntimeSeconds": 60, "stopAfterConsecutiveFailures": 1, "enabled": true,
+            "worktreeMode": "local",
+        });
+        let run = run_test_automation(&state, limits).await;
+        let ended = |run: &Value| run["status"] != "running";
+        wait_for_automation_run(&state, run["id"].as_str().unwrap(), ended).await;
+        let id = run["automationId"].as_str().unwrap();
+        let db = || state.db.as_ref().unwrap().lock().unwrap();
+        let update = json!({ "id": id, "enabled": true });
+        call_unary(&state, "automation.update", update)
+            .await
+            .unwrap();
+        let add = |run: &str, status: &str| {
+            db().create_automation_run(run, id, "p-1", None, None, status, None, None, None, "{}")
+                .unwrap();
+        };
+        add("slow", "running");
+        stop_automation_runs_over_time(&state).await;
+        let read = |run: &str| db().get_automation_run_json(run).unwrap().unwrap();
+        assert_eq!(read("slow")["status"], "running");
+        db().connection()
+            .execute(
+                "UPDATE automation_runs SET started_at='2026-01-01T00:00:00.000Z' WHERE run_id='slow'",
+                [],
+            )
+            .unwrap();
+        stop_automation_runs_over_time(&state).await;
+        let slow = read("slow");
+        assert_eq!(slow["status"], "failed");
+        let summary = slow["result"]["summary"].as_str().unwrap();
+        assert!(summary.starts_with("Automation run exceeded its 60-second runtime limit."));
+        assert!(summary.ends_with("consecutive failed runs."), "{summary}");
+        let def = db().get_automation_json(id).unwrap().unwrap();
+        assert_eq!(def["disabledReason"], "failures");
+
+        // No turn ever started for these, so nothing else would end them.
+        add("left", "running");
+        add("planned", "pending");
+        assert_eq!(db().interrupt_abandoned_automation_runs().unwrap(), 2);
+        assert_eq!(read("left")["status"], "interrupted");
+        assert_eq!(read("planned")["status"], "interrupted");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn dedicated_automations_go_on_in_their_thread_once_it_is_free() {
+        let (state, tmp) = test_state();
+        gate_project(&state, &tmp);
+        let use_codex = |enabled: bool| {
+            let mut settings = super::super::server_and_provider::load_settings(&state);
+            settings["providers"]["codex"] =
+                json!({ "enabled": enabled, "binaryPath": tmp.join("no-codex") });
+            *state.settings_cache.write().unwrap() = Some(settings);
+        };
+        use_codex(true);
+        let extra = json!({
+            "mode": "dedicated", "worktreeMode": "local", "acknowledgedRisks": ["local-checkout"],
+        });
+        let first = run_test_automation(&state, extra).await;
+        let ended = |run: &Value| run["status"] != "running";
+        wait_for_automation_run(&state, first["id"].as_str().unwrap(), ended).await;
+        let id = first["automationId"].as_str().unwrap();
+        let db = || state.db.as_ref().unwrap().lock().unwrap();
+        let def = db().get_automation_json(id).unwrap().unwrap();
+        assert_eq!(def["targetThreadId"], first["threadId"]);
+        let again = run_automation_now(&state, id).unwrap()["run"].clone();
+        assert_eq!(again["threadId"], first["threadId"]);
+        assert!(again["threadCreateCommandId"].is_null());
+
+        // While that run is at work a scheduled one waits, but not for ever.
+        let thread = first["threadId"].as_str().unwrap();
+        db().create_automation_run(
+            "busy",
+            id,
+            "p-1",
+            Some(thread),
+            None,
+            "running",
+            None,
+            None,
+            None,
+            "{}",
+        )
+        .unwrap();
+        let ask = |def: &Value, now: &str| {
+            let planned = "2026-01-01T10:00:00.000Z";
+            match scheduled_occurrence(&state, &db(), def, planned, now).unwrap() {
+                Occurrence::Run => "run".to_string(),
+                Occurrence::Wait => "wait".to_string(),
+                Occurrence::Skip(reason) => reason,
+            }
+        };
+        assert_eq!(ask(&def, "2026-01-01T10:00:20.000Z"), "wait");
+        assert_eq!(
+            ask(&def, "2026-01-01T10:11:00.000Z"),
+            "Target thread has an active automation run."
+        );
+
+        // The scheduler is always some seconds late: that is not a missed run.
+        let alone = json!({
+            "id": "x", "mode": "standalone", "misfirePolicy": "skip",
+            "schedule": { "type": "once" }, "modelSelection": { "provider": "codex" },
+        });
+        assert_eq!(ask(&alone, "2026-01-01T10:00:20.000Z"), "run");
+        assert_eq!(
+            ask(&alone, "2026-01-01T10:02:00.000Z"),
+            "Scheduled occurrence was missed."
+        );
+        use_codex(false);
+        assert_eq!(ask(&alone, "2026-01-01T10:00:20.000Z"), "wait");
+        assert!(ask(&def, "2026-01-01T10:00:20.000Z").contains("is disabled"));
+        let refused = run_automation_now(&state, id).unwrap_err();
+        assert!(refused.message.starts_with("Automation is paused because "));
+
+        // Another mode lets the thread go, and a dedicated one never takes a foreign thread.
+        let update = |payload: Value| call_unary(&state, "automation.update", payload);
+        let kept = update(json!({ "id": id, "mode": "dedicated", "targetThreadId": "other" }));
+        assert_eq!(kept.await.unwrap()["targetThreadId"], first["threadId"]);
+        let freed = update(json!({ "id": id, "mode": "standalone" }))
+            .await
+            .unwrap();
+        assert!(freed["targetThreadId"].is_null());
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[tokio::test]

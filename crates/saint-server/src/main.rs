@@ -2,7 +2,7 @@ use std::net::SocketAddr;
 
 use saint_server::{auth, build_router, config::ServerConfig, AppState};
 use tokio::net::TcpListener;
-use tracing_subscriber::EnvFilter;
+use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
 
 #[tokio::main]
 async fn main() {
@@ -27,8 +27,12 @@ async fn main() {
     }
     saint_server::path_env::hydrate_process_path();
 
-    tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
+    // A log line that cannot be written is dropped. Reporting it would panic when a desktop app
+    // that died took both pipes along, and the shutdown after it must still run.
+    let lines = tracing_subscriber::fmt::layer().log_internal_errors(false);
+    tracing_subscriber::registry()
+        .with(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
+        .with(lines)
         .init();
 
     // Every process the server starts dies with it, however it exits, so provider CLIs never
@@ -112,10 +116,20 @@ async fn main() {
 
     let state_for_idle = state.clone();
     let app = build_router(state);
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal(state_for_idle))
-        .await
-        .expect("axum serve");
+    let (closing, closed) = tokio::sync::oneshot::channel();
+    let signal = async {
+        shutdown_signal(state_for_idle).await;
+        let _ = closing.send(());
+    };
+    let serving = axum::serve(listener, app).with_graceful_shutdown(signal);
+    tokio::select! {
+        served = serving => served.expect("axum serve"),
+        // A connection that never ends must not keep the rest from being cleaned up.
+        () = async {
+            let _ = closed.await;
+            tokio::time::sleep(CLOSE_LIMIT).await;
+        } => {}
+    }
     if config.upstream_url.is_none() {
         saint_server::external_mcp_runtime::clear(&config);
     }
@@ -124,7 +138,12 @@ async fn main() {
     gitlab_auth_for_shutdown.dispose_all().await;
     state_for_shutdown.stop_shared_mcp_servers().await;
     terminal_for_shutdown.close_all();
+    // Returning would wait for the read of the desktop app's pipe, which may never end.
+    std::process::exit(0);
 }
+
+/// How long open connections get to end. The desktop app waits four seconds in all.
+const CLOSE_LIMIT: std::time::Duration = std::time::Duration::from_secs(1);
 
 async fn shutdown_signal(state: AppState) {
     let ctrl_c = async {
@@ -163,12 +182,16 @@ async fn shutdown_signal(state: AppState) {
         }
     };
 
-    let idle_exit = saint_server::idle_exit::wait(state);
+    let quit = state.quit.clone();
+    let idle_exit = saint_server::idle_exit::wait(state.clone());
 
     tokio::select! {
         _ = ctrl_c => tracing::info!("saint-server received SIGINT"),
         _ = terminate => tracing::info!("saint-server received SIGTERM"),
         _ = parent_stdin_eof => tracing::info!("saint-server parent stdin closed; shutting down"),
+        () = quit.notified() => tracing::info!("the desktop app asked saint-server to quit"),
         _ = idle_exit => tracing::info!("saint-server had no clients or work for a while; shutting down"),
     }
+    // Now, not after the last connection closed: the desktop app does not wait that long.
+    let _ = tokio::task::spawn_blocking(move || state.stop_agents()).await;
 }

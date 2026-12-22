@@ -9,4 +9,5 @@ description = "Native Git read-only hot paths and worktree helpers for saint-ser
 
 [dependencies]
 serde = { workspace = true }
+tempfile = { workspace = true }
 thiserror = { workspace = true }

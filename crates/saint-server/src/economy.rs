@@ -6,6 +6,7 @@ use crate::{
     rpc::server_and_provider::{economy_reading, economy_settings},
     AppState,
 };
+use saint_providers::process_tree::Members;
 use serde_json::Value;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -31,8 +32,8 @@ struct Cpu {
 pub(crate) struct Monitor {
     samples: Mutex<VecDeque<Value>>,
     cpu: Mutex<Cpu>,
-    /// The thread each provider process was started for.
-    owners: Mutex<HashMap<u32, String>>,
+    /// The thread each provider process was started for, and the process itself.
+    owners: Mutex<HashMap<u32, (String, Members)>>,
 }
 
 fn open<T>(value: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -43,7 +44,16 @@ impl Monitor {
     /// Called right after a thread's own provider process started.
     pub fn own(&self, pid: Option<u32>, thread: &str) {
         if let Some(pid) = pid {
-            open(&self.owners).insert(pid, thread.to_owned());
+            let process = Members::of(pid);
+            open(&self.owners).insert(pid, (thread.to_owned(), process));
+        }
+    }
+
+    /// Stops every agent with the commands it runs. They would outlive this server otherwise:
+    /// an agent starts its commands in sessions of their own.
+    pub fn stop_agents(&self) {
+        for (_, process) in open(&self.owners).values() {
+            process.kill();
         }
     }
 
@@ -51,7 +61,10 @@ impl Monitor {
     pub fn owners(&self, running: &[u32]) -> HashMap<u32, String> {
         let mut owners = open(&self.owners);
         owners.retain(|pid, _| running.contains(pid));
-        owners.clone()
+        let named = owners
+            .iter()
+            .map(|(pid, (thread, _))| (*pid, thread.clone()));
+        named.collect()
     }
 
     pub fn samples(&self) -> Vec<Value> {

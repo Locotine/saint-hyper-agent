@@ -216,6 +216,8 @@ pub struct AppState {
     /// Stdio MCP servers that every agent shares.
     pub(crate) mcp_hub: Arc<mcp_hub::McpHub>,
     pub(crate) economy: Arc<economy::Monitor>,
+    /// Asks this server to shut down, as the desktop app does when it quits.
+    pub quit: Arc<tokio::sync::Notify>,
     pub(crate) github: Arc<github::GitHub>,
     pub(crate) turn_checkouts: Arc<thread_git_metadata::TurnCheckouts>,
     pub(crate) held_turns: Arc<rpc::orchestration::cache_review::HeldTurns>,
@@ -428,6 +430,7 @@ impl AppState {
             fast_tools_grants: Default::default(),
             mcp_hub: Default::default(),
             economy: Default::default(),
+            quit: Default::default(),
             github: Default::default(),
             claude_processes: Default::default(),
             connector_bridge: Default::default(),
@@ -444,6 +447,11 @@ impl AppState {
         tokio::task::spawn_blocking(move || {
             let _ = crate::rpc::server_and_provider::build_config_payload(&state);
         });
+    }
+
+    /// Stops every running agent and its commands, before this process ends.
+    pub fn stop_agents(&self) {
+        self.economy.stop_agents();
     }
 
     /// Stops the MCP servers the agents share, before this process ends.

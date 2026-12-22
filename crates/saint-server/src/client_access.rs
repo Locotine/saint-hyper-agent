@@ -693,12 +693,13 @@ fn temporary_directory_roots() -> Vec<PathBuf> {
     roots
 }
 
-fn codex_generated_image_roots(home_dir: &Path) -> Vec<PathBuf> {
+/// Where Codex keeps the images it makes, and Saint the proofs an agent embeds in chat.
+pub(crate) fn codex_generated_images_root(home_dir: &Path) -> PathBuf {
     let home = std::env::var_os("CODEX_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| home_dir.join(".codex"));
-    vec![home.join("generated_images")]
+    home.join("generated_images")
 }
 
 pub(crate) fn is_supported_local_image_path(path: &Path) -> bool {
@@ -774,7 +775,7 @@ pub fn client_may_create_preview_grant(
             .iter()
             .map(|root| root.join(SCRATCH_WORKSPACES_DIRNAME)),
     );
-    preview_roots.extend(codex_generated_image_roots(home_dir));
+    preview_roots.push(codex_generated_images_root(home_dir));
     if is_supported_local_image_path(&canonical) {
         preview_roots.extend(antigravity_brain_image_roots(home_dir));
     }

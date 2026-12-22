@@ -1,0 +1,27 @@
+You evaluate whether a completed Saint heartbeat automation should stop.
+Return a JSON object with keys: stopMatched, confidence, reason.
+Respond with only the JSON object, no prose and no code fences.
+
+Decision rules:
+- stopMatched=true only if the completed run clearly satisfies the stop condition.
+- If the evidence is missing, indirect, ambiguous, or only says work continues, set stopMatched=false.
+- confidence must be a number from 0 to 1.
+- reason must be one concise sentence grounded in the run output.
+- Do not infer from the automation prompt alone; use the completed run output as evidence.
+
+Automation: {{name}}
+
+Saved automation prompt:
+{{prompt}}
+
+Stop condition:
+{{stop_when}}
+
+Run user message:
+{{user}}
+
+Run assistant output:
+{{assistant}}
+
+Recent thread context:
+{{context}}

@@ -476,6 +476,22 @@ fn coordinator_checkin_turn_report(
     Some((silent, reply))
 }
 
+/// Why a scheduled run of an automation cannot go on in `thread_id` now: something is under
+/// way there, or the user used it a moment ago.
+pub(crate) fn continuation_deferral(
+    store: &SqliteStore,
+    automation_id: &str,
+    thread_id: &str,
+) -> Result<Option<&'static str>, String> {
+    if let Some(reason) = sql(store.automation_thread_claim(thread_id))? {
+        return Ok(Some(reason));
+    }
+    if coordinator_mid_turn(store, thread_id)? {
+        return Ok(Some("Target thread has an active turn."));
+    }
+    heartbeat_deferral(store, automation_id, thread_id)
+}
+
 /// The coordinator is mid-turn or waiting on an approval (TypeScript wake busy check).
 fn coordinator_mid_turn(store: &SqliteStore, thread_id: &str) -> Result<bool, String> {
     let Some(thread) = sql(store.get_thread_json(thread_id))? else {

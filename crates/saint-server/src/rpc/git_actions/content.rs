@@ -20,7 +20,7 @@ pub(super) struct Commit {
     pub branch: Option<String>,
 }
 
-pub(super) fn limit(text: &str, max: usize) -> String {
+pub(in crate::rpc) fn limit(text: &str, max: usize) -> String {
     match text.char_indices().nth(max) {
         Some((end, _)) => format!("{}\n\n[truncated]", &text[..end]),
         None => text.to_owned(),

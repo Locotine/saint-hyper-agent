@@ -56,6 +56,17 @@ pub fn settle_previous_process(state: &AppState) -> Result<(), SqliteStoreError>
     for thread in &threads {
         settle_thread(state, db, thread)?;
     }
+    // After the turns: a run ends the way its turn did.
+    let runs = db
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .interrupt_abandoned_automation_runs()?;
+    if runs > 0 {
+        tracing::info!(
+            runs,
+            "Ended the automation runs of the previous server process"
+        );
+    }
     if !(requests.is_empty() && threads.is_empty() && tasks.is_empty()) {
         tracing::info!(
             requests = requests.len(),

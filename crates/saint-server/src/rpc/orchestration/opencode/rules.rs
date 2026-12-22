@@ -65,11 +65,9 @@ pub(super) fn request_type(permission: &str) -> &'static str {
     }
 }
 
-/// Whether a permission names a tool of Saint's gateway, `saint_` before the tool's own name.
-pub(super) fn is_saint_tool(permission: &str) -> bool {
-    permission
-        .strip_prefix("saint_")
-        .is_some_and(crate::provider_requests::is_saint_tool)
+/// The name of a gateway tool of Saint in a permission, which puts `saint_` before it.
+pub(super) fn saint_tool(permission: &str) -> Option<&str> {
+    permission.strip_prefix("saint_")
 }
 
 fn question_id(index: usize, question: &Value) -> String {
@@ -215,7 +213,7 @@ mod tests {
         assert_eq!(picked["modelID"], "Qwen/Qwen4-32B");
         assert_eq!(model(Some("default")), Ok(None));
         assert!(model(Some("gpt")).is_err());
-        assert!(is_saint_tool("saint_saint_list_projects") && !is_saint_tool("saint_"));
-        assert!(!is_saint_tool("bash"));
+        assert_eq!(saint_tool("saint_saint_list"), Some("saint_list"));
+        assert_eq!(saint_tool("bash"), None);
     }
 }

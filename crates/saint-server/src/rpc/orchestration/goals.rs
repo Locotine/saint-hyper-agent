@@ -198,7 +198,7 @@ fn begin(state: &Arc<AppState>, thread_id: &str) {
     if !ready || cache_review::is_open(state, thread_id) {
         return release();
     }
-    let (model_selection, runtime_mode, interaction_mode, cwd, _) =
+    let (model_selection, runtime_mode, interaction_mode, cwd) =
         resolve_thread_execution_context(state, thread_id, &Value::Null);
     if cache_review::needed(state, thread_id, &model_selection, CONTINUE, None).is_some() {
         // There is no message to hold for an answer, so the large request is not sent at all.

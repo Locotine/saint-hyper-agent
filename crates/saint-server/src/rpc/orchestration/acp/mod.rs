@@ -34,7 +34,7 @@ use super::{
     user_requests::{answered_any, Answered, Asker, UserRequests},
 };
 use crate::{
-    provider_requests as requests,
+    provider_requests::{self as requests, SaintTools},
     provider_runtime::{AssistantSegment, ReasoningTracker},
     AppState,
 };
@@ -198,7 +198,7 @@ struct Client<'a> {
     replaying: bool,
     /// The turn is over; the agent only has to stop.
     leaving: bool,
-    allow_saint_tools: bool,
+    saint_tools: SaintTools,
     plan_taken: bool,
     failed_tool: Option<String>,
     /// All a planning turn said, across its messages.
@@ -392,7 +392,9 @@ impl<'a> Client<'a> {
             Some("cancel")
         } else if turn.plan_mode {
             Some("decline")
-        } else if self.allow_saint_tools && requests::is_acp_saint_tool(params) {
+        } else if requests::saint_tool_of_acp(params)
+            .is_some_and(|tool| self.saint_tools.allow(&tool))
+        {
             Some("once")
         } else {
             (turn.runtime_mode == "full-access").then_some("accept")
@@ -856,7 +858,7 @@ pub(crate) async fn run_turn(
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     // Stop the whole tree (npm shim -> node) with the child, not just the shim.
-    let (mut child, _tree) = match crate::provider_runtime::spawn_agent(turn.state, &mut command) {
+    let (mut child, tree) = match crate::provider_runtime::spawn_agent(turn.state, &mut command) {
         Ok(spawned) => spawned,
         Err(error) => {
             return Outcome::Unavailable(format!("Failed to start {NAME} over ACP: {error}"));
@@ -873,12 +875,11 @@ pub(crate) async fn run_turn(
         let _ = stderr.read_to_end(&mut said).await;
         String::from_utf8_lossy(&said).trim().to_string()
     });
-    // The gateway authorizes the calls of an active group's coordinator itself.
-    let db = turn.state.db.as_ref().and_then(|db| db.lock().ok());
-    let coordinates = db.is_some_and(|db| {
-        db.is_active_project_agent_coordinator(turn.thread_id)
-            .unwrap_or(false)
-    });
+    let saint_tools = if turn.gateway.is_some() {
+        SaintTools::of(turn.state, turn.thread_id, turn.turn_id)
+    } else {
+        SaintTools::Ask
+    };
     let mut client = Client {
         turn,
         out,
@@ -893,7 +894,7 @@ pub(crate) async fn run_turn(
         calls: Default::default(),
         replaying: false,
         leaving: false,
-        allow_saint_tools: coordinates && turn.gateway.is_some(),
+        saint_tools,
         plan_taken: false,
         failed_tool: None,
         plan_text: String::new(),
@@ -921,12 +922,18 @@ pub(crate) async fn run_turn(
         },
         Err(stop) => Err(stop),
     };
-    if prompting && matches!(ended, Err(Stop::Interrupted | Stop::TimedOut(_))) {
+    // Before it is asked to stop: a command it leaves behind can no longer be found then.
+    let stopped = matches!(ended, Err(Stop::Interrupted | Stop::TimedOut(_)));
+    let members = stopped.then(|| tree.members());
+    if prompting && stopped {
         client.leave(client.next_id - 1).await;
     }
     let answered = !client.out.text.is_empty() || client.out.segment.sealed_any;
     drop(client);
     let _ = child.kill().await;
+    if let Some(members) = members {
+        members.kill();
+    }
     let failed = |message: String| {
         if greeted {
             Outcome::Failed(message)

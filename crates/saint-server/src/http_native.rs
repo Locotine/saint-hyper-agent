@@ -1576,7 +1576,10 @@ pub async fn post_attachment_cancel(
     resp
 }
 
-pub async fn post_desktop_shutdown(headers: HeaderMap) -> Response {
+pub async fn post_desktop_shutdown(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response {
     let Ok(expected) = std::env::var("SAINT_DESKTOP_SHUTDOWN_TOKEN") else {
         return (StatusCode::NOT_FOUND, Json(json!({ "error": "Not Found" }))).into_response();
     };
@@ -1591,10 +1594,7 @@ pub async fn post_desktop_shutdown(headers: HeaderMap) -> Response {
         )
             .into_response();
     }
-    tokio::spawn(async {
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        std::process::exit(0);
-    });
+    state.quit.notify_one();
     (StatusCode::ACCEPTED, Json(json!({ "accepted": true }))).into_response()
 }
 

@@ -13,6 +13,7 @@ mod completion_delivery;
 mod context_pressure;
 pub(crate) mod create_threads;
 mod creation_input;
+pub(crate) use creation_input::prompt_title_fallback;
 mod delegated_attachments;
 mod project_agent_input;
 pub(crate) use completion_delivery::{claim_creator_context, spawn_completion_delivery};
@@ -20,6 +21,7 @@ pub(crate) use create_threads::recover_interrupted_operations as recover_interru
 pub(crate) use diagnostic_tools::read_owner_page as read_owner_thread_diagnostics;
 pub(crate) use hub_work::spawn_hub_work_queue;
 pub(crate) use thread_read_tools::is_ordinary_project;
+mod browser_tools;
 mod check_log;
 pub(crate) mod code_mode;
 mod diagnostic_tools;
@@ -126,6 +128,8 @@ const PROVIDER_SESSION_CAPABILITIES: &[&str] = &[
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ToolGroup {
     Automation,
+    /// Its results can hold an image, so its module builds the whole MCP result.
+    Browser,
     Create,
     HubWork,
     Diagnostics,
@@ -312,6 +316,7 @@ fn tools() -> &'static [GatewayTool] {
         tools.extend(sap_tools::tools());
         // TypeScript serves the browser and editor tools, the fast file tools, the kanban
         // tools, then the to-do tools.
+        tools.extend(browser_tools::tools());
         tools.extend(editor_tools::tools());
         tools.extend(fast_file_tools::tools());
         tools.extend(kanban_tools::tools());
@@ -464,6 +469,10 @@ pub(crate) async fn call(
     }
     let args = if args.is_object() { args } else { json!({}) };
     let scope = scope_of_caller(state, caller);
+    if tool.group == ToolGroup::Browser {
+        let call = browser_tools::call(state, caller, name, &args);
+        return Some(CALLER_SCOPE.scope(scope, call).await);
+    }
     let outcome = CALLER_SCOPE
         .scope(scope, dispatch(state, caller, tool.group, name, &args))
         .await;
@@ -486,7 +495,9 @@ async fn dispatch(
         ToolGroup::HubWork => hub_work::call(state, caller, name, args).await,
         ToolGroup::Diagnostics => diagnostic_tools::call(state, caller, name, args).await,
         ToolGroup::Editor => editor_tools::call(state, caller, name, args).await,
-        ToolGroup::External => Err(format!("Unknown Saint tool \"{name}\".").into()),
+        ToolGroup::Browser | ToolGroup::External => {
+            Err(format!("Unknown Saint tool \"{name}\".").into())
+        }
         ToolGroup::FastFile => fast_file_tools::call(state, caller, name, args).await,
         ToolGroup::Flow => flow_tools::call(state, caller, name, args).await,
         ToolGroup::ThreadRead => thread_read_tools::call(state, caller, name, args).await,

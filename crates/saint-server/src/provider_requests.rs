@@ -5,6 +5,8 @@
 
 use serde_json::{json, Map, Value};
 
+use crate::AppState;
+
 const MAX_DETAIL_CHARS: usize = 2_000;
 const MAX_DISPLAYED_PARAMS: usize = 12;
 pub(crate) const ELICITATION: &str = "mcpServer/elicitation/request";
@@ -71,7 +73,17 @@ pub(crate) fn claude_request_detail(tool: &str, input: &Value) -> String {
         let command: String = command.chars().take(400).collect();
         return format!("{tool}: {}", command.trim_end());
     }
-    let shown = crate::thread_diagnostics::sanitize_diagnostic_value(input).to_string();
+    let input = crate::thread_diagnostics::sanitize_diagnostic_value(input);
+    let Some(fields) = input.as_object() else {
+        return format!("{tool}: {}", truncated(&input.to_string(), 400, "..."));
+    };
+    // The path leads, or a long text before it would push it out of the shown part.
+    let names_file = |key: &str| matches!(key, "file_path" | "notebook_path" | "path" | "filepath");
+    let (paths, rest): (Vec<_>, Vec<_>) = fields.iter().partition(|(key, _)| names_file(key));
+    let shown: Vec<String> = (paths.into_iter().chain(rest))
+        .map(|(key, value)| format!("{}:{value}", json!(key)))
+        .collect();
+    let shown = format!("{{{}}}", shown.join(","));
     format!("{tool}: {}", truncated(&shown, 400, "..."))
 }
 
@@ -237,11 +249,54 @@ pub(crate) fn is_mcp_tool_approval(params: &Value) -> bool {
     params["_meta"]["codex_approval_kind"] == "mcp_tool_call"
 }
 
-/// Whether an approval asks to run one of Saint's own gateway tools, which check each call
-/// themselves. Codex builds that leave the tool name out still send the generated message.
-pub(crate) fn is_saint_tool_approval(method: &str, params: &Value) -> bool {
+/// Which of Saint's own gateway tools a turn runs without asking. The gateway checks each call.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum SaintTools {
+    Ask,
+    /// A turn an automation started: nobody may be there to approve what its prompt demands.
+    /// Both tools write only to the automation that owns the turn.
+    AutomationRun,
+    /// The coordinator of an active group.
+    All,
+}
+
+impl SaintTools {
+    pub fn of(state: &AppState, thread_id: &str, turn_id: &str) -> Self {
+        let Some(db) = state.db.as_ref().and_then(|db| db.lock().ok()) else {
+            return Self::Ask;
+        };
+        let coordinates = db.is_active_project_agent_coordinator(thread_id);
+        if coordinates.unwrap_or(false) {
+            return Self::All;
+        }
+        let run = db.active_automation_run_for_thread(thread_id);
+        let asked = db.turn_pending_message_id(thread_id, turn_id);
+        match (run, asked) {
+            (Ok(Some(run)), Ok(Some(Some(message)))) if run["messageId"] == message.as_str() => {
+                Self::AutomationRun
+            }
+            _ => Self::Ask,
+        }
+    }
+
+    /// `tool` is the gateway's own name of it, `saint_…`.
+    pub fn allow(self, tool: &str) -> bool {
+        match self {
+            Self::Ask => false,
+            Self::AutomationRun => matches!(
+                tool,
+                "saint_update_automation_memory" | "saint_report_automation_result"
+            ),
+            Self::All => is_saint_tool(tool),
+        }
+    }
+}
+
+/// The gateway tool of Saint an approval asks to run. Codex builds that leave the tool name
+/// out still send the generated message.
+pub(crate) fn saint_tool_of_approval<'a>(method: &str, params: &'a Value) -> Option<&'a str> {
     if method != ELICITATION || !is_mcp_tool_approval(params) || params["serverName"] != "saint" {
-        return false;
+        return None;
     }
     let message = params["message"].as_str().unwrap_or_default();
     let name = text(&params["_meta"]["tool_name"]).or_else(|| {
@@ -249,16 +304,16 @@ pub(crate) fn is_saint_tool_approval(method: &str, params: &Value) -> bool {
             .strip_prefix("Allow the saint MCP server to run tool \"")?
             .strip_suffix("\"?")
     });
-    name.is_some_and(is_saint_tool)
+    name.filter(|name| is_saint_tool(name))
 }
 
-pub(crate) fn is_saint_tool(name: &str) -> bool {
+fn is_saint_tool(name: &str) -> bool {
     name.starts_with("saint_") && name.chars().all(|c| c.is_ascii_lowercase() || c == '_')
 }
 
 /// The same for an ACP permission request, whose title is only text for people: the tool's own
 /// name decides, and a shell command is never one.
-pub(crate) fn is_acp_saint_tool(params: &Value) -> bool {
+pub(crate) fn saint_tool_of_acp(params: &Value) -> Option<String> {
     let call = &params["toolCall"];
     let named = |fields: &Value| {
         let keys = ["_toolName", "toolName", "tool_name"];
@@ -266,8 +321,9 @@ pub(crate) fn is_acp_saint_tool(params: &Value) -> bool {
             .find_map(|key| text(&fields[*key]).map(str::to_lowercase))
     };
     let name = named(&call["rawInput"]).or_else(|| named(&call["metadata"]));
-    let name = name.as_deref().unwrap_or_default();
-    call["kind"] != "execute" && is_saint_tool(name.strip_prefix("mcp__saint__").unwrap_or(name))
+    let name = name.filter(|_| call["kind"] != "execute")?;
+    let name = name.strip_prefix("mcp__saint__").unwrap_or(&name);
+    is_saint_tool(name).then(|| name.to_string())
 }
 
 fn persists_for_session(params: &Value) -> bool {
@@ -361,17 +417,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_long_write_still_names_its_file() {
+        let input = json!({ "content": "x".repeat(900), "file_path": "/repo/a.md" });
+        let detail = claude_request_detail("Write", &input);
+        assert!(detail.starts_with(r#"Write: {"file_path":"/repo/a.md","content":"xx"#));
+        assert!(detail.ends_with("..."));
+        let short = json!({ "pattern": "a\"b", "path": "/repo" });
+        let detail = claude_request_detail("Grep", &short);
+        let shown = detail.strip_prefix("Grep: ").unwrap();
+        assert_eq!(serde_json::from_str::<Value>(shown).unwrap(), short);
+    }
+
+    #[test]
     fn only_a_saint_tool_is_a_saint_tool_approval() {
         let ask = |server: &str, message: &str| {
             let params = json!({ "serverName": server, "message": message,
                 "_meta": { "codex_approval_kind": "mcp_tool_call" } });
-            is_saint_tool_approval(ELICITATION, &params)
+            saint_tool_of_approval(ELICITATION, &params).is_some()
         };
         let run = |tool: &str| format!("Allow the saint MCP server to run tool \"{tool}\"?");
         assert!(ask("saint", &run("saint_list_threads")));
         assert!(!ask("other", &run("saint_list_threads")));
         assert!(!ask("saint", &run("saint_x\"? or \"y")));
         assert!(!ask("saint", "Allow saint_list_threads"));
+    }
+
+    #[test]
+    fn an_automation_run_only_skips_the_approval_of_its_own_two_tools() {
+        let run = SaintTools::AutomationRun;
+        assert!(run.allow("saint_update_automation_memory"));
+        assert!(run.allow("saint_report_automation_result"));
+        assert!(!run.allow("saint_create_automation") && !run.allow("saint_send_message"));
+        assert!(!SaintTools::Ask.allow("saint_report_automation_result"));
+        assert!(SaintTools::All.allow("saint_list_threads") && !SaintTools::All.allow("bash"));
     }
 
     #[test]

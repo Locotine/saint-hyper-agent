@@ -23,6 +23,7 @@ use std::{
 };
 
 use base64::Engine;
+use saint_providers::process_tree::Members;
 use serde_json::{json, Value};
 use tokio::{sync::oneshot, task::JoinHandle, time::Instant};
 
@@ -32,7 +33,7 @@ use super::{
     emit_activity, emit_tasks, emit_tool_row,
     user_requests::{Answered, Asker, UserRequests},
 };
-use crate::{codex_notices, AppState};
+use crate::{codex_notices, provider_requests::SaintTools, AppState};
 use server::{error_message, Events, NoServer, Refused, Server};
 
 const NAME: &str = "OpenCode";
@@ -206,7 +207,7 @@ struct Session<'a> {
     open: UserRequests<Asked>,
     /// Requests that got their answer, which OpenCode may still list for a moment.
     answered: HashSet<String>,
-    allow_saint_tools: bool,
+    saint_tools: SaintTools,
     /// The last step ended in a tool call, so another should follow.
     expects_step: bool,
     refused_tool: bool,
@@ -468,7 +469,7 @@ impl<'a> Session<'a> {
             Some("reject")
         } else {
             let allowed = turn.runtime_mode == "full-access"
-                || (self.allow_saint_tools && rules::is_saint_tool(name));
+                || rules::saint_tool(name).is_some_and(|tool| self.saint_tools.allow(tool));
             allowed.then_some("once")
         };
         if let Some(reply) = decided {
@@ -990,11 +991,14 @@ impl<'a> Session<'a> {
             command.abort();
         }
         self.open.drain();
+        // Saint's own server only. What a command leaves behind can no longer be found later.
+        let members = self.server.pid().map(Members::of).unwrap_or_default();
         let children = self.work.running().filter(|id| **id != self.id);
         let sessions = std::iter::once(&self.id).chain(children);
         let stopped = sessions.map(|session| self.server.abort(session));
         let stopped = futures_util::future::join_all(stopped);
         let _ = tokio::time::timeout(LEAVE_LIMIT, stopped).await;
+        members.kill();
     }
 }
 
@@ -1026,12 +1030,11 @@ pub(crate) async fn run_turn(
         }
     };
     turn.state.economy.own(server.pid(), turn.thread_id);
-    // The gateway authorizes the calls of an active group's coordinator itself.
-    let db = turn.state.db.as_ref().and_then(|db| db.lock().ok());
-    let coordinates = db.is_some_and(|db| {
-        db.is_active_project_agent_coordinator(turn.thread_id)
-            .unwrap_or(false)
-    });
+    let saint_tools = if turn.gateway.is_some() && server.is_own() {
+        SaintTools::of(turn.state, turn.thread_id, turn.turn_id)
+    } else {
+        SaintTools::Ask
+    };
     let mut session = Session {
         turn,
         out,
@@ -1053,7 +1056,7 @@ pub(crate) async fn run_turn(
         rules: Vec::new(),
         open: UserRequests::default(),
         answered: HashSet::new(),
-        allow_saint_tools: coordinates && turn.gateway.is_some() && server.is_own(),
+        saint_tools,
         expects_step: false,
         refused_tool: false,
         working: false,

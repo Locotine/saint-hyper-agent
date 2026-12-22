@@ -28,8 +28,7 @@ pub(super) struct Asker<'a> {
     pub thread_id: &'a str,
     pub turn_id: &'a str,
     pub runtime_mode: &'a str,
-    /// The gateway authorizes the calls of an active group's coordinator itself.
-    pub allow_saint_tools: bool,
+    pub saint_tools: requests::SaintTools,
 }
 
 pub(super) enum Answer {
@@ -112,7 +111,9 @@ impl ClaudeRequests {
             }
             _ if asker.runtime_mode == "full-access"
                 || allow_all
-                || (asker.allow_saint_tools && tool.starts_with("mcp__saint__saint_")) =>
+                || tool
+                    .strip_prefix("mcp__saint__")
+                    .is_some_and(|tool| asker.saint_tools.allow(tool)) =>
             {
                 return now(json!({ "behavior": "allow", "updatedInput": input }));
             }

@@ -14,6 +14,7 @@ use crate::{
     rpc_ws::{encode_chunk, encode_exit_err, encode_exit_ok, RpcError},
     AppState,
 };
+pub(super) use content::limit;
 use content::{Commit, Writing};
 use git::Git;
 use serde_json::{json, Value};

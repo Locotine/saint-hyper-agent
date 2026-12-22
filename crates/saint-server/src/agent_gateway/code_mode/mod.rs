@@ -20,7 +20,7 @@ use std::time::Duration;
 use serde_json::{json, Value};
 
 pub(crate) use connector_bridge::{ConnectorBridge, Upstream, UpstreamFuture, UpstreamReply};
-use sandbox::{Limits, RpcRequest, DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS};
+use saint_script::{Limits, RpcRequest, DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS};
 use sdk_catalog::{ConnectorRef, SdkEntry};
 
 use super::external::ExternalClient;
@@ -178,7 +178,7 @@ impl<'a> CodeMode<'a> {
         let saint = self.saint_entries();
         let connectors = tokio::sync::OnceCell::new();
         let untrusted = AtomicBool::new(false);
-        let outcome = sandbox::execute(code.to_string(), limits, |request| {
+        let outcome = saint_script::execute(sandbox::HOST, code.to_string(), limits, |request| {
             self.invoke(request, &saint, &connectors, &untrusted)
         })
         .await;

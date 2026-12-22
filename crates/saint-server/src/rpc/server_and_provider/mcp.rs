@@ -236,12 +236,7 @@ async fn initialize(client: Client, url: &Url) -> Result<Option<String>, RpcErro
 }
 
 fn server_name(name: &str, entries: &[Value]) -> String {
-    let mut slug = name
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join("_")
-        .to_ascii_lowercase();
+    let mut slug = crate::rpc::orchestration::ascii_words(name).join("_");
     if slug.starts_with("saint") {
         slug.insert_str(0, "custom_");
     }

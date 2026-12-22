@@ -128,8 +128,7 @@ impl Revert<'_> {
                 self.turn_count
             ));
         }
-        let (_, _, _, cwd, _) =
-            resolve_thread_execution_context(self.state, self.thread_id, payload);
+        let (_, _, _, cwd) = resolve_thread_execution_context(self.state, self.thread_id, payload);
         let missing = if payload["scope"] == "files" {
             "No git workspace is available for file Undo."
         } else {

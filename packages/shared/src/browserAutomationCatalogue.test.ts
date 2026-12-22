@@ -1,8 +1,11 @@
+import { readFileSync } from "node:fs";
+
 import { BROWSER_TOOL_NAMES, BrowserRunInput, utf8ByteLength } from "@saint/contracts";
 import { Schema } from "effect";
 import { describe, expect, it } from "vitest";
 
 import {
+  BROWSER_GATEWAY_TOOLS,
   BROWSER_TOOL_CATALOGUE,
   BROWSER_TOOL_DEFINITIONS,
   BROWSER_TOOL_DEFINITIONS_BY_NAME,
@@ -18,13 +21,19 @@ import {
 } from "./browserAutomationCatalogue";
 
 describe("browser automation catalogue projection", () => {
-  it("directs agents to metadata-only credentials and human sign-in", () => {
+  it("directs agents to human sign-in and names only helpers the host has", () => {
     const description = BROWSER_TOOL_DEFINITIONS_BY_NAME.browser_run.description;
-    expect(description).toContain("return origin-scoped metadata only");
-    expect(description).toContain("Password filling, generation and vault changes are unavailable");
     expect(description).toContain("sign in manually");
-    expect(description).not.toContain("credentials.fill({");
-    expect(description).not.toContain("credentials.generateAndFill({");
+    for (const missing of ["credentials.", "webmcp", "webagents", "controls.", "site.", "media."])
+      expect(description).not.toContain(missing);
+  });
+
+  it("matches the tools the Rust gateway serves", () => {
+    const served = readFileSync(
+      new URL("../../../crates/saint-server/src/agent_gateway/browser_tools.json", import.meta.url),
+      "utf8",
+    );
+    expect(JSON.parse(served)).toEqual(JSON.parse(JSON.stringify(BROWSER_GATEWAY_TOOLS)));
   });
 
   it("projects all definitions in canonical order with closed object schemas", () => {
@@ -104,7 +113,6 @@ describe("browser automation catalogue projection", () => {
       "workspace-relative",
     );
     for (const tool of BROWSER_TOOL_DEFINITIONS.slice(2)) {
-      expect(tool.description).toContain("BrowserInterruptedByHuman");
       expect(tool.description).toContain("turn stop/abort");
       expect(tool.description).toContain("answer once the outcome is observed");
       if (!tool.annotations.readOnlyHint) {
@@ -127,21 +135,13 @@ describe("browser automation catalogue projection", () => {
     const decode = Schema.decodeUnknownSync(BrowserRunInput);
     expect(() => decode({ code: "return true", timeoutMs: batch.maximumTimeoutMs })).not.toThrow();
     expect(() => decode({ code: "return true", timeoutMs: batch.maximumTimeoutMs + 1 })).toThrow();
-    expect(batch.description).toContain("humanActionRequired");
-    expect(batch.description).toContain("oauth_popup");
     expect(batch.description).toContain("100-30000");
-    expect(batch.description).toContain(
-      "Password filling, generation and vault changes are unavailable",
-    );
-    expect(batch.description).toContain("credentials.listPending()");
     expect(batch.description).toContain("Batch related reads/actions in one browser_run script");
     expect(batch.description).toContain("Await dependent actions in order");
     expect(batch.description).toContain("checking which actions completed");
     expect(batch.description).not.toContain("no multi-action scripts");
     expect(batch.description).not.toContain("Use separate tool calls for subsequent steps");
     expect(batch.description).toContain("Independent tool calls may run concurrently");
-    expect(batch.description).toContain("controls.inspect/directory/batch");
-    expect(batch.description).toContain("webagents.discover/batch");
     expect(batch.description).toContain("Return the smallest useful result");
     expect(batch.description).toContain("Use global snapshot(), not page.snapshot()");
     expect(batch.description).toContain("not a whole-page snapshot by default");
