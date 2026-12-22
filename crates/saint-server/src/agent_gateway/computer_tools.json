@@ -1,0 +1,785 @@
+[
+  {
+    "name": "computer_list_windows",
+    "description": "List windows topmost-first with bounds and stackingIndex. Use app to avoid returning unrelated windows, and pass a window's id as window_id to the other tools. keyboardFocused marks the app's keyboard window when the desktop reports it; an absent field means unknown.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "app": {
+          "type": "string",
+          "description": "Filter by exact appName or window title, ignoring case."
+        }
+      },
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "List computer windows",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    },
+    "requiredCapability": "computer:control",
+    "requiresActiveTurn": true
+  },
+  {
+    "name": "computer_get_state",
+    "description": "Read the desktop, or with window_id the labeled controls and values of one window. Prefer this over a screenshot. Returns elements by default, without an image or duplicate text; include_screenshot adds the whole desktop, or that window. Use label_contains to narrow results marked elementsTruncated.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "include_screenshot": {
+          "type": "boolean",
+          "description": "Add an image of the desktop, or of the window when window_id is given. Default false."
+        },
+        "include_text": {
+          "type": "boolean",
+          "description": "Add full accessibility text only when elements are insufficient. Default false; can be large."
+        },
+        "window_id": {
+          "type": "string",
+          "description": "Read the controls of this window (from computer_list_windows). Without it only the windows and the screen size are returned."
+        },
+        "label_contains": {
+          "type": "string",
+          "description": "Filter elements by case-insensitive label substring."
+        },
+        "diff": {
+          "type": "boolean",
+          "description": "Return elementChanges (added/removed/changed) since this scope's last read (same window_id and label_contains); the first lists all as added. Position-only changes are omitted."
+        }
+      },
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Get computer state",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    },
+    "requiredCapability": "computer:control",
+    "requiresActiveTurn": true
+  },
+  {
+    "name": "computer_screenshot",
+    "description": "Capture one window: the one named by window_id from computer_list_windows, or without it the window that has the keyboard focus. To read small text use computer_zoom on a part of the window. A window that is off-screen is refused rather than answered with pixels that may be stale.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "window_id": {
+          "type": "string",
+          "description": "Window id from computer_list_windows. Omit it to capture the window with the keyboard focus."
+        },
+        "max_dimension": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1536,
+          "description": "Longest screenshot side in pixels before downscaling. Defaults to and is capped at 1536. To read finer detail use computer_zoom."
+        }
+      },
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Capture computer screenshot",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    },
+    "requiredCapability": "computer:control",
+    "requiresActiveTurn": true
+  },
+  {
+    "name": "computer_get_screen_size",
+    "description": "Read the logical size of the desktop.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {},
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Get screen size",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    },
+    "requiredCapability": "computer:control",
+    "requiresActiveTurn": true
+  },
+  {
+    "name": "computer_wait",
+    "description": "Wait for delayed content without sending input or changing focus. Prefer label plus window_id when you know the next control: duration_ms is then a maximum, and the tool returns as soon as that unique control appears, with a screenshot by default. Or pass settle:true plus window_id to return as soon as the window's accessibility surface stops changing. Without label or settle this is a fixed pause with no screenshot. Waiting is capped at 10000 ms; one accessibility read may finish after the deadline.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "duration_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 10000,
+          "description": "How long to wait, in milliseconds. Clamped to 10000."
+        },
+        "label": {
+          "type": "string",
+          "description": "The next control's label to wait for. Requires window_id."
+        },
+        "role": {
+          "type": "string",
+          "description": "Optional role to distinguish controls with the same label."
+        },
+        "window_id": {
+          "type": "string",
+          "description": "Window to observe without raising or activating it."
+        },
+        "settle": {
+          "type": "boolean",
+          "description": "Wait for the window's accessibility surface to go quiet instead of for a named control. Requires window_id; cannot combine with label."
+        },
+        "include_screenshot": {
+          "type": "boolean",
+          "description": "Add a screenshot of the window when a label wait ends. Default true."
+        }
+      },
+      "required": ["duration_ms"],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Wait",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    },
+    "requiredCapability": "computer:control",
+    "requiresActiveTurn": true
+  },
+  {
+    "name": "computer_help",
+    "description": "Read Computer guidance: no arguments lists the chapters; topic reads one. Pass tool instead for its exact schema.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "topic": {
+          "type": "string",
+          "enum": ["browser", "linux", "recovery", "attachments", "clipboard", "all"],
+          "description": "Which chapter to read. Omit for the index of chapters; \"all\" reads every chapter."
+        },
+        "tool": {
+          "type": "string",
+          "description": "Exact tool name, such as \"computer_browser_state\". Use instead of topic."
+        }
+      },
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Computer playbook",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    },
+    "requiredCapability": "computer:control",
+    "requiresActiveTurn": true
+  },
+  {
+    "name": "computer_read_clipboard",
+    "description": "Read the desktop clipboard as text, returned as \"value\". The desktop has a single clipboard shared with the human user, not a private one for the agent. It returns whatever was copied last by anyone, so it may hold something the user copied for their own purposes. An empty clipboard returns an empty string; a clipboard holding an image, other non-text content, or more than 16384 characters of text is an error.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {},
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Read computer clipboard",
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    },
+    "requiredCapability": "computer:control",
+    "requiresActiveTurn": true
+  },
+  {
+    "name": "computer_list_apps",
+    "description": "List the applications that are running, with pid, name, active state and how many windows each has. Background processes are left out.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {},
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "List computer apps",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    },
+    "requiredCapability": "computer:control",
+    "requiresActiveTurn": true
+  },
+  {
+    "name": "computer_verify_state",
+    "description": "Assert what the exact window looks like right now without changing anything: element exists / enabled / selected / value_equals matched by role or label_contains, or window bounds within a pixel tolerance. Pass one to eight predicates, combined with AND. Returns a tri-state status — satisfied, unsatisfied, or unknown — plus the per-predicate evidence; unknown means the check could not be proven either way, not that it failed. Use it to prove an action's effect before continuing, or to check a control's state without touching it.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "window_id": {
+          "type": "string",
+          "description": "The exact window to inspect."
+        },
+        "expect": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 8,
+          "items": {
+            "type": "object"
+          },
+          "description": "Predicates such as {\"element\":{\"selector\":{\"role\":\"push button\",\"label_contains\":\"Save\"},\"enabled\":true,\"exists\":true,\"value_equals\":null,\"selected\":null}} or {\"window\":{\"bounds\":{\"x\":0,\"y\":0,\"width\":800,\"height\":600,\"tolerance_px\":4}}}."
+        }
+      },
+      "required": ["window_id", "expect"],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Verify computer state",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    },
+    "requiredCapability": "computer:control",
+    "requiresActiveTurn": true
+  },
+  {
+    "name": "computer_zoom",
+    "description": "Capture a magnified JPEG of a rect inside the exact window — for reading small text or dense UI that the window screenshot downscales away. x/y/width/height are window-local points: (0,0) is the window's top-left and the window's width/height come from computer_list_windows.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "window_id": {
+          "type": "string",
+          "description": "The exact window to magnify."
+        },
+        "x": {
+          "type": "number"
+        },
+        "y": {
+          "type": "number"
+        },
+        "width": {
+          "type": "number"
+        },
+        "height": {
+          "type": "number"
+        }
+      },
+      "required": ["window_id", "x", "y", "width", "height"],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Zoom into a window region",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    },
+    "requiredCapability": "computer:control",
+    "requiresActiveTurn": true
+  },
+  {
+    "name": "computer_get_cursor_position",
+    "description": "Read the human cursor's current position in desktop points — top-left origin, the same coordinate space computer_list_windows reports bounds in. Pure read: it never moves the pointer. Pass window_id to also learn whether the point lies inside that window's bounds.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "window_id": {
+          "type": "string",
+          "description": "Exact window from computer_list_windows; adds whether the cursor is inside its bounds."
+        }
+      },
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Read cursor position",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    },
+    "requiredCapability": "computer:control",
+    "requiresActiveTurn": true
+  },
+  {
+    "name": "computer_write_clipboard",
+    "description": "Replace the desktop clipboard with text for the user to paste. The desktop has a single clipboard shared with the human user, not a private one for the agent, and writing discards whatever the user had copied.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": ["text"],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Write computer clipboard",
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false
+    },
+    "requiredCapability": "computer:control",
+    "requiresActiveTurn": true
+  },
+  {
+    "name": "computer_browser_state",
+    "description": "Observe or bind a browser through the desktop driver's CDP route. Two modes: pass pid to bind a prepared browser — window_id only for a native browser window; a driver-owned browser launched by computer_browser_prepare is headless and binds from pid alone with binding_route \"driver_owned_headless\" — or pass the target_id + tab_id it minted to snapshot one tab: a semantic outline, element refs, and optionally a viewport screenshot (include_screenshot). The bind result is explicit: target_id names the bound browser; each entry of tabs carries its own tab_id. tab_id may be omitted when the target has one (or one active) tab — the gateway resolves it; an ambiguous target refuses with its tab listing. Element refs stay valid until that tab navigates or a newer snapshot supersedes them. This is not Saint's own in-app browser, which is browser_*.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "pid": {
+          "type": "integer",
+          "description": "Browser process id to bind: the prepare result's prepared_pid for a driver-owned headless browser, or a native browser window's process."
+        },
+        "window_id": {
+          "type": "integer",
+          "description": "Native window id owned by pid — bind mode for a native browser window. Omit it for a driver-owned headless browser (prepared with an isolated profile); the bind is minted from the driver's own CDP endpoint."
+        },
+        "target_id": {
+          "type": "string",
+          "description": "Opaque browser target id minted by computer_browser_state (bt-…). It names the bound browser — never a tab; each tab carries its own tab_id. Not a desktop window id."
+        },
+        "tab_id": {
+          "type": "string",
+          "description": "Opaque tab id from the bind result's tabs[].tab_id (tab-…). May be omitted when the target has exactly one tab, or one active tab — the gateway resolves it. Never pass target_id here."
+        },
+        "snapshot_format": {
+          "type": "string",
+          "enum": ["dom_refs_v1", "semantic_v2"],
+          "description": "Snapshot contract version; semantic_v2 is the richer outline."
+        },
+        "scope_ref": {
+          "type": "string",
+          "description": "Limit the observation to this ref's subtree."
+        },
+        "query": {
+          "type": "string",
+          "description": "Read-only match over role, accessible name, and visible text."
+        },
+        "continuation": {
+          "type": "string",
+          "description": "Opaque continuation minted by an earlier semantic_v2 response."
+        },
+        "include_screenshot": {
+          "type": "boolean",
+          "description": "Capture the tab viewport as PNG through CDP."
+        }
+      },
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Read browser state",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    },
+    "requiredCapability": "computer:control",
+    "requiresActiveTurn": true
+  },
+  {
+    "name": "computer_browser_prepare",
+    "description": "Launch a separate Chromium without the user's cookies (profile.mode \"isolated_new\" or \"isolated_named\", allow_launch:true). It is headless. Or detect an existing endpoint with pid (+ window_id), allow_launch:false. Prefer \"isolated_named\" to preserve a profile across restarts; \"isolated_new\" starts empty. Use prepared_pid with computer_browser_state. On Linux it needs a plain X11 session, where Escape stops the agent; under Wayland only reading works. The user's own browser profile cannot be attached (browser_consent_required).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "pid": {
+          "type": "integer",
+          "description": "Browser process id to prepare or detect."
+        },
+        "window_id": {
+          "type": "integer",
+          "description": "Native window id owned by pid."
+        },
+        "allow_launch": {
+          "type": "boolean",
+          "description": "Permit launching a separate driver-owned isolated Chromium."
+        },
+        "windowed": {
+          "type": "boolean",
+          "description": "Must stay false: a visible browser window is refused."
+        },
+        "profile": {
+          "type": "object",
+          "properties": {
+            "mode": {
+              "type": "string",
+              "enum": ["isolated_new", "isolated_named"],
+              "description": "\"isolated_named\" keeps a named profile across browser restarts — recommended for multi-step work such as a cart; \"isolated_new\" starts from an empty profile every launch."
+            },
+            "name": {
+              "type": "string",
+              "description": "Required for isolated_named; 1-64 path-safe ASCII characters."
+            }
+          },
+          "required": ["mode"],
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Prepare browser",
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false
+    },
+    "requiredCapability": "computer:control",
+    "requiresActiveTurn": true
+  },
+  {
+    "name": "computer_browser_navigate",
+    "description": "Navigate one tab of a bound browser target to a new URL (http, https, or about only). Pass the bind result's target_id and the tab's own tab_id; tab_id may be omitted when the target has one (or one active) tab. Invalidates every element ref for the tab — take a fresh computer_browser_state snapshot before interacting again.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "target_id": {
+          "type": "string",
+          "description": "Opaque browser target id minted by computer_browser_state (bt-…). It names the bound browser — never a tab; each tab carries its own tab_id. Not a desktop window id."
+        },
+        "tab_id": {
+          "type": "string",
+          "description": "Opaque tab id from the bind result's tabs[].tab_id (tab-…). May be omitted when the target has exactly one tab, or one active tab — the gateway resolves it. Never pass target_id here."
+        },
+        "url": {
+          "type": "string",
+          "description": "Destination URL (http:, https:, or about:)."
+        }
+      },
+      "required": ["target_id", "url"],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Navigate browser tab",
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false
+    },
+    "requiredCapability": "computer:control",
+    "requiresActiveTurn": true
+  },
+  {
+    "name": "computer_browser_click",
+    "description": "Click a page element by ref, or viewport coordinates (x/y in CSS px), inside a bound tab. The default \"trusted\" route uses CDP input and works on a background renderer; \"dom_event\" synthesizes a DOM click and proves only dispatch — verify the postcondition with a fresh snapshot.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "target_id": {
+          "type": "string",
+          "description": "Opaque browser target id minted by computer_browser_state (bt-…). It names the bound browser — never a tab; each tab carries its own tab_id. Not a desktop window id."
+        },
+        "tab_id": {
+          "type": "string",
+          "description": "Opaque tab id from the bind result's tabs[].tab_id (tab-…). May be omitted when the target has exactly one tab, or one active tab — the gateway resolves it. Never pass target_id here."
+        },
+        "ref": {
+          "type": "string",
+          "description": "Page element ref from a computer_browser_state snapshot. Refs die on navigation or a newer snapshot of the same tab."
+        },
+        "x": {
+          "type": "number",
+          "description": "Viewport x in CSS px — alternative to ref."
+        },
+        "y": {
+          "type": "number",
+          "description": "Viewport y in CSS px — alternative to ref."
+        },
+        "input_route": {
+          "type": "string",
+          "enum": ["trusted", "dom_event"]
+        }
+      },
+      "required": ["target_id"],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Click in browser tab",
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false
+    },
+    "requiredCapability": "computer:control",
+    "requiresActiveTurn": true
+  },
+  {
+    "name": "computer_browser_type",
+    "description": "Type text into an element by ref inside a bound tab. \"insert_text\" (default) is a bulk insert; \"keystrokes\" sends per-character key events. input_route \"trusted\" (default) uses CDP input; \"dom_event\" is the background-safe synthetic insertion (insert_text mode only) that cannot raise a standalone browser window — dispatch is read back from the element, so verify the page's own postcondition with a fresh snapshot. Set replace true to select the field's whole content first — with empty text this clears it.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "target_id": {
+          "type": "string",
+          "description": "Opaque browser target id minted by computer_browser_state (bt-…). It names the bound browser — never a tab; each tab carries its own tab_id. Not a desktop window id."
+        },
+        "tab_id": {
+          "type": "string",
+          "description": "Opaque tab id from the bind result's tabs[].tab_id (tab-…). May be omitted when the target has exactly one tab, or one active tab — the gateway resolves it. Never pass target_id here."
+        },
+        "ref": {
+          "type": "string",
+          "description": "Page element ref from a computer_browser_state snapshot. Refs die on navigation or a newer snapshot of the same tab."
+        },
+        "text": {
+          "type": "string",
+          "description": "Text to type."
+        },
+        "mode": {
+          "type": "string",
+          "enum": ["insert_text", "keystrokes"]
+        },
+        "input_route": {
+          "type": "string",
+          "enum": ["trusted", "dom_event"],
+          "description": "\"trusted\" (default): CDP Input events. \"dom_event\": synthetic full-background DOM insertion for input, textarea, and contenteditable refs (insert_text only); dispatch is proven by a live element read-back, not by the application accepting the text — verify with a fresh snapshot."
+        },
+        "replace": {
+          "type": "boolean",
+          "description": "Select existing field content first so text replaces it."
+        }
+      },
+      "required": ["target_id", "ref", "text"],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Type into browser field",
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false
+    },
+    "requiredCapability": "computer:control",
+    "requiresActiveTurn": true
+  },
+  {
+    "name": "computer_browser_dialog",
+    "description": "Inspect, accept, or dismiss a JavaScript dialog in a bound tab. action \"inspect\" is read-only and returns the current dialog plus an opaque dialog_id. \"accept\"/\"dismiss\" resolve it; prompt_text supplies a prompt's response text. Consequential actions require approval.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "target_id": {
+          "type": "string",
+          "description": "Opaque browser target id minted by computer_browser_state (bt-…). It names the bound browser — never a tab; each tab carries its own tab_id. Not a desktop window id."
+        },
+        "tab_id": {
+          "type": "string",
+          "description": "Opaque tab id from the bind result's tabs[].tab_id (tab-…). May be omitted when the target has exactly one tab, or one active tab — the gateway resolves it. Never pass target_id here."
+        },
+        "action": {
+          "type": "string",
+          "enum": ["inspect", "accept", "dismiss"]
+        },
+        "dialog_id": {
+          "type": "string",
+          "description": "Opaque dialog generation returned by action=inspect."
+        },
+        "prompt_text": {
+          "type": "string",
+          "description": "Response text, valid only when accepting a prompt dialog."
+        }
+      },
+      "required": ["target_id", "action"],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Handle browser dialog",
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false
+    },
+    "requiredCapability": "computer:control",
+    "requiresActiveTurn": true
+  },
+  {
+    "name": "computer_browser_upload",
+    "description": "Attach files to a file-upload element (ref) in a bound tab. Every path must be absolute and resolve inside the active workspace — paths are canonicalized before dispatch, and anything resolving outside the workspace is refused before it runs.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "target_id": {
+          "type": "string",
+          "description": "Opaque browser target id minted by computer_browser_state (bt-…). It names the bound browser — never a tab; each tab carries its own tab_id. Not a desktop window id."
+        },
+        "tab_id": {
+          "type": "string",
+          "description": "Opaque tab id from the bind result's tabs[].tab_id (tab-…). May be omitted when the target has exactly one tab, or one active tab — the gateway resolves it. Never pass target_id here."
+        },
+        "ref": {
+          "type": "string",
+          "description": "Page ref of the file-upload control. Page element ref from a computer_browser_state snapshot. Refs die on navigation or a newer snapshot of the same tab."
+        },
+        "files": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 32,
+          "items": {
+            "type": "string",
+            "description": "Absolute path to one workspace file."
+          }
+        }
+      },
+      "required": ["target_id", "ref", "files"],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Set file input files",
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false
+    },
+    "requiredCapability": "computer:control",
+    "requiresActiveTurn": true
+  },
+  {
+    "name": "computer_browser_download",
+    "description": "Trigger one download by activating a live ref, saved inside destination_root. The directory must be absolute and resolve inside the active workspace. Requires approval; the result never echoes the source URL, filename, or destination path back.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "target_id": {
+          "type": "string",
+          "description": "Opaque browser target id minted by computer_browser_state (bt-…). It names the bound browser — never a tab; each tab carries its own tab_id. Not a desktop window id."
+        },
+        "tab_id": {
+          "type": "string",
+          "description": "Opaque tab id from the bind result's tabs[].tab_id (tab-…). May be omitted when the target has exactly one tab, or one active tab — the gateway resolves it. Never pass target_id here."
+        },
+        "ref": {
+          "type": "string",
+          "description": "Page element ref from a computer_browser_state snapshot. Refs die on navigation or a newer snapshot of the same tab."
+        },
+        "destination_root": {
+          "type": "string",
+          "description": "Absolute directory inside the workspace to receive the download."
+        }
+      },
+      "required": ["target_id", "ref", "destination_root"],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Download via browser",
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false
+    },
+    "requiredCapability": "computer:control",
+    "requiresActiveTurn": true
+  },
+  {
+    "name": "computer_browser_pointer",
+    "description": "Hover, right-click, double-click, scroll, or drag inside a bound tab. Point at an element by ref or at viewport coordinates (x/y in CSS px); drags take destination_ref or to_x/to_y, scrolls take delta_x/delta_y. Semantic refs must declare the matching pointer capability. Never activates or raises the tab.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "target_id": {
+          "type": "string",
+          "description": "Opaque browser target id minted by computer_browser_state (bt-…). It names the bound browser — never a tab; each tab carries its own tab_id. Not a desktop window id."
+        },
+        "tab_id": {
+          "type": "string",
+          "description": "Opaque tab id from the bind result's tabs[].tab_id (tab-…). May be omitted when the target has exactly one tab, or one active tab — the gateway resolves it. Never pass target_id here."
+        },
+        "action": {
+          "type": "string",
+          "enum": ["hover", "right_click", "double_click", "scroll", "drag"]
+        },
+        "ref": {
+          "type": "string",
+          "description": "Page element ref from a computer_browser_state snapshot. Refs die on navigation or a newer snapshot of the same tab."
+        },
+        "x": {
+          "type": "number",
+          "description": "Origin viewport x in CSS px."
+        },
+        "y": {
+          "type": "number",
+          "description": "Origin viewport y in CSS px."
+        },
+        "destination_ref": {
+          "type": "string",
+          "description": "Drag destination page ref in the same frame."
+        },
+        "to_x": {
+          "type": "number",
+          "description": "Drag destination viewport x in CSS px."
+        },
+        "to_y": {
+          "type": "number",
+          "description": "Drag destination viewport y in CSS px."
+        },
+        "delta_x": {
+          "type": "number",
+          "description": "Horizontal scroll delta in CSS px."
+        },
+        "delta_y": {
+          "type": "number",
+          "description": "Vertical scroll delta in CSS px."
+        },
+        "input_route": {
+          "type": "string",
+          "enum": ["trusted", "dom_event"]
+        }
+      },
+      "required": ["target_id", "action"],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Browser pointer action",
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false
+    },
+    "requiredCapability": "computer:control",
+    "requiresActiveTurn": true
+  },
+  {
+    "name": "computer_browser_press",
+    "description": "Submit a focused browser field: sends Enter through the driver's trusted keystroke path (mode \"keystrokes\", text \"\\n\"). Works headless with no window activation. Use after computer_browser_type to submit search or a form. Pass the bind result's target_id and the tab's own tab_id; tab_id may be omitted when the target has one (or one active) tab.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "target_id": {
+          "type": "string",
+          "description": "Opaque browser target id minted by computer_browser_state (bt-…). It names the bound browser — never a tab; each tab carries its own tab_id. Not a desktop window id."
+        },
+        "tab_id": {
+          "type": "string",
+          "description": "Opaque tab id from the bind result's tabs[].tab_id (tab-…). May be omitted when the target has exactly one tab, or one active tab — the gateway resolves it. Never pass target_id here."
+        },
+        "ref": {
+          "type": "string",
+          "description": "Page element ref from a computer_browser_state snapshot. Refs die on navigation or a newer snapshot of the same tab."
+        }
+      },
+      "required": ["target_id", "ref"],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Press key in browser tab",
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false
+    },
+    "requiredCapability": "computer:control",
+    "requiresActiveTurn": true
+  }
+]

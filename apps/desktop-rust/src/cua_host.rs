@@ -18,7 +18,17 @@ use tokio::process::{Child, Command};
 use uuid::Uuid;
 
 use crate::state::{SaintPaths, APP_BUNDLE_ID};
-use crate::window_state::{write_agent_cursor_preference, AgentCursorStylePreference};
+use crate::window_state::{
+    read_agent_cursor_preference, write_agent_cursor_preference, AgentCursorStylePreference,
+};
+
+mod admission;
+mod calls;
+#[cfg(target_os = "linux")]
+mod desktop_pauses;
+mod escape_monitor;
+
+use calls::{DriverSessions, Recent, Task};
 
 pub const CUA_CURSOR_IDLE_HIDE_MS: u64 = 60_000;
 pub const MAX_CUA_SOCKET_LINE_BYTES: usize = 2 * 1024 * 1024;
@@ -39,8 +49,15 @@ const DRIVER_CONNECT_RETRY_INTERVAL: Duration = Duration::from_millis(50);
 const DRIVER_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const DRIVER_CANCEL_TIMEOUT: Duration = Duration::from_secs(5);
 const PREVIEW_TAP_POLL_INTERVAL: Duration = Duration::from_millis(500);
-const SHIELD_MAX_EXTENT: f64 = 32_768.0;
-const SHIELD_MAX_COORDINATE: f64 = 1_000_000.0;
+const DRIVER_MISSING: &str = "Cua Driver is not bundled. Run the provisioning script (`node apps/desktop-rust/scripts/provision-cua-driver.mjs`), then relaunch Saint.";
+const SETUP_UNAVAILABLE: &str = "Start Saint inside your desktop session with its display and accessibility bus available. Screen capture and input depend on the desktop, and there is no permission guide on this system.";
+const DRIVER_VERSION: &str = "0.28.2";
+const DRIVER_NATIVE_REVISION: u64 = 40;
+
+#[cfg(unix)]
+type DriverStream = tokio::net::UnixStream;
+#[cfg(target_os = "windows")]
+type DriverStream = tokio::net::windows::named_pipe::NamedPipeClient;
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
@@ -63,51 +80,13 @@ fn host_platform() -> &'static str {
     }
 }
 
-fn is_browser_tool(name: &str) -> bool {
-    matches!(
-        name,
-        "get_browser_state"
-            | "browser_prepare"
-            | "browser_navigate"
-            | "browser_click"
-            | "browser_type"
-            | "browser_dialog"
-            | "browser_set_input_files"
-            | "browser_download"
-            | "browser_pointer"
-    )
-}
-
-fn is_mutating_tool(name: &str) -> bool {
-    matches!(
-        name,
-        "click"
-            | "move_cursor"
-            | "drag"
-            | "scroll"
-            | "type_text"
-            | "press_key"
-            | "hotkey"
-            | "set_value"
-            | "select_text"
-            | "clipboard_read"
-            | "clipboard_write"
-            | "launch_app"
-            | "bring_to_front"
-            | "invoke_menu"
-            | "set_window_frame"
-            | "set_window_minimized"
-            | "set_app_visibility"
-            | "kill_app"
-            | "browser_prepare"
-            | "browser_navigate"
-            | "browser_click"
-            | "browser_type"
-            | "browser_dialog"
-            | "browser_set_input_files"
-            | "browser_download"
-            | "browser_pointer"
-    )
+fn input_is_released(reply: &Value, pid: u32, admission: &str) -> bool {
+    let result = reply.get("result").unwrap_or(&Value::Null);
+    reply.get("ok").and_then(Value::as_bool) == Some(true)
+        && result.get("pid").and_then(Value::as_u64) == Some(u64::from(pid))
+        && result.get("cleanup_complete").and_then(Value::as_bool) == Some(true)
+        && result.get("pending_input").and_then(Value::as_u64) == Some(0)
+        && result.get(admission).and_then(Value::as_bool) == Some(true)
 }
 
 fn is_valid_shield_id(id: &str) -> bool {
@@ -119,21 +98,9 @@ fn is_valid_shield_id(id: &str) -> bool {
 }
 
 #[derive(Clone, Debug)]
-struct ActiveShield {
-    thread_id: Option<String>,
-    turn_id: Option<String>,
-}
-
-#[derive(Clone, Debug)]
 struct PreviewTarget {
     window_id: u64,
     thread_id: Option<String>,
-}
-
-#[derive(Clone, Debug)]
-struct ActiveTaskRecord {
-    thread_id: String,
-    turn_id: Option<String>,
 }
 
 #[derive(Default)]
@@ -152,8 +119,20 @@ struct HostControlState {
     desktop_pauses: BTreeSet<String>,
     admission_closed: bool,
     admission_closed_reason: Option<String>,
-    shields: HashMap<String, ActiveShield>,
-    active_tasks: HashMap<String, ActiveTaskRecord>,
+    active_tasks: HashMap<String, Task>,
+    stopped_tasks: Recent<Task>,
+    /// The task whose input the driver is carrying out right now.
+    input_task: Option<Task>,
+    /// Set by a stop key press or a lock: look again before acting.
+    desktop_observation_required: bool,
+    browser_observation_required: bool,
+    /// The pages an agent has looked at, with the epoch in which it did.
+    seen_pages: HashMap<String, u64>,
+    input_blocked_until: Option<std::time::Instant>,
+    /// The driver could not confirm that it released the input of an action.
+    input_cleanup_pending: bool,
+    /// Counts the drivers that were started.
+    generation: u64,
     preview_target: Option<PreviewTarget>,
     metadata: DriverMetadataState,
 }
@@ -182,10 +161,20 @@ pub struct CuaDriverHost {
     socket_started: AtomicBool,
     driver_child: Mutex<Option<Child>>,
     control: Mutex<HostControlState>,
+    /// Follows `desktop_epoch`: a change cancels the calls of the epoch before it.
+    epoch: tokio::sync::watch::Sender<u64>,
+    sessions: tokio::sync::Mutex<DriverSessions>,
+    /// Two stops at once must not both ask the driver.
+    interrupting: tokio::sync::Mutex<()>,
+    #[cfg(target_os = "linux")]
+    escape: escape_monitor::EscapeMonitor,
     app_handle: Mutex<Option<tauri::AppHandle>>,
     preview_channel: Mutex<Option<tauri::ipc::Channel<tauri::ipc::InvokeResponseBody>>>,
     #[cfg(test)]
     test_preview_sink: Mutex<Option<Arc<Mutex<Vec<ComputerPreviewFrameEvent>>>>>,
+    /// Stands for a working stop key, which a test machine need not have.
+    #[cfg(test)]
+    test_stop_key: AtomicBool,
 }
 
 impl CuaDriverHost {
@@ -248,10 +237,17 @@ impl CuaDriverHost {
             socket_started: AtomicBool::new(false),
             driver_child: Mutex::new(None),
             control: Mutex::new(HostControlState::default()),
+            epoch: tokio::sync::watch::Sender::new(0),
+            sessions: tokio::sync::Mutex::new(DriverSessions::default()),
+            interrupting: tokio::sync::Mutex::new(()),
+            #[cfg(target_os = "linux")]
+            escape: escape_monitor::EscapeMonitor::default(),
             app_handle: Mutex::new(None),
             preview_channel: Mutex::new(None),
             #[cfg(test)]
             test_preview_sink: Mutex::new(None),
+            #[cfg(test)]
+            test_stop_key: AtomicBool::new(false),
         }
     }
 
@@ -333,6 +329,12 @@ impl CuaDriverHost {
         if let Ok(mut guard) = self.preview_channel.lock() {
             *guard = None;
         }
+    }
+
+    /// Pauses Computer whenever the desktop is locked or asleep.
+    pub fn watch_desktop(self: &Arc<Self>) {
+        #[cfg(target_os = "linux")]
+        desktop_pauses::watch(Arc::clone(self));
     }
 
     pub fn set_cursor_style(
@@ -475,7 +477,7 @@ impl CuaDriverHost {
         }
         let binary = Self::resolve_driver_binary_path();
         if !binary.is_file() {
-            return Err("Cua Driver is not bundled. Run the provisioning script (`node apps/desktop-rust/scripts/provision-cua-driver.mjs`), then relaunch Saint.".to_string());
+            return Err(DRIVER_MISSING.to_string());
         }
         let mut guard = self
             .driver_child
@@ -538,6 +540,9 @@ impl CuaDriverHost {
         }
         *guard = Some(child);
         if let Ok(mut ctrl) = self.control.lock() {
+            ctrl.generation = ctrl.generation.wrapping_add(1);
+            ctrl.input_cleanup_pending = false;
+            ctrl.seen_pages.clear();
             ctrl.metadata = DriverMetadataState {
                 handshaken: false,
                 native_revision: None,
@@ -547,6 +552,33 @@ impl CuaDriverHost {
             };
         }
         Ok(self.driver_socket_path.clone())
+    }
+
+    async fn connect_driver(&self) -> Result<DriverStream, DriverRpcError> {
+        let deadline = tokio::time::Instant::now() + DRIVER_CONNECT_MAX_WAIT;
+        loop {
+            #[cfg(unix)]
+            let connected = DriverStream::connect(&self.driver_socket_path).await;
+            #[cfg(target_os = "windows")]
+            let connected = tokio::net::windows::named_pipe::ClientOptions::new()
+                .open(&self.driver_socket_path);
+            let error = match connected {
+                Ok(stream) => return Ok(stream),
+                Err(error) => error,
+            };
+            if !self.is_driver_alive() {
+                return Err(DriverRpcError::NotDispatched(format!(
+                    "Cua Driver exited before accepting a connection: {error}"
+                )));
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(DriverRpcError::NotDispatched(format!(
+                    "Timed out connecting to Cua Driver at '{}': {error}",
+                    self.driver_socket_path
+                )));
+            }
+            tokio::time::sleep(DRIVER_CONNECT_RETRY_INTERVAL).await;
+        }
     }
 
     async fn send_driver_request(
@@ -560,55 +592,7 @@ impl CuaDriverHost {
         encoded.push('\n');
         let bytes = encoded.into_bytes();
 
-        let connect_deadline = tokio::time::Instant::now() + DRIVER_CONNECT_MAX_WAIT;
-
-        #[cfg(unix)]
-        let mut stream = {
-            loop {
-                match tokio::net::UnixStream::connect(&self.driver_socket_path).await {
-                    Ok(stream) => break stream,
-                    Err(err) => {
-                        if !self.is_driver_alive() {
-                            return Err(DriverRpcError::NotDispatched(format!(
-                                "Cua Driver exited before accepting socket connection: {err}"
-                            )));
-                        }
-                        if tokio::time::Instant::now() >= connect_deadline {
-                            return Err(DriverRpcError::NotDispatched(format!(
-                                "Timed out connecting to Cua Driver socket '{}': {err}",
-                                self.driver_socket_path
-                            )));
-                        }
-                        tokio::time::sleep(DRIVER_CONNECT_RETRY_INTERVAL).await;
-                    }
-                }
-            }
-        };
-
-        #[cfg(target_os = "windows")]
-        let mut stream = {
-            use tokio::net::windows::named_pipe::ClientOptions;
-            loop {
-                match ClientOptions::new().open(&self.driver_socket_path) {
-                    Ok(client) => break client,
-                    Err(err) => {
-                        if !self.is_driver_alive() {
-                            return Err(DriverRpcError::NotDispatched(format!(
-                                "Cua Driver exited before accepting pipe connection: {err}"
-                            )));
-                        }
-                        if tokio::time::Instant::now() >= connect_deadline {
-                            return Err(DriverRpcError::NotDispatched(format!(
-                                "Timed out connecting to Cua Driver pipe '{}': {err}",
-                                self.driver_socket_path
-                            )));
-                        }
-                        tokio::time::sleep(DRIVER_CONNECT_RETRY_INTERVAL).await;
-                    }
-                }
-            }
-        };
-
+        let mut stream = self.connect_driver().await?;
         let mut dispatched = false;
         let exchange = async {
             stream
@@ -695,13 +679,25 @@ impl CuaDriverHost {
             .get("pid")
             .and_then(Value::as_u64)
             .and_then(|v| u32::try_from(v).ok());
+        let expected_pid = self.current_driver_pid();
+        let matches_release = result.get("driver_version").and_then(Value::as_str)
+            == Some(DRIVER_VERSION)
+            && native_revision == Some(DRIVER_NATIVE_REVISION)
+            && result.get("embedded").and_then(Value::as_bool) == Some(true)
+            && reported_pid.is_some()
+            && (expected_pid.is_none() || expected_pid == reported_pid);
+        if !matches_release {
+            self.retire_driver_child();
+            return Err(DriverRpcError::NotDispatched(
+                "The running Cua Driver is not the one this version of Saint was built with."
+                    .to_string(),
+            ));
+        }
         if let Ok(mut ctrl) = self.control.lock() {
             ctrl.metadata.handshaken = true;
             ctrl.metadata.native_revision = native_revision;
             ctrl.metadata.browser_input_control = browser_input_control;
-            if ctrl.metadata.driver_pid.is_none() {
-                ctrl.metadata.driver_pid = reported_pid;
-            }
+            ctrl.metadata.driver_pid = reported_pid;
         }
         Ok(())
     }
@@ -759,34 +755,6 @@ impl CuaDriverHost {
         Value::Object(obj).to_string()
     }
 
-    fn record_task_from_request(&self, parsed: &Value) {
-        let Some(task) = parsed.get("task").and_then(Value::as_object) else {
-            return;
-        };
-        let Some(thread_id) = task
-            .get("threadId")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty() && s.len() <= 256)
-        else {
-            return;
-        };
-        let turn_id = task
-            .get("turnId")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty() && s.len() <= 256)
-            .map(ToString::to_string);
-        let key = format!("{thread_id}\0{}", turn_id.as_deref().unwrap_or(""));
-        if let Ok(mut ctrl) = self.control.lock() {
-            ctrl.active_tasks.insert(
-                key,
-                ActiveTaskRecord {
-                    thread_id: thread_id.to_string(),
-                    turn_id,
-                },
-            );
-        }
-    }
-
     fn update_preview_target_and_emit(&self, parsed: &Value, driver_result: &Value) {
         let args = parsed.get("args");
         let thread_id = parsed
@@ -823,258 +791,95 @@ impl CuaDriverHost {
         }
     }
 
-    fn handle_shield_request(&self, parsed: &Value) -> String {
-        let Some(args) = parsed.get("args").and_then(Value::as_object) else {
-            return self.build_reply(
-                false,
-                None,
-                Some("Invalid shield arguments.".to_string()),
-                Some("not-dispatched"),
-            );
-        };
-        let action = args.get("action").and_then(Value::as_str).unwrap_or("");
-        match action {
-            "release_all" => {
-                let released = self
-                    .control
-                    .lock()
-                    .map(|mut ctrl| {
-                        let count = ctrl.shields.len();
-                        ctrl.shields.clear();
-                        count
-                    })
-                    .unwrap_or(0);
-                self.build_reply(true, Some(json!({ "released": released })), None, None)
+    /// The panel that covers a window while it is brought forward exists only on
+    /// macOS and is not part of this build. Releasing answers in every state, so
+    /// that a caller can always finish its cleanup.
+    fn handle_shield_request(&self, request: &Value) -> String {
+        let shield_id = request
+            .pointer("/args/shield_id")
+            .and_then(Value::as_str)
+            .filter(|id| is_valid_shield_id(id));
+        let action = request.pointer("/args/action").and_then(Value::as_str);
+        match (action, shield_id) {
+            (Some("release_all"), _) => {
+                self.build_reply(true, Some(json!({ "released": 0 })), None, None)
             }
-            "release" => {
-                let shield_id = args.get("shield_id").and_then(Value::as_str).unwrap_or("");
-                if !is_valid_shield_id(shield_id) {
-                    return self.build_reply(
-                        false,
-                        None,
-                        Some("Invalid shield_id.".to_string()),
-                        Some("not-dispatched"),
-                    );
-                }
-                let removed = self
-                    .control
-                    .lock()
-                    .map(|mut ctrl| ctrl.shields.remove(shield_id).is_some())
-                    .unwrap_or(false);
-                self.build_reply(
-                    true,
-                    Some(json!({ "released": if removed { 1 } else { 0 }, "shield_id": shield_id })),
-                    None,
-                    None,
-                )
+            (Some("release"), Some(_)) => self.build_reply(true, None, None, None),
+            (Some("engage"), Some(_)) => {
+                self.not_dispatched("The activation shield is not available in this build.")
             }
-            "engage" => {
-                let shield_id = args.get("shield_id").and_then(Value::as_str).unwrap_or("");
-                let frame = args.get("frame").and_then(Value::as_object);
-                let window_id = args.get("window_id").and_then(Value::as_u64);
-                let pid = args.get("pid").and_then(Value::as_u64);
-                let valid_frame = frame.and_then(|f| {
-                    let x = f.get("x").and_then(Value::as_f64)?;
-                    let y = f.get("y").and_then(Value::as_f64)?;
-                    let w = f.get("width").and_then(Value::as_f64)?;
-                    let h = f.get("height").and_then(Value::as_f64)?;
-                    if x.is_finite()
-                        && y.is_finite()
-                        && w.is_finite()
-                        && h.is_finite()
-                        && x.abs() <= SHIELD_MAX_COORDINATE
-                        && y.abs() <= SHIELD_MAX_COORDINATE
-                        && w > 0.0
-                        && w <= SHIELD_MAX_EXTENT
-                        && h > 0.0
-                        && h <= SHIELD_MAX_EXTENT
-                    {
-                        Some((x, y, w, h))
-                    } else {
-                        None
-                    }
-                });
-                let (Some(_frame), Some(wid), Some(target_pid)) = (valid_frame, window_id, pid)
-                else {
-                    return self.build_reply(
-                        false,
-                        None,
-                        Some("Invalid shield engage geometry or target.".to_string()),
-                        Some("not-dispatched"),
-                    );
-                };
-                if !is_valid_shield_id(shield_id)
-                    || wid == 0
-                    || wid > u32::MAX as u64
-                    || target_pid == 0
-                    || target_pid > i32::MAX as u64
-                {
-                    return self.build_reply(
-                        false,
-                        None,
-                        Some("Invalid shield target identifier.".to_string()),
-                        Some("not-dispatched"),
-                    );
-                }
-                let thread_id = parsed
-                    .get("task")
-                    .and_then(|t| t.get("threadId"))
-                    .and_then(Value::as_str)
-                    .map(ToString::to_string);
-                let turn_id = parsed
-                    .get("task")
-                    .and_then(|t| t.get("turnId"))
-                    .and_then(Value::as_str)
-                    .map(ToString::to_string);
-                let Ok(mut ctrl) = self.control.lock() else {
-                    return self.build_reply(
-                        false,
-                        None,
-                        Some("Computer host state lock poisoned.".to_string()),
-                        Some("not-dispatched"),
-                    );
-                };
-                if ctrl.admission_closed {
-                    return self.build_reply(
-                        false,
-                        None,
-                        Some(
-                            ctrl.admission_closed_reason
-                                .clone()
-                                .unwrap_or_else(|| "Computer host admission is closed.".to_string()),
-                        ),
-                        Some("not-dispatched"),
-                    );
-                }
-                if !ctrl.desktop_pauses.is_empty() {
-                    return self.build_reply(
-                        false,
-                        None,
-                        Some("Cannot engage activation shield while desktop is paused.".to_string()),
-                        Some("not-dispatched"),
-                    );
-                }
-                ctrl.shields.insert(
-                    shield_id.to_string(),
-                    ActiveShield {
-                        thread_id,
-                        turn_id,
-                    },
-                );
-                drop(ctrl);
-                self.build_reply(
-                    true,
-                    Some(json!({ "engaged": true, "shield_id": shield_id })),
-                    None,
-                    None,
-                )
-            }
-            _ => self.build_reply(
-                false,
-                None,
-                Some(format!("Unsupported shield action: {action}")),
-                Some("not-dispatched"),
-            ),
+            _ => self.not_dispatched("Invalid shield request."),
         }
     }
 
-    async fn handle_stop_request(&self) -> String {
-        if let Ok(mut ctrl) = self.control.lock() {
-            ctrl.desktop_epoch = ctrl.desktop_epoch.saturating_add(1);
-            ctrl.shields.clear();
-        }
+    /// Asks the driver to release every key and button it holds. Without its
+    /// confirmation no further input is allowed until the app restarts.
+    async fn interrupt_driver_input(&self) -> Result<(), String> {
+        let _only_one = self.interrupting.lock().await;
         if !self.is_driver_alive() {
-            return self.build_reply(true, None, None, None);
+            return Ok(());
         }
-        let expected_pid = self.current_driver_pid();
-        let Some(pid) = expected_pid else {
-            return self.build_reply(true, None, None, None);
+        let Some(pid) = self.current_driver_pid() else {
+            return Ok(());
         };
-
-        // Prefer interrupt_input on patched drivers so the generation drains held
-        // input and advances its epoch without killing the daemon.
-        let interrupt_req = json!({
-            "method": "interrupt_input",
-            "args": { "expected_pid": pid }
-        });
-        if let Ok(resp) = self
-            .send_driver_request(&interrupt_req, false, DRIVER_CANCEL_TIMEOUT)
+        let request = json!({ "method": "interrupt_input", "args": { "expected_pid": pid } });
+        if let Ok(reply) = self
+            .send_driver_request(&request, false, DRIVER_CANCEL_TIMEOUT)
             .await
         {
-            if resp.get("ok").and_then(Value::as_bool) == Some(true) {
-                let res = resp.get("result").unwrap_or(&Value::Null);
-                let cleanup_ok = res.get("pid").and_then(Value::as_u64) == Some(u64::from(pid))
-                    && res.get("cleanup_complete").and_then(Value::as_bool) == Some(true)
-                    && res.get("pending_input").and_then(Value::as_u64) == Some(0)
-                    && res.get("input_admission_open").and_then(Value::as_bool) == Some(true);
-                if cleanup_ok {
-                    if let Some(next_epoch) = res.get("input_epoch").and_then(Value::as_u64) {
-                        if let Ok(mut ctrl) = self.control.lock() {
-                            ctrl.metadata.input_epoch = next_epoch;
-                        }
+            if input_is_released(&reply, pid, "input_admission_open") {
+                if let Ok(mut ctrl) = self.control.lock() {
+                    if let Some(epoch) =
+                        reply.pointer("/result/input_epoch").and_then(Value::as_u64)
+                    {
+                        ctrl.metadata.input_epoch = epoch;
                     }
-                    return self.build_reply(true, Some(res.clone()), None, None);
+                    ctrl.input_cleanup_pending = false;
                 }
+                return Ok(());
             }
         }
+        self.retire_driver_after_release(pid).await
+    }
 
-        // Fall back to cancel_input and verify the exact 4-field cleanup acknowledgement.
-        // If absent or invalid, fail closed for the host lifetime instead of spawning a
-        // replacement while the old driver may still hold OS input.
-        let cancel_req = json!({
-            "method": "cancel_input",
-            "args": { "expected_pid": pid }
-        });
-        match self
-            .send_driver_request(&cancel_req, false, DRIVER_CANCEL_TIMEOUT)
+    /// Replaces a driver that no longer answers as it should.
+    async fn retire_driver(&self) -> Result<(), String> {
+        let _only_one = self.interrupting.lock().await;
+        match self.current_driver_pid().filter(|_| self.is_driver_alive()) {
+            Some(pid) => self.retire_driver_after_release(pid).await,
+            None => {
+                self.retire_driver_child();
+                Ok(())
+            }
+        }
+    }
+
+    /// A driver that may still hold input is never killed and replaced: the held
+    /// key would outlive it.
+    async fn retire_driver_after_release(&self, pid: u32) -> Result<(), String> {
+        let request = json!({ "method": "cancel_input", "args": { "expected_pid": pid } });
+        let problem = match self
+            .send_driver_request(&request, false, DRIVER_CANCEL_TIMEOUT)
             .await
         {
-            Ok(resp) if resp.get("ok").and_then(Value::as_bool) == Some(true) => {
-                let res = resp.get("result").unwrap_or(&Value::Null);
-                let acknowledged = res.get("pid").and_then(Value::as_u64) == Some(u64::from(pid))
-                    && res.get("input_admission_closed").and_then(Value::as_bool) == Some(true)
-                    && res.get("cleanup_complete").and_then(Value::as_bool) == Some(true)
-                    && res.get("pending_input").and_then(Value::as_u64) == Some(0);
-                if acknowledged {
+            Ok(reply) if input_is_released(&reply, pid, "input_admission_closed") => {
+                self.retire_driver_child();
+                return Ok(());
+            }
+            Ok(_) => "Cua Driver did not confirm input release cleanup; Computer admission is closed until Saint restarts.".to_string(),
+            Err(DriverRpcError::NotDispatched(error) | DriverRpcError::DispatchedUnknown(error)) => {
+                if !self.is_driver_alive() {
                     self.retire_driver_child();
-                    return self.build_reply(true, Some(res.clone()), None, None);
+                    return Ok(());
                 }
-                if let Ok(mut ctrl) = self.control.lock() {
-                    ctrl.admission_closed = true;
-                    ctrl.admission_closed_reason = Some(
-                        "Cua Driver did not confirm input release cleanup; Computer admission is closed until Saint restarts."
-                            .to_string(),
-                    );
-                }
-                self.build_reply(
-                    false,
-                    None,
-                    Some(
-                        "Cua Driver did not confirm input release cleanup; Computer admission is closed."
-                            .to_string(),
-                    ),
-                    Some("dispatched-unknown"),
-                )
+                error
             }
-            Ok(resp) => {
-                let err = resp
-                    .get("error")
-                    .and_then(Value::as_str)
-                    .unwrap_or("Cua Driver rejected input cancellation.");
-                if let Ok(mut ctrl) = self.control.lock() {
-                    ctrl.admission_closed = true;
-                    ctrl.admission_closed_reason = Some(err.to_string());
-                }
-                self.build_reply(false, None, Some(err.to_string()), Some("dispatched-unknown"))
-            }
-            Err(DriverRpcError::NotDispatched(err)) | Err(DriverRpcError::DispatchedUnknown(err)) => {
-                if let Ok(mut ctrl) = self.control.lock() {
-                    ctrl.admission_closed = true;
-                    ctrl.admission_closed_reason = Some(err.clone());
-                }
-                self.build_reply(false, None, Some(err), Some("dispatched-unknown"))
-            }
+        };
+        if let Ok(mut ctrl) = self.control.lock() {
+            ctrl.admission_closed = true;
+            ctrl.admission_closed_reason = Some(problem.clone());
         }
+        Err(problem)
     }
 
     fn retire_driver_child(&self) {
@@ -1088,7 +893,11 @@ impl CuaDriverHost {
         }
     }
 
-    pub async fn handle_socket_json_line(&self, expected_capability: &str, raw_line: &str) -> String {
+    pub async fn handle_socket_json_line(
+        self: &Arc<Self>,
+        expected_capability: &str,
+        raw_line: &str,
+    ) -> String {
         let Ok(parsed) = serde_json::from_str::<Value>(raw_line.trim()) else {
             return self.build_reply(
                 false,
@@ -1113,342 +922,59 @@ impl CuaDriverHost {
             );
         }
 
-        let method = parsed.get("method").and_then(Value::as_str).unwrap_or("");
-        match method {
-            "stop" => self.handle_stop_request().await,
-            "pause" => {
-                let reason = parsed
-                    .get("reason")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or("user-pause")
-                    .to_string();
-                if let Ok(mut ctrl) = self.control.lock() {
-                    let newly_inserted = ctrl.desktop_pauses.insert(reason);
-                    if newly_inserted {
-                        ctrl.desktop_epoch = ctrl.desktop_epoch.saturating_add(1);
-                        ctrl.desktop_interruptions = ctrl.desktop_interruptions.saturating_add(1);
-                        ctrl.shields.clear();
-                    }
-                }
+        let task = match Task::parse(&parsed) {
+            Ok(task) => task,
+            Err(error) => return self.not_dispatched(error),
+        };
+        const NO_TASK: &str = "Computer task attribution is required.";
+        match (parsed.get("method").and_then(Value::as_str), task) {
+            (Some("stop"), task) => self.handle_stop(task.as_ref()).await,
+            (Some("end_task"), Some(task)) => {
+                self.end_task(&task).await;
                 self.build_reply(true, None, None, None)
             }
-            "resume" => {
-                let reason = parsed.get("reason").and_then(Value::as_str);
-                if let Ok(mut ctrl) = self.control.lock() {
-                    if let Some(r) = reason {
-                        ctrl.desktop_pauses.remove(r);
-                    } else {
-                        ctrl.desktop_pauses.clear();
-                    }
-                }
-                self.build_reply(true, None, None, None)
-            }
-            "end_task" => {
-                let thread_id = parsed
-                    .get("task")
-                    .and_then(|t| t.get("threadId"))
-                    .and_then(Value::as_str);
-                let turn_id = parsed
-                    .get("task")
-                    .and_then(|t| t.get("turnId"))
-                    .and_then(Value::as_str);
-                if let Ok(mut ctrl) = self.control.lock() {
-                    if let Some(tid) = thread_id {
-                        ctrl.active_tasks.retain(|_, task| {
-                            !(task.thread_id == tid
-                                && (turn_id.is_none() || task.turn_id.as_deref() == turn_id))
-                        });
-                        ctrl.shields.retain(|_, shield| {
-                            !(shield.thread_id.as_deref() == Some(tid)
-                                && (turn_id.is_none() || shield.turn_id.as_deref() == turn_id))
-                        });
-                        if ctrl
-                            .preview_target
-                            .as_ref()
-                            .and_then(|t| t.thread_id.as_deref())
-                            == Some(tid)
-                            && !ctrl.active_tasks.values().any(|t| t.thread_id == tid)
-                        {
-                            ctrl.preview_target = None;
-                        }
-                    } else {
-                        ctrl.active_tasks.clear();
-                        ctrl.shields.clear();
-                        ctrl.preview_target = None;
-                    }
-                }
-                self.build_reply(true, None, None, None)
-            }
-            "end_browser_thread" => {
-                let thread_id = parsed
-                    .get("task")
-                    .and_then(|t| t.get("threadId"))
-                    .and_then(Value::as_str)
-                    .map(ToString::to_string);
-                if let Ok(mut ctrl) = self.control.lock() {
-                    if let Some(ref tid) = thread_id {
-                        ctrl.active_tasks.retain(|_, t| t.thread_id != *tid);
-                        ctrl.shields
-                            .retain(|_, s| s.thread_id.as_deref() != Some(tid.as_str()));
-                    }
-                }
-                if self.is_driver_alive() {
-                    let forward = json!({
-                        "method": "end_browser_thread",
-                        "args": { "thread_id": thread_id },
-                    });
-                    if let Ok(resp) = self
-                        .send_driver_request(&forward, false, DRIVER_CANCEL_TIMEOUT)
-                        .await
-                    {
-                        if resp.get("ok").and_then(Value::as_bool) == Some(true) {
-                            return self.build_reply(true, resp.get("result").cloned(), None, None);
-                        }
-                    }
-                }
-                self.build_reply(true, None, None, None)
-            }
-            "browser_control" => {
-                if self.is_driver_alive() {
-                    let forward = json!({
-                        "method": "browser_control",
-                        "args": parsed.get("args").cloned().unwrap_or_else(|| json!({})),
-                    });
-                    if let Ok(resp) = self
-                        .send_driver_request(&forward, false, DRIVER_REQUEST_TIMEOUT)
-                        .await
-                    {
-                        let ok = resp.get("ok").and_then(Value::as_bool).unwrap_or(false);
-                        return self.build_reply(
-                            ok,
-                            resp.get("result").cloned(),
-                            resp.get("error").and_then(Value::as_str).map(ToString::to_string),
-                            if ok { None } else { Some("not-dispatched") },
-                        );
-                    }
-                }
-                self.build_reply(true, None, None, None)
-            }
-            "restore_clipboard" => {
-                if self.is_driver_alive() {
-                    let forward = json!({
-                        "method": "call",
-                        "name": "restore_clipboard",
-                        "args": {},
-                    });
-                    if let Ok(resp) = self
-                        .send_driver_request(&forward, false, DRIVER_CANCEL_TIMEOUT)
-                        .await
-                    {
-                        if resp.get("ok").and_then(Value::as_bool) == Some(true) {
-                            return self.build_reply(true, resp.get("result").cloned(), None, None);
-                        }
-                    }
+            (Some("end_browser_thread"), Some(task)) => self.end_browser_thread(&task).await,
+            (Some("end_task" | "end_browser_thread"), None) => self.not_dispatched(NO_TASK),
+            (Some("shield"), _) => self.handle_shield_request(&parsed),
+            (Some("probe"), _) => {
+                if !self.external_driver_socket && !Self::resolve_driver_binary_path().is_file() {
+                    return self.not_dispatched(DRIVER_MISSING);
                 }
                 self.build_reply(
                     true,
-                    Some(json!({
-                        "structuredContent": { "clipboard_restored": true }
-                    })),
+                    Some(json!({ "version": DRIVER_VERSION, "running": self.is_driver_alive() })),
                     None,
                     None,
                 )
             }
-            "shield" => self.handle_shield_request(&parsed),
-            "probe" => {
-                if !self.external_driver_socket && !Self::resolve_driver_binary_path().is_file() {
-                    return self.build_reply(
-                        false,
-                        None,
-                        Some("Cua Driver is not bundled. Run the provisioning script (`node apps/desktop-rust/scripts/provision-cua-driver.mjs`), then relaunch Saint.".to_string()),
-                        Some("not-dispatched"),
-                    );
-                }
-                match self.ensure_driver_ready_and_handshaken().await {
-                    Ok(()) => self.build_reply(
-                        true,
-                        Some(json!({
-                            "ready": true,
-                            "bundle_id": APP_BUNDLE_ID,
-                        })),
-                        None,
-                        None,
-                    ),
-                    Err(DriverRpcError::NotDispatched(err))
-                    | Err(DriverRpcError::DispatchedUnknown(err)) => {
-                        self.build_reply(false, None, Some(err), Some("not-dispatched"))
-                    }
-                }
-            }
-            "setup" => {
-                if let Err(err) = self.ensure_driver_ready_and_handshaken().await {
-                    let message = match err {
-                        DriverRpcError::NotDispatched(m) | DriverRpcError::DispatchedUnknown(m) => m,
-                    };
-                    return self.build_reply(false, None, Some(message), Some("not-dispatched"));
-                }
-                let req = json!({
-                    "method": "call",
-                    "name": "check_permissions",
-                    "args": { "prompt": true },
-                });
-                match self
-                    .send_driver_request(&req, false, DRIVER_REQUEST_TIMEOUT)
-                    .await
-                {
-                    Ok(resp) if resp.get("ok").and_then(Value::as_bool) == Some(true) => {
-                        self.build_reply(true, resp.get("result").cloned(), None, None)
-                    }
-                    Ok(resp) => self.build_reply(
-                        false,
-                        None,
-                        Some(
-                            resp.get("error")
-                                .and_then(Value::as_str)
-                                .unwrap_or("Computer setup failed.")
-                                .to_string(),
-                        ),
-                        Some("not-dispatched"),
-                    ),
-                    Err(DriverRpcError::NotDispatched(err))
-                    | Err(DriverRpcError::DispatchedUnknown(err)) => {
-                        self.build_reply(false, None, Some(err), Some("not-dispatched"))
-                    }
-                }
-            }
-            "call" => {
-                let tool_name = parsed
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .trim();
-                if tool_name.is_empty() {
-                    return self.build_reply(
-                        false,
-                        None,
-                        Some("Computer call requires a non-empty tool name.".to_string()),
-                        Some("not-dispatched"),
-                    );
-                }
+            (Some("setup"), _) => self.handle_setup().await,
+            (Some("call"), task) => self.handle_call(&parsed, task).await,
+            _ => self.not_dispatched("Unsupported computer host request."),
+        }
+    }
 
-                let mutation = is_mutating_tool(tool_name);
-                let delivery_mode = parsed
-                    .get("deliveryMode")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                if cfg!(target_os = "linux")
-                    && !is_browser_tool(tool_name)
-                    && delivery_mode == "background"
-                    && mutation
-                {
-                    return self.build_reply(
-                        false,
-                        None,
-                        Some(
-                            "Linux does not implement background native desktop input; use foreground delivery or headless browser tools."
-                                .to_string(),
-                        ),
-                        Some("not-dispatched"),
-                    );
-                }
-
-                let (admission_closed, closed_reason, paused, input_epoch) =
-                    match self.control.lock() {
-                        Ok(ctrl) => (
-                            ctrl.admission_closed,
-                            ctrl.admission_closed_reason.clone(),
-                            !ctrl.desktop_pauses.is_empty(),
-                            ctrl.metadata.input_epoch,
-                        ),
-                        Err(_) => (
-                            true,
-                            Some("Computer host lock poisoned.".to_string()),
-                            false,
-                            0,
-                        ),
-                    };
-
-                if admission_closed && mutation {
-                    return self.build_reply(
-                        false,
-                        None,
-                        Some(
-                            closed_reason
-                                .unwrap_or_else(|| "Computer admission is closed.".to_string()),
-                        ),
-                        Some("not-dispatched"),
-                    );
-                }
-                if paused && mutation {
-                    return self.build_reply(
-                        false,
-                        None,
-                        Some("Computer input is paused while the desktop is locked or paused.".to_string()),
-                        Some("not-dispatched"),
-                    );
-                }
-
-                self.record_task_from_request(&parsed);
-
-                if let Err(err) = self.ensure_driver_ready_and_handshaken().await {
-                    let message = match err {
-                        DriverRpcError::NotDispatched(m) | DriverRpcError::DispatchedUnknown(m) => m,
-                    };
-                    return self.build_reply(false, None, Some(message), Some("not-dispatched"));
-                }
-
-                let mut driver_req = serde_json::Map::new();
-                driver_req.insert("method".to_string(), Value::String("call".to_string()));
-                driver_req.insert("name".to_string(), Value::String(tool_name.to_string()));
-                driver_req.insert(
-                    "args".to_string(),
-                    parsed.get("args").cloned().unwrap_or_else(|| json!({})),
-                );
-                if mutation {
-                    driver_req.insert("expected_input_epoch".to_string(), json!(input_epoch));
-                }
-                if let Some(model_obs) = parsed.get("modelObservation").and_then(Value::as_bool) {
-                    driver_req.insert("modelObservation".to_string(), Value::Bool(model_obs));
-                }
-
-                match self
-                    .send_driver_request(&Value::Object(driver_req), mutation, DRIVER_REQUEST_TIMEOUT)
-                    .await
-                {
-                    Ok(resp) => {
-                        let ok = resp.get("ok").and_then(Value::as_bool).unwrap_or(false);
-                        if ok {
-                            let result = resp.get("result").cloned().unwrap_or_else(|| json!({}));
-                            self.update_preview_target_and_emit(&parsed, &result);
-                            self.build_reply(true, Some(result), None, None)
-                        } else {
-                            let err = resp
-                                .get("error")
-                                .and_then(Value::as_str)
-                                .unwrap_or("Cua Driver call failed.")
-                                .to_string();
-                            let effect = resp
-                                .get("effect")
-                                .and_then(Value::as_str)
-                                .unwrap_or("not-dispatched");
-                            self.build_reply(false, None, Some(err), Some(effect))
-                        }
-                    }
-                    Err(DriverRpcError::NotDispatched(err)) => {
-                        self.build_reply(false, None, Some(err), Some("not-dispatched"))
-                    }
-                    Err(DriverRpcError::DispatchedUnknown(err)) => {
-                        self.build_reply(false, None, Some(err), Some("dispatched-unknown"))
-                    }
-                }
-            }
-            _ => self.build_reply(
-                false,
-                None,
-                Some(format!("Unsupported computer host method: {method}")),
-                Some("not-dispatched"),
-            ),
+    /// Asks the system for the permissions Computer needs. Only macOS has such prompts.
+    async fn handle_setup(&self) -> String {
+        if !cfg!(target_os = "macos") {
+            return self.not_dispatched(SETUP_UNAVAILABLE);
+        }
+        if let Err(
+            DriverRpcError::NotDispatched(error) | DriverRpcError::DispatchedUnknown(error),
+        ) = self.ensure_driver_ready_and_handshaken().await
+        {
+            return self.not_dispatched(error);
+        }
+        let request = json!({
+            "method": "call",
+            "name": "check_permissions",
+            "args": { "prompt": true },
+        });
+        match self
+            .send_driver_request(&request, false, DRIVER_REQUEST_TIMEOUT)
+            .await
+        {
+            Ok(reply) => self.relay(&reply),
+            Err(error) => self.driver_error(error),
         }
     }
 
@@ -1581,10 +1107,11 @@ impl CuaDriverHost {
     pub fn kill_sync(&self) {
         self.preview_subscribed.store(false, Ordering::SeqCst);
         if let Ok(mut ctrl) = self.control.lock() {
-            ctrl.shields.clear();
             ctrl.active_tasks.clear();
             ctrl.preview_target = None;
         }
+        #[cfg(target_os = "linux")]
+        self.escape.disarm();
         if let Some(mut c) = self.driver_child.lock().ok().and_then(|mut g| g.take()) {
             let _ = c.start_kill();
         }
@@ -1639,479 +1166,456 @@ fn extract_jpeg_from_driver_result(result: &Value) -> Option<Vec<u8>> {
 mod tests {
     use super::*;
 
+    const CAP: &str = "0123456789abcdef0123456789abcdef";
+
+    async fn ask(host: &Arc<CuaDriverHost>, mut request: Value) -> Value {
+        request["capability"] = json!(CAP);
+        serde_json::from_str(
+            &host
+                .handle_socket_json_line(CAP, &request.to_string())
+                .await,
+        )
+        .unwrap()
+    }
+
+    fn call(name: &str, args: Value) -> Value {
+        json!({
+            "method": "call",
+            "name": name,
+            "args": args,
+            "task": { "threadId": "t1", "turnId": "u1", "label": "Fix" },
+        })
+    }
+
+    fn code(reply: &Value) -> Option<&str> {
+        reply.pointer("/result/structuredContent/code")?.as_str()
+    }
+
+    #[cfg(unix)]
+    struct MockDriver {
+        dir: PathBuf,
+        socket: String,
+        received: Arc<Mutex<Vec<Value>>>,
+        server: tokio::task::JoinHandle<()>,
+    }
+
+    #[cfg(unix)]
+    impl MockDriver {
+        /// `answer` handles what the ordinary protocol answers do not cover:
+        /// `None` closes the connection without an answer.
+        fn start(answer: impl Fn(&Value) -> Option<Value> + Send + Sync + 'static) -> Self {
+            let dir = PathBuf::from("/tmp").join(format!(
+                "sc-t-{}",
+                &Uuid::new_v4().simple().to_string()[..10]
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let socket = dir.join("d.sock").to_string_lossy().into_owned();
+            let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+            let received = Arc::new(Mutex::new(Vec::new()));
+            let log = Arc::clone(&received);
+            let answer = Arc::new(answer);
+            let server = tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    let (log, answer) = (Arc::clone(&log), Arc::clone(&answer));
+                    tokio::spawn(async move {
+                        let (read_half, mut write_half) = stream.into_split();
+                        let mut reader = BufReader::new(read_half);
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                            return;
+                        }
+                        let request: Value = serde_json::from_str(&line).unwrap();
+                        log.lock().unwrap().push(request.clone());
+                        let method = request["method"].as_str().unwrap_or_default().to_string();
+                        if request["name"] == json!("clipboard_read") {
+                            // Stands for an action that is still running.
+                            tokio::time::sleep(Duration::from_secs(20)).await;
+                        }
+                        let reply = match answer(&request) {
+                            Some(Value::Null) => {
+                                match (method.as_str(), request["name"].as_str()) {
+                                    ("metadata", _) => json!({ "ok": true, "result": {
+                                    "driver_version": DRIVER_VERSION, "embedded": true, "pid": 4242,
+                                    "saint_native_revision": 40, "saint_browser_input_control": 1,
+                                } }),
+                                    ("interrupt_input", _) => json!({ "ok": true, "result": {
+                                    "pid": 4242, "input_admission_open": true,
+                                    "cleanup_complete": true, "pending_input": 0, "input_epoch": 5,
+                                } }),
+                                    _ => {
+                                        json!({ "ok": true, "result": { "structuredContent": {} } })
+                                    }
+                                }
+                            }
+                            Some(reply) => reply,
+                            None => return,
+                        };
+                        let _ = write_half.write_all(format!("{reply}\n").as_bytes()).await;
+                        if method == "session_begin" {
+                            // The driver keeps this connection open for the session's life.
+                            let _ = reader.read_line(&mut line).await;
+                        }
+                    });
+                }
+            });
+            Self {
+                dir,
+                socket,
+                received,
+                server,
+            }
+        }
+
+        fn host(&self) -> Arc<CuaDriverHost> {
+            let mut paths = SaintPaths::resolve();
+            paths.agent_cursor_preference_path = self.dir.join("cursor.json");
+            let host =
+                CuaDriverHost::with_external_driver_socket(paths, self.socket.clone(), Some(4242));
+            host.test_stop_key.store(true, Ordering::SeqCst);
+            Arc::new(host)
+        }
+
+        fn calls(&self, name: &str) -> Vec<Value> {
+            let received = self.received.lock().unwrap();
+            received
+                .iter()
+                .filter(|r| r["name"] == json!(name))
+                .cloned()
+                .collect()
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for MockDriver {
+        fn drop(&mut self) {
+            self.server.abort();
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
     #[tokio::test]
     async fn handles_cua_host_socket_requests_and_auth() {
-        let host = CuaDriverHost::new(SaintPaths::resolve());
-        let cap = "0123456789abcdef0123456789abcdef";
-
-        let denied = host
-            .handle_socket_json_line(cap, r#"{"method":"stop","capability":"wrong"}"#)
-            .await;
-        let denied_val: Value = serde_json::from_str(&denied).unwrap();
-        assert_eq!(denied_val["ok"], false);
-        assert_eq!(denied_val["effect"], "not-dispatched");
-
-        let stop_ok = host
-            .handle_socket_json_line(
-                cap,
-                &json!({
-                    "method": "stop",
-                    "capability": cap,
-                })
-                .to_string(),
-            )
-            .await;
-        let stop_val: Value = serde_json::from_str(&stop_ok).unwrap();
-        assert_eq!(stop_val["ok"], true);
-        assert_eq!(stop_val["desktopEpoch"], 1);
-        assert_eq!(stop_val["hostPlatform"], host_platform());
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn proxies_metadata_calls_safety_shields_stop_and_preview_frames_over_driver_socket() {
-        let short_id = &Uuid::new_v4().simple().to_string()[..10];
-        let dir = PathBuf::from("/tmp").join(format!("sc-t-{short_id}"));
-        std::fs::create_dir_all(&dir).unwrap();
-        let driver_sock = dir.join("d.sock").to_string_lossy().into_owned();
-        let listener = tokio::net::UnixListener::bind(&driver_sock).unwrap();
-
-        let received = Arc::new(Mutex::new(Vec::<Value>::new()));
-        let received_srv = Arc::clone(&received);
-        let mock_pid = 4242u32;
-        let sample_jpeg = vec![0xFFu8, 0xD8, 0xFF, 0xD9];
-        let sample_jpeg_b64 = base64::engine::general_purpose::STANDARD.encode(&sample_jpeg);
-        let sample_jpeg_b64_srv = sample_jpeg_b64.clone();
-
-        let server = tokio::spawn(async move {
-            while let Ok((stream, _)) = listener.accept().await {
-                let received_conn = Arc::clone(&received_srv);
-                let jpeg_b64 = sample_jpeg_b64_srv.clone();
-                tokio::spawn(async move {
-                    let (read_half, mut write_half) = stream.into_split();
-                    let mut reader = BufReader::new(read_half);
-                    let mut line = String::new();
-                    if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
-                        return;
-                    }
-                    let req: Value = serde_json::from_str(line.trim()).unwrap();
-                    received_conn.lock().unwrap().push(req.clone());
-                    let method = req.get("method").and_then(Value::as_str).unwrap_or("");
-                    let reply = match method {
-                        "metadata" => json!({
-                            "ok": true,
-                            "result": {
-                                "saint_native_revision": 40,
-                                "saint_browser_input_control": 1,
-                                "pid": mock_pid,
-                            }
-                        }),
-                        "interrupt_input" => json!({
-                            "ok": true,
-                            "result": {
-                                "pid": mock_pid,
-                                "input_interrupted": true,
-                                "input_admission_open": true,
-                                "cleanup_complete": true,
-                                "pending_input": 0,
-                                "input_epoch": 5,
-                            }
-                        }),
-                        "end_browser_thread" => json!({
-                            "ok": true,
-                            "result": { "closed": true }
-                        }),
-                        "call" => {
-                            let name = req.get("name").and_then(Value::as_str).unwrap_or("");
-                            match name {
-                                "check_permissions" => json!({
-                                    "ok": true,
-                                    "result": {
-                                        "structuredContent": {
-                                            "accessibility": true,
-                                            "screen_recording": true,
-                                            "atspi": true,
-                                        }
-                                    }
-                                }),
-                                "get_window_state" => json!({
-                                    "ok": true,
-                                    "result": {
-                                        "content": [{
-                                            "type": "image",
-                                            "mimeType": "image/jpeg",
-                                            "data": jpeg_b64,
-                                        }],
-                                        "structuredContent": {
-                                            "window_id": 77,
-                                            "pid": 999,
-                                        }
-                                    }
-                                }),
-                                "browser_click" => json!({
-                                    "ok": true,
-                                    "result": {
-                                        "structuredContent": {
-                                            "clicked": true,
-                                            "seen_epoch": req.get("expected_input_epoch").cloned().unwrap_or(Value::Null),
-                                        }
-                                    }
-                                }),
-                                "restore_clipboard" => json!({
-                                    "ok": true,
-                                    "result": { "structuredContent": { "clipboard_restored": true } }
-                                }),
-                                _ => json!({ "ok": false, "error": format!("unknown tool {name}") }),
-                            }
-                        }
-                        _ => json!({ "ok": false, "error": format!("unknown method {method}") }),
-                    };
-                    let _ = write_half
-                        .write_all(format!("{reply}\n").as_bytes())
-                        .await;
-                    let _ = write_half.flush().await;
-                });
-            }
-        });
-
-        let host = Arc::new(CuaDriverHost::with_external_driver_socket(
-            SaintPaths::resolve(),
-            driver_sock.clone(),
-            Some(mock_pid),
-        ));
-        let preview_frames = Arc::new(Mutex::new(Vec::<ComputerPreviewFrameEvent>::new()));
-        host.attach_test_preview_sink(Arc::clone(&preview_frames));
-        host.preview_subscribed.store(true, Ordering::SeqCst);
-
-        let cap = "0123456789abcdef0123456789abcdef";
-
-        // 1. Probe runs metadata handshake and exposes native revision & browser input control
-        let probe: Value = serde_json::from_str(
+        let host = Arc::new(CuaDriverHost::new(SaintPaths::resolve()));
+        let denied: Value = serde_json::from_str(
             &host
-                .handle_socket_json_line(cap, &json!({ "method": "probe", "capability": cap }).to_string())
+                .handle_socket_json_line(CAP, r#"{"method":"stop","capability":"wrong"}"#)
                 .await,
         )
         .unwrap();
-        assert_eq!(probe["ok"], true);
-        assert_eq!(probe["driverNativeRevision"], 40);
-        assert_eq!(probe["driverBrowserInputControl"], true);
+        assert_eq!(denied["ok"], false);
+        assert_eq!(denied["effect"], "not-dispatched");
 
-        // 2. check_permissions forwards to the real driver instead of hardcoding
-        let perms: Value = serde_json::from_str(
-            &host
-                .handle_socket_json_line(
-                    cap,
-                    &json!({ "method": "call", "name": "check_permissions", "capability": cap }).to_string(),
-                )
-                .await,
-        )
-        .unwrap();
-        assert_eq!(perms["ok"], true);
-        assert_eq!(perms["result"]["structuredContent"]["accessibility"], true);
-
-        // 3. Observation emits preview frame to subscribers
-        let obs: Value = serde_json::from_str(
-            &host
-                .handle_socket_json_line(
-                    cap,
-                    &json!({
-                        "method": "call",
-                        "name": "get_window_state",
-                        "args": { "window_id": 77 },
-                        "task": { "threadId": "thread-1", "turnId": "turn-1" },
-                        "capability": cap,
-                    })
-                    .to_string(),
-                )
-                .await,
-        )
-        .unwrap();
-        assert_eq!(obs["ok"], true);
-        {
-            let frames = preview_frames.lock().unwrap();
-            assert_eq!(frames.len(), 1);
-            assert_eq!(frames[0].window_id, 77);
-            assert_eq!(frames[0].seq, 1);
-            assert_eq!(frames[0].jpeg, sample_jpeg);
-        }
-
-        // 4. Shield validation, engage, and release_all
-        let bad_shield: Value = serde_json::from_str(
-            &host
-                .handle_socket_json_line(
-                    cap,
-                    &json!({
-                        "method": "shield",
-                        "args": { "action": "engage", "shield_id": "bad id!", "frame": { "x": 0, "y": 0, "width": 10, "height": 10 }, "window_id": 77, "pid": 999 },
-                        "capability": cap,
-                    })
-                    .to_string(),
-                )
-                .await,
-        )
-        .unwrap();
-        assert_eq!(bad_shield["ok"], false);
-
-        let engaged: Value = serde_json::from_str(
-            &host
-                .handle_socket_json_line(
-                    cap,
-                    &json!({
-                        "method": "shield",
-                        "task": { "threadId": "thread-1", "turnId": "turn-1" },
-                        "args": { "action": "engage", "shield_id": "shield-1", "frame": { "x": 10, "y": 20, "width": 400, "height": 300 }, "window_id": 77, "pid": 999 },
-                        "capability": cap,
-                    })
-                    .to_string(),
-                )
-                .await,
-        )
-        .unwrap();
-        assert_eq!(engaged["ok"], true);
-
-        // 5. Pause increments desktopInterruptions and blocks mutating calls; resume re-enables
-        let paused: Value = serde_json::from_str(
-            &host
-                .handle_socket_json_line(
-                    cap,
-                    &json!({ "method": "pause", "reason": "screen-lock", "capability": cap }).to_string(),
-                )
-                .await,
-        )
-        .unwrap();
-        assert_eq!(paused["ok"], true);
-        assert_eq!(paused["desktopInterruptions"], 1);
-        assert_eq!(paused["desktopPauses"], json!(["screen-lock"]));
-
-        let blocked_click: Value = serde_json::from_str(
-            &host
-                .handle_socket_json_line(
-                    cap,
-                    &json!({ "method": "call", "name": "browser_click", "args": {}, "capability": cap }).to_string(),
-                )
-                .await,
-        )
-        .unwrap();
-        assert_eq!(blocked_click["ok"], false);
-        assert_eq!(blocked_click["effect"], "not-dispatched");
-
-        let resumed: Value = serde_json::from_str(
-            &host
-                .handle_socket_json_line(
-                    cap,
-                    &json!({ "method": "resume", "reason": "screen-lock", "capability": cap }).to_string(),
-                )
-                .await,
-        )
-        .unwrap();
-        assert_eq!(resumed["ok"], true);
-        assert_eq!(resumed["desktopPauses"], json!([]));
-        assert_eq!(resumed["desktopInterruptions"], 1);
-
-        // 6. Stop sends interrupt_input and advances host-owned expected_input_epoch to 5
-        let stopped: Value = serde_json::from_str(
-            &host
-                .handle_socket_json_line(cap, &json!({ "method": "stop", "capability": cap }).to_string())
-                .await,
-        )
-        .unwrap();
+        let stopped = ask(&host, json!({ "method": "stop" })).await;
         assert_eq!(stopped["ok"], true);
+        assert_eq!(stopped["desktopEpoch"], 1);
+        assert_eq!(stopped["hostPlatform"], host_platform());
 
-        let click_after_stop: Value = serde_json::from_str(
-            &host
-                .handle_socket_json_line(
-                    cap,
-                    &json!({ "method": "call", "name": "browser_click", "args": { "ref": "e1" }, "capability": cap }).to_string(),
-                )
-                .await,
+        for request in [
+            json!({ "method": "browser_control" }),
+            json!({ "method": "call", "name": "run_shell", "args": {} }),
+            json!({ "method": "end_task" }),
+            json!({ "method": "stop", "task": { "threadId": 5 } }),
+            json!({ "method": "call", "name": "browser_click", "args": {} }),
+        ] {
+            let reply = ask(&host, request.clone()).await;
+            assert_eq!(reply["ok"], false, "{request}");
+            assert_eq!(reply["effect"], "not-dispatched", "{request}");
+        }
+    }
+
+    #[tokio::test]
+    async fn never_claims_a_shield_or_a_clipboard_it_does_not_have() {
+        let host = Arc::new(CuaDriverHost::new(SaintPaths::resolve()));
+        let shield = |args: Value| json!({ "method": "shield", "args": args });
+        let engaged = ask(
+            &host,
+            shield(json!({ "action": "engage", "shield_id": "s1" })),
         )
-        .unwrap();
-        assert_eq!(click_after_stop["ok"], true);
-        assert_eq!(click_after_stop["result"]["structuredContent"]["seen_epoch"], 5);
-
-        // 7. end_browser_thread forwards cleanly
-        let ended_browser: Value = serde_json::from_str(
-            &host
-                .handle_socket_json_line(
-                    cap,
-                    &json!({ "method": "end_browser_thread", "task": { "threadId": "thread-1" }, "capability": cap }).to_string(),
-                )
-                .await,
+        .await;
+        assert_eq!(engaged["ok"], false);
+        let released = ask(&host, shield(json!({ "action": "release_all" }))).await;
+        assert_eq!(released["result"]["released"], 0);
+        let restored = ask(
+            &host,
+            call(
+                "clipboard_write",
+                json!({ "restore_token": Uuid::new_v4().to_string() }),
+            ),
         )
-        .unwrap();
-        assert_eq!(ended_browser["ok"], true);
-
-        server.abort();
-        let _ = std::fs::remove_dir_all(&dir);
+        .await;
+        assert_eq!(restored["ok"], false);
     }
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn fails_closed_when_cancel_input_is_unconfirmed_and_reports_dispatched_unknown_on_drop() {
-        let short_id = &Uuid::new_v4().simple().to_string()[..10];
-        let dir = PathBuf::from("/tmp").join(format!("sc-fc-{short_id}"));
-        std::fs::create_dir_all(&dir).unwrap();
-        let driver_sock = dir.join("d.sock").to_string_lossy().into_owned();
-        let listener = tokio::net::UnixListener::bind(&driver_sock).unwrap();
-        let mock_pid = 5150u32;
-
-        let server = tokio::spawn(async move {
-            while let Ok((stream, _)) = listener.accept().await {
-                tokio::spawn(async move {
-                    let (read_half, mut write_half) = stream.into_split();
-                    let mut reader = BufReader::new(read_half);
-                    let mut line = String::new();
-                    if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
-                        return;
-                    }
-                    let req: Value = serde_json::from_str(line.trim()).unwrap();
-                    let method = req.get("method").and_then(Value::as_str).unwrap_or("");
-                    match method {
-                        "metadata" => {
-                            let reply = json!({
-                                "ok": true,
-                                "result": { "saint_native_revision": 40, "pid": mock_pid }
-                            });
-                            let _ = write_half.write_all(format!("{reply}\n").as_bytes()).await;
-                        }
-                        "call" => {
-                            // Drop connection after receiving a mutating call without replying.
-                            drop(write_half);
-                        }
-                        "interrupt_input" => {
-                            let reply = json!({ "ok": false, "error": "interrupt unsupported" });
-                            let _ = write_half.write_all(format!("{reply}\n").as_bytes()).await;
-                        }
-                        "cancel_input" => {
-                            // Incomplete acknowledgement (pending_input = 1) must close admission.
-                            let reply = json!({
-                                "ok": true,
-                                "result": {
-                                    "pid": mock_pid,
-                                    "input_admission_closed": true,
-                                    "cleanup_complete": false,
-                                    "pending_input": 1,
-                                }
-                            });
-                            let _ = write_half.write_all(format!("{reply}\n").as_bytes()).await;
-                        }
-                        _ => {}
-                    }
-                });
-            }
-        });
-
-        let host = CuaDriverHost::with_external_driver_socket(
-            SaintPaths::resolve(),
-            driver_sock,
-            Some(mock_pid),
+    async fn runs_calls_in_the_sessions_of_their_task() {
+        let driver = MockDriver::start(|_| Some(Value::Null));
+        let host = driver.host();
+        assert_eq!(
+            ask(&host, call("get_window_state", json!({ "window_id": 7 }))).await["ok"],
+            true
         );
-        let cap = "0123456789abcdef0123456789abcdef";
+        assert_eq!(
+            ask(&host, call("get_browser_state", json!({}))).await["ok"],
+            true
+        );
+        let clicked = ask(&host, call("browser_click", json!({ "ref": "e1" }))).await;
+        assert_eq!(clicked["ok"], true, "{clicked}");
 
-        // Mid-flight drop of a mutating call reports dispatched-unknown honestly
-        let dropped: Value = serde_json::from_str(
-            &host
-                .handle_socket_json_line(
-                    cap,
-                    &json!({ "method": "call", "name": "browser_click", "args": {}, "capability": cap }).to_string(),
-                )
-                .await,
+        assert_eq!(
+            driver.calls("get_window_state")[0]["args"]["session"],
+            "agent·Fix·t1"
+        );
+        let browser = &driver.calls("browser_click")[0];
+        assert_eq!(browser["args"]["session"], "saint-browser-t1");
+        assert!(browser["session_id"]
+            .as_str()
+            .unwrap()
+            .starts_with("saint-transport-"));
+        assert_eq!(browser["expected_input_epoch"], 0);
+
+        let ended = ask(
+            &host,
+            json!({ "method": "end_browser_thread", "task": { "threadId": "t1" } }),
         )
-        .unwrap();
+        .await;
+        assert_eq!(ended["ok"], true);
+        assert_eq!(
+            driver.calls("end_session")[0]["args"]["session"],
+            "saint-browser-t1"
+        );
+        // The next call opens the ended session again.
+        ask(&host, call("get_browser_state", json!({}))).await;
+        assert!(driver
+            .calls("start_session")
+            .iter()
+            .any(|start| start["args"]["session"] == json!("saint-browser-t1")));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_stopped_turn_ends_its_running_action_and_a_later_turn_may_act() {
+        let driver = MockDriver::start(|_| Some(Value::Null));
+        let host = driver.host();
+        let running = {
+            let host = Arc::clone(&host);
+            tokio::spawn(async move { ask(&host, call("clipboard_read", json!({}))).await })
+        };
+        while driver.calls("clipboard_read").is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let stopped = ask(
+            &host,
+            json!({ "method": "stop", "task": { "threadId": "t1", "turnId": "u1" } }),
+        )
+        .await;
+        assert_eq!(stopped["result"]["stop_scope"], "generation");
+        let cut_short = running.await.unwrap();
+        assert_eq!(cut_short["effect"], "dispatched-unknown");
+
+        let again = ask(&host, call("get_window_state", json!({}))).await;
+        assert!(again["error"]
+            .as_str()
+            .unwrap()
+            .contains("The user stopped"));
+        let mut next = call("browser_click", json!({}));
+        next["task"]["turnId"] = json!("u2");
+        assert_eq!(ask(&host, next).await["ok"], true);
+        assert_eq!(driver.calls("browser_click")[0]["expected_input_epoch"], 5);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn after_the_stop_key_or_a_lock_an_agent_must_look_again() {
+        let driver = MockDriver::start(|request| {
+            Some(if request["name"] == json!("get_browser_state") {
+                json!({ "ok": true, "result": { "structuredContent": {
+                    "status": "ok", "mode": "snapshot", "target_id": "a", "tab_id": "b",
+                    "snapshot_id": "p1", "refs": [],
+                } } })
+            } else {
+                Value::Null
+            })
+        });
+        let host = driver.host();
+        let page = json!({ "target_id": "a", "tab_id": "b" });
+        assert_eq!(
+            code(&ask(&host, call("browser_click", page.clone())).await),
+            None
+        );
+
+        host.pause_desktop("screen-lock");
+        let locked = ask(&host, call("get_browser_state", page.clone())).await;
+        assert_eq!(code(&locked), Some("computer_input_paused"));
+        assert_eq!(locked["desktopPauses"], json!(["screen-lock"]));
+        assert_eq!(locked["desktopInterruptions"], 1);
+        host.resume_desktop("screen-lock");
+
+        let blind = ask(&host, call("browser_click", page.clone())).await;
+        assert_eq!(code(&blind), Some("computer_input_paused"));
+        let mut look = call("get_browser_state", page.clone());
+        ask(&host, look.clone()).await;
+        let unseen = ask(&host, call("browser_click", page.clone())).await;
+        assert_eq!(
+            code(&unseen),
+            Some("computer_input_paused"),
+            "the model did not see it"
+        );
+        look["modelObservation"] = json!(true);
+        ask(&host, look.clone()).await;
+        assert_eq!(
+            code(&ask(&host, call("browser_click", page.clone())).await),
+            None
+        );
+
+        host.emergency_stop();
+        ask(&host, look).await;
+        let cooling = ask(&host, call("browser_click", page)).await;
+        assert_eq!(code(&cooling), Some("computer_input_paused"));
+        assert!(
+            cooling["result"]["structuredContent"]["wait_seconds"]
+                .as_f64()
+                .unwrap()
+                > 0.0
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn browser_actions_need_a_working_stop_key() {
+        let driver = MockDriver::start(|_| Some(Value::Null));
+        let host = driver.host();
+        host.test_stop_key.store(false, Ordering::SeqCst);
+        std::env::remove_var("XDG_SESSION_TYPE");
+        let refused = ask(&host, call("browser_click", json!({}))).await;
+        assert_eq!(code(&refused), Some("input_monitor_unavailable"));
+        assert!(driver.calls("browser_click").is_empty());
+        assert_eq!(
+            ask(&host, call("get_browser_state", json!({}))).await["ok"],
+            true
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_session_the_driver_ended_is_opened_again_once() {
+        let ended = Arc::new(AtomicBool::new(false));
+        let driver = MockDriver::start(move |request| {
+            Some(
+                if request["name"] == json!("get_browser_state")
+                    && !ended.swap(true, Ordering::SeqCst)
+                {
+                    json!({ "ok": true, "result": { "isError": true, "structuredContent": { "code": "session_ended" } } })
+                } else {
+                    Value::Null
+                },
+            )
+        });
+        let host = driver.host();
+        let reply = ask(&host, call("get_browser_state", json!({}))).await;
+        assert_eq!(reply["result"]["isError"], Value::Null, "{reply}");
+        assert_eq!(driver.calls("get_browser_state").len(), 2);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn closes_admission_when_a_driver_does_not_confirm_the_release_of_input() {
+        let driver = MockDriver::start(|request| match request["method"].as_str() {
+            Some("call") if request["name"] == json!("browser_click") => None,
+            Some("interrupt_input" | "cancel_input") => {
+                Some(json!({ "ok": true, "result": { "pid": 4242, "pending_input": 1 } }))
+            }
+            _ => Some(Value::Null),
+        });
+        let host = driver.host();
+        let dropped = ask(&host, call("browser_click", json!({}))).await;
         assert_eq!(dropped["ok"], false);
         assert_eq!(dropped["effect"], "dispatched-unknown");
-
-        // Unconfirmed cancel_input closes admission for future mutating calls
-        let stop_unconfirmed: Value = serde_json::from_str(
-            &host
-                .handle_socket_json_line(cap, &json!({ "method": "stop", "capability": cap }).to_string())
-                .await,
-        )
-        .unwrap();
-        assert_eq!(stop_unconfirmed["ok"], false);
-        assert_eq!(stop_unconfirmed["effect"], "dispatched-unknown");
-
-        let refused: Value = serde_json::from_str(
-            &host
-                .handle_socket_json_line(
-                    cap,
-                    &json!({ "method": "call", "name": "browser_click", "args": {}, "capability": cap }).to_string(),
-                )
-                .await,
-        )
-        .unwrap();
+        let refused = ask(&host, call("browser_click", json!({}))).await;
         assert_eq!(refused["ok"], false);
         assert_eq!(refused["effect"], "not-dispatched");
-
-        server.abort();
-        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(driver.calls("browser_click").len(), 1);
+        let stopped = ask(&host, json!({ "method": "stop" })).await;
+        assert_eq!(stopped["effect"], "dispatched-unknown");
     }
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn live_bundled_cua_driver_handshake_call_and_interrupt_round_trip() {
-        let binary = CuaDriverHost::resolve_driver_binary_path();
-        if !binary.is_file() {
-            return;
-        }
-        let short_id = &Uuid::new_v4().simple().to_string()[..8];
-        let tmp_state = PathBuf::from("/tmp").join(format!("sc-live-{short_id}"));
-        std::fs::create_dir_all(&tmp_state).unwrap();
+    async fn shows_the_window_an_agent_looks_at_in_the_preview() {
+        let jpeg = vec![0xFFu8, 0xD8, 0xFF, 0xD9];
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&jpeg);
+        let driver = MockDriver::start(move |request| {
+            Some(if request["name"] == json!("get_window_state") {
+                json!({ "ok": true, "result": {
+                    "content": [{ "type": "image", "mimeType": "image/jpeg", "data": encoded }],
+                    "structuredContent": { "window_id": 77 },
+                } })
+            } else {
+                Value::Null
+            })
+        });
+        let host = driver.host();
+        let frames = Arc::new(Mutex::new(Vec::new()));
+        host.attach_test_preview_sink(Arc::clone(&frames));
+        host.preview_subscribed.store(true, Ordering::SeqCst);
+        ask(&host, call("get_window_state", json!({ "window_id": 77 }))).await;
+        let frames = frames.lock().unwrap();
+        assert_eq!(frames.len(), 1);
+        assert_eq!((frames[0].window_id, frames[0].seq), (77, 1));
+        assert_eq!(frames[0].jpeg, jpeg);
+    }
+
+    /// Drives a real headless browser through the bundled driver. It needs a
+    /// browser and a plain X11 display, so it runs on request:
+    /// `SAINT_CUA_LIVE=1 xvfb-run cargo test --lib live_ -- --ignored`.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "needs the bundled driver, a browser and an X11 display"]
+    async fn live_driver_opens_a_page_in_a_headless_browser() {
+        let state = PathBuf::from("/tmp").join(format!(
+            "sc-live-{}",
+            &Uuid::new_v4().simple().to_string()[..8]
+        ));
+        std::fs::create_dir_all(&state).unwrap();
         let mut paths = SaintPaths::resolve();
-        paths.state_dir = tmp_state.clone();
-        let host = CuaDriverHost::new(paths);
-        let cap = "0123456789abcdef0123456789abcdef";
+        paths.state_dir = state.clone();
+        paths.agent_cursor_preference_path = state.join("cursor.json");
+        let host = Arc::new(CuaDriverHost::new(paths));
 
-        // 1. Probe spawns the real cua-driver binary and completes metadata handshake
-        let probe_raw = host
-            .handle_socket_json_line(cap, &json!({ "method": "probe", "capability": cap }).to_string())
-            .await;
-        eprintln!("[live cua_host] probe => {probe_raw}");
-        let probe: Value = serde_json::from_str(&probe_raw).unwrap();
-        assert_eq!(probe["ok"], true, "probe failed: {probe_raw}");
-        assert_eq!(probe["driverNativeRevision"], 40);
-        #[cfg(target_os = "linux")]
-        assert_eq!(probe["driverBrowserInputControl"], true);
+        let permissions = ask(&host, call("check_permissions", json!({}))).await;
+        eprintln!("permissions => {permissions}");
+        assert_eq!(permissions["ok"], true);
+        assert_eq!(permissions["driverNativeRevision"], DRIVER_NATIVE_REVISION);
+        assert_eq!(permissions["driverBrowserInputControl"], true);
+        let windows = ask(&host, call("list_windows", json!({}))).await;
+        eprintln!("windows => {windows}");
+        assert_eq!(windows["ok"], true);
+        assert_eq!(
+            code(&ask(&host, call("click", json!({ "x": 1, "y": 1 }))).await),
+            Some("linux_background_unavailable")
+        );
 
-        // 2. check_permissions against the real driver
-        let perms_raw = host
-            .handle_socket_json_line(
-                cap,
-                &json!({ "method": "call", "name": "check_permissions", "args": {}, "capability": cap }).to_string(),
-            )
-            .await;
-        eprintln!("[live cua_host] check_permissions => {perms_raw}");
-        let perms: Value = serde_json::from_str(&perms_raw).unwrap();
-        assert_eq!(perms["ok"], true, "check_permissions failed: {perms_raw}");
-
-        // 3. get_browser_state against the real driver
-        let browser_raw = host
-            .handle_socket_json_line(
-                cap,
-                &json!({
-                    "method": "call",
-                    "name": "get_browser_state",
-                    "args": {},
-                    "task": { "threadId": "live-test-thread" },
-                    "capability": cap,
-                })
-                .to_string(),
-            )
-            .await;
-        eprintln!("[live cua_host] get_browser_state => {browser_raw}");
-        let browser: Value = serde_json::from_str(&browser_raw).unwrap();
-        assert_eq!(browser["ok"], true, "get_browser_state failed: {browser_raw}");
-
-        // 4. stop exercises real interrupt_input with exact child PID
-        let stop_raw = host
-            .handle_socket_json_line(cap, &json!({ "method": "stop", "capability": cap }).to_string())
-            .await;
-        eprintln!("[live cua_host] stop => {stop_raw}");
-        let stop: Value = serde_json::from_str(&stop_raw).unwrap();
-        assert_eq!(stop["ok"], true, "stop failed: {stop_raw}");
-
+        let prepared = ask(
+            &host,
+            call(
+                "browser_prepare",
+                json!({ "allow_launch": true, "profile": { "mode": "isolated_new" } }),
+            ),
+        )
+        .await;
+        eprintln!("prepare => {prepared}");
+        assert_eq!(prepared["ok"], true);
+        assert_ne!(prepared["result"]["isError"], true);
+        let stopped = ask(&host, json!({ "method": "stop" })).await;
+        assert_eq!(stopped["ok"], true, "{stopped}");
+        let ended = ask(
+            &host,
+            json!({ "method": "end_browser_thread", "task": { "threadId": "t1" } }),
+        )
+        .await;
+        assert_eq!(ended["ok"], true, "{ended}");
         host.kill_sync();
-        let _ = std::fs::remove_dir_all(&tmp_state);
+        let _ = std::fs::remove_dir_all(&state);
     }
 
     #[tokio::test]

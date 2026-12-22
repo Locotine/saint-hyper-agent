@@ -22,6 +22,9 @@ pub(crate) use diagnostic_tools::read_owner_page as read_owner_thread_diagnostic
 pub(crate) use hub_work::spawn_hub_work_queue;
 pub(crate) use thread_read_tools::is_ordinary_project;
 mod browser_tools;
+pub(crate) mod computer_guidance;
+mod computer_tools;
+pub(crate) use computer_tools::{is_computer_tool, ComputerMemory};
 mod check_log;
 pub(crate) mod code_mode;
 mod diagnostic_tools;
@@ -130,6 +133,8 @@ pub(crate) enum ToolGroup {
     Automation,
     /// Its results can hold an image, so its module builds the whole MCP result.
     Browser,
+    /// Only for a turn that asked for Computer. Builds the whole MCP result too.
+    Computer,
     Create,
     HubWork,
     Diagnostics,
@@ -222,10 +227,14 @@ pub(crate) fn caller_capabilities(state: &AppState, caller: &GatewayCaller) -> V
         }
     };
     let leased = caller.workspace_write.then_some("workspace:write");
+    let turn = caller.turn_id.as_deref();
+    let computer = state.computer.is_on(&caller.thread_id, turn);
+    let computer = computer.then_some("computer:control");
     PROVIDER_SESSION_CAPABILITIES
         .iter()
         .copied()
         .chain(leased)
+        .chain(computer)
         .filter(|cap| {
             ceiling
                 .as_ref()
@@ -317,6 +326,7 @@ fn tools() -> &'static [GatewayTool] {
         // TypeScript serves the browser and editor tools, the fast file tools, the kanban
         // tools, then the to-do tools.
         tools.extend(browser_tools::tools());
+        tools.extend(computer_tools::tools());
         tools.extend(editor_tools::tools());
         tools.extend(fast_file_tools::tools());
         tools.extend(kanban_tools::tools());
@@ -456,6 +466,9 @@ pub(crate) async fn call(
         }
     }
     if !caller_capabilities(state, caller).contains(&tool.required_capability.as_str()) {
+        if tool.group == ToolGroup::Computer {
+            state.computer.show_denial(state, caller, name);
+        }
         return Some(tool_result_failure(&ToolFailure::Gateway(
             GatewayError::new(
                 "capability_denied",
@@ -471,6 +484,10 @@ pub(crate) async fn call(
     let scope = scope_of_caller(state, caller);
     if tool.group == ToolGroup::Browser {
         let call = browser_tools::call(state, caller, name, &args);
+        return Some(CALLER_SCOPE.scope(scope, call).await);
+    }
+    if tool.group == ToolGroup::Computer {
+        let call = computer_tools::call(state, caller, name, &args);
         return Some(CALLER_SCOPE.scope(scope, call).await);
     }
     let outcome = CALLER_SCOPE
@@ -495,7 +512,7 @@ async fn dispatch(
         ToolGroup::HubWork => hub_work::call(state, caller, name, args).await,
         ToolGroup::Diagnostics => diagnostic_tools::call(state, caller, name, args).await,
         ToolGroup::Editor => editor_tools::call(state, caller, name, args).await,
-        ToolGroup::Browser | ToolGroup::External => {
+        ToolGroup::Browser | ToolGroup::Computer | ToolGroup::External => {
             Err(format!("Unknown Saint tool \"{name}\".").into())
         }
         ToolGroup::FastFile => fast_file_tools::call(state, caller, name, args).await,

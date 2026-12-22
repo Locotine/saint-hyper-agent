@@ -214,7 +214,7 @@ fn history(dir: &Path, limit: usize, before: Option<Position>) -> io::Result<Val
     )
 }
 
-pub(super) async fn read(dir: &Path, payload: &Value) -> Result<Value, RpcError> {
+pub(crate) async fn read(dir: &Path, payload: &Value) -> Result<Value, RpcError> {
     let limit = match payload.get("limit") {
         None => 30,
         Some(n) => n

@@ -974,7 +974,8 @@ fn item_checks(method: &str) -> &'static [ItemCheck] {
         | "provider.compactThread"
         | "provider.getContextUsage"
         | "provider.getMcpStatus"
-        | "computer.getThreadState" => THREAD,
+        | "computer.getThreadState"
+        | "computer.setControlEnabled" => THREAD,
         "githubInbox.issueDetail"
         | "githubInbox.issueComment"
         | "pullRequests.detail"

@@ -87,12 +87,10 @@ pub fn render_saint_harness_policy(capabilities: HarnessCapabilities) -> String 
 }
 
 /// The private host-context block a provider without a system-prompt option gets once, at the
-/// start of its session (TypeScript `takeSaintHarnessPolicyForSession`).
-pub fn saint_host_context(capabilities: HarnessCapabilities) -> String {
-    format!(
-        "<saint_host_context>\n{}\n</saint_host_context>",
-        render_saint_harness_policy(capabilities)
-    )
+/// start of its session (TypeScript `takeSaintHarnessPolicyForSession`), and Computer's guidance
+/// with each turn that has those tools.
+pub fn saint_host_context(text: &str) -> String {
+    format!("<saint_host_context>\n{text}\n</saint_host_context>")
 }
 
 /// What the user wrote in a message that Saint sent with its context in front.
@@ -395,7 +393,7 @@ mod tests {
         let policy = render_saint_harness_policy(writable);
         assert!(policy.contains("saint_patch_symbol") && policy.contains("saint_run_check"));
         assert!(!HarnessCapabilities::for_provider("gemini", true, true).gateway_control);
-        let context = saint_host_context(writable);
+        let context = saint_host_context(&render_saint_harness_policy(writable));
         assert!(context.starts_with("<saint_host_context>\n"));
         assert_eq!(
             without_host_context(&format!("{context}\n\nhello")),

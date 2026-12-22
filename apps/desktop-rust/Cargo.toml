@@ -75,6 +75,10 @@ gtk = "0.18"
 # The versions wry uses: the browser tabs are its web views.
 javascriptcore-rs = "1.1"
 webkit2gtk = { version = "2.0", features = ["v2_38"] }
+# Computer: the Escape stop key and the lock and sleep signals of the desktop.
+x11rb = "0.13"
+zbus = { version = "5", default-features = false, features = ["tokio"] }
+futures-util = { version = "0.3", default-features = false }
 
 [target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
 window-vibrancy = "0.6.0"

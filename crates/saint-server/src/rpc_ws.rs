@@ -609,6 +609,7 @@ async fn serve_ws_loop(
                                     "computer.getState"
                                         | "computer.getAuditHistory"
                                         | "computer.getThreadState"
+                                        | "computer.setControlEnabled"
                                         | "computer.getScreenSize"
                                         | "computer.listWindows"
                                         | "device.list" | "device.describeUi" | "device.screenshot"

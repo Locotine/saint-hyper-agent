@@ -1138,6 +1138,7 @@ pub(crate) async fn dispatch_command_scoped(
                 &now,
                 cmd_type == "thread.archive",
             )
+            .await
         }
         "thread.pin" | "thread.unpin" => {
             let thread_id = payload
@@ -1175,6 +1176,7 @@ pub(crate) async fn dispatch_command_scoped(
             }
             remove_inline_visuals(&state, thread_id);
             goals::prune(&state, thread_id, "");
+            state.computer.forget_thread(&state, thread_id);
             let seq = emit_domain_event(
                 &state,
                 "thread",
@@ -1204,6 +1206,7 @@ pub(crate) async fn dispatch_command_scoped(
                 .ok_or_else(|| RpcError::new("Missing threadId."))?;
             let turn_id = payload.get("turnId").and_then(Value::as_str);
             goals::pause(&state, thread_id);
+            state.computer.stop(&state, thread_id);
             state.turn_runtime.clear_queued_turns(thread_id).await;
             // The end of a subagent settles its thread; the turn around it goes on.
             let had_active = turn_tasks::stop_subagent(&state, thread_id).await
@@ -1242,6 +1245,7 @@ pub(crate) async fn dispatch_command_scoped(
                 .and_then(Value::as_str)
                 .ok_or_else(|| RpcError::new("Missing threadId."))?;
             goals::pause(&state, thread_id);
+            state.computer.stop(&state, thread_id);
             state.turn_runtime.clear_queued_turns(thread_id).await;
             cache_review::drop_held(&state, thread_id);
             // First, so the cancelled turn stops its Claude process instead of keeping it.
@@ -1633,7 +1637,10 @@ pub(crate) async fn dispatch_command_scoped(
             // Resolve and validate attachments BEFORE persisting state so missing attachments fail atomically.
             let mut base_prompt =
                 crate::provider_runtime::enrich_prompt_with_skills_mentions_and_mode(
-                    goals::message_input(&message_id, message_text),
+                    crate::computer::without_invocation(
+                        goals::message_input(&message_id, message_text),
+                        dispatch_origin,
+                    ),
                     &skills,
                     &mentions,
                     &effective_interaction_mode,
@@ -1862,6 +1869,9 @@ pub(crate) async fn dispatch_command_scoped(
                 record_command_receipt(&state, command_id, "thread", thread_id, seq);
                 return Ok(json!({ "sequence": seq }));
             }
+
+            let computer = crate::computer::Intent::of(&payload, message_text, dispatch_origin);
+            state.computer.remember(&turn_id, computer);
 
             // Queue path:
             // - `dispatchMode == "queue"`: enqueue behind the active turn without interrupting.
@@ -2115,6 +2125,7 @@ pub(crate) async fn dispatch_command_scoped(
                 "interactionMode": effective_interaction_mode,
                 "createdAt": now,
             });
+            computer.describe(&mut requested);
             let held_plan = source_proposed_plan.clone();
             if let Some(source) = source_proposed_plan {
                 requested["sourceProposedPlan"] = source;
@@ -3255,6 +3266,9 @@ fn start_queued_turn_execution(
         "interactionMode": queued.interaction_mode,
         "createdAt": now,
     });
+    if let Some(computer) = state.computer.intent(&queued.turn_id) {
+        computer.describe(&mut requested);
+    }
     if let Some(source) = queued.source_proposed_plan {
         requested["sourceProposedPlan"] = source;
     }
@@ -5128,6 +5142,8 @@ struct FastToolsMcpTurnConfig {
     temp_config_path: Option<PathBuf>,
     /// The session may write workspace files through Saint tools (`workspace:write`).
     writable: bool,
+    /// The turn has the `computer_*` tools.
+    computer: bool,
 }
 
 impl FastToolsMcpTurnConfig {
@@ -5201,6 +5217,10 @@ fn prepare_fast_tools_mcp_config(
     cwd.filter(|v| std::path::Path::new(v).is_absolute())?;
     let token = Uuid::new_v4().to_string();
     let url = format!("http://127.0.0.1:{port}/mcp");
+    let computer = caller.as_ref().is_some_and(|caller| {
+        let turn = caller.turn_id.as_deref();
+        state.computer.is_on(&caller.thread_id, turn)
+    });
     let connectors = if writable {
         super::server_and_provider::mcp::endpoints(state)
     } else {
@@ -5246,6 +5266,7 @@ fn prepare_fast_tools_mcp_config(
         token: token.to_string(),
         temp_config_path,
         writable,
+        computer,
     })
 }
 
@@ -5423,13 +5444,18 @@ fn build_provider_command(
             }
             // Saint's host policy and subagents, as the TypeScript adapter gave the SDK session.
             // Passed as files: a multi-line argument does not survive a `.cmd` shim on Windows.
-            let policy = crate::harness_policy::claude_system_prompt_append(
+            let mut policy = crate::harness_policy::claude_system_prompt_append(
                 crate::harness_policy::HarnessCapabilities::for_provider(
                     provider,
                     fast_tools_mcp.is_some(),
                     fast_tools_mcp.is_some_and(|mcp| mcp.writable),
                 ),
             );
+            // A process of a turn with other tools does not fit, because this file differs.
+            if fast_tools_mcp.is_some_and(|mcp| mcp.computer) {
+                policy.push('\n');
+                policy.push_str(crate::agent_gateway::computer_guidance::INSTRUCTIONS);
+            }
             if let Some(path) = crate::harness_policy::content_file("txt", &policy) {
                 cmd.arg("--append-system-prompt-file").arg(path);
             }
@@ -5578,6 +5604,8 @@ fn build_provider_command(
 
 async fn run_live_provider_turn(mut req: LiveTurnRequest) {
     let _occupied = OccupiedThread::hold(&req);
+    let computer = &req.state.computer;
+    let computer = computer.begin_turn(&req.state, &req.thread_id, &req.turn_id);
     let checkout = crate::thread_git_metadata::TurnCheckout::hold(
         &req.state,
         &req.thread_id,
@@ -5861,16 +5889,23 @@ async fn run_live_provider_turn(mut req: LiveTurnRequest) {
         // at the start of its provider session (TypeScript `takeSaintHarnessPolicyForSession`);
         // a native slash command must still start the payload.
         let slash_command = crate::harness_policy::is_native_slash_command(&req.prompt);
-        let first_message = provider != "claudeAgent" && !slash_command;
-        let first_message = first_message && current_resume_id.is_none();
+        let takes_context = provider != "claudeAgent" && !slash_command;
         let context_with = |gateway: bool| {
-            if !first_message {
+            let mut parts = Vec::new();
+            if takes_context && current_resume_id.is_none() {
+                let capabilities = crate::harness_policy::HarnessCapabilities::for_provider(
+                    &provider, gateway, writable,
+                );
+                let policy = crate::harness_policy::render_saint_harness_policy(capabilities);
+                parts.push(policy);
+            }
+            if takes_context && gateway && computer {
+                parts.push(crate::agent_gateway::computer_guidance::INSTRUCTIONS.to_string());
+            }
+            if parts.is_empty() {
                 return String::new();
             }
-            let capabilities = crate::harness_policy::HarnessCapabilities::for_provider(
-                &provider, gateway, writable,
-            );
-            let context = crate::harness_policy::saint_host_context(capabilities);
+            let context = crate::harness_policy::saint_host_context(&parts.join("\n\n"));
             format!("{context}\n\n")
         };
         let mut host_context = context_with(fast_tools_mcp.is_some());
@@ -7532,6 +7567,7 @@ impl OccupiedThread {
 
 impl Drop for OccupiedThread {
     fn drop(&mut self) {
+        self.0.computer.end_turn(&self.1, &self.2);
         self.0.turn_runtime.release(&self.1, &self.2);
     }
 }

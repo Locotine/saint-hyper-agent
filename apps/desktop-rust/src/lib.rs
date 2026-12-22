@@ -2949,6 +2949,7 @@ pub fn run() {
             // per-session capability token with `apps/server` and attach the app handle
             // for live `computerPreview.frame` events.
             state.cua_host.attach_app_handle(app_handle.clone());
+            state.cua_host.watch_desktop();
             state
                 .cua_host
                 .start_host_socket_server(state.browser.capability().to_string());

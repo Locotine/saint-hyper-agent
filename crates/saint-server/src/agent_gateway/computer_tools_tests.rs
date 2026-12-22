@@ -1,0 +1,540 @@
+//! The tools against a desktop app that answers on a real socket.
+#![cfg(unix)]
+
+use std::sync::{Arc, Mutex};
+
+use base64::Engine as _;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+use super::*;
+use crate::agent_gateway::fast_file_tools_test_setup as setup;
+use crate::computer::{host::Endpoint, Intent};
+
+const FULL: &str = "t-1";
+const ASKING: &str = "t-ro";
+const TURNS: [&str; 2] = [FULL, ASKING];
+
+struct Host {
+    state: Arc<AppState>,
+    root: PathBuf,
+    requests: Arc<Mutex<Vec<Value>>>,
+    _dir: tempfile::TempDir,
+}
+
+fn turn(thread: &str) -> String {
+    format!("{thread}:turn")
+}
+
+/// A server whose two threads run a turn that asked for Computer.
+async fn host(answer: impl Fn(&Value) -> Value + Send + 'static) -> Host {
+    let (state, _tmp, root) = setup();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("host.sock");
+    let listener = tokio::net::UnixListener::bind(&path).unwrap();
+    let requests: Arc<Mutex<Vec<Value>>> = Arc::default();
+    let seen = requests.clone();
+    tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            let mut socket = BufReader::new(socket);
+            let mut line = String::new();
+            socket.read_line(&mut line).await.unwrap();
+            let request: Value = serde_json::from_str(&line).unwrap();
+            let reply = answer(&request);
+            seen.lock().unwrap().push(request);
+            // `null` stands for an app that died before it answered.
+            if !reply.is_null() {
+                let reply = format!("{reply}\n");
+                socket.write_all(reply.as_bytes()).await.unwrap();
+            }
+        }
+    });
+    let path = path.to_string_lossy().to_string();
+    *state.computer.test_host.lock().unwrap() = Endpoint::new(path, "c".repeat(32));
+    for thread in TURNS {
+        activate(&state, thread);
+        let (stop, _) = tokio::sync::oneshot::channel();
+        let runtime = &state.turn_runtime;
+        runtime
+            .register_active_turn(&state, thread, &turn(thread), stop, None)
+            .await;
+    }
+    Host {
+        state,
+        root,
+        requests,
+        _dir: dir,
+    }
+}
+
+fn activate(state: &AppState, thread: &str) {
+    let intent = Intent::of(&json!({}), "/computer-use look", None);
+    state.computer.remember(&turn(thread), intent);
+    assert!(state.computer.begin_turn(state, thread, &turn(thread)));
+}
+
+impl Host {
+    async fn call(&self, thread: &str, name: &str, args: Value) -> Value {
+        run(self.state.clone(), thread, name, args).await
+    }
+
+    fn sent(&self, name: &str) -> Vec<Value> {
+        let requests = self.requests.lock().unwrap();
+        let named = requests
+            .iter()
+            .filter(|r| r["name"] == name || r["method"] == name);
+        named.cloned().collect()
+    }
+
+    /// Waits for the next open card and answers it.
+    async fn answer(&self, thread: &str, decision: &str) -> Value {
+        let card = self.next_card(thread).await;
+        let id = card["requestId"].as_str().unwrap();
+        let runtime = &self.state.turn_runtime;
+        let done = runtime
+            .resolve_pending_approval(&self.state, thread, id, decision, None)
+            .await;
+        assert!(done);
+        card
+    }
+
+    async fn next_card(&self, thread: &str) -> Value {
+        for _ in 0..200 {
+            let kinds = |kind: &str| self.activities(thread, kind);
+            let closed: Vec<Value> = kinds("approval.resolved")
+                .iter()
+                .map(|p| p["requestId"].clone())
+                .collect();
+            let open = kinds("approval.requested")
+                .into_iter()
+                .find(|p| !closed.contains(&p["requestId"]));
+            if let Some(open) = open {
+                return open;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("no approval was asked for");
+    }
+
+    fn activities(&self, thread: &str, kind: &str) -> Vec<Value> {
+        let db = self.state.db.as_ref().unwrap().lock().unwrap();
+        let rows = db.list_thread_activities_json(thread).unwrap();
+        let rows = rows.into_iter().filter(|row| row["kind"] == kind);
+        rows.map(|row| row["payload"].clone()).collect()
+    }
+
+    fn audit(&self) -> Vec<Value> {
+        let path = self.state.config.state_dir.join("computer-audit.jsonl");
+        let text = std::fs::read_to_string(path).unwrap_or_default();
+        text.lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+}
+
+async fn run(state: Arc<AppState>, thread: &str, name: &str, args: Value) -> Value {
+    let caller = GatewayCaller {
+        thread_id: thread.into(),
+        turn_id: Some(turn(thread)),
+        workspace_write: thread == FULL,
+    };
+    let result = crate::agent_gateway::call(&state, Some(&caller), name, args).await;
+    result.expect("a gateway tool")
+}
+
+fn text(result: &Value) -> String {
+    result["content"][0]["text"].as_str().unwrap().to_string()
+}
+
+fn body(result: &Value) -> Value {
+    serde_json::from_str(&text(result)).unwrap()
+}
+
+fn done(structured: Value) -> Value {
+    json!({ "ok": true, "result": { "structuredContent": structured, "content": [] } })
+}
+
+fn picture() -> Value {
+    let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+    png.extend_from_slice(&400u32.to_be_bytes());
+    png.extend_from_slice(&300u32.to_be_bytes());
+    let data = base64::engine::general_purpose::STANDARD.encode(png);
+    json!({ "type": "image", "data": data, "mimeType": "image/png" })
+}
+
+fn one_window() -> Value {
+    json!({ "windows": [
+        { "pid": 7, "window_id": 1, "z_index": 1, "title": "Below", "app_name": "Files", "is_on_screen": true,
+          "bounds": { "x": 0, "y": 0, "width": 100, "height": 100 } },
+        { "pid": 9, "window_id": 3, "z_index": 5, "title": "Notes", "app_name": "Editor", "is_on_screen": true,
+          "keyboard_focused": true, "bounds": { "x": 10, "y": 20, "width": 800, "height": 600 } },
+    ] })
+}
+
+fn listed(state: &AppState, thread: &str) -> usize {
+    let caller = GatewayCaller {
+        thread_id: thread.into(),
+        turn_id: Some(turn(thread)),
+        workspace_write: false,
+    };
+    let tools = crate::agent_gateway::definitions(state, Some(&caller));
+    let names = tools.iter().filter_map(|tool| tool["name"].as_str());
+    names.filter(|name| is_computer_tool(name)).count()
+}
+
+#[tokio::test]
+async fn only_the_turn_that_asked_has_the_tools_and_its_end_reaches_the_app() {
+    let host = host(|request| match request["name"].as_str() {
+        Some("get_screen_size") => done(json!({ "width": 1920, "height": 1080 })),
+        _ => json!({ "ok": true, "result": Value::Null }),
+    })
+    .await;
+    let state = &host.state;
+    assert_eq!(listed(state, FULL), 22);
+    let size = body(&host.call(FULL, "computer_get_screen_size", json!({})).await);
+    assert_eq!(size["screenSize"]["width"], 1920.0);
+    let sent = &host.sent("get_screen_size")[0];
+    assert_eq!(sent["task"]["turnId"], turn(FULL));
+    assert_eq!(sent["capability"], "c".repeat(32));
+
+    state.computer.end_turn(FULL, "another turn");
+    assert_eq!(listed(state, FULL), 22);
+    state.computer.end_turn(FULL, &turn(FULL));
+    // This turn never called the app, so there is nothing to end there.
+    state.computer.end_turn(ASKING, &turn(ASKING));
+    assert_eq!(listed(state, FULL), 0);
+    for _ in 0..2 {
+        let refused = host.call(FULL, "computer_get_screen_size", json!({})).await;
+        assert_eq!(body(&refused)["error"]["code"], "capability_denied");
+    }
+    assert_eq!(host.activities(FULL, "computer.control-denied").len(), 1);
+    for _ in 0..100 {
+        if !host.sent("end_task").is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let ended = host.sent("end_task");
+    assert_eq!(ended.len(), 1);
+    assert_eq!(ended[0]["task"]["turnId"], turn(FULL));
+}
+
+#[tokio::test]
+async fn windows_are_read_by_their_exact_identity() {
+    let host = host(|request| {
+        let args = &request["args"];
+        match request["name"].as_str().unwrap_or_default() {
+            "list_windows" => done(one_window()),
+            "get_window_state" if args["window_id"] == 3 => {
+                let mut reply = done(json!({
+                    "pid": 9, "window_id": 3, "elements_complete": false, "screenshot_scale": 0.5,
+                    "elements": [
+                        { "role": "push button", "label": "Save", "enabled": true },
+                        { "role": "entry", "label": "Title", "value": "Hello" },
+                        { "role": "panel", "label": "" },
+                    ],
+                }));
+                reply["result"]["content"] = json!([picture()]);
+                reply
+            }
+            "get_window_state" => done(json!({ "pid": 9, "window_id": 3 })),
+            "list_apps" => done(json!({ "apps": [
+                { "pid": 1, "name": "systemd", "running": true },
+                { "pid": 9, "name": "Editor", "running": true, "active": true },
+                { "pid": 12, "name": "Tray", "running": true, "bundle_id": "org.tray" },
+                { "pid": 0, "name": "Not started", "running": false, "bundle_id": "org.off" },
+            ] })),
+            "zoom" => {
+                let mut reply = done(json!({ "width": 50, "height": 25 }));
+                reply["result"]["content"] =
+                    json!([{ "type": "image", "data": "abcd", "mimeType": "image/jpeg" }]);
+                reply
+            }
+            _ => json!({ "ok": false, "error": "unexpected", "effect": "not-dispatched" }),
+        }
+    })
+    .await;
+    let windows = body(&host.call(FULL, "computer_list_windows", json!({})).await);
+    assert_eq!(windows["windows"][0]["id"], "cua:9:3");
+    assert_eq!(windows["windows"][1]["stackingIndex"], 1);
+    let args = json!({ "app": "files" });
+    let files = body(&host.call(FULL, "computer_list_windows", args).await);
+    assert_eq!(files["windows"].as_array().unwrap().len(), 1);
+
+    let apps = body(&host.call(FULL, "computer_list_apps", json!({})).await);
+    let names: Vec<&Value> = apps["apps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| &a["name"])
+        .collect();
+    assert_eq!(names, ["Editor", "Tray"]);
+    assert_eq!(apps["apps"][0]["windowCount"], 1);
+
+    let args = json!({ "window_id": "cua:9:3", "label_contains": "SAV", "diff": true });
+    let first = body(&host.call(FULL, "computer_get_state", args.clone()).await);
+    assert_eq!(first["elementChanges"]["added"][0]["label"], "Save");
+    let again = body(&host.call(FULL, "computer_get_state", args).await);
+    assert_eq!(again["elementChanges"]["added"], json!([]));
+
+    let shot = host.call(FULL, "computer_screenshot", json!({})).await;
+    assert_eq!(body(&shot)["screenshot"]["width"], 400);
+    assert!(body(&shot)["screenshot"].get("bytesBase64").is_none());
+    assert_eq!(shot["content"][1]["type"], "image");
+
+    let region = json!({ "window_id": "cua:9:3", "x": 100, "y": 50, "width": 100, "height": 50 });
+    let zoomed = host.call(FULL, "computer_zoom", region).await;
+    assert_eq!(zoomed["content"][1]["mimeType"], "image/jpeg");
+    assert_eq!(host.sent("zoom")[0]["args"]["x2"], 100.0);
+    let region = json!({ "window_id": "cua:9:3", "x": 750, "y": 0, "width": 100, "height": 50 });
+    let outside = body(&host.call(FULL, "computer_zoom", region).await);
+    assert_eq!(outside["error"], "invalid_geometry");
+
+    // The app answered about another window than the one asked for.
+    let args = json!({ "window_id": "cua:7:1" });
+    let mixed_up = body(&host.call(FULL, "computer_get_state", args).await);
+    assert_eq!(mixed_up["error"], "invalid_response");
+    let args = json!({ "window_id": "cua:9:4" });
+    let gone = body(&host.call(FULL, "computer_get_state", args).await);
+    assert_eq!(gone["error"], "computer_window_not_found");
+
+    let args = json!({ "window_id": "cua:9:3", "label": "save", "duration_ms": 1000 });
+    let ready = host.call(FULL, "computer_wait", args).await;
+    assert_eq!(body(&ready)["status"], "ready");
+    assert_eq!(ready["content"][1]["type"], "image");
+    let args = json!({ "window_id": "cua:9:3", "label": "Gone", "duration_ms": 200 });
+    let late = body(&host.call(FULL, "computer_wait", args).await);
+    assert_eq!(late["status"], "timeout");
+    let args = json!({ "window_id": "cua:9:3", "settle": true, "duration_ms": 5000 });
+    let quiet = body(&host.call(FULL, "computer_wait", args).await);
+    assert_eq!(quiet["settled"], true);
+    assert!(quiet["waitedMs"].as_u64().unwrap() < 5000);
+    // Looking is not an action.
+    assert!(host.audit().is_empty());
+    assert!(host
+        .activities(FULL, "computer.control-disclosure")
+        .is_empty());
+}
+
+#[tokio::test]
+async fn one_answer_covers_the_turn_but_never_the_clipboard() {
+    let host = host(
+        |request| match request["name"].as_str().unwrap_or_default() {
+            "clipboard_read" => done(json!({ "text": "a secret" })),
+            _ => done(json!({ "effect": "verified" })),
+        },
+    )
+    .await;
+    let write = |text: &str| {
+        let args = json!({ "text": text });
+        let state = host.state.clone();
+        tokio::spawn(async move { run(state, ASKING, "computer_write_clipboard", args).await })
+    };
+    let (one, two) = (write("first words"), write("second"));
+    let card = host.answer(ASKING, "accept").await;
+    assert_eq!(card["approvalScope"], "computer-task");
+    assert_eq!(card["requestKind"], "tool");
+    assert!(!card.to_string().contains("words"));
+    assert_eq!(body(&one.await.unwrap())["written"], true);
+    assert_eq!(body(&two.await.unwrap())["written"], true);
+    assert_eq!(host.activities(ASKING, "approval.requested").len(), 1);
+    assert_eq!(
+        host.activities(ASKING, "computer.control-disclosure").len(),
+        1
+    );
+
+    let state = host.state.clone();
+    let read =
+        tokio::spawn(async move { run(state, ASKING, "computer_read_clipboard", json!({})).await });
+    let card = host.answer(ASKING, "decline").await;
+    assert!(card.get("approvalScope").is_none());
+    let read = read.await.unwrap();
+    assert!(text(&read).contains("denied or cancelled; no input was sent"));
+    assert!(host.sent("clipboard_read").is_empty());
+
+    let audit = host.audit();
+    assert_eq!(audit.len(), 3);
+    assert_eq!(audit[2]["effect"], "refused");
+    assert_eq!(audit[2]["code"], "approval_denied");
+    assert!(!serde_json::to_string(&audit).unwrap().contains("words"));
+    // Every card is closed for good.
+    assert_eq!(host.activities(ASKING, "approval.resolved").len(), 2);
+}
+
+#[tokio::test]
+async fn a_no_holds_for_the_turn_and_a_hung_up_call_closes_its_card() {
+    let host = host(|_| done(json!({}))).await;
+    let args = json!({ "text": "x" });
+    let write = || {
+        let (state, args) = (host.state.clone(), args.clone());
+        tokio::spawn(async move { run(state, ASKING, "computer_write_clipboard", args).await })
+    };
+    let hung_up = write();
+    host.next_card(ASKING).await;
+    hung_up.abort();
+    let _ = hung_up.await;
+    for _ in 0..100 {
+        if host.activities(ASKING, "approval.resolved").len() == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let asked = write();
+    host.answer(ASKING, "decline").await;
+    assert_eq!(asked.await.unwrap()["isError"], true);
+    let again = host
+        .call(ASKING, "computer_write_clipboard", args.clone())
+        .await;
+    assert!(text(&again).contains("denied"));
+    assert_eq!(host.activities(ASKING, "approval.requested").len(), 2);
+    assert!(host.sent("clipboard_write").is_empty());
+}
+
+#[tokio::test]
+async fn an_action_that_may_have_happened_says_so() {
+    let host = host(|request| match request["name"].as_str().unwrap_or_default() {
+        "clipboard_write" => Value::Null,
+        "clipboard_read" => json!({ "ok": true, "result": { "isError": true,
+            "structuredContent": { "code": "desktop_input_paused", "effect": "refused", "wait_seconds": 3 },
+            "content": [{ "type": "text", "text": "The user is typing." }] } }),
+        _ => Value::Null,
+    })
+    .await;
+    let args = json!({ "text": "x" });
+    let lost = body(&host.call(FULL, "computer_write_clipboard", args).await);
+    assert_eq!(lost["effect"], "dispatched-unknown");
+    assert_eq!(lost["retryAllowed"], false);
+    let paused = body(&host.call(FULL, "computer_read_clipboard", json!({})).await);
+    assert_eq!(paused["effect"], "not-dispatched");
+    assert_eq!(paused["error"], "computer_input_paused");
+    assert_eq!(paused["wait_seconds"], 3.0);
+    let read = body(&host.call(FULL, "computer_get_screen_size", json!({})).await);
+    assert_eq!(read["effect"], "not-dispatched");
+
+    let off = host
+        .state
+        .computer
+        .set_enabled(&host.state, FULL, false)
+        .unwrap();
+    assert_eq!(off, json!({ "enabled": false, "generation": 1 }));
+    assert_eq!(listed(&host.state, FULL), 0);
+    assert_eq!(listed(&host.state, ASKING), 22);
+}
+
+#[tokio::test]
+async fn the_browser_needs_a_bound_tab_and_keeps_files_in_the_workspace() {
+    let host = host(|request| {
+        let args = &request["args"];
+        match request["name"].as_str().unwrap_or_default() {
+            "browser_prepare" => done(json!({ "status": "ok", "prepared_pid": 55 })),
+            "get_browser_state" => done(json!({ "status": "ok", "target_id": "bt-1", "tabs": [
+                { "tab_id": "tab-1", "active": true, "url": "about:blank" },
+                { "tab_id": "tab-2", "active": false } ] })),
+            "browser_navigate" => done(json!({ "status": "ok", "target_id": args["target_id"],
+                "tab_id": args["tab_id"], "url": args["url"],
+                "verification": { "scope": "navigation", "method": "page_frame_tree", "status": "confirmed" } })),
+            _ => done(json!({ "status": "ok" })),
+        }
+    })
+    .await;
+    let go = json!({ "target_id": "bt-1", "url": "https://example.com/" });
+    let unbound = host
+        .call(FULL, "computer_browser_navigate", go.clone())
+        .await;
+    assert_eq!(
+        unbound["structuredContent"]["refusal"]["code"],
+        "browser_tab_required"
+    );
+    let args = json!({ "allow_launch": true, "windowed": true });
+    let shown = body(&host.call(FULL, "computer_browser_prepare", args).await);
+    assert_eq!(shown["error"], "foreground_not_requested");
+    let args = json!({ "allow_launch": true, "profile": { "mode": "isolated_new" } });
+    let ready = host.call(FULL, "computer_browser_prepare", args).await;
+    assert!(ready.to_string().contains("prepared_pid=55"));
+    let bound = host
+        .call(FULL, "computer_browser_state", json!({ "pid": 55 }))
+        .await;
+    assert!(bound.to_string().contains("tab_id=tab-1 (active)"));
+    // Asking for an open profile again returns its browser and launches nothing.
+    let named =
+        json!({ "allow_launch": true, "profile": { "mode": "isolated_named", "name": "shop" } });
+    for _ in 0..2 {
+        let ready = host
+            .call(FULL, "computer_browser_prepare", named.clone())
+            .await;
+        assert!(ready.to_string().contains("prepared_pid=55"));
+    }
+    let launches = host.sent("browser_prepare");
+    assert_eq!(launches.len(), 3);
+    assert_eq!(
+        launches[2]["args"],
+        json!({ "pid": 55, "allow_launch": false })
+    );
+
+    host.call(FULL, "computer_browser_navigate", go).await;
+    assert_eq!(host.sent("browser_navigate")[0]["args"]["tab_id"], "tab-1");
+    let key = json!({ "target_id": "bt-1", "tab_id": "tab-2", "ref": "e1" });
+    host.call(FULL, "computer_browser_press", key).await;
+    let pressed = &host.sent("browser_type")[0]["args"];
+    assert_eq!(pressed["text"], "\n");
+    let blind = json!({ "pid": 55, "url": "https://example.com/" });
+    let blind = host.call(FULL, "computer_browser_navigate", blind).await;
+    assert!(text(&blind).starts_with("refused (browser_target_required)"));
+
+    let secret = tempfile::NamedTempFile::new().unwrap();
+    std::os::unix::fs::symlink(secret.path(), host.root.join("link")).unwrap();
+    std::fs::write(host.root.join("ok.txt"), "x").unwrap();
+    let upload =
+        |name: &str| json!({ "target_id": "bt-1", "ref": "e2", "files": [host.root.join(name)] });
+    let refused = host
+        .call(FULL, "computer_browser_upload", upload("link"))
+        .await;
+    assert!(text(&refused).contains("outside the active workspace"));
+    assert!(host.sent("browser_set_input_files").is_empty());
+    host.call(FULL, "computer_browser_upload", upload("ok.txt"))
+        .await;
+    assert_eq!(host.sent("browser_set_input_files").len(), 1);
+
+    let effects: Vec<Value> = host.audit().iter().map(|e| e["effect"].clone()).collect();
+    assert_eq!(
+        effects,
+        [
+            "refused",
+            "not-dispatched",
+            "dispatched-unknown",
+            "dispatched-unknown",
+            "dispatched-unknown",
+            "verified",
+            "dispatched-unknown",
+            "error",
+            "dispatched-unknown"
+        ]
+    );
+}
+
+#[test]
+fn help_names_only_tools_that_are_served() {
+    let served = |text: &str| {
+        let words = text.split(|c: char| !(c.is_ascii_lowercase() || c == '_'));
+        for word in words.filter(|word| word.starts_with("computer_")) {
+            let family = word.ends_with('_');
+            // Words the driver or the gateway answer with.
+            let code = matches!(word, "computer_input_paused");
+            assert!(family || code || is_computer_tool(word), "{word}");
+        }
+    };
+    served(DEFINITIONS);
+    served(super::super::computer_guidance::INSTRUCTIONS);
+    let chapters = help(&json!({ "topic": "all" })).ok().unwrap();
+    served(&text(&chapters));
+    let topics = &RULES["computer_help"]["inputSchema"]["properties"]["topic"]["enum"];
+    let topics: Vec<&str> = topics
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    let mut chapters: Vec<&str> = CHAPTERS.iter().map(|(name, ..)| *name).collect();
+    chapters.push("all");
+    assert_eq!(topics, chapters);
+    assert!(help(&json!({ "tool": "computer_click" })).is_err());
+}

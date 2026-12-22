@@ -14,6 +14,7 @@ pub mod auth;
 mod background_compaction;
 mod bounded_command;
 pub mod client_access;
+mod computer;
 pub mod config;
 pub mod db_routes;
 pub mod external_mcp_bridge;
@@ -226,6 +227,7 @@ pub struct AppState {
     /// Upstream sessions and tool lists of MCP connectors, for Code Mode.
     connector_bridge: Arc<agent_gateway::code_mode::ConnectorBridge>,
     mcp_oauth: Arc<rpc::server_and_provider::mcp::oauth::Runtime>,
+    computer: Arc<computer::Computer>,
 }
 
 pub struct UiSyncState {
@@ -435,6 +437,7 @@ impl AppState {
             claude_processes: Default::default(),
             connector_bridge: Default::default(),
             mcp_oauth: Default::default(),
+            computer: Default::default(),
         }
     }
 

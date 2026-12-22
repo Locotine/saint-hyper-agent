@@ -116,7 +116,7 @@ fn provider_of(state: &AppState, caller: &GatewayCaller) -> Option<String> {
         .map(str::to_string)
 }
 
-fn workspace_of(state: &AppState, caller: &GatewayCaller) -> Option<String> {
+pub(super) fn workspace_of(state: &AppState, caller: &GatewayCaller) -> Option<String> {
     let thread = super::require_thread_shell(state, &caller.thread_id).ok()?;
     let project = super::visible_project(state, thread["projectId"].as_str()?).ok()??;
     super::thread_write_tools::thread_workspace_cwd(&thread, &project)
@@ -269,7 +269,7 @@ fn checked_arguments(name: &str, args: &Value, schema: &Value) -> Result<Value, 
 }
 
 /// Whether `value` fits the JSON Schema keywords the browser tools' definitions use.
-fn fits(value: &Value, schema: &Value) -> bool {
+pub(super) fn fits(value: &Value, schema: &Value) -> bool {
     let all = |key: &str, test: &dyn Fn(&Value) -> bool| {
         schema[key].as_array().map_or(true, |s| s.iter().all(test))
     };

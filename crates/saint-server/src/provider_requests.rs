@@ -256,6 +256,8 @@ pub(crate) enum SaintTools {
     /// A turn an automation started: nobody may be there to approve what its prompt demands.
     /// Both tools write only to the automation that owns the turn.
     AutomationRun,
+    /// A turn that asked for Computer. The gateway asks for those tools itself, once per turn.
+    Computer,
     /// The coordinator of an active group.
     All,
 }
@@ -275,11 +277,12 @@ impl SaintTools {
             (Ok(Some(run)), Ok(Some(Some(message)))) if run["messageId"] == message.as_str() => {
                 Self::AutomationRun
             }
+            _ if state.computer.is_on(thread_id, Some(turn_id)) => Self::Computer,
             _ => Self::Ask,
         }
     }
 
-    /// `tool` is the gateway's own name of it, `saint_…`.
+    /// `tool` is the gateway's own name of it.
     pub fn allow(self, tool: &str) -> bool {
         match self {
             Self::Ask => false,
@@ -287,6 +290,7 @@ impl SaintTools {
                 tool,
                 "saint_update_automation_memory" | "saint_report_automation_result"
             ),
+            Self::Computer => crate::agent_gateway::is_computer_tool(tool),
             Self::All => is_saint_tool(tool),
         }
     }
@@ -308,7 +312,9 @@ pub(crate) fn saint_tool_of_approval<'a>(method: &str, params: &'a Value) -> Opt
 }
 
 fn is_saint_tool(name: &str) -> bool {
-    name.starts_with("saint_") && name.chars().all(|c| c.is_ascii_lowercase() || c == '_')
+    let own =
+        name.starts_with("saint_") && name.chars().all(|c| c.is_ascii_lowercase() || c == '_');
+    own || crate::agent_gateway::is_computer_tool(name)
 }
 
 /// The same for an ACP permission request, whose title is only text for people: the tool's own

@@ -2,6 +2,7 @@
 use super::super::{rpc_ws::RpcError, AppState};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
+#[cfg(any(target_os = "macos", test))]
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::time::{timeout, Duration};
 
@@ -12,6 +13,7 @@ fn unavailable() -> RpcError {
     )
 }
 
+#[cfg(any(target_os = "macos", test))]
 async fn reply(
     reader: &mut (impl tokio::io::AsyncBufRead + Unpin),
     limit: u64,
@@ -29,30 +31,9 @@ async fn reply(
 }
 
 async fn call(name: &'static str, args: Value) -> Result<Value, RpcError> {
-    let path = std::env::var("SAINT_CUA_HOST_SOCKET").map_err(|_| unavailable())?;
-    let capability = std::env::var("SAINT_BROWSER_HOST_CAPABILITY").map_err(|_| unavailable())?;
-    if capability.len() < 32 {
-        return Err(unavailable());
-    }
-    #[cfg(windows)]
-    let mut socket = {
-        if !path.starts_with(r"\\.\pipe\saint-cua-host-") {
-            return Err(unavailable());
-        }
-        tokio::net::windows::named_pipe::ClientOptions::new()
-            .open(path)
-            .map_err(|_| unavailable())?
-    };
-    #[cfg(unix)]
-    let mut socket = tokio::net::UnixStream::connect(path)
-        .await
-        .map_err(|_| unavailable())?;
-    let request = json!({"method":"call", "capability":capability, "name":name, "args":args});
-    socket
-        .write_all(format!("{request}\n").as_bytes())
-        .await
-        .map_err(|_| unavailable())?;
-    let mut response = reply(&mut BufReader::new(socket), 96 * 1024 * 1024).await?;
+    let host = crate::computer::host::Endpoint::from_env().ok_or_else(unavailable)?;
+    let request = json!({"method":"call", "name":name, "args":args});
+    let mut response = host.exchange(request).await.map_err(|_| unavailable())?;
     let result = &response["result"];
     if response["ok"] != true
         || result["isError"] == true
@@ -63,7 +44,7 @@ async fn call(name: &'static str, args: Value) -> Result<Value, RpcError> {
     Ok(response["result"].take())
 }
 
-fn rect(v: &Value) -> Option<Value> {
+pub(crate) fn rect(v: &Value) -> Option<Value> {
     let width = v["width"].as_f64().or_else(|| v["w"].as_f64())?;
     let height = v["height"].as_f64().or_else(|| v["h"].as_f64())?;
     if width <= 0. || height <= 0. {
@@ -90,7 +71,7 @@ fn bounded(v: &Value, max: usize) -> Value {
     )
 }
 
-fn window(w: &Value) -> Option<Value> {
+pub(crate) fn window(w: &Value) -> Option<Value> {
     let pid = w["pid"].as_u64().filter(|v| *v > 0)?;
     let id = w["window_id"].as_u64().filter(|v| *v > 0)?;
     let bounds = rect(&w["bounds"])?;
@@ -124,7 +105,7 @@ fn png_dimensions(bytes: &[u8], limit: u32) -> Option<(u32, u32)> {
     ((1..=limit).contains(&width) && (1..=limit).contains(&height)).then_some((width, height))
 }
 
-fn screenshot(result: &Value, id: Option<&str>) -> Result<Value, RpcError> {
+pub(crate) fn screenshot(result: &Value, id: Option<&str>) -> Result<Value, RpcError> {
     let data = result["content"]
         .as_array()
         .and_then(|a| a.iter().find(|v| v["type"] == "image"))

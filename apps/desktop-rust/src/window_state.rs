@@ -463,6 +463,12 @@ pub fn normalize_agent_cursor_style(
     Some(AgentCursorStylePreference { fill, rim, shadow })
 }
 
+pub fn read_agent_cursor_preference(path: &Path) -> Option<AgentCursorStylePreference> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let saved: PersistedAgentCursorPreference = serde_json::from_str(&text).ok()?;
+    normalize_agent_cursor_style(saved.style)
+}
+
 pub fn write_agent_cursor_preference(
     path: &Path,
     style: Option<AgentCursorStylePreference>,

@@ -131,7 +131,7 @@ pub(super) fn prepare_delete(
 }
 
 /// Handles `thread.archive` (`archived`) and `thread.unarchive`.
-pub(super) fn handle(
+pub(super) async fn handle(
     state: &AppState,
     command_type: &str,
     thread_id: &str,
@@ -162,6 +162,8 @@ pub(super) fn handle(
     let mut sequence = 0;
     for (target, has_cache_review) in &targets {
         if archived {
+            super::goals::pause(state, target);
+            state.computer.forget_thread(state, target);
             if *has_cache_review {
                 patch(
                     state,
@@ -225,6 +227,12 @@ pub(super) fn handle(
     if archived {
         for (target, _) in &targets {
             crate::thread_lifecycle::after_thread_archived(state, target, now);
+        }
+        // Nobody watches an archived thread, so its turn stops too. This comes last: an agent
+        // that archives its own thread ends this call with its turn.
+        for (target, _) in &targets {
+            state.turn_runtime.clear_queued_turns(target).await;
+            super::cancel_active_turn(state, target).await;
         }
     }
     Ok(json!({ "sequence": sequence }))
@@ -330,7 +338,11 @@ mod tests {
                 .unwrap()
         };
 
+        let (stop, mut stopped) = tokio::sync::oneshot::channel();
+        let turns = state.active_turn_cancels.clone();
+        turns.lock().await.insert("child".into(), stop);
         run("thread.archive", "root").await.unwrap();
+        assert!(stopped.try_recv().is_ok(), "the running turn stops");
         for id in ["root", "child", "grandchild"] {
             assert!(column(id, "archived_at").is_some(), "{id}");
         }

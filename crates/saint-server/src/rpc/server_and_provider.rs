@@ -1554,7 +1554,7 @@ pub async fn handle(
                         "computerId": status["computerId"],
                         "windows": status["windows"].take(),
                         "screenSize": status["screenSize"].take(),
-                        "agentActive": false,
+                        "agentActive": state.computer.is_active(tid),
                         "controlledByOtherThread": false,
                         "availability": status["availability"],
                         "health": status["health"],
@@ -1579,6 +1579,17 @@ pub async fn handle(
         | "device.screenshot"
         | "device.describeUi" => {
             RpcOutcome::Unary(super::observation::observe(&state, method, &payload).await)
+        }
+        "computer.setControlEnabled" => {
+            let thread_id = payload["threadId"].as_str().map(str::trim);
+            let thread_id = thread_id.filter(|id| !id.is_empty());
+            RpcOutcome::Unary(match (thread_id, payload["enabled"].as_bool()) {
+                (Some(id), Some(enabled)) => state.computer.set_enabled(&state, id, enabled),
+                _ => Err(RpcError::with_code(
+                    "threadId and enabled are required",
+                    "INVALID_INPUT",
+                )),
+            })
         }
         m if COMPUTER_CONTROL_METHODS.contains(&m) => RpcOutcome::Unary(Err(RpcError::with_code(
             COMPUTER_CONTROL_UNSUPPORTED,
@@ -2066,7 +2077,6 @@ fn device_availability() -> Value {
 /// an unknown-method error.
 const COMPUTER_CONTROL_METHODS: &[&str] = &[
     "computer.provision",
-    "computer.setControlEnabled",
     "computer.launchApp",
     "computer.click",
     "computer.doubleClick",
@@ -2138,9 +2148,9 @@ async fn computer_status_snapshot(state: &AppState, method: &str) -> Value {
             "reconnects": 0,
             "captureAvailable": connected,
         },
-        // This server observes the desktop through the host helper but does not drive it:
+        // The Computer pane observes the desktop through the host helper but does not drive it:
         // input, clipboard, focus and raise stay false so no surface offers control it cannot
-        // perform (see `COMPUTER_CONTROL_METHODS`).
+        // perform (see `COMPUTER_CONTROL_METHODS`). Agents have their own `computer_*` tools.
         "capabilities": {
             "windows": connected,
             "windowBounds": connected,

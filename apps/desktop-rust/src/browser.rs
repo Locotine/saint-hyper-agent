@@ -8,7 +8,6 @@ use base64::Engine as _;
 #[cfg(all(target_os = "linux", not(test)))]
 use crate::browser_page::clean_dialog;
 use crate::browser_page::{Go, LoadState, TabPage};
-use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
