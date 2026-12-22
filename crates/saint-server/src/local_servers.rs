@@ -878,6 +878,86 @@ async fn read_processes() -> Processes {
     parse_processes(&output.unwrap_or_default())
 }
 
+/// A process below this server: its parent and its command line, quoted where an argument has
+/// spaces and the system keeps the arguments apart.
+pub(crate) struct Descendant {
+    pub pid: u32,
+    pub ppid: u32,
+    pub command_line: String,
+}
+
+/// Every process this server started, directly or not.
+pub(crate) async fn descendants() -> Vec<Descendant> {
+    let mut processes = read_processes().await;
+    let mut out = Vec::new();
+    let mut parents = vec![std::process::id()];
+    while let Some(parent) = parents.pop() {
+        let children: Vec<u32> = processes
+            .iter()
+            .filter_map(|(pid, info)| (info.ppid == parent && *pid != parent).then_some(*pid))
+            .collect();
+        for pid in children {
+            // Removed, so a reused id cannot close a loop.
+            let Some(info) = processes.remove(&pid) else {
+                continue;
+            };
+            parents.push(pid);
+            // The `ps` that made this table is gone by now.
+            if info.raw.starts_with("ps -axww") {
+                continue;
+            }
+            out.push(Descendant {
+                pid,
+                ppid: parent,
+                command_line: exact_command_line(pid).unwrap_or(info.raw),
+            });
+        }
+    }
+    out
+}
+
+#[cfg(target_os = "linux")]
+fn exact_command_line(pid: u32) -> Option<String> {
+    let raw = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    let raw = String::from_utf8_lossy(&raw);
+    let raw = raw.trim_end_matches('\0');
+    // A process that renamed itself, as npm does, has one string with plain spaces.
+    if !raw.contains('\0') {
+        return (!raw.trim().is_empty()).then(|| raw.trim().to_string());
+    }
+    Some(crate::mcp_hub::join_command_line(raw.split('\0')))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn exact_command_line(_pid: u32) -> Option<String> {
+    None
+}
+
+/// Resident memory of each process, in MB.
+#[cfg(not(windows))]
+pub(crate) async fn memory_mb(pids: &[u32]) -> HashMap<u32, u64> {
+    if pids.is_empty() {
+        return HashMap::new();
+    }
+    let list = pids.iter().map(u32::to_string).collect::<Vec<_>>();
+    let output = run("ps", &["-o", "pid=,rss=", "-p", &list.join(",")]).await;
+    let output = output.unwrap_or_default();
+    let rows = output.lines().filter_map(|line| {
+        let (pid, rss) = line.trim().split_once(char::is_whitespace)?;
+        Some((pid.parse().ok()?, rss.trim().parse::<u64>().ok()? / 1024))
+    });
+    rows.collect()
+}
+
+#[cfg(windows)]
+pub(crate) async fn memory_mb(pids: &[u32]) -> HashMap<u32, u64> {
+    let read = |pid: &u32| {
+        let bytes = saint_providers::host_memory::process_rss_bytes(*pid)?;
+        Some((*pid, bytes / (1024 * 1024)))
+    };
+    pids.iter().filter_map(read).collect()
+}
+
 #[cfg(windows)]
 async fn read_folders(_pids: &[u32]) -> HashMap<u32, String> {
     HashMap::new()

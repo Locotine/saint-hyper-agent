@@ -23,7 +23,8 @@ pub(crate) use connector_bridge::{ConnectorBridge, Upstream, UpstreamFuture, Ups
 use sandbox::{Limits, RpcRequest, DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS};
 use sdk_catalog::{ConnectorRef, SdkEntry};
 
-use super::{GatewayCaller, GatewayError, ToolFailure};
+use super::external::ExternalClient;
+use super::{GatewayCaller, GatewayError, GatewayTool, ToolFailure};
 use crate::AppState;
 
 const SEARCH_TOOL: &str = "saint_api_search";
@@ -35,12 +36,22 @@ pub(crate) fn is_code_mode_tool(name: &str) -> bool {
     matches!(name, SEARCH_TOOL | EXECUTE_TOOL)
 }
 
-/// The session running Code Mode: who calls, and the connectors its credential was minted with.
+/// Whose authority a snippet runs with.
+enum Principal<'a> {
+    /// A provider session, and how it reaches the connectors its credential was minted with.
+    Session {
+        caller: &'a GatewayCaller,
+        connectors: Vec<ConnectorRef>,
+        upstream: &'a dyn Upstream,
+    },
+    /// An external integration, which reaches its own Saint tools and no connector.
+    External(&'a Arc<ExternalClient>),
+}
+
+/// Code Mode for one caller.
 pub(crate) struct CodeMode<'a> {
     state: &'a Arc<AppState>,
-    caller: &'a GatewayCaller,
-    connectors: Vec<ConnectorRef>,
-    upstream: &'a dyn Upstream,
+    principal: Principal<'a>,
 }
 
 impl<'a> CodeMode<'a> {
@@ -60,23 +71,49 @@ impl<'a> CodeMode<'a> {
             .collect();
         Self {
             state,
-            caller,
-            connectors,
-            upstream,
+            principal: Principal::Session {
+                caller,
+                connectors,
+                upstream,
+            },
+        }
+    }
+
+    pub(super) fn external(state: &'a Arc<AppState>, client: &'a Arc<ExternalClient>) -> Self {
+        Self {
+            state,
+            principal: Principal::External(client),
         }
     }
 
     fn permitted(&self) -> bool {
-        super::caller_capabilities(self.state, self.caller).contains(&"thread:read")
+        match &self.principal {
+            Principal::Session { caller, .. } => {
+                super::caller_capabilities(self.state, caller).contains(&"thread:read")
+            }
+            Principal::External(client) => client.has("projects:read"),
+        }
     }
 
     fn saint_entries(&self) -> Vec<SdkEntry> {
-        sdk_catalog::saint_entries(&super::permitted_tools(self.state, self.caller))
+        let tools: Vec<&GatewayTool> = match &self.principal {
+            Principal::Session { caller, .. } => super::permitted_tools(self.state, caller),
+            Principal::External(client) => client.permitted_tools(),
+        };
+        sdk_catalog::saint_entries(&tools)
     }
 
     async fn connector_entries(&self) -> Vec<SdkEntry> {
+        let Principal::Session {
+            connectors,
+            upstream,
+            ..
+        } = &self.principal
+        else {
+            return Vec::new();
+        };
         let bridge = &self.state.connector_bridge;
-        sdk_catalog::connector_entries(&bridge.load(self.upstream, &self.connectors).await)
+        sdk_catalog::connector_entries(&bridge.load(*upstream, connectors).await)
     }
 
     /// Both tools as `tools/list` serves them. The API index is part of the description of
@@ -167,7 +204,12 @@ impl<'a> CodeMode<'a> {
                     "trusted"
                 };
                 let guarded = output_guard::guard(value.unwrap_or(Value::Null), |full| {
-                    let created_by = format!("thread:{}", self.caller.thread_id);
+                    let created_by = match &self.principal {
+                        Principal::Session { caller, .. } => format!("thread:{}", caller.thread_id),
+                        Principal::External(client) => {
+                            format!("external:{}", client.integration_id())
+                        }
+                    };
                     super::automation_tools::db_read(self.state, |db| {
                         db.put_ledger_handle(
                             "code",
@@ -225,8 +267,19 @@ impl<'a> CodeMode<'a> {
             };
             return Err(format!("Unknown API method 'api.{root}.{path}'. {hint}"));
         };
+        let (caller, upstream) = match &self.principal {
+            Principal::Session {
+                caller, upstream, ..
+            } => (*caller, *upstream),
+            Principal::External(client) => {
+                let result = client
+                    .call_from_snippet(self.state, &entry.tool_name, &args)
+                    .await;
+                return connector_bridge::unwrap_tool_result(&result).map(Some);
+            }
+        };
         let Some(connector) = &entry.connector else {
-            let result = super::call(self.state, Some(self.caller), &entry.tool_name, args)
+            let result = super::call(self.state, Some(caller), &entry.tool_name, args)
                 .await
                 .ok_or_else(|| {
                     format!(
@@ -237,7 +290,7 @@ impl<'a> CodeMode<'a> {
             return connector_bridge::unwrap_tool_result(&result).map(Some);
         };
         if !entry.read_only {
-            let capabilities = super::caller_capabilities(self.state, self.caller);
+            let capabilities = super::caller_capabilities(self.state, caller);
             if !capabilities.contains(&"workspace:write") {
                 return Err(format!(
                     "connector_mutation_approval_required: Calling non-read-only connector tool '{}' (mcp: {}) inside saint_api_execute requires full-access mode (workspace:write) because third-party connector mutations cannot bypass interactive approval.",
@@ -245,13 +298,13 @@ impl<'a> CodeMode<'a> {
                     entry.tool_name
                 ));
             }
-            super::assert_caller_turn_active(self.state, self.caller)
+            super::assert_caller_turn_active(self.state, caller)
                 .map_err(|error| format!("{}: {}", error.code, error.message))?;
         }
         untrusted.store(true, Ordering::Relaxed);
         self.state
             .connector_bridge
-            .call(self.upstream, connector, &entry.tool_name, args)
+            .call(upstream, connector, &entry.tool_name, args)
             .await
             .map(Some)
     }

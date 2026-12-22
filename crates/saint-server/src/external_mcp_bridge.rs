@@ -3,20 +3,20 @@
 //! An external MCP client (Claude Desktop, Claude Code, Codex, Cursor, ...) launches the
 //! command Saint Settings shows for an integration. `mcp pair` exchanges the short-lived
 //! pairing code for a long-lived credential and stores it privately under the Saint home;
-//! `mcp serve` then speaks newline-delimited MCP JSON-RPC over stdio, checks the stored
-//! credential against the integration on every message (so revocation and expiry apply at
-//! once), and answers with the tools the integration's capabilities grant.
+//! `mcp serve` then speaks newline-delimited MCP JSON-RPC over stdio and forwards every
+//! message with that credential to `/mcp/external` of the running server.
 //!
 //! Storage layout, secret prefixes, hashing, pairing semantics, and the stdio framing match
 //! the TypeScript server (`apps/server/src/externalMcp/bridge.ts` and the repository's
 //! `consumePairingCode` / `getActiveIntegrationByCredentialHash`), so integrations paired by
-//! either server keep working. The bridge reads the instance's `state.sqlite` directly
-//! instead of forwarding over loopback HTTP; it never runs migrations.
+//! either server keep working. Pairing writes the instance's `state.sqlite` directly, so it
+//! also works while Saint is closed; it never runs migrations.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use chrono::Utc;
@@ -25,21 +25,25 @@ use saint_sqlite::SqliteStore;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::sync::{mpsc, Semaphore};
+use tokio::sync::{mpsc, Notify, Semaphore};
 use tokio::task::JoinSet;
+
+use crate::external_mcp_runtime;
 
 pub const EXTERNAL_MCP_AUDIENCE: &str = "saint.external-mcp";
 pub const PAIRING_PREFIX: &str = "syn_pair_v1_";
 pub const CREDENTIAL_PREFIX: &str = "syn_mcp_v1_";
 /// TS `MAX_IN_FLIGHT`: stdio lines handled concurrently.
 pub const MAX_IN_FLIGHT: usize = 8;
+const CHALLENGE_TIMEOUT: Duration = Duration::from_secs(2);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+const RECONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const RETRY_DELAY: Duration = Duration::from_millis(250);
+/// `EXTERNAL_MCP_CREATE_TIMEOUT_MS`.
+const CREATE_TIMEOUT: Duration = Duration::from_secs(600);
 const CLIENT_STORE_VERSION: u64 = 1;
-const MCP_DEFAULT_PROTOCOL_VERSION: &str = "2025-06-18";
-const MCP_SUPPORTED_PROTOCOL_VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
-const MAX_RECENT_THREADS: usize = 5;
 const CREDENTIAL_REJECTED_MESSAGE: &str = "Saint rejected the stored external MCP credential because it was revoked, expired, or replaced. Pair the integration again from Settings.";
 const PAIRING_INVALID_MESSAGE: &str = "The external MCP pairing code is invalid or expired.";
-const INSTRUCTIONS: &str = "This is Saint's local external integration. Call saint_overview first to discover the allowed projects (with on-disk paths) and granted scopes. Tools are restricted to the integration's allowed projects and scopes.";
 
 pub type BridgeResult<T> = Result<T, String>;
 
@@ -569,7 +573,9 @@ pub struct VerifiedClient {
     pub integration_id: String,
     pub name: String,
     pub project_scope: String,
-    pub capabilities: HashSet<String>,
+    pub capabilities: Vec<String>,
+    /// The projects it may use now: scope "all" includes projects added after pairing.
+    pub projects: Vec<AllowedProject>,
     pub rate_limit_per_minute: i64,
     pub concurrency_limit: i64,
 }
@@ -602,10 +608,8 @@ pub fn verify_credential(
                     integration_id: r.get(0)?,
                     name: r.get(1)?,
                     project_scope: r.get(2)?,
-                    capabilities: serde_json::from_str::<Vec<String>>(&caps)
-                        .unwrap_or_default()
-                        .into_iter()
-                        .collect(),
+                    capabilities: serde_json::from_str::<Vec<String>>(&caps).unwrap_or_default(),
+                    projects: Vec::new(),
                     rate_limit_per_minute: r.get(4)?,
                     concurrency_limit: r.get(5)?,
                 })
@@ -614,7 +618,9 @@ pub fn verify_credential(
             .transpose()
         })
         .map_err(db_err)?;
-    if let Some(client) = &row {
+    let mut row = row;
+    if let Some(client) = &mut row {
+        client.projects = allowed_projects(store, client)?;
         conn.execute(
             "UPDATE external_mcp_integrations SET last_used_at = ?1
              WHERE integration_id = ?2 AND revoked_at IS NULL",
@@ -625,10 +631,11 @@ pub fn verify_credential(
     Ok(row)
 }
 
-struct AllowedProject {
-    project_id: String,
-    title: String,
-    workspace_root: String,
+#[derive(Debug, Clone)]
+pub struct AllowedProject {
+    pub project_id: String,
+    pub title: String,
+    pub workspace_root: String,
 }
 
 /// The integration's effective projects, recomputed per request (TS: "all" includes
@@ -664,333 +671,210 @@ fn allowed_projects(
         .map_err(db_err)
 }
 
-struct OverviewThread {
-    thread_id: String,
-    project_id: String,
-    title: String,
-    updated_at: String,
-    state: Option<String>,
-}
-
-fn unarchived_threads(store: &SqliteStore) -> BridgeResult<Vec<OverviewThread>> {
-    store
-        .connection()
-        .prepare(
-            "SELECT t.thread_id, t.project_id, t.title, t.updated_at, turn.state
-             FROM projection_threads t
-             LEFT JOIN projection_turns turn
-               ON turn.thread_id = t.thread_id AND turn.turn_id = t.latest_turn_id
-             WHERE t.deleted_at IS NULL AND t.archived_at IS NULL",
-        )
-        .and_then(|mut stmt| {
-            stmt.query_map([], |r| {
-                Ok(OverviewThread {
-                    thread_id: r.get(0)?,
-                    project_id: r.get(1)?,
-                    title: r.get(2)?,
-                    updated_at: r.get(3)?,
-                    state: r.get(4)?,
-                })
-            })?
-            .collect::<Result<Vec<_>, _>>()
-        })
-        .map_err(db_err)
-}
-
 // ---------------------------------------------------------------------------
-// MCP request handling
+// Forwarding to the running server
 // ---------------------------------------------------------------------------
-
-const READ_ONLY_ANNOTATIONS: [(&str, bool); 4] = [
-    ("readOnlyHint", true),
-    ("destructiveHint", false),
-    ("idempotentHint", true),
-    ("openWorldHint", false),
-];
-
-struct BridgeTool {
-    name: &'static str,
-    required_capability: &'static str,
-    definition: fn() -> Value,
-    handler: fn(&SqliteStore, &VerifiedClient, &Value) -> BridgeResult<Value>,
-}
-
-fn annotations(title: &str) -> Value {
-    let mut map = serde_json::Map::new();
-    map.insert("title".into(), Value::String(title.to_string()));
-    for (key, value) in READ_ONLY_ANNOTATIONS {
-        map.insert(key.into(), Value::Bool(value));
-    }
-    Value::Object(map)
-}
-
-fn list_projects_definition() -> Value {
-    json!({
-        "name": "saint_list_allowed_projects",
-        "description": "List only the Saint projects explicitly granted to this integration.",
-        "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
-        "annotations": annotations("List allowed Saint projects"),
-    })
-}
-
-fn overview_definition() -> Value {
-    json!({
-        "name": "saint_overview",
-        "description": "Discover everything this integration can use in one call: every allowed Saint project with its on-disk path and activity, granted scopes, and limits. Call this first to orient yourself.",
-        "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
-        "annotations": annotations("Saint overview"),
-    })
-}
-
-fn handle_list_projects(
-    store: &SqliteStore,
-    client: &VerifiedClient,
-    _args: &Value,
-) -> BridgeResult<Value> {
-    let projects: Vec<Value> = allowed_projects(store, client)?
-        .into_iter()
-        .map(|p| json!({ "projectId": p.project_id, "title": p.title }))
-        .collect();
-    Ok(json!({ "projects": projects }))
-}
-
-fn sorted_capabilities(client: &VerifiedClient) -> Vec<&str> {
-    let mut caps: Vec<&str> = client.capabilities.iter().map(String::as_str).collect();
-    caps.sort_unstable();
-    caps
-}
-
-/// TS `buildExternalMcpOverviewProjects`; thread titles stay behind `tasks:read-project`.
-fn handle_overview(
-    store: &SqliteStore,
-    client: &VerifiedClient,
-    _args: &Value,
-) -> BridgeResult<Value> {
-    let projects = allowed_projects(store, client)?;
-    let allowed: HashSet<&str> = projects.iter().map(|p| p.project_id.as_str()).collect();
-    let include_threads = client.capabilities.contains("tasks:read-project");
-    let mut by_project: HashMap<String, (u64, u64, Vec<OverviewThread>)> = HashMap::new();
-    for thread in unarchived_threads(store)? {
-        if !allowed.contains(thread.project_id.as_str()) {
-            continue;
-        }
-        let entry = by_project
-            .entry(thread.project_id.clone())
-            .or_insert_with(|| (0, 0, Vec::new()));
-        entry.0 += 1;
-        if thread.state.as_deref() == Some("running") {
-            entry.1 += 1;
-        }
-        if include_threads {
-            entry.2.push(thread);
-        }
-    }
-    let projects: Vec<Value> = projects
-        .iter()
-        .map(|project| {
-            let summary = by_project.remove(&project.project_id);
-            let (total, active, mut threads) = summary.unwrap_or_default();
-            let mut value = json!({
-                "projectId": project.project_id,
-                "title": project.title,
-                "path": project.workspace_root,
-                "threads": { "total": total, "active": active },
-            });
-            if include_threads {
-                threads.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
-                value["recentThreads"] = threads
-                    .iter()
-                    .take(MAX_RECENT_THREADS)
-                    .map(|t| {
-                        json!({
-                            "threadId": t.thread_id,
-                            "title": t.title,
-                            "state": t.state.as_deref().unwrap_or("idle"),
-                            "updatedAt": t.updated_at,
-                        })
-                    })
-                    .collect();
-            }
-            value
-        })
-        .collect();
-    Ok(json!({
-        "integration": {
-            "integrationId": client.integration_id,
-            "name": client.name,
-            "projectScope": client.project_scope,
-            "capabilities": sorted_capabilities(client),
-        },
-        "projects": projects,
-        "limits": {
-            "callsPerMinute": client.rate_limit_per_minute,
-            "concurrentAgentTasks": client.concurrency_limit,
-        },
-    }))
-}
-
-const TOOLS: [BridgeTool; 2] = [
-    BridgeTool {
-        name: "saint_list_allowed_projects",
-        required_capability: "projects:read",
-        definition: list_projects_definition,
-        handler: handle_list_projects,
-    },
-    BridgeTool {
-        name: "saint_overview",
-        required_capability: "projects:read",
-        definition: overview_definition,
-        handler: handle_overview,
-    },
-];
 
 fn rpc_error(id: Value, code: i64, message: &str) -> Value {
     json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
 }
 
-fn rpc_result(id: Value, result: Value) -> Value {
-    json!({ "jsonrpc": "2.0", "id": id, "result": result })
-}
-
-fn tool_json_result(value: &Value, is_error: bool) -> Value {
-    let mut result = json!({ "content": [{ "type": "text", "text": value.to_string() }] });
-    if is_error {
-        result["isError"] = Value::Bool(true);
+/// TS `localErrorResponse`: an error for one message; a notification gets none.
+fn local_error(message: &Value, code: i64, text: &str) -> Option<Value> {
+    let id = match &message["id"] {
+        id @ (Value::String(_) | Value::Number(_)) => id.clone(),
+        _ => Value::Null,
+    };
+    let is_message = message["jsonrpc"] == "2.0" && message["method"].is_string();
+    if is_message && message.get("id").is_none() {
+        return None;
     }
-    result
+    Some(rpc_error(id, code, text))
 }
 
-fn negotiate_protocol_version(requested: Option<&Value>) -> &'static str {
-    requested
-        .and_then(Value::as_str)
-        .and_then(|v| {
-            MCP_SUPPORTED_PROTOCOL_VERSIONS
-                .iter()
-                .copied()
-                .find(|s| *s == v)
-        })
-        .unwrap_or(MCP_DEFAULT_PROTOCOL_VERSION)
-}
-
-/// Shared state of one `mcp serve` process.
-pub struct BridgeContext {
-    store: Mutex<SqliteStore>,
-    credential: String,
-}
-
-impl BridgeContext {
-    pub fn new(store: SqliteStore, credential: String) -> Self {
-        Self {
-            store: Mutex::new(store),
-            credential,
+/// TS `requestTimeoutForBody`: the server's own limit for the call, and some.
+fn request_timeout(message: &Value) -> Duration {
+    let params = &message["params"];
+    let work = match params["name"].as_str() {
+        Some("saint_create_task" | "saint_api_execute") if message["method"] == "tools/call" => {
+            CREATE_TIMEOUT
         }
+        Some("saint_wait_for_task") if message["method"] == "tools/call" => {
+            let wait = params["arguments"]["timeoutMs"]
+                .as_f64()
+                .unwrap_or(30_000.0);
+            Duration::from_millis(wait.clamp(0.0, 60_000.0) as u64)
+        }
+        _ => Duration::ZERO,
+    };
+    REQUEST_TIMEOUT.max(work + Duration::from_secs(5))
+}
+
+/// Whether running a message twice does the work twice, so that it must not be sent again
+/// once the server may have received it.
+fn is_repeatable(message: &Value) -> bool {
+    let params = &message["params"];
+    match params["name"].as_str() {
+        Some("saint_send_message") => params["arguments"]["requestId"].is_string(),
+        Some("saint_api_execute") => false,
+        _ => true,
+    }
+}
+
+/// How one attempt to reach the server failed.
+enum Attempt {
+    /// Nothing was sent, or sending it again is harmless.
+    Retry(String),
+    Final(String),
+}
+
+/// Sends stdio messages to the server of one instance.
+pub struct Forwarder {
+    db_path: PathBuf,
+    credential: String,
+    http: reqwest::Client,
+    /// How long a restarting server is waited for.
+    pub(crate) reconnect: Duration,
+}
+
+impl Forwarder {
+    pub fn new(db_path: PathBuf, credential: String) -> BridgeResult<Self> {
+        // The credential goes to this machine only: no proxy and no redirect.
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|e| e.to_string())?;
+        Ok(Self {
+            db_path,
+            credential,
+            http,
+            reconnect: RECONNECT_TIMEOUT,
+        })
     }
 
-    fn handle_message(&self, message: &Value) -> Option<Value> {
-        let Some(record) = message.as_object() else {
-            return Some(rpc_error(Value::Null, -32600, "Invalid Request"));
-        };
-        let id = match record.get("id") {
-            Some(v @ (Value::String(_) | Value::Number(_) | Value::Null)) => v.clone(),
-            _ => Value::Null,
-        };
-        let method = record.get("method").and_then(Value::as_str);
-        let valid = record.get("jsonrpc").and_then(Value::as_str) == Some("2.0");
-        let Some(method) = method.filter(|_| valid) else {
-            return Some(rpc_error(id, -32600, "Invalid Request"));
-        };
-        let is_notification = !record.contains_key("id");
-        let Ok(store) = self.store.lock() else {
-            return (!is_notification).then(|| rpc_error(id, -32603, "Bridge state poisoned"));
-        };
-        let client = match verify_credential(&store, &self.credential) {
-            Ok(Some(client)) => client,
-            Ok(None) => {
-                eprintln!("[saint mcp] {CREDENTIAL_REJECTED_MESSAGE}");
-                return (!is_notification)
-                    .then(|| rpc_error(id, -32001, CREDENTIAL_REJECTED_MESSAGE));
+    /// TS `verifyPersistedServerRuntime`: finds the server and has it prove who it is.
+    async fn verified_origin(&self) -> BridgeResult<String> {
+        let runtime = external_mcp_runtime::discover(&self.db_path)?;
+        let nonce = random_opaque("");
+        let url = format!("{}{}", runtime.origin, external_mcp_runtime::CHALLENGE_PATH);
+        let response = self
+            .http
+            .post(url)
+            .header(external_mcp_runtime::CHALLENGE_HEADER, &nonce)
+            .timeout(CHALLENGE_TIMEOUT)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        let answer: Value = response.json().await.unwrap_or_default();
+        let expected = external_mcp_runtime::runtime_proof(&runtime.secret, &nonce);
+        if answer["proof"] != expected.as_str() {
+            return Err("The server endpoint did not prove it is the Saint process named by the private runtime-state file.".to_string());
+        }
+        Ok(runtime.origin)
+    }
+
+    async fn attempt(&self, message: &Value) -> Result<(reqwest::StatusCode, String), Attempt> {
+        let origin = self.verified_origin().await.map_err(Attempt::Retry)?;
+        let timeout = request_timeout(message);
+        let sent = self
+            .http
+            .post(format!("{origin}/mcp/external"))
+            .bearer_auth(&self.credential)
+            .header("accept", "application/json")
+            .json(message)
+            .timeout(timeout)
+            .send()
+            .await;
+        let failed = |error: reqwest::Error| {
+            if error.is_timeout() {
+                Attempt::Final(format!(
+                    "Saint did not answer within {} ms.",
+                    timeout.as_millis()
+                ))
+            } else if error.is_connect() || is_repeatable(message) {
+                Attempt::Retry(error.to_string())
+            } else {
+                Attempt::Final("The connection to Saint was lost while it was handling this call. Check whether it took effect before sending it again.".to_string())
             }
-            Err(error) => {
-                eprintln!("[saint mcp] {error}");
-                return (!is_notification).then(|| rpc_error(id, -32603, &error));
+        };
+        let response = sent.map_err(failed)?;
+        let status = response.status();
+        Ok((status, response.text().await.map_err(failed)?))
+    }
+
+    /// TS `fetchWithRestartRecovery` and `handleMessage`: the server's answer to one message.
+    async fn forward(&self, message: &Value) -> Option<Value> {
+        let deadline = Instant::now() + self.reconnect;
+        let (status, body) = loop {
+            match self.attempt(message).await {
+                Ok(answer) => break answer,
+                Err(Attempt::Retry(_)) if Instant::now() < deadline => {
+                    tokio::time::sleep(RETRY_DELAY).await;
+                }
+                Err(Attempt::Retry(cause)) => {
+                    eprintln!("[saint mcp] {cause}");
+                    let text = format!("Could not authenticate and reconnect to Saint. Ensure exactly one intended instance is running. {cause}");
+                    return local_error(message, -32603, &text);
+                }
+                Err(Attempt::Final(text)) => {
+                    eprintln!("[saint mcp] {text}");
+                    return local_error(message, -32603, &text);
+                }
             }
         };
-        if is_notification {
+        if status == reqwest::StatusCode::UNAUTHORIZED {
+            eprintln!("[saint mcp] {CREDENTIAL_REJECTED_MESSAGE}");
+            return local_error(message, -32001, CREDENTIAL_REJECTED_MESSAGE);
+        }
+        if body.trim().is_empty() && status.is_success() {
             return None;
         }
-        let params = record.get("params").cloned().unwrap_or(Value::Null);
-        Some(match method {
-            "initialize" => rpc_result(
-                id,
-                json!({
-                    "protocolVersion": negotiate_protocol_version(params.get("protocolVersion")),
-                    "capabilities": { "tools": { "listChanged": false } },
-                    "serverInfo": {
-                        "name": "saint",
-                        "title": "Saint App Control",
-                        "version": env!("CARGO_PKG_VERSION"),
-                    },
-                    "instructions": INSTRUCTIONS,
-                }),
+        // A transport error names no request, so the client could not match it to its call.
+        match serde_json::from_str::<Value>(&body) {
+            Ok(answer) if status.is_success() => Some(answer),
+            Ok(answer) if answer["error"]["message"].is_string() => local_error(
+                message,
+                answer["error"]["code"].as_i64().unwrap_or(-32603),
+                answer["error"]["message"].as_str().unwrap_or_default(),
             ),
-            "ping" => rpc_result(id, json!({})),
-            "tools/list" => {
-                let tools: Vec<Value> = TOOLS
-                    .iter()
-                    .filter(|t| client.capabilities.contains(t.required_capability))
-                    .map(|t| (t.definition)())
-                    .collect();
-                rpc_result(id, json!({ "tools": tools }))
+            _ => {
+                let text = format!(
+                    "Saint external MCP request failed with HTTP {}.",
+                    status.as_u16()
+                );
+                eprintln!("[saint mcp] {text}");
+                local_error(message, -32603, &text)
             }
-            "tools/call" => {
-                let Some(name) = params.get("name").and_then(Value::as_str) else {
-                    return Some(rpc_error(id, -32602, "Missing tool name."));
-                };
-                let args = params
-                    .get("arguments")
-                    .filter(|v| v.is_object())
-                    .cloned()
-                    .unwrap_or_else(|| json!({}));
-                let Some(tool) = TOOLS.iter().find(|t| t.name == name) else {
-                    return Some(rpc_error(id, -32602, &format!("Unknown tool \"{name}\".")));
-                };
-                if !client.capabilities.contains(tool.required_capability) {
-                    let error = json!({ "error": {
-                        "code": "capability_denied",
-                        "message": format!("This integration is not authorized for {}.", tool.required_capability),
-                    }});
-                    return Some(rpc_result(id, tool_json_result(&error, true)));
-                }
-                match (tool.handler)(&store, &client, &args) {
-                    Ok(value) => rpc_result(id, tool_json_result(&value, false)),
-                    Err(message) => rpc_result(
-                        id,
-                        json!({ "content": [{ "type": "text", "text": message }], "isError": true }),
-                    ),
-                }
-            }
-            other => rpc_error(id, -32601, &format!("Method \"{other}\" is not supported.")),
-        })
+        }
+    }
+}
+
+/// Running requests by id, so `notifications/cancelled` reaches each, batched or not.
+#[derive(Default)]
+struct ActiveRequests(Mutex<HashMap<String, Arc<Notify>>>);
+
+impl ActiveRequests {
+    /// Registers a message before anything after it on stdin is read.
+    fn start(&self, message: Value) -> (Value, Arc<Notify>) {
+        let cancel = Arc::new(Notify::new());
+        if let (Some(key), Ok(mut map)) = (request_key(&message["id"]), self.0.lock()) {
+            map.insert(key, cancel.clone());
+        }
+        (message, cancel)
     }
 
-    /// One stdio line: a message or a batch. Returns the line to write, if any.
-    pub fn handle_line(&self, line: &str) -> Option<String> {
-        let parsed: Value = match serde_json::from_str(line) {
-            Ok(v) => v,
-            Err(_) => return Some(rpc_error(Value::Null, -32700, "Parse error").to_string()),
-        };
-        match parsed {
-            Value::Array(entries) if entries.is_empty() => {
-                Some(rpc_error(Value::Null, -32600, "Invalid Request").to_string())
+    fn finish(&self, message: &Value, cancel: &Arc<Notify>) {
+        if let (Some(key), Ok(mut map)) = (request_key(&message["id"]), self.0.lock()) {
+            if map.get(&key).is_some_and(|c| Arc::ptr_eq(c, cancel)) {
+                map.remove(&key);
             }
-            Value::Array(entries) => {
-                let responses: Vec<Value> = entries
-                    .iter()
-                    .filter_map(|m| self.handle_message(m))
-                    .collect();
-                (!responses.is_empty()).then(|| Value::Array(responses).to_string())
-            }
-            message => self.handle_message(&message).map(|v| v.to_string()),
+        }
+    }
+
+    fn cancel(&self, key: &str) {
+        if let Some(cancel) = self.0.lock().ok().and_then(|map| map.get(key).cloned()) {
+            cancel.notify_one();
         }
     }
 }
@@ -1003,40 +887,21 @@ fn request_key(id: &Value) -> Option<String> {
     }
 }
 
-/// TS `requestKeysForLine(...)[0]`: the first request id a line carries.
-fn first_request_key(line: &str) -> Option<String> {
-    let parsed: Value = serde_json::from_str(line).ok()?;
-    let values = match parsed {
-        Value::Array(values) => values,
-        other => vec![other],
-    };
-    values.iter().find_map(|v| {
-        let record = v.as_object()?;
-        let valid = record.get("jsonrpc").and_then(Value::as_str) == Some("2.0")
-            && record.get("method").is_some_and(Value::is_string);
-        valid
-            .then(|| record.get("id").and_then(request_key))
-            .flatten()
-    })
-}
-
 /// TS `cancelledRequestKeyForLine`: `notifications/cancelled` drops the pending response.
-fn cancelled_request_key(line: &str) -> Option<String> {
-    let parsed: Value = serde_json::from_str(line).ok()?;
-    let record = parsed.as_object()?;
-    if record.get("jsonrpc").and_then(Value::as_str) != Some("2.0")
-        || record.contains_key("id")
-        || record.get("method").and_then(Value::as_str) != Some("notifications/cancelled")
-    {
-        return None;
-    }
-    request_key(record.get("params")?.as_object()?.get("requestId")?)
+fn cancelled_request_key(message: &Value) -> Option<String> {
+    let cancels = message["jsonrpc"] == "2.0"
+        && message.get("id").is_none()
+        && message["method"] == "notifications/cancelled";
+    cancels
+        .then(|| request_key(&message["params"]["requestId"]))
+        .flatten()
 }
 
 /// TS `serveExternalMcpStdio`: newline-delimited JSON-RPC, up to [`MAX_IN_FLIGHT`] lines
-/// at once, responses written whole and in completion order.
+/// at once, responses written whole and in completion order. A batch is sent one message at a
+/// time, so each keeps its own timeout.
 pub async fn serve_stdio<R, W>(
-    context: Arc<BridgeContext>,
+    forwarder: Arc<Forwarder>,
     input: R,
     mut output: W,
 ) -> BridgeResult<()>
@@ -1055,8 +920,7 @@ where
         }
     });
     let permits = Arc::new(Semaphore::new(MAX_IN_FLIGHT));
-    let active: Arc<Mutex<HashMap<String, tokio::task::AbortHandle>>> =
-        Arc::new(Mutex::new(HashMap::new()));
+    let active = Arc::new(ActiveRequests::default());
     let mut in_flight = JoinSet::new();
     let mut lines = BufReader::new(input).lines();
     loop {
@@ -1068,14 +932,27 @@ where
                 break;
             }
         };
-        let line = raw.trim().to_string();
+        let line = raw.trim();
         if line.is_empty() {
             continue;
         }
-        if let Some(key) = cancelled_request_key(&line) {
-            if let Some(handle) = active.lock().ok().and_then(|mut m| m.remove(&key)) {
-                handle.abort();
+        let refuse = |code: i64, text: &str| {
+            let _ = out_tx.send(rpc_error(Value::Null, code, text).to_string());
+        };
+        let (messages, is_batch) = match serde_json::from_str::<Value>(line) {
+            Err(_) => {
+                refuse(-32700, "Parse error");
+                continue;
             }
+            Ok(Value::Array(messages)) if messages.is_empty() => {
+                refuse(-32600, "Invalid Request");
+                continue;
+            }
+            Ok(Value::Array(messages)) => (messages, true),
+            Ok(message) => (vec![message], false),
+        };
+        if let (false, Some(key)) = (is_batch, cancelled_request_key(&messages[0])) {
+            active.cancel(&key);
             continue;
         }
         while in_flight.try_join_next().is_some() {}
@@ -1084,36 +961,30 @@ where
             .acquire_owned()
             .await
             .map_err(|e| e.to_string())?;
-        let key = first_request_key(&line);
-        let task_context = context.clone();
-        let task_tx = out_tx.clone();
-        let task_active = active.clone();
-        let task_key = key.clone();
-        // Holding the map lock while spawning keeps the task from removing its key first.
-        let mut map = active
-            .lock()
-            .map_err(|_| "Bridge state poisoned".to_string())?;
-        let handle = in_flight.spawn(async move {
+        let messages: Vec<_> = messages.into_iter().map(|m| active.start(m)).collect();
+        let (forwarder, active, out) = (forwarder.clone(), active.clone(), out_tx.clone());
+        in_flight.spawn(async move {
             let _permit = permit;
-            let response =
-                tokio::task::spawn_blocking(move || task_context.handle_line(&line)).await;
-            if let Some(key) = task_key {
-                if let Ok(mut map) = task_active.lock() {
-                    map.remove(&key);
-                }
+            let mut answers = Vec::new();
+            for (message, cancel) in &messages {
+                let answer = tokio::select! {
+                    biased;
+                    () = cancel.notified() => None,
+                    answer = forwarder.forward(message) => answer,
+                };
+                active.finish(message, cancel);
+                answers.extend(answer);
             }
-            match response {
-                Ok(Some(text)) => {
-                    let _ = task_tx.send(text);
-                }
-                Ok(None) => {}
-                Err(error) => eprintln!("[saint mcp] request worker failed: {error}"),
+            if answers.is_empty() {
+                return;
             }
+            let answer = if is_batch {
+                Value::Array(answers)
+            } else {
+                answers.remove(0)
+            };
+            let _ = out.send(answer.to_string());
         });
-        if let Some(key) = key {
-            map.insert(key, handle);
-        }
-        drop(map);
     }
     while in_flight.join_next().await.is_some() {}
     drop(out_tx);
@@ -1290,16 +1161,15 @@ pub async fn run(command: BridgeCommand) -> i32 {
             let base_dir = resolve_base_dir(home_dir.as_deref());
             let db = db_path.unwrap_or_else(|| default_db_path(&base_dir));
             let setup = read_client_credential(&base_dir, integration.as_deref())
-                .and_then(|cred| open_instance_db(&db).map(|store| (cred, store)));
-            let (credential, store) = match setup {
-                Ok(v) => v,
+                .and_then(|stored| Forwarder::new(db, stored.credential));
+            let forwarder = match setup {
+                Ok(forwarder) => Arc::new(forwarder),
                 Err(error) => {
                     eprintln!("External MCP stdio bridge stopped: {error}");
                     return 1;
                 }
             };
-            let context = Arc::new(BridgeContext::new(store, credential.credential));
-            match serve_stdio(context, tokio::io::stdin(), tokio::io::stdout()).await {
+            match serve_stdio(forwarder, tokio::io::stdin(), tokio::io::stdout()).await {
                 Ok(()) => 0,
                 Err(error) => {
                     eprintln!("External MCP stdio bridge stopped: {error}");
@@ -1454,103 +1324,6 @@ mod tests {
     }
 
     #[test]
-    fn handles_mcp_methods_capabilities_batches_and_revocation() {
-        let (store, id, code) = seeded_store("selected", &["projects:read"]);
-        let credential = random_opaque(CREDENTIAL_PREFIX);
-        consume_pairing_code(&store, &code, &credential)
-            .unwrap()
-            .unwrap();
-        let context = BridgeContext::new(store, credential);
-        let call = |line: &str| -> Value {
-            serde_json::from_str(&context.handle_line(line).expect("response")).unwrap()
-        };
-        let init = call(
-            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}"#,
-        );
-        assert_eq!(init["result"]["protocolVersion"], "2025-03-26");
-        assert_eq!(init["result"]["serverInfo"]["name"], "saint");
-        assert!(context
-            .handle_line(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
-            .is_none());
-        let list = call(r#"{"jsonrpc":"2.0","id":"a","method":"tools/list"}"#);
-        let names: Vec<&str> = list["result"]["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|t| t["name"].as_str().unwrap())
-            .collect();
-        assert_eq!(names, ["saint_list_allowed_projects", "saint_overview"]);
-        let projects = call(
-            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"saint_list_allowed_projects"}}"#,
-        );
-        let text: Value =
-            serde_json::from_str(projects["result"]["content"][0]["text"].as_str().unwrap())
-                .unwrap();
-        assert_eq!(
-            text,
-            json!({ "projects": [{ "projectId": "p1", "title": "Demo" }] })
-        );
-        let overview = call(
-            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"saint_overview"}}"#,
-        );
-        let text: Value =
-            serde_json::from_str(overview["result"]["content"][0]["text"].as_str().unwrap())
-                .unwrap();
-        assert_eq!(text["projects"][0]["path"], "/work/demo");
-        assert!(text["projects"][0].get("recentThreads").is_none());
-        assert_eq!(
-            call(r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"nope"}}"#)
-                ["error"]["code"],
-            -32602
-        );
-        assert_eq!(
-            call(r#"{"jsonrpc":"2.0","id":5,"method":"resources/list"}"#)["error"]["code"],
-            -32601
-        );
-        assert_eq!(call("not json")["error"]["code"], -32700);
-        assert_eq!(call("[]")["error"]["code"], -32600);
-        let batch = call(
-            r#"[{"jsonrpc":"2.0","id":6,"method":"ping"},{"jsonrpc":"2.0","method":"notifications/x"}]"#,
-        );
-        assert_eq!(batch.as_array().unwrap().len(), 1);
-        context
-            .store
-            .lock()
-            .unwrap()
-            .revoke_external_mcp_integration(&id)
-            .unwrap();
-        assert_eq!(
-            call(r#"{"jsonrpc":"2.0","id":7,"method":"ping"}"#)["error"]["code"],
-            -32001
-        );
-    }
-
-    #[test]
-    fn capability_denied_and_all_scope() {
-        let (store, _id, code) = seeded_store("all", &["tasks:wait"]);
-        let credential = random_opaque(CREDENTIAL_PREFIX);
-        consume_pairing_code(&store, &code, &credential)
-            .unwrap()
-            .unwrap();
-        let client = verify_credential(&store, &credential).unwrap().unwrap();
-        assert_eq!(allowed_projects(&store, &client).unwrap().len(), 2);
-        let context = BridgeContext::new(store, credential);
-        let list: Value = serde_json::from_str(
-            &context
-                .handle_line(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#)
-                .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(list["result"]["tools"], json!([]));
-        let denied: Value = serde_json::from_str(&context.handle_line(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"saint_overview"}}"#).unwrap()).unwrap();
-        assert_eq!(denied["result"]["isError"], true);
-        assert!(denied["result"]["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("capability_denied"));
-    }
-
-    #[test]
     fn credential_store_round_trip_refuses_replacement_and_ambiguity() {
         let base = temp_dir("store");
         let paired = PairResult {
@@ -1584,39 +1357,5 @@ mod tests {
         let (_, again) = load_or_create_pending_credential(&base, "syn_pair_v1_c").unwrap();
         assert_eq!(first, again);
         let _ = std::fs::remove_dir_all(&base);
-    }
-
-    #[tokio::test]
-    async fn serve_stdio_answers_concurrently_and_honours_cancellation() {
-        let (store, _id, code) = seeded_store("selected", &["projects:read"]);
-        let credential = random_opaque(CREDENTIAL_PREFIX);
-        consume_pairing_code(&store, &code, &credential)
-            .unwrap()
-            .unwrap();
-        let context = Arc::new(BridgeContext::new(store, credential));
-        let input = concat!(
-            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}\n",
-            "\n",
-            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n",
-            "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":99}}\n",
-        );
-        let (client_out, mut server_out) = tokio::io::duplex(64 * 1024);
-        serve_stdio(context, input.as_bytes(), client_out)
-            .await
-            .unwrap();
-        let mut text = String::new();
-        tokio::io::AsyncReadExt::read_to_string(&mut server_out, &mut text)
-            .await
-            .unwrap();
-        let mut ids: Vec<i64> = text
-            .lines()
-            .map(|l| {
-                serde_json::from_str::<Value>(l).unwrap()["id"]
-                    .as_i64()
-                    .unwrap()
-            })
-            .collect();
-        ids.sort_unstable();
-        assert_eq!(ids, [1, 2]);
     }
 }

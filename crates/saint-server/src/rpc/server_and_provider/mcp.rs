@@ -474,10 +474,22 @@ fn registrations(state: &AppState) -> Vec<(String, String, Url)> {
         .collect()
 }
 
-pub(crate) fn endpoints(state: &AppState) -> Vec<(String, String)> {
-    registrations(state)
+/// The MCP Hub, with the servers the user shares now.
+pub(super) fn hub<'a>(state: &'a AppState, economy: &Value) -> &'a crate::mcp_hub::McpHub {
+    let shared: Vec<String> = economy["hubShared"]
+        .as_array()
         .into_iter()
-        .map(|(name, id, _)| {
+        .flatten()
+        .filter_map(|line| Some(line.as_str()?.to_string()))
+        .collect();
+    state.mcp_hub.set_shared(&shared);
+    &state.mcp_hub
+}
+
+pub(crate) fn endpoints(state: &AppState) -> Vec<(String, String)> {
+    connector_ids(state)
+        .into_iter()
+        .map(|(name, id)| {
             (
                 name,
                 format!(
@@ -489,12 +501,51 @@ pub(crate) fn endpoints(state: &AppState) -> Vec<(String, String)> {
         .collect()
 }
 
-/// `(server name, connector id)` of every connected server.
+/// `(server name, connector id)` of every connected or shared server.
 pub(crate) fn connector_ids(state: &AppState) -> Vec<(String, String)> {
+    if !available(state) {
+        return vec![];
+    }
     registrations(state)
         .into_iter()
         .map(|(name, id, _)| (name, id))
+        .chain(hub(state, &super::economy_settings(state)).connector_ids())
         .collect()
+}
+
+/// Answers from a shared server's process.
+async fn forward_to_hub(
+    state: &AppState,
+    id: &str,
+    token: &str,
+    method: Method,
+    headers: &HeaderMap,
+    body: &Bytes,
+) -> Result<Response, StatusCode> {
+    let body: Option<Value> = if method == Method::DELETE {
+        None
+    } else {
+        Some(serde_json::from_slice(body).map_err(|_| StatusCode::BAD_REQUEST)?)
+    };
+    let session = headers.get("mcp-session-id").and_then(|v| v.to_str().ok());
+    let reply = hub(state, &super::economy_settings(state))
+        .forward(id, token, session.map(str::to_string), body.as_ref())
+        .await
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let mut response = Response::builder().status(reply.status);
+    if let Some(session) = reply.session_id {
+        response = response.header("mcp-session-id", session);
+    }
+    let body = match reply.body {
+        Some(body) => {
+            response = response.header("content-type", "application/json");
+            Body::from(body.to_string())
+        }
+        None => Body::empty(),
+    };
+    response
+        .body(body)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }
 
 /// The environment variable that carries the gateway token to Codex.
@@ -569,7 +620,8 @@ pub(crate) async fn forward(
         return Err(StatusCode::FORBIDDEN);
     }
     let authorize = || authorize_connector(&state, &id, &headers);
-    forward_authorized(&state, &id, method, &headers, body, &authorize).await
+    let token = crate::fast_tools_mcp::bearer_token(&headers).unwrap_or_default();
+    forward_authorized(&state, &id, token, method, &headers, body, &authorize).await
 }
 
 /// Whether the session that sends a connector request may still do so, checked again before
@@ -579,12 +631,16 @@ type Authorize<'a> = dyn Fn() -> Result<(), StatusCode> + Send + Sync + 'a;
 async fn forward_authorized(
     state: &AppState,
     id: &str,
+    token: &str,
     method: Method,
     headers: &HeaderMap,
     body: Bytes,
     authorize: &Authorize<'_>,
 ) -> Result<Response, StatusCode> {
     authorize()?;
+    if id.starts_with(crate::mcp_hub::ID_PREFIX) {
+        return forward_to_hub(state, id, token, method, headers, &body).await;
+    }
     let active = reserve_request().await?;
     authorize()?;
     let entry = oauth::find(state, "connectorId", id)
@@ -708,6 +764,7 @@ impl crate::agent_gateway::code_mode::Upstream for SessionUpstream<'_> {
             let response = forward_authorized(
                 self.state,
                 connector_id,
+                self.token,
                 Method::POST,
                 &headers,
                 body,

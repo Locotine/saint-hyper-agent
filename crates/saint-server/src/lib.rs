@@ -17,6 +17,8 @@ pub mod client_access;
 pub mod config;
 pub mod db_routes;
 pub mod external_mcp_bridge;
+mod external_mcp_http;
+pub mod external_mcp_runtime;
 pub mod gateway_stdio_proxy;
 pub mod fast_tools_mcp;
 mod git_checkpoints;
@@ -41,6 +43,7 @@ pub(crate) mod provider_instances;
 mod claude_cache;
 pub mod cyber_security;
 mod local_servers;
+mod mcp_hub;
 mod claude_monitor;
 mod claude_notices;
 mod claude_workflows;
@@ -204,6 +207,8 @@ pub struct AppState {
     pub local_file_preview_grants:
         Arc<std::sync::Mutex<std::collections::HashMap<String, (PathBuf, std::time::Instant)>>>,
     fast_tools_grants: fast_tools_mcp::Grants,
+    /// Stdio MCP servers that every agent shares.
+    pub(crate) mcp_hub: Arc<mcp_hub::McpHub>,
     pub(crate) turn_checkouts: Arc<thread_git_metadata::TurnCheckouts>,
     pub(crate) held_turns: Arc<rpc::orchestration::cache_review::HeldTurns>,
     /// Claude processes waiting for their thread's next turn.
@@ -413,6 +418,7 @@ impl AppState {
                 std::collections::HashMap::new(),
             )),
             fast_tools_grants: Default::default(),
+            mcp_hub: Default::default(),
             claude_processes: Default::default(),
             connector_bridge: Default::default(),
             mcp_oauth: Default::default(),
@@ -428,6 +434,11 @@ impl AppState {
         tokio::task::spawn_blocking(move || {
             let _ = crate::rpc::server_and_provider::build_config_payload(&state);
         });
+    }
+
+    /// Stops the MCP servers the agents share, before this process ends.
+    pub async fn stop_shared_mcp_servers(&self) {
+        self.mcp_hub.stop_all().await;
     }
 
     pub fn start_keybindings_runtime(&self) {
@@ -634,7 +645,16 @@ pub fn build_router(state: AppState) -> Router {
                 get(rpc::server_and_provider::mcp::oauth::callback),
             )
             .route("/mcp", post(fast_tools_mcp::post_mcp_fast_tools))
-            .route("/mcp/external", post(fast_tools_mcp::post_mcp_fast_tools));
+            .route(
+                "/mcp/external",
+                post(external_mcp_http::post)
+                    .get(external_mcp_http::method_not_allowed)
+                    .delete(external_mcp_http::method_not_allowed),
+            )
+            .route(
+                external_mcp_runtime::CHALLENGE_PATH,
+                post(external_mcp_http::runtime_challenge),
+            );
     }
 
     router.fallback(proxy_fallback).with_state(shared)

@@ -53,7 +53,7 @@ fn drivable_target(
     Ok(target)
 }
 
-async fn dispatch(state: &Arc<AppState>, command: Value) -> Result<Value, ToolFailure> {
+pub(super) async fn dispatch(state: &Arc<AppState>, command: Value) -> Result<Value, ToolFailure> {
     crate::rpc::orchestration::dispatch_command(state.clone(), command)
         .await
         .map_err(|e| ToolFailure::Text(e.message))

@@ -112,7 +112,7 @@ Cập nhật ngày 22/12/2026. Mục tiêu là Rust hỗ trợ toàn bộ hành 
       - Test: `editor_debug_attaches_and_honors_logpoints_and_hit_conditions`.
     - Test tool: `positions_convert_like_typescript`, `file_edits_apply_all_or_nothing`, `language_tools_read_and_refactor_typescript`, `debugger_sessions_belong_to_the_calling_thread`.
     - Khác TS: runtime debug Rust nói chuyện thẳng với CDP chứ không qua js-debug/DAP. Danh sách `threads` vẫn chỉ có luồng chính.
-  - [ ] W2.8 Hạ tầng gateway: `approvalGate.ts`, `harnessPolicy.ts`, `mcpInjection.ts`, `mcpTransport.ts`, `httpRoute.ts`, `bearerToken.ts`, `sessionLease.ts`, `inFlightRequestRegistry.ts`, `startupRecovery.ts`, `toolDisclosure.ts`, `toolGuidanceCadence.ts`, `contextPressure.ts`, `completionDelivery.ts`, `completionRepository.ts`, `sanitizeToolInputSchema.ts`, `targetResolver.ts`, `codeMode/`.
+  - [x] W2.8 (xong ngày 22/12/2026; `approvalGate.ts`, `toolGuidanceCadence.ts` chuyển sang W2.6) Hạ tầng gateway: `approvalGate.ts`, `harnessPolicy.ts`, `mcpInjection.ts`, `mcpTransport.ts`, `httpRoute.ts`, `bearerToken.ts`, `sessionLease.ts`, `inFlightRequestRegistry.ts`, `startupRecovery.ts`, `toolDisclosure.ts`, `toolGuidanceCadence.ts`, `contextPressure.ts`, `completionDelivery.ts`, `completionRepository.ts`, `sanitizeToolInputSchema.ts`, `targetResolver.ts`, `codeMode/`.
     - Đã có từ trước: `startupRecovery.ts` (`create_threads.rs`), `completionDelivery.ts`/`completionRepository.ts` (`completion_delivery.rs`, bảng `agent_gateway_completions`), `targetResolver.ts` (`target.rs`). `sanitizeToolInputSchema.ts`: `schema_sanitize.rs`, áp khi nạp định nghĩa.
     - Còn lại, theo thứ tự làm:
       1. [x] Token MCP lọt vào lệnh shell của model. Đã sửa:
@@ -146,7 +146,7 @@ Cập nhật ngày 22/12/2026. Mục tiêu là Rust hỗ trợ toàn bộ hành 
          - [x] ACP chọn transport theo `agentCapabilities.mcpCapabilities.http` như `buildAcpSaintMcpServers`. Agent không hỗ trợ HTTP dùng `saint-server mcp gateway-proxy` (`gateway_stdio_proxy.rs`, port `stdioProxyScript.ts`), URL và token nằm trong env của proxy. Connector chỉ có khi dùng HTTP.
          - [x] Chỉ cấp token gateway cho Claude, Codex và provider ACP (những đường thật sự gửi server). Các CLI khác không có token, nên harness policy nói đúng là không có quyền điều khiển Saint.
          - [x] OpenCode: thêm server qua `POST /mcp` của `opencode serve` (W8). Khi OpenCode hoặc Antigravity rơi về CLI chạy một lần, prompt được dựng lại với policy không có gateway.
-         - [ ] Route `POST /mcp/bootstrap` (token dùng một lần, hạn 30 s) chỉ phục vụ plugin Antigravity CLI toàn cục.
+         - [x] Route `POST /mcp/bootstrap` không cần chuyển: nó chỉ cấp token cho plugin Antigravity CLI toàn cục và Devin. Rust đưa token cho Antigravity qua ACP, còn Devin đã bỏ.
       7. [x] `sessionLease.ts` và `inFlightRequestRegistry.ts`:
          - Rust chạy một process provider cho mỗi lượt (`kill_on_drop`), nên token theo lượt sống đúng bằng process. TS cần lease theo phiên vì process của nó sống qua nhiều lượt.
          - Lượt kết thúc (kể cả Stop) thì grant bị xoá và mọi request đang chạy của token bị huỷ (`cancel_in_flight_requests`), như cancel-turn barrier của TS.
@@ -157,8 +157,21 @@ Cập nhật ngày 22/12/2026. Mục tiêu là Rust hỗ trợ toàn bộ hành 
          - Connector ghim theo token lúc cấp (`Grant.code_mode_connectors`), dùng chung đường `mcp::forward`. Kết quả trên 8 KiB vào Ledger.
          - Snippet nhận TypeScript: `oxc` 0.164 bỏ kiểu trước khi chạy, không kiểm tra kiểu (như `transpileModule` của TS). Sandbox chạy trên luồng riêng có stack 256 MiB (chỉ chiếm bộ nhớ khi dùng tới) vì parser đệ quy không giới hạn độ sâu.
          - Lệch với TS: QuickJS chạy native trong process server, không bọc WASM như TS. Tham số trong chữ ký xếp theo bảng chữ cái.
-         - [ ] Code Mode trên gateway ngoài (`ExternalMcpGateway`) và server stdio của `McpHub`.
-      9. `approvalGate.ts`, `toolGuidanceCadence.ts`: làm cùng W2.6.
+         - [x] Code Mode trên gateway ngoài và server stdio của `McpHub`: xem mục 10 và 11.
+      9. `approvalGate.ts`, `toolGuidanceCadence.ts`: làm cùng W2.6. Hook Aegis `authorizeToolCall` không có gì để chuyển: TypeScript không bao giờ truyền nó vào.
+      10. [x] Gateway cho ứng dụng ngoài (`ExternalMcpGateway`, `externalMcpHttp`, `externalMcpRuntime`).
+      - Rust: `agent_gateway/external.rs`, `external_input.rs`, `external_tools.json`, `external_mcp_http.rs`, `external_mcp_runtime.rs`, `external_mcp_bridge.rs`, `saint-sqlite/src/repo_external_mcp.rs`.
+      - Trước đó chỉ có `saint_overview` và `saint_list_allowed_projects`, đọc thẳng DB, không ghi audit và không giới hạn tốc độ. Nay đủ 7 tool và Code Mode, có audit, giới hạn lệnh gọi mỗi phút, giới hạn task chạy cùng lúc và `requestId` dùng lại được.
+      - `mcp serve` chuyển tiếp tới server đang chạy như TypeScript, nên cần mở Saint. Nó kiểm tra server bằng HMAC trước khi gửi thông tin đăng nhập, và tự nối lại khi Saint khởi động lại.
+      - Khác TypeScript, có chủ ý: tin nhắn không có `requestId` và snippet Code Mode không được gửi lại khi có thể đã tới server; id trùng trong một batch bị từ chối trước khi chạy; `enableComputerControl` không được quảng bá và trả `computer_control_unavailable` (W2.6); route HTTP quản lý và ghép cặp không chuyển vì RPC và lệnh `mcp pair` đã làm việc đó.
+      - Bằng chứng: `agent_gateway/external_tests.rs` đi qua toàn bộ đường stdio → HTTP → tool → DB; chạy binary thật: ghép cặp, gọi tool, tắt Saint rồi mở lại ở cổng khác giữa một lệnh gọi, và tắt hẳn (báo lỗi sau 10 giây).
+      - Chưa kiểm: client thật (Codex, Claude Code, Claude Desktop); kiểm tra quyền tệp và tiến trình trên Windows chưa chuyển (W17).
+      11. [x] MCP Hub (`mcp_hub.rs`). Trước đó nút chia sẻ trong trang Economy lưu cài đặt nhưng không có tác dụng, và danh sách MCP server luôn trống.
+      - Mỗi server stdio được chia sẻ chạy một tiến trình, khởi động ở lần dùng đầu; agent thấy nó như connector `<tên>_hub`, kể cả trong Code Mode.
+      - Trang Economy liệt kê mọi tiến trình dưới Saint và các MCP server đang chạy. Cài đặt Economy của bản TypeScript được đọc lại.
+      - Khác TypeScript, có chủ ý: id lấy từ hash, vì TypeScript cắt lệnh ở 36 byte nên hai lệnh `npx` có cùng đầu bị coi là một; tên trùng được đánh số; server chết thì được khởi động và `initialize` lại; phiên của lượt đã xong không còn được đếm; trình khởi chạy (`npx`) và server của nó tính là một; dừng cả nhóm tiến trình.
+      - Còn lại: `cpuPct` vẫn là 0 và `samples` chỉ có mẫu hiện tại, xem W26.
+      - Bằng chứng: test trong `mcp_hub.rs` với server Python thật và `a_shared_mcp_server_is_offered_to_agents_and_listed`.
   - Rust: `crates/saint-server/src/external_mcp_bridge.rs`, `fast_tools_mcp.rs`, `harness_policy.rs`.
   - Xong khi (mỗi nhóm): `tools/list` có cùng tên và schema đầu vào như TypeScript; mỗi tool có test thành công, từ chối quyền và lỗi đầu vào; tool ghi dữ liệu đi qua cùng cổng duyệt như TypeScript; một lượt provider thật gọi được tool đó.
 - [x] **W3. Envelope cho automation.** Rust đang gửi nguyên prompt của automation. TypeScript bọc prompt bằng envelope gồm tên, ID, lần chạy, vòng lặp, phạm vi lượt, memory và hướng dẫn báo cáo.
@@ -349,6 +362,7 @@ Cập nhật ngày 22/12/2026. Mục tiêu là Rust hỗ trợ toàn bộ hành 
   - Đã xoá: app và kênh cập nhật Beta, cổng `BETA_ONLY_FEATURES`, chẩn đoán chỉ dành cho Beta, hộp thoại chào mừng và nhãn Beta, editor Pierre dự phòng, script chép dữ liệu, `BETA.md`, `docs/diagnostics.md`.
   - Mọi tính năng từng là Beta (Hub, Inbox, Tasks, Connectors, editor, Auto-fix CI, hình trong câu trả lời, Remote SSH, vệt âm thanh) luôn bật, không còn chỗ nào kiểm tra kênh.
   - Giữ lại có chủ ý: `~/.saint-beta` trong danh sách thư mục nhạy cảm bị che của Cyber Security, `install-saint.sh` gỡ gói `saint-beta` cũ, kiểm tra tag `-beta.N` lịch sử trong `migrations:check`. Không đụng dữ liệu trong `~/.saint-beta`.
+- [ ] **W26. Phần còn lại của Economy.** So với `economy/Layers/Economy.ts`: mẫu mỗi phút trong 8 giờ, `cpuPct`, RAM theo agent, tự cho agent nhàn rỗi ngủ theo `idleMinutes`, và đánh thức khi có tin nhắn.
 - [ ] **W24. Giao diện subagent, PWA và web.** Làm sau W17–W22 (yêu cầu của người dùng, 22/12/2026).
   - Ấn vào một subagent thì cuộn chưa đúng chỗ.
   - Ấn vào chi tiết subagent thì giao diện lỗi. Trên màn hình điện thoại, dòng của subagent bị chồng chữ: tên, model, "background" nằm đè lên trạng thái, phần trăm và thời gian.

@@ -1364,10 +1364,16 @@ pub async fn handle(
         "economy.status" => RpcOutcome::Unary(build_economy_status(&state).await),
         "economy.update" => {
             let mut settings_val = load_settings(&state);
-            let mut eco = settings_val
-                .get("economy")
-                .cloned()
-                .unwrap_or_else(default_economy_settings);
+            let mut eco = economy_settings(&state);
+            let commands = payload.get("hubShared").map(|v| v.as_array().is_some_and(|lines| {
+                lines.iter().all(|line| line.as_str().is_some_and(|line| !line.trim().is_empty()))
+            }));
+            if commands == Some(false) {
+                return RpcOutcome::Unary(Err(RpcError::exception(
+                    "EconomyError",
+                    "Shared MCP servers must be a list of command lines.",
+                )));
+            }
             deep_merge(&mut eco, payload);
             if eco["warnUsedPct"].as_f64().unwrap_or(85.0)
                 > eco["criticalUsedPct"].as_f64().unwrap_or(95.0)
@@ -2354,6 +2360,24 @@ fn default_economy_settings() -> Value {
     })
 }
 
+/// The saved economy settings; those of the TypeScript server until they are changed here.
+fn economy_settings(state: &AppState) -> Value {
+    let mut eco = default_economy_settings();
+    let saved = load_settings(state).get("economy").filter(|v| v.is_object()).cloned();
+    let saved = saved.or_else(|| {
+        let db = state.db.as_ref()?.lock().ok()?;
+        let raw: String = db
+            .connection()
+            .query_row("SELECT value_json FROM economy_settings WHERE setting_key = 'settings'", [], |row| row.get(0))
+            .ok()?;
+        serde_json::from_str(&raw).ok().filter(Value::is_object)
+    });
+    if let Some(saved) = saved {
+        deep_merge(&mut eco, saved);
+    }
+    eco
+}
+
 type MemoryReading = (u64, u64, Option<f64>);
 
 pub(super) async fn host_memory_sample(_state: &AppState) -> Result<MemoryReading, RpcError> {
@@ -2420,8 +2444,7 @@ pub(super) async fn flow_admission(
     state: &AppState,
     memory: MemoryReading,
 ) -> Result<Option<String>, RpcError> {
-    let settings = load_settings(state);
-    let eco = &settings["economy"];
+    let eco = &economy_settings(state);
     let seats = if eco["seatCap"].is_u64() {
         seat_count(state, running_threads(state).await)?
     } else {
@@ -2434,8 +2457,7 @@ pub(super) async fn flow_admission(
 /// host memory and a full seat cap refuse; memory pressure alone only queues flow steps.
 pub(crate) async fn spawn_refusal(state: &AppState) -> Result<Option<String>, RpcError> {
     let memory = host_memory_sample(state).await?;
-    let settings = load_settings(state);
-    let eco = &settings["economy"];
+    let eco = &economy_settings(state);
     let seat_cap = eco["seatCap"].as_u64();
     let seats = if seat_cap.is_some() {
         seat_count(state, running_threads(state).await)?
@@ -2448,55 +2470,36 @@ pub(crate) async fn spawn_refusal(state: &AppState) -> Result<Option<String>, Rp
 }
 
 async fn build_economy_status(state: &Arc<AppState>) -> Result<Value, RpcError> {
-    let mut eco = default_economy_settings();
-    if let Some(saved) = load_settings(state)
-        .get("economy")
-        .filter(|v| v.is_object())
-    {
-        deep_merge(&mut eco, saved.clone());
-    }
+    let eco = economy_settings(state);
     let (total_mb, used_mb, stall_pct) = host_memory_sample(state).await?;
-    let self_pid = std::process::id();
-    let self_rss_mb = read_pid_rss_mb(self_pid);
-
-    let mut processes: Vec<Value> = Vec::new();
-    let mut total_agent_rss_mb = self_rss_mb;
-    processes.push(json!({
-        "pid": self_pid,
-        "threadId": Value::Null,
-        "label": "saint-server",
-        "rssMb": self_rss_mb,
-        "cpuPct": 0.0,
-    }));
-
-    for p in state.dev_servers.lock().await.values() {
-        if let Some(pid) = p.child.id() {
-            let rss = read_pid_rss_mb(pid);
-            total_agent_rss_mb = total_agent_rss_mb.saturating_add(rss);
-            processes.push(json!({
-                "pid": pid,
-                "threadId": Value::Null,
-                "label": p.name,
-                "rssMb": rss,
-                "cpuPct": 0.0,
-            }));
-        }
-    }
+    let descendants = crate::local_servers::descendants().await;
+    let pids: Vec<u32> = descendants.iter().map(|row| row.pid).collect();
+    let memory = crate::local_servers::memory_mb(&pids).await;
+    let rss = |pid: u32| memory.get(&pid).copied().unwrap_or(0);
+    let mut owners: HashMap<u32, String> = HashMap::new();
     for term in state.terminal.list_snapshots() {
-        if term.status == "running" {
-            if let Some(pid) = term.pid {
-                let rss = read_pid_rss_mb(pid);
-                total_agent_rss_mb = total_agent_rss_mb.saturating_add(rss);
-                processes.push(json!({
-                    "pid": pid,
-                    "threadId": term.thread_id,
-                    "label": format!("terminal:{}", term.terminal_id),
-                    "rssMb": rss,
-                    "cpuPct": 0.0,
-                }));
-            }
+        if let Some(pid) = term.pid.filter(|_| term.status == "running") {
+            owners.insert(pid, term.thread_id);
         }
     }
+    // Parents come before their children, so each child finds its parent's owner.
+    let mut processes: Vec<Value> = Vec::new();
+    for row in &descendants {
+        if let Some(owner) = owners.get(&row.ppid).cloned() {
+            owners.entry(row.pid).or_insert(owner);
+        }
+        let label = crate::thread_diagnostics::redact_process_args(&row.command_line);
+        processes.push(json!({
+            "pid": row.pid,
+            "threadId": owners.get(&row.pid),
+            "label": label.chars().take(160).collect::<String>(),
+            "rssMb": rss(row.pid),
+            "cpuPct": 0.0,
+        }));
+    }
+    processes.sort_by_key(|row| std::cmp::Reverse(row["rssMb"].as_u64()));
+    let total_agent_rss_mb: u64 = pids.iter().map(|pid| rss(*pid)).sum();
+    let hub = hub_servers(state, &eco, &descendants, rss);
 
     let running_turn_ids = running_threads(state).await;
     let resumable_ids: HashSet<String> = state
@@ -2569,8 +2572,68 @@ async fn build_economy_status(state: &Arc<AppState>) -> Result<Value, RpcError> 
         "admission": admission,
         "agents": agents,
         "processes": processes,
-        "hub": [],
+        "hub": hub,
     }))
+}
+
+/// MCP servers under agents, one row per command line (TypeScript `hubServers`), and the shared
+/// ones. A launcher and the server it starts count as one.
+fn hub_servers(
+    state: &AppState,
+    eco: &Value,
+    descendants: &[crate::local_servers::Descendant],
+    rss: impl Fn(u32) -> u64,
+) -> Vec<Value> {
+    static MCP: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)\bmcp\b|mcp-server|server-[\w-]+mcp|-mcp\b").expect("a valid pattern")
+    });
+    let shared: Vec<&str> = eco["hubShared"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    let hub = mcp::hub(state, eco);
+    let shared_pids = hub.pids();
+    let saint = std::process::id();
+    let own = std::env::current_exe().map(|exe| exe.to_string_lossy().into_owned()).unwrap_or_default();
+    let mut commands: HashMap<&str, (u64, u64)> = shared.iter().map(|line| (*line, (0, 0))).collect();
+    let mut server_of: HashMap<u32, &str> = HashMap::new();
+    for row in descendants {
+        let line = row.command_line.as_str();
+        let (command, instances) = if let Some(command) = server_of.get(&row.ppid) {
+            (*command, 0)
+        } else if let Some(command) = shared_pids.get(&row.pid) {
+            (command.as_str(), 1)
+        } else if row.ppid != saint
+            && MCP.is_match(line)
+            // An agent that is told about MCP servers is not one, and neither is Saint's proxy.
+            && !line.contains("--mcp-config")
+            && !(line.contains("gateway-proxy") && line.contains(&own))
+        {
+            (line, 1)
+        } else {
+            continue;
+        };
+        server_of.insert(row.pid, command);
+        let entry = commands.entry(command).or_default();
+        *entry = (entry.0 + instances, entry.1 + rss(row.pid));
+    }
+    let live = |token: &str| {
+        state.fast_tools_grants.lock().is_ok_and(|grants| grants.contains_key(token))
+    };
+    let mut rows: Vec<Value> = commands
+        .into_iter()
+        .map(|(command, (instances, rss_mb))| {
+            let usage = hub.usage(command, live);
+            let (name, sessions) = usage.unwrap_or_else(|| (crate::mcp_hub::server_name(command), 0));
+            json!({
+                "command": command,
+                "name": name,
+                "instances": instances,
+                "rssMb": rss_mb,
+                "shared": shared.contains(&command),
+                "sessions": sessions,
+            })
+        })
+        .collect();
+    rows.sort_by_key(|row| (std::cmp::Reverse(row["rssMb"].as_u64()), row["command"].to_string()));
+    rows
 }
 
 fn read_host_memory_metrics() -> (u64, u64, Option<f64>) {
@@ -2669,48 +2732,6 @@ fn read_host_memory_metrics() -> (u64, u64, Option<f64>) {
         saint_providers::host_memory::host_memory_bytes()
             .map(|(total, used)| (total / MB, used / MB, None))
             .unwrap_or((0, 0, None))
-    }
-}
-
-fn read_pid_rss_mb(pid: u32) -> u64 {
-    #[cfg(target_os = "linux")]
-    {
-        if let Ok(content) = std::fs::read_to_string(format!("/proc/{pid}/status")) {
-            for line in content.lines() {
-                if let Some(rest) = line.strip_prefix("VmRSS:") {
-                    if let Some(kb) = rest
-                        .split_whitespace()
-                        .next()
-                        .and_then(|s| s.parse::<u64>().ok())
-                    {
-                        return kb / 1024;
-                    }
-                }
-            }
-        }
-        0
-    }
-    #[cfg(target_os = "macos")]
-    {
-        std::process::Command::new("ps")
-            .args(["-o", "rss=", "-p", &pid.to_string()])
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .and_then(|o| {
-                String::from_utf8_lossy(&o.stdout)
-                    .trim()
-                    .parse::<u64>()
-                    .ok()
-            })
-            .map(|kb| kb / 1024)
-            .unwrap_or(0)
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        saint_providers::host_memory::process_rss_bytes(pid)
-            .map(|bytes| bytes / (1024 * 1024))
-            .unwrap_or(0)
     }
 }
 
@@ -4575,6 +4596,70 @@ pub(crate) mod tests {
         cfg.logs_dir = cfg.state_dir.join("logs");
         cfg.upstream_url = None;
         (Arc::new(AppState::from_config(cfg)), tmp)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_shared_mcp_server_is_offered_to_agents_and_listed() {
+        let (state, tmp) = isolated_state();
+        let mut state = (*state).clone();
+        state.test_host_memory = Some((100, 20, None));
+        let config = Arc::make_mut(&mut state.config);
+        config.host = "127.0.0.1".into();
+        config.public_url = None;
+        config.client_scoped = false;
+        let state = Arc::new(state);
+        let script = tmp.join("notes-mcp.py");
+        let body = "import json,sys\nfor l in sys.stdin:\n m=json.loads(l)\n if 'id' in m: print(json.dumps({'jsonrpc':'2.0','id':m['id'],'result':{'tools':[]}}),flush=True)\n";
+        std::fs::write(&script, body).unwrap();
+        let line = format!("python3 {}", script.display());
+        // Chosen while the TypeScript server ran.
+        let saved = json!({ "seatCap": 3, "hubShared": [line] }).to_string();
+        state.db.as_ref().unwrap().lock().unwrap().connection().execute(
+            "INSERT INTO economy_settings (setting_key, value_json, updated_at) VALUES ('settings', ?1, '')",
+            [&saved],
+        ).unwrap();
+        let ids = mcp::connector_ids(&state);
+        assert_eq!(ids[0].0, "notes_mcp_hub");
+        assert!(mcp::endpoints(&state)[0].1.ends_with(&ids[0].1));
+
+        state.fast_tools_grants.lock().unwrap().insert("tok".into(), crate::fast_tools_mcp::Grant {
+            writable: true,
+            connectors: mcp::endpoints(&state),
+            code_mode_connectors: Vec::new(),
+            caller: None,
+            provider: None,
+        });
+        let send = |method: axum::http::Method, token: &str, body: &str| {
+            let mut headers = axum::http::HeaderMap::new();
+            headers.insert("authorization", format!("Bearer {token}").parse().unwrap());
+            mcp::forward(
+                axum::extract::State(state.clone()),
+                axum::extract::Path(ids[0].1.clone()),
+                method,
+                headers,
+                body.to_string().into(),
+            )
+        };
+        let hello = r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#;
+        let refused = send(axum::http::Method::POST, "other", hello).await;
+        assert_eq!(refused.unwrap_err(), axum::http::StatusCode::UNAUTHORIZED);
+        let reply = send(axum::http::Method::POST, "tok", hello).await.unwrap();
+        assert!(reply.headers().contains_key("mcp-session-id"));
+        let status = build_economy_status(&state).await.unwrap();
+        assert_eq!(status["settings"]["seatCap"], 3);
+        let row = status["hub"].as_array().unwrap().iter().find(|r| r["command"] == line.as_str()).unwrap();
+        assert_eq!((&row["shared"], &row["sessions"], &row["instances"]), (&json!(true), &json!(1), &json!(1)));
+        assert!(row["rssMb"].as_u64().unwrap() > 0);
+
+        let (tx, _rx) = mpsc::channel(8);
+        let update = |payload| handle(state.clone(), "economy.update", payload, "1".into(), tx.clone());
+        assert!(matches!(update(json!({ "hubShared": [""] })).await, RpcOutcome::Unary(Err(_))));
+        let RpcOutcome::Unary(Ok(status)) = update(json!({ "hubShared": [] })).await else { panic!() };
+        assert_eq!(status["settings"]["seatCap"], 3);
+        assert!(status["hub"].as_array().unwrap().iter().all(|r| r["command"] != line.as_str()));
+        assert!(mcp::connector_ids(&state).is_empty());
+        let _ = std::fs::remove_dir_all(tmp);
     }
 
     #[tokio::test]

@@ -46,6 +46,55 @@ pub(super) struct ProviderAvailability {
     pub instances: Vec<InstanceAvailability>,
 }
 
+impl InstanceAvailability {
+    fn to_json(&self) -> Value {
+        let mut out = json!({
+            "instanceId": self.instance_id,
+            "displayName": self.display_name,
+            "isDefault": self.is_default,
+            "enabled": self.enabled,
+        });
+        add_status(&mut out, self.available, self.auth_status.as_deref());
+        out
+    }
+}
+
+impl ProviderAvailability {
+    pub(super) fn to_json(&self, provider: &str) -> Value {
+        let mut out = json!({
+            "provider": provider,
+            "enabled": self.enabled,
+            "instances": self.instances.iter().map(InstanceAvailability::to_json).collect::<Vec<_>>(),
+        });
+        add_status(&mut out, self.available, self.auth_status.as_deref());
+        if let Some(message) = &self.message {
+            out["message"] = json!(message);
+        }
+        out
+    }
+}
+
+fn add_status(out: &mut Value, available: Option<bool>, auth_status: Option<&str>) {
+    if let Some(available) = available {
+        out["available"] = json!(available);
+    }
+    if let Some(auth_status) = auth_status {
+        out["authStatus"] = json!(auth_status);
+    }
+}
+
+/// The catalogs of every provider, in [`PROVIDER_KINDS`] order.
+pub(super) async fn load_provider_catalogs(
+    state: &Arc<AppState>,
+    cwd: Option<&str>,
+) -> Vec<ProviderCatalog> {
+    let availabilities = load_provider_availabilities(state).await;
+    futures_util::future::join_all(PROVIDER_KINDS.iter().map(|provider| {
+        load_provider_catalog(state, provider, availabilities.get(provider), None, cwd)
+    }))
+    .await
+}
+
 /// TypeScript `loadProviderAvailabilities`.
 pub(super) async fn load_provider_availabilities(
     state: &AppState,

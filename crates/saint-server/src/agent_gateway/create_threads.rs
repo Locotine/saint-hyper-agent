@@ -18,6 +18,7 @@ use super::creation_input::{
     agent_creation_ids, canonical_json, decode_create_threads_input, prompt_title_fallback,
     stable_gateway_digest,
 };
+use super::external::ExternalClient;
 use super::tool_input::{read_record, read_string};
 use super::{
     assert_caller_turn_active, load_tools, GatewayCaller, GatewayError, GatewayTool, ToolFailure,
@@ -29,6 +30,10 @@ use crate::AppState;
 use saint_sqlite::repo_agent_gateway::{
     GatewayOperationRow, GatewayReservation, NewGatewayOperation,
 };
+use saint_sqlite::repo_external_mcp::{
+    ExternalCompletion, ExternalReservation, NewExternalOperation,
+};
+use saint_sqlite::{SqliteStore, SqliteStoreError};
 
 type ToolResult = Result<Value, ToolFailure>;
 
@@ -52,22 +57,112 @@ pub(super) enum CreationContext {
         batch_id: String,
         inherited_runtime_mode: Option<String>,
     },
+    /// An external MCP integration creating one task.
+    External(Arc<ExternalClient>),
+}
+
+/// Where a creation's durable record lives (TypeScript `CreationOperationStore`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OperationStore {
+    Gateway,
+    External,
+}
+
+type StoreResult<T> = Result<T, SqliteStoreError>;
+
+impl OperationStore {
+    fn creation_source(self) -> &'static str {
+        match self {
+            Self::Gateway => "saint_mcp",
+            Self::External => "external_mcp",
+        }
+    }
+
+    fn list_non_terminal(self, db: &SqliteStore) -> StoreResult<Vec<GatewayOperationRow>> {
+        match self {
+            Self::Gateway => db.list_non_terminal_gateway_operations(),
+            Self::External => db.list_non_terminal_external_mcp_operations(),
+        }
+    }
+
+    fn by_id(self, db: &SqliteStore, id: &str) -> StoreResult<Option<GatewayOperationRow>> {
+        match self {
+            Self::Gateway => db.gateway_operation_by_id(id),
+            Self::External => db.external_mcp_operation_by_id(id),
+        }
+    }
+
+    fn mark_dispatching(self, db: &SqliteStore, id: &str) -> StoreResult<bool> {
+        match self {
+            Self::Gateway => db.mark_gateway_operation_dispatching(id, &now()),
+            Self::External => db.mark_external_mcp_operation_dispatching(id, &now()),
+        }
+    }
+
+    fn replace_plan(self, db: &SqliteStore, id: &str, old: &str, new: &str) -> StoreResult<bool> {
+        match self {
+            Self::Gateway => db.replace_dispatching_gateway_plan(id, old, new, &now()),
+            Self::External => db.replace_dispatching_external_mcp_plan(id, old, new, &now()),
+        }
+    }
+
+    fn mark_compensating(self, db: &SqliteStore, id: &str) -> StoreResult<()> {
+        match self {
+            Self::Gateway => db.mark_gateway_operation_compensating(id, &now()),
+            Self::External => db.mark_external_mcp_operation_compensating(id, None, &now()),
+        }
+    }
+
+    fn record_compensation_failure(
+        self,
+        db: &SqliteStore,
+        id: &str,
+        error: &str,
+    ) -> StoreResult<()> {
+        match self {
+            Self::Gateway => db.record_gateway_compensation_failure(id, error, &now()),
+            Self::External => db.mark_external_mcp_operation_compensating(id, Some(error), &now()),
+        }
+    }
+
+    fn fail(self, db: &SqliteStore, id: &str, error: &str) -> StoreResult<()> {
+        match self {
+            Self::Gateway => db.fail_gateway_operation(id, error, &now()),
+            Self::External => db.fail_external_mcp_operation(id, error, &now()),
+        }
+    }
 }
 
 impl CreationContext {
-    fn caller_thread_id(&self) -> &str {
+    /// The thread, or the integration, the plan belongs to.
+    fn principal_id(&self) -> &str {
         match self {
             Self::Session(caller) => &caller.thread_id,
             Self::HubWork {
                 coordinator_thread_id,
                 ..
             } => coordinator_thread_id,
+            Self::External(client) => client.integration_id(),
+        }
+    }
+
+    fn store(&self) -> OperationStore {
+        match self {
+            Self::External(_) => OperationStore::External,
+            Self::Session(_) | Self::HubWork { .. } => OperationStore::Gateway,
+        }
+    }
+
+    fn external(&self) -> Option<&ExternalClient> {
+        match self {
+            Self::External(client) => Some(client),
+            Self::Session(_) | Self::HubWork { .. } => None,
         }
     }
 
     fn work_item_id(&self) -> Option<&str> {
         match self {
-            Self::Session(_) => None,
+            Self::Session(_) | Self::External(_) => None,
             Self::HubWork { record, .. } => record["id"].as_str(),
         }
     }
@@ -77,6 +172,7 @@ impl CreationContext {
         match self {
             Self::Session(caller) => caller.turn_id.clone(),
             Self::HubWork { .. } => self.work_item_id().map(|id| format!("hub-work:{id}")),
+            Self::External(_) => None,
         }
     }
 
@@ -84,6 +180,7 @@ impl CreationContext {
         match self {
             Self::Session(_) => "provider-session",
             Self::HubWork { .. } => "hub-work",
+            Self::External(_) => "external-client",
         }
     }
 
@@ -95,6 +192,7 @@ impl CreationContext {
                 .as_str()
                 .or(record["sourceMessages"][0]["turnId"].as_str())
                 .map(ToString::to_string),
+            Self::External(_) => None,
         }
     }
 
@@ -104,6 +202,7 @@ impl CreationContext {
         match self {
             Self::Session(caller) => Ok(assert_caller_turn_active(state, caller)?),
             Self::HubWork { record, .. } => super::hub_work::assert_work_authority(state, record),
+            Self::External(client) => client.assert_active(state),
         }
     }
 }
@@ -367,7 +466,8 @@ async fn await_replay(
 ) -> ToolResult {
     let deadline =
         std::time::Instant::now() + std::time::Duration::from_millis(CREATION_REPLAY_WAIT_MS);
-    let mut operation = db_read(state, |db| db.gateway_operation_by_id(operation_id))?;
+    let store = context.store();
+    let mut operation = db_read(state, |db| store.by_id(db, operation_id))?;
     while operation
         .as_ref()
         .is_some_and(|op| op.status != "completed" && op.status != "failed")
@@ -375,7 +475,7 @@ async fn await_replay(
     {
         context.assert_authority(state)?;
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-        operation = db_read(state, |db| db.gateway_operation_by_id(operation_id))?;
+        operation = db_read(state, |db| store.by_id(db, operation_id))?;
     }
     context.assert_authority(state)?;
     match operation {
@@ -487,10 +587,10 @@ fn auto_mode_unsupported(mode: &str, target: &Value) -> bool {
 /// Prepares one plan entry: project, target, environment, runtime mode and worktree source.
 async fn prepare(
     state: &Arc<AppState>,
+    context: &CreationContext,
     caller_shell: &Value,
     operation_id: &str,
     availabilities: &HashMap<&'static str, super::target::ProviderAvailability>,
-    inherited_runtime_mode: Option<&str>,
     index: usize,
     spec: &Value,
 ) -> Result<Prepared, ToolFailure> {
@@ -499,6 +599,9 @@ async fn prepare(
         .as_str()
         .unwrap_or(caller_project)
         .to_string();
+    if let Some(client) = context.external() {
+        client.assert_project(&project_id)?;
+    }
     let project = super::visible_project(state, &project_id)?
         .ok_or_else(|| format!("Project \"{project_id}\" was not found."))?;
     let workspace_root = project["workspaceRoot"]
@@ -513,12 +616,19 @@ async fn prepare(
         Some(&workspace_root),
     )
     .await?;
+    let external_policy = context
+        .external()
+        .map(|client| {
+            client.runtime_policy(spec["environment"].as_str(), spec["runtimeMode"].as_str())
+        })
+        .transpose()?;
     let caller_in_worktree = caller_shell["envMode"] == "worktree";
-    let environment = match spec["environment"].as_str() {
-        Some("local") => "local",
-        Some(_) => "worktree",
-        None if caller_in_worktree => "worktree",
-        None => "local",
+    let environment = match (&external_policy, spec["environment"].as_str()) {
+        (Some((environment, _)), _) => environment,
+        (None, Some("local")) => "local",
+        (None, Some(_)) => "worktree",
+        (None, None) if caller_in_worktree => "worktree",
+        (None, None) => "local",
     };
     if environment == "local" && caller_in_worktree {
         return Err("Your thread runs in an isolated worktree, so created threads cannot use environment \"local\".".into());
@@ -528,23 +638,34 @@ async fn prepare(
         .unwrap_or("approval-required");
     // An inherited default may need a stricter mode on a different provider; explicit
     // requests reach validation unchanged.
-    let inherited = inherited_runtime_mode.map(|mode| {
+    let inherited = match context {
+        CreationContext::HubWork {
+            inherited_runtime_mode,
+            ..
+        } => inherited_runtime_mode.as_deref(),
+        CreationContext::Session(_) | CreationContext::External(_) => None,
+    };
+    let inherited = inherited.map(|mode| {
         if auto_mode_unsupported(mode, &target) {
             "approval-required"
         } else {
             mode
         }
     });
-    let runtime_mode = match (spec["runtimeMode"].as_str(), inherited) {
-        (Some(mode), _) | (None, Some(mode)) => mode,
-        (None, None) if caller_mode == "auto" => "approval-required",
-        (None, None) => caller_mode,
+    let runtime_mode = match (&external_policy, spec["runtimeMode"].as_str(), inherited) {
+        (Some((_, mode)), _, _) => mode,
+        (None, Some(mode), _) | (None, None, Some(mode)) => mode,
+        (None, None, None) if caller_mode == "auto" => "approval-required",
+        (None, None, None) => caller_mode,
     }
     .to_string();
-    if privilege(&runtime_mode) > privilege(caller_mode) {
+    if external_policy.is_none() && privilege(&runtime_mode) > privilege(caller_mode) {
         return Err(format!("Your thread runs in \"{caller_mode}\" mode, so created threads cannot use higher-privileged \"{runtime_mode}\".").into());
     }
     if spec["enableComputerControl"] == true {
+        if context.external().is_some() {
+            return Err(super::external::computer_control_unavailable());
+        }
         return Err("Threads cannot delegate computer control to tasks they create.".into());
     }
     let title = spec["title"].as_str().map_or_else(
@@ -653,12 +774,13 @@ fn plan_json(prepared: &[Prepared]) -> String {
 /// TypeScript `recordCreatedWorktreeInPlan` and the repository's compare-and-set.
 fn record_worktree_in_plan(
     state: &AppState,
+    store: OperationStore,
     operation_id: &str,
     entry: &Prepared,
     created: &CreatedWorktree,
     proof: &OwnershipProof,
 ) -> Result<bool, ToolFailure> {
-    let Some(operation) = db_read(state, |db| db.gateway_operation_by_id(operation_id))? else {
+    let Some(operation) = db_read(state, |db| store.by_id(db, operation_id))? else {
         return Ok(false);
     };
     if operation.status != "dispatching" {
@@ -696,7 +818,7 @@ fn record_worktree_in_plan(
     stored["worktreeOwnership"] = ownership;
     let next = plan.to_string();
     db_write(state, |db| {
-        db.replace_dispatching_gateway_plan(operation_id, &operation.plan_json, &next, &now())
+        store.replace_plan(db, operation_id, &operation.plan_json, &next)
     })
 }
 
@@ -769,7 +891,7 @@ async fn dispatch_entry(
             .filter(|w| w.path == created_path)
             .ok_or_else(|| ToolFailure::Text("The created worktree is not tracked.".into()))?;
         tracked.proof = Some(proof.clone());
-        if !record_worktree_in_plan(state, operation_id, entry, tracked, &proof)? {
+        if !record_worktree_in_plan(state, context.store(), operation_id, entry, tracked, &proof)? {
             return Err(format!("Could not persist ownership for created worktree {created_path}; compensating it before dispatch.").into());
         }
         branch = entry.new_branch.clone();
@@ -779,11 +901,13 @@ async fn dispatch_entry(
 
     let mode = interaction_mode(&entry.target);
     context.assert_authority(state)?;
-    super::hub_work::assert_caller_may_create_thread_in_project(
-        state,
-        context.caller_thread_id(),
-        &entry.project_id,
-    )?;
+    if context.external().is_none() {
+        super::hub_work::assert_caller_may_create_thread_in_project(
+            state,
+            context.principal_id(),
+            &entry.project_id,
+        )?;
+    }
     let thread_id = entry.id("threadId");
     let mut create = json!({
         "type": "thread.create",
@@ -797,12 +921,14 @@ async fn dispatch_entry(
         "envMode": entry.environment,
         "branch": branch,
         "worktreePath": worktree_path,
-        "creationSource": "saint_mcp",
-        "sourceThreadId": context.caller_thread_id(),
+        "creationSource": context.store().creation_source(),
         "gatewayOperationId": operation_id,
         "gatewayOperationIndex": entry.index,
         "createdAt": now(),
     });
+    if context.external().is_none() {
+        create["sourceThreadId"] = json!(context.principal_id());
+    }
     if let Some(turn_id) = context.source_turn_id() {
         create["sourceTurnId"] = json!(turn_id);
     }
@@ -816,7 +942,7 @@ async fn dispatch_entry(
 
     context.assert_authority(state)?;
     let attachments = match context {
-        CreationContext::Session(_) => Vec::new(),
+        CreationContext::Session(_) | CreationContext::External(_) => Vec::new(),
         CreationContext::HubWork { record, .. } => {
             let sources = record["sourceMessages"]
                 .as_array()
@@ -856,6 +982,11 @@ async fn dispatch_entry(
         }),
     )
     .await?;
+    if context.external().is_some() {
+        db_write(state, |db| {
+            db.mark_external_mcp_task(operation_id, "created", &now())
+        })?;
+    }
     // The dispatch can outlive the caller turn; a child started in that window is compensated
     // with the rest of the operation.
     context.assert_authority(state)?;
@@ -911,15 +1042,14 @@ fn remove_worktree(worktree: &CreatedWorktree) -> Result<(), String> {
 /// TypeScript `compensateClaimedOperation`.
 async fn compensate(
     state: &Arc<AppState>,
+    store: OperationStore,
     operation_id: &str,
     prepared: &[Prepared],
     created_threads: &[usize],
     created_worktrees: Vec<CreatedWorktree>,
     failure: &ToolFailure,
 ) -> ToolFailure {
-    if let Err(error) = db_write(state, |db| {
-        db.mark_gateway_operation_compensating(operation_id, &now())
-    }) {
+    if let Err(error) = db_write(state, |db| store.mark_compensating(db, operation_id)) {
         tracing::warn!(operation_id, error = %failure_text(&error), "agent gateway could not persist compensating status");
     }
     let mut errors: Vec<String> = Vec::new();
@@ -950,6 +1080,14 @@ async fn compensate(
             Err(error) => errors.push(format!("worktree {path}: {error}")),
         }
     }
+    // Only now: until cleanup was tried, the task still holds one of the integration's places.
+    if store == OperationStore::External {
+        if let Err(error) = db_write(state, |db| {
+            db.mark_external_mcp_task(operation_id, "failed", &now())
+        }) {
+            tracing::warn!(operation_id, error = %failure_text(&error), "agent gateway could not mark external task failed");
+        }
+    }
     let record = json!({
         "code": "dispatch_failed",
         "message": failure_text(failure),
@@ -970,7 +1108,7 @@ async fn compensate(
     };
     if !errors.is_empty() {
         if let Err(error) = db_write(state, |db| {
-            db.record_gateway_compensation_failure(operation_id, &record.to_string(), &now())
+            store.record_compensation_failure(db, operation_id, &record.to_string())
         }) {
             tracing::warn!(operation_id, error = %failure_text(&error), "agent gateway compensation status could not be persisted");
         }
@@ -983,7 +1121,7 @@ async fn compensate(
         .into();
     }
     if let Err(status_error) = db_write(state, |db| {
-        db.fail_gateway_operation(operation_id, &record.to_string(), &now())
+        store.fail(db, operation_id, &record.to_string())
     }) {
         let mut details = with_operation(true);
         if let Some(list) = details["compensationErrors"].as_array_mut() {
@@ -993,7 +1131,7 @@ async fn compensate(
             )));
         }
         if let Err(error) = db_write(state, |db| {
-            db.record_gateway_compensation_failure(operation_id, &record.to_string(), &now())
+            store.record_compensation_failure(db, operation_id, &record.to_string())
         }) {
             tracing::warn!(operation_id, error = %failure_text(&error), "agent gateway fallback status could not be persisted");
         }
@@ -1060,7 +1198,21 @@ fn complete(
     prepared: &[Prepared],
     result: &Value,
 ) -> Result<(), ToolFailure> {
-    let caller_thread_id = context.caller_thread_id();
+    if context.external().is_some() {
+        let completion = db_write(state, |db| {
+            db.complete_external_mcp_operation(operation_id, &result.to_string(), &now())
+        })?;
+        return match completion {
+            ExternalCompletion::Completed => Ok(()),
+            ExternalCompletion::IntegrationInactive => {
+                Err("External MCP integration became inactive before creation committed.".into())
+            }
+            ExternalCompletion::NotDispatching => {
+                Err("External MCP operation was not dispatching at creation commit.".into())
+            }
+        };
+    }
+    let caller_thread_id = context.principal_id();
     let hub = super::hub_work::managed_worker_hub(state, caller_thread_id)?;
     let threads: Vec<(String, String, Option<String>)> = result["threads"]
         .as_array()
@@ -1081,7 +1233,7 @@ fn complete(
         .collect();
     let batch_id = match context {
         CreationContext::HubWork { batch_id, .. } => batch_id.clone(),
-        CreationContext::Session(_) => operation_id.to_string(),
+        CreationContext::Session(_) | CreationContext::External(_) => operation_id.to_string(),
     };
     let work_item = context.work_item_id().map(ToString::to_string);
     let now = now();
@@ -1126,16 +1278,23 @@ fn complete(
 
 /// TypeScript `run`.
 async fn run(state: &Arc<AppState>, context: &CreationContext, input: Value) -> ToolResult {
-    let caller_thread_id = context.caller_thread_id().to_string();
-    let Some(turn_id) = context.caller_turn_id() else {
+    let principal_id = context.principal_id().to_string();
+    let store = context.store();
+    let request_id = input["requestId"].as_str().unwrap_or_default().to_string();
+    let turn_id = context.caller_turn_id();
+    if turn_id.is_none() && context.external().is_none() {
         return Err(GatewayError::new(
             "caller_turn_inactive",
             "Thread creation requires an active caller turn.",
             None,
         )
         .into());
-    };
-    let key = format!("{caller_thread_id}\u{0}{turn_id}");
+    }
+    let turn_scope = turn_id.clone().unwrap_or_default();
+    let key = format!(
+        "{principal_id}\u{0}{}",
+        turn_id.as_deref().unwrap_or(&request_id)
+    );
     with_plan_lock(key, async {
         // Host economy: an agent may not add threads while memory is critical or seats are full.
         // An unreadable host sample refuses nothing, as TypeScript before its first sample.
@@ -1148,20 +1307,28 @@ async fn run(state: &Arc<AppState>, context: &CreationContext, input: Value) -> 
                 return Err(GatewayError::new("host_busy", reason, None).into());
             }
         }
-        let caller_shell = require_thread_shell(state, &caller_thread_id)?;
-        let request_id = input["requestId"].as_str().unwrap_or_default().to_string();
-        let operation_id = format!(
-            "gateway:create:{}",
-            stable_gateway_digest(
-                &json!({
-                    "principalKind": context.principal_kind(),
-                    "principalId": caller_thread_id,
-                    "callerTurnId": turn_id,
-                    "requestId": request_id,
-                }),
-                32,
+        let specs = input["threads"].as_array().cloned().unwrap_or_default();
+        if context.external().is_some() && specs.len() != 1 {
+            return Err(GatewayError::new(
+                "creation_limit_exceeded",
+                "External MCP integrations may create exactly one task per request.",
+                None,
             )
-        );
+            .into());
+        }
+        let caller_shell = match context {
+            CreationContext::External(_) => Value::Null,
+            _ => require_thread_shell(state, &principal_id)?,
+        };
+        let mut scope = json!({
+            "principalKind": context.principal_kind(),
+            "principalId": principal_id,
+            "requestId": request_id,
+        });
+        if let Some(turn_id) = &turn_id {
+            scope["callerTurnId"] = json!(turn_id);
+        }
+        let operation_id = format!("gateway:create:{}", stable_gateway_digest(&scope, 32));
         // Hub routing metadata belongs to admission, not to the plan's retry identity.
         let mut identity = input.clone();
         for spec in identity["threads"].as_array_mut().into_iter().flatten() {
@@ -1172,9 +1339,13 @@ async fn run(state: &Arc<AppState>, context: &CreationContext, input: Value) -> 
         }
         let fingerprint = stable_gateway_digest(&identity, 64);
 
-        if let Some(existing) =
-            db_read(state, |db| db.gateway_operation_by_scope(&caller_thread_id, &turn_id))?
-        {
+        let existing = db_read(state, |db| match store {
+            OperationStore::Gateway => db.gateway_operation_by_scope(&principal_id, &turn_scope),
+            OperationStore::External => {
+                db.external_mcp_operation_by_request(&principal_id, &request_id)
+            }
+        })?;
+        if let Some(existing) = existing {
             context.assert_authority(state)?;
             if matches!(context, CreationContext::Session(_)) && existing.request_id != request_id {
                 return Err(plan_locked(&existing));
@@ -1188,18 +1359,9 @@ async fn run(state: &Arc<AppState>, context: &CreationContext, input: Value) -> 
                 _ => await_replay(state, context, &existing.operation_id).await,
             };
         }
-        let specs_count = input["threads"].as_array().map_or(0, Vec::len);
         if let CreationContext::Session(_) = context {
-            super::hub_work::authorize_managed_goal_creation(state, &caller_thread_id, specs_count)?;
+            super::hub_work::authorize_managed_goal_creation(state, &principal_id, specs.len())?;
         }
-        let inherited_runtime_mode = match context {
-            CreationContext::HubWork {
-                inherited_runtime_mode,
-                ..
-            } => inherited_runtime_mode.clone(),
-            CreationContext::Session(_) => None,
-        };
-        let specs = input["threads"].as_array().cloned().unwrap_or_default();
         if specs.iter().any(|spec| spec.get("branchName").is_some()) {
             return Err("\"branchName\" is no longer supported for managed worktrees. Saint creates a managed temporary branch and renames it after the first prompt; create additional branches inside the new thread if needed.".into());
         }
@@ -1209,10 +1371,10 @@ async fn run(state: &Arc<AppState>, context: &CreationContext, input: Value) -> 
             prepared.push(
                 prepare(
                     state,
+                    context,
                     &caller_shell,
                     &operation_id,
                     &availabilities,
-                    inherited_runtime_mode.as_deref(),
                     index,
                     spec,
                 )
@@ -1230,18 +1392,50 @@ async fn run(state: &Arc<AppState>, context: &CreationContext, input: Value) -> 
         context.assert_authority(state)?;
 
         let plan = plan_json(&prepared);
-        let (reservation, operation) = db_write(state, |db| {
-            db.reserve_gateway_operation(&NewGatewayOperation {
-                operation_id: &operation_id,
-                caller_thread_id: &caller_thread_id,
-                caller_turn_id: &turn_id,
-                request_id: &request_id,
-                fingerprint: &fingerprint,
-                requested_count: prepared.len() as i64,
-                plan_json: &plan,
-                now: &now(),
-            })
-        })?;
+        let (reservation, operation) = match store {
+            OperationStore::Gateway => db_write(state, |db| {
+                db.reserve_gateway_operation(&NewGatewayOperation {
+                    operation_id: &operation_id,
+                    caller_thread_id: &principal_id,
+                    caller_turn_id: &turn_scope,
+                    request_id: &request_id,
+                    fingerprint: &fingerprint,
+                    requested_count: prepared.len() as i64,
+                    plan_json: &plan,
+                    now: &now(),
+                })
+            })?,
+            OperationStore::External => {
+                let reservation = db_write(state, |db| {
+                    db.reserve_external_mcp_operation(&NewExternalOperation {
+                        operation_id: &operation_id,
+                        integration_id: &principal_id,
+                        request_id: &request_id,
+                        fingerprint: &fingerprint,
+                        plan_json: &plan,
+                        now: &now(),
+                    })
+                })?;
+                match reservation {
+                    ExternalReservation::Reserved(op) => (GatewayReservation::Reserved, op),
+                    ExternalReservation::Replay(op) => (GatewayReservation::Replay, op),
+                    ExternalReservation::IdempotencyConflict(op) => {
+                        (GatewayReservation::IdempotencyConflict, op)
+                    }
+                    ExternalReservation::ConcurrencyLimited { active, limit } => {
+                        return Err(GatewayError::new(
+                            "concurrency_limited",
+                            format!("This integration already has {active} active externally created tasks/operations (limit {limit})."),
+                            None,
+                        )
+                        .into());
+                    }
+                    ExternalReservation::IntegrationInactive => {
+                        return Err("External MCP integration is inactive.".into());
+                    }
+                }
+            }
+        };
         match reservation {
             GatewayReservation::IdempotencyConflict => {
                 return Err(idempotency_conflict(&request_id, &operation.operation_id));
@@ -1258,15 +1452,31 @@ async fn run(state: &Arc<AppState>, context: &CreationContext, input: Value) -> 
             }
             _ => {}
         }
-        if !db_write(state, |db| db.mark_gateway_operation_dispatching(&operation_id, &now()))? {
+        if !db_write(state, |db| store.mark_dispatching(db, &operation_id))? {
             return await_replay(state, context, &operation_id).await;
         }
 
         let mut created_worktrees = Vec::new();
         let mut created_threads = Vec::new();
         let mut results = Vec::with_capacity(prepared.len());
-        let mut failure = None;
+        // The integration owns its task before anything of it exists.
+        let mut failure = match store {
+            OperationStore::Gateway => None,
+            OperationStore::External => db_write(state, |db| {
+                let entry = &prepared[0];
+                db.register_external_mcp_task(
+                    &operation,
+                    &entry.id("threadId"),
+                    &entry.project_id,
+                    &now(),
+                )
+            })
+            .err(),
+        };
         for entry in &prepared {
+            if failure.is_some() {
+                break;
+            }
             match dispatch_entry(
                 state,
                 context,
@@ -1302,6 +1512,7 @@ async fn run(state: &Arc<AppState>, context: &CreationContext, input: Value) -> 
         if let Some(failure) = failure {
             return Err(compensate(
                 state,
+                store,
                 &operation_id,
                 &prepared,
                 &created_threads,
@@ -1506,6 +1717,7 @@ fn recover_worktree(entry: &RecoverableEntry) -> Result<(), String> {
 /// One interrupted operation: fails a reserved plan, otherwise compensates what it created.
 async fn recover_operation(
     state: &Arc<AppState>,
+    store: OperationStore,
     operation: &GatewayOperationRow,
 ) -> Result<(), String> {
     let text = |f: ToolFailure| failure_text(&f);
@@ -1515,22 +1727,17 @@ async fn recover_operation(
             "code": "server_restarted_before_dispatch",
             "message": "Saint restarted before dispatch began. No git or orchestration resources were touched.",
         });
-        return db_write(state, |db| {
-            db.fail_gateway_operation(operation_id, &error.to_string(), &now())
-        })
-        .map_err(text);
+        return db_write(state, |db| store.fail(db, operation_id, &error.to_string()))
+            .map_err(text);
     }
-    db_write(state, |db| {
-        db.mark_gateway_operation_compensating(operation_id, &now())
-    })
-    .map_err(text)?;
+    db_write(state, |db| store.mark_compensating(db, operation_id)).map_err(text)?;
     let plan = recoverable_plan(&operation.plan_json, operation_id)?;
     let mut errors = Vec::new();
     for entry in plan.iter().rev() {
         let outcome: Result<(), String> = async {
             let shell = db_read(state, |db| db.get_thread_shell_json(&entry.thread_id)).map_err(text)?;
             if let Some(shell) = shell {
-                if shell["creationSource"] != "saint_mcp" || shell["gatewayOperationId"] != operation_id {
+                if shell["creationSource"] != store.creation_source() || shell["gatewayOperationId"] != operation_id {
                     return Err(format!(
                         "Refusing to delete thread {}: gateway ownership does not match operation {operation_id}.",
                         entry.thread_id
@@ -1573,7 +1780,7 @@ async fn recover_operation(
             "errors": errors,
         });
         db_write(state, |db| {
-            db.record_gateway_compensation_failure(operation_id, &error.to_string(), &now())
+            store.record_compensation_failure(db, operation_id, &error.to_string())
         })
         .map_err(text)?;
         tracing::warn!(operation_id, errors = ?errors, "agent gateway recovery remains incomplete");
@@ -1584,16 +1791,19 @@ async fn recover_operation(
         "message": "Saint restarted before the operation completed. Deterministic operation-owned resources were compensated; no replacements were created.",
         "compensatedCount": plan.len(),
     });
-    db_write(state, |db| {
-        db.fail_gateway_operation(operation_id, &error.to_string(), &now())
-    })
-    .map_err(text)
+    db_write(state, |db| store.fail(db, operation_id, &error.to_string())).map_err(text)
 }
 
 /// TypeScript `recoverInterruptedAgentGatewayOperations`: settles every creation a restart
 /// interrupted, one at a time.
 pub(crate) async fn recover_interrupted_operations(state: &Arc<AppState>) {
-    let operations = match db_read(state, |db| db.list_non_terminal_gateway_operations()) {
+    for store in [OperationStore::Gateway, OperationStore::External] {
+        recover_interrupted_in(state, store).await;
+    }
+}
+
+async fn recover_interrupted_in(state: &Arc<AppState>, store: OperationStore) {
+    let operations = match db_read(state, |db| store.list_non_terminal(db)) {
         Ok(operations) => operations,
         Err(error) => {
             tracing::warn!(error = %failure_text(&error), "agent gateway recovery could not list interrupted operations");
@@ -1601,18 +1811,14 @@ pub(crate) async fn recover_interrupted_operations(state: &Arc<AppState>) {
         }
     };
     for operation in &operations {
-        if let Err(detail) = recover_operation(state, operation).await {
+        if let Err(detail) = recover_operation(state, store, operation).await {
             let error = json!({
                 "code": "startup_recovery_failed",
                 "message": "Saint could not recover the interrupted operation. The sanitized operation remains retryable and resources may require manual cleanup; no replacements will be created.",
                 "error": detail,
             });
             if let Err(persist) = db_write(state, |db| {
-                db.record_gateway_compensation_failure(
-                    &operation.operation_id,
-                    &error.to_string(),
-                    &now(),
-                )
+                store.record_compensation_failure(db, &operation.operation_id, &error.to_string())
             }) {
                 tracing::warn!(operation_id = %operation.operation_id, error = %failure_text(&persist), "agent gateway recovery status could not be persisted");
             }
@@ -1622,7 +1828,7 @@ pub(crate) async fn recover_interrupted_operations(state: &Arc<AppState>) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::agent_gateway::flow_tools::tests::{body_of, call_as, running};
     use crate::agent_gateway::target::tests::seed_statuses;
@@ -1640,7 +1846,7 @@ mod tests {
         assert!(status.success(), "git {args:?}");
     }
 
-    fn repo(root: &Path) {
+    pub(in crate::agent_gateway) fn repo(root: &Path) {
         std::fs::create_dir_all(root).unwrap();
         git(root, &["init", "-q", "-b", "main"]);
         std::fs::write(root.join("a.txt"), "a").unwrap();
@@ -1648,7 +1854,12 @@ mod tests {
         git(root, &["commit", "-q", "-m", "init"]);
     }
 
-    fn project(state: &AppState, id: &str, root: &Path, scripts: &str) {
+    pub(in crate::agent_gateway) fn project(
+        state: &AppState,
+        id: &str,
+        root: &Path,
+        scripts: &str,
+    ) {
         let now = crate::rpc::features::now_iso();
         state
             .db
@@ -1682,7 +1893,7 @@ mod tests {
             .unwrap_or_else(|_| result["content"][0]["text"].clone())
     }
 
-    fn agy() -> Value {
+    pub(in crate::agent_gateway) fn agy() -> Value {
         json!({ "provider": "antigravity", "model": "Gemini 3.1 Pro", "options": { "reasoningEffort": "high" } })
     }
 

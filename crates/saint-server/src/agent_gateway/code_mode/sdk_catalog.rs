@@ -193,7 +193,9 @@ pub(super) fn connector_entries(servers: &[ConnectorTools]) -> Vec<SdkEntry> {
         let short = full.strip_suffix("_connector").unwrap_or(&full);
         let primary = if used.contains(short) { &full } else { short };
         used.insert(primary.to_string());
-        let aliases = vec![primary.to_string(), short.to_string(), full.clone()];
+        let mut aliases = vec![primary.to_string(), short.to_string(), full.clone()];
+        // A shared server, `github_hub`, also answers to `github`.
+        aliases.extend(full.strip_suffix("_hub").map(str::to_string));
         let mut taken = HashSet::new();
         for tool in &server.tools {
             let name = tool["name"].as_str().unwrap_or_default();

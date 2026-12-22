@@ -1,0 +1,175 @@
+[
+  {
+    "name": "saint_overview",
+    "requiredCapability": "projects:read",
+    "description": "Discover everything this integration can use in one call: every allowed Saint project with its on-disk path and activity, provider availability, granted scopes, and safe defaults. Call this first to orient yourself.",
+    "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
+    "annotations": {
+      "title": "Saint overview",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "saint_capabilities",
+    "requiredCapability": "projects:read",
+    "description": "Describe this integration's granted scopes, safe runtime defaults, provider/model targets, and limits for an explicitly allowed project.",
+    "inputSchema": {
+      "type": "object",
+      "properties": { "projectId": { "type": "string" } },
+      "required": ["projectId"],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Saint integration capabilities",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "saint_list_allowed_projects",
+    "requiredCapability": "projects:read",
+    "description": "List only the Saint projects explicitly granted to this integration.",
+    "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
+    "annotations": {
+      "title": "List allowed Saint projects",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "saint_create_task",
+    "requiredCapability": "tasks:create",
+    "description": "Create exactly one Saint task in an explicitly allowed project. requestId is a stable idempotency key and cannot be reused with a different plan. Defaults to a managed worktree and approval-required runtime.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "requestId": { "type": "string", "maxLength": 256 },
+        "projectId": { "type": "string" },
+        "provider": {
+          "type": "string",
+          "enum": ["codex", "claudeAgent", "antigravity", "opencode"]
+        },
+        "instanceId": {
+          "type": "string",
+          "description": "Exact provider instance ID from saint_capabilities providers[].instances[].instanceId. Omit to use the provider's default instance."
+        },
+        "model": { "type": "string" },
+        "options": {
+          "type": "object",
+          "description": "Provider-specific target options. Use targetConstruction[provider].optionsByModel[model] when present; otherwise use providerOptions. Preserve each option's exact key and valueType. allowedValues are authoritative unless allowsCustomValue is true."
+        },
+        "prompt": { "type": "string", "maxLength": 100000 },
+        "title": { "type": "string", "maxLength": 240 },
+        "environment": { "type": "string", "enum": ["worktree", "local"] },
+        "runtimeMode": { "type": "string", "enum": ["approval-required", "full-access"] },
+        "baseRef": { "type": "string" }
+      },
+      "required": ["requestId", "projectId", "provider", "model", "prompt"],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Create one Saint task",
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": true,
+      "openWorldHint": true
+    }
+  },
+  {
+    "name": "saint_wait_for_task",
+    "requiredCapability": "tasks:wait",
+    "description": "Long-poll one permitted task. The wait never retries, replaces, cancels, or creates work.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "threadId": { "type": "string" },
+        "runId": { "type": ["string", "null"] },
+        "timeoutMs": { "type": "integer", "minimum": 0, "maximum": 60000 }
+      },
+      "required": ["threadId"],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Wait for a permitted Saint task",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "saint_read_task",
+    "requiredCapability": "tasks:read",
+    "description": "Read one task created by this integration, or an allowed-project task when tasks:read-project was explicitly granted. To read one settled long message losslessly, pass the summary's index, messageId, and messageVersion with messageOffsetChars 0, then follow messagePage.nextOffsetChars with the same identity and version.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "threadId": { "type": "string" },
+        "cursor": { "type": "string" },
+        "messageLimit": { "type": "integer", "minimum": 1, "maximum": 100 },
+        "maxMessageChars": {
+          "type": "integer",
+          "minimum": 50,
+          "maximum": 10000,
+          "description": "Characters per message or single-message slice (default 1500, max 10000). The response reports the effective value."
+        },
+        "messageIndex": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Current transcript index of one message to read losslessly; messageId and messageVersion detect stale coordinates."
+        },
+        "messageOffsetChars": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Character offset within messageIndex (default 0); follow messagePage.nextOffsetChars until absent."
+        },
+        "messageId": {
+          "type": "string",
+          "description": "Message identity returned in each message summary; required with messageIndex."
+        },
+        "messageVersion": {
+          "type": "string",
+          "description": "Opaque version returned in each message summary; required with messageIndex so slices stay bound to one snapshot."
+        }
+      },
+      "required": ["threadId"],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Read a permitted Saint task",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "saint_send_message",
+    "requiredCapability": "tasks:message",
+    "description": "Send a follow-up to a permitted task. It queues behind a running turn. Reuse requestId on the same thread to get the original messageId without posting again.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "threadId": { "type": "string" },
+        "message": { "type": "string", "maxLength": 100000 },
+        "requestId": { "type": "string", "maxLength": 256 }
+      },
+      "required": ["threadId", "message"],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Send a message to a Saint task",
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": true
+    }
+  }
+]

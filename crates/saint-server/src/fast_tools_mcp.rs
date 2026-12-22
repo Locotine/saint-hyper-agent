@@ -25,11 +25,11 @@ use crate::AppState;
 const MCP_DEFAULT_PROTOCOL_VERSION: &str = "2025-06-18";
 const MCP_SUPPORTED_PROTOCOL_VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
 const MCP_MAX_BODY_BYTES: usize = 1024 * 1024;
-const MCP_MAX_BATCH_MESSAGES: usize = 50;
+pub(crate) const MCP_MAX_BATCH_MESSAGES: usize = 50;
 const JSON_RPC_PARSE_ERROR: i64 = -32700;
-const JSON_RPC_INVALID_REQUEST: i64 = -32600;
-const JSON_RPC_METHOD_NOT_FOUND: i64 = -32601;
-const JSON_RPC_INVALID_PARAMS: i64 = -32602;
+pub(crate) const JSON_RPC_INVALID_REQUEST: i64 = -32600;
+pub(crate) const JSON_RPC_METHOD_NOT_FOUND: i64 = -32601;
+pub(crate) const JSON_RPC_INVALID_PARAMS: i64 = -32602;
 /// TypeScript `AGENT_GATEWAY_INSTRUCTIONS`, without its `browser_*` sentence: this server
 /// serves no browser tools.
 const MCP_INSTRUCTIONS: &str =
@@ -47,7 +47,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 /// TypeScript `extractBearerToken`: `Bearer <token>`, scheme case-insensitive.
-fn bearer_token(headers: &HeaderMap) -> Option<&str> {
+pub(crate) fn bearer_token(headers: &HeaderMap) -> Option<&str> {
     let raw = headers
         .get(axum::http::header::AUTHORIZATION)?
         .to_str()
@@ -136,20 +136,20 @@ pub(crate) fn cancel_in_flight_requests(token: &str) {
     }
 }
 
-fn request_key(id: &Value) -> String {
+pub(crate) fn request_key(id: &Value) -> String {
     // `1` and `"1"` are different ids.
     id.to_string()
 }
 
-fn rpc_result(id: &Value, result: Value) -> Value {
+pub(crate) fn rpc_result(id: &Value, result: Value) -> Value {
     json!({ "jsonrpc": "2.0", "id": id, "result": result })
 }
 
-fn rpc_error(id: &Value, code: i64, message: &str) -> Value {
+pub(crate) fn rpc_error(id: &Value, code: i64, message: &str) -> Value {
     json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
 }
 
-fn reply(status: StatusCode, body: Value) -> Response {
+pub(crate) fn reply(status: StatusCode, body: Value) -> Response {
     (status, Json(body)).into_response()
 }
 
@@ -189,7 +189,7 @@ fn authority_failure(state: &AppState, grant: &Grant) -> Option<Response> {
 }
 
 /// TypeScript `parseMcpMessage`.
-enum Message {
+pub(crate) enum Message {
     Request {
         id: Value,
         method: String,
@@ -205,7 +205,7 @@ enum Message {
     },
 }
 
-fn parse_message(raw: &Value) -> Message {
+pub(crate) fn parse_message(raw: &Value) -> Message {
     let Some(record) = raw.as_object() else {
         return Message::Invalid { id: Value::Null };
     };
@@ -247,7 +247,7 @@ fn parse_message(raw: &Value) -> Message {
 }
 
 /// TypeScript `negotiateMcpProtocolVersion`.
-fn negotiate_protocol_version(requested: &Value) -> &'static str {
+pub(crate) fn negotiate_protocol_version(requested: &Value) -> &'static str {
     requested
         .as_str()
         .and_then(|v| {
@@ -355,7 +355,7 @@ async fn handle_request(
 }
 
 /// Reads at most 1 MiB of body (TypeScript `readMcpJsonBody`).
-async fn read_json_body(headers: &HeaderMap, body: Body) -> Result<Value, Response> {
+pub(crate) async fn read_json_body(headers: &HeaderMap, body: Body) -> Result<Value, Response> {
     let too_large = || {
         reply(
             StatusCode::PAYLOAD_TOO_LARGE,

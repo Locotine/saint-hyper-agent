@@ -63,6 +63,7 @@ async fn main() {
     let terminal_for_shutdown = state.terminal.clone();
     let dev_servers_for_shutdown = state.dev_servers.clone();
     let gitlab_auth_for_shutdown = state.gitlab_auth.clone();
+    let state_for_shutdown = state.clone();
     if config.upstream_url.is_none() {
         if let Some(db) = &state.db {
             saint_server::rpc::orchestration::startup_recovery::settle_previous_process(&state)
@@ -80,10 +81,16 @@ async fn main() {
         saint_server::attachment_cleanup::spawn(state.clone());
         saint_server::pr_auto_fix::spawn_pr_auto_fix_watcher(state.clone());
         saint_server::rpc::features::spawn_automation_scheduler(state.clone());
-        saint_server::rpc::orchestration::startup_recovery::spawn_stuck_thread_watcher(state.clone());
+        saint_server::rpc::orchestration::startup_recovery::spawn_stuck_thread_watcher(
+            state.clone(),
+        );
         saint_server::rpc::orchestration::sidechat::spawn_sidechat_expiry_reactor(state.clone());
         saint_server::rpc::orchestration::thread_snooze::spawn_thread_snooze_reactor(state.clone());
         saint_server::runtime_monitor::ensure_started();
+        // Paired MCP clients find this server through the file.
+        if let Err(error) = saint_server::external_mcp_runtime::persist(&config) {
+            tracing::warn!(%error, "External MCP clients cannot find this server");
+        }
     }
 
     if config.upstream_url.is_none() {
@@ -108,9 +115,13 @@ async fn main() {
         .with_graceful_shutdown(shutdown_signal(state_for_idle))
         .await
         .expect("axum serve");
+    if config.upstream_url.is_none() {
+        saint_server::external_mcp_runtime::clear(&config);
+    }
 
     dev_servers_for_shutdown.lock().await.clear();
     gitlab_auth_for_shutdown.dispose_all().await;
+    state_for_shutdown.stop_shared_mcp_servers().await;
     terminal_for_shutdown.close_all();
 }
 

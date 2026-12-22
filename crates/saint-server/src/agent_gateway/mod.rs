@@ -24,6 +24,10 @@ mod check_log;
 pub(crate) mod code_mode;
 mod diagnostic_tools;
 mod editor_tools;
+mod external;
+mod external_input;
+#[cfg(test)]
+mod external_tests;
 mod fast_file_tools;
 mod flow_tools;
 mod hub_work;
@@ -42,7 +46,10 @@ mod tool_disclosure;
 mod tool_input;
 
 use automation_tools::require_thread_shell;
-pub(crate) use model_capabilities::{auto_effort_levels, claude_api_model_id, claude_auto_compact_window};
+pub(crate) use external::ExternalClient;
+pub(crate) use model_capabilities::{
+    auto_effort_levels, claude_api_model_id, claude_auto_compact_window,
+};
 
 /// The provider session calling a tool: its thread and the turn the credential was issued for.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -123,6 +130,8 @@ pub(crate) enum ToolGroup {
     HubWork,
     Diagnostics,
     Editor,
+    /// Served only on `/mcp/external`, never to a provider session.
+    External,
     FastFile,
     Flow,
     InlineVisual,
@@ -477,6 +486,7 @@ async fn dispatch(
         ToolGroup::HubWork => hub_work::call(state, caller, name, args).await,
         ToolGroup::Diagnostics => diagnostic_tools::call(state, caller, name, args).await,
         ToolGroup::Editor => editor_tools::call(state, caller, name, args).await,
+        ToolGroup::External => Err(format!("Unknown Saint tool \"{name}\".").into()),
         ToolGroup::FastFile => fast_file_tools::call(state, caller, name, args).await,
         ToolGroup::Flow => flow_tools::call(state, caller, name, args).await,
         ToolGroup::ThreadRead => thread_read_tools::call(state, caller, name, args).await,

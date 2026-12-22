@@ -125,7 +125,7 @@ fn too_long(max: usize, value: &Js, path: &Path) -> String {
 }
 
 /// The struct's first unexpected key, in key order.
-fn excess_key(map: &Map<String, Value>, allowed: &[&str], path: &Path) -> Decoded<()> {
+pub(super) fn excess_key(map: &Map<String, Value>, allowed: &[&str], path: &Path) -> Decoded<()> {
     match map.iter().find(|(key, _)| !allowed.contains(&key.as_str())) {
         Some((key, value)) => Err(path
             .key(key)
@@ -170,7 +170,11 @@ pub(super) fn text_field(
     Ok(Some(text.to_string()))
 }
 
-fn bool_field(map: &Map<String, Value>, key: &str, path: &Path) -> Decoded<Option<bool>> {
+pub(super) fn bool_field(
+    map: &Map<String, Value>,
+    key: &str,
+    path: &Path,
+) -> Decoded<Option<bool>> {
     match map.get(key) {
         None => Ok(None),
         Some(Value::Bool(b)) => Ok(Some(*b)),
@@ -182,7 +186,7 @@ fn bool_field(map: &Map<String, Value>, key: &str, path: &Path) -> Decoded<Optio
 }
 
 /// An optional literal: a string outside the set names only the literals, as Effect does.
-fn literal_field(
+pub(super) fn literal_field(
     map: &Map<String, Value>,
     key: &str,
     allowed: &[&str],

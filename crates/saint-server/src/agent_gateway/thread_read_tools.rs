@@ -171,20 +171,7 @@ async fn capabilities(state: &Arc<AppState>, caller: &GatewayCaller) -> ToolResu
     let project = super::visible_project(state, project_id)?
         .ok_or_else(|| ToolFailure::from(format!("Project \"{project_id}\" was not found.")))?;
     let cwd = project["workspaceRoot"].as_str();
-    let availabilities = super::target::load_provider_availabilities(state).await;
-    let catalogs =
-        futures_util::future::join_all(crate::provider_instances::PROVIDER_KINDS.iter().map(
-            |provider| {
-                super::target::load_provider_catalog(
-                    state,
-                    provider,
-                    availabilities.get(provider),
-                    None,
-                    cwd,
-                )
-            },
-        ))
-        .await;
+    let catalogs = super::target::load_provider_catalogs(state, cwd).await;
     let mut construction = serde_json::Map::new();
     for catalog in &catalogs {
         construction.insert(

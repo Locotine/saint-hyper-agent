@@ -86,7 +86,7 @@ fn failed_gate(output: String) -> FlowGateResult {
 
 /// Environment without Saint control-plane keys, injection hooks, or provider credentials
 /// (TypeScript `withoutProviderCredentialEnvironment(stripSaintControlPlaneEnvironment(env))`).
-fn sanitized_gate_environment() -> Vec<(String, String)> {
+pub(crate) fn sanitized_gate_environment() -> Vec<(String, String)> {
     std::env::vars()
         .filter(|(key, _)| {
             let upper = key.to_ascii_uppercase();
