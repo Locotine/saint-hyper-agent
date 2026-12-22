@@ -5,7 +5,6 @@ import {
   installWindowDragRegionHandler,
   isWindowDragRegionPath,
   parseBinaryComputerPreviewFrame,
-  parseBrowserAnnotationEvent,
   parseBrowserOpenPanelRequest,
   parseComputerPreviewFrame,
   parseQuitConfirmationRequest,
@@ -168,15 +167,6 @@ describe("createTauriDesktopBridge", () => {
       requestId: "req-1",
       presentation: "in-app",
     });
-    expect(
-      parseBrowserAnnotationEvent({
-        kind: "started",
-        threadId: "t1",
-        tabId: "tab1",
-        document: { token: "tok", key: "k", url: "https://example.com" },
-        source: { url: "https://example.com", pageTitle: "Example" },
-      }),
-    ).not.toBeNull();
   });
 
   it("invokes all 4 Phase 1 shell IPC commands with expected arguments", async () => {

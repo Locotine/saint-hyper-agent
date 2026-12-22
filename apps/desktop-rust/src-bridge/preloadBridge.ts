@@ -4,7 +4,6 @@
 // Depends on: `@saint/contracts` DesktopBridge interface and Tauri v2 `__TAURI_INTERNALS__`.
 
 import type {
-  BrowserAnnotationEvent,
   BrowserUseOpenPanelRequest,
   DesktopAgentCursorStyle,
   DesktopBridge,
@@ -14,6 +13,8 @@ import type {
   DesktopWindowTranslucency,
   SaintStorageSnapshot,
 } from "@saint/contracts";
+
+import { BrowserAnnotationCoordinator } from "./browserAnnotations/coordinator";
 
 export interface TauriBootstrapConfig {
   readonly wsUrl: string | null;
@@ -230,36 +231,6 @@ export function parseBrowserOpenPanelRequest(payload: unknown): BrowserUseOpenPa
   return { threadId: threadId as BrowserUseOpenPanelRequest["threadId"] };
 }
 
-export function parseBrowserAnnotationEvent(payload: unknown): BrowserAnnotationEvent | null {
-  if (!payload || typeof payload !== "object") return null;
-  const event = payload as Record<string, unknown>;
-  if (
-    !["started", "cancelled", "document-changed", "markers-synced", "committed"].includes(
-      String(event.kind),
-    ) ||
-    typeof event.threadId !== "string" ||
-    typeof event.tabId !== "string" ||
-    !event.document ||
-    typeof event.document !== "object" ||
-    !event.source ||
-    typeof event.source !== "object"
-  ) {
-    return null;
-  }
-  const document = event.document as Record<string, unknown>;
-  const source = event.source as Record<string, unknown>;
-  if (
-    typeof document.token !== "string" ||
-    typeof document.key !== "string" ||
-    typeof document.url !== "string" ||
-    typeof source.url !== "string" ||
-    typeof source.pageTitle !== "string"
-  ) {
-    return null;
-  }
-  return payload as BrowserAnnotationEvent;
-}
-
 export function parseQuitConfirmationRequest(
   payload: unknown,
 ): DesktopQuitConfirmationRequest | null {
@@ -369,6 +340,10 @@ export function createTauriDesktopBridge(
     readonly fn: (frame: DesktopComputerPreviewFrame) => void;
   }>();
   let activePreviewCleanup: (() => void) | null = null;
+  const annotations = new BrowserAnnotationCoordinator({
+    exchange: (input) => adapter.invoke("desktop_browser_annotations_exchange", { input }),
+    remember: (input) => adapter.invoke("desktop_browser_annotations_remember", { input }),
+  });
 
   const dispatchComputerPreviewFrame = (raw: unknown) => {
     if (computerPreviewListeners.size === 0) return;
@@ -677,17 +652,7 @@ export function createTauriDesktopBridge(
       closeTab: (input) => adapter.invoke("desktop_browser_close_tab", { input }),
       selectTab: (input) => adapter.invoke("desktop_browser_select_tab", { input }),
       openDevTools: (input) => adapter.invoke("desktop_browser_open_devtools", { input }),
-      annotations: {
-        start: (input) => adapter.invoke("desktop_browser_annotations_start", { input }),
-        cancel: (input) => adapter.invoke("desktop_browser_annotations_cancel", { input }),
-        syncMarkers: (input) =>
-          adapter.invoke("desktop_browser_annotations_sync_markers", { input }),
-        onEvent: (listener) =>
-          adapter.listen("desktop:browser-annotations-event", (payload) => {
-            const parsed = parseBrowserAnnotationEvent(payload);
-            if (parsed) listener(parsed);
-          }),
-      },
+      annotations,
       onState: (listener) =>
         adapter.listen("desktop:browser-state", (state) => {
           if (typeof state === "object" && state !== null) {

@@ -7,6 +7,7 @@ mod appsnap;
 mod backend;
 mod badge;
 pub mod browser;
+mod browser_page;
 mod cua_host;
 mod electron_storage;
 pub mod fast_tools;
@@ -34,9 +35,9 @@ use crate::backend::{
     BACKEND_MAX_CONSECUTIVE_START_FAILURES,
 };
 use crate::browser::{
-    BrowserAttachWebviewInput, BrowserCaptureScreenshotResult, BrowserNavigateInput,
-    BrowserNewTabInput, BrowserOpenInput, BrowserSetPanelBoundsInput, BrowserTabInput,
-    BrowserThreadInput, ThreadBrowserState,
+    BrowserAnnotationsExchangeInput, BrowserAnnotationsRememberInput, BrowserAttachWebviewInput,
+    BrowserCaptureScreenshotResult, BrowserNavigateInput, BrowserNewTabInput, BrowserOpenInput,
+    BrowserSetPanelBoundsInput, BrowserTabInput, BrowserThreadInput, ThreadBrowserState,
 };
 use crate::lan_relay::{
     DesktopLanRelayRenameSessionInput, DesktopLanRelayRevokeSessionInput,
@@ -390,13 +391,15 @@ pub fn emit_app_event<T: serde::Serialize + ?Sized>(
 ) {
 }
 
+/// Not through `get_webview_window`: that finds nothing while the browser panel's pages share
+/// the window.
 #[cfg(not(test))]
 pub fn emit_app_event<T: serde::Serialize + ?Sized>(
     app: &tauri::AppHandle,
     event: &str,
     payload: &T,
 ) {
-    if let Some(window) = app.get_webview_window("main") {
+    if let Some(window) = app.get_webview("main") {
         if let Some(js) = format_bridge_event_dispatch_js(event, payload) {
             let _ = window.eval(&js);
         }
@@ -1135,9 +1138,13 @@ async fn desktop_clipboard_read_image_png(app: tauri::AppHandle) -> Option<Strin
 
 #[tauri::command]
 async fn desktop_clipboard_write_image(app: tauri::AppHandle, data_url: String) -> bool {
-    let Some(png_bytes) = decode_clipboard_png_data_url(&data_url) else {
-        return false;
-    };
+    match decode_clipboard_png_data_url(&data_url) {
+        Some(png_bytes) => write_clipboard_png(app, png_bytes).await,
+        None => false,
+    }
+}
+
+async fn write_clipboard_png(app: tauri::AppHandle, png_bytes: Vec<u8>) -> bool {
     #[cfg(target_os = "linux")]
     if write_linux_gtk_clipboard_image_png(&app, png_bytes.clone()).await {
         return true;
@@ -1303,7 +1310,7 @@ fn install_app_menu(app_handle: &tauri::AppHandle, accelerators: &DesktopMenuAcc
                 eprintln!("[saint-desktop-rust] Failed to install application menu: {err}");
             }
             #[cfg(not(target_os = "macos"))]
-            if let Some(window) = app_handle.get_webview_window("main") {
+            if let Some(window) = app_handle.get_window("main") {
                 let _ = window.hide_menu();
             }
         }
@@ -1333,11 +1340,7 @@ fn should_hide_main_window_on_close(platform: &str, quit_allowed: bool) -> bool 
     platform == "macos" && !quit_allowed
 }
 
-fn initiate_quit_confirmation(
-    window: &tauri::WebviewWindow,
-    app: &tauri::AppHandle,
-    state: &Arc<DesktopSharedState>,
-) {
+fn initiate_quit_confirmation(app: &tauri::AppHandle, state: &Arc<DesktopSharedState>) {
     let request_id = uuid::Uuid::new_v4().to_string();
     if let Ok(mut guard) = state.pending_quit_request_id.lock() {
         *guard = Some(request_id.clone());
@@ -1345,8 +1348,8 @@ fn initiate_quit_confirmation(
     if let Ok(mut guard) = state.awaiting_quit_ready_id.lock() {
         *guard = Some(request_id.clone());
     }
-    emit_window_event(
-        window.as_ref(),
+    emit_app_event(
+        app,
         "desktop:quit-confirmation-request",
         &DesktopQuitConfirmationRequest {
             request_id: request_id.clone(),
@@ -1378,7 +1381,7 @@ fn initiate_quit_confirmation(
                 }
             }
             state_timeout.quit_allowed.store(true, Ordering::SeqCst);
-            if let Some(win) = app_timeout.get_webview_window("main") {
+            if let Some(win) = app_timeout.get_window("main") {
                 let _ = badge::apply_app_badge_count(&win, 0);
                 #[cfg(target_os = "macos")]
                 {
@@ -1454,7 +1457,7 @@ fn desktop_quit_confirmation_response(
 
     if allow_quit {
         state.quit_allowed.store(true, Ordering::SeqCst);
-        if let Some(window) = app.get_webview_window("main") {
+        if let Some(window) = app.get_window("main") {
             let _ = badge::apply_app_badge_count(&window, 0);
             #[cfg(target_os = "macos")]
             {
@@ -1992,7 +1995,7 @@ fn desktop_notifications_show(
 
 #[tauri::command]
 fn desktop_notifications_set_badge_count(app: tauri::AppHandle, count: u32) -> bool {
-    let Some(window) = app.get_webview_window("main") else {
+    let Some(window) = app.get_window("main") else {
         return false;
     };
     badge::apply_app_badge_count(&window, count)
@@ -2539,7 +2542,23 @@ async fn desktop_browser_request_copy_link(
 }
 
 #[tauri::command]
-fn desktop_browser_copy_screenshot_to_clipboard(_input: BrowserTabInput) {}
+async fn desktop_browser_copy_screenshot_to_clipboard(
+    app: tauri::AppHandle,
+    state: State<'_, Arc<DesktopSharedState>>,
+    input: BrowserTabInput,
+) -> Result<(), String> {
+    let png_bytes = state
+        .browser
+        .capture_tab_screenshot_png(&app, &input.tab_id, SCREENSHOT_TIMEOUT)
+        .await?;
+    if write_clipboard_png(app, png_bytes).await {
+        Ok(())
+    } else {
+        Err("The screenshot could not be copied to the clipboard.".to_string())
+    }
+}
+
+const SCREENSHOT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 #[tauri::command]
 async fn desktop_browser_capture_screenshot(
@@ -2549,8 +2568,8 @@ async fn desktop_browser_capture_screenshot(
 ) -> Result<BrowserCaptureScreenshotResult, String> {
     let png_bytes = state
         .browser
-        .capture_tab_screenshot_png(Some(&app), &input.tab_id, 5_000)
-        .await;
+        .capture_tab_screenshot_png(&app, &input.tab_id, SCREENSHOT_TIMEOUT)
+        .await?;
     Ok(BrowserCaptureScreenshotResult {
         name: "browser-screenshot.png".to_string(),
         mime_type: "image/png".to_string(),
@@ -2560,8 +2579,15 @@ async fn desktop_browser_capture_screenshot(
 }
 
 #[tauri::command]
-fn desktop_browser_capture_preview(_input: BrowserTabInput) -> Option<String> {
-    None
+async fn desktop_browser_capture_preview(
+    app: tauri::AppHandle,
+    state: State<'_, Arc<DesktopSharedState>>,
+    input: BrowserTabInput,
+) -> Result<Option<String>, String> {
+    Ok(state
+        .browser
+        .capture_preview(&app, &input.tab_id, SCREENSHOT_TIMEOUT)
+        .await)
 }
 
 #[tauri::command]
@@ -2585,6 +2611,7 @@ async fn desktop_browser_navigate(
     let browser = Arc::clone(&state.browser);
     tauri::async_runtime::spawn_blocking(move || {
         if let Some((tab_id, url)) = nav_target {
+            browser.release_viewport(&tab_id);
             browser.navigate_native_webview(&app, &tab_id, &url);
         } else {
             browser.sync_native_webviews(&app);
@@ -2605,7 +2632,7 @@ async fn desktop_browser_reload(
     let thread_id = input.thread_id;
     let browser = Arc::clone(&state.browser);
     tauri::async_runtime::spawn_blocking(move || {
-        browser.reload_native_webview(&app, &tab_id);
+        browser.reload_native_webview(&app, &tab_id, false);
     })
     .await
     .map_err(|err| err.to_string())?;
@@ -2724,49 +2751,21 @@ fn desktop_browser_open_devtools(
 }
 
 #[tauri::command]
-fn desktop_browser_annotations_start(
+async fn desktop_browser_annotations_exchange(
+    app: tauri::AppHandle,
     state: State<'_, Arc<DesktopSharedState>>,
-    input: serde_json::Value,
-) -> serde_json::Value {
-    let thread_id = input
-        .get("threadId")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    let tab_id = input
-        .get("tabId")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    let browser_state = state.browser.get_state(&thread_id);
-    let tab = browser_state.tabs.iter().find(|t| t.id == tab_id);
-    let source_url = tab
-        .map(|t| t.url.clone())
-        .unwrap_or_else(|| "about:blank".to_string());
-    let page_title = tab.map(|t| t.title.clone()).unwrap_or_default();
-    let session_id = uuid::Uuid::new_v4().to_string();
-    let key = format!(".saint-annotations-{session_id}.html");
-    serde_json::json!({
-        "sessionId": session_id,
-        "threadId": thread_id,
-        "tabId": tab_id,
-        "document": {
-            "token": uuid::Uuid::new_v4().to_string(),
-            "key": key,
-            "url": source_url,
-        },
-        "source": {
-            "url": source_url,
-            "pageTitle": page_title,
-        },
-    })
+    input: BrowserAnnotationsExchangeInput,
+) -> Result<Option<serde_json::Value>, String> {
+    Ok(state.browser.exchange_annotations(&app, input).await)
 }
 
 #[tauri::command]
-fn desktop_browser_annotations_cancel(_input: serde_json::Value) {}
-
-#[tauri::command]
-fn desktop_browser_annotations_sync_markers(_input: serde_json::Value) {}
+fn desktop_browser_annotations_remember(
+    state: State<'_, Arc<DesktopSharedState>>,
+    input: BrowserAnnotationsRememberInput,
+) {
+    state.browser.remember_annotations(input);
+}
 
 fn build_initialization_script(state: &DesktopSharedState) -> String {
     let snapshot = read_saint_storage_snapshot(&state.paths.storage_snapshot_path);
@@ -3091,7 +3090,7 @@ pub fn run() {
                 }
             }
             let window = win_builder.build()?;
-            let _ = badge::apply_app_badge_count(&window, 0);
+            let _ = badge::apply_app_badge_count(&window.as_ref().window(), 0);
             #[cfg(target_os = "linux")]
             install_linux_web_process_recovery(&window, Arc::clone(&state));
             let initial_accelerators = state
@@ -3144,7 +3143,6 @@ pub fn run() {
                     } else if !state_for_window.quit_allowed.load(Ordering::SeqCst) {
                         api.prevent_close();
                         initiate_quit_confirmation(
-                            &window_for_events,
                             &app_for_window,
                             &state_for_window,
                         );
@@ -3301,9 +3299,8 @@ pub fn run() {
             desktop_browser_close_tab,
             desktop_browser_select_tab,
             desktop_browser_open_devtools,
-            desktop_browser_annotations_start,
-            desktop_browser_annotations_cancel,
-            desktop_browser_annotations_sync_markers,
+            desktop_browser_annotations_exchange,
+            desktop_browser_annotations_remember,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Saint Rust desktop shell");
@@ -3313,7 +3310,7 @@ pub fn run() {
         #[cfg(target_os = "macos")]
         if let tauri::RunEvent::Reopen { .. } = event {
             let _ = app_handle.set_activation_policy(tauri::ActivationPolicy::Regular);
-            if let Some(window) = app_handle.get_webview_window("main") {
+            if let Some(window) = app_handle.get_window("main") {
                 let _ = window.unminimize();
                 let _ = window.show();
                 let _ = window.set_focus();
@@ -3325,18 +3322,18 @@ pub fn run() {
             tauri::RunEvent::ExitRequested { api, code, .. } => {
                 #[cfg(target_os = "macos")]
                 if code.is_none() && !state_for_exit.quit_allowed.load(Ordering::SeqCst) {
-                    if let Some(window) = app_handle.get_webview_window("main") {
+                    if let Some(window) = app_handle.get_window("main") {
                         api.prevent_exit();
                         let _ = window.unminimize();
                         let _ = window.show();
                         let _ = window.set_focus();
-                        initiate_quit_confirmation(&window, app_handle, &state_for_exit);
+                        initiate_quit_confirmation(app_handle, &state_for_exit);
                         return;
                     }
                 }
                 let _ = (&api, code);
                 if !exit_teardown_ran.swap(true, Ordering::SeqCst) {
-                    for window in app_handle.webview_windows().values() {
+                    for window in app_handle.windows().values() {
                         let _ = badge::apply_app_badge_count(window, 0);
                         let _ = window.hide();
                     }
@@ -3346,7 +3343,7 @@ pub fn run() {
             }
             tauri::RunEvent::Exit => {
                 if !exit_teardown_ran.swap(true, Ordering::SeqCst) {
-                    for window in app_handle.webview_windows().values() {
+                    for window in app_handle.windows().values() {
                         let _ = badge::apply_app_badge_count(window, 0);
                         let _ = window.hide();
                     }

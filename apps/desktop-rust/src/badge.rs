@@ -247,7 +247,7 @@ fn linux_base_icon() -> Option<&'static (u32, u32, Vec<u8>)> {
 
 /// Applies the app icon notification badge count to the main desktop window across
 /// macOS, Windows, and Linux. Passing `0` clears the badge.
-pub fn apply_app_badge_count(window: &tauri::WebviewWindow, count: u32) -> bool {
+pub fn apply_app_badge_count(window: &tauri::Window, count: u32) -> bool {
     #[cfg(target_os = "macos")]
     {
         return window.set_badge_label(format_badge_label(count)).is_ok();
