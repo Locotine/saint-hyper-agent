@@ -26,10 +26,10 @@ use crate::{
     AppState,
 };
 
-struct Scratch(std::path::PathBuf);
+pub(crate) struct Scratch(pub(crate) std::path::PathBuf);
 
 impl Scratch {
-    fn create(purpose: &'static str) -> std::io::Result<Self> {
+    pub(crate) fn create(purpose: &'static str) -> std::io::Result<Self> {
         let path = std::env::temp_dir().join(format!("saint-{purpose}-{}", uuid::Uuid::new_v4()));
         let builder = &mut std::fs::DirBuilder::new();
         #[cfg(unix)]

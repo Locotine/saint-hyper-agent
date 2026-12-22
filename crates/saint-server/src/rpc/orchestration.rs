@@ -4362,7 +4362,7 @@ fn thread_folders(state: &AppState, thread_id: &str) -> Result<Vec<String>, RpcE
     Ok(folders)
 }
 
-fn normalize_display_path(p: &Path) -> String {
+pub(crate) fn normalize_display_path(p: &Path) -> String {
     let s = p.to_string_lossy();
     #[cfg(windows)]
     {
@@ -4560,6 +4560,21 @@ fn emit_turn_started_activity(
         "Turn started",
         json!({ "model": model, "provider": provider }),
     );
+}
+
+/// Claude ends every turn with a `result`. Output that stops without one was cut short,
+/// whatever the exit code says.
+fn claude_was_cut_off(accounting: Option<&Value>) -> bool {
+    accounting.is_some_and(|fields| fields["claudeResultObserved"] == false)
+}
+
+/// Something outside Saint ended the process with SIGINT or SIGTERM, which is not a crash.
+fn was_asked_to_stop(status: std::process::ExitStatus) -> bool {
+    #[cfg(unix)]
+    if let Some(signal) = std::os::unix::process::ExitStatusExt::signal(&status) {
+        return matches!(signal, 2 | 15);
+    }
+    matches!(status.code(), Some(130 | 143))
 }
 
 /// Terminal `turn.completed` lifecycle row. The web reads its `state` for the turn's
@@ -4925,6 +4940,36 @@ where
     claude_context_usage_snapshot(&usage)
 }
 
+/// A count Claude reported; anything else counts as nothing.
+fn rounded(value: &Value) -> u64 {
+    value.as_f64().map_or(0, |count| count.round() as u64)
+}
+
+/// What fills Claude's context, by kind (TypeScript `mapClaudeContextCategories`).
+fn claude_context_categories(usage: &Value) -> Vec<Value> {
+    let text = |value: &Value| {
+        let text = value.as_str().filter(|text| !text.trim().is_empty());
+        text.map(str::to_owned)
+    };
+    let listed = usage["categories"].as_array().into_iter().flatten();
+    listed
+        .filter_map(|entry| {
+            let mut category =
+                json!({ "name": text(&entry["name"])?, "tokens": rounded(&entry["tokens"]) });
+            if let Some(kind @ ("used" | "free" | "buffer" | "deferred")) = entry["kind"].as_str() {
+                category["kind"] = kind.into();
+            }
+            if let Some(deferred) = entry["isDeferred"].as_bool() {
+                category["isDeferred"] = deferred.into();
+            }
+            if let Some(color) = text(&entry["color"]) {
+                category["color"] = color.into();
+            }
+            Some(category)
+        })
+        .collect()
+}
+
 /// TypeScript `snapshotFromClaudeContextUsage` without a processed-token total.
 fn claude_context_usage_snapshot(usage: &Value) -> Option<Value> {
     let positive = |key: &str| usage[key].as_f64().filter(|v| v.is_finite() && *v > 0.0);
@@ -4969,6 +5014,21 @@ fn claude_context_usage_snapshot(usage: &Value) -> Option<Value> {
     }
     if let Some(auto) = usage["isAutoCompactEnabled"].as_bool() {
         out["compactsAutomatically"] = json!(auto);
+    }
+    let categories = claude_context_categories(usage);
+    if !categories.is_empty() {
+        out["contextCategories"] = json!(categories);
+    }
+    let listed = |key: &str| usage[key].as_array().map_or(0, Vec::len) as u64;
+    for (key, count) in [
+        ("mcpToolCount", listed("mcpTools")),
+        ("customAgentCount", listed("agents")),
+        ("skillCount", rounded(&usage["skills"]["totalSkills"])),
+        ("memoryFileCount", listed("memoryFiles")),
+    ] {
+        if count > 0 {
+            out[key] = json!(count);
+        }
     }
     out["provider"] = json!("claudeAgent");
     Some(out)
@@ -5704,6 +5764,7 @@ async fn run_live_provider_turn(mut req: LiveTurnRequest) {
     let mut assistant_created_at = now_iso();
     // Claude stream-json answers each stdin user message with its own `result`: one for the
     // prompt plus one per steer written mid-turn. Reset at the start of every attempt.
+    let mut claude_cut_off = false;
     let mut claude_results_expected: usize;
     let mut claude_results_seen: usize;
     let mut claude_sealed_output: bool;
@@ -6996,8 +7057,9 @@ async fn run_live_provider_turn(mut req: LiveTurnRequest) {
         turn_accounting = claude_session
             .as_mut()
             .map(|session| session.usage.finish_turn());
-        let finished = !interrupted && stream_error.is_none();
-        let ended = match (interrupted, finished) {
+        claude_cut_off = provider == "claudeAgent" && claude_was_cut_off(turn_accounting.as_ref());
+        let finished = !interrupted && stream_error.is_none() && !claude_cut_off;
+        let ended = match (interrupted || claude_cut_off, finished) {
             (true, _) => "stopped",
             (_, true) => "completed",
             _ => "failed",
@@ -7094,7 +7156,7 @@ async fn run_live_provider_turn(mut req: LiveTurnRequest) {
         }
         break;
     }
-    let finished = !interrupted && stream_error.is_none();
+    let finished = !interrupted && stream_error.is_none() && !claude_cut_off;
     child_streams.flush(
         &req.state,
         finished,
@@ -7103,11 +7165,7 @@ async fn run_live_provider_turn(mut req: LiveTurnRequest) {
         &emit_activity,
     );
 
-    let reasoning_status = if interrupted || stream_error.is_some() {
-        "failed"
-    } else {
-        "completed"
-    };
+    let reasoning_status = if finished { "completed" } else { "failed" };
     if let Some(row) = reasoning.settle(reasoning_status) {
         emit_reasoning_activity(&req.state, &req.thread_id, &req.turn_id, &row);
     }
@@ -7186,7 +7244,12 @@ async fn run_live_provider_turn(mut req: LiveTurnRequest) {
         ("error", "error", Some(err_msg))
     } else {
         match exit_status {
-            Ok(st) if st.success() || !final_text.trim().is_empty() => ("ready", "completed", None),
+            Ok(st) if claude_cut_off && (st.success() || was_asked_to_stop(st)) => {
+                ("interrupted", "interrupted", None)
+            }
+            Ok(st) if st.success() || (!claude_cut_off && !final_text.trim().is_empty()) => {
+                ("ready", "completed", None)
+            }
             Ok(st) => {
                 let detail = stderr_text.trim();
                 let msg = if !detail.is_empty() {
@@ -8356,6 +8419,9 @@ mod ts_parity_tests {
             json!({ "state": "interrupted", "provider": "claudeAgent" })
         );
 
+        assert!(claude_was_cut_off(Some(&json!({ "claudeResultObserved": false }))));
+        assert!(!claude_was_cut_off(Some(&json!({ "claudeResultObserved": true }))));
+        assert!(!claude_was_cut_off(None));
         let (_, _, payload) = turn_completed_activity("codex", "completed", None, None);
         assert_eq!(payload, json!({ "state": "completed" }));
     }
@@ -8609,5 +8675,26 @@ mod claude_context_usage_tests {
             Some(json!({ "usedTokens": 5, "lastUsedTokens": 5, "provider": "claudeAgent" }))
         );
         assert_eq!(claude_context_usage_snapshot(&json!({ "maxTokens": 5 })), None);
+        let kinds = json!([
+            { "name": "Messages", "tokens": 9.6, "kind": "used", "color": "blue" },
+            { "name": "Other", "kind": "new", "isDeferred": true, "color": " " },
+            { "name": " " },
+        ]);
+        let usage = json!({
+            "totalTokens": 5, "categories": kinds, "agents": [{}], "mcpTools": [],
+            "skills": { "totalSkills": 2 }, "memoryFiles": [{}, {}]
+        });
+        let snapshot = claude_context_usage_snapshot(&usage).unwrap();
+        assert_eq!(
+            snapshot["contextCategories"],
+            json!([
+                { "name": "Messages", "tokens": 10, "kind": "used", "color": "blue" },
+                { "name": "Other", "tokens": 0, "isDeferred": true },
+            ])
+        );
+        assert_eq!(snapshot["customAgentCount"], 1);
+        assert_eq!(snapshot["skillCount"], 2);
+        assert_eq!(snapshot["memoryFileCount"], 2);
+        assert_eq!(snapshot["mcpToolCount"], Value::Null);
     }
 }

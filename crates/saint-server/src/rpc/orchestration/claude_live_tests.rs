@@ -57,6 +57,9 @@ for line in sys.stdin:
     if "slow" in text or stuck:
         out({"type": "assistant", "message": {"id": "slow", "usage": {"input_tokens": 7, "output_tokens": 1}, "content": [{"type": "text", "text": "working"}]}})
         continue
+    if "leave " in text:
+        out({"type": "assistant", "message": {"id": "cut", "content": [{"type": "text", "text": "half"}]}})
+        os._exit(int(text.split("leave ")[1]))
     if "emit [" in text:
         for value in json.loads(text[text.index("["):]): out(value)
         result()
@@ -523,6 +526,20 @@ async fn an_interrupted_turn_keeps_the_process_unless_claude_is_stuck() {
     );
     f.run("again", json!({})).await;
     assert_eq!(f.launches(), 2);
+}
+
+#[tokio::test]
+async fn a_turn_whose_process_leaves_without_a_result_is_not_complete() {
+    let f = fixture();
+    // An end without an error, a stop from outside, and a crash.
+    for (code, state) in [(0, "interrupted"), (143, "interrupted"), (3, "failed")] {
+        f.run(&format!("leave {code}"), json!({})).await;
+        assert_eq!(
+            f.payloads("turn.completed").last().unwrap()["state"],
+            state,
+            "exit code {code}"
+        );
+    }
 }
 
 #[tokio::test]

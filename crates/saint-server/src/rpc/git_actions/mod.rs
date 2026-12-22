@@ -19,7 +19,7 @@ use serde_json::{json, Value};
 use std::{
     collections::{HashMap, VecDeque},
     path::PathBuf,
-    sync::{Arc, Mutex, OnceLock, PoisonError, Weak},
+    sync::{Arc, Mutex, OnceLock, PoisonError},
     time::Duration,
 };
 use tokio::sync::{broadcast, mpsc};
@@ -260,27 +260,11 @@ pub(super) async fn stream(
 
 /// One action at a time per repository, shared by its worktrees.
 async fn lock_repository(git: &Git<'_>) -> tokio::sync::OwnedMutexGuard<()> {
-    type Locks = Mutex<HashMap<PathBuf, Weak<tokio::sync::Mutex<()>>>>;
-    static LOCKS: OnceLock<Locks> = OnceLock::new();
     let folder = git
         .ask(&["rev-parse", "--path-format=absolute", "--git-common-dir"])
         .await;
     let folder = PathBuf::from(folder.unwrap_or_else(|| git.cwd.to_owned()));
-    let folder = folder.canonicalize().unwrap_or(folder);
-    let lock = {
-        let mut locks = LOCKS
-            .get_or_init(Mutex::default)
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        locks.retain(|_, lock| lock.strong_count() > 0);
-        let held = locks.get(&folder).and_then(Weak::upgrade);
-        held.unwrap_or_else(|| {
-            let lock = Arc::new(tokio::sync::Mutex::new(()));
-            locks.insert(folder, Arc::downgrade(&lock));
-            lock
-        })
-    };
-    lock.lock_owned().await
+    crate::path_lock::lock_path(folder.canonicalize().unwrap_or(folder)).await
 }
 
 async fn perform(

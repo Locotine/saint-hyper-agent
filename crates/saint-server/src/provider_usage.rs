@@ -6,7 +6,7 @@
 //! - Codex (`chatgpt.com/backend-api/wham/usage` + rotating OAuth refresh + `codex app-server` reset credits + local session JSONL token totals)
 //! - Per-instance 5-minute TTL caching + single-flight / non-blocking concurrent batch fetching.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -2476,7 +2476,22 @@ fn parse_codex_reset_credits(val: &Value) -> Option<Value> {
             .collect();
         out["credits"] = Value::Array(credits);
     }
+    if let Some(can_use) = can_use_codex_reset(val) {
+        out["canUse"] = can_use.into();
+    }
     Some(out)
+}
+
+/// Whether a reset is worth its credit: at least 90% of an ordinary Codex limit is used.
+/// Other models have limits of their own, which a reset does not touch. `None` when unknown.
+fn can_use_codex_reset(usage: &Value) -> Option<bool> {
+    let core = match &usage["rateLimitsByLimitId"] {
+        Value::Object(limits) => limits.get("codex")?,
+        _ => &usage["rateLimits"],
+    };
+    let used = ["primary", "secondary"].map(|window| core[window]["usedPercent"].as_f64());
+    let known: Vec<f64> = used.into_iter().flatten().collect();
+    (!known.is_empty()).then(|| known.iter().any(|used| *used >= 90.0))
 }
 
 async fn fetch_codex_usage(state: &AppState, target: &UsageTarget) -> Value {
@@ -2732,6 +2747,8 @@ async fn fetch_codex_usage(state: &AppState, target: &UsageTarget) -> Value {
                 .map(|h| expand_tilde(h, &state.config.home_dir));
             crate::provider_runtime::query_codex_rate_limits(&bin_path, home_override.as_deref())
                 .await
+                // The credits of another account must not be offered for this one.
+                .filter(|v| account_id.is_some() && v["accountId"].as_str() == account_id.as_deref())
                 .and_then(|v| parse_codex_reset_credits(&v))
         } else {
             None
@@ -2760,6 +2777,25 @@ pub async fn consume_codex_reset_credit(
     idempotency_key: &str,
     credit_id: Option<&str>,
 ) -> Result<Value, RpcError> {
+    static RESETTING: std::sync::Mutex<BTreeSet<String>> = std::sync::Mutex::new(BTreeSet::new());
+    struct Resetting<'a>(&'a str);
+    impl Drop for Resetting<'_> {
+        fn drop(&mut self) {
+            let mut active = RESETTING.lock().unwrap_or_else(|held| held.into_inner());
+            active.remove(self.0);
+        }
+    }
+    let failed = |message: &str| RpcError::exception("Error", message);
+    let is_first = RESETTING
+        .lock()
+        .unwrap_or_else(|held| held.into_inner())
+        .insert(account_id.to_owned());
+    if !is_first {
+        return Err(failed(
+            "A reset is already in progress for this Codex account.",
+        ));
+    }
+    let _resetting = Resetting(account_id);
     let settings = load_settings(state);
     let bin_name = settings
         .pointer("/providers/codex/binaryPath")
@@ -2815,17 +2851,15 @@ pub async fn consume_codex_reset_credit(
                 continue;
             };
             if msg.get("id").and_then(Value::as_u64) == Some(id) {
-                if let Some(err) = msg.get("error") {
-                    let emsg = err
-                        .get("message")
-                        .and_then(Value::as_str)
-                        .unwrap_or("Codex rejected the reset-credit request.");
-                    return Err(RpcError::new(emsg));
+                if msg.get("error").is_some() {
+                    return Err(failed("Codex rejected the reset-credit request."));
                 }
                 return Ok(msg.get("result").cloned().unwrap_or(Value::Null));
             }
         }
-        Err(RpcError::new("Codex app-server closed before responding."))
+        Err(failed(
+            "Codex app-server exited during the reset-credit request.",
+        ))
     };
 
     let result = tokio::time::timeout(Duration::from_secs(20), async {
@@ -2846,9 +2880,18 @@ pub async fn consume_codex_reset_credit(
 
         let read_res = send_rpc(&mut stdin, &mut reader, 2, "account/rateLimits/read", json!({})).await?;
         if read_res.get("accountId").and_then(Value::as_str) != Some(account_id) {
-            return Err(RpcError::new(
+            return Err(failed(
                 "The Codex account changed. Refresh usage before using a reset.",
             ));
+        }
+        match can_use_codex_reset(&read_res) {
+            Some(true) => {}
+            Some(false) => return Ok(json!({ "outcome": "nothingToReset" })),
+            None => {
+                return Err(failed(
+                    "Current Codex usage is unavailable. Retry the same attempt when it returns.",
+                ))
+            }
         }
 
         let mut consume_params = json!({ "idempotencyKey": idempotency_key });
@@ -2868,17 +2911,20 @@ pub async fn consume_codex_reset_credit(
             .and_then(Value::as_str)
             .filter(|o| matches!(*o, "reset" | "nothingToReset" | "noCredit" | "alreadyRedeemed"))
             .ok_or_else(|| {
-                RpcError::new("Codex returned an unknown reset result. Retry the same attempt.")
+                failed("Codex returned an unknown reset result. Retry the same attempt.")
             })?;
         Ok(json!({ "outcome": outcome }))
     })
     .await
-    .map_err(|_| RpcError::new("Codex reset-credit request timed out. Retry the same attempt."))?;
+    .unwrap_or_else(|_| {
+        Err(failed(
+            "Codex reset-credit request timed out. Retry the same attempt.",
+        ))
+    });
 
     let _ = child.kill().await;
-    if result.is_ok() {
-        state.provider_usage.invalidate_provider("codex").await;
-    }
+    // A lost answer may still have spent the reset, so what was read before is never kept.
+    state.provider_usage.invalidate_provider("codex").await;
     result
 }
 
@@ -3419,6 +3465,19 @@ fn build_token_lines(t24: u64, t7: u64, t30: u64) -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_codex_reset_is_offered_only_near_a_limit() {
+        let usage = |used: Value| json!({"accountId":"a","rateLimitResetCredits":{"availableCount":1},"rateLimits":{"primary":{"usedPercent":used}}});
+        let can_use = |usage: Value| parse_codex_reset_credits(&usage).unwrap()["canUse"].clone();
+        assert_eq!(can_use(usage(json!(89))), false);
+        assert_eq!(can_use(usage(json!(90))), true);
+        assert_eq!(can_use(usage(Value::Null)), Value::Null);
+        // Only the ordinary limit counts.
+        let mut other = usage(json!(99));
+        other["rateLimitsByLimitId"] = json!({"other":{"primary":{"usedPercent":99}}});
+        assert_eq!(can_use(other), Value::Null);
+    }
 
     #[tokio::test]
     async fn usage_invalidation_detaches_inflight_requests_without_blocking_other_accounts() {

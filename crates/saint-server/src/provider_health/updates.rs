@@ -242,7 +242,13 @@ pub(crate) async fn update(state: &Arc<AppState>, payload: &Value) -> Result<Val
     let refuse = |reason: &str| {
         let of = instance_id.map_or(provider.to_string(), |id| format!("{provider}/{id}"));
         let message = format!("Provider update failed for {of}: {reason}");
-        RpcError::with_code(message, "PROVIDER_UPDATE_FAILED")
+        let error = RpcError::with_tag("ServerProviderUpdateError", message)
+            .with_extra_field("provider", provider.into())
+            .with_extra_field("reason", reason.into());
+        match instance_id {
+            Some(id) => error.with_extra_field("instanceId", id.into()),
+            None => error,
+        }
     };
     let unavailable = |enabled: Option<bool>| match (enabled, instance_id) {
         (Some(true), _) => None,

@@ -31,6 +31,7 @@ import { Rpc, RpcSchema } from "effect/unstable/rpc";
 
 import { comparableExternalMcpExit } from "./lib/external-mcp-comparison.ts";
 import { comparableFlowExit } from "./lib/flow-comparison.ts";
+import { compareForge, installFakePrograms } from "./lib/forge-comparison.ts";
 import { comparableRuntimeValues } from "./lib/runtime-comparison.ts";
 import { comparableProjectOrder } from "./lib/snapshot-comparison.ts";
 
@@ -709,6 +710,10 @@ function fingerprint(home: string, value: unknown): string {
     .digest("hex");
 }
 
+// Commits, signatures and import keys hash the temporary home and the time of the run.
+const HASHED_FIELDS = new Set(["hash", "prevHash", "sig", "sha", "key", "projectKey", "threadKey"]);
+const DIGEST = /^(?:[\da-f]{40}|[\da-f]{64}|[\w+/]{86}==)$/;
+
 function normalize(home: string, value: unknown): unknown {
   const canonical = (v: unknown): unknown => {
     if (Array.isArray(v)) return v.map(canonical);
@@ -716,7 +721,12 @@ function normalize(home: string, value: unknown): unknown {
       return Object.fromEntries(
         Object.entries(v)
           .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
-          .map(([k, item]) => [k, canonical(item)]),
+          .map(([k, item]) => [
+            k,
+            HASHED_FIELDS.has(k) && typeof item === "string" && DIGEST.test(item)
+              ? "<digest>"
+              : canonical(item),
+          ]),
       );
     if (typeof v !== "string") return v;
     return (
@@ -724,7 +734,10 @@ function normalize(home: string, value: unknown): unknown {
         .replaceAll(home, "<home>")
         .replaceAll(home.replaceAll("\\", "/"), "<home>")
         .replace(/(?<=\b|mcp_int_)[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}\b/gi, "<uuid>")
-        .replace(/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z/g, "<timestamp>")
+        .replace(
+          /\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})/g,
+          "<timestamp>",
+        )
         // Flow node threads are named from a random run ID on both servers.
         .replace(/\bflow-[\da-f]{32}\b/g, "flow-<id>")
     );
@@ -768,12 +781,20 @@ async function run(samples: Sample[], entry?: string, terminalOnly = false): Pro
     GEMINI_CONFIG_DIR: path.join(home, ".gemini"),
     XDG_CONFIG_HOME: path.join(home, ".config"),
     XDG_DATA_HOME: path.join(home, ".local", "share"),
+    // Claude itself runs, without a login and without a way to reach its API.
+    ANTHROPIC_BASE_URL: "http://127.0.0.1:9",
     // A temporary HOME alone does not isolate the Linux desktop keyring.
     ...(process.platform === "linux" ? { DBUS_SESSION_BUS_ADDRESS: "unix:path=/dev/null" } : {}),
   });
   for (const key of Object.keys(env))
     if (/(?:TOKEN|PASSWORD|API_KEY|SECRET|HOST_SOCKET|HOST_CAPABILITY)$/i.test(key))
       delete env[key];
+  // Fakes shadow the real `gh`, so no case can reach GitHub.
+  const fakes = installFakePrograms(home);
+  if (fakes) env.PATH = `${fakes}${path.delimiter}${env.PATH ?? ""}`;
+  // The login shell's PATH would put the real programs first again.
+  env.SAINT_PATH_HYDRATED = "1";
+  env.SAINT_SHELL_ENV_HYDRATED = "1";
   const child = spawn(
     entry ? process.execPath : BIN,
     [
@@ -842,7 +863,8 @@ async function run(samples: Sample[], entry?: string, terminalOnly = false): Pro
         };
       }
       const decode = decoders(rpc);
-      const finiteStream = method === "git.createDetachedWorktree";
+      const finiteStream =
+        method === "git.createDetachedWorktree" || method === "projects.provisionFromGitHub";
       const connection =
         method === "bootstrap.negotiate"
           ? await RpcSocket.open(`ws://127.0.0.1:${port}/ws/bootstrap`, base)
@@ -2362,6 +2384,12 @@ async function run(samples: Sample[], entry?: string, terminalOnly = false): Pro
           true,
         ),
       );
+
+      await compareForge({
+        home,
+        call: async (name, method, payload, verify, mustSucceed) =>
+          results.push(await call(name, method, payload, verify, mustSucceed)),
+      });
 
       // ── Scope B: pullRequests.setAutoFix (enabled: false & true) ───
       results.push(

@@ -1659,7 +1659,7 @@ pub async fn handle(
 
 pub fn build_config_payload(state: &AppState) -> Value {
     let providers = cached_provider_statuses(state, false);
-    let editors = state.editors_cache.get_or_init(detect_editors);
+    let editors = state.editors_cache.get_or_init(crate::editors::available);
     let keybindings = state.keybindings.snapshot();
     json!({
         "cwd": state.config.cwd.to_string_lossy(),
@@ -1675,136 +1675,6 @@ pub fn build_config_payload(state: &AppState) -> Value {
         "groupsWorkspaceRoot": state.config.groups_workspace_root.to_string_lossy(),
         "studioWorkspaceRoot": state.config.studio_workspace_root.to_string_lossy(),
     })
-}
-
-fn detect_editors() -> Vec<String> {
-    let candidates: &[(&str, &[&str], &[&str])] = &[
-        ("cursor", &["cursor"], &["Cursor"]),
-        ("trae", &["trae"], &["Trae"]),
-        ("vscode", &["code"], &["Visual Studio Code"]),
-        (
-            "vscode-insiders",
-            &["code-insiders"],
-            &["Visual Studio Code - Insiders"],
-        ),
-        ("vscodium", &["codium"], &["VSCodium"]),
-        ("zed", &["zed", "zeditor"], &["Zed"]),
-        ("windsurf", &["windsurf"], &["Windsurf"]),
-        ("sublime", &["subl"], &["Sublime Text"]),
-        ("antigravity", &["agy"], &["Antigravity"]),
-        ("ghostty", &["ghostty"], &["Ghostty"]),
-        ("muxy", &["muxy"], &["Muxy"]),
-        (
-            "terminal",
-            &[
-                "wt",
-                "gnome-terminal",
-                "kgx",
-                "konsole",
-                "xfce4-terminal",
-                "tilix",
-                "terminator",
-                "x-terminal-emulator",
-                "kitty",
-                "alacritty",
-                "wezterm",
-                "pwsh",
-            ],
-            &["Terminal"],
-        ),
-        ("iterm", &["iterm2"], &["iTerm"]),
-        ("warp", &["warp"], &["Warp"]),
-        ("xcode", &["xed"], &["Xcode"]),
-        (
-            "idea",
-            &["idea", "idea64", "idea.sh", "intellij-idea"],
-            &[
-                "IntelliJ IDEA",
-                "IntelliJ IDEA Ultimate",
-                "IntelliJ IDEA Community Edition",
-                "IntelliJ IDEA CE",
-            ],
-        ),
-        (
-            "webstorm",
-            &["webstorm", "wstorm", "webstorm64", "webstorm.sh"],
-            &["WebStorm"],
-        ),
-        (
-            "pycharm",
-            &[
-                "pycharm",
-                "charm",
-                "pycharm64",
-                "pycharm.sh",
-                "pycharm-professional",
-            ],
-            &["PyCharm", "PyCharm Professional", "PyCharm CE"],
-        ),
-        (
-            "phpstorm",
-            &["phpstorm", "pstorm", "phpstorm64", "phpstorm.sh"],
-            &["PhpStorm"],
-        ),
-        ("goland", &["goland", "goland64", "goland.sh"], &["GoLand"]),
-        ("clion", &["clion", "clion64", "clion.sh"], &["CLion"]),
-        ("rider", &["rider", "rider64", "rider.sh"], &["Rider"]),
-        (
-            "rubymine",
-            &["rubymine", "mine", "rubymine64", "rubymine.sh"],
-            &["RubyMine"],
-        ),
-        (
-            "datagrip",
-            &["datagrip", "datagrip64", "datagrip.sh"],
-            &["DataGrip"],
-        ),
-        (
-            "rustrover",
-            &["rustrover", "rustrover64", "rustrover.sh"],
-            &["RustRover"],
-        ),
-        (
-            "android-studio",
-            &["studio", "android-studio", "studio.sh"],
-            &["Android Studio"],
-        ),
-    ];
-
-    let mut found: Vec<String> = candidates
-        .iter()
-        .filter(|(_, cmds, mac_apps)| {
-            let cli_ok = cmds
-                .iter()
-                .any(|bin| saint_providers::generic_cli::find_binary_on_path(bin));
-            if cli_ok {
-                return true;
-            }
-            #[cfg(target_os = "macos")]
-            {
-                let home = std::env::var("HOME").ok();
-                return mac_apps.iter().any(|app| {
-                    Path::new("/Applications")
-                        .join(format!("{app}.app"))
-                        .exists()
-                        || home.as_deref().is_some_and(|h| {
-                            Path::new(h)
-                                .join("Applications")
-                                .join(format!("{app}.app"))
-                                .exists()
-                        })
-                });
-            }
-            #[cfg(not(target_os = "macos"))]
-            {
-                let _ = mac_apps;
-                false
-            }
-        })
-        .map(|(id, _, _)| (*id).to_string())
-        .collect();
-    found.push("file-manager".to_string());
-    found
 }
 
 fn persist_ui_sync_state(state: &AppState, ui_state: &Value) {

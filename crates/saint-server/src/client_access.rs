@@ -796,8 +796,8 @@ pub fn client_may_create_preview_grant(
 /// RPCs held to the client's roots, and the input fields that name a path. Left out on
 /// purpose: `projects.listDirectories`, `projects.searchLocalEntries`, `git.init` and
 /// `projects.provisionFromGitHub` run on folders that are not a project yet (add-project
-/// flow). Rust-only aliases the handlers also read are listed too (`shell.openInEditor`
-/// reads `path` before `cwd`; `git.handoffThread` reads `associatedWorktreePath`).
+/// flow). Rust-only aliases the handlers also read are listed too (`git.handoffThread` reads
+/// `associatedWorktreePath`).
 pub fn client_path_fields(method: &str) -> &'static [&'static str] {
     const CWD: &[&str] = &["cwd"];
     match method {
@@ -841,7 +841,7 @@ pub fn client_path_fields(method: &str) -> &'static [&'static str] {
         | "git.resolvePullRequest"
         | "git.pullRequestSnapshot"
         | "git.preparePullRequestThread" => CWD,
-        "shell.openInEditor" => &["cwd", "path"],
+        "shell.openInEditor" => CWD,
         "projects.createLocalFilePreviewGrant" | "projects.createHtmlPreviewGrant" => &["path"],
         "git.createWorktree" | "git.removeWorktree" => &["cwd", "path"],
         "git.createDetachedWorktree" => &["cwd", "path", "copyChangesFrom"],
@@ -1452,7 +1452,7 @@ mod tests {
             &fx.state,
             CLIENT_A,
             "shell.openInEditor",
-            &json!({ "path": b_root, "editor": "vscode" }),
+            &json!({ "cwd": b_root, "editor": "vscode" }),
         )
         .is_err());
         // Add-project methods are not held to roots.

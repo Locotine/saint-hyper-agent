@@ -1292,45 +1292,8 @@ pub async fn handle_with_scope(
             }))
         }
         "shell.openInEditor" => {
-            let target = payload
-                .get("path")
-                .or_else(|| payload.get("cwd"))
-                .and_then(Value::as_str)
-                .ok_or_else(|| RpcError::new("Missing path or cwd."))?;
-            let editor = payload
-                .get("editor")
-                .and_then(Value::as_str)
-                .unwrap_or("cursor");
-            let bin = if cfg!(target_os = "windows") {
-                match editor {
-                    "vscode" | "code" => "code.cmd",
-                    "cursor" => "cursor.cmd",
-                    "windsurf" => "windsurf.cmd",
-                    "zed" => "zed.exe",
-                    _ => "cmd",
-                }
-            } else {
-                match editor {
-                    "vscode" | "code" => "code",
-                    "cursor" => "cursor",
-                    "zed" => "zed",
-                    "windsurf" => "windsurf",
-                    _ if cfg!(target_os = "macos") => "open",
-                    _ => "xdg-open",
-                }
-            };
-            let mut cmd = no_window_cmd(bin);
-            if bin == "cmd" {
-                cmd.args(["/C", "start", "", target]);
-            } else {
-                cmd.arg(target);
-            }
-            // The editor must outlive the server, which kills its own process tree on exit.
-            #[cfg(windows)]
-            cmd.creation_flags(
-                0x0800_0000 | saint_providers::process_tree::detached_creation_flags(),
-            );
-            let _ = cmd.spawn();
+            let target = req_str(&payload, "cwd")?;
+            crate::editors::open(req_str(&payload, "editor")?, target)?;
             Ok(Value::Null)
         }
 
@@ -2168,7 +2131,9 @@ pub async fn handle_with_scope(
         }
         "git.githubRepository" => {
             let cwd = req_str(&payload, "cwd")?.to_string();
-            let parsed = github_repositories(&cwd).await.into_iter().next();
+            // A folder that is no repository has none.
+            let found = github_repositories(&cwd).await.unwrap_or_default();
+            let parsed = found.into_iter().next();
             let repositories: Vec<Value> = parsed.iter().cloned().collect();
             Ok(json!({
                 "repository": parsed.unwrap_or(Value::Null),
@@ -2189,38 +2154,32 @@ pub async fn handle_with_scope(
             if method == "git.resolvePullRequest" {
                 Ok(json!({ "pullRequest": pr_obj }))
             } else {
-                let checks: Vec<Value> = raw["statusCheckRollup"]
-                    .as_array()
-                    .map(|arr| {
-                        arr.iter()
-                            .map(|c| {
-                                let conclusion = c["conclusion"]
-                                    .as_str()
-                                    .or_else(|| c["state"].as_str())
-                                    .unwrap_or("PENDING");
-                                let mapped = match conclusion {
-                                    "SUCCESS" => "success",
-                                    "FAILURE" | "ERROR" | "TIMED_OUT" => "failure",
-                                    "SKIPPED" => "skipped",
-                                    "NEUTRAL" => "neutral",
-                                    "CANCELLED" => "cancelled",
-                                    _ => "pending",
-                                };
-                                json!({
-                                    "name": c["name"].as_str().or_else(|| c["context"].as_str()).unwrap_or("check"),
-                                    "status": mapped,
-                                    "url": c["detailsUrl"].as_str().or_else(|| c["targetUrl"].as_str()),
-                                })
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                let url = pr_obj["url"].as_str().unwrap_or_default();
+                let number = pr_obj["number"].as_i64().unwrap_or_default();
+                // `https://github.com/<owner>/<name>/pull/<number>`
+                let repository = crate::pr_auto_fix::normalize_github_pull_request_url(url)
+                    .and_then(|url| {
+                        let path = url.strip_prefix("https://github.com/")?;
+                        Some(path.split_once("/pull/")?.0.to_string())
+                    });
+                let threads = match repository {
+                    Some(repository) => {
+                        crate::github::review_comments(&state, &cwd, &repository, number).await
+                    }
+                    None => Err(format!(
+                        "Could not determine the repository from the pull request URL: {url}"
+                    )),
+                };
+                let (threads, error) = match threads {
+                    Ok(threads) => (threads, None),
+                    Err(error) => (Default::default(), Some(error)),
+                };
                 Ok(json!({
                     "pullRequest": pr_obj,
-                    "checks": checks,
-                    "comments": [],
-                    "commentsTruncated": false,
-                    "commentsError": Value::Null,
+                    "checks": crate::github::shape::checks(&raw),
+                    "comments": threads.comments,
+                    "commentsTruncated": threads.truncated,
+                    "commentsError": error,
                 }))
             }
         }
@@ -2247,24 +2206,16 @@ pub async fn handle_with_scope(
             .logout(scope_ref, Some(&state.events.gitlab_auth))
             .await),
         "githubInbox.list" => {
-            let result = handle_github_inbox_list(&state, &payload).await?;
+            let result = Box::pin(state.github.list(&state, &payload)).await?;
             Ok(github_inbox_for_client(&state, scope_ref, result))
         }
-        "githubInbox.issueDetail" => handle_github_issue_detail(&state, &payload).await,
-        "githubInbox.issueComment" => handle_github_issue_comment(&state, &payload).await,
-        "pullRequests.detail" => handle_pull_request_detail(&state, &payload).await,
-        "pullRequests.diff" => handle_pull_request_diff(&state, &payload).await,
-        "pullRequests.action" => handle_pull_request_action(&state, &payload).await,
-        "pullRequests.comment" => handle_pull_request_comment(&state, &payload).await,
+        "githubInbox.issueDetail" => Ok(Box::pin(state.github.issue_detail(&state, &payload)).await?),
+        "githubInbox.issueComment" => Ok(Box::pin(state.github.issue_comment(&state, &payload)).await?),
+        "pullRequests.detail" => Ok(Box::pin(state.github.detail(&state, &payload)).await?),
+        "pullRequests.diff" => Ok(Box::pin(state.github.diff(&state, &payload)).await?),
+        "pullRequests.action" => Ok(Box::pin(state.github.action(&state, &payload)).await?),
+        "pullRequests.comment" => Ok(Box::pin(state.github.pull_request_comment(&state, &payload)).await?),
         "pullRequests.setPinned" => {
-            let project_id = req_str(&payload, "projectId")?;
-            let number = payload
-                .get("number")
-                .and_then(Value::as_i64)
-                .filter(|&n| n > 0)
-                .ok_or_else(|| {
-                    RpcError::with_code("Missing required field: number", "INVALID_INPUT")
-                })?;
             let is_pinned = payload
                 .get("isPinned")
                 .and_then(Value::as_bool)
@@ -2273,17 +2224,30 @@ pub async fn handle_with_scope(
                 .db
                 .as_ref()
                 .ok_or_else(|| RpcError::new("Saint database unavailable."))?;
-            let repository = project_repository(&state, &payload, is_pinned).await?;
-            db.lock()
+            // Clearing a pin stays possible after its remote was removed.
+            let target = state.github.target(&state, &payload, !is_pinned).await?;
+            let pinned = db
+                .lock()
                 .map_err(|_| RpcError::new("Saint database unavailable."))?
-                .set_pull_request_pin(project_id, &repository, number, is_pinned)
+                .set_pull_request_pin(
+                    &target.project.id,
+                    &target.repository,
+                    target.number,
+                    is_pinned,
+                )
                 .map_err(|e| RpcError::new(format!("Failed to persist pin: {e}")))?;
-            Ok(json!({
-                "projectId": project_id,
-                "repository": repository,
-                "number": number,
-                "isPinned": is_pinned,
-            }))
+            if !pinned {
+                return Err(RpcError::exception(
+                    "Error",
+                    format!(
+                        "A project can pin at most {} pull requests.",
+                        saint_sqlite::MAX_PROJECT_PINS
+                    ),
+                ));
+            }
+            let mut result = target.result();
+            result["isPinned"] = is_pinned.into();
+            Ok(result)
         }
         "pullRequests.getAutoFix" => {
             let thread_id = payload
@@ -2356,11 +2320,11 @@ fn parse_git_blame_porcelain(raw: &str) -> Value {
 }
 
 /// The project's GitHub repositories, the one it works with first: where its branch is
-/// pushed, then `origin`, then its other remotes.
-async fn github_repositories(cwd: &str) -> Vec<Value> {
-    let git = |args: Vec<String>| async move {
+/// pushed, then `origin`, then its other remotes. An error says the list is not complete.
+pub(crate) async fn github_repositories(cwd: &str) -> Result<Vec<Value>, String> {
+    let ask = |args: Vec<String>| async move {
         let output = tokio::time::timeout(
-            Duration::from_secs(3),
+            Duration::from_secs(10),
             no_window_cmd("git")
                 .arg("-C")
                 .arg(cwd)
@@ -2368,57 +2332,110 @@ async fn github_repositories(cwd: &str) -> Vec<Value> {
                 .kill_on_drop(true)
                 .output(),
         );
-        let output = output.await.ok()?.ok()?;
-        let answer = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        (output.status.success() && !answer.is_empty()).then_some(answer)
+        let output = output
+            .await
+            .map_err(|_| "git did not answer in time.".to_string())?
+            .map_err(|error| error.to_string())?;
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        Ok::<_, String>((output.status.code(), stdout, stderr))
     };
-    let ask = |args: &[&str]| git(args.iter().map(|arg| (*arg).to_string()).collect());
-    let remotes = ask(&["remote"]).await.unwrap_or_default();
-    let mut names: Vec<String> = Vec::new();
-    if let Some(branch) = ask(&["symbolic-ref", "--quiet", "--short", "HEAD"]).await {
-        names.extend(ask(&["config", "--get", &format!("branch.{branch}.remote")]).await);
+    let words = |args: &[&str]| args.iter().map(|arg| (*arg).to_string()).collect();
+    // Fails outside a repository, and is empty on a detached or unborn branch.
+    let branch = match ask(words(&["branch", "--show-current"])).await? {
+        (Some(0), branch, _) => branch.trim().to_string(),
+        (code, _, stderr) => return Err(failed_git("branch", code, stderr)),
+    };
+    let of_branch = match branch.as_str() {
+        "" => String::new(),
+        branch => format!("branch\\.{}\\.remote|", regex::escape(branch)),
+    };
+    let keys = format!("^({of_branch}remote\\.pushDefault|remote\\..*\\.url)$");
+    let config = match ask(words(&["config", "--null", "--get-regexp", &keys])).await? {
+        (Some(0), config, _) => config,
+        // No key matches: a repository without remotes.
+        (Some(1), out, stderr) if out.is_empty() && stderr.is_empty() => out,
+        (code, _, stderr) => return Err(failed_git("config", code, stderr)),
+    };
+    let (mut pushed_to, mut push_default) = (None, None);
+    let mut remotes: std::collections::BTreeMap<String, String> = Default::default();
+    let branch_key = format!("branch.{branch}.remote").to_lowercase();
+    for (key, value) in config.split('\0').filter_map(|it| it.split_once('\n')) {
+        let value = value.trim().to_string();
+        let lower = key.to_lowercase();
+        if value.is_empty() || value == "." {
+            continue;
+        } else if !branch.is_empty() && lower == branch_key {
+            pushed_to = Some(value);
+        } else if lower == "remote.pushdefault" {
+            push_default = Some(value);
+        } else if lower.starts_with("remote.") && lower.ends_with(".url") {
+            let name = key["remote.".len()..key.len() - ".url".len()].to_string();
+            remotes.entry(name).or_insert(value);
+        }
     }
-    names.extend(ask(&["config", "--get", "remote.pushDefault"]).await);
-    names.push("origin".to_string());
-    names.extend(remotes.lines().map(str::to_string));
+    let first = [pushed_to, push_default, Some("origin".to_string())];
+    let names = first.into_iter().flatten().chain(remotes.keys().cloned());
     let mut found: Vec<Value> = Vec::new();
     let mut seen = HashSet::new();
     for name in names {
-        if !remotes.lines().any(|remote| remote == name) || !seen.insert(name.clone()) {
-            continue;
-        }
-        // --get-url expands insteadOf locally, without contacting the remote.
-        let url = ask(&["ls-remote", "--get-url", &name]).await;
-        let Some(repository) = url.as_deref().and_then(parse_github_remote) else {
+        let Some(url) = remotes.get(&name).filter(|_| seen.insert(name.clone())) else {
             continue;
         };
+        let repository = match parse_github_remote(url) {
+            Some(repository) => Some(repository),
+            // Expands an `insteadOf` alias such as `gh:owner/name`.
+            None => match ask(words(&["remote", "get-url", &name])).await? {
+                (Some(0), url, _) => parse_github_remote(&url),
+                (code, _, stderr) => return Err(failed_git("remote", code, stderr)),
+            },
+        };
         let key = |repository: &Value| repository["nameWithOwner"].as_str().map(str::to_lowercase);
-        if !found.iter().any(|known| key(known) == key(&repository)) {
-            found.push(repository);
+        if let Some(repository) = repository {
+            if !found.iter().any(|known| key(known) == key(&repository)) {
+                found.push(repository);
+            }
         }
     }
-    found
+    Ok(found)
 }
 
-pub(super) fn parse_github_remote(remote: &str) -> Option<Value> {
-    let trimmed = remote.trim().trim_end_matches(".git");
-    let slug = if let Some(rest) = trimmed.strip_prefix("git@github.com:") {
-        rest
-    } else if let Some(rest) = trimmed.strip_prefix("https://github.com/") {
-        rest
-    } else if let Some(rest) = trimmed.strip_prefix("http://github.com/") {
-        rest
-    } else {
-        trimmed.strip_prefix("ssh://git@github.com/")?
-    };
-    let slug = slug.trim_matches('/');
-    if slug.split('/').count() < 2 {
-        return None;
+fn failed_git(command: &str, code: Option<i32>, stderr: String) -> String {
+    match (stderr.is_empty(), code) {
+        (false, _) => stderr,
+        (true, Some(code)) => format!("git {command} failed with exit code {code}."),
+        (true, None) => format!("git {command} was stopped."),
     }
-    Some(json!({
-        "nameWithOwner": slug,
-        "url": format!("https://github.com/{slug}"),
-    }))
+}
+
+/// The GitHub repository a remote address leads to. An address with a login in it is not
+/// recognized, so the login cannot spread.
+pub(crate) fn parse_github_remote(remote: &str) -> Option<Value> {
+    let trimmed = remote.trim();
+    let slug = [
+        "git@github.com:",
+        "ssh://git@github.com/",
+        "https://github.com/",
+        "git://github.com/",
+    ]
+    .iter()
+    .find_map(|prefix| {
+        let start = trimmed.get(..prefix.len())?;
+        start
+            .eq_ignore_ascii_case(prefix)
+            .then(|| &trimmed[prefix.len()..])
+    })?;
+    let slug = slug.strip_suffix('/').unwrap_or(slug);
+    let slug = match slug.len().checked_sub(4).and_then(|at| slug.get(at..)) {
+        Some(end) if end.eq_ignore_ascii_case(".git") => &slug[..slug.len() - 4],
+        _ => slug,
+    };
+    crate::pr_auto_fix::is_valid_github_repo_name_with_owner(slug).then(|| {
+        json!({
+            "nameWithOwner": slug,
+            "url": format!("https://github.com/{slug}"),
+        })
+    })
 }
 
 pub async fn list_dev_servers_values(state: &AppState, cwd_filter: Option<&str>) -> Vec<Value> {
@@ -2523,7 +2540,7 @@ pub fn handle_stream(
         }
         "projects.provisionFromGitHub" => {
             let handle = tokio::spawn(async move {
-                run_provision_github_stream(state, payload, request_id, out_tx, client_scope).await;
+                crate::github::provision(state, payload, request_id, out_tx, client_scope).await;
             });
             RpcOutcome::Stream(handle)
         }
@@ -2929,291 +2946,6 @@ async fn run_create_detached_worktree_stream(
     let _ = out_tx.send(encode_exit_ok(&request_id, Value::Null)).await;
 }
 
-async fn run_provision_github_stream(
-    state: Arc<AppState>,
-    payload: Value,
-    request_id: String,
-    out_tx: mpsc::Sender<String>,
-    client_scope: Option<String>,
-) {
-    let scope_ref = client_scope.as_deref();
-    let operation_id = payload
-        .get("operationId")
-        .and_then(Value::as_str)
-        .unwrap_or("provision")
-        .to_string();
-    let Ok(repository) = req_str(&payload, "repository").map(ToString::to_string) else {
-        let _ = out_tx
-            .send(encode_exit_err(
-                &request_id,
-                &RpcError::with_code("Missing required field: repository", "INVALID_INPUT"),
-            ))
-            .await;
-        return;
-    };
-    let Ok(dest_parent) = req_str(&payload, "destinationParent").map(ToString::to_string) else {
-        let _ = out_tx
-            .send(encode_exit_err(
-                &request_id,
-                &RpcError::with_code("Missing required field: destinationParent", "INVALID_INPUT"),
-            ))
-            .await;
-        return;
-    };
-    let Ok(dir_name) = req_str(&payload, "directoryName").map(ToString::to_string) else {
-        let _ = out_tx
-            .send(encode_exit_err(
-                &request_id,
-                &RpcError::with_code("Missing required field: directoryName", "INVALID_INPUT"),
-            ))
-            .await;
-        return;
-    };
-    let project_id = payload
-        .get("projectId")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
-        .unwrap_or_else(|| format!("project-{}", uuid::Uuid::new_v4()));
-    let new_project_space_id = payload
-        .get("newProjectSpaceId")
-        .and_then(Value::as_str)
-        .map(ToString::to_string);
-    let default_model_selection = payload
-        .get("defaultModelSelection")
-        .cloned()
-        .unwrap_or_else(|| json!({ "provider": "claudeAgent", "model": "claude-sonnet-4-6" }));
-    let created_at = payload
-        .get("createdAt")
-        .and_then(Value::as_str)
-        .map(ToString::to_string)
-        .unwrap_or_else(|| chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
-
-    let send_phase = |phase: &str, msg: &str| {
-        encode_chunk(
-            &request_id,
-            json!({
-                "operationId": operation_id,
-                "kind": "phase",
-                "phase": phase,
-                "message": msg,
-            }),
-        )
-    };
-
-    let _ = out_tx
-        .send(send_phase(
-            "validating",
-            "Validating repository and destination",
-        ))
-        .await;
-    if dir_name.contains('/') || dir_name.contains('\\') || dir_name == ".." || dir_name == "." {
-        let _ = out_tx
-            .send(encode_exit_err(
-                &request_id,
-                &RpcError::with_code("Invalid directoryName.", "INVALID_INPUT"),
-            ))
-            .await;
-        return;
-    }
-
-    let parent_path = PathBuf::from(&dest_parent);
-    if !parent_path.exists() {
-        if let Err(err) = std::fs::create_dir_all(&parent_path) {
-            let _ = out_tx
-                .send(encode_exit_err(
-                    &request_id,
-                    &RpcError::new(format!("Failed to create destination folder: {err}")),
-                ))
-                .await;
-            return;
-        }
-    }
-    let workspace_path = parent_path.join(&dir_name);
-    let workspace_root = workspace_path.to_string_lossy().to_string();
-
-    let _ = out_tx
-        .send(send_phase(
-            "resolving-access",
-            "Resolving repository access",
-        ))
-        .await;
-    let gitlab_env = state.gitlab_auth.child_env_for_scope(scope_ref).await;
-
-    let checkout_mode = if workspace_path.join(".git").exists() {
-        "reused"
-    } else {
-        if workspace_path.exists() {
-            let is_empty = std::fs::read_dir(&workspace_path)
-                .map(|mut rd| rd.next().is_none())
-                .unwrap_or(false);
-            if !is_empty {
-                let _ = out_tx
-                    .send(encode_exit_err(
-                        &request_id,
-                        &RpcError::with_code(
-                            format!(
-                                "Destination already exists and is not empty: {workspace_root}"
-                            ),
-                            "CONFLICT",
-                        ),
-                    ))
-                    .await;
-                return;
-            }
-        }
-        let _ = out_tx
-            .send(send_phase("cloning", &format!("Cloning {repository}")))
-            .await;
-        let _ = out_tx
-            .send(encode_chunk(
-                &request_id,
-                json!({
-                    "operationId": operation_id,
-                    "kind": "clone-progress",
-                    "phase": "cloning",
-                    "message": format!("Cloning into {workspace_root}..."),
-                }),
-            ))
-            .await;
-
-        let clone_url = if repository.starts_with("http://")
-            || repository.starts_with("https://")
-            || repository.starts_with("git@")
-            || repository.starts_with("ssh://")
-        {
-            repository.clone()
-        } else {
-            format!("https://github.com/{}.git", repository.trim_matches('/'))
-        };
-
-        let mut cloned = false;
-        let mut last_err = String::new();
-        // Prefer `gh repo clone` for owner/repo slugs when `gh` is available.
-        if !repository.contains("://") && !repository.starts_with("git@") {
-            let mut gh_cmd = no_window_cmd("gh");
-            gh_cmd.args(["repo", "clone", &repository, &workspace_root]);
-            for (k, v) in &gitlab_env {
-                gh_cmd.env(k, v);
-            }
-            if let Ok(Ok(out)) =
-                tokio::time::timeout(Duration::from_secs(180), gh_cmd.output()).await
-            {
-                if out.status.success() {
-                    cloned = true;
-                } else {
-                    last_err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                }
-            }
-        }
-        if !cloned {
-            let mut git_cmd = no_window_cmd("git");
-            git_cmd.args(["clone", &clone_url, &workspace_root]);
-            for (k, v) in &gitlab_env {
-                git_cmd.env(k, v);
-            }
-            match tokio::time::timeout(Duration::from_secs(180), git_cmd.output()).await {
-                Ok(Ok(out)) if out.status.success() => {}
-                Ok(Ok(out)) => {
-                    let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                    let err_str = if !msg.is_empty() {
-                        msg
-                    } else if !last_err.is_empty() {
-                        last_err
-                    } else {
-                        "git clone failed.".to_string()
-                    };
-                    state
-                        .gitlab_auth
-                        .mark_expired_if_needed(scope_ref, &err_str);
-                    let _ = out_tx
-                        .send(encode_exit_err(&request_id, &RpcError::new(err_str)))
-                        .await;
-                    return;
-                }
-                Ok(Err(e)) => {
-                    let _ = out_tx
-                        .send(encode_exit_err(
-                            &request_id,
-                            &RpcError::new(format!("Failed to execute git clone: {e}")),
-                        ))
-                        .await;
-                    return;
-                }
-                Err(_) => {
-                    let _ = out_tx
-                        .send(encode_exit_err(
-                            &request_id,
-                            &RpcError::new("Repository clone timed out."),
-                        ))
-                        .await;
-                    return;
-                }
-            }
-        }
-        "created"
-    };
-
-    let _ = out_tx
-        .send(send_phase("verifying", "Verifying repository checkout"))
-        .await;
-    if !saint_git::git_is_repo(&workspace_path) {
-        let _ = out_tx
-            .send(encode_exit_err(
-                &request_id,
-                &RpcError::new("Cloned folder is not a valid git repository."),
-            ))
-            .await;
-        return;
-    }
-
-    let _ = out_tx
-        .send(send_phase("registering", "Registering project"))
-        .await;
-    let mut final_project_id = project_id.clone();
-    let existing_id = state.db.as_ref().and_then(|db_mutex| {
-        let db = db_mutex.lock().ok()?;
-        db.find_project_by_workspace_root(&workspace_root)
-            .ok()
-            .flatten()
-    });
-    if let Some(existing) = existing_id {
-        final_project_id = existing;
-    } else {
-        let _ = crate::rpc::orchestration::dispatch_command(
-            state.clone(),
-            json!({
-                "type": "project.create",
-                "projectId": final_project_id,
-                "kind": "project",
-                "title": dir_name,
-                "workspaceRoot": workspace_root,
-                "defaultModelSelection": default_model_selection,
-                "spaceId": new_project_space_id,
-                "createdAt": created_at,
-            }),
-        )
-        .await;
-    }
-
-    let _ = out_tx
-        .send(encode_chunk(
-            &request_id,
-            json!({
-                "operationId": operation_id,
-                "kind": "completed",
-                "result": {
-                    "operationId": operation_id,
-                    "repository": repository,
-                    "workspaceRoot": workspace_root,
-                    "projectId": final_project_id,
-                    "checkout": checkout_mode,
-                }
-            }),
-        ))
-        .await;
-    let _ = out_tx.send(encode_exit_ok(&request_id, Value::Null)).await;
-}
 
 // ---------------------------------------------------------------------------
 // GitHub Inbox & Pull Requests RPC implementations
@@ -3323,397 +3055,6 @@ fn map_gh_resolved_pr(raw: &Value) -> Value {
     })
 }
 
-fn map_gh_actor(raw: &Value) -> Value {
-    let Some(obj) = raw.as_object() else {
-        return Value::Null;
-    };
-    let Some(login) = obj
-        .get("login")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-    else {
-        return Value::Null;
-    };
-    json!({
-        "login": login,
-        "name": obj.get("name").and_then(Value::as_str).filter(|s| !s.is_empty()),
-        "avatarUrl": obj.get("avatarUrl").or_else(|| obj.get("avatar_url")).and_then(Value::as_str),
-        "url": obj.get("url").or_else(|| obj.get("html_url")).and_then(Value::as_str),
-    })
-}
-
-fn map_gh_labels(raw: &Value) -> Vec<Value> {
-    raw.as_array()
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|l| {
-                    let name = l["name"].as_str()?.trim();
-                    if name.is_empty() {
-                        return None;
-                    }
-                    Some(json!({
-                        "name": name,
-                        "color": l["color"].as_str(),
-                    }))
-                })
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-fn map_gh_actors(raw: &Value) -> Vec<Value> {
-    raw.as_array()
-        .map(|arr| {
-            arr.iter()
-                .map(map_gh_actor)
-                .filter(|v| !v.is_null())
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-fn map_check_status(raw: &str) -> &'static str {
-    match raw.to_ascii_uppercase().as_str() {
-        "SUCCESS" => "success",
-        "FAILURE" | "ERROR" | "TIMED_OUT" | "ACTION_REQUIRED" | "STARTUP_FAILURE" => "failure",
-        "SKIPPED" => "skipped",
-        "NEUTRAL" | "STALE" => "neutral",
-        "CANCELLED" => "cancelled",
-        _ => "pending",
-    }
-}
-
-fn resolve_project_context(state: &AppState, project_id: &str) -> (String, String) {
-    if let Some(db_mutex) = &state.db {
-        if let Ok(db) = db_mutex.lock() {
-            if let Ok(Some(proj)) = db.get_project_json(project_id) {
-                let title = proj["title"]
-                    .as_str()
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or(project_id)
-                    .to_string();
-                let root = proj["workspaceRoot"]
-                    .as_str()
-                    .filter(|s| !s.trim().is_empty())
-                    .map(ToString::to_string)
-                    .unwrap_or_else(|| state.config.cwd.to_string_lossy().to_string());
-                return (title, root);
-            }
-        }
-    }
-    (
-        project_id.to_string(),
-        state.config.cwd.to_string_lossy().to_string(),
-    )
-}
-
-async fn handle_github_inbox_list(state: &AppState, payload: &Value) -> Result<Value, RpcError> {
-    let wanted_state = payload
-        .get("state")
-        .and_then(Value::as_str)
-        .unwrap_or("open");
-    let gh_state = if wanted_state == "closed" {
-        "closed"
-    } else {
-        "open"
-    };
-
-    let viewer_login = tokio::time::timeout(
-        Duration::from_secs(4),
-        no_window_cmd("gh")
-            .args(["api", "user", "--jq", ".login"])
-            .output(),
-    )
-    .await
-    .ok()
-    .and_then(Result::ok)
-    .filter(|out| out.status.success())
-    .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
-    .filter(|login| !login.is_empty());
-
-    type InboxProjectList = Vec<(String, String, String)>;
-    type InboxPinSet = HashSet<(String, String, i64)>;
-    let (projects, pins): (InboxProjectList, InboxPinSet) = {
-        let mut projs = Vec::new();
-        let mut pin_set = HashSet::new();
-        if let Some(db_mutex) = &state.db {
-            if let Ok(db) = db_mutex.lock() {
-                if let Ok(list) = db.list_projects_json() {
-                    for p in list {
-                        if let (Some(id), Some(title), Some(root)) = (
-                            p["id"].as_str(),
-                            p["title"].as_str(),
-                            p["workspaceRoot"].as_str(),
-                        ) {
-                            if !id.is_empty() && !title.is_empty() && !root.is_empty() {
-                                projs.push((id.to_string(), title.to_string(), root.to_string()));
-                            }
-                        }
-                    }
-                }
-                if let Ok(ps) = db.list_pull_request_pins() {
-                    pin_set = ps;
-                }
-            }
-        }
-        (projs, pin_set)
-    };
-
-    // Group projects by their GitHub `owner/repo` slug.
-    let mut repo_projects: HashMap<String, Vec<(String, String)>> = HashMap::new();
-    let settings = super::server_and_provider::load_settings(state);
-    let per_project = match settings["githubInboxIncludeUpstreams"] == true {
-        true => usize::MAX,
-        false => 1,
-    };
-    for (id, title, root) in projects {
-        for parsed in github_repositories(&root).await.iter().take(per_project) {
-            if let Some(slug) = parsed["nameWithOwner"].as_str() {
-                repo_projects
-                    .entry(slug.to_string())
-                    .or_default()
-                    .push((id.clone(), title.clone()));
-            }
-        }
-    }
-
-    let mut items: Vec<Value> = Vec::new();
-    let mut errors: Vec<Value> = Vec::new();
-    let mut batches: Vec<Value> = Vec::new();
-    let mut review_requested_count: usize = 0;
-    let now_iso = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-
-    if viewer_login.is_some() {
-        for (repo, projs) in repo_projects {
-            let Some((primary_id, primary_title)) = projs.first().cloned() else {
-                continue;
-            };
-            let repo_key = repo.to_ascii_lowercase();
-            let pr_out = tokio::time::timeout(
-                Duration::from_secs(10),
-                no_window_cmd("gh")
-                    .args([
-                        "pr",
-                        "list",
-                        "--repo",
-                        &repo,
-                        "--state",
-                        gh_state,
-                        "--limit",
-                        "30",
-                        "--json",
-                        "number,title,url,author,headRefName,baseRefName,state,isDraft,additions,deletions,createdAt,updatedAt,reviewDecision,reviewRequests,labels,assignees,comments,mergeable",
-                    ])
-                    .output(),
-            )
-            .await;
-
-            match pr_out {
-                Ok(Ok(o)) if o.status.success() => {
-                    let prs: Vec<Value> = serde_json::from_slice(&o.stdout).unwrap_or_default();
-                    for pr in prs {
-                        let number = pr["number"].as_i64().unwrap_or(0);
-                        let title = pr["title"].as_str().unwrap_or("").trim();
-                        let url = pr["url"].as_str().unwrap_or("").trim();
-                        if number <= 0 || title.is_empty() || url.is_empty() {
-                            continue;
-                        }
-                        let author = map_gh_actor(&pr["author"]);
-                        let assignees = map_gh_actors(&pr["assignees"]);
-                        let authored = viewer_login
-                            .as_deref()
-                            .is_some_and(|v| author["login"].as_str() == Some(v));
-                        let assigned = viewer_login.as_deref().is_some_and(|v| {
-                            assignees.iter().any(|a| a["login"].as_str() == Some(v))
-                        });
-                        let review_requested = viewer_login.as_deref().is_some_and(|v| {
-                            pr["reviewRequests"]
-                                .as_array()
-                                .is_some_and(|rr| rr.iter().any(|r| r["login"].as_str() == Some(v)))
-                        });
-                        if gh_state == "open" && review_requested {
-                            review_requested_count += 1;
-                        }
-                        let pr_state = match pr["state"].as_str().unwrap_or("OPEN") {
-                            "MERGED" => "merged",
-                            "CLOSED" => "closed",
-                            _ => "open",
-                        };
-                        let mergeability = match pr["mergeable"].as_str().unwrap_or("UNKNOWN") {
-                            "MERGEABLE" => "mergeable",
-                            "CONFLICTING" => "conflicting",
-                            _ => "unknown",
-                        };
-                        let contexts: Vec<Value> = projs
-                            .iter()
-                            .map(|(pid, ptitle)| {
-                                json!({
-                                    "projectId": pid,
-                                    "projectTitle": ptitle,
-                                    "isPinned": pins.contains(&(pid.clone(), repo_key.clone(), number)),
-                                })
-                            })
-                            .collect();
-                        let is_pinned =
-                            pins.contains(&(primary_id.clone(), repo_key.clone(), number));
-                        items.push(json!({
-                            "kind": "pullRequest",
-                            "projectId": primary_id,
-                            "projectTitle": primary_title,
-                            "projectContexts": contexts,
-                            "repository": repo,
-                            "number": number,
-                            "title": title,
-                            "url": url,
-                            "author": author,
-                            "headBranch": pr["headRefName"].as_str().filter(|s| !s.is_empty()).unwrap_or("HEAD"),
-                            "baseBranch": pr["baseRefName"].as_str().filter(|s| !s.is_empty()).unwrap_or("main"),
-                            "state": pr_state,
-                            "isDraft": pr["isDraft"].as_bool().unwrap_or(false),
-                            "additions": pr["additions"].as_u64().unwrap_or(0),
-                            "deletions": pr["deletions"].as_u64().unwrap_or(0),
-                            "createdAt": pr["createdAt"].as_str().unwrap_or(&now_iso),
-                            "updatedAt": pr["updatedAt"].as_str().unwrap_or(&now_iso),
-                            "reviewDecision": pr["reviewDecision"].as_str().filter(|s| !s.is_empty()),
-                            "viewerReviewRequested": review_requested,
-                            "isPinned": is_pinned,
-                            "mergeability": mergeability,
-                            "stack": Value::Null,
-                            "labels": map_gh_labels(&pr["labels"]),
-                            "commentCount": pr["comments"].as_array().map(|a| a.len()).unwrap_or(0),
-                            "assignees": assignees,
-                            "viewerInvolvement": {
-                                "authored": authored,
-                                "assigned": assigned,
-                                "involved": authored || assigned || review_requested,
-                            }
-                        }));
-                    }
-                }
-                Ok(Ok(o)) => {
-                    let msg = String::from_utf8_lossy(&o.stderr).trim().to_string();
-                    errors.push(json!({
-                        "projectId": primary_id,
-                        "projectTitle": primary_title,
-                        "repository": repo,
-                        "message": if msg.is_empty() { "Failed to query pull requests".to_string() } else { msg },
-                        "reason": "unavailable",
-                        "retryAt": Value::Null,
-                        "showingCachedData": false,
-                    }));
-                }
-                _ => {}
-            }
-
-            let issue_out = tokio::time::timeout(
-                Duration::from_secs(10),
-                no_window_cmd("gh")
-                    .args([
-                        "issue",
-                        "list",
-                        "--repo",
-                        &repo,
-                        "--state",
-                        gh_state,
-                        "--limit",
-                        "30",
-                        "--json",
-                        "number,title,url,author,state,stateReason,labels,assignees,comments,createdAt,updatedAt,closedAt",
-                    ])
-                    .output(),
-            )
-            .await;
-
-            if let Ok(Ok(o)) = issue_out {
-                if o.status.success() {
-                    let issues: Vec<Value> = serde_json::from_slice(&o.stdout).unwrap_or_default();
-                    for issue in issues {
-                        let number = issue["number"].as_i64().unwrap_or(0);
-                        let title = issue["title"].as_str().unwrap_or("").trim();
-                        let url = issue["url"].as_str().unwrap_or("").trim();
-                        if number <= 0 || title.is_empty() || url.is_empty() {
-                            continue;
-                        }
-                        let author = map_gh_actor(&issue["author"]);
-                        let assignees = map_gh_actors(&issue["assignees"]);
-                        let authored = viewer_login
-                            .as_deref()
-                            .is_some_and(|v| author["login"].as_str() == Some(v));
-                        let assigned = viewer_login.as_deref().is_some_and(|v| {
-                            assignees.iter().any(|a| a["login"].as_str() == Some(v))
-                        });
-                        let st_str = match issue["state"].as_str().unwrap_or("OPEN") {
-                            "CLOSED" => "closed",
-                            _ => "open",
-                        };
-                        let state_reason = match issue["stateReason"].as_str() {
-                            Some("COMPLETED") => Value::String("completed".to_string()),
-                            Some("NOT_PLANNED") => Value::String("not-planned".to_string()),
-                            Some("DUPLICATE") => Value::String("duplicate".to_string()),
-                            _ => Value::Null,
-                        };
-                        let contexts: Vec<Value> = projs
-                            .iter()
-                            .map(|(pid, ptitle)| {
-                                json!({
-                                    "projectId": pid,
-                                    "projectTitle": ptitle,
-                                    "isPinned": pins.contains(&(pid.clone(), repo_key.clone(), number)),
-                                })
-                            })
-                            .collect();
-                        let is_pinned =
-                            pins.contains(&(primary_id.clone(), repo_key.clone(), number));
-                        items.push(json!({
-                            "kind": "issue",
-                            "projectId": primary_id,
-                            "projectTitle": primary_title,
-                            "projectContexts": contexts,
-                            "repository": repo,
-                            "number": number,
-                            "title": title,
-                            "url": url,
-                            "author": author,
-                            "state": st_str,
-                            "stateReason": state_reason,
-                            "labels": map_gh_labels(&issue["labels"]),
-                            "assignees": assignees,
-                            "commentCount": issue["comments"].as_array().map(|a| a.len()).unwrap_or(0),
-                            "createdAt": issue["createdAt"].as_str().unwrap_or(&now_iso),
-                            "updatedAt": issue["updatedAt"].as_str().unwrap_or(&now_iso),
-                            "closedAt": issue["closedAt"].as_str().filter(|s| !s.is_empty()),
-                            "isPinned": is_pinned,
-                            "viewerInvolvement": {
-                                "authored": authored,
-                                "assigned": assigned,
-                                "involved": authored || assigned,
-                            }
-                        }));
-                    }
-                }
-            }
-
-            batches.push(json!({
-                "repository": repo,
-                "projectIds": projs.iter().map(|(id, _)| id).collect::<Vec<_>>(),
-                "truncatedPullRequests": false,
-                "truncatedIssues": false,
-                "fetchedAt": now_iso,
-            }));
-        }
-    }
-
-    Ok(json!({
-        "viewer": viewer_login.map(Value::String).unwrap_or(Value::Null),
-        "items": items,
-        "errors": errors,
-        "repositoryBatches": batches,
-        "rateLimit": Value::Null,
-        "reviewRequestedCount": review_requested_count,
-        "reviewRequestedCountIncomplete": !errors.is_empty(),
-    }))
-}
-
 /// The inbox as the requesting client may see it: unchanged on an unscoped server, scoped to
 /// the client's own projects on a client-scoped one.
 fn github_inbox_for_client(state: &AppState, scope_ref: Option<&str>, result: Value) -> Value {
@@ -3753,542 +3094,6 @@ fn scope_github_inbox_to_client(
         });
     }
     result
-}
-
-async fn handle_github_issue_detail(state: &AppState, payload: &Value) -> Result<Value, RpcError> {
-    let project_id = req_str(payload, "projectId")?;
-    let repository = req_str(payload, "repository")?;
-    let number = payload
-        .get("number")
-        .and_then(Value::as_u64)
-        .filter(|&n| n > 0)
-        .ok_or_else(|| RpcError::with_code("Missing required field: number", "INVALID_INPUT"))?;
-    let (project_title, workspace_root) = resolve_project_context(state, project_id);
-
-    let out = tokio::time::timeout(
-        Duration::from_secs(12),
-        no_window_cmd("gh")
-            .args([
-                "issue",
-                "view",
-                &number.to_string(),
-                "--repo",
-                repository,
-                "--json",
-                "number,title,url,author,state,stateReason,labels,assignees,body,comments,createdAt,updatedAt,closedAt",
-            ])
-            .output(),
-    )
-    .await
-    .map_err(|_| RpcError::new("Timed out querying GitHub issue."))?
-    .map_err(|e| RpcError::new(format!("Failed to execute gh CLI: {e}")))?;
-
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(RpcError::new(if stderr.is_empty() {
-            "Failed to fetch GitHub issue detail.".to_string()
-        } else {
-            stderr
-        }));
-    }
-    let raw: Value = serde_json::from_slice(&out.stdout)
-        .map_err(|e| RpcError::new(format!("Invalid gh issue JSON: {e}")))?;
-    let now_iso = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-    let comments: Vec<Value> = raw["comments"]
-        .as_array()
-        .map(|arr| {
-            arr.iter()
-                .enumerate()
-                .map(|(idx, c)| {
-                    json!({
-                        "id": c["id"].as_str().filter(|s| !s.is_empty()).map(ToString::to_string).unwrap_or_else(|| format!("issue-comment-{idx}")),
-                        "kind": "issue-comment",
-                        "author": map_gh_actor(&c["author"]),
-                        "body": c["body"].as_str().unwrap_or(""),
-                        "createdAt": c["createdAt"].as_str().unwrap_or(&now_iso),
-                        "updatedAt": c["updatedAt"].as_str().filter(|s| !s.is_empty()),
-                        "url": c["url"].as_str(),
-                        "path": Value::Null,
-                        "reviewState": Value::Null,
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    let state_reason = match raw["stateReason"].as_str() {
-        Some("COMPLETED") => Value::String("completed".to_string()),
-        Some("NOT_PLANNED") => Value::String("not-planned".to_string()),
-        Some("DUPLICATE") => Value::String("duplicate".to_string()),
-        _ => Value::Null,
-    };
-
-    Ok(json!({
-        "projectId": project_id,
-        "projectTitle": project_title,
-        "workspaceRoot": workspace_root,
-        "repository": repository,
-        "number": number,
-        "title": raw["title"].as_str().filter(|s| !s.is_empty()).unwrap_or("Issue"),
-        "url": raw["url"].as_str().unwrap_or(""),
-        "author": map_gh_actor(&raw["author"]),
-        "state": if raw["state"].as_str() == Some("CLOSED") { "closed" } else { "open" },
-        "stateReason": state_reason,
-        "labels": map_gh_labels(&raw["labels"]),
-        "assignees": map_gh_actors(&raw["assignees"]),
-        "commentCount": comments.len(),
-        "createdAt": raw["createdAt"].as_str().unwrap_or(&now_iso),
-        "updatedAt": raw["updatedAt"].as_str().unwrap_or(&now_iso),
-        "closedAt": raw["closedAt"].as_str().filter(|s| !s.is_empty()),
-        "body": raw["body"].as_str().unwrap_or(""),
-        "comments": comments,
-        "commentsTruncated": false,
-    }))
-}
-
-async fn handle_github_issue_comment(state: &AppState, payload: &Value) -> Result<Value, RpcError> {
-    let project_id = req_str(payload, "projectId")?;
-    let repository = req_str(payload, "repository")?;
-    let body = req_str(payload, "body")?;
-    let number = payload
-        .get("number")
-        .and_then(Value::as_u64)
-        .filter(|&n| n > 0)
-        .ok_or_else(|| RpcError::with_code("Missing required field: number", "INVALID_INPUT"))?;
-    let (_, workspace_root) = resolve_project_context(state, project_id);
-
-    let out = tokio::time::timeout(
-        Duration::from_secs(15),
-        no_window_cmd("gh")
-            .args([
-                "issue",
-                "comment",
-                &number.to_string(),
-                "--repo",
-                repository,
-                "--body",
-                body,
-            ])
-            .output(),
-    )
-    .await
-    .map_err(|_| RpcError::new("Timed out posting GitHub issue comment."))?
-    .map_err(|e| RpcError::new(format!("Failed to execute gh CLI: {e}")))?;
-
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(RpcError::new(if stderr.is_empty() {
-            "Failed to post issue comment.".to_string()
-        } else {
-            stderr
-        }));
-    }
-    Ok(json!({
-        "projectId": project_id,
-        "repository": repository,
-        "number": number,
-        "workspaceRoot": workspace_root,
-    }))
-}
-
-async fn project_repository(
-    state: &AppState,
-    payload: &Value,
-    require_remote: bool,
-) -> Result<String, RpcError> {
-    let project_id = req_str(payload, "projectId")?;
-    let repository = req_str(payload, "repository")?.trim();
-    if !crate::pr_auto_fix::is_valid_github_repo_name_with_owner(repository) {
-        return Err(RpcError::new("Invalid GitHub repository identity."));
-    }
-    let db = state
-        .db
-        .as_ref()
-        .ok_or_else(|| RpcError::new("Saint database unavailable."))?;
-    let project = db
-        .lock()
-        .map_err(|_| RpcError::new("Saint database unavailable."))?
-        .get_project_json(project_id)
-        .map_err(|e| RpcError::new(e.to_string()))?
-        .filter(|p| p["kind"] == "project")
-        .ok_or_else(|| RpcError::new("Project not found."))?;
-    // Clearing a pin remains possible after its remote was removed.
-    let repository = if require_remote {
-        let cwd = req_str(&project, "workspaceRoot")?;
-        let output = tokio::time::timeout(
-            Duration::from_secs(3),
-            no_window_cmd("git")
-                .args(["-C", cwd, "remote", "-v"])
-                .stdin(std::process::Stdio::null())
-                .kill_on_drop(true)
-                .output(),
-        )
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .filter(|out| out.status.success())
-        .ok_or_else(|| RpcError::new("GitHub repository inventory is unavailable."))?;
-        String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .filter_map(|line| parse_github_remote(line.split_whitespace().nth(1)?))
-            .find_map(|remote| {
-                remote["nameWithOwner"]
-                    .as_str()
-                    .filter(|slug| slug.eq_ignore_ascii_case(repository))
-                    .map(str::to_string)
-            })
-            .ok_or_else(|| {
-                RpcError::exception("Error", "GitHub repository does not belong to the selected project.")
-            })?
-    } else {
-        repository.to_string()
-    };
-    Ok(repository)
-}
-
-async fn handle_pull_request_detail(state: &AppState, payload: &Value) -> Result<Value, RpcError> {
-    let project_id = req_str(payload, "projectId")?;
-    let repository = &project_repository(state, payload, true).await?;
-    let number = payload
-        .get("number")
-        .and_then(Value::as_u64)
-        .filter(|&n| n > 0)
-        .ok_or_else(|| RpcError::with_code("Missing required field: number", "INVALID_INPUT"))?;
-    let (project_title, workspace_root) = resolve_project_context(state, project_id);
-
-    let out = tokio::time::timeout(
-        Duration::from_secs(15),
-        no_window_cmd("gh")
-            .args([
-                "pr",
-                "view",
-                &number.to_string(),
-                "--repo",
-                repository,
-                "--json",
-                "number,title,body,url,author,state,isDraft,mergeable,mergeStateStatus,reviewDecision,additions,deletions,changedFiles,headRefName,baseRefName,createdAt,updatedAt,mergedAt,closedAt,maintainerCanModify,reviewRequests,labels,statusCheckRollup,comments,reviews,commits",
-            ])
-            .output(),
-    )
-    .await
-    .map_err(|_| RpcError::new("Timed out querying pull request detail."))?
-    .map_err(|e| RpcError::new(format!("Failed to execute gh CLI: {e}")))?;
-
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(RpcError::new(if stderr.is_empty() {
-            "Failed to fetch pull request detail.".to_string()
-        } else {
-            stderr
-        }));
-    }
-    let raw: Value = serde_json::from_slice(&out.stdout)
-        .map_err(|e| RpcError::new(format!("Invalid gh pr detail JSON: {e}")))?;
-    let now_iso = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-
-    let pr_state = match raw["state"].as_str().unwrap_or("OPEN") {
-        "MERGED" => "merged",
-        "CLOSED" => "closed",
-        _ => "open",
-    };
-    let mergeability = match raw["mergeable"].as_str().unwrap_or("UNKNOWN") {
-        "MERGEABLE" => "mergeable",
-        "CONFLICTING" => "conflicting",
-        _ => "unknown",
-    };
-    let checks: Vec<Value> = raw["statusCheckRollup"]
-        .as_array()
-        .map(|arr| {
-            arr.iter()
-                .map(|c| {
-                    let conclusion = c["conclusion"]
-                        .as_str()
-                        .or_else(|| c["state"].as_str())
-                        .unwrap_or("PENDING");
-                    json!({
-                        "name": c["name"].as_str().or_else(|| c["context"].as_str()).filter(|s| !s.is_empty()).unwrap_or("check"),
-                        "status": map_check_status(conclusion),
-                        "description": c["description"].as_str(),
-                        "url": c["detailsUrl"].as_str().or_else(|| c["targetUrl"].as_str()),
-                        "startedAt": c["startedAt"].as_str().filter(|s| !s.is_empty()),
-                        "completedAt": c["completedAt"].as_str().filter(|s| !s.is_empty()),
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-
-    let mut comments: Vec<Value> = Vec::new();
-    if let Some(arr) = raw["comments"].as_array() {
-        for (idx, c) in arr.iter().enumerate() {
-            comments.push(json!({
-                "id": c["id"].as_str().filter(|s| !s.is_empty()).map(ToString::to_string).unwrap_or_else(|| format!("comment-{idx}")),
-                "kind": "issue-comment",
-                "author": map_gh_actor(&c["author"]),
-                "body": c["body"].as_str().unwrap_or(""),
-                "createdAt": c["createdAt"].as_str().unwrap_or(&now_iso),
-                "updatedAt": c["updatedAt"].as_str().filter(|s| !s.is_empty()),
-                "url": c["url"].as_str(),
-                "path": Value::Null,
-                "reviewState": Value::Null,
-            }));
-        }
-    }
-    if let Some(arr) = raw["reviews"].as_array() {
-        for (idx, r) in arr.iter().enumerate() {
-            let body = r["body"].as_str().unwrap_or("");
-            let rev_state = r["state"].as_str();
-            if body.is_empty() && rev_state.is_none() {
-                continue;
-            }
-            comments.push(json!({
-                "id": r["id"].as_str().filter(|s| !s.is_empty()).map(ToString::to_string).unwrap_or_else(|| format!("review-{idx}")),
-                "kind": "review",
-                "author": map_gh_actor(&r["author"]),
-                "body": body,
-                "createdAt": r["submittedAt"].as_str().unwrap_or(&now_iso),
-                "updatedAt": Value::Null,
-                "url": r["url"].as_str(),
-                "path": Value::Null,
-                "reviewState": rev_state,
-            }));
-        }
-    }
-
-    let commits: Vec<Value> = raw["commits"]
-        .as_array()
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|c| {
-                    let oid = c["oid"].as_str()?.trim();
-                    if oid.is_empty() {
-                        return None;
-                    }
-                    let authors: Vec<Value> = c["authors"]
-                        .as_array()
-                        .map(|aa| {
-                            aa.iter()
-                                .map(|a| {
-                                    json!({
-                                        "login": a["login"].as_str().filter(|s| !s.is_empty()),
-                                        "name": a["name"].as_str(),
-                                        "avatarUrl": Value::Null,
-                                        "url": Value::Null,
-                                    })
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    Some(json!({
-                        "oid": oid,
-                        "messageHeadline": c["messageHeadline"].as_str().unwrap_or(""),
-                        "messageBody": c["messageBody"].as_str().unwrap_or(""),
-                        "committedDate": c["committedDate"].as_str().unwrap_or(&now_iso),
-                        "authors": authors,
-                    }))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-
-    Ok(json!({
-        "projectId": project_id,
-        "projectTitle": project_title,
-        "workspaceRoot": workspace_root,
-        "repository": repository,
-        "number": number,
-        "title": raw["title"].as_str().filter(|s| !s.is_empty()).unwrap_or("Pull Request"),
-        "body": raw["body"].as_str().unwrap_or(""),
-        "url": raw["url"].as_str().unwrap_or(""),
-        "author": map_gh_actor(&raw["author"]),
-        "state": pr_state,
-        "isDraft": raw["isDraft"].as_bool().unwrap_or(false),
-        "mergeable": raw["mergeable"].as_str(),
-        "mergeability": mergeability,
-        "mergeStateStatus": raw["mergeStateStatus"].as_str(),
-        "reviewDecision": raw["reviewDecision"].as_str().filter(|s| !s.is_empty()),
-        "additions": raw["additions"].as_u64().unwrap_or(0),
-        "deletions": raw["deletions"].as_u64().unwrap_or(0),
-        "changedFiles": raw["changedFiles"].as_u64().unwrap_or(0),
-        "headBranch": raw["headRefName"].as_str().filter(|s| !s.is_empty()).unwrap_or("HEAD"),
-        "baseBranch": raw["baseRefName"].as_str().filter(|s| !s.is_empty()).unwrap_or("main"),
-        "createdAt": raw["createdAt"].as_str().unwrap_or(&now_iso),
-        "updatedAt": raw["updatedAt"].as_str().unwrap_or(&now_iso),
-        "mergedAt": raw["mergedAt"].as_str().filter(|s| !s.is_empty()),
-        "closedAt": raw["closedAt"].as_str().filter(|s| !s.is_empty()),
-        "maintainerCanModify": raw["maintainerCanModify"].as_bool().unwrap_or(false),
-        "reviewers": map_gh_actors(&raw["reviewRequests"]),
-        "labels": map_gh_labels(&raw["labels"]),
-        "checks": checks,
-        "comments": comments,
-        "commentsTruncated": false,
-        "commentsIncomplete": false,
-        "commits": commits,
-        "mergeCapabilities": {
-            "merge": true,
-            "squash": true,
-            "rebase": true,
-            "deleteBranchOnMerge": false,
-        },
-        "stack": Value::Null,
-        "stackMetadataIncomplete": false,
-    }))
-}
-
-async fn handle_pull_request_diff(state: &AppState, payload: &Value) -> Result<Value, RpcError> {
-    let repository = &project_repository(state, payload, true).await?;
-    let number = payload
-        .get("number")
-        .and_then(Value::as_u64)
-        .filter(|&n| n > 0)
-        .ok_or_else(|| RpcError::with_code("Missing required field: number", "INVALID_INPUT"))?;
-
-    let out = tokio::time::timeout(
-        Duration::from_secs(15),
-        no_window_cmd("gh")
-            .args(["pr", "diff", &number.to_string(), "--repo", repository])
-            .output(),
-    )
-    .await
-    .map_err(|_| RpcError::new("Timed out fetching pull request diff."))?
-    .map_err(|e| RpcError::new(format!("Failed to execute gh CLI: {e}")))?;
-
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(RpcError::new(if stderr.is_empty() {
-            "Failed to fetch pull request diff.".to_string()
-        } else {
-            stderr
-        }));
-    }
-    let raw = String::from_utf8_lossy(&out.stdout).to_string();
-    const MAX_DIFF: usize = 2_000_000;
-    let (patch, truncated) = if raw.len() > MAX_DIFF {
-        let mut end = MAX_DIFF;
-        while end > 0 && !raw.is_char_boundary(end) {
-            end -= 1;
-        }
-        (raw[..end].to_string(), true)
-    } else {
-        (raw, false)
-    };
-    Ok(json!({ "patch": patch, "truncated": truncated }))
-}
-
-async fn handle_pull_request_action(state: &AppState, payload: &Value) -> Result<Value, RpcError> {
-    let project_id = req_str(payload, "projectId")?;
-    let repository = &project_repository(state, payload, true).await?;
-    let action = req_str(payload, "action")?;
-    let number = payload
-        .get("number")
-        .and_then(Value::as_u64)
-        .filter(|&n| n > 0)
-        .ok_or_else(|| RpcError::with_code("Missing required field: number", "INVALID_INPUT"))?;
-    let merge_method = payload.get("mergeMethod").and_then(Value::as_str);
-    let (_, workspace_root) = resolve_project_context(state, project_id);
-
-    let num_str = number.to_string();
-    let mut args: Vec<&str> = match action {
-        "merge" => {
-            let mut a = vec!["pr", "merge", &num_str, "--repo", repository];
-            match merge_method {
-                Some("squash") => a.push("--squash"),
-                Some("rebase") => a.push("--rebase"),
-                _ => a.push("--merge"),
-            }
-            a
-        }
-        "ready" => vec!["pr", "ready", &num_str, "--repo", repository],
-        "draft" => vec!["pr", "ready", "--undo", &num_str, "--repo", repository],
-        "close" => vec!["pr", "close", &num_str, "--repo", repository],
-        "reopen" => vec!["pr", "reopen", &num_str, "--repo", repository],
-        other => {
-            return Err(RpcError::with_code(
-                format!("Unsupported pull request action: {other}"),
-                "INVALID_INPUT",
-            ));
-        }
-    };
-    let _ = &mut args;
-
-    let out = tokio::time::timeout(
-        Duration::from_secs(20),
-        no_window_cmd("gh").args(&args).output(),
-    )
-    .await
-    .map_err(|_| RpcError::new("Timed out executing pull request action."))?
-    .map_err(|e| RpcError::new(format!("Failed to execute gh CLI: {e}")))?;
-
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(RpcError::new(if stderr.is_empty() {
-            format!("Pull request action '{action}' failed.")
-        } else {
-            stderr
-        }));
-    }
-    let merge_outcome = if action == "merge" {
-        let stdout = String::from_utf8_lossy(&out.stdout).to_lowercase();
-        if stdout.contains("queue") || stdout.contains("enqueued") {
-            Value::String("enqueued".to_string())
-        } else {
-            Value::String("merged".to_string())
-        }
-    } else {
-        Value::Null
-    };
-    Ok(json!({
-        "projectId": project_id,
-        "repository": repository,
-        "number": number,
-        "workspaceRoot": workspace_root,
-        "mergeOutcome": merge_outcome,
-    }))
-}
-
-async fn handle_pull_request_comment(state: &AppState, payload: &Value) -> Result<Value, RpcError> {
-    let project_id = req_str(payload, "projectId")?;
-    let repository = &project_repository(state, payload, true).await?;
-    let body = req_str(payload, "body")?;
-    let number = payload
-        .get("number")
-        .and_then(Value::as_u64)
-        .filter(|&n| n > 0)
-        .ok_or_else(|| RpcError::with_code("Missing required field: number", "INVALID_INPUT"))?;
-    let (_, workspace_root) = resolve_project_context(state, project_id);
-
-    let out = tokio::time::timeout(
-        Duration::from_secs(15),
-        no_window_cmd("gh")
-            .args([
-                "pr",
-                "comment",
-                &number.to_string(),
-                "--repo",
-                repository,
-                "--body",
-                body,
-            ])
-            .output(),
-    )
-    .await
-    .map_err(|_| RpcError::new("Timed out posting pull request comment."))?
-    .map_err(|e| RpcError::new(format!("Failed to execute gh CLI: {e}")))?;
-
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(RpcError::new(if stderr.is_empty() {
-            "Failed to post pull request comment.".to_string()
-        } else {
-            stderr
-        }));
-    }
-    Ok(json!({
-        "projectId": project_id,
-        "repository": repository,
-        "number": number,
-        "workspaceRoot": workspace_root,
-        "mergeOutcome": Value::Null,
-    }))
 }
 
 fn sanitize_branch_slug(raw: &str) -> String {
@@ -4460,11 +3265,10 @@ mod github_inbox_scope_tests {
             assert!(done.unwrap().success());
         };
         let found = || async {
-            let found = github_repositories(&cwd).await;
+            let found = github_repositories(&cwd).await.unwrap();
             let names = found.iter().map(|one| one["nameWithOwner"].as_str().unwrap().to_string());
             names.collect::<Vec<_>>()
         };
-        assert!(found().await.is_empty());
         git(&["init", "-q", "-b", "main"]);
         git(&["remote", "add", "upstream", "https://github.com/them/app.git"]);
         assert_eq!(found().await, ["them/app"]);

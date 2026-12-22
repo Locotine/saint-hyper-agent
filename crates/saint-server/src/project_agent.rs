@@ -2038,7 +2038,7 @@ fn handle_update_goal(state: &AppState, params: Value) -> Result<Value, RpcError
                 Some(goal_id),
                 None,
                 None,
-                "Updated project goal.",
+                "Updated authorized goal scope.",
             )
             .map_err(|e| RpcError::new(e.to_string()))?;
         publish_event(state, json!({ "type": "goal-upserted", "goal": goal }));
@@ -2133,7 +2133,11 @@ async fn handle_goal_status(
                 Some(goal_id),
                 None,
                 None,
-                &format!("Goal transitioned to {status}."),
+                match status {
+                    "paused" => "Paused the project goal. Current tasks may settle.",
+                    "stopped" => "Stopped the project goal. Pending continuations were cancelled.",
+                    _ => "Resumed the project goal.",
+                },
             )
             .map_err(|e| RpcError::new(e.to_string()))?;
         publish_event(state, json!({ "type": "goal-upserted", "goal": goal }));

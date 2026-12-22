@@ -2,15 +2,15 @@
 
 Cập nhật ngày 22/12/2026. Mục tiêu là Rust hỗ trợ toàn bộ hành vi TypeScript mà ứng dụng cần, giữ các tính năng Rust đã có và tuân thủ [hợp đồng hiện tại](../../packages/contracts/src/rpc.ts). Tham chiếu TypeScript là checkout `5061638e784b2e0ffceea2946bc30e7baaf32e84`, ngay trước khi xoá `apps/server`.
 
-**Migration chưa xong.** Bộ đối chiếu 318 ca chỉ đo phản hồi RPC trong môi trường cô lập với backend Computer giả, nên không chứng minh được provider thật, agent gateway, Windows đóng gói hay SSH. Mục [Danh sách công việc](#danh-sách-công-việc) dưới đây là toàn bộ việc còn lại. Làm theo thứ tự ưu tiên, đánh dấu `[x]` khi đạt tiêu chí xong, và ghi bằng chứng vào mục lịch sử.
+**Migration chưa xong.** Bộ đối chiếu 344 ca chỉ đo phản hồi RPC trong môi trường cô lập với backend Computer giả, nên không chứng minh được provider thật, agent gateway, Windows đóng gói hay SSH. Mục [Danh sách công việc](#danh-sách-công-việc) dưới đây là toàn bộ việc còn lại. Làm theo thứ tự ưu tiên, đánh dấu `[x]` khi đạt tiêu chí xong, và ghi bằng chứng vào mục lịch sử.
 
 ## Trạng thái hiện tại
 
 | Hạng mục                                       |           TypeScript |                                    Rust | Ghi chú                                 |
 | ---------------------------------------------- | -------------------: | --------------------------------------: | --------------------------------------- |
 | Dòng code server (không tính test)             |             ~300.000 |                                 ~96.000 | `apps/server/src` so với `crates/*/src` |
-| RPC trong hợp đồng                             |                  278 |                                     278 | 264 có ca đối chiếu, 14 chưa có         |
-| Ca đối chiếu khớp hoàn toàn (318 ca)           |                    – |                                 **189** | Trước đợt ngày 21/12: 164               |
+| RPC trong hợp đồng                             |                  278 |                                     278 | Tất cả có ca đối chiếu                  |
+| Ca đối chiếu khớp hoàn toàn (344 ca)           |                    – |                                 **228** | Gồm 25 ca cùng một lỗi                  |
 | Agent gateway (`apps/server/src/agentGateway`) | 65 tệp, ~30.000 dòng | một phần trong `external_mcp_bridge.rs` | Phần thiếu lớn nhất, xem W2             |
 
 ## Danh sách công việc
@@ -343,12 +343,30 @@ Cập nhật ngày 22/12/2026. Mục tiêu là Rust hỗ trợ toàn bộ hành 
 
 ### P2. Độ phủ và đối chiếu
 
-- [ ] **W12. 14 RPC chưa có ca đối chiếu.** `git.summarizeDiff`, `githubInbox.issueComment`, `githubInbox.issueDetail`, `projects.provisionFromGitHub`, `pullRequests.action`, `pullRequests.comment`, `pullRequests.detail`, `pullRequests.diff`, `server.consumeCodexResetCredit`, `server.generateAutomationIntent`, `server.generateThreadRecap`, `server.stopLocalServer`, `server.updateProvider`, `shell.openInEditor`.
-  - Dùng remote Git giả, GitHub giả hoặc lỗi có kiểm soát; không tiêu credit, không cập nhật provider thật, không dừng server đang dùng.
-  - Xong khi: mỗi RPC có ít nhất một ca trong `scripts/rust-contract-conformance.ts` và kết quả được phân loại.
-- [ ] **W13. 6 stream chưa nhận sự kiện.** `computer.subscribeEvents`, `device.subscribeEvents`, `gitLabAuth.subscribeEvents`, `orchestration.subscribeDomainEvents`, `projects.subscribeWorkspaceChange`, `terminal.subscribeEvents`. Thêm thao tác kích hoạt trong cửa sổ đo và so thứ tự sự kiện.
-- [ ] **W14. 3 ca khác đầu vào.** `orchestration.importProject` × 2, `projectAgent.library.restore`. Đồng nhất dữ liệu mẫu để hai server nhận cùng đầu vào.
-- [ ] **W15. Các ca còn lệch sau đợt này.** Phân loại lại từng ca `different-output` và `different-outcome` trong dump mới nhất. Ca nào do W4, W6 hay khác biệt giữ lại thì ghi tên việc tương ứng; ca còn lại thành việc mới trong danh sách này.
+- [x] **W12. 14 RPC chưa có ca đối chiếu.** Xong ngày 22/12/2026: `scripts/lib/forge-comparison.ts` chạy chúng với `gh`, Codex và editor giả. Không ca nào tới được GitHub, tài khoản hay quota.
+  - Lỗi đã sửa: nút dùng lượt reset của Codex luôn bị khoá (thiếu `canUse`) và lượt reset có thể hiện cho nhầm tài khoản; clone dự án từ GitHub để lại thư mục dở; Inbox thiếu phần lớn dữ liệu; mở bằng editor chỉ hỗ trợ bốn editor và báo thành công khi thất bại.
+- [x] **W13. 6 stream chưa nhận sự kiện.** Bốn stream (`gitLabAuth`, `orchestration`, `projects.subscribeWorkspaceChange`, `terminal`) đã có ca riêng tự kích hoạt sự kiện; chỉ lần mở không có việc gì mới im lặng, ở cả hai server. `computer.subscribeEvents` và `device.subscribeEvents` cần backend thật: xem W6 và W19.
+- [x] **W14. 3 ca khác đầu vào.** Khoá nhập và SHA băm từ thư mục tạm và giờ chạy, nên bộ đối chiếu coi chúng là một. Không còn ca nào khác đầu vào.
+- [x] **W15. Các ca còn lệch.** 110 ca còn lệch đã phân loại ở mục [Phân loại các ca còn lệch](#phân-loại-các-ca-còn-lệch).
+  - Lỗi đã sửa: Claude thoát mà chưa trả kết quả thì lượt bị ghi là hoàn tất, nên mục tiêu và Flow có thể đi tiếp; hoạt động không có số thứ tự, nên xếp sai sau khi tải lại và `saint_read_thread_activity` trả về rỗng; thiếu phần chia ngữ cảnh theo loại; câu chữ hoạt động mục tiêu của Hub.
+- [ ] **W27. Biểu tượng editor thật.** `/api/editor-icon` trả một ô chữ. TypeScript (`editorAppIcons.ts`) lấy biểu tượng của ứng dụng đã cài.
+- [ ] **W28. Ngữ cảnh và MCP trực tiếp.** `provider.getContextUsage` và `provider.getMcpStatus` luôn báo `live: false`. TypeScript hỏi phiên Claude đang sống. Rust nay giữ tiến trình giữa các lượt nên làm được cho cả lúc nghỉ và lúc chạy.
+- [ ] **W29. Mở PR thành thread.** `git.preparePullRequestThread` đơn giản hơn `GitManager.ts` nhiều. PR từ fork có nhánh trùng tên nhánh cục bộ (ví dụ `main`) có thể mở nhầm nhánh của người dùng. Còn thiếu: remote của fork và upstream, dùng lại worktree có sẵn, từ chối khi nhánh đang mở ở thư mục chính.
+
+#### Phân loại các ca còn lệch
+
+| Nhóm                                                                                       | Lý do                                                                                |
+| ------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------ |
+| `computer.*`                                                                               | W6: Rust không có backend giả                                                        |
+| `device.*`                                                                                 | Có mã `UNSUPPORTED` và câu chữ khác; hành vi thật ở W19                              |
+| Config, settings, keybinding, usage, `refreshProviders`                                    | Đã bỏ các provider khác, và nhóm E giữ nguyên câu chữ                                |
+| `provider.listPlugins`, `readPlugin`, `getComposerCapabilities`, `listModels`              | Rust có thêm khám phá plugin Claude và effort `auto`                                 |
+| `projectAgent.updateTask` và số thứ tự hoạt động Hub sau đó                                | Lỗi TypeScript: đọc `changes()` trong `RETURNING` nên từ chối một sửa đổi hợp lệ     |
+| Snapshot, `replayEvents`, `subscribeThread`, số thứ tự sự kiện, `lastKnownPr`              | Hai server ghi số lượng sự kiện khác nhau; `computerControl*` ở W5                   |
+| Digest Project Agent                                                                       | Khác câu báo khi Codex chưa đăng nhập (W9)                                           |
+| `automation.subscribe`, `terminal.subscribeEvents`, `gitLabAuth.subscribeEvents`           | Thứ tự hoặc số sự kiện tức thời; nội dung cuối như nhau                              |
+| `economy.*`                                                                                | W26                                                                                  |
+| `flow.*`, `ledger.*`, `git.status`, `terminal.open`, chẩn đoán, phiên bản, `searchEntries` | Trường Rust có thêm, hoặc đã ghi ở [Khác biệt đang giữ lại](#khác-biệt-đang-giữ-lại) |
 
 ### P3. Xác minh môi trường thật
 
@@ -363,11 +381,14 @@ Cập nhật ngày 22/12/2026. Mục tiêu là Rust hỗ trợ toàn bộ hành 
   - Mọi tính năng từng là Beta (Hub, Inbox, Tasks, Connectors, editor, Auto-fix CI, hình trong câu trả lời, Remote SSH, vệt âm thanh) luôn bật, không còn chỗ nào kiểm tra kênh.
   - Giữ lại có chủ ý: `~/.saint-beta` trong danh sách thư mục nhạy cảm bị che của Cyber Security, `install-saint.sh` gỡ gói `saint-beta` cũ, kiểm tra tag `-beta.N` lịch sử trong `migrations:check`. Không đụng dữ liệu trong `~/.saint-beta`.
 - [ ] **W26. Phần còn lại của Economy.** So với `economy/Layers/Economy.ts`: mẫu mỗi phút trong 8 giờ, `cpuPct`, RAM theo agent, tự cho agent nhàn rỗi ngủ theo `idleMinutes`, và đánh thức khi có tin nhắn.
-- [ ] **W24. Giao diện subagent, PWA và web.** Làm sau W17–W22 (yêu cầu của người dùng, 22/12/2026).
+- [ ] **W24. Giao diện subagent, PWA và web, nối lại khi đổi mạng.** Làm sau W17–W22 (yêu cầu của người dùng, 22/12/2026).
   - Ấn vào một subagent thì cuộn chưa đúng chỗ.
   - Ấn vào chi tiết subagent thì giao diện lỗi. Trên màn hình điện thoại, dòng của subagent bị chồng chữ: tên, model, "background" nằm đè lên trạng thái, phần trăm và thời gian.
   - Kiểm tra cả PWA lẫn web, ở màn hình hẹp và rộng.
-  - Xong khi: hai lỗi tái hiện được, đã sửa và có test; ảnh chụp ở khổ điện thoại và máy tính không còn chồng chữ.
+  - Khi đổi mạng (ví dụ Wi-Fi sang 4G), app kẹt khá lâu ở "Connecting to Saint" rồi mới nối lại được. Mục tiêu: vừa có mạng mới thì bỏ kết nối cũ và nối lại ngay, không tải lại trang, không mất nội dung đang soạn.
+    - Manh mối trong `apps/web/src/wsTransport.ts` (đọc code, chưa tái hiện): `probeOrReconnect` bỏ qua sự kiện `online` khi đang có một lần nối dở, mà lần đó được chờ tới 90 giây (`SOCKET_OPEN_TIMEOUT_MS`) trên mạng cũ. Đổi từ mạng này sang mạng khác cũng có thể không phát ra `online`.
+    - Giữ thời gian chờ dài cho mạng chậm bình thường; chỉ hủy lần nối dở khi có dấu hiệu đổi mạng hoặc mở lại app.
+  - Xong khi: ba lỗi tái hiện được, đã sửa và có test; ảnh chụp ở khổ điện thoại và máy tính không còn chồng chữ; đo được thời gian nối lại sau khi đổi mạng, trên cả web và PWA.
 
 ### Khác biệt đang giữ lại
 

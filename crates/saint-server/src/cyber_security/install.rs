@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use futures_util::future::BoxFuture;
@@ -452,20 +452,6 @@ pub(super) fn file_name(name: &str, host: &str) -> String {
     }
 }
 
-/// One install per folder at a time, so two scans never download the same tool twice.
-async fn lock(folder: &Path) -> tokio::sync::OwnedMutexGuard<()> {
-    type Locks = Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>;
-    static LOCKS: OnceLock<Locks> = OnceLock::new();
-    let lock = LOCKS
-        .get_or_init(Mutex::default)
-        .lock()
-        .unwrap()
-        .entry(folder.to_path_buf())
-        .or_default()
-        .clone();
-    lock.lock_owned().await
-}
-
 /// Writes into a private folder next to `folder`, then renames it into place, so a half-written
 /// install is never used.
 fn publish(
@@ -508,7 +494,7 @@ pub(super) async fn tool(
     let folder = installed_dir(tools, name, pins);
     let file = file_name(name, host);
     let target = folder.join(&file);
-    let _guard = lock(&folder).await;
+    let _guard = crate::path_lock::lock_path(folder.clone()).await;
     if target.is_file() {
         return Ok(target);
     }
@@ -562,7 +548,7 @@ pub(super) async fn templates(
     download: &Download,
 ) -> Result<PathBuf, InstallError> {
     let folder = installed_dir(tools, TEMPLATES, pins);
-    let _guard = lock(&folder).await;
+    let _guard = crate::path_lock::lock_path(folder.clone()).await;
     if folder.is_dir() {
         return Ok(folder);
     }
@@ -605,6 +591,7 @@ pub(super) mod tests {
     use super::*;
     use std::io::Write;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
 
     pub(crate) fn scratch() -> PathBuf {
         let path = std::env::temp_dir().join(format!("saint-cs-test-{}", uuid::Uuid::new_v4()));

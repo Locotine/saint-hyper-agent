@@ -724,12 +724,7 @@ pub fn encode_exit_err(request_id: &str, err: &RpcError) -> String {
     let tag = err.tag.as_deref().unwrap_or("WsRpcError");
     error_obj.insert("_tag".into(), json!(tag));
     error_obj.insert("message".into(), json!(err.message));
-    // Plain WsRpcError has no nested exception or retry hint.
-    if tag != "WsRpcError" || err.code.is_some() || err.retryable {
-        error_obj.insert(
-            "cause".into(),
-            json!({ "name": "Error", "message": err.message }),
-        );
+    if err.code.is_some() || err.retryable {
         error_obj.insert("retryable".into(), json!(err.retryable));
     }
     if let Some(code) = &err.code {

@@ -24,6 +24,9 @@ pub mod repo_startup;
 
 pub const CANONICAL_SCHEMA_SQL: &str = include_str!("schema.sql");
 
+/// Pull requests and issues one project can pin.
+pub const MAX_PROJECT_PINS: i64 = 20;
+
 #[derive(Debug, Error)]
 pub enum SqliteStoreError {
     #[error("Unrecognized SQLite migration history at version {0}")]
@@ -459,7 +462,18 @@ impl SqliteStore {
                 event.metadata_json,
             ],
         )?;
-        Ok(self.conn.last_insert_rowid())
+        let sequence = self.conn.last_insert_rowid();
+        if event.event_type == "thread.activity-appended" {
+            // An activity without a sequence of its own takes its event's, so a reloaded thread
+            // keeps the order it was written in.
+            self.conn.execute(
+                "UPDATE projection_thread_activities SET sequence = ?1
+                 WHERE activity_id = json_extract(?2, '$.activity.id')
+                   AND json_extract(?2, '$.activity.sequence') IS NULL",
+                rusqlite::params![sequence, event.payload_json],
+            )?;
+        }
+        Ok(sequence)
     }
 
     /// Reads ordered events for one aggregate stream.
@@ -663,6 +677,42 @@ fn configure_connection(conn: &Connection) -> Result<(), rusqlite::Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_activity_takes_the_sequence_of_its_event() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        store.run_migrations().unwrap();
+        // Same moment, ids in reverse: only the sequence tells which came first.
+        for id in ["b", "a", "b"] {
+            store
+                .insert_thread_activity(id, "t", None, "info", "k", "s", "{}", None, "now")
+                .unwrap();
+            store
+                .append_orchestration_event_auto(&mut NewOrchestrationEvent {
+                    event_id: format!("{id}{}", store.orchestration_max_sequence().unwrap()),
+                    aggregate_kind: "thread".into(),
+                    stream_id: "t".into(),
+                    stream_version: 0,
+                    event_type: "thread.activity-appended".into(),
+                    occurred_at: "now".into(),
+                    command_id: None,
+                    causation_event_id: None,
+                    correlation_id: None,
+                    actor_kind: "server".into(),
+                    payload_json: format!(r#"{{"threadId":"t","activity":{{"id":"{id}"}}}}"#),
+                    metadata_json: "{}".into(),
+                })
+                .unwrap();
+        }
+        let rows = store.list_thread_activities_json("t").unwrap();
+        let order: Vec<_> = rows
+            .iter()
+            .map(|row| (row["id"].as_str().unwrap(), row["sequence"].as_i64().unwrap()))
+            .collect();
+        assert_eq!(order, [("a", 2), ("b", 3)]);
+        assert_eq!(rows[0]["sequenceSource"], "orchestration");
+        assert_eq!(store.activity_coverage("t").unwrap(), (3, 0));
+    }
 
     #[test]
     fn selections_of_removed_providers_fall_back_to_codex() {

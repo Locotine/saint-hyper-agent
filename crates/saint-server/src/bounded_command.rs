@@ -1,10 +1,11 @@
-//! Runs a program to its end with a limit: closed stdin, capped output, and no process left
+//! Runs a program to its end with a limit: a finite stdin, capped output, and no process left
 //! behind when it is stopped early.
 
 use std::future::Future;
 use std::process::Stdio;
+use tokio::io::AsyncWriteExt;
 
-use crate::rpc::features::flow_gate::{kill_gate_tree, read_limited, KILL_DRAIN_GRACE};
+use crate::rpc::features::flow_gate::{kill_gate_tree, read_watched, KILL_DRAIN_GRACE};
 
 pub(crate) struct Finished {
     /// `None` when it was stopped early or ended by a signal.
@@ -17,12 +18,27 @@ pub(crate) struct Finished {
 
 /// Runs `command` until it ends or `until` does. Keeps `max_bytes` of each output.
 pub(crate) async fn run(
-    mut command: tokio::process::Command,
+    command: tokio::process::Command,
     until: impl Future<Output = ()>,
     max_bytes: usize,
 ) -> std::io::Result<Finished> {
+    run_watched(command, None, until, max_bytes, None).await
+}
+
+/// [`run`] with `input` as the program's whole stdin and its output handed to `seen` as it
+/// comes.
+pub(crate) async fn run_watched(
+    mut command: tokio::process::Command,
+    input: Option<&str>,
+    until: impl Future<Output = ()>,
+    max_bytes: usize,
+    seen: Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>,
+) -> std::io::Result<Finished> {
     command
-        .stdin(Stdio::null())
+        .stdin(match input {
+            Some(_) => Stdio::piped(),
+            None => Stdio::null(),
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
@@ -30,18 +46,25 @@ pub(crate) async fn run(
     #[cfg(unix)]
     command.process_group(0);
     let (mut child, tree) = saint_providers::process_tree::spawn(&mut command)?;
+    if let (Some(mut stdin), Some(input)) = (child.stdin.take(), input) {
+        let input = input.to_owned();
+        // A program that ends without reading it all closes the pipe; its exit says why.
+        tokio::spawn(async move {
+            let _ = stdin.write_all(input.as_bytes()).await;
+        });
+    }
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     let read = tokio::spawn(async move {
         let out = async {
             match stdout {
-                Some(pipe) => read_limited(pipe, max_bytes).await,
+                Some(pipe) => read_watched(pipe, max_bytes, seen.clone()).await,
                 None => Vec::new(),
             }
         };
         let err = async {
             match stderr {
-                Some(pipe) => read_limited(pipe, max_bytes).await,
+                Some(pipe) => read_watched(pipe, max_bytes, seen.clone()).await,
                 None => Vec::new(),
             }
         };

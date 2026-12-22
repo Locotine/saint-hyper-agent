@@ -991,14 +991,22 @@ pub async fn handle_with_scope(
                     if let Some(id) = turn {
                         data["turnId"] = json!(id);
                     }
-                    super::orchestration::emit_domain_event(
-                        &state,
-                        "thread",
-                        tid,
-                        "thread.turn-interrupt-requested",
-                        Some(&format!("automation:{run_id}:interrupt")),
-                        data,
-                    );
+                    // A run cancelled before its thread was created has nothing to interrupt.
+                    let has_thread = db
+                        .lock()
+                        .map_err(|_| RpcError::new("Database lock poisoned"))?
+                        .thread_exists_including_deleted(tid)
+                        .map_err(|e| RpcError::new(e.to_string()))?;
+                    if has_thread {
+                        super::orchestration::emit_domain_event(
+                            &state,
+                            "thread",
+                            tid,
+                            "thread.turn-interrupt-requested",
+                            Some(&format!("automation:{run_id}:interrupt")),
+                            data,
+                        );
+                    }
                 }
                 let _ = state.events.automations.send(json!({
                     "type": "run-upserted",

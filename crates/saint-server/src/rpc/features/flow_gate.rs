@@ -84,15 +84,20 @@ fn failed_gate(output: String) -> FlowGateResult {
     }
 }
 
+/// Whether a variable belongs to Saint or changes how a Node child starts, and so must not
+/// reach a program Saint runs (TypeScript `stripSaintControlPlaneEnvironment`).
+pub(crate) fn is_control_plane_key(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    upper.starts_with("SAINT_") || INHERITED_NATIVE_CAPABILITY_KEYS.contains(&upper.as_str())
+}
+
 /// Environment without Saint control-plane keys, injection hooks, or provider credentials
 /// (TypeScript `withoutProviderCredentialEnvironment(stripSaintControlPlaneEnvironment(env))`).
 pub(crate) fn sanitized_gate_environment() -> Vec<(String, String)> {
     std::env::vars()
         .filter(|(key, _)| {
-            let upper = key.to_ascii_uppercase();
-            !upper.starts_with("SAINT_")
-                && !INHERITED_NATIVE_CAPABILITY_KEYS.contains(&upper.as_str())
-                && !PROVIDER_CREDENTIAL_KEYS.contains(&upper.as_str())
+            !is_control_plane_key(key)
+                && !PROVIDER_CREDENTIAL_KEYS.contains(&key.to_ascii_uppercase().as_str())
         })
         .collect()
 }
@@ -313,8 +318,17 @@ pub(super) async fn changed_files(cwd: &Path) -> Vec<String> {
 
 /// Reads a pipe to the end, keeping at most `limit` bytes (TypeScript `outputMode: "truncate"`).
 pub(crate) async fn read_limited<R: tokio::io::AsyncRead + Unpin>(
+    pipe: R,
+    limit: usize,
+) -> Vec<u8> {
+    read_watched(pipe, limit, None).await
+}
+
+/// [`read_limited`] that also hands everything it reads to `seen`.
+pub(crate) async fn read_watched<R: tokio::io::AsyncRead + Unpin>(
     mut pipe: R,
     limit: usize,
+    seen: Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>,
 ) -> Vec<u8> {
     let mut kept = Vec::new();
     let mut buf = [0u8; 16 * 1024];
@@ -322,6 +336,9 @@ pub(crate) async fn read_limited<R: tokio::io::AsyncRead + Unpin>(
         match pipe.read(&mut buf).await {
             Ok(0) | Err(_) => return kept,
             Ok(n) => {
+                if let Some(seen) = &seen {
+                    let _ = seen.send(buf[..n].to_vec());
+                }
                 let room = limit.saturating_sub(kept.len());
                 kept.extend_from_slice(&buf[..n.min(room)]);
             }

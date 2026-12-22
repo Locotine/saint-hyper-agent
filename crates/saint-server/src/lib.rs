@@ -43,7 +43,10 @@ pub(crate) mod provider_instances;
 mod claude_cache;
 pub mod cyber_security;
 mod local_servers;
+mod editors;
+mod github;
 mod mcp_hub;
+mod path_lock;
 mod claude_monitor;
 mod claude_notices;
 mod claude_workflows;
@@ -209,6 +212,7 @@ pub struct AppState {
     fast_tools_grants: fast_tools_mcp::Grants,
     /// Stdio MCP servers that every agent shares.
     pub(crate) mcp_hub: Arc<mcp_hub::McpHub>,
+    pub(crate) github: Arc<github::GitHub>,
     pub(crate) turn_checkouts: Arc<thread_git_metadata::TurnCheckouts>,
     pub(crate) held_turns: Arc<rpc::orchestration::cache_review::HeldTurns>,
     /// Claude processes waiting for their thread's next turn.
@@ -419,6 +423,7 @@ impl AppState {
             )),
             fast_tools_grants: Default::default(),
             mcp_hub: Default::default(),
+            github: Default::default(),
             claude_processes: Default::default(),
             connector_bridge: Default::default(),
             mcp_oauth: Default::default(),

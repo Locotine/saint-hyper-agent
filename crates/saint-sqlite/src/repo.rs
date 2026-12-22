@@ -1817,20 +1817,29 @@ impl SqliteStore {
         Ok(rows)
     }
 
+    /// Pins or unpins a pull request or issue. False when the project has no pin left.
     pub fn set_pull_request_pin(
         &self,
         project_id: &str,
         repository_key: &str,
         pull_request_number: i64,
         is_pinned: bool,
-    ) -> Result<(), SqliteStoreError> {
+    ) -> Result<bool, SqliteStoreError> {
         let repo_key = repository_key.trim().to_ascii_lowercase();
         if is_pinned {
-            self.conn.execute(
-                "INSERT OR IGNORE INTO project_pull_request_pins (project_id, repository_key, pull_request_number)
-                 VALUES (?1, ?2, ?3)",
-                params![project_id, repo_key, pull_request_number],
+            let known = "SELECT 1 FROM project_pull_request_pins
+                 WHERE project_id = ?1 AND LOWER(repository_key) = ?2 AND pull_request_number = ?3";
+            let pin = params![project_id, repo_key, pull_request_number];
+            if self.conn.prepare(known)?.exists(pin)? {
+                return Ok(true);
+            }
+            let added = self.conn.execute(
+                "INSERT INTO project_pull_request_pins (project_id, repository_key, pull_request_number)
+                 SELECT ?1, ?2, ?3 WHERE
+                   (SELECT COUNT(*) FROM project_pull_request_pins WHERE project_id = ?1) < ?4",
+                params![project_id, repo_key, pull_request_number, crate::MAX_PROJECT_PINS],
             )?;
+            return Ok(added > 0);
         } else {
             self.conn.execute(
                 "DELETE FROM project_pull_request_pins
@@ -1838,7 +1847,7 @@ impl SqliteStore {
                 params![project_id, repo_key, pull_request_number],
             )?;
         }
-        Ok(())
+        Ok(true)
     }
 
     /// The provider and resume cursor bound to a thread's provider session, if one started.
