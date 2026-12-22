@@ -185,6 +185,8 @@ pub struct AppState {
     pub providers: Arc<ProviderRegistry>,
     pub event_seq: Arc<std::sync::atomic::AtomicI64>,
     pub settings_cache: Arc<std::sync::RwLock<Option<serde_json::Value>>>,
+    /// Held from reading the settings to saving them, so two changes never undo each other.
+    pub settings_write: Arc<std::sync::Mutex<()>>,
     pub provider_statuses_cache:
         Arc<std::sync::RwLock<Option<(std::time::Instant, serde_json::Value)>>>,
     /// Held while provider CLIs are probed so concurrent cold callers share one probe.
@@ -402,6 +404,7 @@ impl AppState {
             providers: Arc::new(ProviderRegistry::with_defaults()),
             event_seq: Arc::new(std::sync::atomic::AtomicI64::new(initial_event_seq)),
             settings_cache: Arc::new(std::sync::RwLock::new(None)),
+            settings_write: Arc::new(std::sync::Mutex::new(())),
             provider_statuses_cache: Arc::new(std::sync::RwLock::new(None)),
             provider_statuses_refresh: Arc::new(std::sync::Mutex::new(())),
             provider_updates: Default::default(),

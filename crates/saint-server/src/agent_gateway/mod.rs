@@ -12,7 +12,7 @@ pub(crate) mod automation_tools;
 mod completion_delivery;
 mod context_pressure;
 pub(crate) mod create_threads;
-mod creation_input;
+pub(crate) mod creation_input;
 pub(crate) use creation_input::prompt_title_fallback;
 mod delegated_attachments;
 mod project_agent_input;

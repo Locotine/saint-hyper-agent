@@ -92,11 +92,11 @@ impl Path {
 type Decoded<T> = Result<T, String>;
 
 /// JavaScript `String.prototype.trim` (Effect `Schema.Trim`).
-fn js_trim(text: &str) -> &str {
+pub(crate) fn js_trim(text: &str) -> &str {
     text.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
 }
 
-fn utf16_len(text: &str) -> usize {
+pub(crate) fn utf16_len(text: &str) -> usize {
     text.encode_utf16().count()
 }
 
@@ -373,6 +373,19 @@ fn decode_options(provider: &str, value: &Value, path: &Path) -> Decoded<Js> {
         }
     }
     Ok(Js::Obj(out))
+}
+
+/// A model selection of the settings. Unknown options are dropped, as every other unknown key of
+/// the settings is, while an agent that misspells one has to hear about it.
+pub(crate) fn decode_saved_selection(mut selection: Value) -> Result<Value, String> {
+    let provider = selection["provider"].as_str().unwrap_or_default();
+    let fields = option_fields(provider);
+    if let Some(options) = selection.get_mut("options").and_then(Value::as_object_mut) {
+        options.retain(|key, _| fields.iter().any(|(name, _)| name == key));
+    }
+    let mut text = String::new();
+    decode_model_selection(&selection, &Path::default())?.stringify(&mut text);
+    serde_json::from_str(&text).map_err(|error| error.to_string())
 }
 
 /// TypeScript `ModelSelection` decoding: infers the provider, fills the model and instance,

@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use super::orchestration::{claude_inspect, now_iso};
+use super::settings_patch;
 use crate::external_mcp_bridge as bridge;
 use chrono::{DateTime, Datelike, Timelike, Utc};
 use saint_providers::generic_cli::{
@@ -156,7 +157,9 @@ fn default_server_settings_json() -> Value {
     })
 }
 
-fn normalize_loaded_settings(raw: Value) -> (Value, u64) {
+fn normalize_loaded_settings(mut raw: Value) -> (Value, u64) {
+    settings_patch::drop_unreadable(raw.pointer_mut("/settings").filter(|v| v.is_object()));
+    settings_patch::drop_unreadable(Some(&mut raw));
     let mut base = default_server_settings_json();
     let mut revision: u64 = 0;
 
@@ -334,15 +337,37 @@ fn preserve_redacted_instance_secrets(current: &Value, next_instances: &mut Valu
     }
 }
 
+/// The settings file. One that is not JSON is set aside: the next save would otherwise replace
+/// what the user had with the defaults.
+fn read_settings_file(path: &Path) -> Option<Value> {
+    let raw = match std::fs::read(path) {
+        Ok(raw) => raw,
+        Err(error) => {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!(path = %path.display(), %error, "Could not read the settings, using the defaults");
+            }
+            return None;
+        }
+    };
+    match serde_json::from_slice::<Value>(&raw) {
+        Ok(value) => Some(value),
+        Err(error) => {
+            let mut aside = path.as_os_str().to_owned();
+            aside.push(format!(".invalid-{}", Utc::now().timestamp_millis()));
+            let kept = std::fs::rename(path, &aside).is_ok();
+            tracing::warn!(path = %path.display(), aside = %Path::new(&aside).display(), kept, %error, "The settings are not valid JSON, using the defaults");
+            None
+        }
+    }
+}
+
 pub fn load_settings(state: &AppState) -> Value {
     if let Ok(guard) = state.settings_cache.read() {
         if let Some(cached) = guard.as_ref() {
             return cached.clone();
         }
     }
-    let loaded = std::fs::read_to_string(&state.config.settings_path)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+    let loaded = read_settings_file(&state.config.settings_path)
         .map(|raw| normalize_loaded_settings(raw).0)
         .unwrap_or_else(default_server_settings_json);
     if let Ok(mut guard) = state.settings_cache.write() {
@@ -355,9 +380,7 @@ pub fn save_settings(state: &AppState, settings: &Value) -> Result<(), RpcError>
     if let Some(parent) = state.config.settings_path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let prev_rev = std::fs::read_to_string(&state.config.settings_path)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+    let prev_rev = read_settings_file(&state.config.settings_path)
         .map(|raw| normalize_loaded_settings(raw).1)
         .unwrap_or(0);
     let envelope = json!({
@@ -381,6 +404,66 @@ pub fn save_settings(state: &AppState, settings: &Value) -> Result<(), RpcError>
         *guard = None;
     }
     Ok(())
+}
+
+/// Applies the input of `server.updateSettings`: the saved settings, and whether the providers
+/// changed.
+fn update_settings(state: &AppState, payload: &Value) -> Result<(Value, bool), RpcError> {
+    let mut patch = settings_patch::decode_patch(payload)?;
+    let providers_changed =
+        patch.get("providers").is_some() || patch.get("providerInstances").is_some();
+    let _write = state
+        .settings_write
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut current = load_settings(state);
+    if let Some(instances) = patch.get_mut("providerInstances") {
+        preserve_redacted_instance_secrets(&current, instances);
+    }
+    settings_patch::apply_patch(&mut current, patch)?;
+    // Keep the `*Configured` flags true to the secrets just patched.
+    if let Some(oc) = current
+        .pointer_mut("/providers/opencode")
+        .and_then(Value::as_object_mut)
+    {
+        for (secret, configured, _) in OPENCODE_SECRETS {
+            if oc.contains_key(secret) {
+                let set = is_set(oc.get(secret));
+                oc.insert(configured.into(), json!(set));
+            }
+        }
+    }
+    save_settings(state, &current)?;
+    Ok((current, providers_changed))
+}
+
+/// Applies the input of `economy.update`.
+fn update_economy(state: &AppState, payload: Value) -> Result<(), RpcError> {
+    let refused = |message: &str| Err(RpcError::exception("EconomyError", message));
+    let commands = payload.get("hubShared").map(|v| {
+        v.as_array().is_some_and(|lines| {
+            lines
+                .iter()
+                .all(|line| line.as_str().is_some_and(|line| !line.trim().is_empty()))
+        })
+    });
+    if commands == Some(false) {
+        return refused("Shared MCP servers must be a list of command lines.");
+    }
+    let payload = settings_patch::decode_economy(&payload)?;
+    let _write = state
+        .settings_write
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut settings = load_settings(state);
+    let mut eco = economy_settings(state);
+    deep_merge(&mut eco, payload);
+    if eco["warnUsedPct"].as_f64().unwrap_or(85.0) > eco["criticalUsedPct"].as_f64().unwrap_or(95.0)
+    {
+        return refused("The warn threshold must not exceed critical.");
+    }
+    settings["economy"] = eco;
+    save_settings(state, &settings)
 }
 
 pub fn cached_provider_statuses(state: &AppState, force_refresh: bool) -> Value {
@@ -490,7 +573,7 @@ fn invalid_keybinding_input(detail: &str) -> RpcOutcome {
     )))
 }
 
-fn deep_merge(base: &mut Value, patch: Value) {
+pub(super) fn deep_merge(base: &mut Value, patch: Value) {
     match (base, patch) {
         (Value::Object(b), Value::Object(p)) => {
             for (k, v) in p {
@@ -674,49 +757,20 @@ pub async fn handle(
             RpcOutcome::Unary(Ok(redact_settings_for_client(load_settings(&state))))
         }
         "server.updateSettings" => {
-            let mut current = load_settings(&state);
-            let providers_changed =
-                payload.get("providers").is_some() || payload.get("providerInstances").is_some();
-            let mut patch = payload;
-            // Replace `providerInstances` wholesale (matching TS `applyServerSettingsPatch`)
-            // so deleted instances or removed `enabled: false` overrides are never stuck.
-            let replaced_instances = patch
-                .as_object_mut()
-                .and_then(|obj| obj.remove("providerInstances"));
-            deep_merge(&mut current, patch);
-            if let Some(mut next_instances) = replaced_instances {
-                preserve_redacted_instance_secrets(&current, &mut next_instances);
-                if let Some(obj) = current.as_object_mut() {
-                    obj.insert("providerInstances".into(), next_instances);
+            let (saved, providers_changed) = match update_settings(&state, &payload) {
+                Ok(done) => done,
+                Err(error) => return RpcOutcome::Unary(Err(error)),
+            };
+            if providers_changed {
+                state.provider_usage.invalidate_all().await;
+            }
+            let view = broadcast_settings(&state, saved);
+            if providers_changed {
+                if let Err(err) = refresh_provider_statuses(&state).await {
+                    tracing::warn!(error = %err.message,"Saved settings but failed to refresh provider statuses");
                 }
             }
-            // Keep the `*Configured` flags true to the secrets just patched.
-            if let Some(oc) = current
-                .pointer_mut("/providers/opencode")
-                .and_then(Value::as_object_mut)
-            {
-                for (secret, configured, _) in OPENCODE_SECRETS {
-                    if oc.contains_key(secret) {
-                        let set = is_set(oc.get(secret));
-                        oc.insert(configured.into(), json!(set));
-                    }
-                }
-            }
-            match save_settings(&state, &current) {
-                Ok(()) => {
-                    if providers_changed {
-                        state.provider_usage.invalidate_all().await;
-                    }
-                    let view = broadcast_settings(&state, current);
-                    if providers_changed {
-                        if let Err(err) = refresh_provider_statuses(&state).await {
-                            tracing::warn!(error = %err.message,"Saved settings but failed to refresh provider statuses");
-                        }
-                    }
-                    RpcOutcome::Unary(Ok(view))
-                }
-                Err(e) => RpcOutcome::Unary(Err(e)),
-            }
+            RpcOutcome::Unary(Ok(view))
         }
         "server.getRuntimeStatus" => {
             let mut status = crate::runtime_monitor::snapshot();
@@ -1310,31 +1364,8 @@ pub async fn handle(
         }
         "economy.status" => RpcOutcome::Unary(build_economy_status(&state).await),
         "economy.update" => {
-            let mut settings_val = load_settings(&state);
-            let mut eco = economy_settings(&state);
-            let commands = payload.get("hubShared").map(|v| v.as_array().is_some_and(|lines| {
-                lines.iter().all(|line| line.as_str().is_some_and(|line| !line.trim().is_empty()))
-            }));
-            if commands == Some(false) {
-                return RpcOutcome::Unary(Err(RpcError::exception(
-                    "EconomyError",
-                    "Shared MCP servers must be a list of command lines.",
-                )));
-            }
-            deep_merge(&mut eco, payload);
-            if eco["warnUsedPct"].as_f64().unwrap_or(85.0)
-                > eco["criticalUsedPct"].as_f64().unwrap_or(95.0)
-            {
-                return RpcOutcome::Unary(Err(RpcError::exception(
-                    "EconomyError",
-                    "The warn threshold must not exceed critical.",
-                )));
-            }
-            if let Some(obj) = settings_val.as_object_mut() {
-                obj.insert("economy".to_string(), eco);
-            }
-            if let Err(e) = save_settings(&state, &settings_val) {
-                return RpcOutcome::Unary(Err(e));
+            if let Err(error) = update_economy(&state, payload) {
+                return RpcOutcome::Unary(Err(error));
             }
             RpcOutcome::Unary(build_economy_status(&state).await)
         }
@@ -4617,6 +4648,57 @@ pub(crate) mod tests {
             config.try_recv().unwrap(),
             json!({"type":"settingsUpdated","payload":{"settings":view}})
         );
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn a_settings_file_that_is_not_json_is_set_aside() {
+        let (state, tmp) = isolated_state();
+        let path = &state.config.settings_path;
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, "{ \"settings\": { \"keepAwakeMode\": ").unwrap();
+        assert_eq!(load_settings(&state)["keepAwakeMode"], "off");
+        update_settings(&state, &json!({ "keepAwakeMode": "agent" })).unwrap();
+        let kept: Vec<_> = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .filter(|path| path.to_string_lossy().contains("settings.json.invalid-"))
+            .collect();
+        assert_eq!(kept.len(), 1);
+        assert!(std::fs::read_to_string(&kept[0]).unwrap().starts_with("{ \"settings\""));
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn settings_changed_at_the_same_time_are_all_kept() {
+        let (state, tmp) = isolated_state();
+        std::thread::scope(|scope| {
+            for index in 0..16 {
+                let state = &state;
+                scope.spawn(move || {
+                    if index == 0 {
+                        return update_economy(state, json!({ "warnUsedPct": 50 })).unwrap();
+                    }
+                    let key = [
+                        ("addProjectBaseDirectory", json!("/work")),
+                        ("keepAwakeMode", json!("agent")),
+                        ("sidechatExpiry", json!("24h")),
+                        ("backgroundCompactionEnabled", json!(true)),
+                        ("githubInboxIncludeUpstreams", json!(true)),
+                    ][index % 5]
+                        .clone();
+                    update_settings(state, &json!({ (key.0): key.1 })).unwrap();
+                });
+            }
+        });
+        *state.settings_cache.write().unwrap() = None;
+        let saved = load_settings(&state);
+        assert_eq!(saved["addProjectBaseDirectory"], "/work");
+        assert_eq!(saved["keepAwakeMode"], "agent");
+        assert_eq!(saved["sidechatExpiry"], "24h");
+        assert_eq!(saved["backgroundCompactionEnabled"], true);
+        assert_eq!(saved["githubInboxIncludeUpstreams"], true);
+        assert_eq!(saved["economy"]["warnUsedPct"], 50);
         std::fs::remove_dir_all(tmp).unwrap();
     }
 
