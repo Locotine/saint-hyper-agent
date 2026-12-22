@@ -37,7 +37,16 @@ pub fn detached_creation_flags() -> u32 {
 pub fn spawn(
     cmd: &mut tokio::process::Command,
 ) -> std::io::Result<(tokio::process::Child, ChildTree)> {
-    imp::spawn(cmd)
+    imp::spawn(cmd, false)
+}
+
+/// [`spawn`] for an agent: with `lower`, it and what it starts give way to other programs
+/// when the CPU is busy. A child that already runs at a lower priority keeps it.
+pub fn spawn_agent(
+    cmd: &mut tokio::process::Command,
+    lower: bool,
+) -> std::io::Result<(tokio::process::Child, ChildTree)> {
+    imp::spawn(cmd, lower)
 }
 
 /// Kills a child's whole process tree when dropped or when [`ChildTree::kill`] is called.
@@ -82,7 +91,8 @@ mod imp {
     };
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, CREATE_BREAKAWAY_FROM_JOB};
     use windows_sys::Win32::System::Threading::{
-        OpenThread, ResumeThread, CREATE_SUSPENDED, THREAD_SUSPEND_RESUME,
+        OpenThread, ResumeThread, BELOW_NORMAL_PRIORITY_CLASS, CREATE_SUSPENDED,
+        THREAD_SUSPEND_RESUME,
     };
 
     static CONTAINED: AtomicBool = AtomicBool::new(false);
@@ -185,8 +195,10 @@ mod imp {
 
     pub fn spawn(
         cmd: &mut tokio::process::Command,
+        lower: bool,
     ) -> std::io::Result<(tokio::process::Child, super::ChildTree)> {
-        cmd.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
+        let priority = if lower { BELOW_NORMAL_PRIORITY_CLASS } else { 0 };
+        cmd.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED | priority);
         let mut child = cmd.spawn()?;
         let job = attach_child(&child);
         let resumed = child.id().is_some_and(resume_main_thread);
@@ -233,11 +245,32 @@ mod imp {
 
 #[cfg(not(windows))]
 mod imp {
+    #[cfg(unix)]
+    const AGENT_NICENESS: i32 = 5;
+
     pub struct Job;
 
     pub fn spawn(
         cmd: &mut tokio::process::Command,
+        lower: bool,
     ) -> std::io::Result<(tokio::process::Child, super::ChildTree)> {
+        #[cfg(unix)]
+        if lower {
+            // Before exec: on Linux the value belongs to each thread, so the agent's own
+            // threads would miss a later change.
+            // SAFETY: only makes system calls, which are safe between fork and exec.
+            unsafe {
+                cmd.pre_exec(|| {
+                    if libc::getpriority(libc::PRIO_PROCESS, 0) < AGENT_NICENESS {
+                        // An agent at normal priority still works.
+                        libc::setpriority(libc::PRIO_PROCESS, 0, AGENT_NICENESS);
+                    }
+                    Ok(())
+                });
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = lower;
         Ok((cmd.spawn()?, super::ChildTree { job: None }))
     }
 

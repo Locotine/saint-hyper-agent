@@ -103,6 +103,16 @@ fn compaction(summary: &str, status: &str) -> Notice {
     row(tone, "context-compaction", summary, payload)
 }
 
+/// The conversation was compacted, by a command or before this turn.
+pub(crate) fn compacted(payload: Value) -> Notice {
+    row(
+        "info",
+        "context-compaction",
+        "Context compacted manually",
+        payload,
+    )
+}
+
 impl ClaudeNotices {
     /// Takes a `system`, `tool_progress`, `tool_use_summary`, `auth_status` or
     /// `rate_limit_event` line in.
@@ -181,12 +191,7 @@ impl ClaudeNotices {
             "compact_boundary" => {
                 self.compacting = false;
                 let payload = json!({ "state": "compacted", "detail": bounded_data(line) });
-                Some(row(
-                    "info",
-                    "context-compaction",
-                    "Context compacted manually",
-                    payload,
-                ))
+                Some(compacted(payload))
             }
             "model_refusal_fallback" => {
                 let field = |snake: &str, camel: &str| {

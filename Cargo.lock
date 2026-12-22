@@ -2186,6 +2186,7 @@ dependencies = [
 name = "saint-providers"
 version = "1.6.3"
 dependencies = [
+ "libc",
  "saint-contracts",
  "serde",
  "serde_json",

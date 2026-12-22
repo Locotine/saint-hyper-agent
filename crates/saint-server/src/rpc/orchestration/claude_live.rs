@@ -24,7 +24,9 @@ use tokio::{
 };
 use uuid::Uuid;
 
-use super::{native_subagents::ClaudeAgentIds, FastToolsMcpTurnConfig};
+use super::{
+    claude_compaction::Compactions, native_subagents::ClaudeAgentIds, FastToolsMcpTurnConfig,
+};
 use crate::AppState;
 
 /// TypeScript `ProviderSessionReaper` `DEFAULT_INACTIVITY_THRESHOLD_MS`.
@@ -574,6 +576,8 @@ pub(super) struct ClaudeSession {
     pub fast_mode: Option<Value>,
     /// Background tasks Claude last listed; they can start a turn of their own.
     pub background_tasks: usize,
+    /// Saint turned off the compaction Claude prepares by itself.
+    pub precompute_off: bool,
     /// The user allowed every command and file change until this process ends.
     pub allow_all: bool,
     pub mcp: Option<FastToolsMcpTurnConfig>,
@@ -674,6 +678,8 @@ type Claim = oneshot::Sender<ClaudeProcess>;
 #[derive(Default)]
 pub(crate) struct ClaudeProcesses {
     inner: Mutex<Inner>,
+    /// Copies of the threads' conversations, compacted for a later turn.
+    pub(super) compactions: Compactions,
 }
 
 struct IdleEntry {
@@ -730,6 +736,7 @@ impl ClaudeProcesses {
 
     /// Keeps a turn that is running now from leaving its process to a later one.
     pub fn invalidate(&self, thread_id: &str) {
+        self.compactions.forget(thread_id);
         *self
             .lock()
             .generations
@@ -747,20 +754,19 @@ impl ClaudeProcesses {
     /// process keeps its working directory from being deleted.
     pub async fn release_dir(&self, dir: &Path) {
         let dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-        let inside = |entry: &IdleEntry| {
-            entry.cwd.as_ref().is_some_and(|cwd| {
-                std::fs::canonicalize(cwd)
-                    .as_ref()
-                    .unwrap_or(cwd)
-                    .starts_with(&dir)
-            })
+        let inside = |cwd: &Path| {
+            std::fs::canonicalize(cwd)
+                .as_deref()
+                .unwrap_or(cwd)
+                .starts_with(&dir)
         };
+        self.compactions.stop_where(inside).await;
         let entries: Vec<IdleEntry> = {
             let mut inner = self.lock();
             let threads: Vec<String> = inner
                 .idle
                 .iter()
-                .filter(|(_, entry)| inside(entry))
+                .filter(|(_, entry)| entry.cwd.as_deref().is_some_and(inside))
                 .map(|(thread, _)| thread.clone())
                 .collect();
             threads
@@ -775,6 +781,7 @@ impl ClaudeProcesses {
 
     /// [`Self::retire`] that returns once the idle process is gone.
     pub async fn retire_and_wait(&self, thread_id: &str) {
+        self.compactions.forget_and_wait(thread_id).await;
         self.invalidate(thread_id);
         let entry = self.lock().idle.remove(thread_id);
         if let Some(entry) = entry {
@@ -784,6 +791,7 @@ impl ClaudeProcesses {
 
     /// Stops the thread's idle process; the conversation can still be resumed.
     pub fn stop_idle(&self, thread_id: &str) {
+        self.compactions.forget(thread_id);
         self.lock().idle.remove(thread_id);
     }
 

@@ -30,6 +30,7 @@ use crate::{
 mod acp;
 pub(crate) mod opencode;
 pub(crate) mod cache_review;
+mod claude_compaction;
 pub(crate) mod claude_live;
 mod claude_requests;
 #[cfg(all(test, unix))]
@@ -4647,6 +4648,41 @@ impl crate::claude_notices::OpenCalls for ClaudeOpenCalls<'_> {
     }
 }
 
+/// A turn that continues the compacted copy of its conversation.
+struct ClaudeCopySwap {
+    copy: claude_compaction::Ready,
+    original: Option<String>,
+    cache: Option<Value>,
+    agents: native_subagents::ClaudeAgentIds,
+    /// Claude opened the copy.
+    taken: bool,
+}
+
+impl ClaudeCopySwap {
+    fn save(req: &LiveTurnRequest, instance_id: &str, session_id: &str) {
+        let (state, thread) = (&req.state, &req.thread_id);
+        save_persisted_resume_id(state, thread, "claudeAgent", instance_id, &req.runtime_mode, session_id);
+    }
+
+    /// From now on the thread's conversation is the copy.
+    fn take(&mut self, req: &LiveTurnRequest, instance_id: &str) {
+        self.taken = true;
+        self.copy.keep();
+        Self::save(req, instance_id, &self.copy.copy_id);
+        let compactions = &req.state.claude_processes.compactions;
+        compactions.reset(&req.thread_id, self.copy.after);
+        emit_notice(req, crate::claude_notices::compacted(json!({ "state": "compacted" })));
+    }
+
+    /// The conversation as it was before the copy.
+    fn undo(self, req: &LiveTurnRequest, instance_id: &str) -> (Option<String>, Option<Value>, native_subagents::ClaudeAgentIds) {
+        if let Some(original) = self.original.as_deref().filter(|_| self.taken) {
+            Self::save(req, instance_id, original);
+        }
+        (self.original, self.cache, self.agents)
+    }
+}
+
 fn emit_notice(req: &LiveTurnRequest, notice: crate::claude_notices::Notice) {
     let id = notice.id.map_or_else(
         || Uuid::new_v4().to_string(),
@@ -5520,6 +5556,32 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
     } else {
         None
     };
+    let background_compaction =
+        provider == "claudeAgent" && crate::background_compaction::enabled(&req.state);
+    let ordinary_prompt = !req.prompt.trim_start().starts_with('/');
+    // The compacted copy this turn continues instead, with what to go back to if Claude does
+    // not take it.
+    let mut claude_copy: Option<ClaudeCopySwap> = None;
+    if let Some(ready) = claude_processes.compactions.take(&req.thread_id) {
+        if background_compaction && ordinary_prompt {
+            let session = current_resume_id.as_deref();
+            if let Some(copy) = ready.replaces(session, &req.model_selection).await {
+                let original = current_resume_id.replace(copy.copy_id.clone());
+                claude_copy = Some(ClaudeCopySwap {
+                    original,
+                    taken: false,
+                    cache: claude_cache.take(),
+                    agents: std::mem::take(&mut claude_agents),
+                    copy,
+                });
+            }
+        }
+    }
+    let mut claude_launched: Option<claude_compaction::Launch> = None;
+    let mut claude_last_assistant: Option<String> = None;
+    let mut claude_compacted = false;
+    // Tokens used and the window Claude compacts at, when it does that by itself.
+    let mut claude_window: Option<(f64, f64)> = None;
     // This turn's process, once the turn is over and it can serve the next one.
     let mut settled_claude: Option<claude_live::ClaudeProcess> = None;
     // The token and cost fields of the `turn.completed` row, when the provider reports them.
@@ -5917,6 +5979,10 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
             };
             let fingerprint =
                 claude_live::launch_fingerprint(&cmd, &claude_options, attachments_dir, &fixed);
+            if background_compaction {
+                claude_launched =
+                    claude_compaction::Launch::of(&cmd, &req.state.config.home_dir);
+            }
             (fingerprint, equipment)
         });
         let mut live_claude: Option<(claude_live::ClaudeProcess, bool)> = None;
@@ -5958,7 +6024,7 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
             stderr_task = process.stderr_task;
         } else {
             // Stop the whole tree (npm shim -> node) with the child, not just the shim.
-            (child, tree) = match saint_providers::process_tree::spawn(&mut cmd) {
+            (child, tree) = match crate::provider_runtime::spawn_agent(&req.state, &mut cmd) {
                 Ok(spawned) => spawned,
                 Err(err) => {
                     req.state
@@ -6023,6 +6089,7 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
                     context_window: None,
                     fast_mode: None,
                     background_tasks: 0,
+                    precompute_off: false,
                     allow_all: false,
                     mcp: fast_tools_mcp.take(),
                     generation: claude_generation,
@@ -6162,6 +6229,19 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
                                             if let Some(sid) = val.get("session_id").and_then(Value::as_str) {
                                                 if !sid.trim().is_empty() {
                                                     observed_resume_id = Some(sid.to_string());
+                                                }
+                                            }
+                                            if val["type"] == "assistant" && val["parent_tool_use_id"].is_null() {
+                                                claude_last_assistant = val["uuid"].as_str().map(str::to_string);
+                                            } else if val["type"] == "system" && val["subtype"] == "compact_boundary" {
+                                                claude_compacted = true;
+                                                let left = val["compact_metadata"]["post_tokens"].as_f64();
+                                                claude_processes.compactions.reset(&req.thread_id, left.unwrap_or(0.0));
+                                            } else if val["type"] == "system" && val["subtype"] == "init" {
+                                                if let Some(swap) = claude_copy.as_mut().filter(|swap| !swap.taken) {
+                                                    if val["session_id"] == swap.copy.copy_id.as_str() {
+                                                        swap.take(&req, &instance_id);
+                                                    }
                                                 }
                                             }
                                             let call = val["tool_use_id"].as_str();
@@ -6532,6 +6612,10 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
                                                                 )
                                                                 .await
                                                                 {
+                                                                    claude_window = snapshot["lastUsedTokens"]
+                                                                        .as_f64()
+                                                                        .zip(snapshot["autoCompactThreshold"].as_f64())
+                                                                        .filter(|_| snapshot["compactsAutomatically"] == true);
                                                                     if let Some(seen) = &claude_cache {
                                                                         snapshot["claudeCache"] = seen.clone();
                                                                     }
@@ -6836,6 +6920,11 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
             remember_claude_rejects_thinking_display(&bin_path);
             continue;
         }
+        if let Some(swap) = claude_copy.take_if(|_| failed_before_output) {
+            // The conversation itself is untouched, so the turn continues that instead.
+            (current_resume_id, claude_cache, claude_agents) = swap.undo(&req, &instance_id);
+            continue;
+        }
         if !retried && !reused_claude && current_resume_id.is_some() && failed_before_output {
             retried = true;
             if provider == "claudeAgent" {
@@ -6886,7 +6975,7 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
     let conversation_dropped = provider == "claudeAgent"
         && claude_processes.generation(&req.thread_id) != claude_generation;
     // Before the turn is released: the next one may start right after and looks for both.
-    if let Some(process) = settled_claude.take() {
+    if let Some(mut process) = settled_claude.take() {
         if let Some(sid) = process
             .session
             .session_id
@@ -6901,6 +6990,28 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
                 &req.runtime_mode,
                 sid,
             );
+        }
+        let ended = process.session.session_id.clone().zip(claude_last_assistant);
+        if let (Some(launch), Some((used, threshold)), Some((session_id, assistant_uuid)), Some(model)) =
+            (claude_launched, claude_window, ended, claude_options.model.clone())
+        {
+            let compactions = &claude_processes.compactions;
+            if finished
+                && !conversation_dropped
+                && !claude_compacted
+                && ordinary_prompt
+                && !claude_tasks.is_unfinished()
+                && compactions.observe(&req.thread_id, used, threshold)
+                && claude_compaction::allow_copy(&mut process, &launch).await
+            {
+                let cut = claude_compaction::Cut {
+                    session_id,
+                    assistant_uuid,
+                    threshold,
+                    model_selection: req.model_selection.clone(),
+                };
+                compactions.start(&req.thread_id, launch, cut, model);
+            }
         }
         claude_live::park(&req.state, &req.thread_id, process);
     }

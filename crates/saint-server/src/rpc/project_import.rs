@@ -2857,7 +2857,7 @@ impl CodexAppServer {
         if let Some(cwd) = cwd.filter(|c| Path::new(c).is_dir()) {
             cmd.current_dir(cwd);
         }
-        let (mut child, tree) = saint_providers::process_tree::spawn(&mut cmd)
+        let (mut child, tree) = crate::provider_runtime::spawn_agent(state, &mut cmd)
             .map_err(|e| format!("Failed to start codex app-server: {e}"))?;
         let stdin = child
             .stdin

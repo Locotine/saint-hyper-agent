@@ -2168,7 +2168,7 @@ pub async fn handle_with_scope(
         }
         "git.githubRepository" => {
             let cwd = req_str(&payload, "cwd")?.to_string();
-            let parsed = github_origin(&cwd).await;
+            let parsed = github_repositories(&cwd).await.into_iter().next();
             let repositories: Vec<Value> = parsed.iter().cloned().collect();
             Ok(json!({
                 "repository": parsed.unwrap_or(Value::Null),
@@ -2355,26 +2355,52 @@ fn parse_git_blame_porcelain(raw: &str) -> Value {
     })
 }
 
-async fn github_origin(cwd: &str) -> Option<Value> {
-    // --get-url expands insteadOf locally, without contacting the remote.
-    let output = tokio::time::timeout(
-        Duration::from_secs(3),
-        no_window_cmd("git")
-            .args(["-C", cwd, "ls-remote", "--get-url", "origin"])
-            .stdin(std::process::Stdio::null())
-            .kill_on_drop(true)
-            .output(),
-    )
-    .await
-    .ok()?
-    .ok()?;
-    if !output.status.success() {
-        return None;
+/// The project's GitHub repositories, the one it works with first: where its branch is
+/// pushed, then `origin`, then its other remotes.
+async fn github_repositories(cwd: &str) -> Vec<Value> {
+    let git = |args: Vec<String>| async move {
+        let output = tokio::time::timeout(
+            Duration::from_secs(3),
+            no_window_cmd("git")
+                .arg("-C")
+                .arg(cwd)
+                .args(args)
+                .kill_on_drop(true)
+                .output(),
+        );
+        let output = output.await.ok()?.ok()?;
+        let answer = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        (output.status.success() && !answer.is_empty()).then_some(answer)
+    };
+    let ask = |args: &[&str]| git(args.iter().map(|arg| (*arg).to_string()).collect());
+    let remotes = ask(&["remote"]).await.unwrap_or_default();
+    let mut names: Vec<String> = Vec::new();
+    if let Some(branch) = ask(&["symbolic-ref", "--quiet", "--short", "HEAD"]).await {
+        names.extend(ask(&["config", "--get", &format!("branch.{branch}.remote")]).await);
     }
-    parse_github_remote(String::from_utf8_lossy(&output.stdout).trim())
+    names.extend(ask(&["config", "--get", "remote.pushDefault"]).await);
+    names.push("origin".to_string());
+    names.extend(remotes.lines().map(str::to_string));
+    let mut found: Vec<Value> = Vec::new();
+    let mut seen = HashSet::new();
+    for name in names {
+        if !remotes.lines().any(|remote| remote == name) || !seen.insert(name.clone()) {
+            continue;
+        }
+        // --get-url expands insteadOf locally, without contacting the remote.
+        let url = ask(&["ls-remote", "--get-url", &name]).await;
+        let Some(repository) = url.as_deref().and_then(parse_github_remote) else {
+            continue;
+        };
+        let key = |repository: &Value| repository["nameWithOwner"].as_str().map(str::to_lowercase);
+        if !found.iter().any(|known| key(known) == key(&repository)) {
+            found.push(repository);
+        }
+    }
+    found
 }
 
-fn parse_github_remote(remote: &str) -> Option<Value> {
+pub(super) fn parse_github_remote(remote: &str) -> Option<Value> {
     let trimmed = remote.trim().trim_end_matches(".git");
     let slug = if let Some(rest) = trimmed.strip_prefix("git@github.com:") {
         rest
@@ -2478,7 +2504,7 @@ pub fn handle_stream(
         }
         "git.runStackedAction" => {
             let handle = tokio::spawn(async move {
-                run_stacked_action_stream(state, payload, request_id, out_tx, client_scope).await;
+                super::git_actions::stream(state, payload, request_id, out_tx, client_scope).await;
             });
             RpcOutcome::Stream(handle)
         }
@@ -2735,501 +2761,6 @@ async fn run_watch_workspace_stream(
             }
         }
     }
-}
-
-async fn run_stacked_action_stream(
-    state: Arc<AppState>,
-    payload: Value,
-    request_id: String,
-    out_tx: mpsc::Sender<String>,
-    client_scope: Option<String>,
-) {
-    let scope_ref = client_scope.as_deref();
-    let action_id = payload
-        .get("actionId")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .map(ToString::to_string)
-        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-    let Ok(cwd_str) = req_str(&payload, "cwd") else {
-        let _ = out_tx
-            .send(encode_exit_err(
-                &request_id,
-                &RpcError::with_code("Missing required field: cwd", "INVALID_INPUT"),
-            ))
-            .await;
-        return;
-    };
-    let cwd = cwd_str.to_string();
-    let action = payload
-        .get("action")
-        .and_then(Value::as_str)
-        .unwrap_or("commit")
-        .to_string();
-    let feature_branch = payload
-        .get("featureBranch")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let commit_message = payload
-        .get("commitMessage")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string);
-    let file_paths: Vec<String> = payload
-        .get("filePaths")
-        .and_then(Value::as_array)
-        .map(|a| {
-            a.iter()
-                .filter_map(Value::as_str)
-                .map(ToString::to_string)
-                .collect()
-        })
-        .unwrap_or_default();
-    let pr_title_override = payload
-        .get("prTitle")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string);
-    let pr_body_override = payload
-        .get("prBody")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string);
-    let pr_draft = payload
-        .get("prDraft")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-
-    let wants_commit = matches!(action.as_str(), "commit" | "commit_push" | "commit_push_pr");
-    let wants_push = matches!(
-        action.as_str(),
-        "push" | "commit_push" | "create_pr" | "commit_push_pr"
-    );
-    let wants_pr = matches!(action.as_str(), "create_pr" | "commit_push_pr");
-
-    // A failed status read is a preflight failure, before any phase can mutate the checkout.
-    let checkout = cwd.clone();
-    let status = tokio::task::spawn_blocking(move || {
-        saint_git::git_status(Path::new(&checkout)).map_err(|error| match error {
-            saint_git::GitError::CommandFailed { stderr, .. } => stderr,
-            other => other.to_string(),
-        })
-    })
-    .await
-    .unwrap_or_else(|error| Err(error.to_string()));
-    let initial = match status {
-        Ok(status) => status,
-        Err(detail) => {
-            let command = format!("git {}", saint_git::STATUS_ARGS.join(" "));
-            let operation = "GitCore.readActionStatus";
-            let message =
-                format!("Git command failed in {operation}: {command} ({cwd}) - {detail}");
-            let _ = out_tx
-                .send(encode_chunk(
-                    &request_id,
-                    json!({
-                        "actionId":action_id,"cwd":cwd,"action":action,
-                        "kind":"action_failed","phase":null,"message":message
-                    }),
-                ))
-                .await;
-            let error = RpcError::new("Git action failed").with_extra_field("cause",json!({
-                "_id":"Cause","failures":[{"_tag":"Fail","error":{
-                    "_tag":"GitCommandError","command":command,"cwd":cwd,"detail":detail,"operation":operation
-                }}]
-            }));
-            let _ = out_tx.send(encode_exit_err(&request_id, &error)).await;
-            return;
-        }
-    };
-
-    let mut phases: Vec<&str> = Vec::new();
-    if feature_branch {
-        phases.push("branch");
-    }
-    if wants_commit {
-        phases.push("commit");
-    }
-    if wants_push {
-        phases.push("push");
-    }
-    if wants_pr {
-        phases.push("pr");
-    }
-
-    let _ = out_tx
-        .send(encode_chunk(
-            &request_id,
-            json!({
-                "actionId": action_id,
-                "cwd": cwd,
-                "action": action,
-                "kind": "action_started",
-                "phases": phases,
-            }),
-        ))
-        .await;
-
-    let gitlab_env = state.gitlab_auth.child_env_for_scope(scope_ref).await;
-
-    let mut branch_result = json!({ "status": "skipped_not_requested" });
-    let mut commit_result = json!({ "status": "skipped_not_requested" });
-    let mut push_result = json!({ "status": "skipped_not_requested" });
-    let mut pr_result = json!({ "status": "skipped_not_requested" });
-
-    // Phase 1: optional feature branch creation
-    if feature_branch {
-        let _ = out_tx
-            .send(encode_chunk(
-                &request_id,
-                json!({
-                    "actionId": action_id,
-                    "cwd": cwd,
-                    "action": action,
-                    "kind": "phase_started",
-                    "phase": "branch",
-                    "label": "Creating feature branch",
-                }),
-            ))
-            .await;
-        let slug = commit_message
-            .as_deref()
-            .map(sanitize_branch_slug)
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| format!("changes-{}", &uuid::Uuid::new_v4().to_string()[..6]));
-        let branch_name = format!("feat/{slug}");
-        let cwd_c = cwd.clone();
-        let br_c = branch_name.clone();
-        let created = tokio::task::spawn_blocking(move || {
-            saint_git::run_git_with_env(Path::new(&cwd_c), &["checkout", "-b", &br_c], None)
-        })
-        .await;
-        match created {
-            Ok(Ok(_)) => {
-                branch_result = json!({ "status": "created", "name": branch_name });
-            }
-            Ok(Err(e)) => {
-                let msg = e.to_string();
-                let _ = out_tx
-                    .send(encode_chunk(
-                        &request_id,
-                        json!({
-                            "actionId": action_id,
-                            "cwd": cwd,
-                            "action": action,
-                            "kind": "action_failed",
-                            "phase": "branch",
-                            "message": msg,
-                        }),
-                    ))
-                    .await;
-                let _ = out_tx
-                    .send(encode_exit_err(&request_id, &RpcError::new(msg)))
-                    .await;
-                return;
-            }
-            Err(e) => {
-                let _ = out_tx
-                    .send(encode_exit_err(&request_id, &RpcError::new(e.to_string())))
-                    .await;
-                return;
-            }
-        }
-    }
-
-    // Phase 2: commit
-    if wants_commit {
-        let _ = out_tx
-            .send(encode_chunk(
-                &request_id,
-                json!({
-                    "actionId": action_id,
-                    "cwd": cwd,
-                    "action": action,
-                    "kind": "phase_started",
-                    "phase": "commit",
-                    "label": "Committing changes",
-                }),
-            ))
-            .await;
-        let cwd_c = cwd.clone();
-        let paths_c = file_paths.clone();
-        let msg_c = commit_message
-            .clone()
-            .unwrap_or_else(|| "chore: update workspace".to_string());
-        let commit_res = tokio::task::spawn_blocking(move || -> Result<Value, String> {
-            let p = Path::new(&cwd_c);
-            let st = if feature_branch {
-                saint_git::git_status(p).map_err(|e| e.to_string())?
-            } else {
-                initial
-            };
-            if st.entries.is_empty() {
-                return Ok(json!({ "status": "skipped_no_changes" }));
-            }
-            saint_git::git_stage_files(p, &paths_c).map_err(|e| e.to_string())?;
-            saint_git::git_commit(p, &msg_c).map_err(|e| e.to_string())?;
-            let sha = saint_git::git_current_head_sha(p).unwrap_or_else(|| "HEAD".to_string());
-            let subject = msg_c.lines().next().unwrap_or("chore: update").to_string();
-            Ok(json!({
-                "status": "created",
-                "commitSha": sha,
-                "subject": subject,
-            }))
-        })
-        .await;
-        match commit_res {
-            Ok(Ok(val)) => commit_result = val,
-            Ok(Err(msg)) => {
-                let _ = out_tx
-                    .send(encode_chunk(
-                        &request_id,
-                        json!({
-                            "actionId": action_id,
-                            "cwd": cwd,
-                            "action": action,
-                            "kind": "action_failed",
-                            "phase": "commit",
-                            "message": msg,
-                        }),
-                    ))
-                    .await;
-                let _ = out_tx
-                    .send(encode_exit_err(&request_id, &RpcError::new(msg)))
-                    .await;
-                return;
-            }
-            Err(e) => {
-                let _ = out_tx
-                    .send(encode_exit_err(&request_id, &RpcError::new(e.to_string())))
-                    .await;
-                return;
-            }
-        }
-    }
-
-    // Phase 3: push
-    let mut current_branch_name = String::new();
-    if wants_push {
-        let _ = out_tx
-            .send(encode_chunk(
-                &request_id,
-                json!({
-                    "actionId": action_id,
-                    "cwd": cwd,
-                    "action": action,
-                    "kind": "phase_started",
-                    "phase": "push",
-                    "label": "Pushing branch",
-                }),
-            ))
-            .await;
-        let cwd_c = cwd.clone();
-        let env_c = gitlab_env.clone();
-        let push_res = tokio::task::spawn_blocking(move || -> Result<(String, Value), String> {
-            let p = Path::new(&cwd_c);
-            let st = saint_git::git_status(p).map_err(|e| e.to_string())?;
-            let br = st.branch.clone().unwrap_or_else(|| "HEAD".to_string());
-            let needs_upstream = st.upstream.is_none();
-            let out = if needs_upstream {
-                saint_git::git_push_with_env(p, Some("origin"), Some(&br), true, Some(&env_c))
-            } else {
-                saint_git::git_push_with_env(p, None, None, false, Some(&env_c))
-            }
-            .map_err(|e| e.to_string())?;
-            let status_str = if out.to_lowercase().contains("everything up-to-date") {
-                "skipped_up_to_date"
-            } else {
-                "pushed"
-            };
-            let upstream = st.upstream.unwrap_or_else(|| format!("origin/{br}"));
-            Ok((
-                br.clone(),
-                json!({
-                    "status": status_str,
-                    "branch": br,
-                    "upstreamBranch": upstream,
-                    "setUpstream": needs_upstream,
-                }),
-            ))
-        })
-        .await;
-        match push_res {
-            Ok(Ok((br, val))) => {
-                current_branch_name = br;
-                push_result = val;
-            }
-            Ok(Err(msg)) => {
-                state.gitlab_auth.mark_expired_if_needed(scope_ref, &msg);
-                let _ = out_tx
-                    .send(encode_chunk(
-                        &request_id,
-                        json!({
-                            "actionId": action_id,
-                            "cwd": cwd,
-                            "action": action,
-                            "kind": "action_failed",
-                            "phase": "push",
-                            "message": msg,
-                        }),
-                    ))
-                    .await;
-                let _ = out_tx
-                    .send(encode_exit_err(&request_id, &RpcError::new(msg)))
-                    .await;
-                return;
-            }
-            Err(e) => {
-                let _ = out_tx
-                    .send(encode_exit_err(&request_id, &RpcError::new(e.to_string())))
-                    .await;
-                return;
-            }
-        }
-    }
-
-    // Phase 4: PR creation / lookup
-    if wants_pr {
-        let _ = out_tx
-            .send(encode_chunk(
-                &request_id,
-                json!({
-                    "actionId": action_id,
-                    "cwd": cwd,
-                    "action": action,
-                    "kind": "phase_started",
-                    "phase": "pr",
-                    "label": "Creating pull request",
-                }),
-            ))
-            .await;
-        if let Ok(existing) = fetch_gh_pr_view(&cwd, None, &gitlab_env).await {
-            pr_result = json!({
-                "status": "opened_existing",
-                "url": existing["url"].as_str().unwrap_or(""),
-                "number": existing["number"].as_u64().unwrap_or(1),
-                "baseBranch": existing["baseRefName"].as_str().unwrap_or("main"),
-                "headBranch": existing["headRefName"].as_str().unwrap_or(&current_branch_name),
-                "title": existing["title"].as_str().unwrap_or("Pull Request"),
-            });
-        } else {
-            let title = pr_title_override
-                .or_else(|| {
-                    commit_message
-                        .as_deref()
-                        .and_then(|m| m.lines().next())
-                        .map(ToString::to_string)
-                })
-                .unwrap_or_else(|| {
-                    if current_branch_name.is_empty() {
-                        "Update".to_string()
-                    } else {
-                        current_branch_name.clone()
-                    }
-                });
-            let body = pr_body_override.unwrap_or_default();
-            let mut cmd = no_window_cmd("gh");
-            cmd.current_dir(&cwd)
-                .args(["pr", "create", "--title", &title, "--body", &body]);
-            if pr_draft {
-                cmd.arg("--draft");
-            }
-            for (k, v) in &gitlab_env {
-                cmd.env(k, v);
-            }
-            match tokio::time::timeout(Duration::from_secs(20), cmd.output()).await {
-                Ok(Ok(out)) if out.status.success() => {
-                    let url = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                    let created_view = fetch_gh_pr_view(&cwd, None, &gitlab_env).await.ok();
-                    let mut obj = json!({
-                        "status": "created",
-                        "url": created_view
-                            .as_ref()
-                            .and_then(|v| v["url"].as_str())
-                            .unwrap_or(&url),
-                        "title": title,
-                    });
-                    if let Some(v) = created_view {
-                        if let Some(n) = v["number"].as_u64() {
-                            obj["number"] = json!(n);
-                        }
-                        if let Some(b) = v["baseRefName"].as_str() {
-                            obj["baseBranch"] = json!(b);
-                        }
-                        if let Some(h) = v["headRefName"].as_str() {
-                            obj["headBranch"] = json!(h);
-                        }
-                    }
-                    pr_result = obj;
-                }
-                Ok(Ok(out)) => {
-                    let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                    let err_msg = if msg.is_empty() {
-                        "gh pr create failed.".to_string()
-                    } else {
-                        msg
-                    };
-                    let _ = out_tx
-                        .send(encode_chunk(
-                            &request_id,
-                            json!({
-                                "actionId": action_id,
-                                "cwd": cwd,
-                                "action": action,
-                                "kind": "action_failed",
-                                "phase": "pr",
-                                "message": err_msg,
-                            }),
-                        ))
-                        .await;
-                    let _ = out_tx
-                        .send(encode_exit_err(&request_id, &RpcError::new(err_msg)))
-                        .await;
-                    return;
-                }
-                Ok(Err(e)) => {
-                    let msg = format!("Failed to run gh pr create: {e}");
-                    let _ = out_tx
-                        .send(encode_exit_err(&request_id, &RpcError::new(msg)))
-                        .await;
-                    return;
-                }
-                Err(_) => {
-                    let _ = out_tx
-                        .send(encode_exit_err(
-                            &request_id,
-                            &RpcError::new("Timed out creating pull request."),
-                        ))
-                        .await;
-                    return;
-                }
-            }
-        }
-    }
-
-    let result = json!({
-        "action": action,
-        "branch": branch_result,
-        "commit": commit_result,
-        "push": push_result,
-        "pr": pr_result,
-    });
-    let _ = out_tx
-        .send(encode_chunk(
-            &request_id,
-            json!({
-                "actionId": action_id,
-                "cwd": cwd,
-                "action": action,
-                "kind": "action_finished",
-                "result": result,
-            }),
-        ))
-        .await;
-    let _ = out_tx.send(encode_exit_ok(&request_id, Value::Null)).await;
 }
 
 async fn run_create_detached_worktree_stream(
@@ -3930,13 +3461,18 @@ async fn handle_github_inbox_list(state: &AppState, payload: &Value) -> Result<V
 
     // Group projects by their GitHub `owner/repo` slug.
     let mut repo_projects: HashMap<String, Vec<(String, String)>> = HashMap::new();
+    let settings = super::server_and_provider::load_settings(state);
+    let per_project = match settings["githubInboxIncludeUpstreams"] == true {
+        true => usize::MAX,
+        false => 1,
+    };
     for (id, title, root) in projects {
-        if let Some(parsed) = github_origin(&root).await {
+        for parsed in github_repositories(&root).await.iter().take(per_project) {
             if let Some(slug) = parsed["nameWithOwner"].as_str() {
                 repo_projects
                     .entry(slug.to_string())
                     .or_default()
-                    .push((id, title));
+                    .push((id.clone(), title.clone()));
             }
         }
     }
@@ -4913,6 +4449,31 @@ mod github_inbox_scope_tests {
             "reviewRequestedCount": 3,
             "reviewRequestedCountIncomplete": true,
         })
+    }
+
+    #[tokio::test]
+    async fn the_repository_a_project_works_with_comes_first() {
+        let root = super::super::Scratch::create("github-remotes-test").unwrap();
+        let cwd = root.0.to_string_lossy().into_owned();
+        let git = |args: &[&str]| {
+            let done = std::process::Command::new("git").arg("-C").arg(&cwd).args(args).status();
+            assert!(done.unwrap().success());
+        };
+        let found = || async {
+            let found = github_repositories(&cwd).await;
+            let names = found.iter().map(|one| one["nameWithOwner"].as_str().unwrap().to_string());
+            names.collect::<Vec<_>>()
+        };
+        assert!(found().await.is_empty());
+        git(&["init", "-q", "-b", "main"]);
+        git(&["remote", "add", "upstream", "https://github.com/them/app.git"]);
+        assert_eq!(found().await, ["them/app"]);
+        git(&["remote", "add", "origin", "git@github.com:me/app.git"]);
+        git(&["remote", "add", "copy", "https://github.com/Me/App"]);
+        git(&["remote", "add", "lab", "https://gitlab.com/me/app"]);
+        assert_eq!(found().await, ["me/app", "them/app"]);
+        git(&["config", "branch.main.remote", "upstream"]);
+        assert_eq!(found().await, ["them/app", "me/app"]);
     }
 
     fn state(scoped: bool) -> AppState {

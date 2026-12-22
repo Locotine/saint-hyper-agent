@@ -195,7 +195,7 @@ impl Fixture {
         self.payloads("checkpoint.captured").len()
     }
 
-    async fn run(&self, text: &str, extra: Value) {
+    pub async fn run(&self, text: &str, extra: Value) {
         let done = self.turns_completed();
         self.send(text, extra).await;
         self.wait(text, |f| f.turns_completed() > done).await;

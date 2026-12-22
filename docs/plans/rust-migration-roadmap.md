@@ -269,6 +269,19 @@ Cập nhật ngày 22/12/2026. Mục tiêu là Rust hỗ trợ toàn bộ hành 
     - `provider.*.respond.failed`, `provider.turn.*.failed`, `provider.session.stop.failed`, `provider.task.*.failed`: Rust trả lỗi ngay cho lệnh; yêu cầu còn mở được đóng khi lượt kết thúc hoặc khi khởi động lại.
     - `turn.steered`: TypeScript chỉ hiện khi nhắn cho tác tử con; web không có đường gửi này.
   - Bảng so sánh bốn provider trong bản Rust:
+  - [x] Commit, push và tạo PR (`rpc/git_actions/`, `text_generation.rs`). Xong ngày 22/12/2026.
+    - Lỗi đã sửa: tin nhắn trống thành "chore: update workspace" thay vì do model viết; PR không có tiêu đề và nội dung do model viết; nối lại với `resume` chạy lại commit/push; chọn tệp để commit vẫn kéo theo tệp đã stage khác; chuyển commit sang nhánh mới vẫn để commit ở nhánh cũ; không chặn push/PR khi còn thay đổi chưa commit; bỏ qua mẫu PR và cài đặt văn phong; không báo tiến độ hook; không khoá theo repository.
+    - Khác TypeScript, giữ lại: đặt tên nhánh mà không commit thì không stage; nhánh theo dõi nhánh mặc định của remote dưới tên khác dùng `git push` thường.
+    - Còn lại: các RPC git ghi khác chưa dùng chung khoá theo repository; thu hồi quyền của client không dừng thao tác đang chạy.
+  - [x] Cài đặt mà bản Rust bỏ qua. Xong ngày 22/12/2026.
+    - `lowerProviderProcessPriority`: CLI của provider chạy ở nice 5 (Unix) hoặc `BELOW_NORMAL_PRIORITY_CLASS` (Windows, chưa chạy thử).
+    - `githubInboxIncludeUpstreams`: kho của dự án theo thứ tự remote của nhánh, `remote.pushDefault`, `origin`, rồi các remote khác.
+    - `backgroundCompactionEnabled` cho Codex (`background_compaction.rs`): `features.async_compaction=true` từ 0.169.0, trừ khi `config.toml` đã chọn.
+    - `backgroundCompactionEnabled` cho Claude (`claude_compaction.rs`): nén một bản sao của phiên khi luồng đang nghỉ, lượt sau nối tiếp bản sao. Phiên gốc không bị đụng tới; Claude không mở được bản sao thì lượt quay về phiên gốc.
+    - Khác TypeScript: CLI tự tách phiên (`--fork-session`) nên UUID được giữ; bản sao vẫn dùng được sau khi tiến trình Claude đang nghỉ hết hạn.
+    - Bằng chứng: 9 test với CLI giả; một lần chạy với CLI Claude 2.1.353 thật và máy chủ model giả. Chưa chạy với model thật (W16).
+  - [ ] Viết commit/PR/tiêu đề bằng OpenCode và model tự host (`OpenCodeTextGeneration.ts`). Hiện Rust chỉ dùng Codex và Claude.
+  - [ ] `ProviderRuntimeReconciler.ts`: sửa lệch giữa tiến trình đang chạy và trạng thái đã lưu.
 
     | Việc                            | Codex                                       | Claude                               | Antigravity                       | OpenCode                                                   |
     | ------------------------------- | ------------------------------------------- | ------------------------------------ | --------------------------------- | ---------------------------------------------------------- |

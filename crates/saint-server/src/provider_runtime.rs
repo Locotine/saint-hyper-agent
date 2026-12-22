@@ -777,6 +777,16 @@ pub fn strip_inherited_saint_env(cmd: &mut Command) {
     }
 }
 
+/// Starts a provider CLI, at the priority chosen in the settings.
+pub(crate) fn spawn_agent(
+    state: &AppState,
+    cmd: &mut Command,
+) -> std::io::Result<(tokio::process::Child, saint_providers::process_tree::ChildTree)> {
+    let settings = crate::rpc::server_and_provider::load_settings(state);
+    let lower = settings["lowerProviderProcessPriority"] != false;
+    saint_providers::process_tree::spawn_agent(cmd, lower)
+}
+
 pub fn build_spawn_command(bin_path: &Path) -> Command {
     // Rust quotes batch paths and arguments together for cmd.exe, including spaces and JSON.
     let mut cmd = Command::new(bin_path);
@@ -1081,6 +1091,9 @@ where
             &codex_home,
         );
     }
+    cmd.args(
+        crate::background_compaction::codex_args(params.state, params.bin_path, &codex_home).await,
+    );
     cmd.arg("app-server")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1093,7 +1106,7 @@ where
     }
 
     // Stop the whole tree (npm shim -> node) with the child, not just the shim.
-    let (mut child, _tree) = match saint_providers::process_tree::spawn(&mut cmd) {
+    let (mut child, _tree) = match spawn_agent(params.state, &mut cmd) {
         Ok(spawned) => spawned,
         Err(e) => {
             return CodexTurnOutcome::FallbackToExec(format!(

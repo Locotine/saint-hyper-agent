@@ -4,6 +4,7 @@ mod codex_isolation;
 pub mod editor;
 pub mod editor_debug;
 pub mod features;
+mod git_actions;
 mod schedule;
 mod observation;
 mod computer_audit;

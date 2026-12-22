@@ -856,7 +856,7 @@ pub(crate) async fn run_turn(
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     // Stop the whole tree (npm shim -> node) with the child, not just the shim.
-    let (mut child, _tree) = match saint_providers::process_tree::spawn(&mut command) {
+    let (mut child, _tree) = match crate::provider_runtime::spawn_agent(turn.state, &mut command) {
         Ok(spawned) => spawned,
         Err(error) => {
             return Outcome::Unavailable(format!("Failed to start {NAME} over ACP: {error}"));

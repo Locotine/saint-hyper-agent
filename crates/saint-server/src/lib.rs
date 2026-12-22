@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 pub mod agent_gateway;
 pub mod auth;
+mod background_compaction;
 mod bounded_command;
 pub mod client_access;
 pub mod config;

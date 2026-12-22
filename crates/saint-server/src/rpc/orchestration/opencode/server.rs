@@ -164,7 +164,7 @@ impl Server {
             // Version 2 passes them on and does not read this.
             command.env("OPENCODE_PERMISSION", json!({ "*": "ask" }).to_string());
         }
-        let started = saint_providers::process_tree::spawn(&mut command);
+        let started = crate::provider_runtime::spawn_agent(state, &mut command);
         let (mut child, tree) = started
             .map_err(|error| NoServer::Unavailable(format!("Failed to start {NAME}: {error}")))?;
         let (Some(stdout), Some(mut stderr)) = (child.stdout.take(), child.stderr.take()) else {

@@ -4,7 +4,7 @@
 
 mod maintenance;
 pub(crate) mod updates;
-mod versions;
+pub(crate) mod versions;
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;

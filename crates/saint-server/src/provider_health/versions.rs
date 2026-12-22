@@ -10,7 +10,7 @@ static PRINTED: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 /// The first version in a CLI's output, with a patch number.
-pub(super) fn find(output: &str) -> Option<String> {
+pub(crate) fn find(output: &str) -> Option<String> {
     let found = &PRINTED.captures(output)?[1];
     let (main, pre) = found.split_once('-').unwrap_or((found, ""));
     let patch = if main.matches('.').count() == 1 {
@@ -59,7 +59,7 @@ pub(super) fn compare(left: &str, right: &str) -> Ordering {
 }
 
 /// Whether a printed version is at least `minimum`. An unknown one is not.
-pub(super) fn at_least(version: Option<&str>, minimum: &str) -> bool {
+pub(crate) fn at_least(version: Option<&str>, minimum: &str) -> bool {
     version.is_some_and(|version| compare(version, minimum).is_ge())
 }
 

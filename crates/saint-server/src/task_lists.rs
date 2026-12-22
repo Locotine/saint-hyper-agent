@@ -121,6 +121,10 @@ impl ClaudeTasks {
         }
     }
 
+    pub fn is_unfinished(&self) -> bool {
+        self.0.iter().any(|task| task["status"] != "completed")
+    }
+
     pub fn payload(&self) -> Value {
         let tasks: Vec<Value> = self
             .0
