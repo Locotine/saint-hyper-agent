@@ -28,7 +28,11 @@ reqwest = { workspace = true, features = ["multipart"] }
 # code gets no modules, files, or network.
 rquickjs = "0.15"
 # Strips TypeScript types from Code Mode snippets.
-oxc = { version = "0.164", default-features = false, features = ["codegen", "semantic", "transformer"] }
+oxc = { version = "0.164", default-features = false, features = [
+  "codegen",
+  "semantic",
+  "transformer",
+] }
 rusqlite = { workspace = true }
 saint-contracts = { path = "../saint-contracts" }
 saint-core = { path = "../saint-core" }
