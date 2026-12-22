@@ -27,6 +27,8 @@ reqwest = { workspace = true, features = ["multipart"] }
 # QuickJS-NG for Code Mode (`saint_api_execute`). No loader or dyn-load features, so guest
 # code gets no modules, files, or network.
 rquickjs = "0.15"
+# Strips TypeScript types from Code Mode snippets.
+oxc = { version = "0.164", default-features = false, features = ["codegen", "semantic", "transformer"] }
 rusqlite = { workspace = true }
 saint-contracts = { path = "../saint-contracts" }
 saint-core = { path = "../saint-core" }

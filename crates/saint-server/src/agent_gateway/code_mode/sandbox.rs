@@ -2,12 +2,11 @@
 //! no network, files, modules, or timers; a heap cap, a stack cap, a CPU limit per
 //! synchronous slice, a wall deadline, and a ceiling on API calls.
 //!
-//! The runtime lives on a blocking thread. It hands every batch of API calls the snippet
+//! The runtime lives on its own thread. It hands every batch of API calls the snippet
 //! queued (a wave, so `Promise.all` runs concurrently) to the async caller and waits for the
 //! answers. Dropping the caller's future stops the guest at its next interrupt check.
 //!
-//! TypeScript runs QuickJS as WASM and strips type annotations with the TypeScript compiler.
-//! This is the native engine, and it runs plain JavaScript only.
+//! TypeScript runs QuickJS as WASM; this is the native engine.
 
 use std::cell::{Cell, RefCell};
 use std::future::Future;
@@ -21,6 +20,8 @@ use rquickjs::context::EvalOptions;
 use rquickjs::promise::PromiseState;
 use rquickjs::{CatchResultExt, CaughtError, Context, Ctx, Function, Promise, Runtime};
 use serde_json::{json, Value};
+
+use super::strip_types::{strip_types, STACK_BYTES};
 
 pub(super) const MAX_CODE_BYTES: usize = 64 * 1024;
 const MEMORY_LIMIT_BYTES: usize = 32 * 1024 * 1024;
@@ -142,8 +143,24 @@ where
     let stopped = Arc::new(AtomicBool::new(false));
     let _stop = StopOnDrop(stopped.clone());
     let (waves, mut queued) = tokio::sync::mpsc::unbounded_channel::<Wave>();
-    let guest =
-        tokio::task::spawn_blocking(move || run_guest(&code, limits, deadline, &stopped, &waves));
+    let (report, guest) = tokio::sync::oneshot::channel();
+    let spawned = std::thread::Builder::new()
+        .name("saint-code-mode".to_string())
+        .stack_size(STACK_BYTES)
+        .spawn(move || {
+            let _ = report.send(run_guest(&code, limits, deadline, &stopped, &waves));
+        });
+    if let Err(error) = spawned {
+        return Outcome {
+            result: Err(failure(
+                "runtime_error",
+                format!("Sandbox failed to start: {error}"),
+            )),
+            logs: Vec::new(),
+            rpc_calls: 0,
+            duration_ms: 0,
+        };
+    }
 
     let run = async {
         while let Some(wave) = queued.recv().await {
@@ -458,22 +475,27 @@ impl Guest {
             let source = format!(
                 "(async (api, console) => {{ const __saintValue = (\n{expression}\n); return {calls_functions} && typeof __saintValue === \"function\" ? await __saintValue(api, console) : __saintValue; }})"
             );
-            if let Ok(main) = eval::<Function<'js>>(ctx, &source).catch(ctx) {
+            if let Some(main) = strip_types(&source)
+                .ok()
+                .and_then(|source| eval::<Function<'js>>(ctx, &source).catch(ctx).ok())
+            {
                 return Ok(main);
             }
+            // The parser has no interrupt check of its own.
+            if Instant::now() > self.slice_end.get() {
+                self.interrupted.set(true);
+                return Err(self.engine_failure(String::new()));
+            }
         }
-        eval(ctx, &format!("(async (api, console) => {{\n{code}\n}})"))
-            .catch(ctx)
-            .map_err(|error| {
-                let message = describe_error(error);
-                if self.interrupted.get() || !message.starts_with("SyntaxError") {
-                    return self.engine_failure(message);
-                }
-                failure(
-                    "code_invalid",
-                    format!("{message}. Send plain JavaScript: type annotations, interfaces, and `as` casts are not supported."),
-                )
-            })
+        let source = strip_types(&format!("(async (api, console) => {{\n{code}\n}})"))
+            .map_err(|message| failure("code_invalid", message))?;
+        eval(ctx, &source).catch(ctx).map_err(|error| {
+            let message = describe_error(error);
+            if self.interrupted.get() || !message.starts_with("SyntaxError") {
+                return self.engine_failure(message);
+            }
+            failure("code_invalid", message)
+        })
     }
 
     fn settled<'js>(
@@ -762,9 +784,15 @@ mod tests {
         assert_eq!(error.code, "rpc_budget_exceeded");
         assert!(error.message.contains("queued 12 API calls"));
 
-        let error = failed("const a: number = 1; return a;", Limits::default()).await;
+        let error = failed("const a = 1;\nconst b: = a;", Limits::default()).await;
         assert_eq!(error.code, "code_invalid");
-        assert!(error.message.contains("plain JavaScript"), "{error:?}");
+        assert!(
+            error.message.ends_with("at line 2: const b: = a;"),
+            "{error:?}"
+        );
+        // Nesting that would overflow a normal thread fails without taking the server down.
+        let error = failed(&"[".repeat(MAX_CODE_BYTES), Limits::default()).await;
+        assert_eq!(error.code, "code_invalid", "{error:?}");
         let error = failed(&" ".repeat(MAX_CODE_BYTES + 1), Limits::default()).await;
         assert_eq!(error.code, "code_too_large");
     }

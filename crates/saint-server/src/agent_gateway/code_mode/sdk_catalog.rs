@@ -337,7 +337,7 @@ pub(super) fn search(entries: &[SdkEntry], args: &Value) -> Value {
             "mode": "directory",
             "totalMethods": entries.len(),
             "namespaces": namespaces,
-            "usage": "Pass { query } or { namespace } to inspect TypeScript signatures, then run composed async JavaScript in one turn via saint_api_execute({ code }).",
+            "usage": "Pass { query } or { namespace } to inspect TypeScript signatures, then run composed async TypeScript in one turn via saint_api_execute({ code }).",
         });
     }
 

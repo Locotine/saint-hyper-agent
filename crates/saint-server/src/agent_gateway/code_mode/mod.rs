@@ -1,5 +1,5 @@
 //! Code Mode (TypeScript `agentGateway/codeMode`): `saint_api_search` and
-//! `saint_api_execute` let a session join many tool calls in one JavaScript snippet instead
+//! `saint_api_execute` let a session join many tool calls in one TypeScript or JavaScript snippet instead
 //! of one model round trip each.
 //!
 //! A snippet has no authority of its own. Every `api.saint.*` call goes through
@@ -11,6 +11,7 @@ mod output_guard;
 mod sandbox;
 mod schema_ts;
 mod sdk_catalog;
+mod strip_types;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -294,9 +295,9 @@ fn search_definition() -> Value {
     })
 }
 
-/// TypeScript's text, except that snippets are plain JavaScript and the engine is not WASM.
+/// TypeScript's text, except that the engine is not WASM.
 fn execute_definition(index: &str) -> Value {
-    let mut description = "Execute an isolated async JavaScript snippet against `api.saint.*` and `api.connectors.*` inside a sandboxed QuickJS isolate (0 network/fs, 32 MiB memory cap, max 50 API calls). Pass the snippet in `code` (concise plain JavaScript without type annotations, using `Promise.all`, returning only the final projected fields). Use the compact API index below directly on Turn 1 without calling `saint_api_search` unless you need full parameter docs or unlisted tools.".to_string();
+    let mut description = "Execute an isolated async TypeScript/JavaScript snippet against `api.saint.*` and `api.connectors.*` inside a sandboxed QuickJS isolate (0 network/fs, 32 MiB memory cap, max 50 API calls). Pass the snippet in `code` (concise TypeScript/JavaScript, using `Promise.all`, returning only the final projected fields). Use the compact API index below directly on Turn 1 without calling `saint_api_search` unless you need full parameter docs or unlisted tools.".to_string();
     if !index.is_empty() {
         description.push_str(
             "\n\nCompact API index (call directly via `await api.<ns>.<method>(args)`):\n",
@@ -311,7 +312,7 @@ fn execute_definition(index: &str) -> Value {
             "properties": {
                 "code": {
                     "type": "string",
-                    "description": "Async JavaScript body or `async (api) => { ... }` function using `await api.saint.<namespace>.<method>(args)` or `await api.connectors.<server>.<method>(args)` and returning a JSON-serializable result.",
+                    "description": "Async TypeScript/JavaScript body or `async (api) => { ... }` function using `await api.saint.<namespace>.<method>(args)` or `await api.connectors.<server>.<method>(args)` and returning a JSON-serializable result.",
                 },
                 "timeoutMs": {
                     "type": "integer",
@@ -365,12 +366,13 @@ mod tests {
             .call(
                 EXECUTE_TOOL,
                 &json!({ "code": "
+                    interface Row { hasContext: boolean; issues: unknown; made: unknown }
                     const [context, issues, made] = await Promise.all([
                         api.saint.threads.context(),
                         api.connectors.linear.listIssues({ team: 'CORE' }),
                         api.connectors.call('linear_connector', 'create_issue', {}),
                     ]);
-                    return { hasContext: Object.keys(context).length > 0, issues, made };
+                    return { hasContext: Object.keys(context as object).length > 0, issues, made } satisfies Row;
                 " }),
             )
             .await;
