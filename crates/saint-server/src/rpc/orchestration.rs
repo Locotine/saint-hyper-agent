@@ -3437,6 +3437,18 @@ fn announce_claude_turn(
     if start == ClaudeStart::New {
         session_set("ready", None, &before_turn);
     }
+    if let Some(db) = req.state.db.as_ref().and_then(|db| db.lock().ok()) {
+        let config = json!({ "model": model, "autoCompactWindow": auto_compact_window });
+        match start {
+            ClaudeStart::New => {
+                crate::runtime_journal::record_session_ready(&db, &req.thread_id, &now_iso(), config)
+            }
+            ClaudeStart::Live { model_changed: true } => {
+                crate::runtime_journal::record_configured(&db, &req.thread_id, &now_iso(), config)
+            }
+            ClaudeStart::Live { model_changed: false } => {}
+        }
+    }
     if start != (ClaudeStart::Live { model_changed: false }) {
         emit_activity_record(
             &req.state,
@@ -4571,7 +4583,11 @@ fn emit_turn_started_activity(
     provider: &str,
     model: Option<&str>,
 ) {
-    let Some(model) = model.map(str::trim).filter(|m| !m.is_empty()) else {
+    let model = model.map(str::trim).filter(|m| !m.is_empty());
+    if let Some(db) = state.db.as_ref().and_then(|db| db.lock().ok()) {
+        crate::runtime_journal::record_turn_started(&db, thread_id, turn_id, &now_iso(), model);
+    }
+    let Some(model) = model else {
         return;
     };
     emit_activity(
@@ -4680,6 +4696,15 @@ fn emit_activity_record(
                 &payload_val.to_string(),
                 None,
                 created_at,
+            );
+            crate::runtime_journal::record_activity(
+                &guard,
+                thread_id,
+                turn_id,
+                created_at,
+                kind,
+                summary,
+                &payload_val,
             );
         }
     }
@@ -4808,6 +4833,9 @@ fn seal_assistant_message(
                 None,
                 created_at,
                 &updated,
+            );
+            crate::runtime_journal::record_message(
+                &guard, thread_id, turn_id, &updated, msg_id, text,
             );
         }
     }
@@ -5836,6 +5864,15 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
                         &err_msg,
                         json!({ "provider": provider }),
                     );
+                    if let Some(db) = req.state.db.as_ref().and_then(|db| db.lock().ok()) {
+                        crate::runtime_journal::record_turn_completed(
+                            &db,
+                            &req.thread_id,
+                            &req.turn_id,
+                            &now_iso(),
+                            &turn_completed_activity(&provider, "error", None, Some(&err_msg)).2,
+                        );
+                    }
                     emit_turn_completed_activity(
                         &req.state,
                         &req.thread_id,
@@ -6736,6 +6773,16 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
                     &assistant_created_at,
                     &completed_at,
                 );
+                if !final_text.is_empty() {
+                    crate::runtime_journal::record_message(
+                        &guard,
+                        &req.thread_id,
+                        &req.turn_id,
+                        &completed_at,
+                        &assistant_msg_id,
+                        &final_text,
+                    );
+                }
             }
         }
         emit_domain_event(
@@ -6817,6 +6864,19 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
 
     if let Some(db) = &req.state.db {
         if let Ok(guard) = db.lock() {
+            crate::runtime_journal::record_turn_completed(
+                &guard,
+                &req.thread_id,
+                &req.turn_id,
+                &completed_at,
+                &turn_completed_activity(
+                    &provider,
+                    turn_state,
+                    claude_accounting.clone(),
+                    last_error.as_deref(),
+                )
+                .2,
+            );
             let _ = guard.upsert_projection_turn(
                 &req.thread_id,
                 &req.turn_id,

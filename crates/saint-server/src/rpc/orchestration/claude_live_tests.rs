@@ -70,7 +70,7 @@ for line in sys.stdin:
 note("eof", None)
 "#;
 
-pub(in crate::rpc::orchestration) struct Fixture {
+pub(crate) struct Fixture {
     pub state: Arc<AppState>,
     pub root: PathBuf,
     cli: PathBuf,
@@ -82,9 +82,9 @@ impl Drop for Fixture {
     }
 }
 
-pub(in crate::rpc::orchestration) const THREAD: &str = "t-claude";
+pub(crate) const THREAD: &str = "t-claude";
 
-fn fixture() -> Fixture {
+pub(crate) fn fixture() -> Fixture {
     provider_fixture(
         "claudeAgent",
         "claude-sonnet-5-5",
@@ -94,7 +94,7 @@ fn fixture() -> Fixture {
 }
 
 /// A thread of `provider` whose CLI is `script`.
-pub(in crate::rpc::orchestration) fn provider_fixture(
+pub(crate) fn provider_fixture(
     provider: &str,
     model: &str,
     script: &str,
@@ -202,6 +202,27 @@ impl Fixture {
             .collect()
     }
 
+    /// The provider runtime journal of the thread, oldest first.
+    pub fn journal(&self) -> Vec<Value> {
+        let db = self.state.db.as_ref().unwrap().lock().unwrap();
+        let mut statement = db
+            .connection()
+            .prepare("SELECT event_json FROM provider_runtime_events ORDER BY sequence")
+            .unwrap();
+        let rows = statement
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap();
+        rows.map(|row| serde_json::from_str(&row.unwrap()).unwrap())
+            .collect()
+    }
+
+    pub fn journal_types(&self) -> Vec<String> {
+        let types = self.journal().into_iter();
+        types
+            .map(|event| event["type"].as_str().unwrap().to_string())
+            .collect()
+    }
+
     /// The event sequence from `from` on, as short labels.
     fn trace(&self, from: usize) -> Vec<String> {
         self.events()[from..]
@@ -295,6 +316,19 @@ async fn a_thread_keeps_one_process_and_publishes_typescript_events() {
             "session:ready",
             "message:assistant",
             "context-window.updated",
+        ]
+    );
+    assert_eq!(
+        f.journal_types(),
+        [
+            "session.started",
+            "session.configured",
+            "session.state.changed",
+            "turn.started",
+            "session.configured",
+            "thread.token-usage.updated",
+            "item.completed",
+            "turn.completed",
         ]
     );
     // Clients settle a running turn on a `ready` session that does not predate it.

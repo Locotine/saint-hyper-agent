@@ -876,4 +876,4 @@ async fn wait_idle(
 
 #[cfg(all(test, unix))]
 #[path = "claude_live_tests.rs"]
-pub(super) mod tests;
+pub(crate) mod tests;

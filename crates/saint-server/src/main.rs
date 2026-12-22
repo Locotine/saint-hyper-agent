@@ -61,10 +61,12 @@ async fn main() {
     let gitlab_auth_for_shutdown = state.gitlab_auth.clone();
     if config.upstream_url.is_none() {
         if let Some(db) = &state.db {
-            db.lock()
-                .expect("database lock poisoned")
-                .close_interactions(None)
+            let db = db.lock().expect("database lock poisoned");
+            db.close_interactions(None)
                 .expect("failed to recover provider interactions");
+            if let Err(error) = db.prune_settled_runtime_turns() {
+                tracing::warn!(%error, "Could not prune the provider runtime journal");
+            }
         }
         state.start_keep_awake();
         saint_server::rpc::orchestration::resume_after_quit(&state).await;

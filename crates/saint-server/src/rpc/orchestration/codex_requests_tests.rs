@@ -98,4 +98,23 @@ async fn codex_requests_reach_the_user_and_unrenderable_ones_are_answered() {
     assert_eq!(sent("item/unknown/request")[0]["code"], -32601);
     assert_eq!(f.payloads("runtime.error").len(), 2);
     assert_eq!(f.payloads("turn.completed")[0]["state"], "completed");
+    assert_eq!(
+        f.journal_types(),
+        [
+            "turn.started",
+            "request.opened",
+            "request.resolved",
+            "user-input.requested",
+            "user-input.resolved",
+            "runtime.error",
+            "runtime.error",
+            "item.completed",
+            "turn.completed",
+        ]
+    );
+    let turn = f.journal()[0]["turnId"].clone();
+    let db = f.state.db.as_ref().unwrap().lock().unwrap();
+    assert!(db
+        .gateway_child_completed_run(THREAD, turn.as_str().unwrap())
+        .unwrap());
 }

@@ -1684,15 +1684,19 @@ pub(crate) fn handle_codex_child_notification<FDelta, FAct, FReason, FSeal>(
                 }
             }
         }
-        "thread/tokenUsage/updated" => emit_act(
-            state,
-            child_thread_id,
-            &turn_id,
-            "info",
-            "context-window.updated",
-            "Context usage updated",
-            params.clone(),
-        ),
+        "thread/tokenUsage/updated" => {
+            if let Some(payload) = crate::token_usage::codex_context_window(params, None) {
+                emit_act(
+                    state,
+                    child_thread_id,
+                    &turn_id,
+                    "info",
+                    "context-window.updated",
+                    "Context usage updated",
+                    payload,
+                );
+            }
+        }
         _ => {}
     }
 }

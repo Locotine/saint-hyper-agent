@@ -197,6 +197,12 @@ Cập nhật ngày 22/12/2026. Mục tiêu là Rust hỗ trợ toàn bộ hành 
     - Elicitation MCP không phải duyệt tool được trả `cancel`; câu hỏi không hiển thị được trả lỗi `-32602`; method lạ trả `-32601`. Trước đó Codex có thể chờ mãi.
     - Bằng chứng: test cả lượt `codex_requests_reach_the_user_and_unrenderable_ones_are_answered` với app-server giả, và 5 test đơn vị.
     - Khác TypeScript: dòng `approval.requested` giữ summary hiện có (lệnh hoặc lý do) thay vì "Command approval requested".
+  - [x] Nhật ký `provider_runtime_events` (`runtime_journal.rs`, `repo_runtime_events.rs`). Xong ngày 22/12/2026.
+    - `saint_read_thread_runtime_events` và `server.readThreadDiagnostics` có dữ liệu; giữ 512 sự kiện cuối, cộng mọi sự kiện của lượt đang mở; lượt bị bỏ dở do sập được dọn khi khởi động.
+    - `turn.completed` được ghi trước khi lượt chuyển trạng thái, vì gateway dựa vào nó để kết luận luồng con đã chạy xong. Trước đây một luồng có sự kiện cũ từ TypeScript không bao giờ được coi là xong ở lượt Rust mới.
+    - Khác TypeScript: văn bản trả lời và phần suy nghĩ ghi một lần khi khối kết thúc, không ghi từng mẩu `content.delta`; không lưu `raw`.
+    - Luồng con của Codex giờ lưu số token theo dạng của Saint thay vì JSON thô của Codex.
+    - Bằng chứng: test cả lượt Claude và Codex với CLI giả; 32/32 sự kiện từ các test đó giải mã được bằng schema `ProviderRuntimeEvent`.
   - Xong khi: mỗi provider có bảng so sánh model, effort, approval, steer, hủy, resume và usage; khác biệt nào giữ lại thì ghi lý do.
 - [ ] **W9. Text generation không cần đăng nhập bằng tệp.** Digest của Project Agent trong Rust từ chối khi Codex không có đăng nhập bằng tệp (`Codex file-based login required for isolated text generation.`). TypeScript vẫn gọi Codex CLI. Kiểm tra lý do cô lập trong Rust còn đúng không, rồi chọn một hành vi và ghi lại.
 - [ ] **W10. Liên kết tin nhắn người dùng với lượt.** TypeScript ghi `turnId: null` cho tin nhắn người dùng và nối lượt qua `pending_message_id`. Rust ghi `turnId` của lượt vào tin nhắn, và `project_agent_wake.rs`, revert (`orchestration.rs`) đang dựa vào giá trị này. Chuyển sang cách của TypeScript cần sửa các chỗ đọc đó trước.

@@ -2259,23 +2259,10 @@ where
                                     }
                                 }
                                 "thread/tokenUsage/updated" => {
-                                    // TypeScript records Saint's snapshot shape, not Codex's.
-                                    let raw = val.get("params").cloned().unwrap_or(Value::Null);
-                                    let usage_session = provider_thread_id
-                                        .clone()
-                                        .or_else(|| raw["threadId"].as_str().map(str::to_string));
-                                    let usage = raw
-                                        .get("tokenUsage")
-                                        .filter(|v| v.is_object())
-                                        .unwrap_or(&raw);
-                                    let payload = crate::token_usage::normalize_codex_token_usage(usage)
-                                        .and_then(|usage| {
-                                            crate::token_usage::context_window_payload(
-                                                usage,
-                                                "codex",
-                                                usage_session.as_deref(),
-                                            )
-                                        });
+                                    let payload = crate::token_usage::codex_context_window(
+                                        &val["params"],
+                                        provider_thread_id.as_deref(),
+                                    );
                                     if let Some(payload) = payload {
                                         emit_act(
                                             params.state,

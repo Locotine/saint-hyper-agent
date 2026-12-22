@@ -107,6 +107,18 @@ pub(crate) fn acp_usage_snapshot(update: &Value) -> Option<Value> {
     Some(snapshot)
 }
 
+/// The `context-window.updated` payload of a Codex `thread/tokenUsage/updated`: TypeScript
+/// records Saint's snapshot shape, not Codex's.
+pub(crate) fn codex_context_window(params: &Value, session: Option<&str>) -> Option<Value> {
+    let usage = params.get("tokenUsage").filter(|usage| usage.is_object());
+    let usage = normalize_codex_token_usage(usage.unwrap_or(params))?;
+    context_window_payload(
+        usage,
+        "codex",
+        session.or_else(|| params["threadId"].as_str()),
+    )
+}
+
 /// TypeScript `buildContextWindowActivityPayload`: the snapshot stamped with the provider that
 /// processed it and its usage session, or `None` when it says nothing.
 pub(crate) fn context_window_payload(
