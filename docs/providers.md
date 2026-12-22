@@ -326,10 +326,15 @@ catalog.
 
 ## OpenCode V2
 
-Saint talks to the server protocol of OpenCode 1. It asks the server for `/api/info` first, and a
-server of OpenCode 2 is reported as not supported yet. Without a server, a full-access turn that
-does not continue a session still runs once through `opencode run`; other turns fail with the reason
-instead of running without approvals. Stay on OpenCode 1 until this section says otherwise.
+Saint works with the servers of OpenCode 1 and OpenCode 2. It asks the server for `/api/info` first
+and then uses the protocol that server speaks, without a setting. Releases 2.0.25 and 2.6.6 were
+tested. When the CLI cannot start a server, a full-access turn that does not continue a session
+still runs once through `opencode run`; other turns fail with the reason instead of running without
+approvals.
+
+Subagents of OpenCode 2 may work in the background. A turn ends when they are done and the main
+session has read their results. "Allow for this session" stays within the session; OpenCode itself
+would remember it for the whole project.
 
 Preserve the OpenCode account/data directories to retain native session IDs. OpenCode owns
 migration of its history and credentials. Saint does not copy provider databases or silently

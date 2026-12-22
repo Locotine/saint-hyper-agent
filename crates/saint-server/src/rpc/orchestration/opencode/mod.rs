@@ -1,15 +1,18 @@
 //! One turn of OpenCode, over the HTTP API and event stream of `opencode serve` (TypeScript
-//! `OpenCodeAdapter.ts`, version 1 of the protocol).
+//! `OpenCodeAdapter.ts`). The turn speaks version 1 of the protocol; [`api`] and [`v2`] translate
+//! for a server of version 2.
 //!
 //! OpenCode keeps its sessions on disk, so the server only has to live as long as the turn: the
 //! next turn opens the same session in a new one. Events describe the state of a message part,
 //! which makes reading one twice harmless; that is how a lost event is made up for.
 
+mod api;
 mod discovery;
 mod rules;
 mod server;
 #[cfg(all(test, unix))]
 mod tests;
+mod v2;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -19,7 +22,6 @@ use std::{
 };
 
 use base64::Engine;
-use reqwest::Method;
 use serde_json::{json, Value};
 use tokio::{sync::oneshot, task::JoinHandle, time::Instant};
 
@@ -36,6 +38,8 @@ const NAME: &str = "OpenCode";
 const PROVIDER: &str = "opencode";
 /// Silence after which Saint asks whether the session still works.
 const CHECK_AFTER: Duration = Duration::from_secs(15);
+/// Time for a session to wake up after what it waited for has ended.
+const WAKES_WITHIN: Duration = Duration::from_secs(2);
 /// OpenCode may report an idle session between a tool call and the next step.
 const IDLE_GRACE: Duration = Duration::from_secs(10);
 /// The context window is nice to know, not worth a long wait.
@@ -124,8 +128,13 @@ impl From<Refused> for Stop {
 #[derive(PartialEq)]
 enum Turn {
     Goes,
-    /// The session has nothing more to do.
+    /// The session has nothing more to do, unless its last step asks for another one.
     Idle,
+    /// The last subagent is done, and the session may still react to that.
+    Settles,
+    /// Nothing is at work.
+    Rests,
+    Done,
 }
 
 /// A request of OpenCode that waits for the user.
@@ -162,7 +171,12 @@ struct Session<'a> {
     /// What the server knows about its models, once it was needed.
     models: Option<Value>,
     /// A command OpenCode carries out; its answer comes when the session is done.
-    command: Option<JoinHandle<Result<Value, Refused>>>,
+    command: Option<JoinHandle<Result<(), Refused>>>,
+    translator: v2::Translator,
+    /// What the turn's sessions still have to do, which only version 2 tells.
+    work: v2::Work,
+    /// The rules of the session.
+    rules: Vec<Value>,
     open: UserRequests<Asked>,
     /// Requests that got their answer, which OpenCode may still list for a moment.
     answered: HashSet<String>,
@@ -199,7 +213,7 @@ fn is_overflow(error: &Value) -> bool {
 }
 
 /// Why a command did not work. Never returns for one that did.
-async fn refusal(command: &mut Option<JoinHandle<Result<Value, Refused>>>) -> Refused {
+async fn refusal(command: &mut Option<JoinHandle<Result<(), Refused>>>) -> Refused {
     if let Some(running) = command {
         let ended = running.await;
         *command = None;
@@ -217,10 +231,6 @@ impl<'a> Session<'a> {
             thread_id: self.turn.thread_id,
             turn_id: self.turn.turn_id,
         }
-    }
-
-    fn path(&self, rest: &str) -> String {
-        format!("/session/{}{rest}", self.id)
     }
 
     fn note(&self, notice: codex_notices::Notice) {
@@ -244,14 +254,15 @@ impl<'a> Session<'a> {
     /// Opens the thread's session, or a new one, with the access this turn has.
     async fn open_session(&mut self) -> Result<(), Stop> {
         let turn = self.turn;
-        let rules = rules::rules(turn.runtime_mode, turn.plan_mode, self.server.is_own());
+        let reaches_subagents = self.server.is_own() || self.server.is_v2();
+        let rules = rules::rules(turn.runtime_mode, turn.plan_mode, reaches_subagents);
         let Some(id) = turn.resume_id else {
             let title = format!("Saint {}", turn.thread_id);
-            let wanted = json!({ "title": title, "permission": rules });
-            let session = self.server.post("/session", &wanted).await?;
+            let session = self.server.create_session(&title, &rules).await?;
             let id = text(&session["id"])
                 .ok_or_else(|| Stop::Broken(format!("{NAME} opened a session without an id.")))?;
             self.keep_id(id);
+            self.rules = rules;
             return Ok(());
         };
         if !id
@@ -260,22 +271,24 @@ impl<'a> Session<'a> {
         {
             return Err(Stop::Broken(format!("{NAME} session id is not valid.")));
         }
-        let session = self.server.get(&format!("/session/{id}")).await;
+        let session = self.server.session(id).await;
         let session = session.map_err(|refused| match refused.status {
             Some(404) => Stop::Broken(format!("{NAME} could not resume the requested native session. Saint refused the fresh fallback to avoid silently losing conversation context. ({})", refused.message)),
             _ => refused.into(),
         })?;
         self.keep_id(id);
-        // Rules are only ever added, and the last one that fits decides.
-        if !rules::in_force(&session["permission"], &rules) {
-            let wanted = json!({ "permission": rules });
-            self.server
-                .call(Method::PATCH, &self.path(""), Some(&wanted))
-                .await?;
+        // The last rule that fits decides.
+        if rules::in_force(&session["permission"], &rules) {
+            self.rules = session["permission"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+        } else {
+            self.server.add_rules(id, &[], &rules).await?;
+            self.rules = rules;
         }
-        let last = self.server.get(&self.path("/message?limit=1")).await?;
-        if let Some(id) = last[0]["info"]["id"].as_str() {
-            self.before = id.to_string();
+        if let Some(last) = self.server.last_message_id(id).await? {
+            self.before = last;
         }
         Ok(())
     }
@@ -295,19 +308,9 @@ impl<'a> Session<'a> {
         let all = std::iter::once(("saint", url))
             .chain(connectors.map(|(name, url)| (name.as_str(), url.as_str())));
         let added = all.map(|(name, url)| async move {
-            let config = json!({
-                "type": "remote", "url": url, "enabled": true, "oauth": false,
-                "headers": { "Authorization": format!("Bearer {token}") },
-            });
-            let wanted = json!({ "name": name, "config": config });
-            let problem = match self.server.post("/mcp", &wanted).await {
-                Ok(status) if status[name]["status"] == "connected" => return,
-                Ok(status) => text(&status[name]["error"])
-                    .unwrap_or("it did not connect")
-                    .to_string(),
-                Err(refused) => refused.message,
-            };
-            tracing::warn!(server = name, %problem, "OpenCode MCP server is not available");
+            if let Err(problem) = self.server.add_mcp(name, url, token).await {
+                tracing::warn!(server = name, %problem, "OpenCode MCP server is not available");
+            }
         });
         futures_util::future::join_all(added).await;
     }
@@ -358,43 +361,38 @@ impl<'a> Session<'a> {
     /// Everything up to and with the prompt.
     async fn start(&mut self) -> Result<Events, Stop> {
         let prompt = self.prompt()?;
+        if self.slash().is_some() {
+            self.server.load().await?;
+        }
         self.add_tools().await;
         let events = self.server.events().await?;
         self.open_session().await?;
-        if let Some(command) = self.as_command(&prompt).await {
-            let (path, server) = (self.path("/command"), self.server.link());
-            self.command = Some(tokio::spawn(async move {
-                server.finish(Method::POST, &path, Some(&command)).await
-            }));
+        let Some((name, arguments)) = self.as_command().await else {
+            self.server.prompt(&self.id, &prompt).await?;
             return Ok(events);
-        }
-        self.server
-            .post(&self.path("/prompt_async"), &prompt)
-            .await?;
+        };
+        let (session, server) = (self.id.clone(), self.server.link());
+        let (name, arguments) = (name.to_string(), arguments.to_string());
+        self.command = Some(tokio::spawn(async move {
+            server.command(&session, &name, &arguments, &prompt).await
+        }));
         Ok(events)
     }
 
-    /// A prompt that names one of OpenCode's commands, as the request that runs it. Planning
-    /// has instructions of its own to give, so there it stays text.
-    async fn as_command(&self, prompt: &Value) -> Option<Value> {
-        let said = self.turn.prompt.trim();
-        let said = said.strip_prefix('/').filter(|_| !self.turn.plan_mode)?;
+    /// A prompt that names one of OpenCode's commands, as its name and arguments. Planning has
+    /// instructions of its own to give, so there it stays text.
+    async fn as_command(&self) -> Option<(&'a str, &'a str)> {
+        let said = self.slash()?;
         let (name, arguments) = said.split_once(char::is_whitespace).unwrap_or((said, ""));
-        let commands = self.server.get("/command").await.ok()?;
+        let commands = self.server.commands().await.ok()?;
         let mut commands = commands.as_array()?.iter();
         commands.find(|command| command["name"] == name)?;
-        let parts = prompt["parts"].as_array().into_iter().flatten();
-        let files: Vec<_> = parts.filter(|part| part["type"] == "file").collect();
-        let mut command = json!({
-            "command": name, "arguments": arguments.trim(), "agent": prompt["agent"], "parts": files,
-        });
-        if let Some(model) = self.turn.model.filter(|_| prompt["model"].is_object()) {
-            command["model"] = json!(model.trim());
-        }
-        if prompt["variant"].is_string() {
-            command["variant"] = prompt["variant"].clone();
-        }
-        Some(command)
+        Some((name, arguments.trim()))
+    }
+
+    fn slash(&self) -> Option<&'a str> {
+        let said = self.turn.prompt.trim();
+        said.strip_prefix('/').filter(|_| !self.turn.plan_mode)
     }
 
     // -----------------------------------------------------------------------
@@ -413,7 +411,7 @@ impl<'a> Session<'a> {
         let mut line = vec![session.to_string()];
         while line.len() <= MAX_DEPTH {
             let last = &line[line.len() - 1];
-            let Ok(found) = self.server.get(&format!("/session/{last}")).await else {
+            let Ok(found) = self.server.session(last).await else {
                 return false;
             };
             let Some(parent) = text(&found["parentID"]) else {
@@ -447,12 +445,16 @@ impl<'a> Session<'a> {
         if let Some(reply) = decided {
             self.answered.insert(id.to_string());
             self.refused_tool |= reply == "reject";
-            return self.reply_permission(id, reply).await.map_err(|refused| {
-                Stop::Broken(format!(
-                    "{NAME} could not apply its permission policy: {}",
-                    refused.message
-                ))
-            });
+            return self
+                .server
+                .reply_permission(asked, reply)
+                .await
+                .map_err(|refused| {
+                    Stop::Broken(format!(
+                        "{NAME} could not apply its permission policy: {}",
+                        refused.message
+                    ))
+                });
         }
         let patterns: Vec<&str> = asked["patterns"]
             .as_array()
@@ -481,12 +483,6 @@ impl<'a> Session<'a> {
             .map_err(|_| Stop::Interrupted)
     }
 
-    async fn reply_permission(&self, id: &str, reply: &str) -> Result<(), Refused> {
-        let path = format!("/permission/{id}/reply");
-        let reply = json!({ "reply": reply });
-        self.server.post(&path, &reply).await.map(|_| ())
-    }
-
     async fn questions(&mut self, asked: &Value) -> Result<(), Stop> {
         let Some(id) = text(&asked["id"]) else {
             return Ok(());
@@ -496,8 +492,8 @@ impl<'a> Session<'a> {
         }
         let Some(questions) = rules::questions(asked) else {
             self.answered.insert(id.to_string());
-            let path = format!("/question/{id}/reject");
-            self.server.post(&path, &json!({})).await?;
+            self.refused_tool |= self.server.is_v2();
+            self.server.reject_question(asked).await?;
             return Ok(());
         };
         let (key, asker) = (id.to_string(), self.asker());
@@ -520,7 +516,7 @@ impl<'a> Session<'a> {
                 };
                 self.answered.insert(id.to_string());
                 self.refused_tool |= reply == "reject";
-                let sent = self.reply_permission(id, reply).await;
+                let sent = self.server.reply_permission(asked, reply).await;
                 if let (Ok(()), "always") = (&sent, reply) {
                     self.allow_from_now_on(asked).await;
                 }
@@ -529,12 +525,23 @@ impl<'a> Session<'a> {
             (Asked::Questions(asked), Answer::Answers(answers)) => {
                 let id = asked["id"].as_str().unwrap_or_default();
                 self.answered.insert(id.to_string());
-                let (path, body) = match rules::question_answers(asked, answers) {
-                    Some(answers) => ("reply", json!({ "answers": answers })),
-                    None => ("reject", json!({})),
-                };
-                let path = format!("/question/{id}/{path}");
-                self.server.post(&path, &body).await.map(|_| ())
+                match rules::question_answers(asked, answers) {
+                    Some(answers) => match self.server.answer_question(asked, &answers).await {
+                        Ok(Some(problem)) => {
+                            self.refused_tool = true;
+                            let summary = "Runtime warning";
+                            let notice =
+                                codex_notices::warning(&problem, summary, &json!({}), json!({}));
+                            self.note(notice);
+                            Ok(())
+                        }
+                        sent => sent.map(|_| ()),
+                    },
+                    None => {
+                        self.refused_tool |= self.server.is_v2();
+                        self.server.reject_question(asked).await
+                    }
+                }
             }
             _ => return Ok(()),
         };
@@ -543,7 +550,7 @@ impl<'a> Session<'a> {
     }
 
     /// OpenCode forgets what it may always do when its server stops, so the session keeps it.
-    async fn allow_from_now_on(&self, asked: &Value) {
+    async fn allow_from_now_on(&mut self, asked: &Value) {
         let patterns = asked["always"].as_array().into_iter().flatten();
         let rules: Vec<Value> = patterns
             .filter_map(text)
@@ -554,11 +561,13 @@ impl<'a> Session<'a> {
         if rules.is_empty() {
             return;
         }
-        let wanted = json!({ "permission": rules });
-        let kept = self
-            .server
-            .call(Method::PATCH, &self.path(""), Some(&wanted))
-            .await;
+        let mut kept = self.server.add_rules(&self.id, &self.rules, &rules).await;
+        // Subagents at work have their own copy of the rules in version 2.
+        let asker = text(&asked["sessionID"]).filter(|asker| *asker != self.id);
+        if let (Some(asker), true) = (asker, self.server.is_v2()) {
+            kept = kept.and(self.server.add_rules(asker, &self.rules, &rules).await);
+        }
+        self.rules.extend(rules);
         if let Err(refused) = kept {
             tracing::warn!(problem = %refused.message, "OpenCode did not keep a session approval");
         }
@@ -566,11 +575,12 @@ impl<'a> Session<'a> {
 
     /// Reads the requests that are open now, whose events may be lost.
     async fn read_requests(&mut self) -> Result<(), Stop> {
-        for (path, questions) in [("/permission", false), ("/question", true)] {
-            let listed = self.server.get(path).await?;
-            for asked in listed.as_array().into_iter().flatten() {
-                self.asked(asked, questions).await?;
-            }
+        let (permissions, questions) = self.server.requests().await?;
+        for asked in &permissions {
+            self.asked(asked, false).await?;
+        }
+        for asked in &questions {
+            self.asked(asked, true).await?;
         }
         Ok(())
     }
@@ -590,6 +600,47 @@ impl<'a> Session<'a> {
     // -----------------------------------------------------------------------
     // What OpenCode reports
     // -----------------------------------------------------------------------
+
+    /// Takes an event in, whatever the version of the server.
+    async fn hear(&mut self, event: &Value) -> Result<Turn, Stop> {
+        if !self.server.is_v2() {
+            return self.event(event).await;
+        }
+        for event in self.translator.translate(event) {
+            self.event(&event).await?;
+        }
+        let session = event["data"]["sessionID"].as_str().unwrap_or_default();
+        let own = session == self.id;
+        if !own && !self.children.contains(session) {
+            return Ok(Turn::Rests);
+        }
+        let had_work = !self.work.is_done();
+        self.work.on_event(event);
+        let done = self.work.is_done();
+        match event["type"].as_str().unwrap_or_default() {
+            "session.compaction.started" if own => self.note(codex_notices::compaction(false)),
+            "session.execution.failed" if own => {
+                let message = error_message(&event["data"]["error"]);
+                let message = message.unwrap_or("OpenCode session failed.");
+                return Err(Stop::Broken(message.to_string()));
+            }
+            // A refusal ends the turn as well, which is no fault of anyone.
+            "session.execution.interrupted" if own => {
+                return if self.refused_tool {
+                    Ok(Turn::Done)
+                } else {
+                    Err(Stop::Interrupted)
+                };
+            }
+            "session.execution.succeeded" if own && done => return Ok(Turn::Done),
+            _ => {}
+        }
+        Ok(match (had_work, done) {
+            (true, true) => Turn::Settles,
+            (false, true) => Turn::Rests,
+            _ => Turn::Goes,
+        })
+    }
 
     async fn event(&mut self, event: &Value) -> Result<Turn, Stop> {
         let kind = event["type"].as_str().unwrap_or_default();
@@ -701,7 +752,7 @@ impl<'a> Session<'a> {
             return;
         }
         if self.models.is_none() {
-            let asked = self.server.get("/config/providers");
+            let asked = self.server.providers();
             let known = tokio::time::timeout(MODELS_LIMIT, asked).await;
             self.models = Some(known.ok().and_then(Result::ok).unwrap_or_default());
         }
@@ -818,13 +869,13 @@ impl<'a> Session<'a> {
 
     /// Reads what the session holds, to make up for lost events. Returns whether it still works.
     async fn check(&mut self) -> Result<bool, Stop> {
-        let status = self.server.get("/session/status").await?;
-        let kind = status[&self.id]["type"].as_str().unwrap_or("idle");
-        let works = kind != "idle";
+        let active = self.server.active().await?;
+        // Version 2 lets subagents go on while the session rests.
+        let works = active.contains(&self.id)
+            || (self.server.is_v2() && self.children.iter().any(|child| active.contains(child)));
         self.working |= works;
-        let path = self.path(&format!("/message?limit={REPLAYED_MESSAGES}"));
-        let messages = self.server.get(&path).await?;
-        for message in messages.as_array().into_iter().flatten() {
+        let messages = self.server.messages(&self.id, REPLAYED_MESSAGES).await?;
+        for message in &messages {
             self.message(&message["info"]).await;
             for part in message["parts"].as_array().into_iter().flatten() {
                 if part["type"] != "compaction" {
@@ -855,14 +906,15 @@ impl<'a> Session<'a> {
                         if event["type"] == "server.heartbeat" {
                             continue;
                         }
-                        let turn = self.event(&event).await?;
-                        if turn == Turn::Goes {
-                            look_at = look_at.max(Instant::now() + CHECK_AFTER);
-                        } else if self.expects_step && !self.refused_tool {
-                            look_at = Instant::now() + IDLE_GRACE;
-                            self.working = false;
-                        } else {
-                            return Ok(());
+                        match self.hear(&event).await? {
+                            Turn::Goes => look_at = look_at.max(Instant::now() + CHECK_AFTER),
+                            Turn::Rests => {}
+                            Turn::Settles => look_at = Instant::now() + WAKES_WITHIN,
+                            Turn::Idle if self.expects_step && !self.refused_tool => {
+                                look_at = Instant::now() + IDLE_GRACE;
+                                self.working = false;
+                            }
+                            Turn::Idle | Turn::Done => return Ok(()),
                         }
                     }
                     None => {
@@ -909,9 +961,10 @@ impl<'a> Session<'a> {
             command.abort();
         }
         self.open.drain();
-        let abort = self.path("/abort");
-        let nothing = json!({});
-        let stopped = self.server.post(&abort, &nothing);
+        let children = self.work.running().filter(|id| **id != self.id);
+        let sessions = std::iter::once(&self.id).chain(children);
+        let stopped = sessions.map(|session| self.server.abort(session));
+        let stopped = futures_util::future::join_all(stopped);
         let _ = tokio::time::timeout(LEAVE_LIMIT, stopped).await;
     }
 }
@@ -965,6 +1018,9 @@ pub(crate) async fn run_turn(
         usage: None,
         models: None,
         command: None,
+        translator: Default::default(),
+        work: Default::default(),
+        rules: Vec::new(),
         open: UserRequests::default(),
         answered: HashSet::new(),
         allow_saint_tools: coordinates && turn.gateway.is_some() && server.is_own(),

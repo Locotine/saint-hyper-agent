@@ -42,7 +42,9 @@ pub(super) struct Link {
     http: reqwest::Client,
     base: String,
     authorization: Option<String>,
-    directory: String,
+    pub(super) directory: String,
+    /// Whether the server speaks version 2 of the protocol.
+    pub(super) v2: bool,
 }
 
 pub(super) struct Server {
@@ -106,19 +108,20 @@ impl Server {
         directory: &str,
         asks: bool,
     ) -> Result<Self, NoServer> {
-        let server = match &account.external {
+        let mut server = match &account.external {
             Some((url, password)) => Self {
                 link: Link {
                     http: client(false)?,
                     base: url.trim().trim_end_matches('/').to_string(),
                     authorization: password.as_deref().map(basic),
                     directory: directory.to_string(),
+                    v2: false,
                 },
                 process: None,
             },
             None => Self::start(state, account, directory, asks).await?,
         };
-        server.check_protocol().await?;
+        server.link.v2 = server.is_v2().await?;
         Ok(server)
     }
 
@@ -158,6 +161,7 @@ impl Server {
         }
         if asks {
             // Rules of a session do not reach its subagents, which would run without asking.
+            // Version 2 passes them on and does not read this.
             command.env("OPENCODE_PERMISSION", json!({ "*": "ask" }).to_string());
         }
         let started = saint_providers::process_tree::spawn(&mut command);
@@ -210,6 +214,7 @@ impl Server {
                 base,
                 authorization: Some(basic(&password)),
                 directory: directory.to_string(),
+                v2: false,
             },
             process: Some(Process {
                 child,
@@ -225,7 +230,7 @@ impl Server {
     }
 
     /// Version 2 answers here with JSON; version 1 serves its web app or nothing.
-    async fn check_protocol(&self) -> Result<(), NoServer> {
+    async fn is_v2(&self) -> Result<bool, NoServer> {
         let response = self.send(Method::GET, "/api/info", None).await;
         let response = response.map_err(|refused| NoServer::Failed(refused.message))?;
         let status = response.status();
@@ -240,12 +245,10 @@ impl Server {
             .and_then(|kind| kind.to_str().ok())
             .is_some_and(|kind| kind.contains("application/json"));
         if status.is_success() && json {
-            return Err(NoServer::Unavailable(format!(
-                "Saint does not support the server of {NAME} 2 yet."
-            )));
+            return Ok(true);
         }
         if status.is_success() || matches!(status.as_u16(), 404 | 405) {
-            return Ok(());
+            return Ok(false);
         }
         Err(NoServer::Failed(format!(
             "{NAME} server info failed (HTTP {}).",
@@ -280,10 +283,15 @@ impl Link {
         path: &str,
         body: Option<&Value>,
     ) -> Result<Response, Refused> {
+        let folder = if self.v2 {
+            "location[directory]"
+        } else {
+            "directory"
+        };
         let mut request = self
             .http
             .request(method, format!("{}{path}", self.base))
-            .query(&[("directory", &self.directory)]);
+            .query(&[(folder, &self.directory)]);
         if let Some(authorization) = &self.authorization {
             request = request.header(reqwest::header::AUTHORIZATION, authorization);
         }
@@ -353,7 +361,8 @@ impl Link {
     /// Subscribes to the events, and returns once the server has begun to send them.
     pub async fn events(&self) -> Result<Events, Refused> {
         let subscribed = async {
-            let response = self.send(Method::GET, "/event", None).await?;
+            let path = if self.v2 { "/api/event" } else { "/event" };
+            let response = self.send(Method::GET, path, None).await?;
             let status = response.status().as_u16();
             let mut events = Events {
                 response,

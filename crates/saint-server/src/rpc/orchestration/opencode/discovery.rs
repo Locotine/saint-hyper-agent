@@ -65,13 +65,12 @@ async fn ask(state: &AppState, account: &Account, cwd: &Path) -> Result<Value, S
     let server = server.map_err(|error| match error {
         NoServer::Unavailable(message) | NoServer::Failed(message) => message,
     })?;
-    let (providers, agents, commands) = tokio::join!(
-        server.get("/config/providers"),
-        server.get("/agent"),
-        server.get("/command"),
-    );
+    let loaded = server.load().await;
+    let (providers, agents, commands) =
+        tokio::join!(server.providers(), server.agents(), server.commands());
     server.stop().await;
     let read = |answer: Result<Value, super::Refused>| answer.map_err(|refused| refused.message);
+    loaded.map_err(|refused| refused.message)?;
     Ok(json!({
         "models": models(&read(providers)?),
         "agents": self::agents(&read(agents)?),

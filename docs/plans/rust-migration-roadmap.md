@@ -246,7 +246,11 @@ Cập nhật ngày 22/12/2026. Mục tiêu là Rust hỗ trợ toàn bộ hành 
     - Chặt hơn TypeScript: luật của phiên không áp dụng cho tác tử con, nên trước đây tác tử con chạy lệnh mà không hỏi. Rust đặt thêm `OPENCODE_PERMISSION` cho tiến trình; máy chủ ngoài thì không cho dùng tác tử con, trừ khi `full-access`.
     - Máy chủ ngoài không nhận công cụ của Saint: danh sách MCP là chung cho cả máy chủ, nên mã truy cập sẽ lộ cho người dùng khác của nó.
   - [x] OpenCode: model, tác tử và lệnh lấy từ một `opencode serve` ngắn hạn (`opencode/discovery.rs`), nhớ 10 phút. Lệnh gạch chéo của OpenCode chạy qua API lệnh; TypeScript chỉ gửi như chữ thường nên lệnh không chạy.
-  - [ ] OpenCode: giao thức bản 2 (`openCodeV2*.ts`). Gặp bản 2, Saint báo lỗi, hoặc chạy một lần nếu là `full-access` và chưa có phiên.
+  - [x] OpenCode: giao thức bản 2 (`opencode/api.rs`, `opencode/v2.rs`). Saint tự nhận ra phiên bản khi hỏi `/api/info`. Xong ngày 22/12/2026.
+    - Test: 5 test cả lượt với máy chủ giả, 3 test đơn vị. Đã chạy 2.0.25 và 2.6.6 thật với máy chủ model giả, ở `full-access` và `approval-required`: trả lời, lệnh gạch chéo, chạy lệnh, tác tử con, câu hỏi, công cụ của Saint, nối tiếp phiên.
+    - Khác TypeScript: từ 2.6.6 tác tử con chạy nền, nên lượt chỉ kết thúc khi chúng xong và phiên chính đã đọc kết quả; "cho phép cả phiên" chỉ có hiệu lực trong phiên (TypeScript gửi `always`, OpenCode 2 ghi nhớ cho cả dự án); câu trả lời không hợp với biểu mẫu thì huỷ biểu mẫu và báo cảnh báo; hướng dẫn của Saint nằm trong prompt đầu tiên như bản 1, không qua `instructions`.
+    - Bản 2 truyền luật của phiên cho tác tử con, nên máy chủ ngoài bản 2 không bị cấm tác tử con.
+    - Giới hạn: lệnh shell chạy nền còn lại khi lượt kết thúc sẽ bị tắt cùng máy chủ, như ở bản 1.
   - [x] `ProviderRuntimeReconciler.ts` (quét 5 giây một lần để sửa lượt lệch trạng thái) không cần chuyển: trong Rust một tác vụ vừa chạy lượt vừa ghi trạng thái, và `panic = "abort"` khiến server tắt chứ không để lại lượt mồ côi. Phần còn cần là dọn khi khởi động, xem W25.
   - Xong khi: mỗi provider có bảng so sánh model, effort, approval, steer, hủy, resume và usage; khác biệt nào giữ lại thì ghi lý do.
 - [x] **W23. Model tự host (Qwen 4).** Người dùng khai báo máy chủ model riêng có API tương thích OpenAI (địa chỉ, khóa, tên model) và dùng nó trong Saint qua OpenCode.

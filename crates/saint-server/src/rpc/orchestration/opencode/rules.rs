@@ -28,7 +28,7 @@ fn rule(permission: &str, action: &str) -> Value {
 
 /// The rules of a session; the last one that fits a call decides. The first one fits all, so
 /// earlier rules of the session stop counting.
-pub(super) fn rules(runtime_mode: &str, plan_mode: bool, own_server: bool) -> Vec<Value> {
+pub(super) fn rules(runtime_mode: &str, plan_mode: bool, reaches_subagents: bool) -> Vec<Value> {
     if plan_mode {
         let allowed = PLANNING_TOOLS.map(|tool| rule(tool, "allow"));
         return std::iter::once(rule("*", "deny")).chain(allowed).collect();
@@ -37,8 +37,9 @@ pub(super) fn rules(runtime_mode: &str, plan_mode: bool, own_server: bool) -> Ve
         return vec![rule("*", "allow")];
     }
     let mut rules = vec![rule("*", "ask"), rule("question", "allow")];
-    if !own_server {
-        // Subagents do not get these rules, and only Saint's own server can be told to ask.
+    if !reaches_subagents {
+        // Subagents of version 1 do not get these rules, and only Saint's own server can be
+        // told to ask.
         rules.push(rule("task", "deny"));
     }
     rules
