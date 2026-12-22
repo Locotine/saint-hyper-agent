@@ -403,7 +403,7 @@ Cập nhật ngày 22/12/2026. Mục tiêu là Rust hỗ trợ toàn bộ hành 
 - [x] **W18. Remote SSH.** Cài gói qua SSH thật, mất kết nối, kết nối lại; shim GitLab qua SSH (W22).
   - 22/12/2026: test `live_ssh_lifecycle` đạt hai lần với `sshd` thật trong container (cài gói, chạy server, chuyển tiếp cổng, mất kết nối, nối lại).
   - Lỗi đã sửa: đường dẫn data home dài làm socket dùng chung kết nối SSH vượt giới hạn độ dài.
-- [ ] **W19. macOS.** Keychain đăng nhập Claude (Rust đang giả định đã đăng nhập), `device.screenshot` với simulator đang chạy và đã tắt.
+- [ ] **W19. macOS.** Đăng nhập Claude trong Keychain: mã đã có (`provider_health` hỏi CLI tài khoản đang dùng, `provider_usage` đọc Keychain), chưa chạy thử; `device.screenshot` với simulator đang chạy và đã tắt.
 - [x] **W20. Browser CI.** Đã cài Chromium và chạy đủ bốn nhóm ngày 22/12/2026: `components` 1.263 test, `chat-follow` 31, `chat-projects` 63, `chat-workflows` 161. Bảy test có kỳ vọng cũ (đa số vì còn 4 provider) đã được cập nhật và chạy lại đạt.
 - [x] **W21. Tải RAM thật.** Xong ngày 22/12/2026.
   - Cấp phát ~2 GB thật (53% lên 67%, ngưỡng cảnh báo đặt 61%) trong 100 giây: bước `reproduce` giữ `ready`, không đổi revision, không tạo thread. Trả RAM thì bước chạy đúng một lần trong 10 giây.
@@ -497,11 +497,11 @@ App desktop chạy trên X11 ảo và server web chạy trong trình duyệt, v�
 
 Các tính năng Rust từng thiếu và đã thêm trong đợt này: điều kiện dừng, thời gian tối đa, chờ thread đang bận và khôi phục sau sự cố của automation (kiểm bằng test), tiêu đề và tên branch do AI viết, và các tool browser, Computer.
 
-OpenCode 1.19.6 chạy thật với một máy chủ model tự host trả lời theo kịch bản, vì gói miễn phí đã hết lượt: danh sách model, ghi tệp, hỏi tiếp, dừng, steer, duyệt (một lần, cả phiên, từ chối, huỷ), câu hỏi, plan mode, subagent, tool của Saint, nối lại sau khi khởi động lại server, nén, lỗi 400, 401 và 429, OpenCode đứng 52 giây giữa lượt.
+OpenCode 1.19.6 chạy thật với một máy chủ model tự host trả lời theo kịch bản, vì gói miễn phí đã hết lượt: danh sách model, ghi tệp, hỏi tiếp, dừng, steer, duyệt (một lần, cả phiên, từ chối, huỷ), câu hỏi, plan mode, subagent, tool của Saint, nối lại sau khi khởi động lại server, nén, lỗi 400, 401 và 429, OpenCode đứng 52 giây giữa lượt. Ngày 23/12/2026 chạy thêm với model thật (Big Pickle miễn phí): tạo tệp, duyệt tệp và lệnh, hỏi tiếp, dừng; steer thì gói miễn phí hết lượt trước khi thử xong.
 
 Ứng dụng MCP ngoài chạy thật qua `mcp pair` và `mcp serve`: ghép cặp, mã dùng một lần, tạo task, chờ, đọc, nhắn tiếp, Computer, từ chối quyền thiếu, thu hồi.
 
-Chưa chạy thật: đăng nhập một connector (cần tài khoản và chấp nhận điều khoản của dịch vụ; vòng OAuth có test), OpenCode với model thật, OpenCode 2, Windows, macOS.
+Chưa chạy thật: đăng nhập một connector (cần tài khoản và chấp nhận điều khoản của dịch vụ; vòng OAuth có test), OpenCode 2, Windows, macOS.
 
 ### Đối chiếu Linux đợt hai ngày 21/12/2026
 
