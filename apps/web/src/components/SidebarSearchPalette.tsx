@@ -545,13 +545,9 @@ export function SidebarSearchPalette(props: SidebarSearchPaletteProps) {
   const importPlaceholder =
     importProvider === "claudeAgent"
       ? "Paste a Claude session id"
-      : importProvider === "cursor"
-        ? "Paste a Cursor session id"
-        : importProvider === "droid"
-          ? "Paste a Droid session id"
-          : importProvider === "opencode"
-            ? "Paste an OpenCode session id"
-            : "Paste a Codex thread id";
+      : importProvider === "opencode"
+        ? "Paste an OpenCode session id"
+        : "Paste a Codex thread id";
 
   const hasHighlightedFolderItem =
     highlightedItemValue !== null && highlightedItemValue.startsWith("folder:");
@@ -798,15 +794,9 @@ export function SidebarSearchPalette(props: SidebarSearchPaletteProps) {
                 <p className="text-ui leading-snug text-muted-foreground">
                   {importProvider === "claudeAgent"
                     ? "Claude resumes a persisted session by session id."
-                    : importProvider === "cursor"
-                      ? "Cursor resumes a persisted session by session id."
-                      : importProvider === "droid"
-                        ? "Droid resumes a persisted session by session id."
-                        : importProvider === "opencode"
-                          ? "OpenCode resumes a persisted session by session id."
-                          : importProvider === "omp"
-                            ? "Oh My Pi resumes a persisted session by session id."
-                            : "Codex resumes a persisted thread by thread id."}
+                    : importProvider === "opencode"
+                      ? "OpenCode resumes a persisted session by session id."
+                      : "Codex resumes a persisted thread by thread id."}
                 </p>
               </div>
               {importError ? (

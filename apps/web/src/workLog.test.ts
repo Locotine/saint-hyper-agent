@@ -531,7 +531,7 @@ describe("deriveWorkLogEntries", () => {
         makeActivity({
           id: "pi-plugin-status",
           kind: "tool.updated",
-          summary: "Pi plugin",
+          summary: "OpenCode plugin",
           payload: {
             itemType: "mcp_tool_call",
             title: "MCP tool call",
@@ -551,7 +551,7 @@ describe("deriveWorkLogEntries", () => {
         makeActivity({
           id: "pi-notice",
           kind: "runtime.warning",
-          summary: "Pi extension",
+          summary: "OpenCode extension",
           payload: { message: "\u001b[31mEnabled [full] mode\u001b[0m" },
         }),
       ],
@@ -559,7 +559,7 @@ describe("deriveWorkLogEntries", () => {
     );
 
     expect(entry?.detail).toBe("Enabled [full] mode");
-    expect(entry?.label).toBe("Pi extension");
+    expect(entry?.label).toBe("OpenCode extension");
   });
 
   it("does not expose unmapped diagnostic data as a transcript preview", () => {

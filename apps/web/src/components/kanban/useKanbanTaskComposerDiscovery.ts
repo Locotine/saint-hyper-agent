@@ -73,8 +73,6 @@ interface UseKanbanTaskComposerDiscoveryInput {
   readonly providerOptionsForDispatch: ProviderStartOptions | undefined;
   readonly hiddenProviders: readonly ProviderKind[];
   readonly providerOrder: readonly ProviderKind[];
-  readonly piAgentDir: string | null;
-  readonly ompAgentDir: string | null;
 }
 
 export function useKanbanTaskComposerDiscovery(input: UseKanbanTaskComposerDiscoveryInput): {
@@ -99,8 +97,6 @@ export function useKanbanTaskComposerDiscovery(input: UseKanbanTaskComposerDisco
     providerOptionsForDispatch,
     hiddenProviders,
     providerOrder,
-    piAgentDir,
-    ompAgentDir,
   } = input;
 
   const localFolderBrowseRootPath = getLocalFolderBrowseRootPath(
@@ -146,31 +142,21 @@ export function useKanbanTaskComposerDiscovery(input: UseKanbanTaskComposerDisco
         selectedProvider === "opencode"
           ? providerOptionsForDispatch?.opencode?.experimentalWebSockets
           : undefined,
-      agentDir:
-        selectedProvider === "pi" ? piAgentDir : selectedProvider === "omp" ? ompAgentDir : null,
       enabled:
         (composerTriggerKind === "slash-command" || composerTriggerKind === "slash-model") &&
         supportsNativeSlashCommandDiscovery(providerComposerCapabilitiesQuery.data) &&
         composerSkillCwd !== null,
     }),
   );
-  const canDiscoverProviderSkills =
-    selectedProvider === "pi" ||
-    selectedProvider === "omp" ||
-    supportsSkillDiscovery(providerComposerCapabilitiesQuery.data);
+  const canDiscoverProviderSkills = supportsSkillDiscovery(providerComposerCapabilitiesQuery.data);
   const providerSkillsQuery = useQuery(
     providerSkillsQueryOptions({
       provider: selectedProvider,
       instanceId: selectedProviderInstanceId,
       cwd: composerSkillCwd,
       threadId: scratchThreadId,
-      agentDir:
-        selectedProvider === "pi" ? piAgentDir : selectedProvider === "omp" ? ompAgentDir : null,
       enabled:
-        (isSkillTrigger ||
-          composerTriggerKind === "slash-command" ||
-          selectedProvider === "pi" ||
-          selectedProvider === "omp") &&
+        (isSkillTrigger || composerTriggerKind === "slash-command") &&
         canDiscoverProviderSkills &&
         composerSkillCwd !== null,
     }),

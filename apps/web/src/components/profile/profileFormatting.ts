@@ -82,22 +82,10 @@ export function formatProviderLabel(provider: ProviderKind): string {
       return "Codex";
     case "claudeAgent":
       return "Claude";
-    case "cursor":
-      return "Cursor";
-    case "devin":
-      return "Devin";
     case "antigravity":
       return "Antigravity";
-    case "grok":
-      return "Grok";
-    case "droid":
-      return "Droid";
     case "opencode":
       return "OpenCode";
-    case "pi":
-      return "Pi";
-    case "omp":
-      return "Oh My Pi";
   }
 }
 

@@ -83,11 +83,7 @@ function serverSettings(overrides: Partial<ServerSettings["providers"]> = {}): S
         enableArtifacts: false,
         confirmColdCacheResume: false,
       },
-      cursor: { ...provider, binaryPath: "cursor-agent", apiEndpoint: "" },
-      devin: { ...provider, binaryPath: "devin" },
       antigravity: { ...provider, binaryPath: "agy" },
-      grok: { ...provider, binaryPath: "grok" },
-      droid: { ...provider, binaryPath: "droid" },
       opencode: {
         ...provider,
         binaryPath: "opencode",
@@ -95,8 +91,6 @@ function serverSettings(overrides: Partial<ServerSettings["providers"]> = {}): S
         serverPasswordConfigured: false,
         experimentalWebSockets: false,
       },
-      pi: { ...provider, binaryPath: "pi", agentDir: "" },
-      omp: { ...provider, binaryPath: "omp", agentDir: "" },
       ...overrides,
     },
     providerInstances: {},
@@ -107,8 +101,8 @@ function serverSettings(overrides: Partial<ServerSettings["providers"]> = {}): S
 describe("getVisibleProviderUpdateStatuses", () => {
   it("excludes providers hidden from Saint so unchecked providers do not nag", () => {
     const result = getVisibleProviderUpdateStatuses({
-      providers: [providerStatus("codex"), providerStatus("pi")],
-      hiddenProviders: ["pi"],
+      providers: [providerStatus("codex"), providerStatus("opencode")],
+      hiddenProviders: ["opencode"],
       serverSettings: serverSettings(),
     });
 
@@ -117,9 +111,9 @@ describe("getVisibleProviderUpdateStatuses", () => {
 
   it("excludes server-disabled providers", () => {
     const result = getVisibleProviderUpdateStatuses({
-      providers: [providerStatus("codex"), providerStatus("pi")],
+      providers: [providerStatus("codex"), providerStatus("opencode")],
       serverSettings: serverSettings({
-        pi: { enabled: false, binaryPath: "pi", agentDir: "", customModels: [] },
+        opencode: { ...serverSettings().providers.opencode, enabled: false },
       }),
     });
 
@@ -194,7 +188,7 @@ describe("getVisibleProviderUpdateStatuses", () => {
   });
 
   it("can narrow notifications to one-click updates while settings keep manual updates visible", () => {
-    const manualOnly = providerStatus("pi", {
+    const manualOnly = providerStatus("opencode", {
       versionAdvisory: {
         status: "behind_latest",
         currentVersion: "1.0.0",
@@ -211,7 +205,7 @@ describe("getVisibleProviderUpdateStatuses", () => {
         providers: [providerStatus("codex"), manualOnly],
         serverSettings: serverSettings(),
       }).map((provider) => provider.provider),
-    ).toEqual(["codex", "pi"]);
+    ).toEqual(["codex", "opencode"]);
     expect(
       getVisibleProviderUpdateStatuses({
         providers: [providerStatus("codex"), manualOnly],
@@ -265,9 +259,9 @@ describe("getNotifiableProviderUpdateStatuses", () => {
 describe("providerUpdateNotificationKey", () => {
   it("keys by provider/version and ignores ordering", () => {
     const left = providerUpdateNotificationKey([
-      providerStatus("pi", {
+      providerStatus("opencode", {
         versionAdvisory: {
-          ...providerStatus("pi").versionAdvisory!,
+          ...providerStatus("opencode").versionAdvisory!,
           latestVersion: "2.0.0",
         },
       }),
@@ -275,9 +269,9 @@ describe("providerUpdateNotificationKey", () => {
     ]);
     const right = providerUpdateNotificationKey([
       providerStatus("codex"),
-      providerStatus("pi", {
+      providerStatus("opencode", {
         versionAdvisory: {
-          ...providerStatus("pi").versionAdvisory!,
+          ...providerStatus("opencode").versionAdvisory!,
           latestVersion: "2.0.0",
         },
       }),
@@ -342,7 +336,7 @@ describe("withProviderUpdateTimeout", () => {
 
 describe("shouldOfferProviderUpdateAction", () => {
   it("does not offer updates without a confirmed CLI version", () => {
-    const uninstalledPi = providerStatus("pi", {
+    const uninstalledPi = providerStatus("opencode", {
       status: "warning",
       available: true,
       version: null,
@@ -356,7 +350,7 @@ describe("shouldOfferProviderUpdateAction", () => {
         message: null,
       },
     });
-    const uninstalledDroid = providerStatus("droid", {
+    const uninstalledOpenCode = providerStatus("opencode", {
       status: "error",
       available: false,
       version: null,
@@ -372,7 +366,7 @@ describe("shouldOfferProviderUpdateAction", () => {
     });
 
     expect(shouldOfferProviderUpdateAction(uninstalledPi)).toBe(false);
-    expect(shouldOfferProviderUpdateAction(uninstalledDroid)).toBe(false);
+    expect(shouldOfferProviderUpdateAction(uninstalledOpenCode)).toBe(false);
   });
 
   it("offers native AGY updates even when upstream latest-version metadata is unavailable", () => {
@@ -398,7 +392,7 @@ describe("shouldPromptProviderUpdate", () => {
   // Cursor and Antigravity self-update, so Saint has no registry to read a latest
   // version from and their advisory is pinned to "unknown" forever. Prompting on that
   // left a permanent "Update" badge on a fully up-to-date CLI.
-  const selfManaged = providerStatus("cursor", {
+  const selfManaged = providerStatus("opencode", {
     version: "2026.07.09-c59fd9a",
     versionAdvisory: {
       status: "unknown",

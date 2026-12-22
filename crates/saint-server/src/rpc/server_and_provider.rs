@@ -244,11 +244,15 @@ fn normalize_loaded_settings(raw: Value) -> (Value, u64) {
         }
     }
 
-    // Migrate removed `kilo` provider references to `opencode` so Settings decode never fails.
-    if base
-        .pointer("/textGenerationModelSelection/provider")
-        .and_then(Value::as_str)
-        == Some("kilo")
+    // References to removed providers go back to the defaults so Settings decode never fails.
+    let removed = |provider: Option<&Value>| {
+        provider
+            .and_then(Value::as_str)
+            .is_some_and(|p| p == "kilo" || saint_contracts::is_removed_provider_reference(p))
+    };
+    if removed(base.pointer("/textGenerationModelSelection/provider"))
+        || (base.pointer("/textGenerationModelSelection/provider").is_none()
+            && removed(base.pointer("/textGenerationModelSelection/instanceId")))
     {
         base["textGenerationModelSelection"] = json!({
             "instanceId": "codex",
@@ -257,13 +261,14 @@ fn normalize_loaded_settings(raw: Value) -> (Value, u64) {
         });
     }
     if let Some(providers_obj) = base.get_mut("providers").and_then(Value::as_object_mut) {
-        providers_obj.remove("kilo");
+        providers_obj.retain(|key, _| !removed(Some(&json!(key))));
     }
     if let Some(instances_obj) = base
         .get_mut("providerInstances")
         .and_then(Value::as_object_mut)
     {
-        instances_obj.retain(|_, v| v.get("driver").and_then(Value::as_str) != Some("kilo"));
+        // A built-in instance has its provider's name and may leave the driver out.
+        instances_obj.retain(|key, v| !removed(v.get("driver").or(Some(&json!(key)))));
     }
 
     (base, revision)
@@ -870,16 +875,6 @@ pub async fn handle(
                             custom_bin.unwrap_or("opencode").to_string(),
                             vec!["upgrade"],
                         ),
-                        "cursor" => (
-                            custom_bin.unwrap_or("cursor-agent").to_string(),
-                            vec!["update"],
-                        ),
-                        "devin" => (custom_bin.unwrap_or("devin").to_string(), vec!["update"]),
-                        "droid" => (custom_bin.unwrap_or("droid").to_string(), vec!["update"]),
-                        "grok" => (
-                            "npm".to_string(),
-                            vec!["install", "-g", "@vibe-kit/grok-cli@latest"],
-                        ),
                         other => {
                             return Err(format!(
                                 "Automatic CLI update is not supported for provider '{other}'."
@@ -1320,12 +1315,7 @@ pub async fn handle(
             });
             let canonical_source = match requested {
                 "antigravity" => "antigravity.cli",
-                "cursor" => "cursor.cli",
-                "droid" => "droid-acp",
                 "opencode" => "opencode-cli",
-                "pi" => "pi.sdk",
-                "devin" => "devin-cli",
-                "omp" => "omp-cli",
                 _ => "static",
             };
             match found {
@@ -2900,11 +2890,7 @@ fn is_valid_provider_kind(p: &str) -> bool {
         "codex"
             | "claudeAgent"
             | "antigravity"
-            | "cursor"
-            | "grok"
-            | "droid"
             | "opencode"
-            | "devin"
     )
 }
 
@@ -3793,7 +3779,7 @@ fn handle_refresh_external_mcp_pairing(
 }
 
 // ---------------------------------------------------------------------------
-// Provider plugin marketplace discovery (Claude Code + Factory / Droid)
+// Provider plugin marketplace discovery (Claude Code)
 // ---------------------------------------------------------------------------
 
 fn read_json_object(path: &Path) -> Option<serde_json::Map<String, Value>> {
@@ -3851,14 +3837,6 @@ fn discover_provider_marketplaces(
                 .unwrap_or_else(|| home_dir.join(".claude"));
             (dir, ".claude-plugin", "claude-plugins")
         }
-        "droid" => {
-            let dir = home_override
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(PathBuf::from)
-                .unwrap_or_else(|| home_dir.join(".factory"));
-            (dir, ".factory-plugin", "factory-plugins")
-        }
         _ => return (Vec::new(), Vec::new(), "unsupported"),
     };
 
@@ -3867,13 +3845,8 @@ fn discover_provider_marketplaces(
         base_dir.join("settings.local.json"),
     ];
     if let Some(c) = cwd {
-        let local_dir = if provider == "droid" {
-            ".factory"
-        } else {
-            ".claude"
-        };
-        settings_paths.push(c.join(local_dir).join("settings.json"));
-        settings_paths.push(c.join(local_dir).join("settings.local.json"));
+        settings_paths.push(c.join(".claude").join("settings.json"));
+        settings_paths.push(c.join(".claude").join("settings.local.json"));
     }
     let enabled_map = collect_enabled_plugins_from_files(&settings_paths);
 
@@ -4069,7 +4042,7 @@ fn plugin_target(
     let (provider, instance) = discovery_target(payload);
     let settings = load_settings(state);
     let profile = &settings["providerInstances"][&instance];
-    let driver = if is_valid_provider_kind(&instance) || matches!(instance.as_str(), "pi" | "omp") {
+    let driver = if is_valid_provider_kind(&instance) {
         instance.as_str()
     } else {
         profile["driver"].as_str()
@@ -4312,8 +4285,8 @@ fn composer_capabilities(provider: &str, enabled: bool) -> Value {
         "supportsSkillMentions": on(true),
         "supportsSkillDiscovery": on(true),
         "supportsNativeSlashCommandDiscovery": on(provider == "claudeAgent"),
-        "supportsPluginMentions": on(provider == "droid"),
-        "supportsPluginDiscovery": on(matches!(provider, "claudeAgent" | "droid")),
+        "supportsPluginMentions": on(false),
+        "supportsPluginDiscovery": on(provider == "claudeAgent"),
         "supportsRuntimeModelList": on(matches!(provider, "codex" | "claudeAgent" | "antigravity")),
         "supportsThreadCompaction": false,
         "supportsThreadImport": on(provider == "claudeAgent"),
@@ -4530,12 +4503,6 @@ async fn handle_list_skills(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(PathBuf::from);
-    let agent_dir = payload
-        .get("agentDir")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from);
     if !catalog && !provider_instance_enabled(&settings, &provider, &instance) {
         return Ok(unavailable_list("skills", "disabled"));
     }
@@ -4553,7 +4520,6 @@ async fn handle_list_skills(
                 provider: provider_for_scan.as_deref(),
                 include_duplicate_origins: catalog,
                 force_reload: force,
-                agent_dir: agent_dir.as_deref(),
             },
         )
     })
@@ -4913,6 +4879,27 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn settings_forget_removed_providers() {
+        let (settings, _) = normalize_loaded_settings(json!({ "revision": 3, "settings": {
+            "textGenerationModelSelection": { "provider": "grok", "model": "grok-4.6" },
+            "providers": { "cursor": { "enabled": true }, "opencode": { "enabled": false } },
+            "providerInstances": {
+                "omp": { "enabled": false },
+                "work": { "driver": "droid" },
+                "codex_2": { "driver": "codex" },
+            },
+        } }));
+        assert_eq!(settings["textGenerationModelSelection"]["provider"], "codex");
+        assert_eq!(settings["textGenerationModelSelection"]["model"], "gpt-6-luna");
+        assert!(settings["providers"].get("cursor").is_none());
+        assert_eq!(settings["providers"]["opencode"]["enabled"], false);
+        assert_eq!(
+            settings["providerInstances"],
+            json!({ "codex_2": { "driver": "codex" } })
+        );
+    }
+
+    #[test]
     fn composer_capabilities_follow_provider_and_enabled_state() {
         let claude = composer_capabilities("claudeAgent", true);
         assert_eq!(claude["supportsSkillMentions"], true);
@@ -4921,9 +4908,9 @@ pub(crate) mod tests {
         assert_eq!(claude["supportsRuntimeModelList"], true);
         assert_eq!(claude["supportsThreadCompaction"], false);
         assert_eq!(claude["supportsThreadImport"], true);
-        let droid = composer_capabilities("droid", true);
-        assert_eq!(droid["supportsPluginMentions"], true);
-        assert_eq!(droid["supportsNativeSlashCommandDiscovery"], false);
+        let codex = composer_capabilities("codex", true);
+        assert_eq!(codex["supportsPluginDiscovery"], false);
+        assert_eq!(codex["supportsNativeSlashCommandDiscovery"], false);
         let off = composer_capabilities("claudeAgent", false);
         assert!(off
             .as_object()
@@ -4936,10 +4923,10 @@ pub(crate) mod tests {
     #[test]
     fn provider_instance_enabled_reads_instance_and_legacy_flags() {
         let settings = json!({
-            "providers": { "cursor": { "enabled": false } },
+            "providers": { "opencode": { "enabled": false } },
             "providerInstances": { "claude_work": { "enabled": false } },
         });
-        assert!(!provider_instance_enabled(&settings, "cursor", "cursor"));
+        assert!(!provider_instance_enabled(&settings, "opencode", "opencode"));
         assert!(!provider_instance_enabled(
             &settings,
             "claudeAgent",
@@ -4957,9 +4944,9 @@ pub(crate) mod tests {
         let (state, tmp) = isolated_state();
         assert!(state.config.settings_path.starts_with(&tmp));
         let mut settings = load_settings(&state);
-        settings["providers"]["cursor"] = json!({ "enabled": false });
+        settings["providers"]["opencode"] = json!({ "enabled": false });
         save_settings(&state, &settings).unwrap();
-        let commands = handle_list_commands(&state, &json!({ "provider": "cursor" }))
+        let commands = handle_list_commands(&state, &json!({ "provider": "opencode" }))
             .await
             .unwrap();
         assert_eq!(
@@ -5247,7 +5234,7 @@ pub(crate) mod tests {
             "providerInstances": {
                 "work": {"driver":"claudeAgent","config":{"configDir":claude_home}},
                 "disabled": {"driver":"claudeAgent","enabled":false},
-                "other": {"driver":"droid"}
+                "other": {"driver":"opencode"}
             }
         }));
         let mut input = json!({

@@ -545,8 +545,7 @@ function isAgentTask(task: {
 
 /**
  * Subagent tasks still running anywhere in the thread while its runtime lives:
- * the source for providers whose agents have no transcript card (OpenCode,
- * Droid, Omp). A task with no spawning call counts only in the live turn: those
+ * the source for providers whose agents have no transcript card (OpenCode). A task with no spawning call counts only in the live turn: those
  * adapters drop it at the next turn without reporting an end.
  */
 export function deriveRunningSubagentTasks(input: {

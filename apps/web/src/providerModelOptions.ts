@@ -14,26 +14,13 @@ import {
   type ClaudeModelSelection,
   type CodexModelOptions,
   type CodexModelSelection,
-  type CursorModelOptions,
-  type CursorModelSelection,
-  type DroidModelOptions,
-  type DroidModelSelection,
-  type DevinModelOptions,
-  type DevinModelSelection,
-  type GrokModelOptions,
-  type GrokModelSelection,
   type ModelSelection,
-  type OmpModelOptions,
-  type OmpModelSelection,
   type OpenCodeModelOptions,
   type OpenCodeModelSelection,
-  type PiModelOptions,
-  type PiModelSelection,
   type ProviderInstanceId,
   type ProviderKind,
   type ProviderModelOptions,
 } from "@saint/contracts";
-import { normalizeCursorModelVariantBaseId } from "./cursorModelVariants";
 
 export type ProviderOptions = ProviderModelOptions[ProviderKind];
 
@@ -47,22 +34,6 @@ export interface ProviderModelOption {
   description?: string;
   upstreamProviderId?: string;
   upstreamProviderName?: string;
-}
-
-/** Old picker-only role keys are not model selectors. An exact, non-custom
- * catalog entry can still prove that an opaque selector is a real model. */
-export function getOmpModelSelectionIssue(
-  model: string,
-  options: ReadonlyArray<{ slug: string; isCustom?: boolean }>,
-): string | null {
-  const selector = model.trim();
-  if (
-    !selector.startsWith("role:") ||
-    options.some((option) => option.slug === selector && option.isCustom !== true)
-  ) {
-    return null;
-  }
-  return "This saved OMP role is no longer supported. Choose an OMP model before sending.";
 }
 
 export interface ProviderModelOptionGroup {
@@ -107,13 +78,12 @@ export function formatProviderModelOptionName(input: {
   provider: ProviderKind;
   slug: string;
 }): string {
-  const trimmedSlug =
-    input.provider === "cursor" ? input.slug.trim().replace(/\[[^\]]*\]$/u, "") : input.slug.trim();
+  const trimmedSlug = input.slug.trim();
   if (trimmedSlug.length === 0) {
     return trimmedSlug;
   }
 
-  if (input.provider === "opencode" || input.provider === "pi" || input.provider === "omp") {
+  if (input.provider === "opencode") {
     const modelIdentifier = trimmedSlug.includes("/")
       ? trimmedSlug.slice(trimmedSlug.lastIndexOf("/") + 1)
       : trimmedSlug;
@@ -127,12 +97,6 @@ function normalizeDynamicModelSlug(provider: ProviderKind, slug: string): string
   if (provider === "claudeAgent") {
     const withoutContextSuffix = slug.replace(/\[[^\]]+\]$/u, "");
     return normalizeModelSlug(withoutContextSuffix, provider) ?? withoutContextSuffix;
-  }
-  if (provider === "grok") {
-    return slug.trim();
-  }
-  if (provider === "cursor") {
-    return normalizeCursorModelVariantBaseId(slug) ?? slug.trim();
   }
   return normalizeModelSlug(slug, provider) ?? slug;
 }
@@ -185,8 +149,8 @@ function orderClaudeModelOptions<T extends ProviderModelOption>(
  * Folds runtime-discovered models into the static option list for a provider:
  * discovered models lead (with display names recovered from the static list when
  * possible), static built-ins fill gaps unless discovery fully owns the catalog
- * (codex/antigravity/opencode/cursor/droid/grok/devin). Codex also owns a successful
- * empty catalog. User-defined custom models survive except for Droid.
+ * (codex/antigravity/opencode). Codex also owns a successful
+ * empty catalog. User-defined custom models survive.
  * Claude is the exception: its discovered and static built-in models are merged
  * into the curated catalog order.
  */
@@ -258,12 +222,11 @@ export function mergeDynamicModelOptions(input: {
     });
   }
 
-  // Scoped providers (omp/pi/opencode) surface catalog slugs as
+  // OpenCode surfaces catalog slugs as
   // `<upstream-provider>/<model>`. A bare custom slug naming the same model id
   // duplicates the discovered row; drop it only when exactly one discovered
   // option carries that id so an ambiguous name never silently wins.
-  const scopedProvider =
-    input.provider === "omp" || input.provider === "pi" || input.provider === "opencode";
+  const scopedProvider = input.provider === "opencode";
   const dynamicIdPartCounts = scopedProvider
     ? normalizedDynamicOptions.reduce((counts, option) => {
         const idPart = option.slug.slice(option.slug.lastIndexOf("/") + 1);
@@ -272,40 +235,30 @@ export function mergeDynamicModelOptions(input: {
       }, new Map<string, number>())
     : undefined;
 
-  // Droid validates model values against its live ACP select options, so an
-  // arbitrary custom slug is guaranteed to fail at session configuration.
-  const customOnlyModels =
-    input.provider === "droid"
-      ? []
-      : input.staticOptions.filter((model) => {
-          if (!("isCustom" in model) || !model.isCustom) {
-            return false;
-          }
-          const normalizedCustomSlug = normalizeDynamicModelSlug(input.provider, model.slug);
-          if (dynamicNormalizedSlugs.has(normalizedCustomSlug)) {
-            return false;
-          }
-          if (
-            dynamicIdPartCounts !== undefined &&
-            !normalizedCustomSlug.includes("/") &&
-            dynamicIdPartCounts.get(normalizedCustomSlug) === 1
-          ) {
-            return false;
-          }
-          return true;
-        });
+  const customOnlyModels = input.staticOptions.filter((model) => {
+    if (!("isCustom" in model) || !model.isCustom) {
+      return false;
+    }
+    const normalizedCustomSlug = normalizeDynamicModelSlug(input.provider, model.slug);
+    if (dynamicNormalizedSlugs.has(normalizedCustomSlug)) {
+      return false;
+    }
+    if (
+      dynamicIdPartCounts !== undefined &&
+      !normalizedCustomSlug.includes("/") &&
+      dynamicIdPartCounts.get(normalizedCustomSlug) === 1
+    ) {
+      return false;
+    }
+    return true;
+  });
   const staticBuiltInModels = input.staticOptions.filter(
     (model) => !("isCustom" in model) || model.isCustom !== true,
   );
   const hasAuthoritativeCatalog =
     input.provider === "codex" ||
     (normalizedDynamicOptions.length > 0 &&
-      (input.provider === "antigravity" ||
-        input.provider === "opencode" ||
-        input.provider === "cursor" ||
-        input.provider === "droid" ||
-        input.provider === "grok" ||
-        input.provider === "devin"));
+      (input.provider === "antigravity" || input.provider === "opencode"));
   const missingStaticBuiltIns = hasAuthoritativeCatalog
     ? []
     : staticBuiltInModels.filter((model) => !dynamicNormalizedSlugs.has(model.slug));
@@ -318,11 +271,6 @@ export function mergeDynamicModelOptions(input: {
   }
 
   return [...normalizedDynamicOptions, ...missingStaticBuiltIns, ...customOnlyModels];
-}
-
-export function providerModelCostMultiplierLabel(description?: string): string | null {
-  const multiplier = description?.trim().match(/^(\d+(?:\.\d+)?)x(?:\s|$)/i)?.[1];
-  return multiplier ? `${multiplier}×` : null;
 }
 
 export function groupProviderModelOptions(
@@ -421,49 +369,16 @@ export function buildNextProviderOptions(
   if (provider === "claudeAgent") {
     return { ...(modelOptions as ClaudeModelOptions | undefined), ...patch } as ClaudeModelOptions;
   }
-  if (provider === "cursor") {
-    return { ...(modelOptions as CursorModelOptions | undefined), ...patch } as CursorModelOptions;
-  }
   if (provider === "antigravity") {
     return {
       ...(modelOptions as AntigravityModelOptions | undefined),
       ...patch,
     } as AntigravityModelOptions;
   }
-  if (provider === "grok") {
-    return {
-      ...(modelOptions as GrokModelOptions | undefined),
-      ...patch,
-    } as GrokModelOptions;
-  }
-  if (provider === "droid") {
-    return {
-      ...(modelOptions as DroidModelOptions | undefined),
-      ...patch,
-    } as DroidModelOptions;
-  }
-  if (provider === "devin") {
-    return {
-      ...(modelOptions as DevinModelOptions | undefined),
-      ...patch,
-    } as DevinModelOptions;
-  }
-  if (provider === "opencode") {
-    return {
-      ...(modelOptions as OpenCodeModelOptions | undefined),
-      ...patch,
-    } as OpenCodeModelOptions;
-  }
-  if (provider === "omp") {
-    return {
-      ...(modelOptions as OmpModelOptions | undefined),
-      ...patch,
-    } as OmpModelOptions;
-  }
   return {
-    ...(modelOptions as PiModelOptions | undefined),
+    ...(modelOptions as OpenCodeModelOptions | undefined),
     ...patch,
-  } as PiModelOptions;
+  } as OpenCodeModelOptions;
 }
 
 export function buildProviderOptionPatch(
@@ -488,53 +403,17 @@ export function buildModelSelection(
   metadata?: ModelSelectionBuildMetadata,
 ): ClaudeModelSelection;
 export function buildModelSelection(
-  provider: "cursor",
-  model: string,
-  options?: CursorModelOptions | null | undefined,
-  metadata?: ModelSelectionBuildMetadata,
-): CursorModelSelection;
-export function buildModelSelection(
   provider: "antigravity",
   model: string,
   options?: AntigravityModelOptions | null | undefined,
   metadata?: ModelSelectionBuildMetadata,
 ): AntigravityModelSelection;
 export function buildModelSelection(
-  provider: "grok",
-  model: string,
-  options?: GrokModelOptions | null | undefined,
-  metadata?: ModelSelectionBuildMetadata,
-): GrokModelSelection;
-export function buildModelSelection(
-  provider: "droid",
-  model: string,
-  options?: DroidModelOptions | null | undefined,
-  metadata?: ModelSelectionBuildMetadata,
-): DroidModelSelection;
-export function buildModelSelection(
   provider: "opencode",
   model: string,
   options?: OpenCodeModelOptions | null | undefined,
   metadata?: ModelSelectionBuildMetadata,
 ): OpenCodeModelSelection;
-export function buildModelSelection(
-  provider: "pi",
-  model: string,
-  options?: PiModelOptions | null | undefined,
-  metadata?: ModelSelectionBuildMetadata,
-): PiModelSelection;
-export function buildModelSelection(
-  provider: "devin",
-  model: string,
-  options?: DevinModelOptions | null | undefined,
-  metadata?: ModelSelectionBuildMetadata,
-): DevinModelSelection;
-export function buildModelSelection(
-  provider: "omp",
-  model: string,
-  options?: OmpModelOptions | null | undefined,
-  metadata?: ModelSelectionBuildMetadata,
-): OmpModelSelection;
 export function buildModelSelection(
   provider: ProviderKind,
   model: string,
@@ -576,41 +455,11 @@ export function buildModelSelection(
         },
         metadata,
       );
-    case "cursor":
-      return attachModelSelectionMetadata(
-        options ? { provider, model, options: options as CursorModelOptions } : { provider, model },
-        metadata,
-      );
-    case "devin":
-      return attachModelSelectionMetadata(
-        options ? { provider, model, options: options as DevinModelOptions } : { provider, model },
-        metadata,
-      );
-    case "grok":
-      return attachModelSelectionMetadata(
-        options ? { provider, model, options: options as GrokModelOptions } : { provider, model },
-        metadata,
-      );
-    case "droid":
-      return attachModelSelectionMetadata(
-        options ? { provider, model, options: options as DroidModelOptions } : { provider, model },
-        metadata,
-      );
     case "opencode":
       return attachModelSelectionMetadata(
         options
           ? { provider, model, options: options as OpenCodeModelOptions }
           : { provider, model },
-        metadata,
-      );
-    case "pi":
-      return attachModelSelectionMetadata(
-        options ? { provider, model, options: options as PiModelOptions } : { provider, model },
-        metadata,
-      );
-    case "omp":
-      return attachModelSelectionMetadata(
-        options ? { provider, model, options: options as OmpModelOptions } : { provider, model },
         metadata,
       );
   }

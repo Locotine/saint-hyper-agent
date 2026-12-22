@@ -14,6 +14,7 @@ flate2 = { workspace = true }
 hex = { workspace = true }
 ring = "0.17"
 rusqlite = { workspace = true }
+saint-contracts = { path = "../saint-contracts" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }

@@ -139,31 +139,6 @@ describe("planComposerEffortCycle", () => {
       patch: { variant: "turbo" },
     });
   });
-
-  it("persists OMP runtime effort choices under thinkingLevel", () => {
-    const selection = getComposerTraitSelection(
-      "omp",
-      "acme/custom-model",
-      "",
-      {
-        thinkingLevel: "off",
-      },
-      {
-        slug: "acme/custom-model",
-        name: "Custom model",
-        supportedReasoningEfforts: [
-          { value: "off", label: "Off" },
-          { value: "high", label: "High" },
-        ],
-        defaultReasoningEffort: "off",
-      },
-    );
-
-    expect(planComposerEffortCycle({ provider: "omp", selection, prompt: "" })).toEqual({
-      kind: "options",
-      patch: { thinkingLevel: "high" },
-    });
-  });
 });
 
 describe("planComposerEffortChange", () => {

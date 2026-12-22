@@ -326,16 +326,25 @@ describe("threadHandoff", () => {
         providerStatuses: [
           readyStatus("codex"),
           readyStatus("claudeAgent"),
-          readyStatus("cursor", { available: false, status: "error" }),
+          readyStatus("opencode", { available: false, status: "error" }),
           readyStatus("antigravity"),
-          readyStatus("grok", { authStatus: "unauthenticated" }),
+        ],
+      }),
+    ).toEqual([{ provider: "claudeAgent", instanceId: "claudeAgent", label: "Claude" }]);
+  });
+
+  it("excludes unauthenticated targets but keeps an unknown sign-in state", () => {
+    expect(
+      resolveAvailableHandoffTargets({
+        sourceProvider: "codex",
+        providerInstances: getProviderInstanceOptions(AppSettingsSchema.makeUnsafe({})),
+        providerStatuses: [
+          readyStatus("codex"),
+          readyStatus("antigravity", { authStatus: "unauthenticated" }),
           readyStatus("opencode", { authStatus: "unknown" }),
         ],
       }),
-    ).toEqual([
-      { provider: "claudeAgent", instanceId: "claudeAgent", label: "Claude" },
-      { provider: "opencode", instanceId: "opencode", label: "OpenCode" },
-    ]);
+    ).toEqual([{ provider: "opencode", instanceId: "opencode", label: "OpenCode" }]);
   });
 
   it("offers the source agent itself as a transcript handoff target", () => {

@@ -21,6 +21,7 @@ import {
   GitHubInboxSort,
   KeepAwakeMode,
   TrimmedNonEmptyString,
+  PersistedProviderKind,
   ProviderKind,
   SidechatExpiry,
   SourceControlWritingStyle,
@@ -43,7 +44,6 @@ import {
 import { codexAccountInstanceId } from "@saint/shared/providerInstances";
 import { getLocalStorageItem, useLocalStorage } from "./hooks/useLocalStorage";
 import { EnvMode } from "./components/BranchToolbar.logic";
-import { normalizeCursorModelVariantBaseId } from "./cursorModelVariants";
 import { formatProviderModelOptionName, type ProviderModelOption } from "./providerModelOptions";
 import {
   DEFAULT_PROVIDER_ORDER,
@@ -357,14 +357,8 @@ export function getDefaultUseCustomTitleBar(platform = globalThis.navigator?.pla
 type CustomModelSettingsKey =
   | "customCodexModels"
   | "customClaudeModels"
-  | "customCursorModels"
   | "customAntigravityModels"
-  | "customGrokModels"
-  | "customDroidModels"
-  | "customDevinModels"
-  | "customOpenCodeModels"
-  | "customPiModels"
-  | "customOmpModels";
+  | "customOpenCodeModels";
 export type ProviderCustomModelConfig = {
   provider: ProviderKind;
   settingsKey: CustomModelSettingsKey;
@@ -378,14 +372,8 @@ export type ProviderCustomModelConfig = {
 const BUILT_IN_MODEL_SLUGS_BY_PROVIDER: Record<ProviderKind, ReadonlySet<string>> = {
   codex: new Set(getModelOptions("codex").map((option) => option.slug)),
   claudeAgent: new Set(getModelOptions("claudeAgent").map((option) => option.slug)),
-  cursor: new Set(getModelOptions("cursor").map((option) => option.slug)),
-  devin: new Set(getModelOptions("devin").map((option) => option.slug)),
   antigravity: new Set(getModelOptions("antigravity").map((option) => option.slug)),
-  grok: new Set(getModelOptions("grok").map((option) => option.slug)),
-  droid: new Set(getModelOptions("droid").map((option) => option.slug)),
   opencode: new Set(getModelOptions("opencode").map((option) => option.slug)),
-  pi: new Set(getModelOptions("pi").map((option) => option.slug)),
-  omp: new Set(getModelOptions("omp").map((option) => option.slug)),
 };
 
 // Stored in place of a model or effort when Settings pins none ("Last used" / "Model default").
@@ -406,35 +394,8 @@ const withDefaults =
       Schema.withDecodingDefault(() => fallback()),
     );
 
-const PersistedProviderKind = Schema.Literals([
-  "codex",
-  "claudeAgent",
-  "cursor",
-  "devin",
-  "antigravity",
-  "gemini",
-  "grok",
-  "droid",
-  "kilo",
-  "opencode",
-  "pi",
-  "omp",
-]).pipe(
-  Schema.decodeTo(
-    ProviderKind,
-    SchemaTransformation.transform({
-      decode: (provider) => {
-        if (provider === "gemini") return "antigravity";
-        if (provider === "kilo") return "opencode";
-        return provider;
-      },
-      encode: (provider) => provider,
-    }),
-  ),
-);
-
 // gemini was renamed to antigravity, so its list entries carry over. Removed
-// providers with no successor subscription (kilo) must not transfer prefs like
+// providers with no successor subscription (kilo, cursor, …) must not transfer prefs like
 // "hidden" onto another provider, so their list entries are dropped. Unknown
 // values are dropped too instead of failing the whole settings decode.
 const RENAMED_PROVIDERS: Readonly<Record<string, ProviderKind>> = {
@@ -498,19 +459,10 @@ export const AppSettingsSchema = Schema.Struct({
     withDefaults(() => DEFAULT_CODEX_ACCOUNT_ID),
   ),
   providerInstances: ProviderInstanceConfigMap.pipe(withDefaults(() => ({}))),
-  cursorBinaryPath: Schema.String.check(Schema.isMaxLength(4096)).pipe(withDefaults(() => "")),
-  cursorApiEndpoint: Schema.String.check(Schema.isMaxLength(4096)).pipe(withDefaults(() => "")),
-  devinBinaryPath: Schema.String.check(Schema.isMaxLength(4096)).pipe(withDefaults(() => "")),
   antigravityBinaryPath: Schema.String.check(Schema.isMaxLength(4096)).pipe(withDefaults(() => "")),
   // Deprecated Gemini keys remain decodable until normalization rewrites local storage.
   geminiBinaryPath: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(4096))),
-  grokBinaryPath: Schema.String.check(Schema.isMaxLength(4096)).pipe(withDefaults(() => "")),
-  droidBinaryPath: Schema.String.check(Schema.isMaxLength(4096)).pipe(withDefaults(() => "")),
   openCodeBinaryPath: Schema.String.check(Schema.isMaxLength(4096)).pipe(withDefaults(() => "")),
-  piBinaryPath: Schema.String.check(Schema.isMaxLength(4096)).pipe(withDefaults(() => "")),
-  piAgentDir: Schema.String.check(Schema.isMaxLength(4096)).pipe(withDefaults(() => "")),
-  ompBinaryPath: Schema.String.check(Schema.isMaxLength(4096)).pipe(withDefaults(() => "")),
-  ompAgentDir: Schema.String.check(Schema.isMaxLength(4096)).pipe(withDefaults(() => "")),
   openCodeServerUrl: Schema.String.check(Schema.isMaxLength(4096)).pipe(withDefaults(() => "")),
   openCodeServerPassword: Schema.String.check(Schema.isMaxLength(4096)).pipe(
     withDefaults(() => ""),
@@ -702,15 +654,9 @@ export const AppSettingsSchema = Schema.Struct({
   timestampFormat: TimestampFormat.pipe(withDefaults(() => DEFAULT_TIMESTAMP_FORMAT)),
   customCodexModels: Schema.Array(Schema.String).pipe(withDefaults(() => [])),
   customClaudeModels: Schema.Array(Schema.String).pipe(withDefaults(() => [])),
-  customCursorModels: Schema.Array(Schema.String).pipe(withDefaults(() => [])),
-  customDevinModels: Schema.Array(Schema.String).pipe(withDefaults(() => [])),
   customAntigravityModels: Schema.Array(Schema.String).pipe(withDefaults(() => [])),
   customGeminiModels: Schema.optionalKey(Schema.Array(Schema.String)),
-  customGrokModels: Schema.Array(Schema.String).pipe(withDefaults(() => [])),
-  customDroidModels: Schema.Array(Schema.String).pipe(withDefaults(() => [])),
   customOpenCodeModels: Schema.Array(Schema.String).pipe(withDefaults(() => [])),
-  customPiModels: Schema.Array(Schema.String).pipe(withDefaults(() => [])),
-  customOmpModels: Schema.Array(Schema.String).pipe(withDefaults(() => [])),
   textGenerationProvider: PersistedProviderKind.pipe(withDefaults(() => "codex" as const)),
   textGenerationProviderInstanceId: Schema.optional(ProviderInstanceId),
   textGenerationModel: Schema.optional(TrimmedNonEmptyString),
@@ -793,24 +739,6 @@ const PROVIDER_CUSTOM_MODEL_CONFIG: Record<ProviderKind, ProviderCustomModelConf
     placeholder: "your-claude-model-slug",
     example: "claude-custom-model",
   },
-  cursor: {
-    provider: "cursor",
-    settingsKey: "customCursorModels",
-    defaultSettingsKey: "customCursorModels",
-    title: "Cursor",
-    description: "Save additional Cursor model slugs for the picker and provider runtime.",
-    placeholder: "cursor-model-slug",
-    example: "composer-2",
-  },
-  devin: {
-    provider: "devin",
-    settingsKey: "customDevinModels",
-    defaultSettingsKey: "customDevinModels",
-    title: "Devin",
-    description: "Save additional Devin model slugs for the picker and provider runtime.",
-    placeholder: "devin-model-slug",
-    example: "adaptive",
-  },
   antigravity: {
     provider: "antigravity",
     settingsKey: "customAntigravityModels",
@@ -819,24 +747,6 @@ const PROVIDER_CUSTOM_MODEL_CONFIG: Record<ProviderKind, ProviderCustomModelConf
     description: "Save additional Antigravity CLI base model names for the picker.",
     placeholder: "Model Name",
     example: "Gemini 4 Pro",
-  },
-  grok: {
-    provider: "grok",
-    settingsKey: "customGrokModels",
-    defaultSettingsKey: "customGrokModels",
-    title: "Grok",
-    description: "Save additional Grok model slugs for the picker and `/model` command.",
-    placeholder: "your-grok-model-slug",
-    example: "grok-4.6",
-  },
-  droid: {
-    provider: "droid",
-    settingsKey: "customDroidModels",
-    defaultSettingsKey: "customDroidModels",
-    title: "Droid",
-    description: "Save additional Droid model slugs for the picker and `/model` command.",
-    placeholder: "your-droid-model-slug",
-    example: "claude-opus-4-8",
   },
   opencode: {
     provider: "opencode",
@@ -847,33 +757,9 @@ const PROVIDER_CUSTOM_MODEL_CONFIG: Record<ProviderKind, ProviderCustomModelConf
     placeholder: "provider/model",
     example: "openai/gpt-5",
   },
-  pi: {
-    provider: "pi",
-    settingsKey: "customPiModels",
-    defaultSettingsKey: "customPiModels",
-    title: "Pi",
-    description: "Save additional Pi model slugs for the picker and provider runtime.",
-    placeholder: "provider/model",
-    example: "anthropic/claude-sonnet-4-5",
-  },
-  omp: {
-    provider: "omp",
-    settingsKey: "customOmpModels",
-    defaultSettingsKey: "customOmpModels",
-    title: "Oh My Pi",
-    description: "Save additional Oh My Pi model slugs for the picker and provider runtime.",
-    placeholder: "provider/model",
-    example: "anthropic/claude-sonnet-4-5",
-  },
 };
 
 export const MODEL_PROVIDER_SETTINGS = Object.values(PROVIDER_CUSTOM_MODEL_CONFIG);
-
-// Droid's ACP catalog is authoritative and rejects unknown slugs. Preserve its
-// persisted config for compatibility, but do not offer an editor it cannot honor.
-export const CUSTOM_MODEL_EDITOR_PROVIDER_SETTINGS = MODEL_PROVIDER_SETTINGS.filter(
-  (config) => config.provider !== "droid",
-);
 
 export function normalizeCustomModelSlugs(
   models: Iterable<string | null | undefined>,
@@ -1087,14 +973,8 @@ export interface UnsupportedProviderInstanceOption {
 const PROVIDER_INSTANCE_PROVIDER_ORDER = [
   "codex",
   "claudeAgent",
-  "cursor",
-  "devin",
   "antigravity",
-  "grok",
-  "droid",
   "opencode",
-  "pi",
-  "omp",
 ] as const satisfies ReadonlyArray<ProviderKind>;
 
 function providerInstanceIdForCodexAccount(accountId: string): ProviderInstanceId {
@@ -1595,20 +1475,14 @@ function normalizeAppSettings(settings: AppSettings): AppSettings {
     codexBinaryPath: normalizeProviderBinaryPathOverride("codex", settings.codexBinaryPath),
     codexAccounts,
     selectedCodexAccountId,
-    cursorBinaryPath: normalizeProviderBinaryPathOverride("cursor", settings.cursorBinaryPath),
-    devinBinaryPath: normalizeProviderBinaryPathOverride("devin", settings.devinBinaryPath),
     antigravityBinaryPath: normalizeProviderBinaryPathOverride(
       "antigravity",
       settings.antigravityBinaryPath || legacyGeminiBinaryPath,
     ),
-    grokBinaryPath: normalizeProviderBinaryPathOverride("grok", settings.grokBinaryPath),
-    droidBinaryPath: normalizeProviderBinaryPathOverride("droid", settings.droidBinaryPath),
     openCodeBinaryPath: normalizeProviderBinaryPathOverride(
       "opencode",
       settings.openCodeBinaryPath,
     ),
-    piBinaryPath: normalizeProviderBinaryPathOverride("pi", settings.piBinaryPath),
-    ompBinaryPath: normalizeProviderBinaryPathOverride("omp", settings.ompBinaryPath),
     uiDensity: normalizeUiDensityValue(settings.uiDensity),
     chatWidth: normalizeChatWidthModeValue(settings.chatWidth),
     agentCursorFillColor: normalizeCursorHexColor(settings.agentCursorFillColor),
@@ -1618,17 +1492,11 @@ function normalizeAppSettings(settings: AppSettings): AppSettings {
     terminalFontFamily: normalizeTerminalFontFamily(settings.terminalFontFamily),
     customCodexModels: normalizeCustomModelSlugs(settings.customCodexModels, "codex"),
     customClaudeModels: normalizeCustomModelSlugs(settings.customClaudeModels, "claudeAgent"),
-    customCursorModels: normalizeCustomModelSlugs(settings.customCursorModels, "cursor"),
-    customDevinModels: normalizeCustomModelSlugs(settings.customDevinModels, "devin"),
     customAntigravityModels: normalizeCustomModelSlugs(
       [...settings.customAntigravityModels, ...(legacyCustomGeminiModels ?? [])],
       "antigravity",
     ),
-    customGrokModels: normalizeCustomModelSlugs(settings.customGrokModels, "grok"),
-    customDroidModels: normalizeCustomModelSlugs(settings.customDroidModels, "droid"),
     customOpenCodeModels: normalizeCustomModelSlugs(settings.customOpenCodeModels, "opencode"),
-    customPiModels: normalizeCustomModelSlugs(settings.customPiModels, "pi"),
-    customOmpModels: normalizeCustomModelSlugs(settings.customOmpModels, "omp"),
     hiddenProviders: normalizeHiddenProviders(settings.hiddenProviders),
     disabledProviders: normalizeHiddenProviders(settings.disabledProviders),
     providerOrder: normalizeProviderOrder(settings.providerOrder),
@@ -1677,9 +1545,6 @@ export function serverSettingsToAppSettings(settings: ServerSettingsView): Parti
     codexHomePath: settings.providers.codex.homePath,
     codexAccounts: settings.providers.codex.accounts,
     selectedCodexAccountId: settings.providers.codex.selectedAccountId,
-    cursorApiEndpoint: settings.providers.cursor.apiEndpoint,
-    cursorBinaryPath: settings.providers.cursor.binaryPath,
-    devinBinaryPath: settings.providers.devin.binaryPath,
     defaultThreadEnvMode: settings.defaultThreadEnvMode,
     githubInboxIncludeUpstreams: settings.githubInboxIncludeUpstreams,
     sidechatExpiry: settings.sidechatExpiry,
@@ -1689,26 +1554,14 @@ export function serverSettingsToAppSettings(settings: ServerSettingsView): Parti
     keepAwakeMode: settings.keepAwakeMode,
     lowerProviderProcessPriority: settings.lowerProviderProcessPriority,
     antigravityBinaryPath: settings.providers.antigravity.binaryPath,
-    grokBinaryPath: settings.providers.grok.binaryPath,
-    droidBinaryPath: settings.providers.droid.binaryPath,
     openCodeBinaryPath: settings.providers.opencode.binaryPath,
     openCodeExperimentalWebSockets: settings.providers.opencode.experimentalWebSockets,
     openCodeServerPasswordConfigured: settings.providers.opencode.serverPasswordConfigured,
     openCodeServerUrl: settings.providers.opencode.serverUrl,
-    piAgentDir: settings.providers.pi.agentDir,
-    piBinaryPath: settings.providers.pi.binaryPath,
-    ompAgentDir: settings.providers.omp.agentDir,
-    ompBinaryPath: settings.providers.omp.binaryPath,
     customCodexModels: settings.providers.codex.customModels,
     customClaudeModels: settings.providers.claudeAgent.customModels,
-    customCursorModels: settings.providers.cursor.customModels,
-    customDevinModels: settings.providers.devin.customModels,
     customAntigravityModels: settings.providers.antigravity.customModels,
-    customGrokModels: settings.providers.grok.customModels,
-    customDroidModels: settings.providers.droid.customModels,
     customOpenCodeModels: settings.providers.opencode.customModels,
-    customPiModels: settings.providers.pi.customModels,
-    customOmpModels: settings.providers.omp.customModels,
     disabledProviders: getServerDisabledProviders(settings),
     providerInstances: settings.providerInstances,
     textGenerationProvider: settings.textGenerationModelSelection.provider,
@@ -1742,16 +1595,12 @@ function touchesProviderDiscoverySettings(patch: Partial<AppSettings>): boolean 
     hasOwn(patch, "codexHomePath") ||
     hasOwn(patch, "codexAccounts") ||
     hasOwn(patch, "selectedCodexAccountId") ||
-    hasOwn(patch, "devinBinaryPath") ||
     hasOwn(patch, "providerInstances") ||
     hasOwn(patch, "claudeHomePath") ||
     hasOwn(patch, "openCodeBinaryPath") ||
     hasOwn(patch, "openCodeExperimentalWebSockets") ||
     hasOwn(patch, "openCodeServerPassword") ||
     hasOwn(patch, "openCodeServerUrl") ||
-    hasOwn(patch, "piAgentDir") ||
-    hasOwn(patch, "ompBinaryPath") ||
-    hasOwn(patch, "ompAgentDir") ||
     hasOwn(patch, "disabledProviders")
   );
 }
@@ -1921,27 +1770,6 @@ export function appSettingsPatchToServerSettingsPatch(
         : {}),
     };
   }
-  if (
-    hasOwn(patch, "cursorApiEndpoint") ||
-    hasOwn(patch, "cursorBinaryPath") ||
-    hasOwn(patch, "customCursorModels")
-  ) {
-    providers.cursor = {
-      ...(hasOwn(patch, "cursorApiEndpoint") ? { apiEndpoint: patch.cursorApiEndpoint ?? "" } : {}),
-      ...(hasOwn(patch, "cursorBinaryPath") ? { binaryPath: patch.cursorBinaryPath ?? "" } : {}),
-      ...(hasOwn(patch, "customCursorModels")
-        ? { customModels: patch.customCursorModels ?? [] }
-        : {}),
-    };
-  }
-  if (hasOwn(patch, "devinBinaryPath") || hasOwn(patch, "customDevinModels")) {
-    providers.devin = {
-      ...(hasOwn(patch, "devinBinaryPath") ? { binaryPath: patch.devinBinaryPath ?? "" } : {}),
-      ...(hasOwn(patch, "customDevinModels")
-        ? { customModels: patch.customDevinModels ?? [] }
-        : {}),
-    };
-  }
   if (hasOwn(patch, "antigravityBinaryPath") || hasOwn(patch, "customAntigravityModels")) {
     providers.antigravity = {
       ...(hasOwn(patch, "antigravityBinaryPath")
@@ -1949,20 +1777,6 @@ export function appSettingsPatchToServerSettingsPatch(
         : {}),
       ...(hasOwn(patch, "customAntigravityModels")
         ? { customModels: patch.customAntigravityModels ?? [] }
-        : {}),
-    };
-  }
-  if (hasOwn(patch, "grokBinaryPath") || hasOwn(patch, "customGrokModels")) {
-    providers.grok = {
-      ...(hasOwn(patch, "grokBinaryPath") ? { binaryPath: patch.grokBinaryPath ?? "" } : {}),
-      ...(hasOwn(patch, "customGrokModels") ? { customModels: patch.customGrokModels ?? [] } : {}),
-    };
-  }
-  if (hasOwn(patch, "droidBinaryPath") || hasOwn(patch, "customDroidModels")) {
-    providers.droid = {
-      ...(hasOwn(patch, "droidBinaryPath") ? { binaryPath: patch.droidBinaryPath ?? "" } : {}),
-      ...(hasOwn(patch, "customDroidModels")
-        ? { customModels: patch.customDroidModels ?? [] }
         : {}),
     };
   }
@@ -1989,29 +1803,6 @@ export function appSettingsPatchToServerSettingsPatch(
       ...(hasOwn(patch, "customOpenCodeModels")
         ? { customModels: patch.customOpenCodeModels ?? [] }
         : {}),
-    };
-  }
-  if (
-    hasOwn(patch, "piAgentDir") ||
-    hasOwn(patch, "piBinaryPath") ||
-    hasOwn(patch, "customPiModels")
-  ) {
-    providers.pi = {
-      ...(hasOwn(patch, "piAgentDir") ? { agentDir: patch.piAgentDir ?? "" } : {}),
-      ...(hasOwn(patch, "piBinaryPath") ? { binaryPath: patch.piBinaryPath ?? "" } : {}),
-      ...(hasOwn(patch, "customPiModels") ? { customModels: patch.customPiModels ?? [] } : {}),
-    };
-  }
-  if (
-    hasOwn(patch, "ompAgentDir") ||
-    hasOwn(patch, "ompBinaryPath") ||
-    hasOwn(patch, "customOmpModels")
-  ) {
-    providers.omp = {
-      ...providers.omp,
-      ...(hasOwn(patch, "ompAgentDir") ? { agentDir: patch.ompAgentDir ?? "" } : {}),
-      ...(hasOwn(patch, "ompBinaryPath") ? { binaryPath: patch.ompBinaryPath ?? "" } : {}),
-      ...(hasOwn(patch, "customOmpModels") ? { customModels: patch.customOmpModels ?? [] } : {}),
     };
   }
   if (hasOwn(patch, "disabledProviders")) {
@@ -2059,25 +1850,16 @@ export function buildInitialServerSettingsMigrationPatch(
     "codexBinaryPath",
     "codexHomePath",
     "selectedCodexAccountId",
-    "cursorApiEndpoint",
-    "cursorBinaryPath",
     "defaultThreadEnvMode",
     "backgroundCompactionEnabled",
     "enableAssistantStreaming",
     "enableProviderUpdateChecks",
-    "devinBinaryPath",
     "keepAwakeMode",
     "antigravityBinaryPath",
-    "grokBinaryPath",
-    "droidBinaryPath",
     "openCodeBinaryPath",
     "openCodeExperimentalWebSockets",
     "openCodeServerPassword",
     "openCodeServerUrl",
-    "piAgentDir",
-    "piBinaryPath",
-    "ompAgentDir",
-    "ompBinaryPath",
     "textGenerationModel",
     "textGenerationProvider",
     "textGenerationProviderInstanceId",
@@ -2099,14 +1881,8 @@ export function buildInitialServerSettingsMigrationPatch(
     "codexAccounts",
     "customCodexModels",
     "customClaudeModels",
-    "customCursorModels",
-    "customDevinModels",
     "customAntigravityModels",
-    "customGrokModels",
-    "customDroidModels",
     "customOpenCodeModels",
-    "customPiModels",
-    "customOmpModels",
   ] as const) {
     if (normalizedSettings[key].length > 0) {
       patch[key] = normalizedSettings[key] as never;
@@ -2258,14 +2034,8 @@ export function getCustomModelsByProvider(
   return {
     codex: getCustomModelsForProvider(settings, "codex"),
     claudeAgent: getCustomModelsForProvider(settings, "claudeAgent"),
-    cursor: getCustomModelsForProvider(settings, "cursor"),
-    devin: getCustomModelsForProvider(settings, "devin"),
     antigravity: getCustomModelsForProvider(settings, "antigravity"),
-    grok: getCustomModelsForProvider(settings, "grok"),
-    droid: getCustomModelsForProvider(settings, "droid"),
     opencode: getCustomModelsForProvider(settings, "opencode"),
-    pi: getCustomModelsForProvider(settings, "pi"),
-    omp: getCustomModelsForProvider(settings, "omp"),
   };
 }
 
@@ -2326,10 +2096,7 @@ export function getAppModelOptions(
     });
   }
 
-  const normalizedSelectedModel =
-    provider === "cursor"
-      ? normalizeCursorModelVariantBaseId(selectedModel)
-      : normalizeModelSlug(selectedModel, provider);
+  const normalizedSelectedModel = normalizeModelSlug(selectedModel, provider);
   const selectedModelMatchesExistingName =
     typeof trimmedSelectedModel === "string" &&
     options.some((option) => option.name.toLowerCase() === trimmedSelectedModel);
@@ -2409,25 +2176,8 @@ function buildProviderStartOptionsFromInstanceConfig(
             },
           }
         : undefined;
-    case "cursor": {
-      const apiEndpoint = readProviderInstanceConfigValue(config, "apiEndpoint");
-      return binaryPath || apiEndpoint
-        ? {
-            cursor: {
-              ...(typeof binaryPath === "string" ? { binaryPath } : {}),
-              ...(typeof apiEndpoint === "string" ? { apiEndpoint } : {}),
-            },
-          }
-        : undefined;
-    }
-    case "devin":
-      return typeof binaryPath === "string" ? { devin: { binaryPath } } : undefined;
     case "antigravity":
       return typeof binaryPath === "string" ? { antigravity: { binaryPath } } : undefined;
-    case "grok":
-      return typeof binaryPath === "string" ? { grok: { binaryPath } } : undefined;
-    case "droid":
-      return typeof binaryPath === "string" ? { droid: { binaryPath } } : undefined;
     case "opencode": {
       const serverUrl = readProviderInstanceConfigValue(config, "serverUrl");
       const experimentalWebSockets = readProviderInstanceConfigValue(
@@ -2440,28 +2190,6 @@ function buildProviderStartOptionsFromInstanceConfig(
               ...(typeof binaryPath === "string" ? { binaryPath } : {}),
               ...(typeof serverUrl === "string" ? { serverUrl } : {}),
               ...(experimentalWebSockets === true ? { experimentalWebSockets: true } : {}),
-            },
-          }
-        : undefined;
-    }
-    case "pi": {
-      const agentDir = readProviderInstanceConfigValue(config, "agentDir");
-      return binaryPath || agentDir
-        ? {
-            pi: {
-              ...(typeof binaryPath === "string" ? { binaryPath } : {}),
-              ...(typeof agentDir === "string" ? { agentDir } : {}),
-            },
-          }
-        : undefined;
-    }
-    case "omp": {
-      const agentDir = readProviderInstanceConfigValue(config, "agentDir");
-      return binaryPath || agentDir
-        ? {
-            omp: {
-              ...(typeof binaryPath === "string" ? { binaryPath } : {}),
-              ...(typeof agentDir === "string" ? { agentDir } : {}),
             },
           }
         : undefined;
@@ -2482,18 +2210,12 @@ function mergeProviderStartOptionsForApp(
     ...(base.claudeAgent || overlay.claudeAgent
       ? { claudeAgent: { ...base.claudeAgent, ...overlay.claudeAgent } }
       : {}),
-    ...(base.cursor || overlay.cursor ? { cursor: { ...base.cursor, ...overlay.cursor } } : {}),
-    ...(base.devin || overlay.devin ? { devin: { ...base.devin, ...overlay.devin } } : {}),
     ...(base.antigravity || overlay.antigravity
       ? { antigravity: { ...base.antigravity, ...overlay.antigravity } }
       : {}),
-    ...(base.grok || overlay.grok ? { grok: { ...base.grok, ...overlay.grok } } : {}),
-    ...(base.droid || overlay.droid ? { droid: { ...base.droid, ...overlay.droid } } : {}),
     ...(base.opencode || overlay.opencode
       ? { opencode: { ...base.opencode, ...overlay.opencode } }
       : {}),
-    ...(base.pi || overlay.pi ? { pi: { ...base.pi, ...overlay.pi } } : {}),
-    ...(base.omp || overlay.omp ? { omp: { ...base.omp, ...overlay.omp } } : {}),
   };
 }
 
@@ -2514,19 +2236,10 @@ export function getProviderStartOptions(
     | "codexBinaryPath"
     | "codexHomePath"
     | "selectedCodexAccountId"
-    | "cursorApiEndpoint"
-    | "cursorBinaryPath"
-    | "devinBinaryPath"
     | "antigravityBinaryPath"
-    | "grokBinaryPath"
-    | "droidBinaryPath"
     | "openCodeBinaryPath"
     | "openCodeExperimentalWebSockets"
     | "openCodeServerUrl"
-    | "piAgentDir"
-    | "piBinaryPath"
-    | "ompAgentDir"
-    | "ompBinaryPath"
   > &
     Partial<Pick<AppSettings, "claudeHomePath" | "providerInstances">>,
   instanceId?: ProviderInstanceId | null | undefined,
@@ -2535,20 +2248,14 @@ export function getProviderStartOptions(
     "claudeAgent",
     settings.claudeBinaryPath,
   );
-  const cursorBinaryPath = normalizeProviderBinaryPathOverride("cursor", settings.cursorBinaryPath);
-  const devinBinaryPath = normalizeProviderBinaryPathOverride("devin", settings.devinBinaryPath);
   const antigravityBinaryPath = normalizeProviderBinaryPathOverride(
     "antigravity",
     settings.antigravityBinaryPath,
   );
-  const grokBinaryPath = normalizeProviderBinaryPathOverride("grok", settings.grokBinaryPath);
-  const droidBinaryPath = normalizeProviderBinaryPathOverride("droid", settings.droidBinaryPath);
   const openCodeBinaryPath = normalizeProviderBinaryPathOverride(
     "opencode",
     settings.openCodeBinaryPath,
   );
-  const piBinaryPath = normalizeProviderBinaryPathOverride("pi", settings.piBinaryPath);
-  const ompBinaryPath = normalizeProviderBinaryPathOverride("omp", settings.ompBinaryPath);
   const codexLaunch = resolveCodexLaunchSettingsForInstance(settings, instanceId);
   const hasOpenCodeStartOptions = Boolean(
     openCodeBinaryPath || settings.openCodeExperimentalWebSockets || settings.openCodeServerUrl,
@@ -2576,39 +2283,10 @@ export function getProviderStartOptions(
           },
         }
       : {}),
-    ...(cursorBinaryPath || settings.cursorApiEndpoint
-      ? {
-          cursor: {
-            ...(cursorBinaryPath ? { binaryPath: cursorBinaryPath } : {}),
-            ...(settings.cursorApiEndpoint ? { apiEndpoint: settings.cursorApiEndpoint } : {}),
-          },
-        }
-      : {}),
-    ...(devinBinaryPath
-      ? {
-          devin: {
-            binaryPath: devinBinaryPath,
-          },
-        }
-      : {}),
     ...(antigravityBinaryPath
       ? {
           antigravity: {
             binaryPath: antigravityBinaryPath,
-          },
-        }
-      : {}),
-    ...(grokBinaryPath
-      ? {
-          grok: {
-            binaryPath: grokBinaryPath,
-          },
-        }
-      : {}),
-    ...(droidBinaryPath
-      ? {
-          droid: {
-            binaryPath: droidBinaryPath,
           },
         }
       : {}),
@@ -2618,22 +2296,6 @@ export function getProviderStartOptions(
             ...(openCodeBinaryPath ? { binaryPath: openCodeBinaryPath } : {}),
             ...(settings.openCodeExperimentalWebSockets ? { experimentalWebSockets: true } : {}),
             ...(settings.openCodeServerUrl ? { serverUrl: settings.openCodeServerUrl } : {}),
-          },
-        }
-      : {}),
-    ...(piBinaryPath || settings.piAgentDir
-      ? {
-          pi: {
-            ...(piBinaryPath ? { binaryPath: piBinaryPath } : {}),
-            ...(settings.piAgentDir ? { agentDir: settings.piAgentDir } : {}),
-          },
-        }
-      : {}),
-    ...(ompBinaryPath || settings.ompAgentDir
-      ? {
-          omp: {
-            ...(ompBinaryPath ? { binaryPath: ompBinaryPath } : {}),
-            ...(settings.ompAgentDir ? { agentDir: settings.ompAgentDir } : {}),
           },
         }
       : {}),
@@ -2688,29 +2350,11 @@ export function mergeProviderStartOptions(
     ...(base.claudeAgent !== undefined || overlay.claudeAgent !== undefined
       ? { claudeAgent: { ...base.claudeAgent, ...overlay.claudeAgent } }
       : {}),
-    ...(base.cursor !== undefined || overlay.cursor !== undefined
-      ? { cursor: { ...base.cursor, ...overlay.cursor } }
-      : {}),
-    ...(base.devin !== undefined || overlay.devin !== undefined
-      ? { devin: { ...base.devin, ...overlay.devin } }
-      : {}),
     ...(base.antigravity !== undefined || overlay.antigravity !== undefined
       ? { antigravity: { ...base.antigravity, ...overlay.antigravity } }
       : {}),
-    ...(base.grok !== undefined || overlay.grok !== undefined
-      ? { grok: { ...base.grok, ...overlay.grok } }
-      : {}),
-    ...(base.droid !== undefined || overlay.droid !== undefined
-      ? { droid: { ...base.droid, ...overlay.droid } }
-      : {}),
     ...(base.opencode !== undefined || overlay.opencode !== undefined
       ? { opencode: { ...base.opencode, ...overlay.opencode } }
-      : {}),
-    ...(base.pi !== undefined || overlay.pi !== undefined
-      ? { pi: { ...base.pi, ...overlay.pi } }
-      : {}),
-    ...(base.omp !== undefined || overlay.omp !== undefined
-      ? { omp: { ...base.omp, ...overlay.omp } }
       : {}),
   };
 }
@@ -2746,16 +2390,7 @@ export function resolveFollowUpDispatchMode(input: {
 export function getCustomBinaryPathForProvider(
   settings: Pick<
     AppSettings,
-    | "claudeBinaryPath"
-    | "codexBinaryPath"
-    | "cursorBinaryPath"
-    | "devinBinaryPath"
-    | "antigravityBinaryPath"
-    | "grokBinaryPath"
-    | "droidBinaryPath"
-    | "openCodeBinaryPath"
-    | "piBinaryPath"
-    | "ompBinaryPath"
+    "claudeBinaryPath" | "codexBinaryPath" | "antigravityBinaryPath" | "openCodeBinaryPath"
   >,
   provider: ProviderKind,
 ): string {
@@ -2764,22 +2399,10 @@ export function getCustomBinaryPathForProvider(
       return normalizeProviderBinaryPathOverride(provider, settings.codexBinaryPath);
     case "claudeAgent":
       return normalizeProviderBinaryPathOverride(provider, settings.claudeBinaryPath);
-    case "cursor":
-      return normalizeProviderBinaryPathOverride(provider, settings.cursorBinaryPath);
-    case "devin":
-      return normalizeProviderBinaryPathOverride(provider, settings.devinBinaryPath);
     case "antigravity":
       return normalizeProviderBinaryPathOverride(provider, settings.antigravityBinaryPath);
-    case "grok":
-      return normalizeProviderBinaryPathOverride(provider, settings.grokBinaryPath);
-    case "droid":
-      return normalizeProviderBinaryPathOverride(provider, settings.droidBinaryPath);
     case "opencode":
       return normalizeProviderBinaryPathOverride(provider, settings.openCodeBinaryPath);
-    case "pi":
-      return normalizeProviderBinaryPathOverride(provider, settings.piBinaryPath);
-    case "omp":
-      return normalizeProviderBinaryPathOverride(provider, settings.ompBinaryPath);
   }
 }
 

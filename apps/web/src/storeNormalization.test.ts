@@ -334,14 +334,8 @@ const richPayload = {
 const KNOWN_PROVIDERS: ReadonlyArray<ProviderKind> = [
   "codex",
   "claudeAgent",
-  "cursor",
   "antigravity",
-  "grok",
-  "droid",
-  "devin",
   "opencode",
-  "pi",
-  "omp",
 ];
 
 describe("createThreadActivityAccumulator", () => {
@@ -675,13 +669,6 @@ describe("toLegacyProvider", () => {
     for (const provider of KNOWN_PROVIDERS) {
       expect(toLegacyProvider(provider)).toBe(provider);
     }
-  });
-
-  it("maps omp to omp (regression: omp threads were coerced to codex)", () => {
-    // The server stamps providerName "omp" for OMP threads; before the fix this
-    // fell through to "codex", mislabeling every OMP thread across the UI
-    // (ChatHeader, Sidebar, ChatView activeProvider, kanban, threadDisplay).
-    expect(toLegacyProvider("omp")).toBe("omp");
   });
 
   it("falls back to codex for an unknown provider name", () => {

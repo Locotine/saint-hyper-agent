@@ -78,7 +78,7 @@ import { terminalRuntimeRegistry } from "../terminal/terminalRuntimeRegistry";
 const defaults = AppSettingsSchema.makeUnsafe({});
 const props = {
   defaults,
-  settings: { ...defaults, disabledProviders: ["grok" as const] },
+  settings: { ...defaults, disabledProviders: ["antigravity" as const] },
   updateSettings: vi.fn(),
   updateSettingsAndWait: vi.fn(async () => {}),
   active: true,
@@ -159,7 +159,7 @@ it("shows installation and auth beside activity switches", async () => {
   await page.getByRole("button", { name: /Disabled providers/u }).click();
   expect(
     page
-      .getByRole("switch", { name: "Enable Grok", exact: true })
+      .getByRole("switch", { name: "Enable Antigravity", exact: true })
       .element()
       .closest('[data-slot="settings-row"]')?.textContent,
   ).toContain("Disabled · enable to check setup");
@@ -172,21 +172,23 @@ it("shows installation and auth beside activity switches", async () => {
 
 it("keeps disabled providers only in a collapsed recovery list", async () => {
   await render(<ProvidersSettingsPanel {...props} />);
-  expect(page.getByRole("switch", { name: "Enable Grok", exact: true }).elements()).toHaveLength(0);
-  expect(page.getByRole("button", { name: "Reorder Grok", exact: true }).elements()).toHaveLength(
-    0,
-  );
-  expect(page.getByRole("button", { name: "Grok", exact: true }).elements()).toHaveLength(0);
+  expect(
+    page.getByRole("switch", { name: "Enable Antigravity", exact: true }).elements(),
+  ).toHaveLength(0);
+  expect(
+    page.getByRole("button", { name: "Reorder Antigravity", exact: true }).elements(),
+  ).toHaveLength(0);
+  expect(page.getByRole("button", { name: "Antigravity", exact: true }).elements()).toHaveLength(0);
   const recovery = page.getByRole("button", { name: /Disabled providers/u });
   await expect.element(recovery).toHaveAttribute("aria-expanded", "false");
   await recovery.click();
   await expect
-    .element(page.getByRole("switch", { name: "Enable Grok", exact: true }))
+    .element(page.getByRole("switch", { name: "Enable Antigravity", exact: true }))
     .toBeVisible();
-  expect(page.getByRole("button", { name: "Reorder Grok", exact: true }).elements()).toHaveLength(
-    0,
-  );
-  expect(page.getByRole("button", { name: "Grok", exact: true }).elements()).toHaveLength(0);
+  expect(
+    page.getByRole("button", { name: "Reorder Antigravity", exact: true }).elements(),
+  ).toHaveLength(0);
+  expect(page.getByRole("button", { name: "Antigravity", exact: true }).elements()).toHaveLength(0);
 });
 
 it("restores provider options and saved configuration after re-enabling", async () => {
@@ -571,38 +573,6 @@ it("survives StrictMode, waits for account edits, and verifies selected-account 
     terminalId: input.terminalId,
     deleteHistory: true,
   });
-});
-
-it("sends Pi's login selector only after startup and keeps cancellation failures visible", async () => {
-  const instanceId = "pi_work";
-  const panelProps = {
-    ...props,
-    providerTarget: "pi" as const,
-    settings: {
-      ...defaults,
-      providerInstances: { [instanceId]: { driver: "pi", displayName: "Pi work", config: {} } },
-    },
-  };
-  await render(<ProvidersSettingsPanel {...panelProps} />);
-  await page.getByRole("button", { name: "Select Pi work", exact: true }).click();
-  await page.getByRole("button", { name: "Sign in to Pi work", exact: true }).click();
-  const dialog = page.getByRole("dialog", { name: "Sign in to Pi work" });
-  const options = dialog.getByRole("button", { name: "Sign-in options" });
-  await expect.element(options).toBeEnabled();
-  expect(harness.api.terminal.write).not.toHaveBeenCalled();
-  await options.click();
-  expect(harness.api.terminal.write).toHaveBeenCalledWith(
-    expect.objectContaining({ data: "/login\r" }),
-  );
-  await expect.element(options).toBeDisabled();
-  harness.api.terminal.close.mockRejectedValueOnce(new Error("Server disconnected; retry closing"));
-  await dialog.getByRole("button", { name: "Cancel / close" }).click();
-  await expect.element(dialog.getByText("Server disconnected; retry closing")).toBeVisible();
-  expect(harness.api.terminal.write).not.toHaveBeenCalledWith(
-    expect.objectContaining({ data: "exit\n" }),
-  );
-  await dialog.getByRole("button", { name: "Cancel / close" }).click();
-  await expect.element(dialog).not.toBeInTheDocument();
 });
 
 it("closes a late authentication open after the settings dialog is cancelled", async () => {

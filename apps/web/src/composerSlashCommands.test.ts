@@ -215,7 +215,7 @@ describe("composerSlashCommands", () => {
   it("parses an optional leading provider token in /side args", () => {
     const context = {
       currentProvider: "claudeAgent",
-      availableTargetProviders: ["codex", "cursor"],
+      availableTargetProviders: ["codex"],
     } as const;
     expect(parseSideSlashCommandArgs("codex is this safe?", context)).toEqual({
       targetProvider: "codex",
@@ -242,10 +242,10 @@ describe("composerSlashCommands", () => {
       prompt: "",
       unavailableProvider: null,
     });
-    expect(parseSideSlashCommandArgs("grok compare this", context)).toEqual({
+    expect(parseSideSlashCommandArgs("opencode compare this", context)).toEqual({
       targetProvider: null,
       prompt: "compare this",
-      unavailableProvider: "grok",
+      unavailableProvider: "opencode",
     });
   });
 

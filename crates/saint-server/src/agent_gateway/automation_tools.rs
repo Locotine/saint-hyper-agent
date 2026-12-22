@@ -11,6 +11,7 @@ use tokio::sync::mpsc;
 
 use super::tool_input::{read_bool, read_number, read_record, read_string, required_string};
 use super::{GatewayCaller, GatewayTool, ToolFailure};
+use crate::provider_instances::PROVIDER_KINDS;
 use crate::rpc_ws::RpcOutcome;
 use crate::AppState;
 
@@ -35,19 +36,6 @@ const MEMORY_INJECTION_MAX_BYTES: usize = 8 * 1024;
 const MEMORY_TRUNCATION_MARKER: &str = "[... older automation memory truncated ...]\n";
 /// TypeScript `AUTOMATION_RUN_RESULT_SUMMARY_MAX_CHARS`.
 const RESULT_SUMMARY_MAX_CHARS: usize = 2_000;
-/// TypeScript `PROVIDER_KINDS` (agent gateway order).
-const PROVIDER_KINDS: &[&str] = &[
-    "codex",
-    "claudeAgent",
-    "cursor",
-    "antigravity",
-    "grok",
-    "droid",
-    "opencode",
-    "pi",
-    "devin",
-    "omp",
-];
 
 type ToolResult = Result<Value, ToolFailure>;
 

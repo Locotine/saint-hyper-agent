@@ -90,7 +90,6 @@ allows workers to use their authorized Saint tools without an extra provider app
 Coordinator check-ins use the access mode currently selected in the coordinator chat. A change
 during a running turn applies on its next turn. New workers inherit the coordinator's access mode;
 if their provider or model cannot use inherited Auto mode, they start in Ask for approval.
-Devin uses its Code or Ask Everytime mode for approval-required workers, depending on its catalog.
 In a paused or archived hub, the coordinator's automatic Saint tool grant ends and its
 tools follow the thread's access mode again. Gateway permissions still apply to every call.
 

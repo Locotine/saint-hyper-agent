@@ -353,11 +353,7 @@ async function dispatchDraftThreadOnce(
   });
   // Skill/mention filters must see the full text: after file conversion the sent
   // text is only a pointer and no longer mentions any references.
-  const mentionedSkills = filterPromptSkillReferences(
-    fullOutgoingMessageText,
-    skills,
-    modelSelection.provider,
-  );
+  const mentionedSkills = filterPromptSkillReferences(fullOutgoingMessageText, skills);
   const mentionedMentions = filterPromptProviderMentionReferences(
     fullOutgoingMessageText,
     mentions,

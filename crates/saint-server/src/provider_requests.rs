@@ -249,9 +249,25 @@ pub(crate) fn is_saint_tool_approval(method: &str, params: &Value) -> bool {
             .strip_prefix("Allow the saint MCP server to run tool \"")?
             .strip_suffix("\"?")
     });
-    name.is_some_and(|name| {
-        name.starts_with("saint_") && name.chars().all(|c| c.is_ascii_lowercase() || c == '_')
-    })
+    name.is_some_and(is_saint_tool)
+}
+
+fn is_saint_tool(name: &str) -> bool {
+    name.starts_with("saint_") && name.chars().all(|c| c.is_ascii_lowercase() || c == '_')
+}
+
+/// The same for an ACP permission request, whose title is only text for people: the tool's own
+/// name decides, and a shell command is never one.
+pub(crate) fn is_acp_saint_tool(params: &Value) -> bool {
+    let call = &params["toolCall"];
+    let named = |fields: &Value| {
+        let keys = ["_toolName", "toolName", "tool_name"];
+        keys.iter()
+            .find_map(|key| text(&fields[*key]).map(str::to_lowercase))
+    };
+    let name = named(&call["rawInput"]).or_else(|| named(&call["metadata"]));
+    let name = name.as_deref().unwrap_or_default();
+    call["kind"] != "execute" && is_saint_tool(name.strip_prefix("mcp__saint__").unwrap_or(name))
 }
 
 fn persists_for_session(params: &Value) -> bool {

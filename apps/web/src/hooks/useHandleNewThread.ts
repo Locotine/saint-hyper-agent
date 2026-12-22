@@ -170,7 +170,6 @@ export function useHandleNewThread() {
         providerStatuses,
         statusesReconciled: providerStatusesReconciled,
         providerOrder: settings.providerOrder,
-        includeDroid: true,
       });
     }
     const wantsTemporaryThread = options?.temporary === true;

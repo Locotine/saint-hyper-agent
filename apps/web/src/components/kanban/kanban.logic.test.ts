@@ -303,8 +303,8 @@ describe("buildKanbanBoard", () => {
           [threadId]: {
             prompt: "Follow up on the review notes",
             hasAttachments: false,
-            providerInstanceId: "cursor",
-            provider: "cursor",
+            providerInstanceId: "opencode",
+            provider: "opencode",
           },
         },
       }),
@@ -316,7 +316,7 @@ describe("buildKanbanBoard", () => {
     const draftCard = project.draft[0]!;
     expect(draftCard.threadId).toBe(threadId);
     expect(draftCard.thread).not.toBeNull();
-    expect(draftCard.provider).toBe("cursor");
+    expect(draftCard.provider).toBe("opencode");
     expect(resolveDraftDropAction(draftCard)).toBe("dispatch");
   });
 
@@ -389,8 +389,8 @@ describe("buildKanbanBoard", () => {
           [threadId]: {
             prompt: "",
             hasAttachments: true,
-            providerInstanceId: "cursor",
-            provider: "cursor",
+            providerInstanceId: "opencode",
+            provider: "opencode",
           },
         },
       }),
@@ -399,7 +399,7 @@ describe("buildKanbanBoard", () => {
     const draftCard = board.projects[0]!.draft[0]!;
     expect(draftCard.title).toBe("Attached references");
     expect(draftCard.draftHasAttachments).toBe(true);
-    expect(draftCard.provider).toBe("cursor");
+    expect(draftCard.provider).toBe("opencode");
     expect(resolveDraftDropAction(draftCard)).toBe("dispatch");
   });
 
@@ -452,8 +452,8 @@ describe("buildKanbanBoard optimistic dispatch", () => {
   ): KanbanOptimisticDispatchSnapshot => ({
     projectId: PROJECT_1,
     title: "Fix the flaky reconnect test",
-    providerInstanceId: "cursor",
-    provider: "cursor",
+    providerInstanceId: "opencode",
+    provider: "opencode",
     baselineTurnId: null,
     droppedAtMs: Date.parse("2026-03-09T12:00:00.000Z"),
     ...overrides,
@@ -562,7 +562,7 @@ describe("buildKanbanBoard optimistic dispatch", () => {
     const card = project.inProgress[0]!;
     expect(card.isOptimisticDispatch).toBe(true);
     expect(card.title).toBe("Fix the flaky reconnect test");
-    expect(card.provider).toBe("cursor");
+    expect(card.provider).toBe("opencode");
     expect(card.thread).toBeNull();
   });
 
@@ -824,7 +824,7 @@ describe("areKanbanComposerDraftSnapshotsEqual", () => {
     },
     {
       left: { "thread-1": snapshot("hello") },
-      right: { "thread-1": { ...snapshot("hello"), provider: "cursor" } },
+      right: { "thread-1": { ...snapshot("hello"), provider: "opencode" } },
       equal: false,
     },
     {
@@ -1171,8 +1171,8 @@ describe("buildKanbanBoard v2 mode", () => {
     const optimistic = (threadId: ThreadId): KanbanOptimisticDispatchSnapshot => ({
       projectId: PROJECT_1,
       title: "Dispatched",
-      providerInstanceId: "cursor",
-      provider: "cursor",
+      providerInstanceId: "opencode",
+      provider: "opencode",
       baselineTurnId: null,
       droppedAtMs: FROZEN_NOW_MS,
     });

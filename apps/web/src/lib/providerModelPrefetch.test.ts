@@ -1,7 +1,7 @@
 // FILE: providerModelPrefetch.test.ts
 // Purpose: Verifies new-thread model prefetch resolves providers/cwds, hits the
 //          same React Query keys ChatView uses, warms every visible provider,
-//          and gates Droid to explicit intent.
+//          and gates OpenCode to explicit intent.
 // Layer: Web lib tests
 
 import { DEFAULT_SERVER_SETTINGS } from "@saint/contracts";
@@ -30,8 +30,6 @@ const providerDiscoveryQueryKeys = {
   models: (
     provider: ProviderKind,
     binaryPath: string | null,
-    apiEndpoint: string | null,
-    agentDir: string | null,
     cwd: string | null,
     homePath: string | null = null,
     shadowHomePath: string | null = null,
@@ -41,8 +39,6 @@ const providerDiscoveryQueryKeys = {
     rawProviderDiscoveryQueryKeys.models(
       provider,
       binaryPath,
-      apiEndpoint,
-      agentDir,
       cwd,
       homePath,
       shadowHomePath,
@@ -61,17 +57,8 @@ function makeSettings(
   return {
     defaultProvider: "codex",
     claudeBinaryPath: "",
-    cursorBinaryPath: "",
-    cursorApiEndpoint: "",
-    devinBinaryPath: "",
     antigravityBinaryPath: "",
-    grokBinaryPath: "",
-    droidBinaryPath: "",
     openCodeBinaryPath: "",
-    piBinaryPath: "",
-    piAgentDir: "",
-    ompBinaryPath: "",
-    ompAgentDir: "",
     ...overrides,
   };
 }
@@ -169,87 +156,32 @@ describe("providerModelsPrefetchQueryOptions", () => {
   it("matches ChatView cache keys for cwd-scoped and binary-scoped providers", () => {
     const settings = makeSettings({
       claudeBinaryPath: "/bin/claude",
-      cursorBinaryPath: "/bin/agent",
-      cursorApiEndpoint: "https://api.example",
       antigravityBinaryPath: "/bin/antigravity",
       openCodeBinaryPath: "/bin/opencode",
-      piBinaryPath: "/bin/pi",
-      piAgentDir: "/tmp/pi-agent",
     });
 
     expect(
       providerModelsPrefetchQueryOptions({ provider: "claudeAgent", settings }).queryKey,
-    ).toEqual(providerDiscoveryQueryKeys.models("claudeAgent", "/bin/claude", null, null, null));
-
-    expect(providerModelsPrefetchQueryOptions({ provider: "cursor", settings }).queryKey).toEqual(
-      providerDiscoveryQueryKeys.models("cursor", "/bin/agent", "https://api.example", null, null),
-    );
+    ).toEqual(providerDiscoveryQueryKeys.models("claudeAgent", "/bin/claude", null));
 
     expect(
       providerModelsPrefetchQueryOptions({ provider: "opencode", settings, cwd: "/tmp/project" })
         .queryKey,
-    ).toEqual(
-      providerDiscoveryQueryKeys.models("opencode", "/bin/opencode", null, null, "/tmp/project"),
-    );
-
-    expect(
-      providerModelsPrefetchQueryOptions({ provider: "pi", settings, cwd: "/tmp/project" })
-        .queryKey,
-    ).toEqual(
-      providerDiscoveryQueryKeys.models("pi", "/bin/pi", null, "/tmp/pi-agent", "/tmp/project"),
-    );
-
-    const devinOptions = providerModelsPrefetchQueryOptions({
-      provider: "devin",
-      settings: makeSettings({ devinBinaryPath: "/bin/devin" }),
-      cwd: "/tmp/project",
-    });
-    expect(devinOptions.queryKey).toEqual(
-      providerDiscoveryQueryKeys.models("devin", "/bin/devin", null, null, "/tmp/project"),
-    );
+    ).toEqual(providerDiscoveryQueryKeys.models("opencode", "/bin/opencode", "/tmp/project"));
 
     expect(providerModelsPrefetchQueryOptions({ provider: "codex", settings }).queryKey).toEqual(
-      providerDiscoveryQueryKeys.models("codex", null, null, null, null),
-    );
-  });
-  it("matches ChatView cache key for OMP and keeps it cwd-agnostic", () => {
-    const settings = makeSettings({
-      ompBinaryPath: "/bin/omp",
-      ompAgentDir: "/tmp/omp-agent",
-    });
-    const ompOptions = providerModelsPrefetchQueryOptions({
-      provider: "omp",
-      settings,
-      cwd: "/tmp/project",
-    });
-    // OMP's catalog is global, so cwd is forced to null — the prefetch must land on the
-    // same cwd-agnostic key the composer reads and the startup warmer (ProviderModelDiscoveryWarmer) writes.
-    expect(ompOptions.queryKey).toEqual(
-      providerDiscoveryQueryKeys.models(
-        "omp",
-        "/bin/omp",
-        null,
-        "/tmp/omp-agent",
-        null,
-        null,
-        null,
-        null,
-        "omp",
-      ),
+      providerDiscoveryQueryKeys.models("codex", null, null),
     );
   });
 
   it("uses the selected instance identity and config without inheriting default-driver paths", () => {
     const settings = makeSettings({
-      cursorBinaryPath: "/bin/default-cursor",
-      cursorApiEndpoint: "https://default.example",
       providerInstances: {
-        cursor_work: {
-          driver: "cursor",
-          displayName: "Cursor Work",
+        opencode_work: {
+          driver: "opencode",
+          displayName: "OpenCode Work",
           config: {
-            binaryPath: "/bin/work-cursor",
-            apiEndpoint: "https://work.example",
+            binaryPath: "/bin/work-opencode",
           },
         },
       },
@@ -257,28 +189,26 @@ describe("providerModelsPrefetchQueryOptions", () => {
 
     expect(
       providerModelsPrefetchQueryOptions({
-        provider: "cursor",
-        instanceId: "cursor_work",
+        provider: "opencode",
+        instanceId: "opencode_work",
         settings,
       }).queryKey,
     ).toEqual(
       providerDiscoveryQueryKeys.models(
-        "cursor",
-        "/bin/work-cursor",
-        "https://work.example",
+        "opencode",
+        "/bin/work-opencode",
         null,
         null,
         null,
         null,
-        null,
-        "cursor_work",
+        "opencode_work",
       ),
     );
   });
 });
 
 describe("prefetchModelsForNewThread", () => {
-  it("warms every provider except Droid, selected provider first", async () => {
+  it("warms every provider, selected provider first", async () => {
     const queryClient = new QueryClient();
     const cancelQueries = vi.spyOn(queryClient, "cancelQueries");
     const prefetchQuery = vi.spyOn(queryClient, "prefetchQuery").mockResolvedValue(undefined);
@@ -293,17 +223,12 @@ describe("prefetchModelsForNewThread", () => {
       .map((call) => call[0].queryKey)
       .filter((key) => key[0] === "provider-discovery" && key[1] === "models");
     expect(modelKeys[0]).toEqual(
-      providerDiscoveryQueryKeys.models("opencode", null, null, null, "/tmp/project"),
+      providerDiscoveryQueryKeys.models("opencode", null, "/tmp/project"),
     );
     // Warm results stay fresh for 30 minutes, so repeated hovers do not re-probe.
     expect(prefetchQuery.mock.calls[0]?.[0].staleTime).toBe(30 * 60_000);
-    expect(modelKeys).toHaveLength(9);
-    expect(modelKeys).not.toContainEqual(
-      providerDiscoveryQueryKeys.models("droid", null, null, null, "/tmp/project"),
-    );
-    expect(modelKeys).toContainEqual(
-      providerDiscoveryQueryKeys.models("claudeAgent", null, null, null, null),
-    );
+    expect(modelKeys).toHaveLength(NEW_THREAD_MODEL_PREFETCH_PROVIDERS.length);
+    expect(modelKeys).toContainEqual(providerDiscoveryQueryKeys.models("claudeAgent", null, null));
     expect(cancelQueries).toHaveBeenCalledWith({
       queryKey: providerDiscoveryQueryKeys.modelsAll,
       type: "inactive",
@@ -318,21 +243,14 @@ describe("prefetchModelsForNewThread", () => {
     }) => boolean;
     expect(
       shouldCancel({
-        queryKey: providerDiscoveryQueryKeys.models("opencode", null, null, null, "/tmp/project"),
+        queryKey: providerDiscoveryQueryKeys.models("opencode", null, "/tmp/project"),
       }),
     ).toBe(false);
     expect(
       shouldCancel({
-        queryKey: providerDiscoveryQueryKeys.models("opencode", null, null, null, "/tmp/stale"),
+        queryKey: providerDiscoveryQueryKeys.models("opencode", null, "/tmp/stale"),
       }),
     ).toBe(true);
-    // The startup OMP warm must survive the stale-hover cancel or its ~3s
-    // `omp models` spawn re-runs cold on every composer mount.
-    expect(
-      shouldCancel({
-        queryKey: providerDiscoveryQueryKeys.models("omp", null, null, null, null),
-      }),
-    ).toBe(false);
     expect(cancelQueries.mock.invocationCallOrder[0] ?? Number.POSITIVE_INFINITY).toBeLessThan(
       prefetchQuery.mock.invocationCallOrder[0] ?? Number.NEGATIVE_INFINITY,
     );
@@ -348,58 +266,22 @@ describe("prefetchModelsForNewThread", () => {
         ...DEFAULT_SERVER_SETTINGS,
         providers: {
           ...DEFAULT_SERVER_SETTINGS.providers,
-          cursor: { ...DEFAULT_SERVER_SETTINGS.providers.cursor, enabled: false },
+          opencode: { ...DEFAULT_SERVER_SETTINGS.providers.opencode, enabled: false },
         },
       },
-      hiddenProviders: ["pi"],
+      hiddenProviders: ["antigravity"],
       projectCwd: "/tmp/project",
     });
 
     const modelKeys = prefetchQuery.mock.calls
       .map((call) => call[0].queryKey)
       .filter((key) => key[0] === "provider-discovery" && key[1] === "models");
-    expect(modelKeys).toHaveLength(7);
+    expect(modelKeys).toHaveLength(2);
     expect(modelKeys).not.toContainEqual(
-      providerDiscoveryQueryKeys.models("cursor", null, null, null, "/tmp/project"),
+      providerDiscoveryQueryKeys.models("antigravity", null, "/tmp/project"),
     );
     expect(modelKeys).not.toContainEqual(
-      providerDiscoveryQueryKeys.models("pi", null, null, null, "/tmp/project"),
-    );
-  });
-
-  it("warms Droid only on explicit intent with Droid selected", async () => {
-    const queryClient = new QueryClient();
-    const prefetchQuery = vi.spyOn(queryClient, "prefetchQuery").mockResolvedValue(undefined);
-
-    prefetchModelsForNewThread(queryClient, {
-      settings: makeSettings(),
-      providerOverride: "droid",
-      projectCwd: "/tmp/project",
-    });
-
-    const modelKeys = prefetchQuery.mock.calls
-      .map((call) => call[0].queryKey)
-      .filter((key) => key[0] === "provider-discovery" && key[1] === "models");
-    expect(modelKeys).not.toContainEqual(
-      providerDiscoveryQueryKeys.models("droid", null, null, null, "/tmp/project"),
-    );
-
-    prefetchQuery.mockClear();
-    prefetchModelsForNewThread(queryClient, {
-      settings: makeSettings(),
-      providerOverride: "droid",
-      projectCwd: "/tmp/project",
-      includeDroid: true,
-    });
-
-    const modelKeys2 = prefetchQuery.mock.calls
-      .map((call) => call[0].queryKey)
-      .filter((key) => key[0] === "provider-discovery" && key[1] === "models");
-    expect(modelKeys2[0]).toEqual(
-      providerDiscoveryQueryKeys.models("droid", null, null, null, "/tmp/project"),
-    );
-    expect(modelKeys2).toContainEqual(
-      providerDiscoveryQueryKeys.models("droid", null, null, null, "/tmp/project"),
+      providerDiscoveryQueryKeys.models("opencode", null, "/tmp/project"),
     );
   });
 });
@@ -423,10 +305,10 @@ describe("prefetchModelsForNewThread — new-thread options key parity", () => {
 
     const modelKeys = modelKeysFromCalls(prefetchQuery);
     expect(modelKeys).toContainEqual(
-      providerDiscoveryQueryKeys.models("opencode", "/bin/opencode", null, null, "/prepared-wt"),
+      providerDiscoveryQueryKeys.models("opencode", "/bin/opencode", "/prepared-wt"),
     );
     expect(modelKeys).not.toContainEqual(
-      providerDiscoveryQueryKeys.models("opencode", "/bin/opencode", null, null, "/old-draft-wt"),
+      providerDiscoveryQueryKeys.models("opencode", "/bin/opencode", "/old-draft-wt"),
     );
   });
 });
@@ -436,42 +318,40 @@ describe("prefetchModelsForNewThread — availability parity (#652)", () => {
     const queryClient = new QueryClient();
     const prefetchQuery = vi.spyOn(queryClient, "prefetchQuery").mockResolvedValue(undefined);
 
-    // Reconciled + confirmed-unavailable cursor → skipped (9 - 1 = 8).
+    // Reconciled + confirmed-unavailable OpenCode → skipped (4 - 1 = 3).
     prefetchModelsForNewThread(queryClient, {
       settings: makeSettings(),
-      providerStatuses: availableStatuses(["cursor"]),
+      providerStatuses: availableStatuses(["opencode"]),
       statusesReconciled: true,
       projectCwd: "/tmp/project",
     });
     let modelKeys = modelKeysFromCalls(prefetchQuery);
-    expect(modelKeys).toHaveLength(8);
+    expect(modelKeys).toHaveLength(3);
     expect(modelKeys).not.toContainEqual(
-      providerDiscoveryQueryKeys.models("cursor", null, null, null, null),
+      providerDiscoveryQueryKeys.models("opencode", null, "/tmp/project"),
     );
 
-    // Unreconciled → safe default: warm everything (9), even confirmed-unavailable.
+    // Unreconciled → safe default: warm everything (4), even confirmed-unavailable.
     prefetchQuery.mockClear();
     prefetchModelsForNewThread(queryClient, {
       settings: makeSettings(),
-      providerStatuses: availableStatuses(["cursor"]),
+      providerStatuses: availableStatuses(["opencode"]),
       statusesReconciled: false,
       projectCwd: "/tmp/project",
     });
     modelKeys = modelKeysFromCalls(prefetchQuery);
-    expect(modelKeys).toHaveLength(9);
+    expect(modelKeys).toHaveLength(4);
 
     // Preferred provider unavailable → warm leads with ChatView's swap target (codex).
     prefetchQuery.mockClear();
     prefetchModelsForNewThread(queryClient, {
-      settings: makeSettings({ defaultProvider: "cursor" }),
-      providerStatuses: availableStatuses(["cursor"]),
+      settings: makeSettings({ defaultProvider: "opencode" }),
+      providerStatuses: availableStatuses(["opencode"]),
       statusesReconciled: true,
       projectCwd: "/tmp/project",
     });
     modelKeys = modelKeysFromCalls(prefetchQuery);
-    expect(modelKeys[0]).toEqual(
-      providerDiscoveryQueryKeys.models("codex", null, null, null, null),
-    );
+    expect(modelKeys[0]).toEqual(providerDiscoveryQueryKeys.models("codex", null, null));
 
     // Disabled beats selected (useProviderModelCatalog short-circuit parity).
     prefetchQuery.mockClear();
@@ -481,24 +361,24 @@ describe("prefetchModelsForNewThread — availability parity (#652)", () => {
         ...DEFAULT_SERVER_SETTINGS,
         providers: {
           ...DEFAULT_SERVER_SETTINGS.providers,
-          cursor: { ...DEFAULT_SERVER_SETTINGS.providers.cursor, enabled: false },
+          opencode: { ...DEFAULT_SERVER_SETTINGS.providers.opencode, enabled: false },
         },
       },
-      providerOverride: "cursor",
+      providerOverride: "opencode",
       providerStatuses: availableStatuses([]),
       statusesReconciled: true,
       projectCwd: "/tmp/project",
     });
     modelKeys = modelKeysFromCalls(prefetchQuery);
     expect(modelKeys).not.toContainEqual(
-      providerDiscoveryQueryKeys.models("cursor", null, null, null, null),
+      providerDiscoveryQueryKeys.models("opencode", null, "/tmp/project"),
     );
 
     // Selected but unavailable → still warmed (ChatView discovers it on mount).
     prefetchQuery.mockClear();
     prefetchModelsForNewThread(queryClient, {
       settings: makeSettings(),
-      providerOverride: "cursor",
+      providerOverride: "opencode",
       providerStatuses: availableStatuses(NEW_THREAD_MODEL_PREFETCH_PROVIDERS),
       statusesReconciled: true,
       projectCwd: "/tmp/project",
@@ -526,8 +406,8 @@ describe("prefetchModelsForNewThread — warm-option invariants", () => {
     const client = new QueryClient({ defaultOptions: { queries: { retryDelay: 0 } } });
     prefetchModelsForNewThread(client, { settings: makeSettings(), projectCwd: "/tmp/project" });
     await vi.waitFor(() => expect(client.isFetching()).toBe(0));
-    expect(listModels).toHaveBeenCalledTimes(9);
-    expect(new Set(listModels.mock.calls.map(([input]) => input.provider)).size).toBe(9);
+    expect(listModels).toHaveBeenCalledTimes(4);
+    expect(new Set(listModels.mock.calls.map(([input]) => input.provider)).size).toBe(4);
     client.clear();
   });
 
@@ -541,8 +421,8 @@ describe("prefetchModelsForNewThread — warm-option invariants", () => {
     });
 
     const calls = prefetchQuery.mock.calls.map((call) => call[0]);
-    // 9 models + 9 capabilities + 3 agents (claudeAgent, codex, opencode).
-    expect(calls).toHaveLength(9 + 9 + 3);
+    // 4 models + 4 capabilities + 3 agents (claudeAgent, codex, opencode).
+    expect(calls).toHaveLength(4 + 4 + 3);
     for (const options of calls) {
       expect(options.gcTime).toBe(NEW_THREAD_MODEL_PREFETCH_GC_TIME_MS);
     }
@@ -550,15 +430,12 @@ describe("prefetchModelsForNewThread — warm-option invariants", () => {
     expect(modelCalls.find((options) => options.queryKey[2] === "codex")?.retry).toBe(0);
     expect(modelCalls.find((options) => options.queryKey[2] === "claudeAgent")?.retry).toBe(0);
     for (const options of modelCalls.filter(
-      (options) =>
-        options.queryKey[2] !== "cursor" &&
-        options.queryKey[2] !== "codex" &&
-        options.queryKey[2] !== "claudeAgent",
+      (options) => options.queryKey[2] !== "codex" && options.queryKey[2] !== "claudeAgent",
     )) {
       expect(typeof options.retry).toBe("function");
       const retry = options.retry as (count: number, error: Error) => boolean;
       const error = new Error("Discovery unavailable");
-      expect(retry(0, error)).toBe(options.queryKey[2] !== "cursor");
+      expect(retry(0, error)).toBe(true);
       expect(retry(3, error)).toBe(false);
       expect(retry(0, Object.assign(error, { code: "RPC_EXPENSIVE_READ_CAPACITY_EXCEEDED" }))).toBe(
         false,
@@ -571,30 +448,5 @@ describe("prefetchModelsForNewThread — warm-option invariants", () => {
       .map((options) => options.queryKey)
       .filter((key) => key[1] === "composer-capabilities");
     expect(capabilityKeys).toHaveLength(NEW_THREAD_MODEL_PREFETCH_PROVIDERS.length);
-    expect(capabilityKeys).not.toContainEqual(
-      providerDiscoveryQueryKeys.composerCapabilities("droid", null),
-    );
-
-    // Droid warms only on explicit intent, capabilities riding along exactly once.
-    prefetchQuery.mockClear();
-    prefetchModelsForNewThread(queryClient, {
-      settings: makeSettings({ droidBinaryPath: "/bin/droid" }),
-      providerOverride: "droid",
-      projectCwd: "/tmp/project",
-      includeDroid: true,
-    });
-    const droidCalls = prefetchQuery.mock.calls.map((call) => call[0]);
-    const droidKeys = droidCalls.map((options) => options.queryKey);
-    expect(droidKeys).toContainEqual(
-      providerDiscoveryQueryKeys.models("droid", "/bin/droid", null, null, "/tmp/project"),
-    );
-    expect(droidKeys).toContainEqual(
-      providerDiscoveryQueryKeys.composerCapabilities("droid", null),
-    );
-    const droidRetry = droidCalls.find(
-      (options) => options.queryKey[1] === "models" && options.queryKey[2] === "droid",
-    )?.retry as (count: number, error: Error) => boolean;
-    expect(droidRetry(0, new Error("Discovery unavailable"))).toBe(true);
-    expect(droidRetry(2, new Error("Discovery unavailable"))).toBe(false);
   });
 });

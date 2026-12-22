@@ -31,8 +31,6 @@ function renderModelChoices(disabledProviders: ProviderKind[]) {
       providerOptionsForDispatch: undefined,
       hiddenProviders: [],
       providerOrder: settings.providerOrder,
-      piAgentDir: null,
-      ompAgentDir: null,
     });
     return (
       <ul>

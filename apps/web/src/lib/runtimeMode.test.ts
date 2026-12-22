@@ -107,7 +107,7 @@ describe("runtimeModePresentation", () => {
   });
 
   it("keeps the generic wording for other providers", () => {
-    expect(runtimeModePresentation("full-access", "cursor")).toEqual(
+    expect(runtimeModePresentation("full-access", "opencode")).toEqual(
       RUNTIME_MODE_PRESENTATION["full-access"],
     );
     expect(runtimeModePresentation("approval-required", undefined)).toEqual(

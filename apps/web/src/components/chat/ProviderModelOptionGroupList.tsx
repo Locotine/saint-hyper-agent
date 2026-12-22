@@ -9,7 +9,6 @@ import { cn } from "~/lib/utils";
 import {
   resolveModelGroupDefaultOpen,
   shouldUseCollapsibleModelGroups,
-  providerModelCostMultiplierLabel,
   providerModelOptionProvenanceLabel,
   type ProviderModelOption,
   type ProviderModelOptionGroup,
@@ -22,9 +21,8 @@ import {
   COMPOSER_PICKER_MODEL_GROUP_HEADER_CLASS_NAME,
   COMPOSER_PICKER_MODEL_ROW_LABEL_INDENT_CLASS_NAME,
 } from "./composerPickerStyles";
+import type { FavoriteModelProvider } from "../../lib/modelFavorites";
 import { ModelStarButton } from "./ModelStarButton";
-
-type FavoriteModelProvider = "cursor" | "opencode" | "pi";
 
 type ProviderModelOptionGroupListProps = {
   groupedOptions: ReadonlyArray<ProviderModelOptionGroup>;
@@ -69,9 +67,6 @@ function ProviderModelRadioItem(
     onAfterSelection,
   } = props;
   const supportsFavorites = favoriteProvider !== null;
-  const costMultiplierLabel =
-    provider === "droid" ? providerModelCostMultiplierLabel(modelOption.description) : null;
-  const preserveChildLayout = supportsFavorites || costMultiplierLabel !== null;
   const provenanceLabel = showProvenance
     ? providerModelOptionProvenanceLabel({ provider, option: modelOption })
     : null;
@@ -84,8 +79,7 @@ function ProviderModelRadioItem(
       key={`${provider}:${modelOption.slug}`}
       value={modelOption.slug}
       {...(provenanceLabel ? { "aria-label": accessibleModelName } : {})}
-      preserveChildLayout={preserveChildLayout}
-      className={costMultiplierLabel ? "grid-cols-[minmax(0,1fr)_auto]" : undefined}
+      preserveChildLayout={supportsFavorites}
       trailing={
         supportsFavorites ? (
           <ModelStarButton
@@ -97,26 +91,15 @@ function ProviderModelRadioItem(
             }
             onToggle={() => onToggleFavorite(favoriteProvider, instanceId, modelOption.slug)}
           />
-        ) : costMultiplierLabel && modelOption.description ? (
-          <span
-            title={modelOption.description}
-            className="shrink-0 text-ui-xs font-medium tabular-nums text-muted-foreground/65"
-          >
-            <span aria-hidden="true">{costMultiplierLabel}</span>
-            <span className="sr-only">{modelOption.description}</span>
-          </span>
         ) : null
       }
       onClick={() => {
         onAfterSelection?.();
       }}
     >
-      {preserveChildLayout ? (
+      {supportsFavorites ? (
         <span
-          className={cn(
-            "flex min-w-0 flex-col",
-            supportsFavorites && COMPOSER_PICKER_MODEL_ROW_LABEL_INDENT_CLASS_NAME,
-          )}
+          className={cn("flex min-w-0 flex-col", COMPOSER_PICKER_MODEL_ROW_LABEL_INDENT_CLASS_NAME)}
         >
           <span className="block min-w-0 truncate">{modelOption.name}</span>
           {provenanceLabel ? (

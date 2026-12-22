@@ -12,7 +12,6 @@ describe("runtime mode compatibility", () => {
     expect(providerSupportsAutoRuntimeMode("claudeAgent")).toBe(true);
     expect(providerSupportsAutoRuntimeMode("antigravity")).toBe(true);
     expect(providerSupportsAutoRuntimeMode("opencode")).toBe(false);
-    expect(providerSupportsAutoRuntimeMode("cursor")).toBe(false);
   });
 
   it("normalizes only unsupported Auto selections", () => {

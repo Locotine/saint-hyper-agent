@@ -10,9 +10,9 @@ describe("provider CLI profile names", () => {
     expect(providerCliCommandName({ provider: "codex", instanceId: "codex_personal" })).toBe(
       "codex-personal",
     );
-    expect(providerCliCommandName({ provider: "cursor", instanceId: "cursor_team" })).toBe(
-      "cursor-agent-team",
-    );
+    expect(
+      providerCliCommandName({ provider: "antigravity", instanceId: "antigravity_team" }),
+    ).toBe("agy-team");
   });
 
   it("gives default instances explicit names without replacing bare commands", () => {
@@ -27,11 +27,11 @@ describe("provider CLI profile names", () => {
   it("accepts portable overrides and rejects shell syntax", () => {
     expect(
       providerCliCommandName({
-        provider: "pi",
-        instanceId: "pi_work",
-        config: { cliAlias: "pairing-pi" },
+        provider: "opencode",
+        instanceId: "opencode_work",
+        config: { cliAlias: "pairing-oc" },
       }),
-    ).toBe("pairing-pi");
+    ).toBe("pairing-oc");
     expect(normalizeProviderCliAlias("claude work")).toBeUndefined();
     expect(normalizeProviderCliAlias("claude-work; rm -rf /")).toBeUndefined();
     expect(normalizeProviderCliAlias("claude")).toBeUndefined();

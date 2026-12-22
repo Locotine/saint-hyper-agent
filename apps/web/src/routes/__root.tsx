@@ -41,7 +41,6 @@ import { QueryClient, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Throttler } from "@tanstack/react-pacer";
 
 import { APP_DISPLAY_NAME, APP_VERSION } from "../branding";
-import { isBetaFeatureOn } from "../betaFeatures";
 import { DesktopWindowControls } from "../components/DesktopWindowControls";
 import { RunningChatsQuitCoordinator } from "../components/RunningChatsQuitCoordinator";
 import { AppSnapCoordinator } from "../components/AppSnapCoordinator";
@@ -189,10 +188,7 @@ import {
 } from "../rightDockStore.logic";
 import { arraysShallowEqual } from "../storeNormalization";
 import { providerModelDiscoveryInvalidationFingerprint } from "../lib/providerDiscoveryInvalidation";
-import {
-  providerDiscoveryQueryKeys,
-  providerModelsQueryOptions,
-} from "../lib/providerDiscoveryReactQuery";
+import { providerDiscoveryQueryKeys } from "../lib/providerDiscoveryReactQuery";
 import {
   didProviderCommandDiscoverySettingsChange,
   didProviderEnablementChange,
@@ -377,7 +373,6 @@ function RootRouteView() {
           <EventRouter />
           <EditorDirtyRouteGuard />
           <ProviderStatusRefreshCoordinator />
-          <ProviderModelDiscoveryWarmer />
           <GlobalShortcutsDialog />
           <BrowserVaultDialog />
           <GlobalWhatsNewSurface />
@@ -511,36 +506,6 @@ function ProviderStatusRefreshCoordinator() {
       liveVersionCheckCompleted={providerUpdateRefreshEnabled && liveVersionCheckCompleted}
     />
   );
-}
-
-function ProviderModelDiscoveryWarmer() {
-  // OMP is the only provider with no static model fallback whose catalog also
-  // takes ~3s to fetch (`omp models --json` cold-start), so it is the lone
-  // provider that doesn't render instantly when the model picker opens. Warm it
-  // at app startup — ahead of the picker opening — so the catalog is ready by
-  // the time the user browses to OMP. The server caches that catalog globally
-  // (keyed by account, binary path and agent dir), and the picker shares this
-  // account-global query across projects.
-  const { settings } = useAppSettings();
-  const queryClient = useQueryClient();
-  const ompHidden = !isBetaFeatureOn("omp") || settings.hiddenProviders.includes("omp");
-  const ompBinaryPath = settings.ompBinaryPath;
-  const ompAgentDir = settings.ompAgentDir;
-  useEffect(() => {
-    if (ompHidden) return;
-    // Build options from the two primitive fields the omp query reads:
-    // `settings` is rebuilt every render, so depending on it would re-fire the
-    // query (and its retry chain against a failing binary) on every render.
-    void queryClient.prefetchQuery(
-      providerModelsQueryOptions({
-        provider: "omp",
-        binaryPath: ompBinaryPath || null,
-        agentDir: ompAgentDir || null,
-        priority: "background",
-      }),
-    );
-  }, [queryClient, ompHidden, ompBinaryPath, ompAgentDir]);
-  return null;
 }
 
 // Extracted to module scope so its run-always cleanup can stay a try/finally: the
@@ -2723,9 +2688,6 @@ function EventRouter() {
         // but not on every provider-status timestamp replay.
         void queryClient.invalidateQueries({
           queryKey: ["provider-discovery", "models", "opencode"],
-        });
-        void queryClient.invalidateQueries({
-          queryKey: ["provider-discovery", "models", "cursor"],
         });
         void queryClient.invalidateQueries({
           queryKey: ["provider-discovery", "models", "claudeAgent"],

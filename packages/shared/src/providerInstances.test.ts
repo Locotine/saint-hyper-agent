@@ -258,16 +258,16 @@ describe("provider instance resolution", () => {
       {
         ...DEFAULT_SERVER_SETTINGS,
         providerInstances: {
-          grok: {
-            driver: "grok",
+          antigravity: {
+            driver: "antigravity",
             environment: [],
           },
         },
       },
-      { provider: "grok" },
+      { provider: "antigravity" },
     );
 
-    expect(providerStartOptionsFromInstance(resolved!)?.grok?.environment).toEqual({});
+    expect(providerStartOptionsFromInstance(resolved!)?.antigravity?.environment).toEqual({});
   });
 });
 
@@ -391,12 +391,8 @@ describe("providerStartOptionsFromInstance Claude profile paths", () => {
 
 describe("providerStartOptionsFromInstance profile directories", () => {
   it.each([
-    ["cursor", "CURSOR_CONFIG_DIR"],
-    ["grok", "GROK_HOME"],
     ["opencode", "HOME"],
     ["antigravity", "HOME"],
-    ["droid", "HOME"],
-    ["devin", "HOME"],
   ] as const)("maps %s profileDir to %s", (provider, environmentName) => {
     const instanceId = providerInstanceId(`${provider}_work`);
     const resolved = resolveProviderInstance(
@@ -417,53 +413,12 @@ describe("providerStartOptionsFromInstance profile directories", () => {
       [environmentName]: "/profiles/work",
     });
   });
-
-  it.each(["pi", "omp"] as const)("uses profileDir as %s's agent directory", (provider) => {
-    const instanceId = providerInstanceId(`${provider}_work`);
-    const resolved = resolveProviderInstance(
-      {
-        ...DEFAULT_SERVER_SETTINGS,
-        providerInstances: {
-          [instanceId]: { driver: provider, config: { profileDir: "/profiles/work" } },
-        },
-      },
-      { provider, instanceId },
-    );
-
-    const options = providerStartOptionsFromInstance(resolved!)?.[provider];
-    expect(options?.agentDir).toBe("/profiles/work");
-    expect(options?.environment?.HOME).toBeUndefined();
-  });
-
-  it("passes an Oh My Pi account environment to its runtime", () => {
-    const instanceId = providerInstanceId("omp_work");
-    const resolved = resolveProviderInstance(
-      {
-        ...DEFAULT_SERVER_SETTINGS,
-        providerInstances: {
-          [instanceId]: {
-            driver: "omp",
-            environment: [{ name: "OPENAI_API_KEY", value: "work-key", sensitive: true }],
-          },
-        },
-      },
-      { provider: "omp", instanceId },
-    );
-
-    expect(providerStartOptionsFromInstance(resolved!)?.omp?.environment).toEqual({
-      OPENAI_API_KEY: "work-key",
-    });
-  });
 });
 
 describe("providerImportedDirectoryConfig", () => {
   it.each([
     ["codex", "homePath"],
     ["claudeAgent", "configDir"],
-    ["pi", "agentDir"],
-    ["omp", "agentDir"],
-    ["cursor", "profileDir"],
-    ["devin", "profileDir"],
   ] as const)("maps a %s import to %s", (provider, configKey) => {
     expect(providerImportedDirectoryConfig(provider, "/profiles/imported")).toEqual({
       [configKey]: "/profiles/imported",
@@ -473,10 +428,11 @@ describe("providerImportedDirectoryConfig", () => {
 
 describe("inferLegacyProviderKindFromInstanceId", () => {
   it.each([
-    ["omp", "omp"],
-    ["omp-work", "omp"],
-    ["omp_personal", "omp"],
-    ["OMP-1", "omp"],
+    ["claude-work", "claudeAgent"],
+    ["kilo", "opencode"],
+    ["GEMINI-1", "antigravity"],
+    ["cursor", undefined],
+    ["omp_personal", undefined],
   ] as const)("maps %s to %s", (instanceId, expected) => {
     expect(inferLegacyProviderKindFromInstanceId(instanceId)).toBe(expected);
   });

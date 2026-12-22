@@ -237,8 +237,8 @@ const MANY_IMPORT_TARGETS = [
   { provider: "codex", instanceId: "codex_client", label: "Client Codex" },
   { provider: "claudeAgent", instanceId: "claudeAgent", label: "Personal Claude" },
   { provider: "claudeAgent", instanceId: "claude_work", label: "Work Claude" },
-  { provider: "cursor", instanceId: "cursor", label: "Default Cursor" },
-  { provider: "droid", instanceId: "droid", label: "Default Droid" },
+  { provider: "opencode", instanceId: "opencode", label: "Default Cursor" },
+  { provider: "opencode", instanceId: "opencode", label: "Default OpenCode" },
   { provider: "opencode", instanceId: "opencode_work", label: "Work OpenCode" },
 ] as const satisfies ReadonlyArray<ThreadImportTarget>;
 

@@ -9,19 +9,7 @@ import type { ReactNode, SVGProps } from "react";
 
 import { CentralIcon } from "~/lib/central-icons";
 import { cn } from "~/lib/utils";
-import {
-  AntigravityIcon,
-  ClaudeAI,
-  CursorIcon,
-  DevinIcon,
-  DroidIcon,
-  GrokIcon,
-  type Icon,
-  OmpIcon,
-  OpenAI,
-  OpenCodeIcon,
-  PiIcon,
-} from "./Icons";
+import { AntigravityIcon, ClaudeAI, type Icon, OpenAI, OpenCodeIcon } from "./Icons";
 
 export type ProviderIconTone = "default" | "header";
 
@@ -67,14 +55,8 @@ const OpenCodeProviderIcon = ({
 export const PROVIDER_ICON_COMPONENT_BY_PROVIDER: Record<ProviderKind, Icon> = {
   codex: OpenAI,
   claudeAgent: ClaudeAI,
-  cursor: CursorIcon,
-  devin: DevinIcon,
   antigravity: AntigravityIcon,
-  grok: GrokIcon,
-  droid: DroidIcon,
   opencode: OpenCodeProviderIcon,
-  pi: PiIcon,
-  omp: OmpIcon,
 };
 
 export function providerIconToneClassName(

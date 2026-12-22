@@ -1,6 +1,6 @@
 //! Generic streaming CLI provider adapter for Saint providers
-//! (`cursor`, `devin`, `antigravity`, `grok`, `droid`, `opencode`, `pi`, `omp`)
-//! plus PATH binary discovery, dynamic model parsing & status reporting for all 10 providers.
+//! (`antigravity`, `opencode`)
+//! plus PATH binary discovery, dynamic model parsing & status reporting for all 4 providers.
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -175,10 +175,6 @@ impl ProviderAdapter for GenericCliAdapter {
                     }
                     cmd.arg(&request.prompt);
                 }
-                ProviderKind::Cursor => {
-                    cmd.args(["--print", "--model", &request.model_selection.model]);
-                    cmd.arg(&request.prompt);
-                }
                 ProviderKind::Antigravity => {
                     let cli_model = resolve_antigravity_cli_model_label(
                         &request.model_selection.model,
@@ -333,8 +329,6 @@ fn fallback_bin_dirs() -> Vec<PathBuf> {
             if !base.as_os_str().is_empty() {
                 dirs.push(base.join("Programs").join("antigravity-cli"));
                 dirs.push(base.join("antigravity-cli").join("bin"));
-                dirs.push(base.join("Programs").join("cursor-agent"));
-                dirs.push(base.join("Programs").join("devin"));
             }
         }
         if let Ok(app_data) = std::env::var("APPDATA") {
@@ -1020,38 +1014,7 @@ fn probe_auth_status_fast(
             ("unknown".to_string(), None, None)
         }
         ProviderKind::Antigravity => ("unknown".to_string(), None, None),
-        ProviderKind::Grok => {
-            if std::env::var("XAI_API_KEY")
-                .ok()
-                .is_some_and(|v| !v.trim().is_empty())
-            {
-                ("authenticated".to_string(), Some("api-key".to_string()), None)
-            } else {
-                ("unknown".to_string(), None, None)
-            }
-        }
-        ProviderKind::Droid => {
-            if std::env::var("FACTORY_API_KEY")
-                .ok()
-                .is_some_and(|v| !v.trim().is_empty())
-            {
-                ("authenticated".to_string(), Some("api-key".to_string()), None)
-            } else {
-                ("unknown".to_string(), None, None)
-            }
-        }
-        ProviderKind::Devin => {
-            if std::env::var("WINDSURF_API_KEY")
-                .or_else(|_| std::env::var("DEVIN_API_KEY"))
-                .ok()
-                .is_some_and(|v| !v.trim().is_empty())
-            {
-                ("authenticated".to_string(), Some("api-key".to_string()), None)
-            } else {
-                ("unknown".to_string(), None, None)
-            }
-        }
-        ProviderKind::Cursor | ProviderKind::Opencode | ProviderKind::Pi | ProviderKind::Omp => {
+        ProviderKind::Opencode => {
             ("unknown".to_string(), None, None)
         }
     }
@@ -1090,37 +1053,12 @@ pub fn default_models_for_provider(kind: ProviderKind) -> Vec<ProviderModelInfo>
             m("claude-fable-5", "Claude Fable 5", &["low", "medium", "high", "xhigh", "max", "ultracode"], Some("high"), Some(false), None, Some(true)),
             m("claude-fable-5-1", "Claude Fable 5.1", &["low", "medium", "high", "xhigh", "max", "ultracode"], Some("high"), Some(false), None, Some(true)),
         ],
-        ProviderKind::Cursor => vec![
-            m("auto", "Auto", &[], None, None, None, None),
-            m("claude-4.6-opus", "Claude 4.6 Opus", &["low", "medium", "high", "xhigh", "max"], Some("high"), Some(true), Some(true), None),
-            m("claude-4.6-sonnet", "Claude 4.6 Sonnet", &["low", "medium", "high", "xhigh", "max"], Some("high"), Some(true), Some(true), None),
-            m("gpt-5.4", "GPT-5.4", &["low", "medium", "high", "xhigh"], Some("high"), Some(true), None, None),
-        ],
-        ProviderKind::Devin => vec![
-            m("devin-default", "Devin", &["low", "medium", "high"], Some("medium"), None, None, None),
-        ],
         ProviderKind::Antigravity => vec![
             m("Gemini 3.1 Pro", "Gemini 3.1 Pro", &["low", "high"], Some("high"), None, None, None),
             m("Gemini 3 Flash", "Gemini 3 Flash", &["minimal", "low", "medium", "high"], Some("medium"), None, None, None),
         ],
-        ProviderKind::Grok => vec![
-            m("grok-4.6", "Grok 4.6", &["low", "medium", "high", "xhigh"], Some("high"), Some(false), None, None),
-            m("grok-code-fast-1", "Grok Code Fast 1", &["low", "medium", "high"], Some("medium"), Some(false), None, None),
-        ],
-        ProviderKind::Droid => vec![
-            m("auto", "Auto Model", &[], None, None, None, None),
-            m("claude-opus-4-6", "Claude Opus 4.6", &["off", "low", "medium", "high", "max"], Some("high"), None, None, None),
-            m("claude-sonnet-4-6", "Claude Sonnet 4.6", &["off", "low", "medium", "high", "max"], Some("high"), None, None, None),
-            m("gpt-5.4", "GPT-5.4", &["low", "medium", "high", "xhigh"], Some("high"), None, None, None),
-        ],
         ProviderKind::Opencode => vec![
             m("default", "OpenCode Default", &[], None, None, None, None),
-        ],
-        ProviderKind::Pi => vec![
-            m("openai/gpt-5.5", "OpenAI GPT-5.5", &["off", "minimal", "low", "medium", "high", "xhigh", "max"], Some("medium"), None, None, None),
-        ],
-        ProviderKind::Omp => vec![
-            m("default", "OMP Default", &["off", "auto", "minimal", "low", "medium", "high", "xhigh", "max"], Some("auto"), None, None, None),
         ],
     }
 }
@@ -1148,14 +1086,8 @@ pub fn default_binary_for_provider(kind: ProviderKind) -> &'static str {
     match kind {
         ProviderKind::Codex => "codex",
         ProviderKind::ClaudeAgent => "claude",
-        ProviderKind::Cursor => "cursor-agent",
-        ProviderKind::Devin => "devin",
         ProviderKind::Antigravity => "agy",
-        ProviderKind::Grok => "grok",
-        ProviderKind::Droid => "droid",
         ProviderKind::Opencode => "opencode",
-        ProviderKind::Pi => "pi",
-        ProviderKind::Omp => "omp",
     }
 }
 
@@ -1163,14 +1095,8 @@ pub fn display_name_for_provider(kind: ProviderKind) -> &'static str {
     match kind {
         ProviderKind::Codex => "Codex",
         ProviderKind::ClaudeAgent => "Claude Code",
-        ProviderKind::Cursor => "Cursor",
-        ProviderKind::Devin => "Devin",
         ProviderKind::Antigravity => "Antigravity",
-        ProviderKind::Grok => "Grok",
-        ProviderKind::Droid => "Droid",
         ProviderKind::Opencode => "OpenCode",
-        ProviderKind::Pi => "Pi",
-        ProviderKind::Omp => "OMP",
     }
 }
 
@@ -1178,14 +1104,8 @@ fn provider_kind_from_key(key: &str) -> Option<ProviderKind> {
     match key {
         "codex" => Some(ProviderKind::Codex),
         "claudeAgent" => Some(ProviderKind::ClaudeAgent),
-        "cursor" => Some(ProviderKind::Cursor),
-        "devin" => Some(ProviderKind::Devin),
         "antigravity" | "gemini" => Some(ProviderKind::Antigravity),
-        "grok" => Some(ProviderKind::Grok),
-        "droid" => Some(ProviderKind::Droid),
         "opencode" | "kilo" => Some(ProviderKind::Opencode),
-        "pi" => Some(ProviderKind::Pi),
-        "omp" => Some(ProviderKind::Omp),
         _ => None,
     }
 }
@@ -1228,14 +1148,8 @@ pub fn all_provider_statuses_with_instances(
     let ordered_kinds = [
         ProviderKind::Codex,
         ProviderKind::ClaudeAgent,
-        ProviderKind::Cursor,
-        ProviderKind::Devin,
         ProviderKind::Antigravity,
-        ProviderKind::Grok,
-        ProviderKind::Droid,
         ProviderKind::Opencode,
-        ProviderKind::Pi,
-        ProviderKind::Omp,
     ];
 
     // Probes spawn each provider CLI (`--version`, auth, models), so they are
@@ -1509,14 +1423,8 @@ pub fn default_providers_settings_json() -> Value {
     json!({
         "codex": { "enabled": true, "binaryPath": "codex", "homePath": "", "customModels": [], "accounts": [], "selectedAccountId": "default" },
         "claudeAgent": { "enabled": true, "binaryPath": "claude", "homePath": "", "launchArgs": "", "enableArtifacts": false, "confirmColdCacheResume": false, "customModels": [] },
-        "cursor": { "enabled": true, "binaryPath": "cursor-agent", "apiEndpoint": "", "customModels": [] },
-        "devin": { "enabled": true, "binaryPath": "devin", "customModels": [] },
         "antigravity": { "enabled": true, "binaryPath": "agy", "customModels": [] },
-        "grok": { "enabled": true, "binaryPath": "grok", "customModels": [] },
-        "droid": { "enabled": true, "binaryPath": "droid", "customModels": [] },
-        "opencode": { "enabled": true, "binaryPath": "opencode", "serverUrl": "", "serverPasswordConfigured": false, "experimentalWebSockets": false, "customModels": [] },
-        "pi": { "enabled": true, "binaryPath": "pi", "agentDir": "", "customModels": [] },
-        "omp": { "enabled": true, "binaryPath": "omp", "agentDir": "", "customModels": [] }
+        "opencode": { "enabled": true, "binaryPath": "opencode", "serverUrl": "", "serverPasswordConfigured": false, "experimentalWebSockets": false, "customModels": [] }
     })
 }
 

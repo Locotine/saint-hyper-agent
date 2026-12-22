@@ -8,16 +8,10 @@ use thiserror::Error;
 pub enum ProviderKind {
     Codex,
     ClaudeAgent,
-    Cursor,
-    Devin,
     #[serde(alias = "gemini")]
     Antigravity,
-    Grok,
-    Droid,
     #[serde(alias = "kilo")]
     Opencode,
-    Pi,
-    Omp,
 }
 
 impl ProviderKind {
@@ -25,16 +19,28 @@ impl ProviderKind {
         match self {
             ProviderKind::Codex => "codex",
             ProviderKind::ClaudeAgent => "claudeAgent",
-            ProviderKind::Cursor => "cursor",
-            ProviderKind::Devin => "devin",
             ProviderKind::Antigravity => "antigravity",
-            ProviderKind::Grok => "grok",
-            ProviderKind::Droid => "droid",
             ProviderKind::Opencode => "opencode",
-            ProviderKind::Pi => "pi",
-            ProviderKind::Omp => "omp",
         }
     }
+}
+
+/// TypeScript `DEFAULT_MODEL_BY_PROVIDER.codex`.
+pub const DEFAULT_CODEX_MODEL: &str = "gpt-6-astra";
+
+/// Providers removed without a successor (TypeScript `PROVIDERS_WITHOUT_SUCCESSOR`). Their
+/// model ids, options and instances mean nothing to another provider.
+const REMOVED_PROVIDERS: [&str; 6] = ["cursor", "devin", "droid", "grok", "omp", "pi"];
+
+/// True for `cursor`, and for custom instances of it such as `cursor_work` (TypeScript
+/// `isRemovedProviderReference`).
+pub fn is_removed_provider_reference(value: &str) -> bool {
+    let reference = value.trim().to_lowercase();
+    REMOVED_PROVIDERS.iter().any(|removed| {
+        reference
+            .strip_prefix(removed)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(['_', '-']))
+    })
 }
 
 /// Mirrors `RuntimeMode` in `packages/contracts/src/orchestration.ts`.
@@ -73,13 +79,7 @@ pub fn get_primary_effort_option_key(provider: ProviderKind) -> &'static str {
     match provider {
         ProviderKind::ClaudeAgent => "effort",
         ProviderKind::Opencode => "variant",
-        ProviderKind::Pi | ProviderKind::Omp => "thinkingLevel",
-        ProviderKind::Codex
-        | ProviderKind::Cursor
-        | ProviderKind::Devin
-        | ProviderKind::Antigravity
-        | ProviderKind::Grok
-        | ProviderKind::Droid => "reasoningEffort",
+        ProviderKind::Codex | ProviderKind::Antigravity => "reasoningEffort",
     }
 }
 
@@ -142,6 +142,17 @@ mod tests {
         assert_eq!(decoded.supports_auto_mode, Some(true));
         let reencoded = serde_json::to_value(&decoded).expect("encode");
         assert_eq!(reencoded, raw);
+    }
+
+    #[test]
+    fn removed_providers_are_recognised_with_their_instances_only() {
+        for removed in ["cursor", " Grok ", "omp_work", "pi-2"] {
+            assert!(is_removed_provider_reference(removed), "{removed}");
+        }
+        for kept in ["codex", "opencode", "pilot", "cursored", ""] {
+            assert!(!is_removed_provider_reference(kept), "{kept}");
+        }
+        assert!(serde_json::from_value::<ProviderKind>(json!("cursor")).is_err());
     }
 
     #[test]

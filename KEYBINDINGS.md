@@ -90,7 +90,6 @@ Shortcuts follow the character your layout types: on AZERTY, the key labelled A 
   { "key": "mod+shift+t", "command": "chat.newTerminal", "when": "!terminalFocus || isMac" },
   { "key": "mod+alt+c", "command": "chat.newClaude", "when": "!terminalFocus || isMac" },
   { "key": "mod+alt+x", "command": "chat.newCodex", "when": "!terminalFocus || isMac" },
-  { "key": "mod+alt+r", "command": "chat.newCursor", "when": "!terminalFocus || isMac" },
   { "key": "mod+\\", "command": "chat.split", "when": "!terminalFocus || isMac" },
   { "key": "ctrl+tab", "command": "view.recent.next" },
   { "key": "ctrl+shift+tab", "command": "view.recent.previous" },
@@ -231,7 +230,7 @@ The command identifiers are defined by [`STATIC_KEYBINDING_COMMANDS`](packages/c
 | `chat.newLatestProject`                                  | Start a new thread in the most recently used project.                                                |
 | `chat.newChat`, `chat.newLocal`                          | Open the new-chat landing view; `chat.newLocal` remains a configurable alias with no server default. |
 | `chat.newTerminal`                                       | Start a terminal-first thread.                                                                       |
-| `chat.newClaude`, `chat.newCodex`, `chat.newCursor`      | Start a thread with the named provider selected.                                                     |
+| `chat.newClaude`, `chat.newCodex`                        | Start a thread with the named provider selected.                                                     |
 | `chat.split`                                             | Open the current conversation in a second pane.                                                      |
 | `sidechat.toggle`                                        | Open or hide the active main thread's side chat.                                                     |
 | `view.recent.next`, `view.recent.previous`               | Cycle recent primary views in an installed Electron or standalone PWA window.                        |

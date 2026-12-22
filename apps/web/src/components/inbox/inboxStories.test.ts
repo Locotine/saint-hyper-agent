@@ -55,7 +55,7 @@ const busyDay = recap({
   }),
   models: [
     { provider: "codex", model: "gpt-5-codex", turns: 30, tokens: 2_204_000 },
-    { provider: "cursor", model: "claude-sonnet-4-5", turns: 20, tokens: 1_596_000 },
+    { provider: "opencode", model: "claude-sonnet-4-5", turns: 20, tokens: 1_596_000 },
   ],
   projects: [
     { projectId: "p1", title: "saint", prompts: 24, chats: 5, tokens: 2_400_000 },
@@ -138,8 +138,8 @@ describe("buildInboxDigest", () => {
       ...busyDay,
       models: [
         { provider: "codex", model: "gpt-5-codex", turns: 30, tokens: 2_280_000 },
-        { provider: "cursor", model: "claude-sonnet-4-5", turns: 20, tokens: 1_140_000 },
-        { provider: "grok", model: "grok-4", turns: 5, tokens: 380_000 },
+        { provider: "opencode", model: "claude-sonnet-4-5", turns: 20, tokens: 1_140_000 },
+        { provider: "antigravity", model: "grok-4", turns: 5, tokens: 380_000 },
       ],
     });
 

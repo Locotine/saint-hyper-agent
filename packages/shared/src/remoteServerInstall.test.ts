@@ -30,7 +30,6 @@ describe("createRemoteServerInstallManifest", () => {
           ...installedDependencies,
           effect: "catalog:",
           ws: "^8.21.0",
-          "@earendil-works/pi-coding-agent": "^0.87.1",
         },
       },
       catalog,

@@ -47,20 +47,22 @@ describe("profile ranking coverage", () => {
     queryState.tokenStats = {
       ...tokenStats,
       topProviderPercent: 100,
-      unavailableProviders: ["grok", "devin"],
+      unavailableProviders: ["antigravity", "opencode"],
     };
     const markup = renderToStaticMarkup(<ProfileSettingsPanel />);
     expect(markup).toContain("100% of tracked tokens");
     expect(markup).toContain("Share of tracked tokens.");
-    expect(markup.match(/Token usage is unavailable or zero for Grok, Devin/g)).toHaveLength(2);
+    expect(
+      markup.match(/Token usage is unavailable or zero for Antigravity, OpenCode/g),
+    ).toHaveLength(2);
     expect(markup).toContain("Claude token totals use verifiable records");
   });
 
   it("includes missing-provider disclosure in the exported card itself", () => {
-    queryState.tokenStats = { ...tokenStats, unavailableProviders: ["grok"] };
+    queryState.tokenStats = { ...tokenStats, unavailableProviders: ["antigravity"] };
     const markup = renderCard();
     expect(markup).toContain("top provider · tracked tokens");
-    expect(markup).toContain("Token usage is unavailable or zero for Grok.");
+    expect(markup).toContain("Token usage is unavailable or zero for Antigravity.");
     expect(markup).toContain("Percentages reflect tracked tokens only.");
   });
 
@@ -71,7 +73,7 @@ describe("profile ranking coverage", () => {
     }
   });
 
-  it.each([null, { ...tokenStats, available: false, unavailableProviders: ["grok"] }])(
+  it.each([null, { ...tokenStats, available: false, unavailableProviders: ["antigravity"] }])(
     "labels fallback percentages as turns without a token exclusion notice",
     (unavailable) => {
       queryState.tokenStats = unavailable as ProfileTokenStats | null;

@@ -355,7 +355,7 @@ read all use the shared policy. Both native component specs and sandboxed HTML r
 existing rendering and interactions. Nothing is migrated; each app keeps visual documents
 under its own attachments directory, without importing Beta data into Stable.
 
-Hubs, Tasks, Inbox, Auto-fix CI, Oh My Pi, the rail sidebar layout, and message
+Hubs, Tasks, Inbox, Auto-fix CI, the rail sidebar layout, and message
 trail sound are available in both apps.
 
 Hubs became available in Stable 1.0.2. The same shared policy enables the Hub

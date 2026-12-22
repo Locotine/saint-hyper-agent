@@ -1043,7 +1043,7 @@ function isInFlightAgentCall(entry: WorkLogEntry): entry is WorkLogEntry & { too
 
 /**
  * Agents still at work anywhere in the thread: the cards' live rows, then the
- * subagent tasks no live row shows (OpenCode, Droid, Omp, or a resumed agent
+ * subagent tasks no live row shows (OpenCode, or a resumed agent
  * whose card has settled), then running child threads nothing else accounts for
  * (Antigravity, or a card that fell out of the activity window), then agent
  * calls of the live turn that never got a card.

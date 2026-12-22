@@ -11,13 +11,7 @@ import {
   AntigravityModelOptions,
   ClaudeModelOptions,
   CodexModelOptions,
-  CursorModelOptions,
-  DevinModelOptions,
-  DroidModelOptions,
-  GrokModelOptions,
   OpenCodeModelOptions,
-  OmpModelOptions,
-  PiModelOptions,
   DEFAULT_MODEL_BY_PROVIDER,
 } from "./model";
 import { ProviderInstanceId } from "./providerInstance";
@@ -80,18 +74,7 @@ export const ORCHESTRATION_WS_CHANNELS = {
   threadEvent: "orchestration.threadEvent",
 } as const;
 
-export const ProviderKind = Schema.Literals([
-  "codex",
-  "claudeAgent",
-  "cursor",
-  "antigravity",
-  "grok",
-  "droid",
-  "opencode",
-  "pi",
-  "devin",
-  "omp",
-]);
+export const ProviderKind = Schema.Literals(["codex", "claudeAgent", "antigravity", "opencode"]);
 export type ProviderKind = typeof ProviderKind.Type;
 
 /**
@@ -103,7 +86,31 @@ export type ProviderKind = typeof ProviderKind.Type;
 export const LEGACY_PROVIDER_MIGRATIONS: Readonly<Record<string, ProviderKind>> = {
   gemini: "antigravity",
   kilo: "opencode",
+  cursor: "codex",
+  devin: "codex",
+  droid: "codex",
+  grok: "codex",
+  omp: "codex",
+  pi: "codex",
 };
+
+/**
+ * Providers removed without a successor. Their model ids, options and instances
+ * mean nothing to the provider they migrate to, so a persisted selection falls
+ * back to that provider's defaults instead of carrying them over.
+ */
+const PROVIDERS_WITHOUT_SUCCESSOR = ["cursor", "devin", "droid", "grok", "omp", "pi"];
+
+/** True for `cursor`, and for custom instances of it such as `cursor_work`. */
+export function isRemovedProviderReference(value: unknown): boolean {
+  if (typeof value !== "string") return false;
+  const reference = value.trim().toLowerCase();
+  return PROVIDERS_WITHOUT_SUCCESSOR.some(
+    (removed) =>
+      reference === removed ||
+      (/^[_-]/u.test(reference.slice(removed.length)) && reference.startsWith(removed)),
+  );
+}
 
 /**
  * Decodes a persisted provider value, mapping legacy provider names through
@@ -151,32 +158,14 @@ function inferProviderFromInstanceId(instanceId: string): ProviderKind | undefin
   if (lowerInstanceId.startsWith("codex")) {
     return "codex";
   }
-  if (lowerInstanceId.startsWith("cursor")) {
-    return "cursor";
-  }
   if (lowerInstanceId.startsWith("antigravity") || lowerInstanceId.startsWith("gemini")) {
     return "antigravity";
-  }
-  if (lowerInstanceId.startsWith("grok")) {
-    return "grok";
-  }
-  if (lowerInstanceId.startsWith("droid")) {
-    return "droid";
   }
   if (lowerInstanceId.startsWith("kilo")) {
     return "opencode";
   }
   if (lowerInstanceId.startsWith("opencode") || lowerInstanceId.startsWith("open_code")) {
     return "opencode";
-  }
-  if (lowerInstanceId.startsWith("omp")) {
-    return "omp";
-  }
-  if (lowerInstanceId.startsWith("pi")) {
-    return "pi";
-  }
-  if (lowerInstanceId.startsWith("devin")) {
-    return "devin";
   }
   return undefined;
 }
@@ -194,26 +183,11 @@ function inferProviderFromModel(model: string): ProviderKind {
   if (lowerModel.includes("gemini") || lowerModel.includes("antigravity")) {
     return "antigravity";
   }
-  if (lowerModel.includes("grok")) {
-    return "grok";
-  }
-  if (lowerModel.includes("droid")) {
-    return "droid";
-  }
-  if (lowerModel.includes("devin")) {
-    return "devin";
-  }
   if (lowerModel.includes("opencode") || lowerModel.includes("open_code")) {
     return "opencode";
   }
   if (lowerModel.includes("kilo")) {
     return "opencode";
-  }
-  if (lowerModel.includes("cursor")) {
-    return "cursor";
-  }
-  if (lowerModel.startsWith("pi/") || lowerModel.includes("/pi/")) {
-    return "pi";
   }
   return "codex";
 }
@@ -242,10 +216,7 @@ function inferProviderForModelSelection(input: {
 }
 
 function defaultModelForProvider(provider: ProviderKind): string {
-  // OMP has no static default model; an empty model fails the per-provider
-  // schema below instead of inventing one.
-  if (provider === "omp") return "";
-  return provider === "pi" ? "openai/gpt-5.5" : DEFAULT_MODEL_BY_PROVIDER[provider];
+  return DEFAULT_MODEL_BY_PROVIDER[provider];
 }
 
 export const CodexModelSelection = Schema.Struct({
@@ -265,14 +236,6 @@ export const ClaudeModelSelection = Schema.Struct({
 });
 export type ClaudeModelSelection = typeof ClaudeModelSelection.Type;
 
-export const CursorModelSelection = Schema.Struct({
-  provider: Schema.Literal("cursor"),
-  instanceId: ProviderInstanceIdForDriver("cursor"),
-  model: TrimmedNonEmptyString,
-  options: Schema.optional(CursorModelOptions),
-});
-export type CursorModelSelection = typeof CursorModelSelection.Type;
-
 export const AntigravityModelSelection = Schema.Struct({
   provider: Schema.Literal("antigravity"),
   instanceId: ProviderInstanceIdForDriver("antigravity"),
@@ -280,22 +243,6 @@ export const AntigravityModelSelection = Schema.Struct({
   options: Schema.optional(AntigravityModelOptions),
 });
 export type AntigravityModelSelection = typeof AntigravityModelSelection.Type;
-
-export const GrokModelSelection = Schema.Struct({
-  provider: Schema.Literal("grok"),
-  instanceId: ProviderInstanceIdForDriver("grok"),
-  model: TrimmedNonEmptyString,
-  options: Schema.optional(GrokModelOptions),
-});
-export type GrokModelSelection = typeof GrokModelSelection.Type;
-
-export const DroidModelSelection = Schema.Struct({
-  provider: Schema.Literal("droid"),
-  instanceId: ProviderInstanceIdForDriver("droid"),
-  model: TrimmedNonEmptyString,
-  options: Schema.optional(DroidModelOptions),
-});
-export type DroidModelSelection = typeof DroidModelSelection.Type;
 
 export const OpenCodeModelSelection = Schema.Struct({
   provider: Schema.Literal("opencode"),
@@ -305,40 +252,11 @@ export const OpenCodeModelSelection = Schema.Struct({
 });
 export type OpenCodeModelSelection = typeof OpenCodeModelSelection.Type;
 
-export const PiModelSelection = Schema.Struct({
-  provider: Schema.Literal("pi"),
-  instanceId: ProviderInstanceIdForDriver("pi"),
-  model: TrimmedNonEmptyString,
-  options: Schema.optional(PiModelOptions),
-});
-export type PiModelSelection = typeof PiModelSelection.Type;
-export const OmpModelSelection = Schema.Struct({
-  provider: Schema.Literal("omp"),
-  instanceId: ProviderInstanceIdForDriver("omp"),
-  model: TrimmedNonEmptyString,
-  options: Schema.optional(OmpModelOptions),
-});
-export type OmpModelSelection = typeof OmpModelSelection.Type;
-
-export const DevinModelSelection = Schema.Struct({
-  provider: Schema.Literal("devin"),
-  instanceId: ProviderInstanceIdForDriver("devin"),
-  model: TrimmedNonEmptyString,
-  options: Schema.optional(DevinModelOptions),
-});
-export type DevinModelSelection = typeof DevinModelSelection.Type;
-
 const ModelSelectionByProvider = Schema.Union([
   CodexModelSelection,
   ClaudeModelSelection,
-  CursorModelSelection,
-  DevinModelSelection,
   AntigravityModelSelection,
-  GrokModelSelection,
-  DroidModelSelection,
   OpenCodeModelSelection,
-  PiModelSelection,
-  OmpModelSelection,
 ]);
 
 // Keep persisted inputs loose so malformed or mixed legacy drafts reach the
@@ -367,6 +285,16 @@ export const ModelSelection: Schema.Codec<typeof ModelSelectionByProvider.Type, 
       ModelSelectionByProvider,
       SchemaTransformation.transformOrFail({
         decode: (raw) => {
+          if (
+            isRemovedProviderReference(raw.provider) ||
+            (raw.provider === undefined && isRemovedProviderReference(raw.instanceId))
+          ) {
+            return Effect.succeed({
+              provider: "codex",
+              instanceId: "codex",
+              model: defaultModelForProvider("codex"),
+            } as typeof ModelSelectionByProvider.Encoded);
+          }
           const provider = inferProviderForModelSelection(raw) ?? "codex";
           const model =
             typeof raw.model === "string" && raw.model.trim().length > 0
@@ -417,22 +345,6 @@ export const AntigravityProviderStartOptions = Schema.Struct({
   environment: Schema.optional(ProcessEnvRecord),
 });
 
-export const CursorProviderStartOptions = Schema.Struct({
-  binaryPath: Schema.optional(TrimmedNonEmptyString),
-  apiEndpoint: Schema.optional(TrimmedNonEmptyString),
-  environment: Schema.optional(ProcessEnvRecord),
-});
-
-export const GrokProviderStartOptions = Schema.Struct({
-  binaryPath: Schema.optional(TrimmedNonEmptyString),
-  environment: Schema.optional(ProcessEnvRecord),
-});
-
-export const DroidProviderStartOptions = Schema.Struct({
-  binaryPath: Schema.optional(TrimmedNonEmptyString),
-  environment: Schema.optional(ProcessEnvRecord),
-});
-
 export const OpenCodeProviderStartOptions = Schema.Struct({
   binaryPath: Schema.optional(TrimmedNonEmptyString),
   serverUrl: Schema.optional(TrimmedNonEmptyString),
@@ -441,33 +353,11 @@ export const OpenCodeProviderStartOptions = Schema.Struct({
   environment: Schema.optional(ProcessEnvRecord),
 });
 
-export const PiProviderStartOptions = Schema.Struct({
-  binaryPath: Schema.optional(TrimmedNonEmptyString),
-  agentDir: Schema.optional(TrimmedNonEmptyString),
-  environment: Schema.optional(ProcessEnvRecord),
-});
-export const OmpProviderStartOptions = Schema.Struct({
-  binaryPath: Schema.optional(TrimmedNonEmptyString),
-  agentDir: Schema.optional(TrimmedNonEmptyString),
-  environment: Schema.optional(ProcessEnvRecord),
-});
-
-export const DevinProviderStartOptions = Schema.Struct({
-  binaryPath: Schema.optional(TrimmedNonEmptyString),
-  environment: Schema.optional(ProcessEnvRecord),
-});
-
 export const ProviderStartOptions = Schema.Struct({
   codex: Schema.optional(CodexProviderStartOptions),
   claudeAgent: Schema.optional(ClaudeProviderStartOptions),
-  cursor: Schema.optional(CursorProviderStartOptions),
-  devin: Schema.optional(DevinProviderStartOptions),
   antigravity: Schema.optional(AntigravityProviderStartOptions),
-  grok: Schema.optional(GrokProviderStartOptions),
-  droid: Schema.optional(DroidProviderStartOptions),
   opencode: Schema.optional(OpenCodeProviderStartOptions),
-  pi: Schema.optional(PiProviderStartOptions),
-  omp: Schema.optional(OmpProviderStartOptions),
 });
 export type ProviderStartOptions = typeof ProviderStartOptions.Type;
 

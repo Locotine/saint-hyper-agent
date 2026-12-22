@@ -48,7 +48,7 @@ pub fn validate_effort_value(val: &Value, context: &str) -> Result<(), RpcError>
     let selection: ModelSelection = serde_json::from_value(val.clone())
         .map_err(|_| RpcError::new(format!("{context}: Select a valid model.")))?;
     // The web client intentionally omits default effort from `options` (and some models
-    // like Haiku / Droid Auto / Antigravity models have no effort ladder). Only reject
+    // like Haiku / Antigravity models have no effort ladder). Only reject
     // missing/blank model ids; missing effort falls back to the provider/model default.
     validate_model_selection_effort(&selection, false, Some(context))
         .map_err(|e| RpcError::new(e.to_string()))

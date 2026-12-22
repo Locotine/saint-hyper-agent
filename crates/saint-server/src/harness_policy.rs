@@ -22,27 +22,12 @@ pub struct HarnessCapabilities {
     pub workspace_write: bool,
 }
 
-/// Providers whose Saint MCP connection is scoped to one thread (TypeScript
-/// `PROVIDERS_WITH_THREAD_SCOPED_SAINT_MCP`).
-const PROVIDERS_WITH_THREAD_SCOPED_SAINT_MCP: [&str; 10] = [
-    "codex",
-    "claudeAgent",
-    "antigravity",
-    "cursor",
-    "grok",
-    "droid",
-    "devin",
-    "opencode",
-    "pi",
-    "omp",
-];
-
 impl HarnessCapabilities {
     /// TypeScript `providerHasSaintGatewayControl`.
     pub fn for_provider(provider: &str, gateway_mounted: bool, workspace_write: bool) -> Self {
         Self {
             gateway_control: gateway_mounted
-                && PROVIDERS_WITH_THREAD_SCOPED_SAINT_MCP.contains(&provider),
+                && crate::provider_instances::PROVIDER_KINDS.contains(&provider),
             workspace_write,
         }
     }
@@ -394,11 +379,7 @@ mod tests {
         assert!(!policy.contains("saint_repo_map"));
         // Tools this server does not serve are never advertised.
         assert!(policy.contains("saint_tool_call {name, arguments}"));
-        for missing in [
-            "browser_",
-            "device_",
-            "saint_e2e_review",
-        ] {
+        for missing in ["browser_", "device_", "saint_e2e_review"] {
             assert!(!policy.contains(missing), "{missing}");
         }
 

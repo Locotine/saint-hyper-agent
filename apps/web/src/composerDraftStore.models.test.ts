@@ -54,22 +54,20 @@ describe("resolvePreferredComposerModelSelection", () => {
   });
 
   it("uses only the active provider selection for terminal-first promotion", () => {
-    const cursorSelection = modelSelection("cursor", "cursor-auto", {
-      reasoningEffort: "high",
-    });
+    const openCodeSelection = modelSelection("opencode", "openai/gpt-5", { variant: "high" });
     expect(
       resolvePreferredComposerModelSelection({
         draft: {
           modelSelectionByProvider: {
             codex: modelSelection("codex", "gpt-5.6-sol", { reasoningEffort: "ultra" }),
-            cursor: cursorSelection,
+            opencode: openCodeSelection,
           },
-          activeProvider: "cursor",
+          activeProvider: "opencode",
         },
         threadModelSelection: null,
         projectModelSelection: null,
       }),
-    ).toEqual(cursorSelection);
+    ).toEqual(openCodeSelection);
   });
 
   it("does not infer an active instance from arbitrary same-provider draft selections", () => {
@@ -109,167 +107,15 @@ describe("resolvePreferredComposerModelSelection", () => {
   });
 });
 
-describe("OMP role-era persisted selections", () => {
-  const customModelsByProvider = {
-    codex: [],
-    claudeAgent: [],
-    cursor: [],
-    devin: [],
-    antigravity: [],
-    grok: [],
-    droid: [],
-    opencode: [],
-    pi: [],
-    omp: [],
-  };
-  const catalog = {
-    omp: [{ slug: "upstream/catalog-model", name: "Catalog Model" }],
-  };
-
-  beforeEach(() => {
-    resetComposerDraftStore();
-  });
-
-  it("normalizes the old concrete model + thinking shape without changing the account", () => {
-    expect(
-      normalizeModelSelection({
-        provider: "omp",
-        instanceId: "omp_work",
-        model: "upstream/catalog-model",
-        options: { thinkingLevel: "high", role: "smol" },
-        role: { name: "smol", model: "different/model" },
-      }),
-    ).toEqual({
-      provider: "omp",
-      instanceId: "omp_work",
-      model: "upstream/catalog-model",
-      options: { thinkingLevel: "high" },
-    });
-  });
-
-  it.each(["role:smol", "opaque-custom-selector", "provider/router:max", "@smol", "pi/slow"])(
-    "keeps hydrated OMP selector %s and its account until an explicit model selection",
-    (model) => {
-      const threadId = ThreadId.makeUnsafe("thread-omp-legacy-model");
-      const rawSelection = {
-        provider: "omp",
-        instanceId: "omp_work",
-        model,
-        options: { thinkingLevel: "high" },
-      };
-      const store = useComposerDraftStore.getState();
-      const merged = useComposerDraftStore.persist.getOptions().merge!(
-        {
-          draftsByThreadId: {
-            [scopeLocalThread(threadId)]: {
-              modelSelectionByProvider: { omp_work: rawSelection },
-              activeProvider: "omp_work",
-              prompt: "Keep this prompt",
-            },
-          },
-          stickyModelSelectionByProvider: { omp_work: rawSelection },
-          stickyActiveProvider: "omp_work",
-        },
-        store,
-      );
-      const draft = merged.draftsByThreadId[scopeLocalThread(threadId)]!;
-      expect(draft.modelSelectionByProvider.omp_work).toEqual(rawSelection);
-      expect(merged.stickyModelSelectionByProvider.omp_work).toEqual(rawSelection);
-      expect(draft.prompt).toBe("Keep this prompt");
-      const input = {
-        draft,
-        selectedProvider: "omp" as const,
-        selectedProviderInstanceId: "omp_work",
-        threadModelSelection: modelSelection(
-          "omp",
-          "upstream/catalog-model",
-          undefined,
-          "omp_work",
-        ),
-        projectModelSelection: modelSelection("codex", "gpt-5.5"),
-        customModelsByProvider,
-        availableModelOptionsByProvider: catalog,
-      };
-      expect(deriveEffectiveComposerModelState(input)).toMatchObject({
-        selectedModel: model,
-        modelOptions: { omp: { thinkingLevel: "high" } },
-      });
-      expect(resolvePreferredComposerModelSelection(input)).toEqual(rawSelection);
-      store.setModelSelection(
-        scopeLocalThread(threadId),
-        modelSelection("omp", "upstream/catalog-model", undefined, "omp_work"),
-      );
-      const selectedDraft =
-        useComposerDraftStore.getState().draftsByThreadId[scopeLocalThread(threadId)];
+describe("persisted selections of removed providers", () => {
+  it.each(["cursor", "devin", "droid", "grok", "omp", "pi"])(
+    "drops a saved %s selection",
+    (provider) => {
       expect(
-        deriveEffectiveComposerModelState({ ...input, draft: selectedDraft }).selectedModel,
-      ).toBe("upstream/catalog-model");
-      expect(
-        resolvePreferredComposerModelSelection({ ...input, draft: selectedDraft }),
-      ).toMatchObject({
-        provider: "omp",
-        instanceId: "omp_work",
-        model: "upstream/catalog-model",
-      });
+        normalizeModelSelection({ provider, instanceId: `${provider}_work`, model: "old-model" }),
+      ).toBeNull();
     },
   );
-
-  it.each(["thread", "project"] as const)(
-    "preserves a stale %s role key for actionable rejection, not a catalog fallback",
-    (source) => {
-      const staleSelection = modelSelection(
-        "omp",
-        "role:smol",
-        { thinkingLevel: "high" },
-        "omp_work",
-      );
-      const input = {
-        draft: null,
-        selectedProvider: "omp" as const,
-        selectedProviderInstanceId: "omp_work",
-        threadModelSelection: source === "thread" ? staleSelection : null,
-        projectModelSelection:
-          source === "project"
-            ? staleSelection
-            : modelSelection("omp", "upstream/catalog-model", undefined, "omp_work"),
-        customModelsByProvider,
-        availableModelOptionsByProvider: catalog,
-      };
-      expect(deriveEffectiveComposerModelState(input).selectedModel).toBe("role:smol");
-      expect(resolvePreferredComposerModelSelection(input)).toEqual(staleSelection);
-    },
-  );
-
-  it("does not borrow another OMP account's selection or thinking options", () => {
-    const state = deriveEffectiveComposerModelState({
-      draft: {
-        modelSelectionByProvider: {
-          omp_work: modelSelection("omp", "work/custom", { thinkingLevel: "high" }, "omp_work"),
-        },
-        activeProvider: "omp_work",
-      },
-      selectedProvider: "omp",
-      selectedProviderInstanceId: "omp_personal",
-      threadModelSelection: modelSelection(
-        "omp",
-        "role:smol",
-        { thinkingLevel: "low" },
-        "omp_work",
-      ),
-      projectModelSelection: modelSelection(
-        "omp",
-        "personal/custom",
-        { thinkingLevel: "medium" },
-        "omp_personal",
-      ),
-      customModelsByProvider,
-      availableModelOptionsByProvider: catalog,
-    });
-    expect(state).toEqual({
-      selectedModel: "personal/custom",
-      modelOptions: { omp: { thinkingLevel: "medium" } },
-    });
-  });
 });
 
 describe("composerDraftStore modelSelection", () => {
@@ -353,22 +199,6 @@ describe("composerDraftStore modelSelection", () => {
       useComposerDraftStore.getState().draftsByThreadId[scopeLocalThread(threadId)]
         ?.modelSelectionByProvider.codex,
     ).toEqual(modelSelection("codex", "gpt-5.6-sol", { fastMode: true }));
-  });
-
-  it("preserves Devin model options in the draft", () => {
-    const store = useComposerDraftStore.getState();
-
-    store.setProviderModelOptions(
-      scopeLocalThread(threadId),
-      "devin",
-      { fastMode: true },
-      { model: "adaptive" },
-    );
-
-    expect(
-      useComposerDraftStore.getState().draftsByThreadId[scopeLocalThread(threadId)]
-        ?.modelSelectionByProvider.devin,
-    ).toEqual(modelSelection("devin", "adaptive", { fastMode: true }));
   });
 
   it("seeds a per-provider model selection without switching the active provider", () => {
@@ -671,14 +501,8 @@ describe("composerDraftStore modelSelection", () => {
       customModelsByProvider: {
         codex: [],
         claudeAgent: [],
-        cursor: [],
         antigravity: [],
-        grok: [],
-        droid: [],
         opencode: [],
-        pi: [],
-        devin: [],
-        omp: [],
       },
       availableModelOptionsByProvider: {
         opencode: [{ slug: "opencode/gpt-5-nano", name: "GPT-5 Nano" }],
@@ -714,14 +538,8 @@ describe("composerDraftStore modelSelection", () => {
       customModelsByProvider: {
         codex: ["gpt-5-work", "gpt-5-personal"],
         claudeAgent: [],
-        cursor: [],
         antigravity: [],
-        grok: [],
-        droid: [],
         opencode: [],
-        pi: [],
-        devin: [],
-        omp: [],
       },
     });
 
@@ -741,14 +559,8 @@ describe("composerDraftStore modelSelection", () => {
       customModelsByProvider: {
         codex: [],
         claudeAgent: [],
-        cursor: [],
         antigravity: [],
-        grok: [],
-        droid: [],
         opencode: [],
-        pi: [],
-        devin: [],
-        omp: [],
       },
       availableModelOptionsByProvider: {
         opencode: [
@@ -775,14 +587,8 @@ describe("composerDraftStore modelSelection", () => {
       customModelsByProvider: {
         codex: [],
         claudeAgent: [],
-        cursor: [],
         antigravity: [],
-        grok: [],
-        droid: [],
         opencode: [],
-        pi: [],
-        devin: [],
-        omp: [],
       },
       availableModelOptionsByProvider: {
         opencode: [
@@ -794,40 +600,6 @@ describe("composerDraftStore modelSelection", () => {
 
     expect(state.selectedModel).toBe("opencode/gpt-5-nano");
   });
-
-  it("preserves a selected Pi custom model when discovery omits it", () => {
-    const state = deriveEffectiveComposerModelState({
-      draft: {
-        modelSelectionByProvider: {
-          pi: modelSelection("pi", "openai/gpt-5.5"),
-        },
-        activeProvider: "pi",
-      },
-      selectedProvider: "pi",
-      threadModelSelection: null,
-      projectModelSelection: null,
-      customModelsByProvider: {
-        codex: [],
-        claudeAgent: [],
-        cursor: [],
-        antigravity: [],
-        grok: [],
-        droid: [],
-        opencode: [],
-        pi: [],
-        devin: [],
-        omp: [],
-      },
-      availableModelOptionsByProvider: {
-        pi: [
-          { slug: "openai/gpt-5.1", name: "GPT-5.1" },
-          { slug: "anthropic/claude-sonnet-4-5", name: "Claude Sonnet 4.5" },
-        ],
-      },
-    });
-
-    expect(state.selectedModel).toBe("openai/gpt-5.5");
-  });
 });
 
 describe("composerDraftStore setModelSelection", () => {
@@ -835,23 +607,6 @@ describe("composerDraftStore setModelSelection", () => {
 
   beforeEach(() => {
     resetComposerDraftStore();
-  });
-
-  it("preserves newly discovered Droid effort strings in composer state", () => {
-    const store = useComposerDraftStore.getState();
-    store.setModelSelection(
-      scopeLocalThread(threadId),
-      modelSelection("droid", "future-droid-model"),
-    );
-
-    store.setProviderModelOptions(scopeLocalThread(threadId), "droid", {
-      reasoningEffort: "ultra",
-    });
-
-    expect(
-      useComposerDraftStore.getState().draftsByThreadId[scopeLocalThread(threadId)]
-        ?.modelSelectionByProvider.droid,
-    ).toEqual(modelSelection("droid", "future-droid-model", { reasoningEffort: "ultra" }));
   });
 
   it("drops a runtime Codex effort when switching models before terminal promotion", () => {
@@ -924,29 +679,6 @@ describe("composerDraftStore setModelSelection", () => {
       state.draftsByThreadId[scopeLocalThread(threadId)]?.modelSelectionByProvider.codex,
     ).toEqual(expectedSelection);
     expect(state.stickyModelSelectionByProvider.codex).toEqual(expectedSelection);
-  });
-
-  it("restores Cursor state without transferring the active Codex effort", () => {
-    const store = useComposerDraftStore.getState();
-    const cursorSelection = modelSelection("cursor", "cursor-auto", {
-      reasoningEffort: "high",
-    });
-    store.setModelSelectionAndSticky(scopeLocalThread(threadId), cursorSelection);
-    store.setModelSelectionAndSticky(
-      scopeLocalThread(threadId),
-      modelSelection("codex", "gpt-5.6-sol", { reasoningEffort: "ultra" }),
-    );
-
-    store.setModelSelectionAndSticky(
-      scopeLocalThread(threadId),
-      modelSelection("cursor", "cursor-auto"),
-    );
-
-    const state = useComposerDraftStore.getState();
-    expect(
-      state.draftsByThreadId[scopeLocalThread(threadId)]?.modelSelectionByProvider.cursor,
-    ).toEqual(cursorSelection);
-    expect(state.stickyModelSelectionByProvider.cursor).toEqual(cursorSelection);
   });
 
   it("uses destination defaults when switching providers without saved state", () => {
@@ -1163,17 +895,17 @@ describe("composerDraftStore sticky composer settings", () => {
   it("overrides a sticky activeProvider with the saved default provider on a fresh draft", () => {
     const store = useComposerDraftStore.getState();
     const threadId = ThreadId.makeUnsafe("thread-sticky-saved-default");
-    store.setStickyModelSelection(modelSelection("pi", "pi-auto"));
+    store.setStickyModelSelection(modelSelection("antigravity", "sticky-model"));
     store.applyStickyState(scopeLocalThread(threadId));
-    store.setModelSelection(scopeLocalThread(threadId), modelSelection("devin", "adaptive"));
+    store.setModelSelection(scopeLocalThread(threadId), modelSelection("opencode", "adaptive"));
     expect(
       useComposerDraftStore.getState().draftsByThreadId[scopeLocalThread(threadId)],
     ).toMatchObject({
       modelSelectionByProvider: {
-        pi: modelSelection("pi", "pi-auto"),
-        devin: modelSelection("devin", "adaptive"),
+        antigravity: modelSelection("antigravity", "sticky-model"),
+        opencode: modelSelection("opencode", "adaptive"),
       },
-      activeProvider: "devin",
+      activeProvider: "opencode",
     });
   });
 
@@ -1324,24 +1056,6 @@ describe("composerDraftStore provider-scoped option updates", () => {
     expect(draft?.modelSelectionByProvider.claudeAgent?.options).toEqual({ effort: "max" });
     expect(draft?.activeProvider).toBe("codex");
   });
-
-  it("retains Grok reasoning effort in provider-scoped options", () => {
-    const store = useComposerDraftStore.getState();
-
-    store.setProviderModelOptions(
-      scopeLocalThread(threadId),
-      "grok",
-      { reasoningEffort: "high" },
-      { model: "grok-build" },
-    );
-
-    const draft = useComposerDraftStore.getState().draftsByThreadId[scopeLocalThread(threadId)];
-    expect(draft?.modelSelectionByProvider.grok).toEqual(
-      modelSelection("grok", "grok-build", {
-        reasoningEffort: "high",
-      }),
-    );
-  });
 });
 
 describe("resolveDefaultModelSelection", () => {
@@ -1372,7 +1086,10 @@ describe("resolveDefaultModelSelection", () => {
   it("pins nothing without a model, for other providers, or for a model the provider lacks", () => {
     expect(resolveDefaultModelSelection({ defaultProvider: "claudeAgent" })).toBeNull();
     expect(
-      resolveDefaultModelSelection({ defaultProvider: "pi", defaultModel: "claude-opus-4-6" }),
+      resolveDefaultModelSelection({
+        defaultProvider: "opencode",
+        defaultModel: "claude-opus-4-6",
+      }),
     ).toBeNull();
     expect(
       resolveDefaultModelSelection({ defaultProvider: "codex", defaultModel: "claude-opus-4-6" }),

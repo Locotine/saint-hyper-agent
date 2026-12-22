@@ -5,18 +5,7 @@
 use serde_json::{json, Map, Value};
 
 /// TypeScript `BUILT_IN_PROVIDER_KINDS` (and `PROVIDER_KINDS` order).
-pub(crate) const PROVIDER_KINDS: [&str; 10] = [
-    "codex",
-    "claudeAgent",
-    "cursor",
-    "devin",
-    "antigravity",
-    "grok",
-    "droid",
-    "opencode",
-    "pi",
-    "omp",
-];
+pub(crate) const PROVIDER_KINDS: [&str; 4] = ["codex", "claudeAgent", "antigravity", "opencode"];
 
 const PROVIDER_INSTANCE_ID_MAX_CHARS: usize = 64;
 const CODEX_ACCOUNT_INSTANCE_PREFIX: &str = "codex_";
@@ -342,10 +331,10 @@ mod tests {
         assert_eq!(
             instances
                 .iter()
-                .find(|i| i.instance_id == "omp")
+                .find(|i| i.instance_id == "opencode")
                 .unwrap()
                 .display_name,
-            "Omp"
+            "OpenCode"
         );
     }
 }

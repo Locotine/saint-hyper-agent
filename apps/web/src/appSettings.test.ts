@@ -140,47 +140,43 @@ describe("server-backed provider enablement", () => {
             ...DEFAULT_SERVER_SETTINGS_VIEW.providers.opencode,
             enabled: false,
           },
-          pi: {
-            ...DEFAULT_SERVER_SETTINGS_VIEW.providers.pi,
-            enabled: false,
-          },
         },
       }),
-    ).toEqual(["opencode", "pi"]);
+    ).toEqual(["opencode"]);
   });
 
   it("keeps server-backed provider disablement out of local settings", () => {
     const stored = AppSettingsSchema.makeUnsafe({
       disabledProviders: ["opencode"],
-      hiddenProviders: ["pi"],
+      hiddenProviders: ["opencode"],
     });
 
     expect(normalizeStoredAppSettings(stored)).toMatchObject({
       disabledProviders: [],
-      hiddenProviders: ["pi"],
+      hiddenProviders: ["opencode"],
     });
     expect(
       applyLocalAppSettingsPatch(stored, {
         disabledProviders: ["codex", "opencode"],
-        hiddenProviders: ["grok"],
+        hiddenProviders: ["antigravity"],
       }),
     ).toMatchObject({
       disabledProviders: [],
-      hiddenProviders: ["grok"],
+      hiddenProviders: ["antigravity"],
     });
   });
 
   it("persists disable and re-enable patches for every provider", () => {
     const disabledPatch = appSettingsPatchToServerSettingsPatch({
-      disabledProviders: ["opencode", "pi"],
+      disabledProviders: ["opencode"],
     });
     expect(disabledPatch.providers?.opencode?.enabled).toBe(false);
-    expect(disabledPatch.providers?.pi?.enabled).toBe(false);
+    expect(disabledPatch.providers?.opencode?.enabled).toBe(false);
     expect(disabledPatch.providers?.codex?.enabled).toBe(true);
 
     const reenabledPatch = appSettingsPatchToServerSettingsPatch({ disabledProviders: [] });
     expect(reenabledPatch.providers?.opencode?.enabled).toBe(true);
-    expect(reenabledPatch.providers?.pi?.enabled).toBe(true);
+    expect(reenabledPatch.providers?.opencode?.enabled).toBe(true);
 
     const combinedPatch = appSettingsPatchToServerSettingsPatch({
       disabledProviders: [],
@@ -193,22 +189,13 @@ describe("server-backed provider enablement", () => {
   });
 
   it("sends sparse enablement patches against the latest server view", () => {
-    const currentSettings = {
-      ...DEFAULT_SERVER_SETTINGS_VIEW,
-      providers: {
-        ...DEFAULT_SERVER_SETTINGS_VIEW.providers,
-        opencode: {
-          ...DEFAULT_SERVER_SETTINGS_VIEW.providers.opencode,
-          enabled: false,
-        },
-      },
-    };
+    const currentSettings = DEFAULT_SERVER_SETTINGS_VIEW;
     const patch = appSettingsPatchToServerSettingsPatch(
-      { disabledProviders: ["opencode", "pi"] },
+      { disabledProviders: ["opencode"] },
       currentSettings,
     );
 
-    expect(patch.providers).toEqual({ pi: { enabled: false } });
+    expect(patch.providers).toEqual({ opencode: { enabled: false } });
   });
 
   it("omits unchanged provider defaults from a reset patch", () => {
@@ -298,10 +285,6 @@ describe("resolveFollowUpDispatchMode", () => {
 });
 
 describe("getAppModelOptions", () => {
-  it("does not expose Anthropic models in Pi before authenticated discovery", () => {
-    expect(getAppModelOptions("pi", [])).toEqual([]);
-  });
-
   it("appends saved custom models after the built-in options", () => {
     const options = getAppModelOptions("codex", ["custom/internal-model"]);
 
@@ -329,14 +312,6 @@ describe("getAppModelOptions", () => {
       provider: "codex",
       isCustom: true,
     });
-  });
-
-  it("keeps Cursor transport parameters out of selected-model hints", () => {
-    const options = getAppModelOptions("cursor", [], "grok-4.5[thinking=true]");
-
-    expect(
-      options.filter((option) => option.slug.startsWith("grok-4.5")).map((option) => option.slug),
-    ).toEqual(["grok-4.5"]);
   });
 });
 
@@ -400,14 +375,8 @@ describe("resolveAppModelSelection", () => {
         {
           codex: ["galapagos-alpha"],
           claudeAgent: [],
-          cursor: [],
-          devin: [],
           antigravity: [],
-          grok: [],
-          droid: [],
           opencode: [],
-          pi: [],
-          omp: [],
         },
         "galapagos-alpha",
       ),
@@ -421,14 +390,8 @@ describe("resolveAppModelSelection", () => {
         {
           codex: [],
           claudeAgent: [],
-          cursor: [],
-          devin: [],
           antigravity: [],
-          grok: [],
-          droid: [],
           opencode: [],
-          pi: [],
-          omp: [],
         },
         "",
       ),
@@ -520,7 +483,7 @@ describe("normalizeStoredAppSettings", () => {
       JSON.stringify({
         providerInstances: {
           grok_work: {
-            driver: "grok",
+            driver: "antigravity",
             environment: [
               { name: "XAI_API_KEY", value: "super-secret", sensitive: true },
               { name: "XAI_BASE_URL", value: "https://example.test", sensitive: false },
@@ -551,7 +514,7 @@ describe("normalizeStoredAppSettings", () => {
       JSON.stringify({
         providerInstances: {
           grok_work: {
-            driver: "grok",
+            driver: "antigravity",
             environment: [{ name: "XAI_API_KEY", value: "super-secret", sensitive: true }],
           },
           opencode_work: {
@@ -564,7 +527,7 @@ describe("normalizeStoredAppSettings", () => {
 
     expect(buildInitialServerSettingsMigrationPatch(decodedSettings).providerInstances).toEqual({
       grok_work: {
-        driver: "grok",
+        driver: "antigravity",
         environment: [{ name: "XAI_API_KEY", value: "super-secret", sensitive: true }],
       },
       opencode_work: {
@@ -574,7 +537,7 @@ describe("normalizeStoredAppSettings", () => {
     });
     expect(normalizeStoredAppSettings(decodedSettings).providerInstances).toEqual({
       grok_work: {
-        driver: "grok",
+        driver: "antigravity",
         environment: [{ name: "XAI_API_KEY", value: "", sensitive: true, valueRedacted: true }],
       },
       opencode_work: {
@@ -593,7 +556,7 @@ describe("normalizeStoredAppSettings", () => {
       JSON.stringify({
         providerInstances: {
           grok_work: {
-            driver: "grok",
+            driver: "antigravity",
             environment: [{ name: "XAI_API_KEY", value: "super-secret", sensitive: true }],
           },
           opencode_work: {
@@ -608,7 +571,7 @@ describe("normalizeStoredAppSettings", () => {
       normalizeInitialStoredAppSettingsForServerMigration(decodedSettings, false).providerInstances,
     ).toEqual({
       grok_work: {
-        driver: "grok",
+        driver: "antigravity",
         environment: [{ name: "XAI_API_KEY", value: "super-secret", sensitive: true }],
       },
       opencode_work: {
@@ -620,7 +583,7 @@ describe("normalizeStoredAppSettings", () => {
       normalizeInitialStoredAppSettingsForServerMigration(decodedSettings, true).providerInstances,
     ).toEqual({
       grok_work: {
-        driver: "grok",
+        driver: "antigravity",
         environment: [{ name: "XAI_API_KEY", value: "", sensitive: true, valueRedacted: true }],
       },
       opencode_work: {
@@ -639,12 +602,8 @@ describe("normalizeStoredAppSettings", () => {
       JSON.stringify({
         claudeBinaryPath: "claude",
         codexBinaryPath: "codex",
-        cursorBinaryPath: "cursor-agent",
         antigravityBinaryPath: "agy",
-        grokBinaryPath: "grok",
-        droidBinaryPath: "droid",
         openCodeBinaryPath: "opencode",
-        piBinaryPath: "pi",
       }),
     );
     const normalized = normalizeStoredAppSettings(decodedSettings);
@@ -652,14 +611,8 @@ describe("normalizeStoredAppSettings", () => {
     expect(normalized).toMatchObject({
       claudeBinaryPath: "",
       codexBinaryPath: "",
-      cursorBinaryPath: "",
       antigravityBinaryPath: "",
-      grokBinaryPath: "",
-      droidBinaryPath: "",
       openCodeBinaryPath: "",
-      piBinaryPath: "",
-      ompBinaryPath: "",
-      ompAgentDir: "",
     });
     expect(getCustomBinaryPathForProvider(normalized, "opencode")).toBe("");
   });
@@ -709,19 +662,10 @@ describe("getProviderStartOptions", () => {
         codexHomePath: "/Users/you/.codex",
         codexAccounts: [],
         selectedCodexAccountId: "default",
-        cursorApiEndpoint: "http://localhost:3000",
-        cursorBinaryPath: "/usr/local/bin/agent",
         antigravityBinaryPath: "/usr/local/bin/agy",
-        grokBinaryPath: "/usr/local/bin/grok",
-        droidBinaryPath: "",
         openCodeBinaryPath: "",
         openCodeExperimentalWebSockets: false,
         openCodeServerUrl: "",
-        piAgentDir: "",
-        piBinaryPath: "",
-        devinBinaryPath: "/usr/local/bin/devin",
-        ompBinaryPath: "",
-        ompAgentDir: "",
       }),
     ).toEqual({
       claudeAgent: {
@@ -730,18 +674,8 @@ describe("getProviderStartOptions", () => {
       codex: {
         homePath: "/Users/you/.codex",
       },
-      cursor: {
-        apiEndpoint: "http://localhost:3000",
-        binaryPath: "/usr/local/bin/agent",
-      },
       antigravity: {
         binaryPath: "/usr/local/bin/agy",
-      },
-      grok: {
-        binaryPath: "/usr/local/bin/grok",
-      },
-      devin: {
-        binaryPath: "/usr/local/bin/devin",
       },
     });
   });
@@ -754,19 +688,10 @@ describe("getProviderStartOptions", () => {
         codexHomePath: "",
         codexAccounts: [],
         selectedCodexAccountId: "default",
-        cursorApiEndpoint: "",
-        cursorBinaryPath: "",
         antigravityBinaryPath: "",
-        grokBinaryPath: "",
-        droidBinaryPath: "",
         openCodeBinaryPath: "",
         openCodeExperimentalWebSockets: false,
         openCodeServerUrl: "",
-        piAgentDir: "",
-        piBinaryPath: "",
-        devinBinaryPath: "",
-        ompBinaryPath: "",
-        ompAgentDir: "",
       }),
     ).toBeUndefined();
   });
@@ -786,19 +711,10 @@ describe("getProviderStartOptions", () => {
           },
         ],
         selectedCodexAccountId: "work",
-        cursorApiEndpoint: "",
-        cursorBinaryPath: "",
         antigravityBinaryPath: "",
-        grokBinaryPath: "",
-        droidBinaryPath: "",
-        devinBinaryPath: "",
         openCodeBinaryPath: "",
         openCodeExperimentalWebSockets: false,
         openCodeServerUrl: "",
-        piAgentDir: "",
-        piBinaryPath: "",
-        ompBinaryPath: "",
-        ompAgentDir: "",
       }),
     ).toEqual({
       codex: {
@@ -825,19 +741,10 @@ describe("getProviderStartOptions", () => {
             },
           ],
           selectedCodexAccountId: "work",
-          cursorApiEndpoint: "",
-          cursorBinaryPath: "",
-          devinBinaryPath: "",
           antigravityBinaryPath: "",
-          grokBinaryPath: "",
-          droidBinaryPath: "",
           openCodeBinaryPath: "",
           openCodeExperimentalWebSockets: false,
           openCodeServerUrl: "",
-          piAgentDir: "",
-          piBinaryPath: "",
-          ompBinaryPath: "",
-          ompAgentDir: "",
         },
         "codex",
       ),
@@ -864,19 +771,10 @@ describe("getProviderStartOptions", () => {
             },
           ],
           selectedCodexAccountId: "default",
-          cursorApiEndpoint: "",
-          cursorBinaryPath: "",
-          devinBinaryPath: "",
           antigravityBinaryPath: "",
-          grokBinaryPath: "",
-          droidBinaryPath: "",
           openCodeBinaryPath: "",
           openCodeExperimentalWebSockets: false,
           openCodeServerUrl: "",
-          piAgentDir: "",
-          piBinaryPath: "",
-          ompBinaryPath: "",
-          ompAgentDir: "",
         },
         "codex_work",
       ),
@@ -899,19 +797,10 @@ describe("getProviderStartOptions", () => {
           codexHomePath: "",
           codexAccounts: [],
           selectedCodexAccountId: "default",
-          cursorApiEndpoint: "",
-          cursorBinaryPath: "",
-          devinBinaryPath: "",
           antigravityBinaryPath: "",
-          grokBinaryPath: "",
-          droidBinaryPath: "",
           openCodeBinaryPath: "",
           openCodeExperimentalWebSockets: false,
           openCodeServerUrl: "",
-          piAgentDir: "",
-          piBinaryPath: "",
-          ompBinaryPath: "",
-          ompAgentDir: "",
           providerInstances: {
             claude_work: {
               driver: "claudeAgent",
@@ -949,19 +838,10 @@ describe("getProviderStartOptions", () => {
           },
         ],
         selectedCodexAccountId: "selected",
-        cursorApiEndpoint: "",
-        cursorBinaryPath: "",
-        devinBinaryPath: "",
         antigravityBinaryPath: "",
-        grokBinaryPath: "",
-        droidBinaryPath: "",
         openCodeBinaryPath: "",
         openCodeExperimentalWebSockets: false,
         openCodeServerUrl: "",
-        piAgentDir: "",
-        piBinaryPath: "",
-        ompBinaryPath: "",
-        ompAgentDir: "",
         providerInstances: {
           codex_work: {
             driver: "codex",
@@ -984,19 +864,10 @@ describe("getProviderStartOptions", () => {
         codexHomePath: "",
         codexAccounts: [],
         selectedCodexAccountId: "default",
-        cursorApiEndpoint: "",
-        cursorBinaryPath: "",
-        devinBinaryPath: "",
         antigravityBinaryPath: "",
-        grokBinaryPath: "",
-        droidBinaryPath: "",
         openCodeBinaryPath: "",
         openCodeExperimentalWebSockets: false,
         openCodeServerUrl: "",
-        piAgentDir: "",
-        piBinaryPath: "",
-        ompBinaryPath: "",
-        ompAgentDir: "",
         providerInstances: {
           claudeAgent: {
             driver: "claudeAgent",
@@ -1026,19 +897,10 @@ describe("getProviderStartOptions", () => {
           },
         ],
         selectedCodexAccountId: "default",
-        cursorApiEndpoint: "",
-        cursorBinaryPath: "",
         antigravityBinaryPath: "",
-        grokBinaryPath: "",
-        droidBinaryPath: "",
-        devinBinaryPath: "",
         openCodeBinaryPath: "",
         openCodeExperimentalWebSockets: false,
         openCodeServerUrl: "",
-        piAgentDir: "",
-        piBinaryPath: "",
-        ompBinaryPath: "",
-        ompAgentDir: "",
       }),
     ).toEqual({
       codex: {},
@@ -1076,19 +938,10 @@ describe("getProviderStartOptions", () => {
         codexHomePath: "",
         codexAccounts: [],
         selectedCodexAccountId: "default",
-        cursorApiEndpoint: "",
-        cursorBinaryPath: "cursor-agent",
         antigravityBinaryPath: "agy",
-        grokBinaryPath: "grok",
-        devinBinaryPath: "devin",
-        droidBinaryPath: "droid",
         openCodeBinaryPath: "opencode",
         openCodeExperimentalWebSockets: false,
         openCodeServerUrl: "",
-        piAgentDir: "",
-        piBinaryPath: "pi",
-        ompBinaryPath: "",
-        ompAgentDir: "",
       }),
     ).toBeUndefined();
   });
@@ -1468,19 +1321,10 @@ describe("provider instance configuration", () => {
           codexBinaryPath: "",
           codexHomePath: "",
           selectedCodexAccountId: "default",
-          cursorBinaryPath: "",
-          cursorApiEndpoint: "",
-          devinBinaryPath: "",
           antigravityBinaryPath: "",
-          grokBinaryPath: "",
-          droidBinaryPath: "",
           openCodeBinaryPath: "",
           openCodeExperimentalWebSockets: false,
           openCodeServerUrl: "",
-          piBinaryPath: "",
-          ompBinaryPath: "",
-          ompAgentDir: "",
-          piAgentDir: "",
           providerInstances: {
             claude_work: { driver: "claudeAgent", enabled: true, config: {} },
           },
@@ -1568,14 +1412,8 @@ describe("provider-indexed custom model settings", () => {
   const settings = {
     customCodexModels: ["custom/codex-model"],
     customClaudeModels: ["claude/custom-opus"],
-    customCursorModels: ["cursor/custom-model"],
     customAntigravityModels: ["Gemini 3.5 Flash (Experimental)"],
-    customGrokModels: ["grok/custom-fast"],
-    customDroidModels: ["claude-opus-4-8-custom"],
-    customDevinModels: ["devin/custom-model"],
     customOpenCodeModels: ["openrouter/gpt-oss-120b"],
-    customPiModels: ["anthropic/custom-pi"],
-    customOmpModels: [],
   } as const;
 
   it("stores default-instance custom models in the provider instance map", () => {
@@ -1750,14 +1588,8 @@ describe("provider-indexed custom model settings", () => {
     expect(getCustomModelsByProvider(settings)).toEqual({
       codex: ["custom/codex-model"],
       claudeAgent: ["claude/custom-opus"],
-      cursor: ["cursor/custom-model"],
       antigravity: ["Gemini 3.5 Flash (Experimental)"],
-      grok: ["grok/custom-fast"],
-      droid: ["claude-opus-4-8-custom"],
-      devin: ["devin/custom-model"],
       opencode: ["openrouter/gpt-oss-120b"],
-      pi: ["anthropic/custom-pi"],
-      omp: [],
     });
   });
 
@@ -2025,8 +1857,8 @@ describe("AppSettingsSchema", () => {
       JSON.stringify({
         textGenerationProvider: "kilo",
         defaultProvider: "kilo",
-        hiddenProviders: ["kilo", "grok"],
-        providerOrder: ["codex", "kilo", "pi"],
+        hiddenProviders: ["kilo"],
+        providerOrder: ["codex", "kilo"],
         hiddenModels: [{ provider: "kilo", slug: "kilo/kilo-auto/free" }],
       }),
     );
@@ -2037,8 +1869,8 @@ describe("AppSettingsSchema", () => {
     expect(decoded).toMatchObject({
       textGenerationProvider: "opencode",
       defaultProvider: "opencode",
-      hiddenProviders: ["grok"],
-      providerOrder: ["codex", "pi"],
+      hiddenProviders: [],
+      providerOrder: ["codex"],
       hiddenModels: [],
     });
   });
@@ -2188,7 +2020,6 @@ describe("AppSettingsSchema", () => {
       terminalFontSizePx: 12,
       codexBinaryPath: "/usr/local/bin/codex",
       codexHomePath: "",
-      grokBinaryPath: "",
       defaultThreadEnvMode: "local",
       confirmThreadDelete: false,
       confirmTerminalTabClose: true,
@@ -2206,12 +2037,7 @@ describe("AppSettingsSchema", () => {
       timestampFormat: "locale",
       customCodexModels: [],
       customClaudeModels: [],
-      customCursorModels: [],
-      customGrokModels: [],
-      customDroidModels: [],
       customOpenCodeModels: [],
-      customPiModels: [],
-      customOmpModels: [],
     });
   });
 

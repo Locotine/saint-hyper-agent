@@ -6,9 +6,7 @@ import type { ProviderInstanceId, ProviderKind } from "@saint/contracts";
 import { Schema } from "effect";
 
 export const FAVORITE_MODEL_STORAGE_KEYS = {
-  cursor: "saint:cursor-favourite-models:v1",
   opencode: "saint:opencode-favourite-models:v1",
-  pi: "saint:pi-favourite-models:v1",
 } as const;
 
 const LEGACY_KILO_FAVORITE_MODEL_STORAGE_KEY = "saint:kilo-favourite-models:v1";
@@ -59,7 +57,7 @@ export function migrateLegacyKiloFavoriteModelSlugs(
 }
 
 export function supportsModelFavorites(provider: ProviderKind): provider is FavoriteModelProvider {
-  return provider === "cursor" || provider === "opencode" || provider === "pi";
+  return provider === "opencode";
 }
 
 export function favoriteModelStorageKey(instanceId: ProviderInstanceId, slug: string): string {

@@ -872,7 +872,6 @@ export function useChatTurnSubmission({
       const mentionedSkillsForSend = filterPromptSkillReferences(
         outgoingMessageText,
         selectedComposerSkillsForSend,
-        selectedProviderForSend,
       );
       const mentionedPluginMentionsForSend = filterPromptProviderMentionReferences(
         outgoingMessageText,

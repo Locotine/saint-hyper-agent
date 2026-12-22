@@ -3,7 +3,6 @@ import {
   type ComposerComputerControlMode,
 } from "../computerControlMode";
 import {
-  DEFAULT_MODEL_BY_PROVIDER,
   ThreadId,
   type AssistantDeliveryMode,
   type GitWorktreeSetupPhase,
@@ -343,28 +342,6 @@ export function shouldShowComposerProviderInstancePicker(input: {
   return !input.providerInstances.some(
     (instance) => instance.instanceId === input.selectedProviderInstanceId,
   );
-}
-
-export function buildCollapsedCursorModelOptionsReset(input: {
-  provider: ProviderKind;
-  instanceId: ProviderInstanceId;
-  model: ModelSlug;
-  showExpandedCursorModelVariants: boolean;
-}):
-  | {
-      readonly persistSticky: true;
-      readonly instanceId: ProviderInstanceId;
-      readonly model: ModelSlug;
-    }
-  | undefined {
-  if (input.provider !== "cursor" || input.showExpandedCursorModelVariants) {
-    return undefined;
-  }
-  return {
-    persistSticky: true,
-    instanceId: input.instanceId,
-    model: input.model,
-  };
 }
 
 export interface PromptHistoryNavigationState {
@@ -795,8 +772,7 @@ export function resolveThreadDetailHydration(input: {
 
 /**
  * Fallback model selection for a draft thread before the first server turn exists.
- * An explicit project default wins; otherwise the user's default provider is used
- * (pi and omp have no default model, so they are skipped), then codex. The model
+ * An explicit project default wins; otherwise the user's default provider is used. The model
  * comes from the project default only when it matches the chosen provider,
  * otherwise the provider's own default.
  */
@@ -804,15 +780,10 @@ export function resolveDraftFallbackModelSelection(input: {
   projectDefault: ModelSelection | null | undefined;
   settingsDefaultProvider: ProviderKind;
 }): ModelSelection {
-  const settingsProvider =
-    input.settingsDefaultProvider === "pi" || input.settingsDefaultProvider === "omp"
-      ? null
-      : input.settingsDefaultProvider;
-  const provider = input.projectDefault?.provider ?? settingsProvider ?? "codex";
+  const provider = input.projectDefault?.provider ?? input.settingsDefaultProvider;
   const model =
     (provider === input.projectDefault?.provider ? input.projectDefault.model : null) ??
-    getDefaultModel(provider) ??
-    DEFAULT_MODEL_BY_PROVIDER.codex;
+    getDefaultModel(provider);
   return buildModelSelection(provider, model);
 }
 

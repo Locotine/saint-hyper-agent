@@ -7,14 +7,8 @@ import type { ProviderInstanceId, ProviderKind } from "@saint/contracts";
 export const PROVIDER_CLI_COMMAND_BY_KIND = {
   codex: "codex",
   claudeAgent: "claude",
-  cursor: "cursor-agent",
-  devin: "devin",
   antigravity: "agy",
-  grok: "grok",
-  droid: "droid",
   opencode: "opencode",
-  pi: "pi",
-  omp: "omp",
 } as const satisfies Record<ProviderKind, string>;
 
 const CLI_COMMAND_PATTERN = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
@@ -62,7 +56,6 @@ export function providerCliCommandName(input: {
 }
 
 // Login entry points verified against each CLI's authentication documentation.
-// Pi-family /login is a TUI command: never pass it as a model prompt argument.
 export const PROVIDER_AUTHENTICATION = {
   codex: {
     args: ["login"],
@@ -73,37 +66,14 @@ export const PROVIDER_AUTHENTICATION = {
     instructions:
       "Choose your login method and complete the browser sign-in, including any Apple or organization prompts.",
   },
-  cursor: { args: ["login"], instructions: "Complete the Cursor browser sign-in." },
-  devin: {
-    args: ["auth", "login"],
-    instructions:
-      "Choose your Devin or Windsurf login and follow the browser or enterprise sign-in prompts.",
-  },
   antigravity: {
     args: [],
     instructions:
       "Follow Antigravity's sign-in prompts. Your browser or system credential store may ask for approval.",
   },
-  grok: {
-    args: ["login"],
-    instructions: "Complete the Grok browser sign-in or the authorization steps shown below.",
-  },
-  droid: { args: [], instructions: "Follow Droid's startup and browser sign-in prompts." },
   opencode: {
     args: ["auth", "login"],
     instructions: "Choose a model provider, then complete its OAuth or API-key setup.",
-  },
-  pi: {
-    args: [],
-    instructions:
-      "Complete any startup prompts, then choose Sign-in options to select a model provider and authenticate.",
-    interactiveCommand: "/login",
-  },
-  omp: {
-    args: [],
-    instructions:
-      "Complete any startup prompts, then choose Sign-in options to select a model provider and authenticate.",
-    interactiveCommand: "/login",
   },
 } as const satisfies Record<
   ProviderKind,

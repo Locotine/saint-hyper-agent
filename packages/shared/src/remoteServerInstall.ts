@@ -71,7 +71,6 @@ export const REMOTE_SERVER_INSTALLED_DEPENDENCIES: readonly string[] = [
  * probes for inside try/catch.
  */
 const REMOTE_SERVER_UNINSTALLED_EXTERNALS: readonly string[] = [
-  "@earendil-works/pi-coding-agent",
   "@agentclientprotocol/sdk",
   "@effect/sql-sqlite-bun",
   "bufferutil",

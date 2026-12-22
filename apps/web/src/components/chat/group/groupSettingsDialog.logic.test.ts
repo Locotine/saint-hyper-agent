@@ -236,7 +236,7 @@ describe("resolveGroupModelCatalogPrefetchProviders", () => {
     expect(resolveGroupModelCatalogPrefetchProviders(false, "claudeAgent")).toEqual([
       "claudeAgent",
     ]);
-    expect(resolveGroupModelCatalogPrefetchProviders(false, "pi")).toEqual(["pi"]);
+    expect(resolveGroupModelCatalogPrefetchProviders(false, "opencode")).toEqual(["opencode"]);
   });
 
   it("lets every visible provider warm once the picker opens (composer parity)", () => {

@@ -89,11 +89,6 @@ fn normalize_model_slug(model: &str, provider: &str) -> Option<String> {
     }
     let scoped = if provider == "claudeAgent" {
         strip_context_window_suffix(trimmed)
-    } else if provider == "devin"
-        && trimmed == trimmed.to_lowercase()
-        && trimmed.ends_with("-medium")
-    {
-        &trimmed[..trimmed.len() - "-medium".len()]
     } else {
         trimmed
     };
@@ -169,38 +164,6 @@ fn newest_known_claude_family_model(model: &str) -> Option<String> {
     ((major, minor) > (nma, nmi)).then(|| newest_slug.to_string())
 }
 
-/// TypeScript `resolveGrokEffortFamily`.
-fn grok_effort_family(model: &str) -> &'static str {
-    let slug = model.trim().to_lowercase();
-    let version = slug.find("grok-").and_then(|at| {
-        let rest = &slug[at + 5..];
-        let major_end = rest.find(|c: char| !c.is_ascii_digit())?;
-        let major: u32 = rest[..major_end].parse().ok()?;
-        let after = rest[major_end..].strip_prefix('.')?;
-        let minor_end = after
-            .find(|c: char| !c.is_ascii_digit())
-            .unwrap_or(after.len());
-        let minor: u32 = after[..minor_end].parse().ok()?;
-        Some((major, minor))
-    });
-    let versioned = version.is_some_and(|(ma, mi)| ma > 4 || (ma == 4 && mi >= 5));
-    if !versioned
-        && (slug.contains("build")
-            || slug.contains("code-fast")
-            || slug == "grok-4"
-            || slug == "grok-4.3"
-            || slug.starts_with("grok-4.3-"))
-    {
-        return "build";
-    }
-    match version {
-        None => "build",
-        Some((ma, mi)) if ma < 4 || (ma == 4 && mi <= 3) => "build",
-        Some((4, 5)) => "4.5",
-        Some(_) => "4.6",
-    }
-}
-
 fn antigravity_gemini_capabilities(xhigh: bool) -> Value {
     let mut levels = vec![
         json!({ "value": "low", "label": "Low" }),
@@ -249,15 +212,6 @@ pub(super) fn get_model_capabilities(provider: &str, model: &str) -> Value {
                 has_word(slug, "neon") || has_word(slug, "hydrogen"),
             );
         }
-        if provider == "grok" {
-            let grok = &data()["index"]["grok"];
-            let caps = match grok_effort_family(slug) {
-                "build" => grok.get("grok-build"),
-                "4.5" => grok.get("grok-4.5").or_else(|| grok.get("grok-4.6")),
-                _ => grok.get("grok-4.6"),
-            };
-            return caps.cloned().unwrap_or_else(empty_capabilities);
-        }
         if provider == "claudeAgent" {
             if let Some(newest) = newest_known_claude_family_model(slug) {
                 return data()["index"]["claudeAgent"]
@@ -303,7 +257,6 @@ pub(super) fn primary_effort_option_key(provider: &str) -> &'static str {
     match provider {
         "claudeAgent" => "effort",
         "opencode" => "variant",
-        "pi" | "omp" => "thinkingLevel",
         _ => "reasoningEffort",
     }
 }
@@ -498,12 +451,7 @@ pub(super) fn validate_model_selection_effort(
     };
     let id = primary["id"].as_str().unwrap_or(primary_key);
     let value = trimmed(string_option(selection, id))
-        .or_else(|| trimmed(string_option(selection, primary_key)))
-        .or_else(|| {
-            (provider == "devin")
-                .then(|| trimmed(string_option(selection, "modelVariant")))
-                .flatten()
-        });
+        .or_else(|| trimmed(string_option(selection, primary_key)));
     if value.is_none() {
         return Err(EffortIssue {
             missing_model: false,

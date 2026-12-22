@@ -250,9 +250,7 @@ function requireDiscoveredModels(
   const isAuthoritativeEmptyCatalog =
     result.source === "disabled" ||
     result.source === "unsupported" ||
-    (provider === "opencode" &&
-      (result.source === "opencode" || result.source === "opencode-cli")) ||
-    (provider === "pi" && result.source?.startsWith("pi.sdk") === true);
+    (provider === "opencode" && (result.source === "opencode" || result.source === "opencode-cli"));
   if (
     provider !== "codex" &&
     provider !== "claudeAgent" &&
@@ -272,19 +270,16 @@ export const providerDiscoveryQueryKeys = {
   commands: (
     provider: ProviderKind,
     cwd: string | null,
-    agentDir: string | null,
     connectionKey: string | null,
     instanceId: ProviderInstanceId | null = null,
-  ) =>
-    ["provider-discovery", "commands", provider, instanceId, cwd, agentDir, connectionKey] as const,
+  ) => ["provider-discovery", "commands", provider, instanceId, cwd, connectionKey] as const,
   // The skill list is query-independent (filtering is client-side), so the key
   // deliberately excludes the typed filter to avoid a refetch per keystroke.
   skills: (
     provider: ProviderKind,
     cwd: string | null,
-    agentDir: string | null,
     instanceId: ProviderInstanceId | null = null,
-  ) => ["provider-discovery", "skills", provider, instanceId, cwd, agentDir] as const,
+  ) => ["provider-discovery", "skills", provider, instanceId, cwd] as const,
   skillsCatalog: (cwd: string | null) => ["provider-discovery", "skills-catalog", cwd] as const,
   plugins: (
     provider: ProviderKind,
@@ -313,8 +308,6 @@ export const providerDiscoveryQueryKeys = {
   models: (
     provider: ProviderKind,
     binaryPath: string | null,
-    apiEndpoint: string | null,
-    agentDir: string | null,
     cwd: string | null,
     homePath: string | null = null,
     shadowHomePath: string | null = null,
@@ -327,8 +320,6 @@ export const providerDiscoveryQueryKeys = {
       provider,
       instanceId,
       binaryPath,
-      apiEndpoint,
-      agentDir,
       cwd,
       homePath,
       shadowHomePath,
@@ -351,9 +342,7 @@ export const providerDiscoveryQueryKeys = {
     ] as const,
 };
 
-export function providerModelDiscoveryRetry(provider: ProviderKind): number {
-  return provider === "cursor" ? 0 : provider === "droid" ? 2 : 3;
-}
+const MODEL_DISCOVERY_RETRIES = 3;
 
 export function providerComposerCapabilitiesQueryOptions(
   provider: ProviderKind,
@@ -388,19 +377,13 @@ export function providerSkillsQueryOptions(input: {
   instanceId?: ProviderInstanceId | null;
   cwd: string | null;
   threadId?: string | null;
-  agentDir?: string | null;
   enabled?: boolean;
   // The host the chat lives on; this computer by default.
   hostId?: HostId;
 }) {
   return queryOptions({
     queryKey: withHostKey(
-      providerDiscoveryQueryKeys.skills(
-        input.provider,
-        input.cwd,
-        input.agentDir ?? null,
-        input.instanceId ?? null,
-      ),
+      providerDiscoveryQueryKeys.skills(input.provider, input.cwd, input.instanceId ?? null),
       input.hostId ?? LOCAL_HOST_ID,
     ),
     queryFn: async () => {
@@ -413,7 +396,6 @@ export function providerSkillsQueryOptions(input: {
         ...(input.instanceId ? { instanceId: input.instanceId } : {}),
         cwd: input.cwd,
         ...(input.threadId ? { threadId: input.threadId } : {}),
-        ...(input.agentDir ? { agentDir: input.agentDir } : {}),
       });
     },
     enabled: (input.enabled ?? true) && input.cwd !== null,
@@ -448,7 +430,6 @@ export function providerCommandsQueryOptions(input: {
   serverUrl?: string | null;
   // Undefined means "not applicable" (non-OpenCode providers); the body normalizes it.
   experimentalWebSockets?: boolean | undefined;
-  agentDir?: string | null;
   enabled?: boolean;
   // The host the chat lives on; this computer by default.
   hostId?: HostId;
@@ -467,7 +448,6 @@ export function providerCommandsQueryOptions(input: {
       providerDiscoveryQueryKeys.commands(
         input.provider,
         input.cwd,
-        input.agentDir ?? null,
         connectionKey,
         input.instanceId ?? null,
       ),
@@ -488,7 +468,6 @@ export function providerCommandsQueryOptions(input: {
         ...(input.experimentalWebSockets !== undefined
           ? { experimentalWebSockets: input.experimentalWebSockets }
           : {}),
-        ...(input.agentDir ? { agentDir: input.agentDir } : {}),
       });
     },
     enabled: (input.enabled ?? true) && input.cwd !== null,
@@ -506,7 +485,7 @@ export function providerCommandsQueryOptions(input: {
 
 /**
  * True only while the first real models fetch is still outstanding.
- * Once discovery settles — with a catalog OR a failure (e.g. missing Cursor
+ * Once discovery settles — with a catalog OR a failure (e.g. missing
  * CLI, #103) — background refetches must not re-blank the composer picker,
  * and a failed provider must not park the model control on a skeleton.
  */
@@ -526,8 +505,6 @@ export function providerModelsQueryOptions(input: {
   homePath?: string | null;
   shadowHomePath?: string | null;
   accountId?: string | null;
-  apiEndpoint?: string | null;
-  agentDir?: string | null;
   cwd?: string | null;
   enabled?: boolean;
   priority?: ProviderModelDiscoveryPriority | undefined;
@@ -535,15 +512,11 @@ export function providerModelsQueryOptions(input: {
   hostId?: HostId;
 }) {
   const hostId = input.hostId ?? LOCAL_HOST_ID;
-  // OMP's CLI catalog is account-global, not project-scoped. Share the query
-  // across projects while retaining the binary, agent directory and account keys.
-  const cwd = input.provider === "omp" ? null : (input.cwd ?? null);
+  const cwd = input.cwd ?? null;
   const queryKey = withHostKey(
     providerDiscoveryQueryKeys.models(
       input.provider,
       input.binaryPath ?? null,
-      input.apiEndpoint ?? null,
-      input.agentDir ?? null,
       cwd,
       input.homePath ?? null,
       input.shadowHomePath ?? null,
@@ -569,8 +542,6 @@ export function providerModelsQueryOptions(input: {
             ...(input.homePath ? { homePath: input.homePath } : {}),
             ...(input.shadowHomePath ? { shadowHomePath: input.shadowHomePath } : {}),
             ...(input.accountId ? { accountId: input.accountId } : {}),
-            ...(input.apiEndpoint ? { apiEndpoint: input.apiEndpoint } : {}),
-            ...(input.agentDir ? { agentDir: input.agentDir } : {}),
             ...(cwd ? { cwd } : {}),
           });
           const previous = client.getQueryData<ProviderListModelsResult>(queryKey);
@@ -579,59 +550,25 @@ export function providerModelsQueryOptions(input: {
       ),
     enabled: input.enabled ?? true,
     // Cached catalogs paint immediately while stale entries revalidate in the
-    // background. Droid discovery starts a disposable ACP session, so retain its
-    // longer cache and never repeat that work merely because the window regained focus.
+    // background.
     // The transport already exhausted its bounded in-place admission retries.
     // Repeating that budget here multiplies a saturated startup into 39–52
     // probes per catalog and keeps the serialized discovery slot occupied.
     retry: (failureCount, error) =>
-      !isRpcCapacityExceededError(error) &&
-      failureCount < providerModelDiscoveryRetry(input.provider),
-    refetchInterval: (query) => {
-      const capacityInterval = expensiveReadErrorRefetchInterval(query);
-      if (capacityInterval !== false) return capacityInterval;
-      if (input.provider === "devin" && (query.state.data?.error || query.state.error))
-        return 30_000;
-      return input.provider === "omp" ? 60_000 : false;
-    },
+      !isRpcCapacityExceededError(error) && failureCount < MODEL_DISCOVERY_RETRIES,
+    refetchInterval: expensiveReadErrorRefetchInterval,
     // The server caches catalogs (30min fresh, then stale-while-revalidate,
     // persisted across restarts), so a refetch is a cheap RPC — but there is no
     // value in asking more often than the cache can change. Changes to paths,
     // endpoints, or cwd select a new key; CLI/account changes at the same paths
     // become visible on revalidation.
-    staleTime:
-      input.provider === "devin"
-        ? (query) => (query.state.data?.error ? 0 : 15 * 60_000)
-        : input.provider === "droid"
-          ? 30 * 60_000
-          : input.provider === "omp"
-            ? 30_000
-            : 15 * 60_000,
-    // Devin deliberately returns a usable static catalog when CLI discovery
-    // fails. Keep it visible, but retry while observed instead of treating the
-    // degraded result as fresh — a failed refresh retains healthy data, so the
-    // query error must also keep recovery polling alive.
-    // Droid discovery starts a disposable ACP session, so it must not refetch
-    // on focus. OMP discovery is a cheap `omp models` subprocess (server-cached
-    // 5min), so it refetches on focus and, where the renderer's timers allow,
-    // on an interval while observed to pick up catalog changes.
-    ...(input.provider === "droid" ? { refetchOnWindowFocus: false } : {}),
-    ...(input.provider === "omp"
-      ? { refetchOnWindowFocus: true, refetchIntervalInBackground: true }
-      : {}),
+    staleTime: 15 * 60_000,
     // Retain catalogs a full day — the server serves them stale-while-revalidate
     // for the same window, so an idle reopen paints instantly instead of
     // skeletoning while the (cache-answered) refetch lands.
     gcTime: 24 * 60 * 60_000,
-    // OMP has no static model fallback, so masking its first `omp models` fetch
-    // with an empty placeholder would surface a false "No matches" during the
-    // ~3s discovery. Omit placeholderData for OMP so React Query reports a
-    // genuine `isLoading` pending state and the catalog renders the loading
-    // skeleton instead. Other providers keep the placeholder to suppress
-    // refetch flicker against their static catalogs.
-    ...(input.provider !== "omp"
-      ? { placeholderData: (previous) => previous ?? EMPTY_MODELS_RESULT }
-      : {}),
+    // The placeholder suppresses refetch flicker against the static catalogs.
+    placeholderData: (previous) => previous ?? EMPTY_MODELS_RESULT,
   });
 }
 

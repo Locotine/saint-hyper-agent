@@ -231,22 +231,10 @@ fn provider_from_instance(instance_id: &str) -> Option<&'static str> {
         "claudeAgent"
     } else if starts(&["codex"]) {
         "codex"
-    } else if starts(&["cursor"]) {
-        "cursor"
     } else if starts(&["antigravity", "gemini"]) {
         "antigravity"
-    } else if starts(&["grok"]) {
-        "grok"
-    } else if starts(&["droid"]) {
-        "droid"
     } else if starts(&["kilo", "opencode", "open_code"]) {
         "opencode"
-    } else if starts(&["omp"]) {
-        "omp"
-    } else if starts(&["pi"]) {
-        "pi"
-    } else if starts(&["devin"]) {
-        "devin"
     } else {
         return None;
     })
@@ -260,18 +248,8 @@ fn provider_from_model(model: &str) -> &'static str {
         "claudeAgent"
     } else if has(&["gemini", "antigravity"]) {
         "antigravity"
-    } else if has(&["grok"]) {
-        "grok"
-    } else if has(&["droid"]) {
-        "droid"
-    } else if has(&["devin"]) {
-        "devin"
     } else if has(&["opencode", "open_code", "kilo"]) {
         "opencode"
-    } else if has(&["cursor"]) {
-        "cursor"
-    } else if lower.starts_with("pi/") || lower.contains("/pi/") {
-        "pi"
     } else {
         "codex"
     }
@@ -304,9 +282,6 @@ fn infer_provider(raw: &Map<String, Value>) -> &'static str {
 
 /// TypeScript `defaultModelForProvider`.
 fn default_model(provider: &str) -> &'static str {
-    if provider == "omp" {
-        return "";
-    }
     crate::rpc::features::flow_fallback_model(provider).unwrap_or("")
 }
 
@@ -358,38 +333,6 @@ fn option_fields(provider: &str) -> &'static [(&'static str, OptionKind)] {
                 vec![("reasoningEffort", Text), ("fastMode", Bool)],
             ),
             ("opencode", vec![("variant", Text), ("agent", Text)]),
-            (
-                "pi",
-                vec![("thinkingLevel", Literal(literal_options("pi", None)))],
-            ),
-            (
-                "omp",
-                vec![("thinkingLevel", Literal(literal_options("omp", None)))],
-            ),
-            (
-                "cursor",
-                vec![
-                    ("reasoningEffort", Text),
-                    ("fastMode", Bool),
-                    ("thinking", Bool),
-                    ("contextWindow", Plain),
-                ],
-            ),
-            (
-                "grok",
-                vec![("reasoningEffort", Literal(literal_options("grok", None)))],
-            ),
-            ("droid", vec![("reasoningEffort", Text)]),
-            (
-                "devin",
-                vec![
-                    ("reasoningEffort", Text),
-                    ("fastMode", Bool),
-                    ("thinking", Bool),
-                    ("contextWindow", Text),
-                    ("modelVariant", Text),
-                ],
-            ),
         ]
     });
     table
@@ -435,6 +378,23 @@ fn decode_model_selection(value: &Value, path: &Path) -> Decoded<Js> {
         return Err(path.issue(format!("Expected object, got {}", shown(value))));
     };
     excess_key(raw, TARGET_KEYS, path)?;
+    // A saved selection of a removed provider falls back to Codex, but an agent that asks for
+    // one now has to hear that it is gone.
+    let named = ["provider", "instanceId"].into_iter().find_map(|key| {
+        let value = raw.get(key).filter(|value| !value.is_null())?;
+        Some((key, value))
+    });
+    if let Some((key, name)) = named {
+        if name
+            .as_str()
+            .is_some_and(saint_contracts::is_removed_provider_reference)
+        {
+            return Err(path.key(key).issue(format!(
+                "Provider {name} is no longer supported. Supported providers: {}.",
+                PROVIDER_KINDS.join(", ")
+            )));
+        }
+    }
     let provider = infer_provider(raw);
     let model = match raw.get("model").and_then(Value::as_str) {
         Some(model) if !js_trim(model).is_empty() => model.to_string(),

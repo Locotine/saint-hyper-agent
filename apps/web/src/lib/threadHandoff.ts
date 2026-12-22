@@ -405,13 +405,9 @@ export function resolveThreadHandoffModelSelection(input: {
   if (isCompatibleSelection(input.projectDefaultModelSelection)) {
     return withTargetInstance(input.projectDefaultModelSelection);
   }
-  const defaultModel = getDefaultModel(input.targetProvider);
-  if (!defaultModel) {
-    throw new Error("Select a Pi model before handing off to Pi.");
-  }
   return withTargetInstance({
     provider: input.targetProvider,
-    model: defaultModel,
+    model: getDefaultModel(input.targetProvider),
   });
 }
 

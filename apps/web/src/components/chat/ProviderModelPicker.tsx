@@ -14,10 +14,7 @@ import * as Schema from "effect/Schema";
 import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import { type ProviderPickerKind, PROVIDER_OPTIONS } from "../../session-logic";
 import { appHistory } from "../../appNavigation";
-import {
-  formatProviderModelOptionName,
-  getOmpModelSelectionIssue,
-} from "../../providerModelOptions";
+import { formatProviderModelOptionName } from "../../providerModelOptions";
 import { compareProvidersByOrder } from "../../providerOrdering";
 import {
   Menu,
@@ -31,7 +28,6 @@ import {
 } from "../ui/menu";
 import { PROVIDER_ICON_COMPONENT_BY_PROVIDER } from "../ProviderIcon";
 import { cn } from "~/lib/utils";
-import { TriangleAlertIcon } from "~/lib/icons";
 import { PickerPanelShell } from "./PickerPanelShell";
 import { PickerTriggerButton } from "./PickerTriggerButton";
 import { ProviderModelOptionGroupList } from "./ProviderModelOptionGroupList";
@@ -174,10 +170,7 @@ function providerIconClassName(
   provider: ProviderKind | ProviderPickerKind,
   fallbackClassName: string,
 ): string {
-  return provider === "claudeAgent" ||
-    provider === "antigravity" ||
-    provider === "pi" ||
-    provider === "omp"
+  return provider === "claudeAgent" || provider === "antigravity"
     ? "text-foreground"
     : fallbackClassName;
 }
@@ -247,32 +240,16 @@ function toggleFavoriteModelKey(
     : [...normalizedCurrent, key];
 }
 
-function stripParameterizedModelSuffix(model: string): string {
-  return model.trim().replace(/\[[^\]]*\]$/u, "");
-}
-
 function resolveSelectedModelLabel(input: {
   provider: ProviderKind;
   model: string;
   options: ReadonlyArray<ProviderModelOption>;
 }): string {
-  if (input.provider === "omp" && getOmpModelSelectionIssue(input.model, input.options)) {
-    return "Select OMP model";
-  }
   const resolvedSlug = resolveSelectableModel(input.provider, input.model, input.options);
   if (resolvedSlug) {
     const resolvedOption = input.options.find((option) => option.slug === resolvedSlug);
     if (resolvedOption) {
       return resolvedOption.name;
-    }
-  }
-  if (input.provider === "cursor") {
-    const baseModel = stripParameterizedModelSuffix(input.model);
-    const baseMatch = input.options.find(
-      (option) => stripParameterizedModelSuffix(option.slug) === baseModel,
-    );
-    if (baseMatch) {
-      return baseMatch.name;
     }
   }
   return formatProviderModelOptionName({
@@ -327,18 +304,8 @@ export const ProviderModelMenuItems = function ProviderModelMenuItems(
 ) {
   const { onAfterSelection } = props;
   const [modelSearchQuery, setModelSearchQuery] = useState("");
-  const [cursorFavoriteModelSlugs, setCursorFavoriteModelSlugs] = useLocalStorage(
-    FAVORITE_MODEL_STORAGE_KEYS.cursor,
-    EMPTY_FAVORITE_MODEL_SLUGS,
-    FavoriteModelSlugs,
-  );
   const [openCodeFavoriteModelSlugs, setOpenCodeFavoriteModelSlugs] = useLocalStorage(
     FAVORITE_MODEL_STORAGE_KEYS.opencode,
-    EMPTY_FAVORITE_MODEL_SLUGS,
-    FavoriteModelSlugs,
-  );
-  const [piFavoriteModelSlugs, setPiFavoriteModelSlugs] = useLocalStorage(
-    FAVORITE_MODEL_STORAGE_KEYS.pi,
     EMPTY_FAVORITE_MODEL_SLUGS,
     FavoriteModelSlugs,
   );
@@ -357,12 +324,8 @@ export const ProviderModelMenuItems = function ProviderModelMenuItems(
     [props.providers],
   );
   const openCodeFavoriteModelSlugSet = new Set(openCodeFavoriteModelSlugs);
-  const cursorFavoriteModelSlugSet = new Set(cursorFavoriteModelSlugs);
-  const piFavoriteModelSlugSet = new Set(piFavoriteModelSlugs);
   const favoriteModelSlugSets = {
-    cursor: cursorFavoriteModelSlugSet,
     opencode: openCodeFavoriteModelSlugSet,
-    pi: piFavoriteModelSlugSet,
   };
 
   const providerInstancesByProvider = useMemo(() => {
@@ -481,7 +444,6 @@ export const ProviderModelMenuItems = function ProviderModelMenuItems(
     if (props.disabled) return;
     if (!value) return;
     const providerOptions = getModelOptionsForProviderInstance(provider, instanceId);
-    if (provider === "omp" && getOmpModelSelectionIssue(value, providerOptions)) return;
     const resolvedModel = resolveSelectableModel(provider, value, providerOptions);
     if (!resolvedModel) return;
     props.onProviderModelChange(provider, resolvedModel, instanceId);
@@ -490,12 +452,6 @@ export const ProviderModelMenuItems = function ProviderModelMenuItems(
 
   const handleInstanceChange = (provider: ProviderKind, instanceId: ProviderInstanceId) => {
     if (props.disabled || !instanceId) return;
-    // Choosing an OMP account is not a model choice. Preserve opaque selectors
-    // and stale role keys for explicit selection/validation in that account.
-    if (provider === "omp" && activeProvider === provider) {
-      props.onProviderModelChange(provider, props.model, instanceId);
-      return;
-    }
     const providerOptions = getModelOptionsForProviderInstance(provider, instanceId);
     const model = activeProvider === provider ? props.model : (providerOptions[0]?.slug ?? "");
     if (!model) return;
@@ -570,13 +526,9 @@ export const ProviderModelMenuItems = function ProviderModelMenuItems(
     instanceId: ProviderInstanceId,
     slug: string,
   ) => {
-    const setFavoriteModelSlugs =
-      provider === "cursor"
-        ? setCursorFavoriteModelSlugs
-        : provider === "pi"
-          ? setPiFavoriteModelSlugs
-          : setOpenCodeFavoriteModelSlugs;
-    setFavoriteModelSlugs((current) => toggleFavoriteModelKey(current, provider, instanceId, slug));
+    setOpenCodeFavoriteModelSlugs((current) =>
+      toggleFavoriteModelKey(current, provider, instanceId, slug),
+    );
   };
 
   // `instanceId` pins the list to one account; without it the provider's selected one.
@@ -599,12 +551,7 @@ export const ProviderModelMenuItems = function ProviderModelMenuItems(
 
     const providerOptions = getModelOptionsForProviderInstance(provider, instanceId);
     const shouldShowSearch =
-      (provider === "opencode" ||
-        provider === "cursor" ||
-        provider === "devin" ||
-        provider === "pi" ||
-        provider === "omp") &&
-      providerOptions.length >= SEARCHABLE_MODEL_PICKER_THRESHOLD;
+      provider === "opencode" && providerOptions.length >= SEARCHABLE_MODEL_PICKER_THRESHOLD;
     const normalizedModelSearchQuery = deferredModelSearchQuery.trim().toLowerCase();
     const filteredOptions =
       shouldShowSearch && normalizedModelSearchQuery.length > 0
@@ -630,18 +577,9 @@ export const ProviderModelMenuItems = function ProviderModelMenuItems(
           })
         : groupProviderModelOptions(filteredOptions);
 
-    const modelSelectionIssue =
-      provider === "omp" && isActiveAccount
-        ? getOmpModelSelectionIssue(props.model, providerOptions)
-        : null;
     const discoveryError = props.discoveryErrorsByProvider?.[provider];
     const discoveryErrorElement = (
       <>
-        {modelSelectionIssue ? (
-          <div role="status" className="px-2 py-1.5 text-ui leading-snug text-destructive">
-            {modelSelectionIssue}
-          </div>
-        ) : null}
         {discoveryError ? (
           <div className="px-2 py-1.5 text-ui leading-snug text-destructive">{discoveryError}</div>
         ) : null}
@@ -670,23 +608,8 @@ export const ProviderModelMenuItems = function ProviderModelMenuItems(
             {...(onAfterSelection ? { onAfterSelection } : {})}
           />
         </MenuRadioGroup>
-      ) : provider === "omp" && normalizedModelSearchQuery.length === 0 ? (
-        <div
-          role="status"
-          aria-live="polite"
-          aria-label="Couldn’t load OMP models. Check that omp is installed and authenticated."
-          tabIndex={-1}
-          className="text-ui-sm flex items-start gap-1.5 px-2 py-2 text-amber-600 dark:text-amber-300/90"
-        >
-          <TriangleAlertIcon className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
-          <span>Couldn’t load OMP models — check that omp is installed and authenticated</span>
-        </div>
       ) : (
-        <div className="px-2 py-2 text-muted-foreground text-ui leading-snug">
-          {provider === "pi" && normalizedModelSearchQuery.length === 0
-            ? "No Pi models found"
-            : "No matches"}
-        </div>
+        <div className="px-2 py-2 text-muted-foreground text-ui leading-snug">No matches</div>
       );
 
     if (!shouldShowSearch) {

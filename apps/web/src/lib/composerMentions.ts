@@ -7,9 +7,7 @@ import type { ProviderMentionReference, ProviderSkillReference } from "@saint/co
 import { isMcpConnectorMentionPath } from "@saint/shared/mcpConnectors";
 import { isThreadMentionPath, threadIdFromThreadMentionPath } from "@saint/shared/threadMentions";
 
-export function skillMentionPrefix(provider: string): string {
-  return provider === "pi" ? "/skill:" : "/";
-}
+export const SKILL_MENTION_PREFIX = "/";
 
 // The alternation must be unambiguous — a backslash may only match the escape
 // branch — or unclosed `@"` + a backslash run backtracks exponentially on the
@@ -74,14 +72,9 @@ function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-export function promptIncludesSkillMention(
-  prompt: string,
-  skillName: string,
-  provider: string,
-): boolean {
+export function promptIncludesSkillMention(prompt: string, skillName: string): boolean {
   const escapedSkillName = escapeRegExp(skillName);
-  const prefixes =
-    provider === "pi" ? [skillMentionPrefix(provider)] : [skillMentionPrefix(provider), "$"];
+  const prefixes = [SKILL_MENTION_PREFIX, "$"];
   return prefixes.some((prefix) => {
     const pattern = new RegExp(`(^|\\s)${escapeRegExp(prefix)}${escapedSkillName}(?=\\s|$)`, "i");
     return pattern.test(prompt);
@@ -91,9 +84,8 @@ export function promptIncludesSkillMention(
 export function filterPromptSkillReferences(
   prompt: string,
   skills: ReadonlyArray<ProviderSkillReference>,
-  provider: string,
 ): ProviderSkillReference[] {
-  return skills.filter((skill) => promptIncludesSkillMention(prompt, skill.name, provider));
+  return skills.filter((skill) => promptIncludesSkillMention(prompt, skill.name));
 }
 
 export function providerSkillReferencesEqual(

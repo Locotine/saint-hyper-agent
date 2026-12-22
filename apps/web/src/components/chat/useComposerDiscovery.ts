@@ -51,8 +51,6 @@ interface ComposerDiscoveryInput {
   providerModelDiscoveryCwd: string | null;
   providerOptionsForDispatch: ProviderStartOptions | undefined;
   gitCwd: string | null;
-  piAgentDir: string;
-  ompAgentDir: string;
   discoverNativeCompaction?: boolean;
 }
 
@@ -65,8 +63,6 @@ export function useComposerDiscovery({
   providerModelDiscoveryCwd,
   providerOptionsForDispatch,
   gitCwd,
-  piAgentDir,
-  ompAgentDir,
   discoverNativeCompaction,
 }: ComposerDiscoveryInput) {
   const hostId = useHostId();
@@ -101,9 +97,7 @@ export function useComposerDiscovery({
       binaryPath:
         (selectedProvider === "opencode"
           ? providerOptionsForDispatch?.opencode?.binaryPath
-          : selectedProvider === "devin"
-            ? providerOptionsForDispatch?.devin?.binaryPath
-            : null) ?? null,
+          : null) ?? null,
       serverUrl:
         (selectedProvider === "opencode"
           ? providerOptionsForDispatch?.opencode?.serverUrl
@@ -112,12 +106,6 @@ export function useComposerDiscovery({
         selectedProvider === "opencode"
           ? providerOptionsForDispatch?.opencode?.experimentalWebSockets
           : undefined,
-      agentDir:
-        selectedProvider === "pi"
-          ? piAgentDir || null
-          : selectedProvider === "omp"
-            ? ompAgentDir || null
-            : null,
       enabled:
         (composerTriggerKind === "slash-command" ||
           composerTriggerKind === "slash-model" ||
@@ -126,10 +114,7 @@ export function useComposerDiscovery({
         composerSkillCwd !== null,
     }),
   );
-  const canDiscoverProviderSkills =
-    selectedProvider === "pi" ||
-    selectedProvider === "omp" ||
-    supportsSkillDiscovery(providerComposerCapabilitiesQuery.data);
+  const canDiscoverProviderSkills = supportsSkillDiscovery(providerComposerCapabilitiesQuery.data);
   const providerSkillsQuery = useQuery(
     providerSkillsQueryOptions({
       hostId,
@@ -137,17 +122,8 @@ export function useComposerDiscovery({
       instanceId: selectedProviderInstanceId,
       cwd: composerSkillCwd,
       threadId,
-      agentDir:
-        selectedProvider === "pi"
-          ? piAgentDir || null
-          : selectedProvider === "omp"
-            ? ompAgentDir || null
-            : null,
       enabled:
-        (isSkillTrigger ||
-          composerTriggerKind === "slash-command" ||
-          selectedProvider === "pi" ||
-          selectedProvider === "omp") &&
+        (isSkillTrigger || composerTriggerKind === "slash-command") &&
         canDiscoverProviderSkills &&
         composerSkillCwd !== null,
     }),

@@ -30,7 +30,7 @@ export const TOUR_CARDS: ReadonlyArray<TourCard> = [
     label: "Any agent",
     title: "Run every coding agent in one workspace",
     description:
-      "Saint sits around the agent runtimes you already trust: Claude Code, Codex, Cursor, Devin, Antigravity, Grok, Factory Droid, OpenCode, and Pi. The provider keeps its account, models, and limits. Saint owns the durable task, environment, transcript, and delivery workflow around it.",
+      "Saint sits around the agent runtimes you already trust: Claude Code, Codex, Antigravity, and OpenCode. The provider keeps its account, models, and limits. Saint owns the durable task, environment, transcript, and delivery workflow around it.",
     highlights: [
       "Switch models mid-thread",
       "Hand a thread to another provider",

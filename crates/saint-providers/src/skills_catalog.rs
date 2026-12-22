@@ -17,8 +17,6 @@ use serde_json::{json, Value};
 pub struct SkillRoot {
     pub path: PathBuf,
     pub scope: String,
-    /// Top-level `*.md` files count as skills (pi/omp profiles).
-    pub include_markdown_files: bool,
     /// Prefix for plugin-provided skills whose native invocation is namespaced.
     pub namespace: Option<String>,
     /// Provider-owned plugin caches must not traverse linked content outside the install.
@@ -30,7 +28,6 @@ impl SkillRoot {
         Self {
             path,
             scope: scope.to_string(),
-            include_markdown_files: false,
             namespace: None,
             follow_symlinks: true,
         }
@@ -189,24 +186,12 @@ fn is_walkable_dir(path: &Path, file_type: std::fs::FileType, follow_symlinks: b
     std::fs::metadata(path).is_ok_and(|m| m.is_dir())
 }
 
-fn is_readable_markdown_file(path: &Path, name: &str, file_type: std::fs::FileType) -> bool {
-    let lower = name.to_ascii_lowercase();
-    if !lower.ends_with(".md") || lower == "skill.md" {
-        return false;
-    }
-    if file_type.is_file() {
-        return true;
-    }
-    file_type.is_symlink() && std::fs::metadata(path).is_ok_and(|m| m.is_file())
-}
-
 /// Finds `SKILL.md` files up to one namespace folder deep, in sorted order.
 pub fn collect_skill_markdown_paths(
     root: &Path,
-    include_markdown_files: bool,
     follow_symlinks: bool,
 ) -> Vec<PathBuf> {
-    fn visit(dir: &Path, depth: usize, include_md: bool, follow: bool, out: &mut Vec<PathBuf>) {
+    fn visit(dir: &Path, depth: usize, follow: bool, out: &mut Vec<PathBuf>) {
         let skill_path = dir.join("SKILL.md");
         let meta = if follow {
             std::fs::metadata(&skill_path)
@@ -223,28 +208,22 @@ pub fn collect_skill_markdown_paths(
         let Ok(rd) = std::fs::read_dir(dir) else {
             return;
         };
-        let mut md_files: Vec<(String, PathBuf)> = Vec::new();
         let mut subdirs: Vec<(String, PathBuf)> = Vec::new();
         for entry in rd.flatten() {
             let Ok(ft) = entry.file_type() else { continue };
             let name = entry.file_name().to_string_lossy().to_string();
             let path = entry.path();
-            if depth == 0 && include_md && is_readable_markdown_file(&path, &name, ft) {
-                md_files.push((path.to_string_lossy().to_string(), path.clone()));
-            }
             if is_walkable_dir(&path, ft, follow) {
                 subdirs.push((name, path));
             }
         }
-        md_files.sort_by(|a, b| a.0.cmp(&b.0));
         subdirs.sort_by(|a, b| a.0.cmp(&b.0));
-        out.extend(md_files.into_iter().map(|(_, p)| p));
         for (_, sub) in subdirs {
-            visit(&sub, depth + 1, include_md, follow, out);
+            visit(&sub, depth + 1, follow, out);
         }
     }
     let mut out = Vec::new();
-    visit(root, 0, include_markdown_files, follow_symlinks, &mut out);
+    visit(root, 0, follow_symlinks, &mut out);
     out
 }
 
@@ -311,11 +290,7 @@ fn collect_descriptors_from_roots(roots: &[SkillRoot]) -> Vec<Value> {
     roots
         .iter()
         .flat_map(|root| {
-            collect_skill_markdown_paths(
-                &root.path,
-                root.include_markdown_files,
-                root.follow_symlinks,
-            )
+            collect_skill_markdown_paths(&root.path, root.follow_symlinks)
             .into_iter()
             .filter_map(|p| read_skill_descriptor(&p, &root.scope, root.namespace.as_deref()))
             .collect::<Vec<_>>()
@@ -334,10 +309,7 @@ pub fn collect_skills_from_roots(roots: &[SkillRoot]) -> Vec<Value> {
 
 // ── Unified cross-provider catalog ───────────────────────────────────
 
-const HOME_ORIGIN_ORDER: [&str; 11] = [
-    "saint", "codex", "claude", "cursor", "grok", "factory", "opencode", "pi", "devin", "omp",
-    "agents",
-];
+const HOME_ORIGIN_ORDER: [&str; 5] = ["saint", "codex", "claude", "opencode", "agents"];
 
 pub struct SkillsCatalogInput<'a> {
     /// Optional workspace cwd; when present, project-level skill folders are included.
@@ -353,8 +325,6 @@ pub struct SkillsCatalogInput<'a> {
     pub include_duplicate_origins: bool,
     /// Bypass the short-lived discovery cache.
     pub force_reload: bool,
-    /// Provider-configured agent dir (pi/omp), overriding the default profile root.
-    pub agent_dir: Option<&'a Path>,
 }
 
 pub fn saint_skills_dir(saint_base_dir: &Path) -> PathBuf {
@@ -375,51 +345,7 @@ fn home_roots_for_origin(origin: &str, input: &SkillsCatalogInput<'_>) -> Vec<Pa
         "saint" => vec![saint_skills_dir(input.saint_base_dir)],
         "codex" => vec![home.join(".codex").join("skills")],
         "claude" => vec![home.join(".claude").join("skills")],
-        "cursor" => vec![
-            home.join(".cursor").join("skills-cursor"),
-            home.join(".cursor").join("skills"),
-        ],
-        "grok" => vec![home.join(".grok").join("skills")],
-        "factory" => vec![home.join(".factory").join("skills")],
         "opencode" => vec![home.join(".config").join("opencode").join("skills")],
-        "pi" => vec![input
-            .agent_dir
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| home.join(".pi").join("agent"))
-            .join("skills")],
-        "devin" => {
-            let mut roots = Vec::new();
-            if cfg!(windows) {
-                roots.push(
-                    home.join("AppData")
-                        .join("Roaming")
-                        .join("devin")
-                        .join("skills"),
-                );
-                roots.push(
-                    home.join("AppData")
-                        .join("Roaming")
-                        .join("cognition")
-                        .join("skills"),
-                );
-            }
-            roots.push(home.join(".config").join("devin").join("skills"));
-            roots.push(home.join(".config").join("cognition").join("skills"));
-            roots.push(home.join(".codeium").join("windsurf").join("skills"));
-            roots.push(home.join(".codeium").join("windsurf-next").join("skills"));
-            roots.push(
-                home.join(".codeium")
-                    .join("windsurf-insiders")
-                    .join("skills"),
-            );
-            roots.push(home.join(".devin").join("skills"));
-            roots
-        }
-        "omp" => vec![input
-            .agent_dir
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| home.join(".omp").join("agent"))
-            .join("skills")],
         "agents" => vec![home.join(".agents").join("skills")],
         _ => Vec::new(),
     }
@@ -430,13 +356,7 @@ fn project_root_names_for_origin(origin: &str) -> &'static [&'static str] {
         "saint" => &[".saint"],
         "codex" => &[".codex"],
         "claude" => &[".claude"],
-        "cursor" => &[".cursor"],
-        "grok" => &[".grok"],
-        "factory" => &[".factory"],
         "opencode" => &[".opencode"],
-        "pi" => &[".pi"],
-        "devin" => &[".devin", ".cognition", ".windsurf"],
-        "omp" => &[".omp"],
         "agents" => &[".agents"],
         _ => &[],
     }
@@ -446,14 +366,8 @@ fn preferred_origins_for_provider(provider: Option<&str>) -> &'static [&'static 
     match provider {
         Some("codex") => &["codex", "agents"],
         Some("claudeAgent") => &["claude"],
-        Some("cursor") => &["cursor", "agents", "claude", "codex"],
         Some("antigravity") => &["agents"],
-        Some("grok") => &["grok", "claude", "agents"],
-        Some("droid") => &["factory", "agents", "claude", "codex"],
         Some("opencode") => &["opencode", "claude", "agents"],
-        Some("pi") => &["pi", "agents"],
-        Some("devin") => &["devin", "claude", "agents"],
-        Some("omp") => &["omp", "agents"],
         _ => &[],
     }
 }
@@ -474,16 +388,12 @@ fn ordered_origins_for_provider(provider: Option<&str>) -> Vec<&'static str> {
 
 pub fn skills_catalog_roots(input: &SkillsCatalogInput<'_>) -> Vec<SkillRoot> {
     let ordered = ordered_origins_for_provider(input.provider);
-    let markdown_origin = |origin: &str| origin == "pi" || origin == "omp";
     let home_roots: Vec<SkillRoot> = ordered
         .iter()
         .flat_map(|origin| {
             home_roots_for_origin(origin, input)
                 .into_iter()
-                .map(|path| SkillRoot {
-                    include_markdown_files: markdown_origin(origin),
-                    ..SkillRoot::plain(path, origin)
-                })
+                .map(|path| SkillRoot::plain(path, origin))
         })
         .collect();
     let home_root_keys: HashSet<String> = home_roots.iter().map(|r| path_key(&r.path)).collect();
@@ -507,10 +417,7 @@ pub fn skills_catalog_roots(input: &SkillsCatalogInput<'_>) -> Vec<SkillRoot> {
                     if home_root_keys.contains(&path_key(&root_path)) {
                         continue;
                     }
-                    project_roots.push(SkillRoot {
-                        include_markdown_files: markdown_origin(origin),
-                        ..SkillRoot::plain(root_path, "project")
-                    });
+                    project_roots.push(SkillRoot::plain(root_path, "project"));
                 }
             }
         }
@@ -656,7 +563,6 @@ pub fn discover_claude_plugin_skill_roots(home_dir: &Path, cwd: Option<&Path>) -
             roots.push(SkillRoot {
                 path: display_path(skills),
                 scope: "claude".to_string(),
-                include_markdown_files: false,
                 namespace: Some(namespace.to_string()),
                 follow_symlinks: false,
             });
@@ -686,10 +592,6 @@ pub fn discover_skills_catalog(input: &SkillsCatalogInput<'_>) -> Vec<Value> {
         input.provider.unwrap_or_default().to_string(),
         input.home_dir.to_string_lossy().to_string(),
         input.saint_base_dir.to_string_lossy().to_string(),
-        input
-            .agent_dir
-            .map(|a| a.to_string_lossy().to_string())
-            .unwrap_or_default(),
         if input.include_duplicate_origins {
             "all-origins"
         } else {
@@ -819,7 +721,7 @@ mod tests {
             "---\ntitle: Nested Skill\nsummary: short\n---\n",
         );
         write(
-            &home.join(".pi/agent/skills/loose.md"),
+            &home.join(".config/opencode/skills/loose/SKILL.md"),
             "---\nname: loose\n---\n",
         );
 
@@ -831,7 +733,6 @@ mod tests {
             provider: Some("claudeAgent"),
             include_duplicate_origins: false,
             force_reload: true,
-            agent_dir: None,
         };
         // The temp dir may sit under a real home whose folders are project ancestors here.
         let inside = |v: Vec<Value>| -> Vec<Value> {
@@ -848,7 +749,7 @@ mod tests {
         assert_eq!(skills[1]["scope"], "codex");
         assert_eq!(skills[1]["interface"]["displayName"], "Nested Skill");
         assert_eq!(skills[1]["interface"]["shortDescription"], "short");
-        assert_eq!(skills[2]["scope"], "pi");
+        assert_eq!(skills[2]["scope"], "opencode");
 
         let all = inside(discover_skills_catalog(&SkillsCatalogInput {
             provider: None,
@@ -876,7 +777,6 @@ mod tests {
             provider: None,
             include_duplicate_origins: false,
             force_reload: true,
-            agent_dir: None,
         });
         let home_claude = home.join(".claude").join("skills");
         let matches: Vec<&SkillRoot> = roots

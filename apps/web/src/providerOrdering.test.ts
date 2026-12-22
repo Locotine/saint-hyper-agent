@@ -21,9 +21,9 @@ describe("providerOrdering", () => {
     expect(new Set(DEFAULT_PROVIDER_ORDER)).toEqual(new Set(ALL_PROVIDER_KINDS));
   });
 
-  it("keeps Pi as a valid provider for persisted order and visibility settings", () => {
-    expect(isProviderKind("pi")).toBe(true);
-    expect(normalizeProviderOrder(["pi", "codex"])[0]).toBe("pi");
-    expect(normalizeHiddenProviders(["bogus", "pi", "pi"])).toEqual(["pi"]);
+  it("drops removed providers from persisted order and visibility settings", () => {
+    expect(isProviderKind("pi")).toBe(false);
+    expect(normalizeProviderOrder(["pi", "codex"])[0]).toBe("codex");
+    expect(normalizeHiddenProviders(["bogus", "pi", "codex"])).toEqual(["codex"]);
   });
 });

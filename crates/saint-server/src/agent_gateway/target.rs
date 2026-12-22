@@ -20,11 +20,8 @@ use crate::rpc::server_and_provider::{load_settings, provider_statuses_blocking}
 use crate::rpc_ws::RpcOutcome;
 use crate::AppState;
 
-/// TypeScript `providerDefaultModel`: Pi and OMP have no safe default.
+/// TypeScript `providerDefaultModel`.
 fn provider_default_model(provider: &str) -> Option<&'static str> {
-    if matches!(provider, "pi" | "omp") {
-        return None;
-    }
     crate::rpc::features::flow_fallback_model(provider)
 }
 
@@ -313,24 +310,6 @@ fn provider_option_config(provider: &str) -> (&'static str, Vec<OptionSpec>) {
             "reasoningEffort",
             vec![effort("reasoningEffort"), boolean("fastMode", FastMode)],
         ),
-        "cursor" => (
-            "reasoningEffort",
-            vec![
-                spec(
-                    "reasoningEffort",
-                    "string",
-                    contract_efforts("codex"),
-                    false,
-                    Yes,
-                    Effort,
-                    false,
-                ),
-                boolean("fastMode", FastMode),
-                boolean("thinking", ThinkingToggle),
-                window("contextWindow", No),
-            ],
-        ),
-        "grok" | "droid" => ("reasoningEffort", vec![effort("reasoningEffort")]),
         "claudeAgent" => (
             "effort",
             vec![
@@ -341,7 +320,6 @@ fn provider_option_config(provider: &str) -> (&'static str, Vec<OptionSpec>) {
                 window("contextWindow", No),
             ],
         ),
-        "pi" | "omp" => ("thinkingLevel", vec![effort("thinkingLevel")]),
         "antigravity" => (
             "reasoningEffort",
             vec![
@@ -352,16 +330,6 @@ fn provider_option_config(provider: &str) -> (&'static str, Vec<OptionSpec>) {
         "opencode" => (
             "variant",
             vec![discovered_effort("variant"), custom("agent")],
-        ),
-        "devin" => (
-            "modelVariant",
-            vec![
-                boolean("fastMode", FastMode),
-                boolean("thinking", ThinkingToggle),
-                window("contextWindow", No),
-                discovered_effort("reasoningEffort"),
-                custom("modelVariant"),
-            ],
         ),
         _ => ("reasoningEffort", Vec::new()),
     }
@@ -1062,13 +1030,6 @@ pub(super) async fn resolve_with(
 pub(super) mod tests {
     use super::*;
 
-    #[test]
-    fn pi_and_omp_have_no_safe_default_model() {
-        assert_eq!(provider_default_model("pi"), None);
-        assert_eq!(provider_default_model("omp"), None);
-        assert_eq!(provider_default_model("codex"), Some("gpt-6-astra"));
-    }
-
     fn rules_json(rules: &[OptionRule]) -> Value {
         Value::Array(rules.iter().map(OptionRule::to_json).collect())
     }
@@ -1120,20 +1081,20 @@ pub(super) mod tests {
         }
     }
 
-    /// Every provider unavailable except Grok, whose status lists one model.
+    /// Every provider unavailable except Antigravity, whose status lists one model.
     pub(in crate::agent_gateway) fn seed_statuses(state: &AppState) {
         let rows: Vec<Value> = PROVIDER_KINDS
             .iter()
             .map(|provider| {
-                let grok = *provider == "grok";
+                let agy = *provider == "antigravity";
                 json!({
                     "provider": provider,
                     "driver": provider,
                     "instanceId": provider,
-                    "available": grok,
+                    "available": agy,
                     "authStatus": if *provider == "claudeAgent" { "unauthenticated" } else { "authenticated" },
-                    "message": if grok { Value::Null } else { json!(format!("{provider} is missing.")) },
-                    "models": if grok { json!([{ "slug": "grok-4.6", "name": "Grok 4.6" }]) } else { json!([]) },
+                    "message": if agy { Value::Null } else { json!(format!("{provider} is missing.")) },
+                    "models": if agy { json!([{ "slug": "Gemini 3.1 Pro", "name": "Gemini 3.1 Pro", "supportedReasoningEfforts": [{ "value": "low" }, { "value": "medium" }, { "value": "high" }], "defaultReasoningEffort": "medium" }]) } else { json!([]) },
                 })
             })
             .collect();
@@ -1171,18 +1132,21 @@ pub(super) mod tests {
         let body = body_of(&call_as(&state, "t-1", "saint_capabilities", json!({})).await);
         assert_eq!(body["limits"]["maxThreadsPerOperation"], 20);
         let providers = body["providers"].as_array().unwrap();
-        assert_eq!(providers.len(), 10);
+        assert_eq!(providers.len(), 4);
         assert_eq!(providers[0]["provider"], "codex");
         assert_eq!(providers[0]["available"], false);
         assert_eq!(providers[0]["error"], "codex is missing.");
         assert_eq!(providers[0]["instances"][0]["displayName"], "Codex");
         assert_eq!(providers[1]["error"], "claudeAgent is missing.");
-        let grok = providers.iter().find(|p| p["provider"] == "grok").unwrap();
-        assert_eq!(grok["available"], true);
-        assert_eq!(grok["models"][0]["slug"], "grok-4.6");
-        let guidance = &body["targetConstruction"]["grok"];
+        let agy = providers
+            .iter()
+            .find(|p| p["provider"] == "antigravity")
+            .unwrap();
+        assert_eq!(agy["available"], true);
+        assert_eq!(agy["models"][0]["slug"], "Gemini 3.1 Pro");
+        let guidance = &body["targetConstruction"]["antigravity"];
         assert_eq!(guidance["modelValueSource"], "providers[].models[].slug");
-        assert_eq!(guidance["exampleTarget"]["model"], "grok-4.6");
+        assert_eq!(guidance["exampleTarget"]["model"], "Gemini 3.1 Pro");
         assert_eq!(
             guidance["exampleTarget"]["options"],
             json!({ "reasoningEffort": "medium" })
@@ -1192,41 +1156,41 @@ pub(super) mod tests {
             Value::Null
         );
 
-        let target = |model: &str, options: Value| json!({ "provider": "grok", "model": model, "options": options });
+        let target = |model: &str, options: Value| json!({ "provider": "antigravity", "model": model, "options": options });
         assert_eq!(
             resolve(
                 &state,
-                &target("grok-4.6", json!({ "reasoningEffort": "high" })),
+                &target("Gemini 3.1 Pro", json!({ "reasoningEffort": "high" })),
                 None
             )
             .await
             .unwrap(),
-            target("grok-4.6", json!({ "reasoningEffort": "high" }))
+            target("Gemini 3.1 Pro", json!({ "reasoningEffort": "high" }))
         );
-        let missing = resolve(&state, &target("grok-4.6", json!({})), None)
+        let missing = resolve(&state, &target("Gemini 3.1 Pro", json!({})), None)
             .await
             .unwrap_err();
         assert_eq!(
             (missing.code, missing.message.as_str()),
             (
                 "model_option_unavailable",
-                "Target: Select a reasoning effort (reasoningEffort) for grok/grok-4.6."
+                "Target: Select a reasoning effort (reasoningEffort) for antigravity/Gemini 3.1 Pro."
             )
         );
-        let unknown = resolve(&state, &target("grok-9", json!({})), None)
+        let unknown = resolve(&state, &target("Gemini 9", json!({})), None)
             .await
             .unwrap_err();
         assert_eq!(unknown.code, "model_unavailable");
         let instance = resolve(
             &state,
-            &json!({ "provider": "grok", "instanceId": "grok_2", "model": "grok-4.6" }),
+            &json!({ "provider": "antigravity", "instanceId": "antigravity_2", "model": "Gemini 3.1 Pro" }),
             None,
         )
         .await
         .unwrap_err();
         assert_eq!(
             instance.message,
-            "Provider instance \"grok_2\" is not configured for provider \"grok\". Choose an instance from saint_capabilities providers[].instances[]."
+            "Provider instance \"antigravity_2\" is not configured for provider \"antigravity\". Choose an instance from saint_capabilities providers[].instances[]."
         );
         let codex = resolve(
             &state,

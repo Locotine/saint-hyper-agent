@@ -213,10 +213,10 @@ describe("compareWithYesterday", () => {
 describe("modelIconProvider", () => {
   it("uses the model's maker when the name says so, else the provider", () => {
     expect(modelIconProvider("codex", "gpt-6-astra")).toBe("codex");
-    expect(modelIconProvider("cursor", "claude-opus-5-5")).toBe("claudeAgent");
-    expect(modelIconProvider("cursor", "composer-2")).toBe("cursor");
+    expect(modelIconProvider("opencode", "claude-opus-5-5")).toBe("claudeAgent");
+    expect(modelIconProvider("opencode", "composer-2")).toBe("opencode");
     expect(modelIconProvider("opencode", "openai/gpt-5")).toBe("codex");
-    expect(modelIconProvider("omp", "openrouter/o3")).toBe("codex");
+    expect(modelIconProvider("opencode", "openrouter/o3")).toBe("codex");
     expect(modelIconProvider("opencode", "qwen3-coder")).toBe("opencode");
     expect(modelIconProvider("unknown", "mystery")).toBeNull();
   });

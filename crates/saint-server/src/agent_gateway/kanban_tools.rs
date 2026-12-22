@@ -386,12 +386,7 @@ fn build_model_selection(
     let effective = model
         .map(str::to_string)
         .or_else(|| inherited.and_then(|s| s["model"].as_str().map(str::to_string)))
-        .or_else(|| {
-            (!matches!(provider, "pi" | "omp"))
-                .then(|| crate::rpc::features::flow_fallback_model(provider))
-                .flatten()
-                .map(str::to_string)
-        })
+        .or_else(|| crate::rpc::features::flow_fallback_model(provider).map(str::to_string))
         .ok_or_else(|| {
             ToolFailure::from(format!(
                 "Provider \"{provider}\" has no default model; pass an explicit \"model\" argument."
@@ -1096,7 +1091,7 @@ mod tests {
             build_model_selection("claudeAgent", None, &caller).unwrap()["model"],
             "claude-opus-5-5"
         );
-        assert!(build_model_selection("omp", None, &caller).is_err());
+        assert!(build_model_selection("unknown", None, &caller).is_err());
     }
 
     #[tokio::test]

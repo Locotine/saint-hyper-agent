@@ -79,7 +79,7 @@ describe("ProviderRuntimeEvent", () => {
     const parsed = decodeRuntimeEvent({
       type: "item.completed",
       eventId: "event-tool-1",
-      provider: "pi",
+      provider: "opencode",
       sessionId: "runtime-session-4",
       createdAt: "2026-02-28T00:00:05.000Z",
       threadId: "thread-1",
@@ -103,7 +103,7 @@ describe("ProviderRuntimeEvent", () => {
     const parsed = decodeRuntimeEvent({
       type: "task.completed",
       eventId: "event-task-reconciled-stop",
-      provider: "devin",
+      provider: "claudeAgent",
       sessionId: "runtime-session-5",
       createdAt: "2026-02-28T00:00:06.000Z",
       threadId: "thread-1",
@@ -126,7 +126,7 @@ describe("ProviderRuntimeEvent", () => {
     const parsed = decodeRuntimeEvent({
       type: "task.completed",
       eventId: "event-task-awaiting-confirmation",
-      provider: "devin",
+      provider: "claudeAgent",
       sessionId: "runtime-session-5",
       createdAt: "2026-02-28T00:00:07.000Z",
       threadId: "thread-1",

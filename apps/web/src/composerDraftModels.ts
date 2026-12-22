@@ -4,19 +4,12 @@
 
 import {
   AUTO_EFFORT_VALUE,
-  GROK_REASONING_EFFORT_OPTIONS,
   ProviderInstanceId,
   ProviderKind,
   type ClaudeCodeEffort,
   type CodexReasoningEffort,
-  type CursorModelOptions,
-  type DevinModelOptions,
-  type DroidReasoningEffort,
-  type GrokReasoningEffort,
   type ModelSelection,
   type ModelSlug,
-  type OmpModelOptions,
-  type PiThinkingLevel,
   type ProviderModelOptions,
 } from "@saint/contracts";
 import * as Schema from "effect/Schema";
@@ -26,9 +19,7 @@ import {
   getModelCapabilities,
   getModelOptions,
   hasEffortLevel,
-  normalizeGrokModelOptions,
   normalizeModelSlug,
-  normalizeOmpModelOptions,
   resolveModelSlugForProvider,
   resolveSelectableModel,
   supportsAutoEffortRouting,
@@ -44,20 +35,12 @@ import { buildModelSelection } from "./providerModelOptions";
 export const COMPOSER_PROVIDER_KINDS = [
   "codex",
   "claudeAgent",
-  "cursor",
-  "devin",
   "antigravity",
-  "grok",
-  "droid",
   "opencode",
-  "pi",
-  "omp",
 ] as const satisfies readonly ProviderKind[];
 
 const isProviderKind = Schema.is(ProviderKind);
 const isProviderInstanceId = Schema.is(ProviderInstanceId);
-
-const GROK_REASONING_EFFORT_SET = new Set<string>(GROK_REASONING_EFFORT_OPTIONS);
 
 export const LegacyCodexFields = Schema.Struct({
   effort: Schema.optionalKey(Schema.String),
@@ -219,10 +202,6 @@ function booleanOrUndefined(value: unknown): boolean | undefined {
   return typeof value === "boolean" ? value : undefined;
 }
 
-function isGrokReasoningEffort(value: unknown): value is GrokReasoningEffort {
-  return typeof value === "string" && GROK_REASONING_EFFORT_SET.has(value);
-}
-
 export function makeModelSelection(
   provider: ProviderKind,
   model: string,
@@ -264,42 +243,6 @@ export function makeModelSelection(
           : {}),
         ...(typeof supportsAutoMode === "boolean" ? { supportsAutoMode } : {}),
       };
-    case "cursor":
-      return {
-        provider,
-        model,
-        ...(instance ? { instanceId: instance } : {}),
-        ...(options
-          ? { options: options as Extract<ModelSelection, { provider: "cursor" }>["options"] }
-          : {}),
-      };
-    case "devin":
-      return {
-        provider,
-        model,
-        ...(instance ? { instanceId: instance } : {}),
-        ...(options
-          ? { options: options as Extract<ModelSelection, { provider: "devin" }>["options"] }
-          : {}),
-      };
-    case "grok":
-      return {
-        provider,
-        model,
-        ...(instance ? { instanceId: instance } : {}),
-        ...(options
-          ? { options: options as Extract<ModelSelection, { provider: "grok" }>["options"] }
-          : {}),
-      };
-    case "droid":
-      return {
-        provider,
-        model,
-        ...(instance ? { instanceId: instance } : {}),
-        ...(options
-          ? { options: options as Extract<ModelSelection, { provider: "droid" }>["options"] }
-          : {}),
-      };
     case "opencode":
       return {
         provider,
@@ -307,24 +250,6 @@ export function makeModelSelection(
         ...(instance ? { instanceId: instance } : {}),
         ...(options
           ? { options: options as Extract<ModelSelection, { provider: "opencode" }>["options"] }
-          : {}),
-      };
-    case "pi":
-      return {
-        provider,
-        model,
-        ...(instance ? { instanceId: instance } : {}),
-        ...(options
-          ? { options: options as Extract<ModelSelection, { provider: "pi" }>["options"] }
-          : {}),
-      };
-    case "omp":
-      return {
-        provider,
-        model,
-        ...(instance ? { instanceId: instance } : {}),
-        ...(options
-          ? { options: options as Extract<ModelSelection, { provider: "omp" }>["options"] }
           : {}),
       };
   }
@@ -344,37 +269,13 @@ export function normalizeProviderModelOptions(
     candidate?.claudeAgent && typeof candidate.claudeAgent === "object"
       ? (candidate.claudeAgent as Record<string, unknown>)
       : null;
-  const cursorCandidate =
-    candidate?.cursor && typeof candidate.cursor === "object"
-      ? (candidate.cursor as Record<string, unknown>)
-      : null;
-  const devinCandidate =
-    candidate?.devin && typeof candidate.devin === "object"
-      ? (candidate.devin as Record<string, unknown>)
-      : null;
   const antigravityCandidate =
     candidate?.antigravity && typeof candidate.antigravity === "object"
       ? (candidate.antigravity as Record<string, unknown>)
       : null;
-  const grokCandidate =
-    candidate?.grok && typeof candidate.grok === "object"
-      ? (candidate.grok as Record<string, unknown>)
-      : null;
-  const droidCandidate =
-    candidate?.droid && typeof candidate.droid === "object"
-      ? (candidate.droid as Record<string, unknown>)
-      : null;
   const openCodeCandidate =
     candidate?.opencode && typeof candidate.opencode === "object"
       ? (candidate.opencode as Record<string, unknown>)
-      : null;
-  const piCandidate =
-    candidate?.pi && typeof candidate.pi === "object"
-      ? (candidate.pi as Record<string, unknown>)
-      : null;
-  const ompCandidate =
-    candidate?.omp && typeof candidate.omp === "object"
-      ? (candidate.omp as Record<string, unknown>)
       : null;
 
   const codexReasoningEffort: CodexReasoningEffort | undefined =
@@ -428,25 +329,6 @@ export function normalizeProviderModelOptions(
         }
       : undefined;
 
-  const cursorReasoningEffort = trimStringOrUndefined(cursorCandidate?.reasoningEffort);
-  const cursorFastMode = booleanOrUndefined(cursorCandidate?.fastMode);
-  const cursorThinking = booleanOrUndefined(cursorCandidate?.thinking);
-  const cursorContextWindow = trimStringOrUndefined(cursorCandidate?.contextWindow);
-  const cursor: CursorModelOptions | undefined =
-    cursorReasoningEffort !== undefined ||
-    cursorFastMode !== undefined ||
-    cursorThinking !== undefined ||
-    cursorContextWindow !== undefined
-      ? {
-          ...(cursorReasoningEffort !== undefined
-            ? { reasoningEffort: cursorReasoningEffort }
-            : {}),
-          ...(cursorFastMode !== undefined ? { fastMode: cursorFastMode } : {}),
-          ...(cursorThinking !== undefined ? { thinking: cursorThinking } : {}),
-          ...(cursorContextWindow !== undefined ? { contextWindow: cursorContextWindow } : {}),
-        }
-      : undefined;
-
   const antigravityReasoningEffort = trimStringOrUndefined(antigravityCandidate?.reasoningEffort);
   const antigravityFastMode = booleanOrUndefined(antigravityCandidate?.fastMode);
   const antigravity =
@@ -458,18 +340,6 @@ export function normalizeProviderModelOptions(
           ...(antigravityFastMode !== undefined ? { fastMode: antigravityFastMode } : {}),
         }
       : undefined;
-  const grokReasoningEffort: GrokReasoningEffort | undefined = isGrokReasoningEffort(
-    grokCandidate?.reasoningEffort,
-  )
-    ? grokCandidate.reasoningEffort
-    : undefined;
-  const grok =
-    grokReasoningEffort !== undefined ? { reasoningEffort: grokReasoningEffort } : undefined;
-  const droidReasoningEffort: DroidReasoningEffort | undefined = trimStringOrUndefined(
-    droidCandidate?.reasoningEffort,
-  );
-  const droid =
-    droidReasoningEffort !== undefined ? { reasoningEffort: droidReasoningEffort } : undefined;
   const openCodeVariant = trimStringOrUndefined(openCodeCandidate?.variant);
   const openCodeAgent = trimStringOrUndefined(openCodeCandidate?.agent);
   const opencode =
@@ -479,62 +349,11 @@ export function normalizeProviderModelOptions(
           ...(openCodeAgent !== undefined ? { agent: openCodeAgent } : {}),
         }
       : undefined;
-  const piThinkingLevel: PiThinkingLevel | undefined =
-    piCandidate?.thinkingLevel === "off" ||
-    piCandidate?.thinkingLevel === "minimal" ||
-    piCandidate?.thinkingLevel === "low" ||
-    piCandidate?.thinkingLevel === "medium" ||
-    piCandidate?.thinkingLevel === "high" ||
-    piCandidate?.thinkingLevel === "xhigh" ||
-    piCandidate?.thinkingLevel === "max"
-      ? piCandidate.thinkingLevel
-      : undefined;
-  const pi = piThinkingLevel !== undefined ? { thinkingLevel: piThinkingLevel } : undefined;
-  const devinFastMode = booleanOrUndefined(devinCandidate?.fastMode);
-  const devinReasoningEffort = trimStringOrUndefined(devinCandidate?.reasoningEffort);
-  const devinThinking = booleanOrUndefined(devinCandidate?.thinking);
-  const devinContextWindow = trimStringOrUndefined(devinCandidate?.contextWindow);
-  const devinModelVariant = trimStringOrUndefined(devinCandidate?.modelVariant);
-  const devin: DevinModelOptions | undefined =
-    devinReasoningEffort !== undefined ||
-    devinFastMode !== undefined ||
-    devinThinking !== undefined ||
-    devinContextWindow !== undefined ||
-    devinModelVariant !== undefined
-      ? {
-          ...(devinReasoningEffort !== undefined ? { reasoningEffort: devinReasoningEffort } : {}),
-          ...(devinFastMode !== undefined ? { fastMode: devinFastMode } : {}),
-          ...(devinThinking !== undefined ? { thinking: devinThinking } : {}),
-          ...(devinContextWindow !== undefined ? { contextWindow: devinContextWindow } : {}),
-          ...(devinModelVariant !== undefined ? { modelVariant: devinModelVariant } : {}),
-        }
-      : undefined;
-  const omp = normalizeOmpModelOptions(ompCandidate as OmpModelOptions | null | undefined);
-  if (
-    !codex &&
-    !claude &&
-    !cursor &&
-    !devin &&
-    !antigravity &&
-    !grok &&
-    !droid &&
-    !opencode &&
-    !pi &&
-    !omp
-  ) {
-    return null;
-  }
   return {
     ...(codex ? { codex } : {}),
     ...(claude ? { claudeAgent: claude } : {}),
-    ...(cursor ? { cursor } : {}),
-    ...(devin ? { devin } : {}),
     ...(antigravity ? { antigravity } : {}),
-    ...(grok ? { grok } : {}),
-    ...(droid ? { droid } : {}),
     ...(opencode ? { opencode } : {}),
-    ...(pi ? { pi } : {}),
-    ...(omp ? { omp } : {}),
   };
 }
 
@@ -589,21 +408,9 @@ export function normalizeModelSelection(
         ? modelOptions?.claudeAgent
         : provider === "antigravity"
           ? modelOptions?.antigravity
-          : provider === "grok"
-            ? normalizeGrokModelOptions(model, modelOptions?.grok)
-            : provider === "droid"
-              ? modelOptions?.droid
-              : provider === "cursor"
-                ? modelOptions?.cursor
-                : provider === "opencode"
-                  ? modelOptions?.opencode
-                  : provider === "pi"
-                    ? modelOptions?.pi
-                    : provider === "devin"
-                      ? modelOptions?.devin
-                      : provider === "omp"
-                        ? modelOptions?.omp
-                        : undefined;
+          : provider === "opencode"
+            ? modelOptions?.opencode
+            : undefined;
   const normalizedOptions =
     provider === "antigravity" && hasLegacyAntigravityEffort
       ? {
@@ -645,18 +452,14 @@ export function reconcileProviderScopedModelSelection(
       requested.instanceId,
     );
   }
-  if (
-    current.provider !== "codex" &&
-    current.provider !== "cursor" &&
-    current.provider !== "claudeAgent"
-  ) {
+  if (current.provider !== "codex" && current.provider !== "claudeAgent") {
     return requested;
   }
   let preservedOptions = current.options;
   const effort =
     current.provider === "claudeAgent"
       ? current.options?.effort
-      : current.provider === "codex" || current.provider === "cursor"
+      : current.provider === "codex"
         ? current.options?.reasoningEffort
         : undefined;
   if (
@@ -670,7 +473,7 @@ export function reconcileProviderScopedModelSelection(
     if (current.provider === "claudeAgent") {
       const { effort: _effort, ...remainingOptions } = current.options ?? {};
       preservedOptions = Object.keys(remainingOptions).length > 0 ? remainingOptions : undefined;
-    } else if (current.provider === "codex" || current.provider === "cursor") {
+    } else if (current.provider === "codex") {
       const { reasoningEffort: _reasoningEffort, ...remainingOptions } = current.options ?? {};
       preservedOptions = Object.keys(remainingOptions).length > 0 ? remainingOptions : undefined;
     }
@@ -728,10 +531,7 @@ export function legacySyncModelSelectionOptions(
   if (modelSelection === null) {
     return null;
   }
-  const normalizedOptions =
-    modelSelection.provider === "grok"
-      ? normalizeGrokModelOptions(modelSelection.model, modelOptions?.grok)
-      : modelOptions?.[modelSelection.provider];
+  const normalizedOptions = modelOptions?.[modelSelection.provider];
   return makeModelSelection(
     modelSelection.provider,
     modelSelection.model,
@@ -789,7 +589,7 @@ export function legacyToModelSelectionByProvider(
           result[providerInstanceModelSelectionKey(provider)] = makeModelSelection(
             provider,
             model,
-            provider === "grok" ? normalizeGrokModelOptions(model, modelOptions.grok) : options,
+            options,
           );
         }
       }
@@ -854,27 +654,6 @@ export function deriveEffectiveComposerModelState(input: {
     input.selectedProvider,
     input.selectedProviderInstanceId,
   );
-  // OMP selections are explicit, potentially opaque selectors, not catalog
-  // rankings. Keep the requested model ahead of older selections and defaults,
-  // including obsolete picker-only role keys: the picker explains the required
-  // selection, and the OMP send boundary rejects them rather than substituting.
-  if (input.selectedProvider === "omp") {
-    const requestedSelection =
-      (selectionMatchesSelectedInstance(activeSelection) ? activeSelection : null) ??
-      (selectionMatchesSelectedInstance(input.threadModelSelection)
-        ? input.threadModelSelection
-        : null) ??
-      (selectionMatchesSelectedInstance(input.projectModelSelection)
-        ? input.projectModelSelection
-        : null);
-    if (requestedSelection) {
-      return {
-        selectedModel:
-          normalizeModelSlug(requestedSelection.model, "omp") ?? requestedSelection.model,
-        modelOptions: deriveEffectiveComposerModelOptions(input),
-      };
-    }
-  }
   const selectedDraftModel = activeSelection?.model
     ? resolveAppModelSelection(
         input.selectedProvider,
@@ -882,10 +661,6 @@ export function deriveEffectiveComposerModelState(input: {
         activeSelection.model,
       )
     : null;
-  // pi and omp serve fully dynamic catalogs, so a draft model can be absent
-  // from the option list; keep it ahead of the first-catalog-entry fallback.
-  const unlistedDraftModel =
-    input.selectedProvider === "pi" || input.selectedProvider === "omp" ? selectedDraftModel : null;
   const selectedModel =
     resolveAvailableModel(activeSelection?.model) ??
     resolveAvailableModel(
@@ -901,7 +676,6 @@ export function deriveEffectiveComposerModelState(input: {
     resolveAvailableModel(selectedDraftModel) ??
     persistedThreadModel ??
     persistedProjectModel ??
-    unlistedDraftModel ??
     input.availableModelOptionsByProvider?.[input.selectedProvider]?.[0]?.slug ??
     selectedDraftModel ??
     baseModel ??
@@ -1020,21 +794,15 @@ export function resolvePreferredComposerModelSelection(input: {
     preferredInstanceId,
   );
 
-  // Pi and OMP have no static default model, so an empty draft falls back to Codex.
-  const fallbackProvider =
-    preferredProvider === "pi" || preferredProvider === "omp" ? "codex" : preferredProvider;
-  const fallbackInstanceId =
-    fallbackProvider === preferredProvider ? preferredInstanceId : fallbackProvider;
-
   return (
     draftSelection ??
     persistedSelection ??
     makeModelSelection(
-      fallbackProvider,
-      getDefaultModel(fallbackProvider),
+      preferredProvider,
+      getDefaultModel(preferredProvider),
       undefined,
       undefined,
-      fallbackInstanceId,
+      preferredInstanceId,
     )
   );
 }

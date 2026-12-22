@@ -9,8 +9,8 @@ export interface ProviderDescriptor {
   readonly available: boolean;
   /**
    * True when the provider runtime can inject a user message into a live turn
-   * without interrupting it (Codex `turn/steer`, Pi `session.steer`, Claude
-   * streaming-input prompt queue). Mirrors the adapter's
+   * without interrupting it (Codex `turn/steer`, Claude streaming-input
+   * prompt queue). Mirrors the adapter's
    * `supportsTurnSteering` capability so the pure decider and the web client
    * can route steers without a runtime round-trip; keep the two in sync.
    */
@@ -52,16 +52,6 @@ export const PROVIDER_DESCRIPTORS = defineProviderDescriptors([
     },
   },
   {
-    kind: "cursor",
-    displayName: PROVIDER_DISPLAY_NAMES.cursor,
-    available: true,
-    supportsNativeTurnSteering: false,
-    usage: {
-      signInCommand: "cursor-agent login",
-      learnMoreHref: "https://cursor.com/dashboard",
-    },
-  },
-  {
     kind: "antigravity",
     displayName: PROVIDER_DISPLAY_NAMES.antigravity,
     available: true,
@@ -69,26 +59,6 @@ export const PROVIDER_DESCRIPTORS = defineProviderDescriptors([
     usage: {
       signInCommand: "agy",
       learnMoreHref: "https://antigravity.google",
-    },
-  },
-  {
-    kind: "grok",
-    displayName: PROVIDER_DISPLAY_NAMES.grok,
-    available: true,
-    supportsNativeTurnSteering: false,
-    usage: {
-      signInCommand: "grok login",
-      learnMoreHref: "https://console.x.ai",
-    },
-  },
-  {
-    kind: "droid",
-    displayName: PROVIDER_DISPLAY_NAMES.droid,
-    available: true,
-    supportsNativeTurnSteering: false,
-    usage: {
-      signInCommand: "droid",
-      learnMoreHref: "https://docs.factory.ai/pricing",
     },
   },
   {
@@ -100,33 +70,6 @@ export const PROVIDER_DESCRIPTORS = defineProviderDescriptors([
       signInCommand: "opencode auth login",
       learnMoreHref: "https://opencode.ai",
     },
-  },
-  {
-    kind: "pi",
-    displayName: PROVIDER_DISPLAY_NAMES.pi,
-    available: true,
-    supportsNativeTurnSteering: true,
-    usage: {
-      signInCommand: "pi",
-      learnMoreHref: "https://pi.dev",
-    },
-  },
-  {
-    kind: "devin",
-    displayName: PROVIDER_DISPLAY_NAMES.devin,
-    available: true,
-    supportsNativeTurnSteering: false,
-    usage: {
-      signInCommand: "devin auth login",
-      learnMoreHref: "https://app.devin.ai/usage",
-    },
-  },
-  {
-    kind: "omp",
-    displayName: PROVIDER_DISPLAY_NAMES.omp,
-    available: true,
-    supportsNativeTurnSteering: false,
-    usage: null,
   },
 ] as const satisfies readonly ProviderDescriptor[]);
 

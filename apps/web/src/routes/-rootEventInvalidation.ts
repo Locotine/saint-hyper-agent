@@ -90,7 +90,7 @@ const READ_ONLY_TOOL_NAMES: ReadonlySet<string> = new Set([
   "todoread",
   "notebookread",
 ]);
-// ACP tool kinds (Grok, Droid, OMP, Pi) that only read or fetch.
+// ACP tool kinds (Antigravity) that only read or fetch.
 const READ_ONLY_ACP_TOOL_KINDS: ReadonlySet<string> = new Set(["read", "search", "fetch", "think"]);
 
 function isKnownReadOnlyToolCompletion(event: OrchestrationEvent): boolean {

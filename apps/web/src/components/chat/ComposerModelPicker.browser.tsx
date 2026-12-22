@@ -37,14 +37,8 @@ const SONNET = "claude-sonnet-4-6" as ModelSlug;
 const EMPTY_BY_PROVIDER: Record<ProviderKind, never[]> = {
   claudeAgent: [],
   codex: [],
-  cursor: [],
-  devin: [],
   antigravity: [],
-  grok: [],
-  droid: [],
-  omp: [],
   opencode: [],
-  pi: [],
 };
 
 const MODEL_OPTIONS_BY_PROVIDER: Record<ProviderKind, ReadonlyArray<ProviderModelOption>> = {
@@ -708,18 +702,7 @@ describe("ComposerModelPicker with several accounts", () => {
   });
 
   it("scrolls a crowded tab strip sideways and keeps the open tab in view", async () => {
-    const providers: ProviderKind[] = [
-      "codex",
-      "claudeAgent",
-      "cursor",
-      "devin",
-      "antigravity",
-      "grok",
-      "droid",
-      "opencode",
-      "pi",
-      "omp",
-    ];
+    const providers: ProviderKind[] = ["codex", "claudeAgent", "antigravity", "opencode"];
     const screen = await mountPicker({
       providers: [...providers.map(readyProvider), WORK_ACCOUNT_STATUS],
       providerInstances: CODEX_ACCOUNTS,

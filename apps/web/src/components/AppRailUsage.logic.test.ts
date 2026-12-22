@@ -65,16 +65,8 @@ describe("rail usage accounts", () => {
 
   it("drops duplicate, removed, and disabled accounts without capping the remaining list", () => {
     expect(
-      selectedIds([
-        "removed",
-        "claude_disabled",
-        "codex",
-        "codex",
-        "claude_work",
-        "antigravity",
-        "cursor",
-      ]),
-    ).toEqual(["codex", "claude_work", "antigravity", "cursor"]);
+      selectedIds(["removed", "claude_disabled", "codex", "codex", "claude_work", "antigravity"]),
+    ).toEqual(["codex", "claude_work", "antigravity"]);
     expect(selectedIds([])).toEqual([]);
   });
 

@@ -2000,7 +2000,6 @@ fn resolve_provider_auth_command(state: &AppState, instance_id: &str) -> Option<
         "claudeAgent" | "claude" => "claude",
         "codex" => "codex login",
         "antigravity" | "gemini" => "agy",
-        "cursor" => "cursor-agent login",
         "opencode" => "opencode auth login",
         "copilot" => "gh auth login",
         _ => return None,
@@ -2773,15 +2772,10 @@ pub(crate) fn automation_schedule_spacing_seconds(
 /// TypeScript `DEFAULT_MODEL_BY_PROVIDER`, used only when the provider's live catalog is unknown.
 pub(crate) fn flow_fallback_model(provider: &str) -> Option<&'static str> {
     Some(match provider {
-        "codex" => "gpt-6-astra",
+        "codex" => saint_contracts::DEFAULT_CODEX_MODEL,
         "claudeAgent" => "claude-opus-5-5",
-        "cursor" => "auto",
-        "devin" => "adaptive",
         "antigravity" => "Gemini 3.5 Flash",
-        "grok" => "grok-4.6",
-        "droid" => "claude-opus-4-8",
         "opencode" => "openai/gpt-5",
-        "pi" => "openai/gpt-5.5",
         _ => return None,
     })
 }
@@ -5078,7 +5072,7 @@ pub(crate) mod tests {
             flow_failover_model_selection(&state, "opencode").unwrap(),
             json!({ "provider": "opencode", "instanceId": "opencode", "model": "openai/gpt-5" })
         );
-        assert!(flow_failover_model_selection(&state, "omp").is_err());
+        assert!(flow_failover_model_selection(&state, "unknown").is_err());
     }
 
     #[tokio::test]

@@ -19,14 +19,8 @@ import { Schema } from "effect";
 export const BUILT_IN_PROVIDER_KINDS = [
   "codex",
   "claudeAgent",
-  "cursor",
-  "devin",
   "antigravity",
-  "grok",
-  "droid",
   "opencode",
-  "pi",
-  "omp",
 ] as const satisfies ReadonlyArray<ProviderKind>;
 
 export interface ResolvedProviderInstance {
@@ -109,22 +103,10 @@ function normalizeBinaryPathOverride(provider: ProviderKind, value: unknown): st
       return trimmed === "codex" ? "" : trimmed;
     case "claudeAgent":
       return trimmed === "claude" ? "" : trimmed;
-    case "cursor":
-      return trimmed === "cursor-agent" ? "" : trimmed;
-    case "devin":
-      return trimmed === "devin" ? "" : trimmed;
     case "antigravity":
       return trimmed === "agy" ? "" : trimmed;
-    case "grok":
-      return trimmed === "grok" ? "" : trimmed;
-    case "droid":
-      return trimmed === "droid" ? "" : trimmed;
     case "opencode":
       return trimmed === "opencode" ? "" : trimmed;
-    case "pi":
-      return trimmed === "pi" ? "" : trimmed;
-    case "omp":
-      return trimmed === "omp" ? "" : trimmed;
   }
 }
 
@@ -140,17 +122,9 @@ export function providerProfileDirectoryEnvironment(
   provider: ProviderKind,
   profileDir: string,
 ): Readonly<Record<string, string>> {
-  if (
-    !profileDir ||
-    provider === "codex" ||
-    provider === "claudeAgent" ||
-    provider === "pi" ||
-    provider === "omp"
-  ) {
+  if (!profileDir || provider === "codex" || provider === "claudeAgent") {
     return {};
   }
-  if (provider === "cursor") return { CURSOR_CONFIG_DIR: profileDir };
-  if (provider === "grok") return { GROK_HOME: profileDir };
   return { HOME: profileDir };
 }
 
@@ -160,7 +134,6 @@ export function providerImportedDirectoryConfig(
 ): Readonly<Record<string, string>> {
   if (provider === "codex") return { homePath: directory };
   if (provider === "claudeAgent") return { configDir: directory };
-  if (provider === "pi" || provider === "omp") return { agentDir: directory };
   return { profileDir: directory };
 }
 
@@ -173,24 +146,18 @@ export function inferLegacyProviderKindFromInstanceId(
   const lowerInstanceId = instanceId.toLowerCase();
   if (lowerInstanceId.startsWith("claude")) return "claudeAgent";
   if (lowerInstanceId.startsWith("codex")) return "codex";
-  if (lowerInstanceId.startsWith("cursor")) return "cursor";
   if (
     lowerInstanceId.startsWith("antigravity") ||
     lowerInstanceId.startsWith("gemini") ||
     lowerInstanceId.startsWith("agy")
   )
     return "antigravity";
-  if (lowerInstanceId.startsWith("grok")) return "grok";
-  if (lowerInstanceId.startsWith("droid")) return "droid";
   if (
     lowerInstanceId.startsWith("opencode") ||
     lowerInstanceId.startsWith("open_code") ||
     lowerInstanceId.startsWith("kilo")
   )
     return "opencode";
-  if (lowerInstanceId.startsWith("omp")) return "omp";
-  if (lowerInstanceId.startsWith("pi")) return "pi";
-  if (lowerInstanceId.startsWith("devin")) return "devin";
   return undefined;
 }
 
@@ -204,17 +171,12 @@ export function inferLegacyProviderKindFromModel(model: string | null | undefine
   )
     return "claudeAgent";
   if (lowerModel.includes("gemini") || lowerModel.includes("antigravity")) return "antigravity";
-  if (lowerModel.includes("grok")) return "grok";
-  if (lowerModel.includes("droid")) return "droid";
-  if (lowerModel.includes("devin")) return "devin";
   if (
     lowerModel.includes("opencode") ||
     lowerModel.includes("open_code") ||
     lowerModel.includes("kilo")
   )
     return "opencode";
-  if (lowerModel.includes("cursor")) return "cursor";
-  if (lowerModel.startsWith("pi/") || lowerModel.includes("/pi/")) return "pi";
   return "codex";
 }
 
@@ -582,33 +544,9 @@ export function providerStartOptionsFromInstance(
           }
         : undefined;
     }
-    case "cursor": {
-      const apiEndpoint = trimString(config.apiEndpoint);
-      return binaryPath || apiEndpoint || environment.environment
-        ? {
-            cursor: {
-              ...environment,
-              ...(binaryPath ? { binaryPath } : {}),
-              ...(apiEndpoint ? { apiEndpoint } : {}),
-            },
-          }
-        : undefined;
-    }
-    case "devin":
-      return binaryPath || environment.environment
-        ? { devin: { ...environment, ...(binaryPath ? { binaryPath } : {}) } }
-        : undefined;
     case "antigravity":
       return binaryPath || environment.environment
         ? { antigravity: { ...environment, ...(binaryPath ? { binaryPath } : {}) } }
-        : undefined;
-    case "grok":
-      return binaryPath || environment.environment
-        ? { grok: { ...environment, ...(binaryPath ? { binaryPath } : {}) } }
-        : undefined;
-    case "droid":
-      return binaryPath || environment.environment
-        ? { droid: { ...environment, ...(binaryPath ? { binaryPath } : {}) } }
         : undefined;
     case "opencode": {
       const serverUrl = trimString(config.serverUrl);
@@ -626,30 +564,6 @@ export function providerStartOptionsFromInstance(
               ...(serverUrl ? { serverUrl } : {}),
               ...(serverPassword ? { serverPassword } : {}),
               ...(experimentalWebSockets ? { experimentalWebSockets } : {}),
-            },
-          }
-        : undefined;
-    }
-    case "pi": {
-      const agentDir = trimString(config.agentDir) || profileDir;
-      return binaryPath || agentDir || environment.environment
-        ? {
-            pi: {
-              ...environment,
-              ...(binaryPath ? { binaryPath } : {}),
-              ...(agentDir ? { agentDir } : {}),
-            },
-          }
-        : undefined;
-    }
-    case "omp": {
-      const agentDir = trimString(config.agentDir) || profileDir;
-      return binaryPath || agentDir || environment.environment
-        ? {
-            omp: {
-              ...environment,
-              ...(binaryPath ? { binaryPath } : {}),
-              ...(agentDir ? { agentDir } : {}),
             },
           }
         : undefined;

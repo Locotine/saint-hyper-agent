@@ -90,44 +90,14 @@ impl ProviderRegistry {
         reg.register(Arc::new(codex::CodexJsonRpcAdapter::default()));
         reg.register(Arc::new(claude::ClaudeCliAdapter::default()));
         reg.register(Arc::new(generic_cli::GenericCliAdapter::new(
-            ProviderKind::Cursor,
-            "cursor-agent",
-            "Cursor",
-        )));
-        reg.register(Arc::new(generic_cli::GenericCliAdapter::new(
-            ProviderKind::Devin,
-            "devin",
-            "Devin",
-        )));
-        reg.register(Arc::new(generic_cli::GenericCliAdapter::new(
             ProviderKind::Antigravity,
             "agy",
             "Antigravity",
         )));
         reg.register(Arc::new(generic_cli::GenericCliAdapter::new(
-            ProviderKind::Grok,
-            "grok",
-            "Grok",
-        )));
-        reg.register(Arc::new(generic_cli::GenericCliAdapter::new(
-            ProviderKind::Droid,
-            "droid",
-            "Droid",
-        )));
-        reg.register(Arc::new(generic_cli::GenericCliAdapter::new(
             ProviderKind::Opencode,
             "opencode",
             "OpenCode",
-        )));
-        reg.register(Arc::new(generic_cli::GenericCliAdapter::new(
-            ProviderKind::Pi,
-            "pi",
-            "Pi",
-        )));
-        reg.register(Arc::new(generic_cli::GenericCliAdapter::new(
-            ProviderKind::Omp,
-            "omp",
-            "OMP",
         )));
         reg
     }

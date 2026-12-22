@@ -1689,10 +1689,10 @@ pub(super) mod tests {
         std::fs::create_dir_all(&hub_root).unwrap();
         hub_with_item(&state);
         coordinator_turn(&state, &hub_root);
-        let grok = json!({ "provider": "grok", "model": "grok-4.6", "options": { "reasoningEffort": "high" } });
+        let agy = json!({ "provider": "antigravity", "model": "Gemini 3.1 Pro", "options": { "reasoningEffort": "high" } });
         let args = json!({
             "requestId": "req-1",
-            "threads": [{ "prompt": "Write docs\nwith examples", "target": grok, "taskKey": "Docs.Main", "routingReason": " docs work " }],
+            "threads": [{ "prompt": "Write docs\nwith examples", "target": agy, "taskKey": "Docs.Main", "routingReason": " docs work " }],
         });
         let accepted =
             body_of(&call_as(&state, "coord", "saint_create_threads", args.clone()).await);
@@ -1719,7 +1719,7 @@ pub(super) mod tests {
         );
         let agent_source = json!({
             "requestId": "req-2",
-            "threads": [{ "prompt": "x", "target": grok, "contextMessageIds": ["m-agent"] }],
+            "threads": [{ "prompt": "x", "target": agy, "contextMessageIds": ["m-agent"] }],
         });
         assert_eq!(
             text_of(&call_as(&state, "coord", "saint_create_threads", agent_source).await),
@@ -1727,7 +1727,7 @@ pub(super) mod tests {
         );
         let elsewhere = json!({
             "requestId": "req-3",
-            "threads": [{ "prompt": "x", "target": grok, "projectId": "p-1" }],
+            "threads": [{ "prompt": "x", "target": agy, "projectId": "p-1" }],
         });
         let refused = text_of(&call_as(&state, "coord", "saint_create_threads", elsewhere).await);
         assert!(
@@ -1834,7 +1834,7 @@ pub(super) mod tests {
                     &state,
                     &worker,
                     "saint_create_threads",
-                    json!({ "requestId": "w", "threads": [{ "prompt": "x", "target": grok }] }),
+                    json!({ "requestId": "w", "threads": [{ "prompt": "x", "target": agy }] }),
                 )
                 .await
             ),

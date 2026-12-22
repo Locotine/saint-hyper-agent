@@ -1,5 +1,20 @@
 {
   "decode": [
+    {
+      "input": {
+        "requestId": "r",
+        "threads": [{ "prompt": "x", "target": { "provider": "grok", "model": "grok-4.6" } }]
+      },
+      "error": "Invalid Saint creation plan: Provider \"grok\" is no longer supported. Supported providers: codex, claudeAgent, antigravity, opencode.\n  at [\"threads\"][0][\"target\"][\"provider\"]"
+    },
+    {
+      "input": {
+        "requestId": "r",
+        "threads": [{ "prompt": "x", "target": { "instanceId": "cursor_work", "model": "m" } }]
+      },
+      "error": "Invalid Saint creation plan: Provider \"cursor_work\" is no longer supported. Supported providers: codex, claudeAgent, antigravity, opencode.\n  at [\"threads\"][0][\"target\"][\"instanceId\"]"
+    },
+
     { "input": {}, "error": "Invalid Saint creation plan: Missing key\n  at [\"requestId\"]" },
     { "input": [], "error": "Invalid Saint creation plan: Expected object, got []" },
     { "input": "x", "error": "Invalid Saint creation plan: Expected object, got \"x\"" },
@@ -129,25 +144,6 @@
           {
             "prompt": "x",
             "target": { "provider": "codex", "instanceId": "codex", "model": "gpt-6-astra" }
-          }
-        ]
-      }
-    },
-    {
-      "input": {
-        "requestId": "r",
-        "threads": [{ "prompt": "x", "target": { "provider": "omp", "model": "" } }]
-      },
-      "error": "Invalid Saint creation plan: Expected a value with a length of at least 1, got \"\"\n  at [\"threads\"][0][\"target\"][\"model\"]"
-    },
-    {
-      "input": { "requestId": "r", "threads": [{ "prompt": "x", "target": { "provider": "pi" } }] },
-      "ok": {
-        "requestId": "r",
-        "threads": [
-          {
-            "prompt": "x",
-            "target": { "provider": "pi", "instanceId": "pi", "model": "openai/gpt-5.5" }
           }
         ]
       }
@@ -379,38 +375,6 @@
         ]
       },
       "error": "Invalid Saint creation plan: Unexpected key with value true\n  at [\"threads\"][0][\"target\"][\"supportsAutoMode\"]"
-    },
-    {
-      "input": {
-        "requestId": "r",
-        "threads": [
-          {
-            "prompt": "x",
-            "target": {
-              "provider": "grok",
-              "model": "grok-4",
-              "options": { "reasoningEffort": "ultra" }
-            }
-          }
-        ]
-      },
-      "error": "Invalid Saint creation plan: Expected \"none\" | \"low\" | \"medium\" | \"high\" | \"xhigh\", got \"ultra\"\n  at [\"threads\"][0][\"target\"][\"options\"][\"reasoningEffort\"]"
-    },
-    {
-      "input": {
-        "requestId": "r",
-        "threads": [
-          {
-            "prompt": "x",
-            "target": {
-              "provider": "pi",
-              "model": "openai/gpt-5.5",
-              "options": { "thinkingLevel": "nope" }
-            }
-          }
-        ]
-      },
-      "error": "Invalid Saint creation plan: Expected \"off\" | \"minimal\" | \"low\" | \"medium\" | \"high\" | \"xhigh\" | \"max\", got \"nope\"\n  at [\"threads\"][0][\"target\"][\"options\"][\"thinkingLevel\"]"
     },
     {
       "input": {
@@ -898,76 +862,6 @@
     {
       "input": {
         "requestId": "r",
-        "threads": [
-          {
-            "prompt": "x",
-            "target": {
-              "provider": "devin",
-              "model": "m",
-              "options": { "contextWindow": " ", "thinking": true }
-            }
-          }
-        ]
-      },
-      "error": "Invalid Saint creation plan: Expected a value with a length of at least 1, got \"\"\n  at [\"threads\"][0][\"target\"][\"options\"][\"contextWindow\"]"
-    },
-    {
-      "input": {
-        "requestId": "r",
-        "threads": [
-          {
-            "prompt": "x",
-            "target": {
-              "provider": "cursor",
-              "model": "m",
-              "options": { "contextWindow": "", "fastMode": false }
-            }
-          }
-        ]
-      },
-      "ok": {
-        "requestId": "r",
-        "threads": [
-          {
-            "prompt": "x",
-            "target": {
-              "provider": "cursor",
-              "instanceId": "cursor",
-              "model": "m",
-              "options": { "fastMode": false, "contextWindow": "" }
-            }
-          }
-        ]
-      }
-    },
-    {
-      "input": {
-        "requestId": "r",
-        "threads": [
-          {
-            "prompt": "x",
-            "target": { "provider": "omp", "model": "m", "options": { "thinkingLevel": "auto" } }
-          }
-        ]
-      },
-      "ok": {
-        "requestId": "r",
-        "threads": [
-          {
-            "prompt": "x",
-            "target": {
-              "provider": "omp",
-              "instanceId": "omp",
-              "model": "m",
-              "options": { "thinkingLevel": "auto" }
-            }
-          }
-        ]
-      }
-    },
-    {
-      "input": {
-        "requestId": "r",
         "threads": [{ "prompt": "x", "target": { "provider": "kilo", "model": "m" } }]
       },
       "ok": {
@@ -977,18 +871,6 @@
             "prompt": "x",
             "target": { "provider": "opencode", "instanceId": "opencode", "model": "m" }
           }
-        ]
-      }
-    },
-    {
-      "input": {
-        "requestId": "r",
-        "threads": [{ "prompt": "x", "target": { "model": "pi/foo" } }]
-      },
-      "ok": {
-        "requestId": "r",
-        "threads": [
-          { "prompt": "x", "target": { "provider": "pi", "instanceId": "pi", "model": "pi/foo" } }
         ]
       }
     },

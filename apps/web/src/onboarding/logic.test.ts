@@ -222,10 +222,10 @@ describe("summarizeProviderSetup", () => {
       summarizeProviderSetup([
         { provider: "codex", state: "connected" },
         { provider: "claudeAgent", state: "needs-sign-in" },
-        { provider: "cursor", state: "not-installed" },
+        { provider: "opencode", state: "not-installed" },
         { provider: "opencode", state: "detecting" },
-        { provider: "grok", state: "check-failed" },
-        { provider: "pi", state: "disabled" },
+        { provider: "antigravity", state: "check-failed" },
+        { provider: "opencode", state: "disabled" },
       ]),
     ).toEqual({
       enabled: 5,

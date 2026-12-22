@@ -1,6 +1,5 @@
 import {
   CheckpointRef,
-  DEFAULT_MODEL_BY_PROVIDER,
   EventId,
   MessageId,
   ThreadId,
@@ -21,7 +20,6 @@ import {
   autoWaitsForProviderHandoff,
   createdAtAfterProviderHandoff,
   buildBlockedComposerSendToastCopy,
-  buildCollapsedCursorModelOptionsReset,
   buildTranscriptAutoFollowSignal,
   buildTranscriptTailKey,
   canApplyComposerFocus,
@@ -154,7 +152,7 @@ describe("composer strip work-log derivation", () => {
     expect(
       shouldShowComposerProviderInstancePicker({
         selectedProviderInstanceId: "cursor_removed",
-        providerInstances: [{ instanceId: "cursor" }],
+        providerInstances: [{ instanceId: "opencode" }],
       }),
     ).toBe(true);
     // Configured accounts are picked in the model picker's own tabs.
@@ -164,29 +162,6 @@ describe("composer strip work-log derivation", () => {
         providerInstances: [{ instanceId: "codex" }, { instanceId: "codex_work" }],
       }),
     ).toBe(false);
-  });
-
-  it("targets collapsed Cursor option resets at the selected non-default instance", () => {
-    expect(
-      buildCollapsedCursorModelOptionsReset({
-        provider: "cursor",
-        instanceId: "cursor_work",
-        model: "cursor/auto" as ModelSlug,
-        showExpandedCursorModelVariants: false,
-      }),
-    ).toEqual({
-      persistSticky: true,
-      instanceId: "cursor_work",
-      model: "cursor/auto",
-    });
-    expect(
-      buildCollapsedCursorModelOptionsReset({
-        provider: "cursor",
-        instanceId: "cursor_work",
-        model: "cursor/auto" as ModelSlug,
-        showExpandedCursorModelVariants: true,
-      }),
-    ).toBeUndefined();
   });
 });
 
@@ -1586,7 +1561,7 @@ describe("shouldShowComposerModelBootstrapSkeleton", () => {
   it("shows a skeleton while a provider requires runtime-discovered models", () => {
     expect(
       shouldShowComposerModelBootstrapSkeleton({
-        selectedProvider: "cursor",
+        selectedProvider: "opencode",
         selectedModel: "auto",
         persistedModelSelection: null,
         draftModelSelection: null,
@@ -1622,23 +1597,6 @@ describe("shouldShowComposerModelBootstrapSkeleton", () => {
         },
         draftModelSelection: null,
         providerModelsLoading: true,
-      }),
-    ).toBe(false);
-  });
-
-  // #103: Cursor CLI missing must not leave the whole model control in a permanent loading state.
-  it("does not keep the Cursor bootstrap skeleton after discovery is no longer loading", () => {
-    expect(
-      shouldShowComposerModelBootstrapSkeleton({
-        selectedProvider: "cursor",
-        selectedModel: "auto",
-        persistedModelSelection: {
-          provider: "cursor",
-          model: "auto",
-        },
-        draftModelSelection: null,
-        providerModelsLoading: false,
-        requiresDiscoveredModels: true,
       }),
     ).toBe(false);
   });
@@ -2548,16 +2506,16 @@ describe("resolveWorkingLabel", () => {
         isSendBusy: false,
         turnTakenOver: false,
         isConnecting: true,
-        providerName: "Pi",
+        providerName: "OpenCode",
       }),
-    ).toBe("Starting Pi…");
+    ).toBe("Starting OpenCode…");
 
     expect(
       resolveWorkingLabel({
         isSendBusy: true,
         turnTakenOver: false,
         isConnecting: true,
-        providerName: "Pi",
+        providerName: "OpenCode",
       }),
     ).toBe("Loading");
 
@@ -2566,9 +2524,9 @@ describe("resolveWorkingLabel", () => {
         isSendBusy: true,
         turnTakenOver: true,
         isConnecting: true,
-        providerName: "Pi",
+        providerName: "OpenCode",
       }),
-    ).toBe("Starting Pi…");
+    ).toBe("Starting OpenCode…");
 
     expect(
       resolveWorkingLabel({ isSendBusy: false, turnTakenOver: false, isConnecting: true }),
@@ -2755,7 +2713,7 @@ describe("createRuntimeModePersistenceQueue", () => {
 
 describe("persistModelSelectionBeforeRuntimeMode", () => {
   const previousModel = {
-    provider: "droid",
+    provider: "opencode",
     model: "claude-opus-4-8",
   } as const;
   const autoCapableModel = {
@@ -3011,7 +2969,7 @@ describe("resolveDraftFallbackModelSelection", () => {
     expect(
       resolveDraftFallbackModelSelection({
         projectDefault: { provider: "codex", model: "gpt-5.5" },
-        settingsDefaultProvider: "devin",
+        settingsDefaultProvider: "opencode",
       }),
     ).toEqual({ provider: "codex", model: "gpt-5.5" });
   });
@@ -3020,36 +2978,9 @@ describe("resolveDraftFallbackModelSelection", () => {
     expect(
       resolveDraftFallbackModelSelection({
         projectDefault: null,
-        settingsDefaultProvider: "devin",
+        settingsDefaultProvider: "opencode",
       }),
-    ).toEqual({ provider: "devin", model: "adaptive" });
-  });
-
-  it("falls back to codex when the settings default is pi and no project default exists", () => {
-    expect(
-      resolveDraftFallbackModelSelection({
-        projectDefault: null,
-        settingsDefaultProvider: "pi",
-      }),
-    ).toEqual({ provider: "codex", model: DEFAULT_MODEL_BY_PROVIDER.codex });
-  });
-
-  it("uses the project default provider when the settings default is omp", () => {
-    expect(
-      resolveDraftFallbackModelSelection({
-        projectDefault: { provider: "claudeAgent", model: "claude-sonnet-5" },
-        settingsDefaultProvider: "omp",
-      }),
-    ).toEqual({ provider: "claudeAgent", model: "claude-sonnet-5" });
-  });
-
-  it("falls back to codex when the settings default is omp and no project default exists", () => {
-    expect(
-      resolveDraftFallbackModelSelection({
-        projectDefault: null,
-        settingsDefaultProvider: "omp",
-      }),
-    ).toEqual({ provider: "codex", model: DEFAULT_MODEL_BY_PROVIDER.codex });
+    ).toEqual({ provider: "opencode", model: "openai/gpt-5" });
   });
 });
 

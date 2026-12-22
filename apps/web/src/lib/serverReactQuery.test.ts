@@ -524,9 +524,9 @@ describe("server provider status reconciliation", () => {
     const remoteKey = withHostKey(serverQueryKeys.config(), remoteHostId);
     const disabledCursor: ServerProviderStatus = {
       ...READY_CODEX_STATUS,
-      provider: "cursor",
-      driver: "cursor",
-      instanceId: "cursor",
+      provider: "opencode",
+      driver: "opencode",
+      instanceId: "opencode",
       enabled: false,
       available: false,
       status: "warning",
@@ -651,7 +651,7 @@ describe("invalidateProviderUsageQueries", () => {
 describe("serverProviderUsageSnapshotQueryOptions", () => {
   it("can be disabled by privacy-safe active surfaces", () => {
     const options = serverProviderUsageSnapshotQueryOptions({
-      provider: "cursor",
+      provider: "opencode",
       enabled: false,
     });
 

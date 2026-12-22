@@ -119,14 +119,8 @@ Saint connects to coding-agent runtimes installed and authenticated locally (or 
 | :-------------- | :------------------------------------------ |
 | **Codex**       | Codex CLI / app-server                      |
 | **Claude**      | Claude Code                                 |
-| **Cursor**      | Cursor agent runtime                        |
 | **Antigravity** | Antigravity CLI (`agy`) over ACP            |
-| **Grok**        | Grok Build                                  |
-| **Droid**       | Factory Droid                               |
 | **OpenCode**    | OpenCode and its configured model providers |
-| **Pi**          | Pi and its configured model providers       |
-| **Oh My Pi**    | Oh My Pi (`omp`) CLI                        |
-| **Devin**       | Devin CLI                                   |
 
 ### 9. 🌐 Remote SSH Hosts, Mobile LAN / Tailscale Relay & PWA
 

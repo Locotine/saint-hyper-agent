@@ -402,8 +402,8 @@ and snapshots older ones before removing them; those snapshots expire after 30 d
 
 ## Providers, models, and sessions
 
-A provider is the coding-agent runtime Saint operates, such as Claude Code, Codex, OpenCode, Cursor,
-or another supported integration.
+A provider is the coding-agent runtime Saint operates, such as Claude Code, Codex,
+Antigravity, or OpenCode.
 
 The provider supplies:
 

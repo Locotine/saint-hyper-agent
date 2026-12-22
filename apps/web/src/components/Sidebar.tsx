@@ -203,10 +203,7 @@ import {
   type ThreadPullRequest,
   useThreadPullRequests,
 } from "../hooks/useThreadPullRequests";
-import {
-  providerComposerCapabilitiesQueryOptions,
-  providerModelsQueryOptions,
-} from "../lib/providerDiscoveryReactQuery";
+import { providerComposerCapabilitiesQueryOptions } from "../lib/providerDiscoveryReactQuery";
 import {
   buildThreadImportCandidates,
   filterThreadImportTargetsByCapabilities,
@@ -3478,7 +3475,7 @@ export default function Sidebar() {
   // Warm model discovery before ChatView mounts so new-thread composers skip
   // the "Loading models" skeleton when React Query already has a fresh cache hit.
   const prefetchModelsForProjectNewThread = useCallback(
-    (projectId: ProjectId, options?: { includeDroid?: boolean }) => {
+    (projectId: ProjectId) => {
       const project = projects.find((candidate) => candidate.id === projectId);
       if (!project) {
         return;
@@ -3508,7 +3505,6 @@ export default function Sidebar() {
         providerStatuses,
         statusesReconciled: hasReconciledServerProviderStatuses(queryClient),
         providerOrder: appSettings.providerOrder,
-        includeDroid: options?.includeDroid === true,
       });
     },
     [appSettings, projects, providerStatuses, queryClient, serverCwd, serverSettings],
@@ -3518,8 +3514,6 @@ export default function Sidebar() {
     if (!primaryNewThreadTarget) {
       return;
     }
-    // Idle hover/focus must not spin Droid's expensive per-model ACP discovery;
-    // only explicit new-thread intent (the click path below) warms Droid.
     prefetchModelsForProjectNewThread(primaryNewThreadTarget.projectId);
   }, [prefetchModelsForProjectNewThread, primaryNewThreadTarget]);
 
@@ -3543,7 +3537,7 @@ export default function Sidebar() {
         ? primaryNewThreadTarget
         : null;
     if (liveTarget) {
-      prefetchModelsForProjectNewThread(liveTarget.projectId, { includeDroid: true });
+      prefetchModelsForProjectNewThread(liveTarget.projectId);
       void handleNewThread(liveTarget.projectId);
       closeMobileSidebar();
       return;
@@ -3590,34 +3584,8 @@ export default function Sidebar() {
                 model: providerDefaultModel,
               }
             : null;
-      if (!modelSelection && provider === "omp") {
-        // OMP has no static default model; the imported session's own last-used
-        // model wins server-side during import. The thread record still needs a
-        // catalog-valid placeholder selection.
-        const catalog = await queryClient
-          .fetchQuery(
-            providerModelsQueryOptions({
-              provider: "omp",
-              instanceId,
-              cwd: activeProject.cwd,
-            }),
-          )
-          .catch(() => null);
-        const fallbackModel = catalog?.models[0]?.slug;
-        modelSelection = fallbackModel
-          ? {
-              provider: "omp",
-              instanceId,
-              model: fallbackModel,
-            }
-          : null;
-      }
       if (!modelSelection) {
-        throw new Error(
-          provider === "omp"
-            ? "No Oh My Pi models are discovered yet; configure an OMP provider before importing."
-            : `Select a ${PROVIDER_DISPLAY_NAMES[provider]} model before importing.`,
-        );
+        throw new Error(`Select a ${PROVIDER_DISPLAY_NAMES[provider]} model before importing.`);
       }
       const threadId = newThreadId();
       const createdAt = new Date().toISOString();
@@ -3626,17 +3594,11 @@ export default function Sidebar() {
       const title =
         provider === "claudeAgent"
           ? `Imported Claude session${suffix ? ` ${suffix}` : ""}`
-          : provider === "cursor"
-            ? `Imported Cursor session${suffix ? ` ${suffix}` : ""}`
-            : provider === "droid"
-              ? `Imported Droid session${suffix ? ` ${suffix}` : ""}`
-              : provider === "opencode"
-                ? `Imported OpenCode session${suffix ? ` ${suffix}` : ""}`
-                : provider === "omp"
-                  ? `Imported Oh My Pi session${suffix ? ` ${suffix}` : ""}`
-                  : provider === "antigravity"
-                    ? `Imported Antigravity session${suffix ? ` ${suffix}` : ""}`
-                    : `Imported Codex thread${suffix ? ` ${suffix}` : ""}`;
+          : provider === "opencode"
+            ? `Imported OpenCode session${suffix ? ` ${suffix}` : ""}`
+            : provider === "antigravity"
+              ? `Imported Antigravity session${suffix ? ` ${suffix}` : ""}`
+              : `Imported Codex thread${suffix ? ` ${suffix}` : ""}`;
       let createdThread = false;
 
       try {
@@ -4581,13 +4543,10 @@ export default function Sidebar() {
                     projectId: requestedProjectId,
                     newProjectSpaceId: value.spaceId,
                     // Same seed as lib/projectCreation: the Settings default provider.
-                    defaultModelSelection:
-                      appSettings.defaultProvider === "pi" || appSettings.defaultProvider === "omp"
-                        ? { provider: "codex", model: getDefaultModel("codex") }
-                        : {
-                            provider: appSettings.defaultProvider,
-                            model: getDefaultModel(appSettings.defaultProvider),
-                          },
+                    defaultModelSelection: {
+                      provider: appSettings.defaultProvider,
+                      model: getDefaultModel(appSettings.defaultProvider),
+                    },
                     createdAt: new Date().toISOString(),
                   },
                   { signal: options.signal },
@@ -6005,7 +5964,7 @@ export default function Sidebar() {
           onClick={(event) => {
             event.preventDefault();
             event.stopPropagation();
-            prefetchModelsForProjectNewThread(project.id, { includeDroid: true });
+            prefetchModelsForProjectNewThread(project.id);
             void handleNewThread(project.id);
             closeMobileSidebar();
           }}
@@ -6847,16 +6806,7 @@ export default function Sidebar() {
         id: "import-thread",
         label: "Import thread from...",
         description: "Attach a local thread to an existing provider session.",
-        keywords: [
-          "import",
-          "resume",
-          "thread",
-          "session",
-          "codex",
-          "claude",
-          "cursor",
-          "opencode",
-        ],
+        keywords: ["import", "resume", "thread", "session", "codex", "claude", "opencode"],
         shortcutLabel: importThreadShortcutLabel,
       },
       {

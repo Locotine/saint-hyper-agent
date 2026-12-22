@@ -74,11 +74,7 @@ async function resolveHostModelSelection(
         })
       : null) ??
     candidates.find((selection) => selection?.provider === provider) ??
-    // Providers without a default model (pi, omp) fall back to Codex's.
-    buildModelSelection(
-      getDefaultModel(provider) ? provider : "codex",
-      getDefaultModel(provider) ?? getDefaultModel("codex")!,
-    )
+    buildModelSelection(provider, getDefaultModel(provider))
   );
 }
 

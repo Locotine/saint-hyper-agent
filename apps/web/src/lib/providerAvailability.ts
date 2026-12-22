@@ -23,7 +23,7 @@ export function isRemoteSupportedProvider(provider: ProviderKind): boolean {
 
 /**
  * Picks a safe default provider for a remote host before `server.getConfig()` has reconciled,
- * avoiding local-only providers (e.g. `cursor`, `antigravity`, `omp`) that flicker and fail discovery.
+ * avoiding local-only providers (e.g. `antigravity`) that flicker and fail discovery.
  */
 export function resolveRemoteFallbackProvider(input: {
   readonly defaultProvider: ProviderKind;
@@ -213,8 +213,8 @@ export function resolveProviderInstancesForHost(input: {
   return instances;
 }
 
-// Advisory warnings the health layer marks available (Pi bundled SDK, Cursor
-// model-discovery warnings, unconfirmed custom binaries) stay sendable; only
+// Advisory warnings the health layer marks available (model-discovery
+// warnings, unconfirmed custom binaries) stay sendable; only
 // unavailable or unauthenticated statuses block sends.
 export function isProviderUsable(status: ServerProviderStatus | null | undefined): boolean {
   if (!status) {

@@ -3590,7 +3590,7 @@ async fn reserve_destination(
 fn default_model_for(provider: &str) -> &'static str {
     // TypeScript `DEFAULT_MODEL_BY_PROVIDER`.
     if provider == CODEX {
-        "gpt-6-astra"
+        saint_contracts::DEFAULT_CODEX_MODEL
     } else {
         "claude-opus-5-5"
     }

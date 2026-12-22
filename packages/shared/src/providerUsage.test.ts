@@ -26,13 +26,13 @@ describe("provider usage metadata", () => {
   it("keeps every unsigned card visible when nothing is connected", () => {
     const snapshots = [
       snapshot("codex", "needs-auth"),
-      snapshot("grok", "needs-auth"),
+      snapshot("opencode", "needs-auth"),
       snapshot("antigravity", "needs-auth"),
     ];
     expect(selectVisibleProviderUsageSnapshots(snapshots).map((item) => item.provider)).toEqual([
       "codex",
       "antigravity",
-      "grok",
+      "opencode",
     ]);
   });
 
@@ -40,12 +40,12 @@ describe("provider usage metadata", () => {
     const snapshots = [
       snapshot("codex", "ok"),
       snapshot("claudeAgent", "needs-auth"),
-      snapshot("grok", "ok"),
+      snapshot("opencode", "ok"),
       snapshot("antigravity", "needs-auth"),
     ];
     expect(selectVisibleProviderUsageSnapshots(snapshots).map((item) => item.provider)).toEqual([
       "codex",
-      "grok",
+      "opencode",
     ]);
   });
 
@@ -57,17 +57,17 @@ describe("provider usage metadata", () => {
       instanceId: "claude_personal",
     };
     const claudeWork = { ...snapshot("claudeAgent", "ok"), instanceId: "claude_work" };
-    const grok = snapshot("grok", "ok");
+    const opencode = snapshot("opencode", "ok");
 
     expect(
       selectVisibleProviderUsageSnapshots([
-        grok,
+        opencode,
         claudePersonal,
         codexWork,
         claudeWork,
         codexDefault,
       ]),
-    ).toEqual([codexWork, codexDefault, claudePersonal, claudeWork, grok]);
+    ).toEqual([codexWork, codexDefault, claudePersonal, claudeWork, opencode]);
   });
 
   it("filters unsigned accounts without hiding connected accounts of the same provider", () => {

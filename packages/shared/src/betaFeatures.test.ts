@@ -27,19 +27,6 @@ describe("isBetaFeatureEnabled", () => {
     },
   );
 
-  it("enables Oh My Pi in Stable and all other flavors", () => {
-    for (const flavor of [
-      "production",
-      "development",
-      "canary",
-      "cua",
-      "beta",
-      "unknown",
-    ] as const) {
-      expect(isBetaFeatureEnabled("omp", flavor)).toBe(true);
-    }
-  });
-
   it("offers Hubs in Stable and all other flavors", () => {
     for (const flavor of [
       "production",

@@ -10,11 +10,8 @@ import {
 import { deepMerge, type DeepPartial } from "./Struct";
 import { defaultInstanceIdForProvider, deriveProviderInstances } from "./providerInstances";
 
-function defaultModelForProvider(provider: ProviderKind): string | undefined {
-  // OMP resolves its model through role config, so a provider switch keeps the
-  // current model rather than inventing a default.
-  if (provider === "omp") return undefined;
-  return provider === "pi" ? "openai/gpt-5.5" : DEFAULT_MODEL_BY_PROVIDER[provider];
+function defaultModelForProvider(provider: ProviderKind): string {
+  return DEFAULT_MODEL_BY_PROVIDER[provider];
 }
 
 function shouldReplaceTextGenerationModelSelection(
@@ -104,34 +101,13 @@ export function providerStartOptionsFromServerSettings(
         : {}),
       enableArtifacts: providers.claudeAgent.enableArtifacts,
     },
-    cursor: {
-      ...(providers.cursor.binaryPath ? { binaryPath: providers.cursor.binaryPath } : {}),
-      ...(providers.cursor.apiEndpoint ? { apiEndpoint: providers.cursor.apiEndpoint } : {}),
-    },
     antigravity: {
       ...(providers.antigravity.binaryPath ? { binaryPath: providers.antigravity.binaryPath } : {}),
-    },
-    grok: {
-      ...(providers.grok.binaryPath ? { binaryPath: providers.grok.binaryPath } : {}),
-    },
-    droid: {
-      ...(providers.droid.binaryPath ? { binaryPath: providers.droid.binaryPath } : {}),
     },
     opencode: {
       ...(providers.opencode.binaryPath ? { binaryPath: providers.opencode.binaryPath } : {}),
       ...(providers.opencode.serverUrl ? { serverUrl: providers.opencode.serverUrl } : {}),
       experimentalWebSockets: providers.opencode.experimentalWebSockets,
-    },
-    pi: {
-      ...(providers.pi.binaryPath ? { binaryPath: providers.pi.binaryPath } : {}),
-      ...(providers.pi.agentDir ? { agentDir: providers.pi.agentDir } : {}),
-    },
-    devin: {
-      ...(providers.devin.binaryPath ? { binaryPath: providers.devin.binaryPath } : {}),
-    },
-    omp: {
-      ...(providers.omp.binaryPath ? { binaryPath: providers.omp.binaryPath } : {}),
-      ...(providers.omp.agentDir ? { agentDir: providers.omp.agentDir } : {}),
     },
   };
 }

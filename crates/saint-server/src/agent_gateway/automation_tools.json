@@ -24,18 +24,7 @@
           "properties": {
             "provider": {
               "type": "string",
-              "enum": [
-                "codex",
-                "claudeAgent",
-                "cursor",
-                "antigravity",
-                "grok",
-                "droid",
-                "opencode",
-                "pi",
-                "devin",
-                "omp"
-              ]
+              "enum": ["codex", "claudeAgent", "antigravity", "opencode"]
             },
             "instanceId": {
               "type": "string",
@@ -325,18 +314,7 @@
           "properties": {
             "provider": {
               "type": "string",
-              "enum": [
-                "codex",
-                "claudeAgent",
-                "cursor",
-                "antigravity",
-                "grok",
-                "droid",
-                "opencode",
-                "pi",
-                "devin",
-                "omp"
-              ]
+              "enum": ["codex", "claudeAgent", "antigravity", "opencode"]
             },
             "instanceId": {
               "type": "string",

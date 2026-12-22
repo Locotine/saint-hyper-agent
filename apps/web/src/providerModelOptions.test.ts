@@ -11,10 +11,8 @@ import {
   buildModelSelection,
   buildNextProviderOptions,
   formatProviderModelOptionName,
-  getOmpModelSelectionIssue,
   groupProviderModelOptionsWithFavorites,
   mergeDynamicModelOptions,
-  providerModelCostMultiplierLabel,
   providerModelOptionProvenanceLabel,
   resolveModelGroupDefaultOpen,
   shouldUseCollapsibleModelGroups,
@@ -35,71 +33,6 @@ describe("Antigravity model options", () => {
     });
   });
 });
-describe("OMP model options", () => {
-  it("keeps a concrete role-era selection's thinking options and account identity", () => {
-    expect(
-      buildModelSelection(
-        "omp",
-        "upstream/catalog-model",
-        { thinkingLevel: "high" },
-        {
-          instanceId: "omp_work",
-        },
-      ),
-    ).toEqual({
-      provider: "omp",
-      instanceId: "omp_work",
-      model: "upstream/catalog-model",
-      options: { thinkingLevel: "high" },
-    });
-  });
-
-  it("requires selection for obsolete role keys, not catalog or custom real selectors", () => {
-    expect(getOmpModelSelectionIssue(" role:smol ", [])).toContain("Choose an OMP model");
-    expect(
-      getOmpModelSelectionIssue("role:smol", [{ slug: "role:smol", isCustom: true }]),
-    ).toContain("Choose an OMP model");
-    expect(getOmpModelSelectionIssue("role:real-model", [{ slug: "role:real-model" }])).toBeNull();
-    for (const selector of [
-      "opaque-custom-selector",
-      "provider/router:max",
-      "provider/role:literal",
-      "@smol",
-      "pi/slow",
-    ]) {
-      expect(getOmpModelSelectionIssue(selector, [])).toBeNull();
-    }
-  });
-
-  it("builds an OMP model selection carrying a max thinking level", () => {
-    expect(
-      buildModelSelection("omp", "anthropic/claude-sonnet-4", { thinkingLevel: "max" }),
-    ).toEqual({
-      provider: "omp",
-      model: "anthropic/claude-sonnet-4",
-      options: { thinkingLevel: "max" },
-    });
-  });
-
-  it("builds an OMP model selection without options when none are provided", () => {
-    expect(buildModelSelection("omp", "anthropic/claude-sonnet-4")).toEqual({
-      provider: "omp",
-      model: "anthropic/claude-sonnet-4",
-    });
-  });
-
-  it("strips the upstream provider prefix from OMP slugs in display names", () => {
-    // omp sits in the slug-prefix condition alongside pi/opencode/kilo, so the
-    // "anthropic/" prefix must be stripped; regressing omp out of that condition
-    // would leave the slash in the display name.
-    const name = formatProviderModelOptionName({
-      provider: "omp",
-      slug: "anthropic/claude-sonnet-4",
-    });
-    expect(name).not.toContain("/");
-    expect(name.length).toBeGreaterThan(0);
-  });
-});
 
 describe("Claude model selections", () => {
   it("preserves the discovered Auto capability with the selected model", () => {
@@ -112,21 +45,6 @@ describe("Claude model selections", () => {
 });
 
 describe("formatProviderModelOptionName", () => {
-  it("uses branded humanized labels for qualified Pi model slugs", () => {
-    expect(
-      formatProviderModelOptionName({
-        provider: "pi",
-        slug: "zai/glm-5.3-flash",
-      }),
-    ).toBe("GLM 5.3 Flash");
-    expect(
-      formatProviderModelOptionName({
-        provider: "pi",
-        slug: "deepseek/deepseek-v4-flash",
-      }),
-    ).toBe("DeepSeek V4 Flash");
-  });
-
   it("humanizes unknown OpenCode runtime model slugs using the model identifier", () => {
     expect(
       formatProviderModelOptionName({
@@ -176,7 +94,7 @@ describe("formatProviderModelOptionName", () => {
 });
 
 describe("mergeDynamicModelOptions", () => {
-  it.each(["pi"] as const)(
+  it.each(["opencode"] as const)(
     "preserves %s discovery names when selection adds a placeholder",
     (provider) => {
       const dynamicModels = [
@@ -213,23 +131,6 @@ describe("mergeDynamicModelOptions", () => {
     },
   );
 
-  it("does not offer Pi Anthropic models when discovery only returns local models", () => {
-    expect(
-      mergeDynamicModelOptions({
-        provider: "pi",
-        staticOptions: [],
-        dynamicModels: [
-          {
-            slug: "local/glm-5.2",
-            name: "GLM 5.2",
-            upstreamProviderId: "local",
-            upstreamProviderName: "Local",
-          },
-        ],
-      }).map((option) => option.slug),
-    ).toEqual(["local/glm-5.2"]);
-  });
-
   it("uses the live Antigravity catalog as authoritative and includes newly discovered models", () => {
     expect(
       mergeDynamicModelOptions({
@@ -253,7 +154,7 @@ describe("mergeDynamicModelOptions", () => {
 
   it("preserves runtime descriptions without inventing them for custom models", () => {
     const options = mergeDynamicModelOptions({
-      provider: "droid",
+      provider: "opencode",
       staticOptions: [{ slug: "custom:model", name: "Custom model", isCustom: true }],
       dynamicModels: [
         {
@@ -272,50 +173,6 @@ describe("mergeDynamicModelOptions", () => {
         description: "0.4x Factory token rate",
       },
       { slug: "custom:model", name: "Custom model" },
-    ]);
-  });
-
-  it("treats the live Droid catalog as authoritative and drops invalid custom slugs", () => {
-    expect(
-      mergeDynamicModelOptions({
-        provider: "droid",
-        staticOptions: [
-          { slug: "retired-model", name: "Retired" },
-          { slug: "made-up-model", name: "Made up", isCustom: true },
-        ],
-        dynamicModels: [{ slug: "gpt-5.6-sol", name: "GPT-5.6 Sol" }],
-      }),
-    ).toEqual([{ slug: "gpt-5.6-sol", name: "GPT-5.6 Sol" }]);
-  });
-
-  it("deduplicates Cursor transport variants by their base model", () => {
-    expect(
-      mergeDynamicModelOptions({
-        provider: "cursor",
-        staticOptions: [
-          {
-            slug: "grok-4.5[thinking=true]",
-            name: "Cursor Grok 4.5",
-            isCustom: true,
-          },
-        ],
-        dynamicModels: [
-          {
-            slug: "grok-4.5",
-            name: "Cursor Grok 4.5",
-            upstreamProviderId: "xai",
-            upstreamProviderName: "xAI",
-          },
-          { slug: "grok-4.5[thinking=true]", name: "Cursor Grok 4.5" },
-        ],
-      }),
-    ).toEqual([
-      {
-        slug: "grok-4.5",
-        name: "Cursor Grok 4.5",
-        upstreamProviderId: "xai",
-        upstreamProviderName: "xAI",
-      },
     ]);
   });
 
@@ -414,35 +271,7 @@ describe("mergeDynamicModelOptions", () => {
     expect(options).toHaveLength(MODEL_OPTIONS_BY_PROVIDER.claudeAgent.length + 1);
   });
 
-  it("normalizes Devin family labels to canonical brand casing", () => {
-    expect(
-      mergeDynamicModelOptions({
-        provider: "devin",
-        staticOptions: [
-          { slug: "adaptive", name: "Adaptive" },
-          { slug: "swe-1-6", name: "SWE 1.6" },
-          { slug: "swe-1-7", name: "SWE 1.7" },
-        ],
-        dynamicModels: [
-          { slug: "swe-1.7", name: "SWE-1.7" },
-          { slug: "swe-1.7-lightning", name: "SWE-1.7 Lightning" },
-          { slug: "swe-2", name: "SWE-2" },
-          { slug: "gpt-5.6-sol", name: "GPT-5.6 Sol" },
-          { slug: "glm-5.2", name: "GLM-5.2" },
-          { slug: "claude-opus-5", name: "Claude Opus 5" },
-        ],
-      }).map((option) => ({ slug: option.slug, name: option.name })),
-    ).toEqual([
-      { slug: "swe-1-7", name: "SWE 1.7" },
-      { slug: "swe-1.7-lightning", name: "SWE 1.7 Lightning" },
-      { slug: "swe-2", name: "SWE 2" },
-      { slug: "gpt-5.6-sol", name: "GPT-5.6 Sol" },
-      { slug: "glm-5.2", name: "GLM 5.2" },
-      { slug: "claude-opus-5", name: "Claude Opus 5" },
-    ]);
-  });
-
-  it.each(["omp", "opencode"] as const)(
+  it.each(["opencode"] as const)(
     "drops a bare %s custom slug that uniquely matches a discovered scoped row",
     (provider) => {
       expect(
@@ -474,7 +303,7 @@ describe("mergeDynamicModelOptions", () => {
     },
   );
 
-  it.each(["omp", "opencode"] as const)(
+  it.each(["opencode"] as const)(
     "keeps a bare %s custom slug when multiple discovered rows share its model id",
     (provider) => {
       expect(
@@ -490,7 +319,7 @@ describe("mergeDynamicModelOptions", () => {
     },
   );
 
-  it.each(["omp", "opencode"] as const)(
+  it.each(["opencode"] as const)(
     "keeps scoped %s custom slugs that do not exactly match a discovered row",
     (provider) => {
       expect(
@@ -509,18 +338,6 @@ describe("mergeDynamicModelOptions", () => {
       ]);
     },
   );
-});
-
-describe("providerModelCostMultiplierLabel", () => {
-  it("formats live provider multipliers without hardcoding their values", () => {
-    expect(providerModelCostMultiplierLabel("0.38x Factory token rate")).toBe("0.38×");
-    expect(providerModelCostMultiplierLabel("12x Factory token rate")).toBe("12×");
-  });
-
-  it("ignores descriptions that do not begin with a multiplier", () => {
-    expect(providerModelCostMultiplierLabel("Launch Pricing")).toBeNull();
-    expect(providerModelCostMultiplierLabel()).toBeNull();
-  });
 });
 
 describe("providerModelOptionProvenanceLabel", () => {
@@ -550,10 +367,10 @@ describe("providerModelOptionProvenanceLabel", () => {
     ).toBe("Local Runtime");
     expect(
       providerModelOptionProvenanceLabel({
-        provider: "cursor",
+        provider: "opencode",
         option: { slug: "auto", name: "Auto" },
       }),
-    ).toBe("Cursor");
+    ).toBe("OpenCode");
   });
 });
 

@@ -9,7 +9,6 @@ import { resolveSelectableModel } from "@saint/shared/model";
 import { type StarredModel, starredModelInstanceId, starredModelKey } from "~/lib/starredModels";
 import {
   formatProviderModelOptionName,
-  getOmpModelSelectionIssue,
   groupProviderModelOptions,
   type ProviderModelOption,
 } from "../../providerModelOptions";
@@ -35,8 +34,8 @@ const COMPOSER_MODEL_FAMILY_PREFIX_BY_PROVIDER: Partial<Record<ProviderKind, Reg
 
 /**
  * Model name as the composer shows it beside its provider icon: the family prefix repeats
- * the icon, so "Claude Opus 5" reads "Opus 5" and "GPT-5.5" reads "5.5". Gateways (Cursor,
- * OpenCode, …) keep full names, since their icon names the gateway and not the family.
+ * the icon, so "Claude Opus 5" reads "Opus 5" and "GPT-5.5" reads "5.5". Gateways
+ * (OpenCode) keep full names, since their icon names the gateway and not the family.
  * Display only: search and accessible labels keep the full name.
  */
 export function composerModelDisplayName(provider: ProviderKind, name: string): string {
@@ -183,10 +182,7 @@ export function buildProviderTabRows(input: {
         ? { instanceId: input.instanceId }
         : {}),
       model: option.slug,
-      selectableModel:
-        provider === "omp" && getOmpModelSelectionIssue(option.slug, input.options)
-          ? null
-          : option.slug,
+      selectableModel: option.slug,
       name: option.name,
       detail: null,
       selected: option.slug === input.selectedModel,
@@ -219,10 +215,7 @@ export function buildStarredTabRows(input: {
     const instanceId = starredModelInstanceId(entry);
     const options = input.modelOptionsFor(entry.provider, instanceId);
     const accountLabel = input.accountLabelFor?.(instanceId);
-    const selectableModel =
-      entry.provider === "omp" && getOmpModelSelectionIssue(entry.model, options)
-        ? null
-        : resolveSelectableModel(entry.provider, entry.model, options);
+    const selectableModel = resolveSelectableModel(entry.provider, entry.model, options);
     const name =
       options.find((option) => option.slug === selectableModel)?.name ??
       formatProviderModelOptionName({ provider: entry.provider, slug: entry.model });

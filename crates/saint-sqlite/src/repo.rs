@@ -1374,6 +1374,23 @@ impl SqliteStore {
 
     pub fn normalize_model_selection(ms: &mut Value) {
         if let Some(obj) = ms.as_object_mut() {
+            // A removed provider's model and options mean nothing to another one, so the
+            // selection falls back to the defaults (TypeScript `ModelSelection` decode).
+            let reference = match obj.get("provider").filter(|p| !p.is_null()) {
+                Some(provider) => Some(provider),
+                None => obj.get("instanceId"),
+            };
+            if reference
+                .and_then(Value::as_str)
+                .is_some_and(saint_contracts::is_removed_provider_reference)
+            {
+                *ms = json!({
+                    "provider": "codex",
+                    "instanceId": "codex",
+                    "model": saint_contracts::DEFAULT_CODEX_MODEL,
+                });
+                return;
+            }
             if let Some(p) = obj.get("provider").and_then(Value::as_str) {
                 match p {
                     "gemini" => {

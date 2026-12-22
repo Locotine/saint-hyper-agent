@@ -2247,6 +2247,7 @@ dependencies = [
  "hex",
  "ring",
  "rusqlite",
+ "saint-contracts",
  "serde",
  "serde_json",
  "sha2",

@@ -102,7 +102,7 @@ describe("connector mentions", () => {
   it("offers connectors only to providers whose sessions receive them", () => {
     expect(providerSupportsMcpConnectors("claudeAgent")).toBe(true);
     expect(providerSupportsMcpConnectors("codex")).toBe(true);
-    for (const provider of ["pi", "devin", "antigravity"]) {
+    for (const provider of ["antigravity"]) {
       expect(providerSupportsMcpConnectors(provider)).toBe(false);
     }
   });

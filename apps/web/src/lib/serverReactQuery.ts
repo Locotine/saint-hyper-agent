@@ -249,7 +249,7 @@ function mergeProviderStatusSnapshots(
       return status;
     }
 
-    // Provider refreshes can overlap: a slow initial Pi probe may publish its
+    // Provider refreshes can overlap: a slow initial probe may publish its
     // warning after the fast recovery probe has already published ready.
     // checkedAt is stamped when each probe begins, so never let an older
     // snapshot resurrect a stale banner/toast in the web cache.

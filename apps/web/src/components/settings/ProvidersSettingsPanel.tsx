@@ -140,18 +140,9 @@ type ProviderInstallTextKey =
   | "claudeHomePath"
   | "codexBinaryPath"
   | "codexHomePath"
-  | "cursorBinaryPath"
-  | "cursorApiEndpoint"
-  | "devinBinaryPath"
   | "antigravityBinaryPath"
-  | "grokBinaryPath"
-  | "droidBinaryPath"
   | "openCodeBinaryPath"
-  | "openCodeServerUrl"
-  | "piBinaryPath"
-  | "piAgentDir"
-  | "ompBinaryPath"
-  | "ompAgentDir";
+  | "openCodeServerUrl";
 type ProviderInstallPasswordKey = "openCodeServerPassword";
 type ProviderInstallPasswordConfiguredKey = "openCodeServerPasswordConfigured";
 type ProviderInstallBooleanKey =
@@ -272,35 +263,6 @@ const PROVIDER_INSTALL_SETTINGS: readonly ProviderInstallSettings[] = [
     ],
   },
   {
-    provider: "cursor",
-    docs: [
-      { label: "Install", href: "https://docs.cursor.com/en/cli/installation" },
-      { label: "Update", href: "https://docs.cursor.com/en/cli/installation#updates" },
-      { label: "Config", href: "https://docs.cursor.com/en/cli/overview" },
-    ],
-    fields: [
-      {
-        kind: "text",
-        settingsKey: "cursorBinaryPath",
-        label: "Cursor binary path",
-        placeholder: "Cursor Agent or Cursor CLI path",
-        description: (
-          <>
-            Leave blank to use <code>cursor-agent</code> from your PATH. Cursor editor CLI paths are
-            accepted too.
-          </>
-        ),
-      },
-      {
-        kind: "text",
-        settingsKey: "cursorApiEndpoint",
-        label: "Cursor API endpoint",
-        placeholder: "https://api2.cursor.sh",
-        description: "Optional Cursor API endpoint override passed to `cursor-agent -e`.",
-      },
-    ],
-  },
-  {
     provider: "antigravity",
     docs: [
       { label: "Install", href: "https://antigravity.google/docs/cli-using" },
@@ -316,71 +278,6 @@ const PROVIDER_INSTALL_SETTINGS: readonly ProviderInstallSettings[] = [
         description: (
           <>
             Leave blank to use <code>agy</code> from your PATH.
-          </>
-        ),
-      },
-    ],
-  },
-  {
-    provider: "grok",
-    docs: [
-      { label: "Install", href: "https://docs.x.ai/build/overview" },
-      { label: "Headless", href: "https://docs.x.ai/build/cli/headless-scripting" },
-      { label: "Config", href: "https://docs.x.ai/build/overview" },
-    ],
-    fields: [
-      {
-        kind: "text",
-        settingsKey: "grokBinaryPath",
-        label: "Grok binary path",
-        placeholder: "Grok binary path",
-        description: (
-          <>
-            Leave blank to use <code>grok</code> from your PATH.
-          </>
-        ),
-      },
-    ],
-  },
-  {
-    provider: "droid",
-    docs: [
-      {
-        label: "Quickstart",
-        href: "https://docs.factory.ai/cli/getting-started/quickstart.md",
-      },
-    ],
-    fields: [
-      {
-        kind: "text",
-        settingsKey: "droidBinaryPath",
-        label: "Droid binary path",
-        placeholder: "droid",
-        description: (
-          <>
-            Leave blank to use <code>droid</code> from your PATH.
-          </>
-        ),
-      },
-    ],
-  },
-  {
-    provider: "devin",
-    docs: [
-      { label: "Install", href: "https://docs.devin.ai/cli" },
-      { label: "Commands", href: "https://docs.devin.ai/cli/reference/commands" },
-      { label: "Config", href: "https://docs.devin.ai/cli/reference/configuration/config-file" },
-    ],
-    fields: [
-      {
-        kind: "text",
-        settingsKey: "devinBinaryPath",
-        label: "Devin binary path",
-        placeholder: "devin",
-        description: (
-          <>
-            Leave blank to use <code>devin</code> from your PATH. Authenticate with{" "}
-            <code>devin auth login</code> or set WINDSURF_API_KEY.
           </>
         ),
       },
@@ -426,63 +323,6 @@ const PROVIDER_INSTALL_SETTINGS: readonly ProviderInstallSettings[] = [
         label: "OpenAI response WebSockets",
         description:
           "Use Opencode's experimental OpenAI response WebSocket transport for managed local servers.",
-      },
-    ],
-  },
-  {
-    provider: "pi",
-    docs: [
-      { label: "Install", href: "https://pi.dev/docs/latest" },
-      { label: "Update", href: "https://pi.dev/docs/latest/settings" },
-      { label: "Config", href: "https://pi.dev/docs/latest/settings" },
-    ],
-    fields: [
-      {
-        kind: "text",
-        settingsKey: "piBinaryPath",
-        label: "Pi binary path",
-        placeholder: "Pi binary path",
-        description: (
-          <>
-            Leave blank to use <code>pi</code> from your PATH.
-          </>
-        ),
-      },
-      {
-        kind: "text",
-        settingsKey: "piAgentDir",
-        label: "Pi agent directory",
-        placeholder: "Pi agent directory",
-        description: "Optional custom Pi agent directory for auth, models, skills, and commands.",
-      },
-    ],
-  },
-  {
-    provider: "omp",
-    docs: [
-      { label: "Docs", href: "https://omp.sh/docs" },
-      { label: "Install", href: "https://omp.sh/docs/quickstart" },
-      { label: "Source", href: "https://github.com/can1357/oh-my-pi" },
-    ],
-    fields: [
-      {
-        kind: "text",
-        settingsKey: "ompBinaryPath",
-        label: "Oh My Pi binary path",
-        placeholder: "Oh My Pi binary path",
-        description: (
-          <>
-            Leave blank to use <code>omp</code> from your PATH.
-          </>
-        ),
-      },
-      {
-        kind: "text",
-        settingsKey: "ompAgentDir",
-        label: "Oh My Pi agent directory",
-        placeholder: "Oh My Pi agent directory",
-        description:
-          "Optional custom Oh My Pi agent directory for auth, models, skills, and commands.",
       },
     ],
   },
@@ -871,8 +711,6 @@ function providerInstanceConfigKey(field: ProviderInstallField): string | null {
     case "codexHomePath":
     case "claudeHomePath":
       return "homePath";
-    case "cursorApiEndpoint":
-      return "apiEndpoint";
     case "openCodeServerUrl":
       return "serverUrl";
     case "openCodeServerPassword":
@@ -884,9 +722,6 @@ function providerInstanceConfigKey(field: ProviderInstallField): string | null {
     case "claudeEnableArtifacts":
     case "claudeConfirmColdCacheResume":
       return null;
-    case "piAgentDir":
-    case "ompAgentDir":
-      return "agentDir";
     default:
       return "binaryPath";
   }
@@ -950,7 +785,6 @@ function providerAccountIdentityFields(
       },
     ];
   }
-  if (provider === "pi" || provider === "omp") return [];
   return [
     {
       key: "profileDir",
@@ -1304,7 +1138,7 @@ function ProviderAccountsControl(props: {
                   "Set a directory to use a Claude config folder you already signed in to."}
             </span>
           ) : null}
-          {!isAccountProvider && provider !== "pi" && provider !== "omp" ? (
+          {!isAccountProvider ? (
             <label className="block sm:col-span-2">
               <span className="block text-ui-sm font-medium text-foreground">
                 Profile directory

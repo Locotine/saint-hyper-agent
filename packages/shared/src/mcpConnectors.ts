@@ -282,19 +282,10 @@ export function serverNameFromMcpConnectorMentionPath(path: string): string | nu
 }
 
 /**
- * Providers whose sessions receive connector servers. ACP agents that only
- * speak stdio MCP skip them at session start; Pi, Devin, and Antigravity never
- * receive them.
+ * Providers whose sessions receive connector servers. Antigravity never
+ * receives them.
  */
-const MCP_CONNECTOR_PROVIDERS = new Set([
-  "claudeAgent",
-  "codex",
-  "opencode",
-  "cursor",
-  "grok",
-  "droid",
-  "omp",
-]);
+const MCP_CONNECTOR_PROVIDERS = new Set(["claudeAgent", "codex", "opencode"]);
 
 export function providerSupportsMcpConnectors(provider: string): boolean {
   return MCP_CONNECTOR_PROVIDERS.has(provider);

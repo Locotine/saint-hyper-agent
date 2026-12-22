@@ -85,7 +85,6 @@ pub const STATIC_KEYBINDING_COMMANDS: &[&str] = &[
     "chat.newTerminal",
     "chat.newClaude",
     "chat.newCodex",
-    "chat.newCursor",
     "chat.split",
     "sidechat.toggle",
     "view.recent.next",
@@ -224,7 +223,6 @@ const DEFAULT_KEYBINDINGS: &[(&str, &str, Option<&str>)] = &[
     ("mod+shift+t", "chat.newTerminal", Some(TERMINAL_ESCAPE)),
     ("mod+alt+c", "chat.newClaude", Some(TERMINAL_ESCAPE)),
     ("mod+alt+x", "chat.newCodex", Some(TERMINAL_ESCAPE)),
-    ("mod+alt+r", "chat.newCursor", Some(TERMINAL_ESCAPE)),
     ("mod+\\", "chat.split", Some(TERMINAL_ESCAPE)),
     ("ctrl+tab", "view.recent.next", None),
     ("ctrl+shift+tab", "view.recent.previous", None),
@@ -1116,7 +1114,7 @@ fn legacy_command_alias(command: &str) -> Option<&'static str> {
 }
 
 fn is_retired_legacy_command(command: &str) -> bool {
-    if command == "chat.newGemini" {
+    if matches!(command, "chat.newGemini" | "chat.newCursor") {
         return true;
     }
     let rest = command.strip_prefix("composer.").unwrap_or(command);
@@ -1132,7 +1130,6 @@ const CREATION_COMMANDS_WITH_TERMINAL_ESCAPE: &[&str] = &[
     "chat.newTerminal",
     "chat.newClaude",
     "chat.newCodex",
-    "chat.newCursor",
     "chat.split",
 ];
 

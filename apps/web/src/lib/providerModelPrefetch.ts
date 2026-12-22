@@ -33,19 +33,7 @@ import {
 
 export type ProviderModelPrefetchSettings = Pick<
   AppSettings,
-  | "defaultProvider"
-  | "claudeBinaryPath"
-  | "cursorBinaryPath"
-  | "cursorApiEndpoint"
-  | "devinBinaryPath"
-  | "antigravityBinaryPath"
-  | "grokBinaryPath"
-  | "droidBinaryPath"
-  | "openCodeBinaryPath"
-  | "piBinaryPath"
-  | "piAgentDir"
-  | "ompBinaryPath"
-  | "ompAgentDir"
+  "defaultProvider" | "claudeBinaryPath" | "antigravityBinaryPath" | "openCodeBinaryPath"
 > &
   Partial<
     Pick<
@@ -64,21 +52,12 @@ export type ProviderModelPrefetchSettings = Pick<
 /**
  * Providers whose model catalogs are runtime-discovered (not static) and thus
  * need warming before the picker can show anything beyond the static fallback.
- * Droid is excluded: its discovery spins a disposable ACP session per model,
- * so it warms only on explicit new-thread intent.
  */
-export const NEW_THREAD_MODEL_PREFETCH_PROVIDERS: ReadonlyArray<Exclude<ProviderKind, "droid">> = [
+export const NEW_THREAD_MODEL_PREFETCH_PROVIDERS: ReadonlyArray<ProviderKind> = [
   "codex",
   "claudeAgent",
-  "cursor",
   "antigravity",
-  "grok",
   "opencode",
-  "pi",
-  "devin",
-  // One global `omp models` spawn, not per-model sessions like Droid — safe to
-  // keep warm across hover/mount prefetches.
-  "omp",
 ];
 
 /** Warm results stay fresh for 30 minutes; the interactive staleTime is 15min. */
@@ -209,40 +188,9 @@ export function providerModelsPrefetchQueryOptions(input: {
         accountId: optionString("accountId"),
         priority,
       });
-    case "cursor":
-      return providerModelsQueryOptions({
-        provider: "cursor",
-        instanceId,
-        binaryPath: optionString("binaryPath"),
-        apiEndpoint: optionString("apiEndpoint"),
-        priority,
-      });
-    case "devin":
-      return providerModelsQueryOptions({
-        provider: "devin",
-        instanceId,
-        binaryPath: optionString("binaryPath"),
-        cwd,
-        priority,
-      });
     case "antigravity":
       return providerModelsQueryOptions({
         provider: "antigravity",
-        instanceId,
-        binaryPath: optionString("binaryPath"),
-        cwd,
-        priority,
-      });
-    case "grok":
-      return providerModelsQueryOptions({
-        provider: "grok",
-        instanceId,
-        binaryPath: optionString("binaryPath"),
-        priority,
-      });
-    case "droid":
-      return providerModelsQueryOptions({
-        provider: "droid",
         instanceId,
         binaryPath: optionString("binaryPath"),
         cwd,
@@ -254,25 +202,6 @@ export function providerModelsPrefetchQueryOptions(input: {
         instanceId,
         binaryPath: optionString("binaryPath"),
         cwd,
-        priority,
-      });
-    case "pi":
-      return providerModelsQueryOptions({
-        provider: "pi",
-        instanceId,
-        binaryPath: optionString("binaryPath"),
-        agentDir: optionString("agentDir"),
-        cwd,
-        priority,
-      });
-    case "omp":
-      // OMP's catalog is global (`omp models` is not project-scoped), so the
-      // prefetch lands on the cwd-agnostic key the startup warmer writes.
-      return providerModelsQueryOptions({
-        provider: "omp",
-        instanceId,
-        binaryPath: optionString("binaryPath"),
-        agentDir: optionString("agentDir"),
         priority,
       });
   }
@@ -317,9 +246,7 @@ export function prefetchProviderModelsForNewThread(
   },
 ): void {
   const cwd = input.cwd ?? null;
-  const providers = (input.providers ?? NEW_THREAD_MODEL_PREFETCH_PROVIDERS).filter(
-    (provider) => provider !== "droid",
-  );
+  const providers = input.providers ?? NEW_THREAD_MODEL_PREFETCH_PROVIDERS;
 
   for (const provider of providers) {
     const instanceId =
@@ -336,10 +263,7 @@ export function prefetchProviderModelsForNewThread(
     void queryClient.prefetchQuery({
       ...modelsOptions,
       ...(provider === "codex" || provider === "claudeAgent" ? { retry: 0 } : {}),
-      staleTime:
-        provider === "devin"
-          ? (query) => (query.state.data?.error ? 0 : NEW_THREAD_MODEL_PREFETCH_STALE_TIME_MS)
-          : NEW_THREAD_MODEL_PREFETCH_STALE_TIME_MS,
+      staleTime: NEW_THREAD_MODEL_PREFETCH_STALE_TIME_MS,
       gcTime: NEW_THREAD_MODEL_PREFETCH_GC_TIME_MS,
     });
 
@@ -372,41 +296,8 @@ export function prefetchProviderModelsForNewThread(
 }
 
 /**
- * Warm Droid's model catalog on explicit new-thread intent only. Droid
- * discovery spins a disposable ACP session per model (expensive), so it must
- * never run from idle project focus.
- */
-export function prefetchDroidModelsForNewThread(
-  queryClient: QueryClient,
-  input: {
-    settings: ProviderModelPrefetchSettings;
-    cwd?: string | null;
-    instanceId?: ProviderInstanceId;
-  },
-): void {
-  const cwd = input.cwd ?? null;
-  void queryClient.prefetchQuery({
-    ...providerModelsPrefetchQueryOptions({
-      provider: "droid",
-      instanceId: input.instanceId ?? "droid",
-      settings: input.settings,
-      cwd,
-      priority: "prefetch",
-    }),
-    staleTime: NEW_THREAD_MODEL_PREFETCH_STALE_TIME_MS,
-    gcTime: NEW_THREAD_MODEL_PREFETCH_GC_TIME_MS,
-  });
-  void queryClient.prefetchQuery({
-    ...providerComposerCapabilitiesQueryOptions("droid", input.instanceId ?? "droid"),
-    retry: 0,
-    gcTime: NEW_THREAD_MODEL_PREFETCH_GC_TIME_MS,
-  });
-}
-
-/**
  * Warm every visible provider for the next new thread: the selected provider
- * first, hidden/disabled/confirmed-uninstalled providers skipped, Droid only on
- * explicit intent. Provider availability mirrors the model picker on main
+ * first, hidden/disabled/confirmed-uninstalled providers skipped. Provider availability mirrors the model picker on main
  * (#652): the picker lists only `status.available` providers, so warming a
  * provider that is confirmed absent would only produce failing spawns.
  */
@@ -432,7 +323,6 @@ export function prefetchModelsForNewThread(
     hasExplicitWorktreePath?: boolean;
     fresh?: boolean;
     envMode?: DraftThreadEnvMode | null;
-    includeDroid?: boolean;
   },
 ): void {
   const configuredProviderInstances = getProviderInstanceOptions({
@@ -520,12 +410,9 @@ export function prefetchModelsForNewThread(
     return true;
   };
   const providers = NEW_THREAD_MODEL_PREFETCH_PROVIDERS.filter(isProviderWarmable);
-  const orderedProviders =
-    selectedProvider === "droid" || !isProviderWarmable(selectedProvider)
-      ? providers
-      : [selectedProvider, ...providers.filter((provider) => provider !== selectedProvider)];
-  const shouldWarmSelectedDroid =
-    input.includeDroid === true && selectedProvider === "droid" && isProviderWarmable("droid");
+  const orderedProviders = !isProviderWarmable(selectedProvider)
+    ? providers
+    : [selectedProvider, ...providers.filter((provider) => provider !== selectedProvider)];
   const desiredModelQueryKeys = orderedProviders.map(
     (provider) =>
       providerModelsPrefetchQueryOptions({
@@ -535,16 +422,6 @@ export function prefetchModelsForNewThread(
         cwd,
       }).queryKey,
   );
-  if (shouldWarmSelectedDroid) {
-    desiredModelQueryKeys.push(
-      providerModelsPrefetchQueryOptions({
-        provider: "droid",
-        instanceId: selectedProviderInstanceId,
-        settings: input.settings,
-        cwd,
-      }).queryKey,
-    );
-  }
   const selectedModelQueryKey = desiredModelQueryKeys.find(
     (queryKey) => queryKey[2] === selectedProvider,
   );
@@ -567,13 +444,6 @@ export function prefetchModelsForNewThread(
       ),
   });
 
-  if (shouldWarmSelectedDroid) {
-    prefetchDroidModelsForNewThread(queryClient, {
-      settings: input.settings,
-      cwd,
-      instanceId: selectedProviderInstanceId,
-    });
-  }
   prefetchProviderModelsForNewThread(queryClient, {
     settings: input.settings,
     cwd,

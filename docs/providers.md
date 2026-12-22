@@ -26,18 +26,17 @@ calls can still fill the window within a single turn and pause for native compac
 
 ## Supported providers
 
-| Provider                       | What Saint connects to                                         |
-| ------------------------------ | -------------------------------------------------------------- |
-| Claude Code                    | Your installed Claude Code runtime and authenticated account   |
-| Codex                          | Your installed and authenticated Codex CLI                     |
-| OpenCode                       | Your local OpenCode runtime and configured model providers     |
-| Cursor                         | Your local Cursor agent runtime and account                    |
-| [Devin](https://docs.devin.ai) | Your installed and authenticated Devin CLI                     |
-| Antigravity                    | Your installed and authenticated Antigravity CLI               |
-| Grok Build                     | Your configured Grok Build runtime and access                  |
-| Pi                             | Pi and the model providers configured through it               |
-| Oh My Pi                       | Your installed Oh My Pi runtime and configured model providers |
-| Factory Droid                  | Your installed and authenticated Droid runtime                 |
+| Provider    | What Saint connects to                                       |
+| ----------- | ------------------------------------------------------------ |
+| Claude Code | Your installed Claude Code runtime and authenticated account |
+| Codex       | Your installed and authenticated Codex CLI                   |
+| OpenCode    | Your local OpenCode runtime and configured model providers   |
+| Antigravity | Your installed and authenticated Antigravity CLI             |
+
+Saint supports these four providers only. Older data that names a provider Saint no longer supports
+(Cursor, Devin, Droid, Grok, Oh My Pi, or Pi) stays readable: its threads continue on Codex with
+Codex's default model, and its settings and accounts are ignored. An agent that asks the Saint
+gateway for one of them gets an error that lists the supported providers.
 
 Provider availability can differ between the current stable release and development builds. Use the
 provider settings in your installed Saint version as the authoritative list for that build.
@@ -150,18 +149,6 @@ Slow Git work in one workspace leaves other workspaces free to progress. Recover
 completed captures and undo outcomes; an interrupted operation with an uncertain outcome
 is reported for inspection instead of automatically changing the workspace again.
 
-Pi preserves separate assistant messages within a turn, including progress before tool calls
-and the final response. Reasoning items also end with their SDK message. Retries start new
-message items while the overall turn remains active until Pi settles. This applies to newly
-received messages; previously stored concatenated replies are not rewritten.
-
-Devin ACP subagents and background shells use the existing task and subagent controls. Their
-activity stays with the launching turn and child thread, including nested work that continues
-after the parent response ends. Stopping one task leaves the parent and sibling tasks running.
-A local stop remains subject to a later native completion; after restart, session replay can
-restore the original ownership and correct the recorded outcome. If native resume fails, Saint
-reports that the old task can no longer be tracked or controlled rather than claiming it completed.
-
 Claude's readable reasoning appears as compact progress text between tool actions while it works.
 Open a reasoning row to read its available detail. This text comes from the running provider;
 Saint does not make another model request to generate it. Models that do not return readable
@@ -211,8 +198,7 @@ limitation. Changing only the Windows launcher would not change WSL guest schedu
 
 The setting is read at process launch; already running agents and their children are not
 reprioritized. Restart existing sessions after changing it to apply consistently. Providers
-that launch a process per turn pick it up on the next launch. Pi's SDK runs inside the server,
-so its supervised shell commands receive the priority selected when that session started.
+that launch a process per turn pick it up on the next launch.
 An externally managed OpenCode server must be configured by its operator.
 
 The Saint server, terminals opened by the user, Git checkpoint helpers, and brief version,
@@ -284,12 +270,6 @@ Providers expose different selection models:
 
 Saint normalizes these choices into the composer where possible without pretending that every
 provider has identical capabilities.
-
-OMP's internal sub-agent roles are not user-selectable models. Saint discovers the runtime's
-model catalog without reading `modelRoles` from repository configuration. A stale saved `role:`
-selection that the runtime does not advertise requires an explicit model choice; Saint does
-not silently substitute another model or account. Concrete model selections saved by the old
-role picker retain their model, account and thinking options, including custom selectors.
 
 Claude Code may discover a model under an alias while reporting its concrete model ID separately.
 For a release newer than Saint's catalog, the picker shows the concrete ID. Agent Gateway accepts
@@ -623,7 +603,7 @@ link in its reply.
 
 Provider settings can define multiple independently routed instances of any supported provider.
 Each enabled instance receives a stable command in newly opened or restarted Saint terminals, for
-example `claude-work`, `codex-personal`, or `pi-team`. The command is an executable shim on `PATH`,
+example `claude-work`, `codex-personal`, or `opencode-team`. The command is an executable shim on `PATH`,
 not a zsh or bash function, so it behaves consistently from zsh, bash, fish, shell scripts, and
 child processes. Bare commands such as `claude` and `codex` keep their existing meaning.
 
@@ -633,15 +613,10 @@ scoped to Saint terminals; Saint does not edit `.zshrc`, `.bashrc`, or other glo
 
 Use **Import directory** in the desktop provider settings to reference an existing provider account
 directory. Import is non-destructive: Saint does not move or copy the selected directory. Known
-provider roots use their native setting (`CODEX_HOME`, Claude's config directory, or Pi's agent
+provider roots use their native setting (`CODEX_HOME` or Claude's config
 directory); other providers use the profile-directory mapping shown in settings. Remote browser
 sessions can create the same profile manually because a browser cannot safely pick a directory on
 the server machine.
-
-A non-default Oh My Pi instance, or one with its own environment, runs under a private home in the
-Saint state directory and does not inherit ambient provider credentials, like Pi. **Agent
-directory** (or the profile directory) sets `PI_CODING_AGENT_DIR`. Sessions, forks, model and command
-discovery, imported history, and the instance's terminal command all use that account.
 
 Saint does not renew Claude logins in the background. Health checks and fallback usage reads ask a
 short Claude session that sends no message rather than spawning `claude auth status`.
@@ -660,21 +635,14 @@ The login runs in an empty directory on the Saint server machine, rather than in
 Browser/remote clients still need to complete the provider's browser or device authorization on the
 appropriate machine. Saint never submits browser credentials or accepts consent prompts for you.
 
-| Provider      | Entry point                     | Human steps                                                 |
-| ------------- | ------------------------------- | ----------------------------------------------------------- |
-| Codex         | `codex login`                   | Browser/account authorization                               |
-| Claude        | `claude auth login`             | Login method, browser/Apple/organization authorization      |
-| Cursor        | `cursor-agent login`            | Cursor browser authorization                                |
-| Devin         | `devin auth login`              | Devin/Windsurf/enterprise login selection and authorization |
-| Antigravity   | `agy`                           | Startup sign-in and any system credential-store consent     |
-| Grok          | `grok login`                    | Browser or displayed authorization steps                    |
-| Factory Droid | `droid`                         | Startup prompts and browser/device pairing                  |
-| OpenCode      | `opencode auth login`           | Model provider selection and OAuth or API-key onboarding    |
-| Pi            | `pi`, then **Sign-in options**  | Startup prompts followed by model provider selection        |
-| Oh My Pi      | `omp`, then **Sign-in options** | Startup prompts followed by OAuth/key selection             |
+| Provider    | Entry point           | Human steps                                              |
+| ----------- | --------------------- | -------------------------------------------------------- |
+| Codex       | `codex login`         | Browser/account authorization                            |
+| Claude      | `claude auth login`   | Login method, browser/Apple/organization authorization   |
+| Antigravity | `agy`                 | Startup sign-in and any system credential-store consent  |
+| OpenCode    | `opencode auth login` | Model provider selection and OAuth or API-key onboarding |
 
-Pi-family **Sign-in options** sends the native `/login` TUI command after you have completed startup
-prompts. It is never passed as a model prompt. OpenCode accounts configured for an external server
+OpenCode accounts configured for an external server
 must authenticate on that server; Saint reports this instead of changing a local account.
 
 For local OpenCode sign-in, Saint checks `auth login --help` and adds `--standalone` when supported.
@@ -683,7 +651,7 @@ to another account's background service. Legacy CLIs keep `auth login`. Authenti
 use the embedded renderer's terminal and color capabilities, including when the server inherited
 `TERM=dumb` or `NO_COLOR`.
 
-For non-default native Devin, Antigravity, and Droid accounts, the first launch saves isolated home
+For non-default native Antigravity accounts, the first launch saves isolated home
 and credential-directory environment settings so later managed sessions and health checks use the
 same account as the login. Imported directories and explicit environment values retain precedence.
 These account environments block ambient API credentials; explicitly configured secrets remain
@@ -711,17 +679,11 @@ retried. Reconnecting to a completed attempt does not launch it again; use a new
 to retry. Saint only reports **Authenticated** when the account's server health check confirms it;
 providers without a verifiable login-status probe can continue to show an unknown status.
 
-Entry points checked against provider documentation and the installed Pi CLI source on 2026-10-02:
+Entry points checked against provider documentation on 2026-10-02:
 [Codex](https://developers.openai.com/codex/cli/reference#codex-login),
 [Claude](https://code.claude.com/docs/en/cli-reference),
-[Cursor](https://cursor.com/docs/cli/reference/authentication),
-[Devin](https://docs.devin.ai/cli/enterprise/devin-auth),
 [Antigravity](https://www.antigravity.google/docs/cli/install/),
-[Grok](https://github.com/xai-org/grok-build/blob/main/crates/codegen/xai-grok-pager/docs/user-guide/02-authentication.md),
-[Droid](https://docs.factory.com/droid-cli/quickstart),
-[OpenCode](https://opencode.ai/docs/cli/),
-[Pi](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/README.md),
-[Oh My Pi](https://github.com/can1357/oh-my-pi/blob/main/docs/providers.md).
+[OpenCode](https://opencode.ai/docs/cli/).
 Actual provider authentication and packaged Windows behavior require separate qualification; the
 launch tests use disposable CLI fixtures and do not authenticate personal accounts.
 

@@ -43,7 +43,7 @@ function role(row: ResourceProcess, rootPid: number, bundle: string): string {
   if (row.pid === rootPid) return "app-main";
   const name = basename(row.executable).toLowerCase();
   if (/^(?:cua-driver|appsnap|app-snap)$/.test(name)) return "native-helper";
-  if (/^(?:codex|claude|cursor-agent|agent|opencode|agy|grok|droid|devin|pi)$/.test(name)) {
+  if (/^(?:codex|claude|opencode|agy)$/.test(name)) {
     return "provider";
   }
   if (

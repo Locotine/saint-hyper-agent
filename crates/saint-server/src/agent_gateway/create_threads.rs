@@ -145,10 +145,7 @@ async fn create_thread(state: &Arc<AppState>, caller: &GatewayCaller, args: &Val
             // TypeScript `buildModelSelection` without a fallback selection.
             let model = match read_string(args, "model", false)? {
                 Some(model) => model,
-                None => match provider.as_str() {
-                    "pi" | "omp" => None,
-                    other => crate::rpc::features::flow_fallback_model(other),
-                }
+                None => crate::rpc::features::flow_fallback_model(&provider)
                 .map(ToString::to_string)
                 .ok_or_else(|| {
                     ToolFailure::Text(format!(
@@ -1685,8 +1682,8 @@ mod tests {
             .unwrap_or_else(|_| result["content"][0]["text"].clone())
     }
 
-    fn grok() -> Value {
-        json!({ "provider": "grok", "model": "grok-4.6", "options": { "reasoningEffort": "high" } })
+    fn agy() -> Value {
+        json!({ "provider": "antigravity", "model": "Gemini 3.1 Pro", "options": { "reasoningEffort": "high" } })
     }
 
     #[tokio::test]
@@ -1701,8 +1698,8 @@ mod tests {
         let args = json!({
             "requestId": "req-1",
             "threads": [
-                { "prompt": "Write the docs", "target": grok() },
-                { "prompt": "Fix tests", "title": "Tests", "target": grok(), "environment": "worktree" },
+                { "prompt": "Write the docs", "target": agy() },
+                { "prompt": "Fix tests", "title": "Tests", "target": agy(), "environment": "worktree" },
             ],
         });
         let created = body_of(&call_as(&state, "t-1", "saint_create_threads", args.clone()).await);
@@ -1745,7 +1742,7 @@ mod tests {
                 &state,
                 "t-1",
                 "saint_create_threads",
-                json!({ "requestId": "req-2", "threads": [{ "prompt": "x", "target": grok() }] }),
+                json!({ "requestId": "req-2", "threads": [{ "prompt": "x", "target": agy() }] }),
             )
             .await,
         );
@@ -1756,7 +1753,7 @@ mod tests {
                 &state,
                 "t-1",
                 "saint_create_threads",
-                json!({ "requestId": "req-1", "threads": [{ "prompt": "other", "target": grok() }] }),
+                json!({ "requestId": "req-1", "threads": [{ "prompt": "other", "target": agy() }] }),
             )
             .await,
         );
@@ -1780,8 +1777,8 @@ mod tests {
                 json!({
                     "requestId": "req-3",
                     "threads": [
-                        { "prompt": "first", "target": grok() },
-                        { "prompt": "second", "target": grok(), "projectId": "p-2", "environment": "worktree" },
+                        { "prompt": "first", "target": agy() },
+                        { "prompt": "second", "target": agy(), "projectId": "p-2", "environment": "worktree" },
                     ],
                 }),
             )
@@ -1826,7 +1823,7 @@ mod tests {
                 &state,
                 "t-1",
                 "saint_create_thread",
-                json!({ "requestId": "one", "prompt": "Solo task", "provider": "grok", "model": "grok-4.6", "options": { "reasoningEffort": "low" } }),
+                json!({ "requestId": "one", "prompt": "Solo task", "provider": "antigravity", "model": "Gemini 3.1 Pro", "options": { "reasoningEffort": "low" } }),
             )
             .await,
         );
@@ -1852,7 +1849,7 @@ mod tests {
             &state,
             "t-2",
             "saint_create_threads",
-            json!({ "requestId": "r", "threads": [{ "prompt": "x", "target": grok(), "runtimeMode": "full-access" }] }),
+            json!({ "requestId": "r", "threads": [{ "prompt": "x", "target": agy(), "runtimeMode": "full-access" }] }),
         )
         .await;
         assert_eq!(
@@ -1863,7 +1860,7 @@ mod tests {
             &state,
             "t-2",
             "saint_create_threads",
-            json!({ "requestId": "r", "threads": [{ "prompt": "x", "target": grok(), "branchName": "b" }] }),
+            json!({ "requestId": "r", "threads": [{ "prompt": "x", "target": agy(), "branchName": "b" }] }),
         )
         .await;
         assert!(branch["content"][0]["text"]

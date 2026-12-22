@@ -12,21 +12,10 @@ use regex::Regex;
 use rusqlite::Connection;
 use serde_json::{json, Value};
 
+use crate::provider_instances::PROVIDER_KINDS;
+
 /// TypeScript `SKILL_RESULT_LIMIT`.
 const SKILL_RESULT_LIMIT: usize = 12;
-/// TypeScript `ProviderKind`.
-const PROVIDER_KINDS: &[&str] = &[
-    "codex",
-    "claudeAgent",
-    "cursor",
-    "antigravity",
-    "grok",
-    "droid",
-    "opencode",
-    "pi",
-    "devin",
-    "omp",
-];
 /// TypeScript `BUILT_IN_COMPOSER_SLASH_COMMANDS` (`@saint/shared/composerSlashCommands`).
 const BUILT_IN_COMPOSER_SLASH_COMMANDS: &[&str] = &[
     "clear",
@@ -269,22 +258,10 @@ fn infer_provider_from_instance(instance_id: &str) -> Option<&'static str> {
         "claudeAgent"
     } else if starts(&["codex"]) {
         "codex"
-    } else if starts(&["cursor"]) {
-        "cursor"
     } else if starts(&["antigravity", "gemini", "agy"]) {
         "antigravity"
-    } else if starts(&["grok"]) {
-        "grok"
-    } else if starts(&["droid"]) {
-        "droid"
     } else if starts(&["opencode", "open_code", "kilo"]) {
         "opencode"
-    } else if starts(&["omp"]) {
-        "omp"
-    } else if starts(&["pi"]) {
-        "pi"
-    } else if starts(&["devin"]) {
-        "devin"
     } else {
         return None;
     })
@@ -298,18 +275,8 @@ fn infer_provider_from_model(model: &str) -> &'static str {
         "claudeAgent"
     } else if has(&["gemini", "antigravity"]) {
         "antigravity"
-    } else if has(&["grok"]) {
-        "grok"
-    } else if has(&["droid"]) {
-        "droid"
-    } else if has(&["devin"]) {
-        "devin"
     } else if has(&["opencode", "open_code", "kilo"]) {
         "opencode"
-    } else if has(&["cursor"]) {
-        "cursor"
-    } else if lower.starts_with("pi/") || lower.contains("/pi/") {
-        "pi"
     } else {
         "codex"
     }
@@ -321,6 +288,10 @@ pub(crate) fn normalize_provider_kind(value: Option<&str>, model: Option<&str>) 
     if let Some(provider) = non_empty(value) {
         if let Some(kind) = infer_provider_from_instance(provider) {
             return kind;
+        }
+        // Usage recorded by a provider Saint dropped belongs to none of the current ones.
+        if saint_contracts::is_removed_provider_reference(provider) {
+            return "unknown";
         }
     }
     non_empty(model).map_or("unknown", infer_provider_from_model)
@@ -1059,6 +1030,10 @@ mod tests {
             "codex"
         );
         assert_eq!(normalize_provider_kind(None, None), "unknown");
+        assert_eq!(
+            normalize_provider_kind(Some("grok"), Some("grok-4.6")),
+            "unknown"
+        );
         assert_eq!(normalize_provider_instance_id(Some("9bad")), "unknown");
         assert_eq!(tz_modifier(-330), "-05:30");
     }

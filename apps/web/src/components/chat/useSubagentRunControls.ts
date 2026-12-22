@@ -9,7 +9,6 @@ import { useHostHandle } from "~/hosts/hostScope";
 import { useCallback } from "react";
 
 import { newCommandId } from "~/lib/utils";
-import { getThreadFromState } from "../../threadDerivation";
 
 import { toastManager } from "../ui/toast";
 
@@ -46,8 +45,7 @@ export function useSubagentRunControls(stripSourceThreadId: ThreadId | null) {
     [chatHost, stripSourceThreadId],
   );
 
-  // Devin tasks can outlive the parent turn and use the existing task-stop command.
-  // Other providers resolve the child through their targeted interrupt seam.
+  // Providers resolve the child through their targeted interrupt seam.
   // Target the canonical child id derived from the strip source thread —
   // item.threadId can still be the raw tool_use_id while client-side thread
   // resolution lags, which the server would reject as an unknown thread.
@@ -56,24 +54,6 @@ export function useSubagentRunControls(stripSourceThreadId: ThreadId | null) {
       const api = chatHost.api();
       if (!api || !stripSourceThreadId) return;
       try {
-        const snapshot = chatHost.store.getState();
-        let owner = getThreadFromState(snapshot, stripSourceThreadId);
-        const visited = new Set<ThreadId>();
-        while (owner && !owner.session && owner.parentThreadId && !visited.has(owner.id)) {
-          visited.add(owner.id);
-          owner = getThreadFromState(snapshot, owner.parentThreadId);
-        }
-        const provider = owner?.session?.provider;
-        if (provider === "devin") {
-          await api.orchestration.dispatchCommand({
-            type: "thread.task.stop",
-            commandId: newCommandId(),
-            threadId: owner?.id ?? stripSourceThreadId,
-            taskId: item.providerThreadId,
-            createdAt: new Date().toISOString(),
-          });
-          return;
-        }
         await api.orchestration.dispatchCommand({
           type: "thread.turn.interrupt",
           requestedBy: "user",

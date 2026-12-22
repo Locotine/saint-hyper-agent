@@ -88,22 +88,11 @@ describe("composer mention reference filtering", () => {
     const refactorCode = { name: "refactor-code", path: "/skills/refactor-code/SKILL.md" };
 
     expect(
-      filterPromptSkillReferences(
-        "Use $check-code and /refactor-code",
-        [checkCode, refactorCode],
-        "codex",
-      ),
+      filterPromptSkillReferences("Use $check-code and /refactor-code", [checkCode, refactorCode]),
     ).toEqual([checkCode, refactorCode]);
-    expect(
-      filterPromptSkillReferences("Use $check-code", [checkCode, refactorCode], "codex"),
-    ).toEqual([checkCode]);
-  });
-
-  it("uses pi's explicit skill prefix when filtering pi skill references", () => {
-    const skill = { name: "planner", path: "/skills/planner/SKILL.md" };
-
-    expect(filterPromptSkillReferences("Use /planner", [skill], "pi")).toEqual([]);
-    expect(filterPromptSkillReferences("Use /skill:planner", [skill], "pi")).toEqual([skill]);
+    expect(filterPromptSkillReferences("Use $check-code", [checkCode, refactorCode])).toEqual([
+      checkCode,
+    ]);
   });
 });
 

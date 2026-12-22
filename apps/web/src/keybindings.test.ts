@@ -428,11 +428,6 @@ const DEFAULT_BINDINGS = compile([
     whenAst: whenModChordAllowed,
   },
   {
-    shortcut: modShortcut("r", { altKey: true }),
-    command: "chat.newCursor",
-    whenAst: whenModChordAllowed,
-  },
-  {
     shortcut: ctrlShortcut("tab"),
     command: "view.recent.next",
   },

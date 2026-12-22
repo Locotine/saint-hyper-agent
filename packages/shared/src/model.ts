@@ -5,42 +5,24 @@ import {
   MODEL_CAPABILITIES_INDEX,
   MODEL_OPTIONS_BY_PROVIDER,
   MODEL_SLUG_ALIASES_BY_PROVIDER,
-  OMP_THINKING_LEVEL_OPTIONS,
   type AntigravityModelOptions,
   type ClaudeApiEffort,
   type ClaudeModelOptions,
   type ClaudeCodeEffort,
-  type CursorModelOptions,
-  type GrokModelOptions,
-  type GrokReasoningEffort,
   type ModelCapabilities,
   type ModelSelection,
   type ModelSlug,
   type OpenCodeModelOptions,
-  type ProviderModelDescriptor,
-  type ProviderModelVariantDescriptor,
   type ProviderOptionDescriptor,
   type ProviderOptionSelection,
-  type PiModelOptions,
-  type PiThinkingLevel,
-  type OmpModelOptions,
-  type OmpThinkingLevel,
   type ProviderKind,
-  type ProviderWithDefaultModel,
 } from "@saint/contracts";
 
 const MODEL_SLUG_SET_BY_PROVIDER: Record<ProviderKind, ReadonlySet<ModelSlug>> = {
   claudeAgent: new Set(MODEL_OPTIONS_BY_PROVIDER.claudeAgent.map((option) => option.slug)),
   codex: new Set(MODEL_OPTIONS_BY_PROVIDER.codex.map((option) => option.slug)),
-  cursor: new Set(MODEL_OPTIONS_BY_PROVIDER.cursor.map((option) => option.slug)),
   antigravity: new Set<ModelSlug>(),
-  grok: new Set(MODEL_OPTIONS_BY_PROVIDER.grok.map((option) => option.slug)),
-  droid: new Set(MODEL_OPTIONS_BY_PROVIDER.droid.map((option) => option.slug)),
   opencode: new Set(MODEL_OPTIONS_BY_PROVIDER.opencode.map((option) => option.slug)),
-  pi: new Set<ModelSlug>(),
-  // Devin's built-in list is intentionally empty; its CLI supplies the live catalog.
-  devin: new Set<ModelSlug>(),
-  omp: new Set<ModelSlug>(),
 };
 
 export interface SelectableModelOption {
@@ -78,16 +60,6 @@ export function supportsAutoEffortRouting(
   ).length;
   return cacheSafeCount >= 2;
 }
-const PI_THINKING_LEVEL_SET = new Set<PiThinkingLevel>([
-  "off",
-  "minimal",
-  "low",
-  "medium",
-  "high",
-  "xhigh",
-  "max",
-]);
-const OMP_THINKING_LEVEL_SET = new Set<OmpThinkingLevel>(OMP_THINKING_LEVEL_OPTIONS);
 export const EMPTY_MODEL_CAPABILITIES: ModelCapabilities = {
   reasoningEffortLevels: [],
   supportsFastMode: false,
@@ -104,22 +76,17 @@ export function getModelOptions(provider: ProviderKind = "codex") {
   return MODEL_OPTIONS_BY_PROVIDER[provider];
 }
 
-function hasDefaultModel(provider: ProviderKind): provider is ProviderWithDefaultModel {
-  return provider !== "pi" && provider !== "omp";
+export function getDefaultModel(provider: ProviderKind = "codex"): ModelSlug {
+  return DEFAULT_MODEL_BY_PROVIDER[provider];
 }
 
-export function getDefaultModel(provider: "pi"): null;
-export function getDefaultModel(provider?: ProviderWithDefaultModel): ModelSlug;
-export function getDefaultModel(provider: ProviderKind): ModelSlug | null;
-export function getDefaultModel(provider: ProviderKind = "codex"): ModelSlug | null {
-  return hasDefaultModel(provider) ? DEFAULT_MODEL_BY_PROVIDER[provider] : null;
-}
-
-const MODEL_NAME_BY_SLUG = new Map(
-  Object.values(MODEL_OPTIONS_BY_PROVIDER)
+const MODEL_NAME_BY_SLUG = new Map([
+  ...Object.values(MODEL_OPTIONS_BY_PROVIDER)
     .flat()
     .map((option) => [option.slug.toLowerCase(), option.name] as const),
-);
+  // Claude subagents report the dated id, which the catalog does not list.
+  ["claude-haiku-4-5-20251001", "Claude Haiku 4.5"] as const,
+]);
 
 const MODEL_TOKEN_DISPLAY_NAMES: Readonly<Record<string, string>> = {
   deepseek: "DeepSeek",
@@ -144,8 +111,6 @@ const MODEL_FAMILY_TOKENS: ReadonlySet<string> = new Set([
   "claude",
   "codex",
   "composer",
-  "cursor",
-  "devin",
   "gemini",
   "grok",
   "inkling",
@@ -244,34 +209,6 @@ export function formatModelDisplayName(model: string | null | undefined): string
   return MODEL_NAME_BY_SLUG.get(normalized.toLowerCase()) ?? humanizeModelSlug(normalized);
 }
 
-// ── Effort helpers ────────────────────────────────────────────────────
-
-export function parseCursorCliReasoningEffort(model: string): string | undefined {
-  const tokens = model.trim().toLowerCase().split("-");
-  for (let index = tokens.length - 1; index >= 0; index -= 1) {
-    const token = tokens[index];
-    if (!token) {
-      continue;
-    }
-    if (token === "xhigh") {
-      return "xhigh";
-    }
-    if (token === "high" && tokens[index - 1] === "extra") {
-      return "xhigh";
-    }
-    if (
-      token === "max" ||
-      token === "none" ||
-      token === "low" ||
-      token === "medium" ||
-      token === "high"
-    ) {
-      return token;
-    }
-  }
-  return undefined;
-}
-
 export function hasEffortLevel(caps: ModelCapabilities, value: string): boolean {
   return caps.reasoningEffortLevels.some((l) => l.value === value);
 }
@@ -286,98 +223,6 @@ export function hasContextWindowOption(caps: ModelCapabilities, value: string): 
 
 export function getDefaultContextWindow(caps: ModelCapabilities): string | null {
   return caps.contextWindowOptions.find((option) => option.isDefault)?.value ?? null;
-}
-
-const DEVIN_STATIC_MODEL_VARIANTS: Readonly<
-  Record<string, ReadonlyArray<ProviderModelVariantDescriptor>>
-> = {
-  "swe-1-6": [
-    { model: "swe-1-6", fastMode: false },
-    { model: "swe-1-6-fast", fastMode: true },
-  ],
-  "swe-1-7": [
-    { model: "swe-1-7", fastMode: false },
-    { model: "swe-1-7-lightning", fastMode: true },
-  ],
-};
-
-export function getDevinStaticModelVariants(
-  model: string | null | undefined,
-): ReadonlyArray<ProviderModelVariantDescriptor> | undefined {
-  const normalizedModel = normalizeModelSlug(model, "devin");
-  return normalizedModel ? DEVIN_STATIC_MODEL_VARIANTS[normalizedModel] : undefined;
-}
-
-export function resolveDevinModelVariant(input: {
-  readonly model?: string | null | undefined;
-  readonly runtimeModel?: ProviderModelDescriptor | undefined;
-  readonly modelVariant?: string | null | undefined;
-  readonly reasoningEffort?: string | null | undefined;
-  readonly fastMode?: boolean | undefined;
-  readonly thinking?: boolean | null | undefined;
-  readonly contextWindow?: string | null | undefined;
-}): string | undefined {
-  const variants = input.runtimeModel?.modelVariants ?? getDevinStaticModelVariants(input.model);
-  const explicitVariant = trimOrNull(input.modelVariant) ?? undefined;
-  if (!variants?.length) {
-    return explicitVariant;
-  }
-
-  const reasoningEffort = trimOrNull(input.reasoningEffort);
-  const contextWindow = trimOrNull(input.contextWindow);
-  const mapsReasoningEffort =
-    reasoningEffort !== null && variants.some((variant) => variant.reasoningEffort !== undefined);
-  const mapsFastMode =
-    input.fastMode !== undefined && variants.some((variant) => variant.fastMode !== undefined);
-  const mapsThinking =
-    input.thinking !== null &&
-    input.thinking !== undefined &&
-    variants.some((variant) => variant.thinking !== undefined);
-  const mapsContextWindow =
-    contextWindow !== null && variants.some((variant) => variant.contextWindow !== undefined);
-  if (!mapsReasoningEffort && !mapsFastMode && !mapsThinking && !mapsContextWindow) {
-    return explicitVariant;
-  }
-
-  const effectiveReasoningEffort =
-    reasoningEffort ?? trimOrNull(input.runtimeModel?.defaultReasoningEffort);
-  const effectiveContextWindow =
-    contextWindow ?? trimOrNull(input.runtimeModel?.defaultContextWindow);
-  // Thinking is on by default for Devin families that expose a thinking
-  // toggle. Keep the persisted option sparse, but use the effective
-  // default when resolving a non-default context window to its concrete
-  // process-start variant.
-  const effectiveThinking =
-    input.thinking ?? (input.runtimeModel?.supportsThinkingToggle === true ? true : undefined);
-  const matches = (variant: ProviderModelVariantDescriptor): boolean => {
-    if (effectiveReasoningEffort && variant.reasoningEffort !== effectiveReasoningEffort) {
-      return false;
-    }
-    if (effectiveContextWindow && variant.contextWindow !== effectiveContextWindow) {
-      return false;
-    }
-    if (input.fastMode === true && variant.fastMode !== true) {
-      return false;
-    }
-    if (input.fastMode !== true && variant.fastMode === true) {
-      return false;
-    }
-    if (
-      effectiveThinking !== null &&
-      effectiveThinking !== undefined &&
-      variant.thinking !== undefined
-    ) {
-      return variant.thinking === effectiveThinking;
-    }
-    return true;
-  };
-
-  const preferred = variants.filter(matches);
-  const withDefaultContext =
-    !contextWindow && effectiveContextWindow
-      ? preferred.filter((variant) => variant.contextWindow === effectiveContextWindow)
-      : preferred;
-  return (withDefaultContext[0] ?? preferred[0])?.model;
 }
 
 export function hasAutoCompactWindowOption(caps: ModelCapabilities, value: string): boolean {
@@ -517,9 +362,6 @@ function reasoningDescriptorId(provider: ProviderKind): string {
   }
   if (provider === "opencode") {
     return "variant";
-  }
-  if (provider === "pi" || provider === "omp") {
-    return "thinkingLevel";
   }
   return "reasoningEffort";
 }
@@ -692,13 +534,6 @@ export function getModelCapabilities(
       ? ANTIGRAVITY_GEMINI_XHIGH_CAPABILITIES
       : ANTIGRAVITY_GEMINI_CAPABILITIES;
   }
-  if (provider === "grok" && slug) {
-    // Grok exposes reasoning effort as a provider-level CLI option, while its
-    // runtime model catalog contains only model ids. New models inherit the
-    // matching CLI ladder (grok-build vs Grok 4.5 vs Grok 4.6+) before discovery
-    // returns a descriptor.
-    return grokCapabilitiesForFamily(resolveGrokEffortFamily(slug));
-  }
   if (provider === "claudeAgent" && slug) {
     const newestKnown = resolveNewestKnownClaudeFamilyModel(slug);
     if (newestKnown) {
@@ -771,53 +606,6 @@ export function resolveNewestKnownClaudeFamilyModel(
     : null;
 }
 
-export function resolveGrokEffortFamily(model: string): "build" | "4.5" | "4.6" {
-  const slug = model.trim().toLowerCase();
-  const version = /grok-(\d+)\.(\d+)/u.exec(slug);
-  const major = version ? Number(version[1]) : null;
-  const minor = version ? Number(version[2]) : null;
-  // grok-4.7-build-fast is the fast tier of Grok 4.7, not the retired
-  // grok-build product. A Grok 4.5+ id keeps that generation's ladder even
-  // when the slug also contains "build" or "code-fast".
-  const versionedGeneration =
-    major !== null && minor !== null && (major > 4 || (major === 4 && minor >= 5));
-  if (
-    !versionedGeneration &&
-    (slug.includes("build") ||
-      slug.includes("code-fast") ||
-      slug === "grok-4" ||
-      slug === "grok-4.3" ||
-      slug.startsWith("grok-4.3-"))
-  ) {
-    return "build";
-  }
-
-  if (major === null || minor === null) {
-    // Preserve the legacy Grok Build ladder for custom or future aliases we
-    // cannot classify. Discovery can still opt known versioned models into
-    // the newer ladders without silently changing persisted custom models.
-    return "build";
-  }
-  if (major < 4 || (major === 4 && minor <= 3)) {
-    return "build";
-  }
-  if (major === 4 && minor === 5) {
-    return "4.5";
-  }
-  return "4.6";
-}
-
-function grokCapabilitiesForFamily(family: "build" | "4.5" | "4.6"): ModelCapabilities {
-  const grokCaps = MODEL_CAPABILITIES_INDEX.grok;
-  if (family === "build") {
-    return grokCaps["grok-build"] ?? EMPTY_MODEL_CAPABILITIES;
-  }
-  if (family === "4.5") {
-    return grokCaps["grok-4.5"] ?? grokCaps["grok-4.6"] ?? EMPTY_MODEL_CAPABILITIES;
-  }
-  return grokCaps["grok-4.6"] ?? EMPTY_MODEL_CAPABILITIES;
-}
-
 export function isClaudeUltrathinkPrompt(text: string | null | undefined): boolean {
   return typeof text === "string" && /\bultrathink\b/i.test(text);
 }
@@ -836,11 +624,7 @@ export function normalizeModelSlug(
   }
 
   const providerScopedModel =
-    provider === "claudeAgent"
-      ? stripClaudeContextWindowSuffix(trimmed)
-      : provider === "devin" && trimmed === trimmed.toLowerCase() && trimmed.endsWith("-medium")
-        ? trimmed.slice(0, -"-medium".length)
-        : trimmed;
+    provider === "claudeAgent" ? stripClaudeContextWindowSuffix(trimmed) : trimmed;
   const aliases = MODEL_SLUG_ALIASES_BY_PROVIDER[provider] as Record<string, ModelSlug>;
   const aliasKey = providerScopedModel.toLowerCase();
   const aliased = Object.prototype.hasOwnProperty.call(aliases, aliasKey)
@@ -888,14 +672,11 @@ export function resolveSelectableModel(
     return resolved.slug;
   }
 
-  // Scoped providers (omp/pi/opencode) surface catalog slugs as
+  // OpenCode surfaces catalog slugs as
   // `<upstream-provider>/<model>`, while saved selections and custom entries
   // can hold the bare model id. Resolve a bare slug to a uniquely matching
   // scoped option; ambiguity across upstream providers resolves to nothing.
-  if (
-    (provider === "omp" || provider === "pi" || provider === "opencode") &&
-    !normalized.includes("/")
-  ) {
+  if (provider === "opencode" && !normalized.includes("/")) {
     const scoped = options.filter((option) => option.slug.endsWith(`/${normalized}`));
     if (scoped.length === 1) {
       return scoped[0]!.slug;
@@ -908,15 +689,12 @@ export function resolveSelectableModel(
 export function resolveModelSlug(
   model: string | null | undefined,
   provider: ProviderKind = "codex",
-): ModelSlug | null {
+): ModelSlug {
   const normalizedModel = normalizeModelSlug(model, provider);
   const normalized =
     provider === "claudeAgent" && normalizedModel
       ? (stripClaudeContextWindowSuffix(normalizedModel) as ModelSlug)
       : normalizedModel;
-  if (provider === "devin" || provider === "pi" || provider === "omp") {
-    return normalized;
-  }
   if (!normalized) {
     return DEFAULT_MODEL_BY_PROVIDER[provider];
   }
@@ -929,7 +707,7 @@ export function resolveModelSlug(
 export function resolveModelSlugForProvider(
   provider: ProviderKind,
   model: string | null | undefined,
-): ModelSlug | null {
+): ModelSlug {
   return resolveModelSlug(model, provider);
 }
 
@@ -1052,51 +830,6 @@ export function claudeSelectionRequiresRestart(
   );
 }
 
-export function normalizeCursorModelOptions(
-  model: string | null | undefined,
-  modelOptions: CursorModelOptions | null | undefined,
-  capabilities: ModelCapabilities = getModelCapabilities("cursor", model),
-): CursorModelOptions | undefined {
-  const rawEffort = trimOrNull(modelOptions?.reasoningEffort);
-  const reasoningEffort =
-    rawEffort && hasEffortLevel(capabilities, rawEffort) ? rawEffort : undefined;
-  const rawContextWindow = trimOrNull(modelOptions?.contextWindow);
-  const defaultContextWindow = getDefaultContextWindow(capabilities);
-  const contextWindow =
-    rawContextWindow &&
-    hasContextWindowOption(capabilities, rawContextWindow) &&
-    rawContextWindow !== defaultContextWindow
-      ? rawContextWindow
-      : undefined;
-  const fastMode = capabilities.supportsFastMode ? modelOptions?.fastMode === true : undefined;
-  const thinking =
-    capabilities.supportsThinkingToggle && modelOptions?.thinking !== undefined
-      ? modelOptions.thinking
-      : undefined;
-  const nextOptions: CursorModelOptions = {
-    ...(reasoningEffort ? { reasoningEffort } : {}),
-    ...(fastMode !== undefined ? { fastMode } : {}),
-    ...(thinking !== undefined ? { thinking } : {}),
-    ...(contextWindow ? { contextWindow } : {}),
-  };
-  return Object.keys(nextOptions).length > 0 ? nextOptions : undefined;
-}
-
-export function normalizeGrokModelOptions(
-  model: string | null | undefined,
-  modelOptions: GrokModelOptions | null | undefined,
-): GrokModelOptions | undefined {
-  const caps = getModelCapabilities("grok", model);
-  const reasoningEffort = trimOrNull(modelOptions?.reasoningEffort);
-  if (!reasoningEffort || !hasEffortLevel(caps, reasoningEffort)) {
-    return undefined;
-  }
-  if (reasoningEffort === getDefaultEffort(caps)) {
-    return undefined;
-  }
-  return { reasoningEffort: reasoningEffort as GrokReasoningEffort };
-}
-
 export function normalizeAntigravityModelOptions(
   model: string | null | undefined,
   modelOptions: AntigravityModelOptions | null | undefined,
@@ -1120,23 +853,6 @@ export function normalizeAntigravityModelOptions(
     ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
     ...(fastMode !== undefined ? { fastMode } : {}),
   };
-}
-
-export function normalizePiModelOptions(
-  modelOptions: PiModelOptions | null | undefined,
-): PiModelOptions | undefined {
-  const thinkingLevel = trimOrNull(modelOptions?.thinkingLevel);
-  return thinkingLevel && PI_THINKING_LEVEL_SET.has(thinkingLevel as PiThinkingLevel)
-    ? { thinkingLevel: thinkingLevel as PiThinkingLevel }
-    : undefined;
-}
-export function normalizeOmpModelOptions(
-  modelOptions: OmpModelOptions | null | undefined,
-): OmpModelOptions | undefined {
-  const thinkingLevel = trimOrNull(modelOptions?.thinkingLevel);
-  return thinkingLevel && OMP_THINKING_LEVEL_SET.has(thinkingLevel as OmpThinkingLevel)
-    ? { thinkingLevel: thinkingLevel as OmpThinkingLevel }
-    : undefined;
 }
 
 export function normalizeOpenCodeModelOptions(
@@ -1230,9 +946,6 @@ export function getModelSelectionEffortValue(
   const primaryKey = getPrimaryEffortOptionKey(selection.provider);
   const primary = trimOrNull(getModelSelectionStringOptionValue(selection, primaryKey));
   if (primary !== null) return primary;
-  if (selection.provider === "devin") {
-    return trimOrNull(getModelSelectionStringOptionValue(selection, "modelVariant"));
-  }
   return null;
 }
 

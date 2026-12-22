@@ -420,10 +420,10 @@ describe("automation shared route helpers", () => {
 
     expect(
       modelSelectionForProjectChange(projects, "project-old", "project-new", {
-        provider: "cursor",
+        provider: "opencode",
         model: "cursor-default",
       }),
-    ).toEqual({ provider: "cursor", model: "cursor-default" });
+    ).toEqual({ provider: "opencode", model: "cursor-default" });
   });
 
   it("preserves timezone when changing weekly day and time", () => {
@@ -550,13 +550,13 @@ describe("automation shared route helpers", () => {
       opencode: { binaryPath: "/old/opencode", serverUrl: "http://old.example" },
     };
     const currentProviderOptions: ProviderStartOptions = {
-      cursor: { binaryPath: "/current/cursor", apiEndpoint: "http://cursor.example" },
+      opencode: { binaryPath: "/current/opencode", serverUrl: "http://new.example" },
     };
     const definition = definitionWith({
       modelSelection: { provider: "opencode", model: "openai/gpt-5" },
       providerOptions: savedProviderOptions,
     });
-    const nextModelSelection = { provider: "cursor" as const, model: "composer-2" };
+    const nextModelSelection = { provider: "opencode" as const, model: "openai/gpt-6" };
 
     expect(
       providerOptionsForAutomationModelSelection(
@@ -606,8 +606,8 @@ describe("automation shared route helpers", () => {
 
     expect(
       providerOptionsForAutomationModelSelection(definition, {
-        provider: "cursor",
-        model: "composer-2",
+        provider: "opencode",
+        model: "openai/gpt-6",
       }),
     ).toEqual({});
   });

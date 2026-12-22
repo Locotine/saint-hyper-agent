@@ -228,19 +228,6 @@ export function resolvePromptEffortFromModelSelection(
       return modelSelection.options?.reasoningEffort ?? null;
     case "claudeAgent":
       return modelSelection.options?.effort ?? null;
-    case "cursor":
-      return modelSelection.options?.reasoningEffort ?? null;
-    case "grok":
-    case "droid":
-      return modelSelection.options?.reasoningEffort ?? null;
-    case "pi":
-    case "omp":
-      return modelSelection.options?.thinkingLevel ?? null;
-    case "devin":
-      return (
-        modelSelection.options?.reasoningEffort ??
-        (modelSelection.options?.fastMode === true ? "fast" : null)
-      );
     case "opencode":
       return null;
   }

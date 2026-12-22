@@ -24,7 +24,6 @@ import {
   useAppSettings,
 } from "../appSettings";
 import { resolveRuntimeModelDescriptor } from "../components/chat/runtimeModelCapabilities";
-import { collapseCursorModelVariants } from "../cursorModelVariants";
 import { withHostKey } from "../lib/projectReactQuery";
 import {
   isRemoteSupportedProvider,
@@ -38,11 +37,7 @@ import {
   providerDiscoveryQueryKeys,
   providerModelsQueryOptions,
 } from "../lib/providerDiscoveryReactQuery";
-import {
-  getOmpModelSelectionIssue,
-  mergeDynamicModelOptions,
-  type ProviderModelOption,
-} from "../providerModelOptions";
+import { mergeDynamicModelOptions, type ProviderModelOption } from "../providerModelOptions";
 import type { ProviderModelOptionsByProviderInstance } from "../components/chat/ProviderModelPicker";
 
 export interface ProviderModelCatalog {
@@ -62,7 +57,7 @@ export interface ProviderModelCatalog {
   /**
    * Runtime-discovered model descriptors per provider. Composer-style trait
    * controls (effort, fast mode, thinking, context window) are sourced from
-   * these for cursor/codex/etc., so any surface that wants the effort picker
+   * these for codex/etc., so any surface that wants the effort picker
    * must feed them through (see {@link selectedRuntimeModel}).
    */
   runtimeModelsByProvider: Record<ProviderKind, ReadonlyArray<ProviderModelDescriptor>>;
@@ -86,14 +81,8 @@ const EMPTY_PROVIDER_AGENTS: ReadonlyArray<ProviderAgentDescriptor> = [];
 const EMPTY_CUSTOM_MODELS_BY_PROVIDER: ReturnType<typeof getCustomModelsByProvider> = {
   codex: [],
   claudeAgent: [],
-  cursor: [],
   antigravity: [],
-  grok: [],
-  droid: [],
   opencode: [],
-  pi: [],
-  devin: [],
-  omp: [],
 };
 
 // Module scope: `useQueries` recombines whenever this function's identity changes.
@@ -105,10 +94,7 @@ function selectQueryData<Data>(
 
 const CWD_SCOPED_MODEL_DISCOVERY_PROVIDERS: ReadonlySet<ProviderKind> = new Set([
   "antigravity",
-  "droid",
   "opencode",
-  "pi",
-  "devin",
 ]);
 
 function readProviderOptionString(options: unknown, key: string): string | null {
@@ -142,8 +128,6 @@ export function modelQueryOptionsForProviderInstance(input: {
     homePath: readProviderOptionString(providerOptions, "homePath"),
     shadowHomePath: readProviderOptionString(providerOptions, "shadowHomePath"),
     accountId: readProviderOptionString(providerOptions, "accountId"),
-    apiEndpoint: readProviderOptionString(providerOptions, "apiEndpoint"),
-    agentDir: readProviderOptionString(providerOptions, "agentDir"),
     cwd: CWD_SCOPED_MODEL_DISCOVERY_PROVIDERS.has(input.provider) ? input.cwd : null,
     enabled: input.enabled,
     ...(input.refresh ? { refresh: input.refresh, priority: "foreground" } : {}),
@@ -167,7 +151,7 @@ export function useProviderModelCatalog(input: {
   selectedProvider: ProviderKind;
   selectedProviderInstanceId?: ProviderInstanceId | null;
   /**
-   * Enables discovery for the on-demand providers (cursor/grok/droid/opencode/pi)
+   * Enables discovery for the on-demand providers (antigravity/opencode)
    * even when they are not selected — pass the picker's open state so their lists
    * are warm by the time the user browses them.
    */
@@ -279,10 +263,7 @@ export function useProviderModelCatalog(input: {
     providerInstances.forEach((instance, index) => {
       const data = instanceModelData[index];
       if (data) {
-        byInstance[instance.instanceId] =
-          instance.provider === "cursor"
-            ? { ...data, models: collapseCursorModelVariants(data.models) }
-            : data;
+        byInstance[instance.instanceId] = data;
       }
     });
     return byInstance;
@@ -332,16 +313,8 @@ export function useProviderModelCatalog(input: {
 
   const claudeModelDiscoveryEnabled = shouldDiscoverProvider("claudeAgent");
   const codexModelDiscoveryEnabled = shouldDiscoverProvider("codex");
-  const cursorModelDiscoveryEnabled = shouldDiscoverProvider("cursor");
   const antigravityModelDiscoveryEnabled = shouldDiscoverProvider("antigravity");
-  const grokModelDiscoveryEnabled = shouldDiscoverProvider("grok");
-  // ponytail: explicit prefetch only; picker surfaces stay cold (see droid query comment below).
-  const droidPrefetchRequested = discoveryEnabled && (prefetchProviderSet?.has("droid") ?? false);
-  const droidModelDiscoveryEnabled = shouldDiscoverProvider("droid", droidPrefetchRequested);
   const openCodeModelDiscoveryEnabled = shouldDiscoverProvider("opencode");
-  const piModelDiscoveryEnabled = shouldDiscoverProvider("pi");
-  const devinModelDiscoveryEnabled = shouldDiscoverProvider("devin");
-  const ompModelDiscoveryEnabled = shouldDiscoverProvider("omp");
 
   const queryOptionsForProvider = (provider: ProviderKind, enabled: boolean) => {
     const selectedInstanceId =
@@ -368,25 +341,14 @@ export function useProviderModelCatalog(input: {
   const modelQueryOptionsByProvider = {
     claudeAgent: queryOptionsForProvider("claudeAgent", claudeModelDiscoveryEnabled),
     codex: queryOptionsForProvider("codex", codexModelDiscoveryEnabled),
-    cursor: queryOptionsForProvider("cursor", cursorModelDiscoveryEnabled),
     antigravity: queryOptionsForProvider("antigravity", antigravityModelDiscoveryEnabled),
-    grok: queryOptionsForProvider("grok", grokModelDiscoveryEnabled),
-    droid: queryOptionsForProvider("droid", droidModelDiscoveryEnabled),
     opencode: queryOptionsForProvider("opencode", openCodeModelDiscoveryEnabled),
-    pi: queryOptionsForProvider("pi", piModelDiscoveryEnabled),
-    devin: queryOptionsForProvider("devin", devinModelDiscoveryEnabled),
-    omp: queryOptionsForProvider("omp", ompModelDiscoveryEnabled),
   } as const;
 
   const claudeDynamicModelsQuery = useQuery(modelQueryOptionsByProvider.claudeAgent);
   const codexDynamicModelsQuery = useQuery(modelQueryOptionsByProvider.codex);
-  const cursorDynamicModelsQuery = useQuery(modelQueryOptionsByProvider.cursor);
   const antigravityModelsQuery = useQuery(modelQueryOptionsByProvider.antigravity);
-  const grokDynamicModelsQuery = useQuery(modelQueryOptionsByProvider.grok);
-  const droidDynamicModelsQuery = useQuery(modelQueryOptionsByProvider.droid);
   const openCodeDynamicModelsQuery = useQuery(modelQueryOptionsByProvider.opencode);
-  const piDynamicModelsQuery = useQuery(modelQueryOptionsByProvider.pi);
-  const devinDynamicModelsQuery = useQuery(modelQueryOptionsByProvider.devin);
 
   const [
     ,
@@ -394,8 +356,6 @@ export function useProviderModelCatalog(input: {
     modelProvider,
     modelInstanceId,
     modelBinaryPath,
-    modelApiEndpoint,
-    modelAgentDir,
     modelCwd,
     modelHomePath,
     modelShadowHomePath,
@@ -407,8 +367,6 @@ export function useProviderModelCatalog(input: {
         providerDiscoveryQueryKeys.models(
           modelProvider,
           modelBinaryPath,
-          modelApiEndpoint,
-          modelAgentDir,
           modelCwd,
           modelHomePath,
           modelShadowHomePath,
@@ -425,12 +383,9 @@ export function useProviderModelCatalog(input: {
       modelHomePath,
       modelShadowHomePath,
       modelAccountId,
-      modelApiEndpoint,
-      modelAgentDir,
       modelCwd,
     ],
   );
-  const ompDynamicModelsQuery = useQuery(modelQueryOptionsByProvider.omp);
 
   const selectedProviderModelsEnabled = modelQueryOptionsByProvider[selectedProvider].enabled;
 
@@ -477,26 +432,6 @@ export function useProviderModelCatalog(input: {
     }),
   );
 
-  const cursorRuntimeModels = useMemo(
-    () => collapseCursorModelVariants(cursorDynamicModelsQuery.data?.models ?? []),
-    [cursorDynamicModelsQuery.data?.models],
-  );
-
-  const hasResolvedCursorModelDiscovery =
-    (cursorDynamicModelsQuery.data?.source === "cursor.cli" ||
-      cursorDynamicModelsQuery.data?.source === "cursor.acp") &&
-    (cursorDynamicModelsQuery.data.models.length ?? 0) > 0;
-  const cursorModelDiscoveryPending =
-    cursorModelDiscoveryEnabled &&
-    !hasResolvedCursorModelDiscovery &&
-    isInitialModelDiscoveryPending(cursorDynamicModelsQuery);
-  const hasResolvedDroidModelDiscovery =
-    droidDynamicModelsQuery.data?.source === "droid-acp" &&
-    (droidDynamicModelsQuery.data.models.length ?? 0) > 0;
-  const droidModelDiscoveryPending =
-    droidModelDiscoveryEnabled &&
-    !hasResolvedDroidModelDiscovery &&
-    isInitialModelDiscoveryPending(droidDynamicModelsQuery);
   const hasResolvedOpenCodeModelDiscovery =
     (openCodeDynamicModelsQuery.data?.source === "opencode-cli" ||
       openCodeDynamicModelsQuery.data?.source === "opencode") &&
@@ -505,43 +440,6 @@ export function useProviderModelCatalog(input: {
     openCodeModelDiscoveryEnabled &&
     !hasResolvedOpenCodeModelDiscovery &&
     isInitialModelDiscoveryPending(openCodeDynamicModelsQuery);
-  const hasResolvedPiModelDiscovery =
-    piDynamicModelsQuery.data?.source?.startsWith("pi.sdk") === true &&
-    (piDynamicModelsQuery.data.models.length ?? 0) > 0;
-  const piModelDiscoveryPending =
-    piModelDiscoveryEnabled &&
-    !hasResolvedPiModelDiscovery &&
-    isInitialModelDiscoveryPending(piDynamicModelsQuery);
-  const hasResolvedDevinModelDiscovery =
-    (devinDynamicModelsQuery.data?.source === "devin-cli" ||
-      // Static fallback descriptors are a valid resolved catalog: the adapter
-      // serves its built-in matrix when CLI discovery is unavailable, so the
-      // picker must render them instead of spinning (or banner-ing) forever.
-      devinDynamicModelsQuery.data?.source === "devin.static") &&
-    (devinDynamicModelsQuery.data.models.length ?? 0) > 0;
-  const devinModelDiscoveryPending =
-    devinModelDiscoveryEnabled &&
-    !hasResolvedDevinModelDiscovery &&
-    isInitialModelDiscoveryPending(devinDynamicModelsQuery);
-  const hasResolvedOmpModelDiscovery =
-    ompDynamicModelsQuery.data?.source === "omp-cli" &&
-    (ompDynamicModelsQuery.data.models.length ?? 0) > 0;
-  // OMP has no static model fallback. A terminal discovery failure (retries
-  // exhausted — isError true) must NOT park the picker on the loading skeleton:
-  // isInitialModelDiscoveryPending's contract is "a failed provider must not
-  // park the model control on a skeleton" (see providerDiscoveryReactQuery).
-  // Instead modelOptionsByProvider clears OMP's options on failure so the picker
-  // surfaces a load-failure message rather than the hint-only static list
-  // (previously-selected model shown as the sole OMP entry — the "collapsed to
-  // one model" symptom). Pending stays true only while the first fetch is
-  // outstanding or retrying; transient cold-start failures retry under the
-  // skeleton before this flag ever flips.
-  const ompDiscoveryFailed =
-    ompModelDiscoveryEnabled &&
-    !hasResolvedOmpModelDiscovery &&
-    !isInitialModelDiscoveryPending(ompDynamicModelsQuery);
-  const ompModelDiscoveryPending =
-    ompModelDiscoveryEnabled && !hasResolvedOmpModelDiscovery && !ompDiscoveryFailed;
   const antigravityModelDiscoveryPending =
     antigravityModelDiscoveryEnabled &&
     !(
@@ -558,31 +456,15 @@ export function useProviderModelCatalog(input: {
         customModelsByProvider.claudeAgent,
         modelHintByProvider?.claudeAgent,
       ),
-      cursor: getAppModelOptions(
-        "cursor",
-        customModelsByProvider.cursor,
-        modelHintByProvider?.cursor,
-      ),
       antigravity: getAppModelOptions(
         "antigravity",
         customModelsByProvider.antigravity,
         modelHintByProvider?.antigravity,
       ),
-      grok: getAppModelOptions("grok", customModelsByProvider.grok, modelHintByProvider?.grok),
-      droid: getAppModelOptions("droid", customModelsByProvider.droid, modelHintByProvider?.droid),
       opencode: getAppModelOptions(
         "opencode",
         customModelsByProvider.opencode,
         modelHintByProvider?.opencode,
-      ),
-      pi: getAppModelOptions("pi", customModelsByProvider.pi, modelHintByProvider?.pi),
-      devin: getAppModelOptions("devin", customModelsByProvider.devin, modelHintByProvider?.devin),
-      // Old role picker slugs are internal routing, not custom models. Never
-      // promote a persisted role selection back into a selectable placeholder.
-      omp: getAppModelOptions(
-        "omp",
-        customModelsByProvider.omp,
-        modelHintByProvider?.omp?.trim().startsWith("role:") ? null : modelHintByProvider?.omp,
       ),
     };
     const result: Record<
@@ -592,30 +474,10 @@ export function useProviderModelCatalog(input: {
     const dynamicSources: Record<ProviderKind, typeof claudeDynamicModelsQuery.data> = {
       claudeAgent: claudeDynamicModelsQuery.data,
       codex: codexDynamicModelsQuery.data,
-      cursor:
-        cursorDynamicModelsQuery.data === undefined
-          ? undefined
-          : { ...cursorDynamicModelsQuery.data, models: cursorRuntimeModels },
       antigravity: antigravityModelsQuery.data,
-      grok: grokDynamicModelsQuery.data,
-      droid: droidDynamicModelsQuery.data,
       opencode: openCodeDynamicModelsQuery.data,
-      pi: piDynamicModelsQuery.data,
-      devin: devinDynamicModelsQuery.data,
-      omp: ompDynamicModelsQuery.data,
     };
-    for (const provider of [
-      "claudeAgent",
-      "codex",
-      "cursor",
-      "antigravity",
-      "grok",
-      "droid",
-      "opencode",
-      "pi",
-      "devin",
-      "omp",
-    ] as const) {
+    for (const provider of ["claudeAgent", "codex", "antigravity", "opencode"] as const) {
       const discovery = dynamicSources[provider];
       const dynamicModels = discovery?.models;
       const hasCodexCatalog =
@@ -630,31 +492,14 @@ export function useProviderModelCatalog(input: {
         });
       }
     }
-    // Terminal OMP discovery failure: drop the hint placeholder but keep
-    // user-configured custom models — the picker still renders the
-    // discovery error line above whatever options remain.
-    if (ompDiscoveryFailed) {
-      result.omp = staticOptions.omp.filter((option) => option.isCustom === true);
-    }
-    // Stored custom entries cannot make picker-only role keys into real models.
-    // Keep opaque selectors, including exact discovery-proven role: ids.
-    result.omp = result.omp.filter((option) => !getOmpModelSelectionIssue(option.slug, result.omp));
     return result;
   }, [
     antigravityModelsQuery.data,
     claudeDynamicModelsQuery.data,
     codexDynamicModelsQuery.data,
-    cursorDynamicModelsQuery.data,
-    cursorRuntimeModels,
     customModelsByProvider,
-    droidDynamicModelsQuery.data,
-    grokDynamicModelsQuery.data,
     modelHintByProvider,
     openCodeDynamicModelsQuery.data,
-    piDynamicModelsQuery.data,
-    devinDynamicModelsQuery.data,
-    ompDynamicModelsQuery.data,
-    ompDiscoveryFailed,
   ]);
 
   const modelOptionsByProviderInstance = useMemo<ProviderModelOptionsByProviderInstance>(() => {
@@ -670,13 +515,7 @@ export function useProviderModelCatalog(input: {
         instance.provider === selectedProvider && instance.instanceId === selectedInstanceId
           ? modelHintByProvider?.[instance.provider]
           : null;
-      const staticOptions = getAppModelOptions(
-        instance.provider,
-        customModels,
-        instance.provider === "omp" && selectedModelHint?.trim().startsWith("role:")
-          ? null
-          : selectedModelHint,
-      );
+      const staticOptions = getAppModelOptions(instance.provider, customModels, selectedModelHint);
       const discovery = dynamicModelsByProviderInstance[instance.instanceId];
       const dynamicModels = discovery?.models;
       const hasCodexCatalog =
@@ -691,12 +530,6 @@ export function useProviderModelCatalog(input: {
               dynamicModels,
             })
           : staticOptions;
-      if (instance.provider === "omp") {
-        const options = byInstance[instance.instanceId]!;
-        byInstance[instance.instanceId] = options.filter(
-          (option) => !getOmpModelSelectionIssue(option.slug, options),
-        );
-      }
     }
     return byInstance;
   }, [
@@ -712,22 +545,9 @@ export function useProviderModelCatalog(input: {
   const loadingModelProviders = useMemo<Partial<Record<ProviderKind, boolean>>>(
     () => ({
       antigravity: antigravityModelDiscoveryPending,
-      cursor: cursorModelDiscoveryPending,
-      droid: droidModelDiscoveryPending,
       opencode: openCodeModelDiscoveryPending,
-      pi: piModelDiscoveryPending,
-      devin: devinModelDiscoveryPending,
-      omp: ompModelDiscoveryPending,
     }),
-    [
-      antigravityModelDiscoveryPending,
-      cursorModelDiscoveryPending,
-      droidModelDiscoveryPending,
-      openCodeModelDiscoveryPending,
-      piModelDiscoveryPending,
-      devinModelDiscoveryPending,
-      ompModelDiscoveryPending,
-    ],
+    [antigravityModelDiscoveryPending, openCodeModelDiscoveryPending],
   );
 
   const runtimeModelsByProvider = useMemo<
@@ -736,26 +556,14 @@ export function useProviderModelCatalog(input: {
     () => ({
       claudeAgent: claudeDynamicModelsQuery.data?.models ?? [],
       codex: codexDynamicModelsQuery.data?.models ?? [],
-      cursor: cursorRuntimeModels,
       antigravity: antigravityModelsQuery.data?.models ?? [],
-      grok: grokDynamicModelsQuery.data?.models ?? [],
-      droid: droidDynamicModelsQuery.data?.models ?? [],
       opencode: openCodeDynamicModelsQuery.data?.models ?? [],
-      pi: piDynamicModelsQuery.data?.models ?? [],
-      devin: devinDynamicModelsQuery.data?.models ?? [],
-      omp: ompDynamicModelsQuery.data?.models ?? [],
     }),
     [
       antigravityModelsQuery.data?.models,
       claudeDynamicModelsQuery.data?.models,
       codexDynamicModelsQuery.data?.models,
-      cursorRuntimeModels,
-      droidDynamicModelsQuery.data?.models,
-      grokDynamicModelsQuery.data?.models,
       openCodeDynamicModelsQuery.data?.models,
-      piDynamicModelsQuery.data?.models,
-      devinDynamicModelsQuery.data?.models,
-      ompDynamicModelsQuery.data?.models,
     ],
   );
 
@@ -803,49 +611,22 @@ export function useProviderModelCatalog(input: {
     () => ({
       claudeAgent: claudeDynamicModelsQuery.data?.error,
       codex: codexDynamicModelsQuery.data?.error,
-      cursor: modelDiscoveryError(
-        cursorDynamicModelsQuery.data?.error,
-        cursorDynamicModelsQuery.error,
-      ),
-      devin: modelDiscoveryError(
-        devinDynamicModelsQuery.data?.error,
-        devinDynamicModelsQuery.error,
-      ),
       antigravity: modelDiscoveryError(
         antigravityModelsQuery.data?.error,
         antigravityModelsQuery.error,
-      ),
-      grok: modelDiscoveryError(grokDynamicModelsQuery.data?.error, grokDynamicModelsQuery.error),
-      droid: modelDiscoveryError(
-        droidDynamicModelsQuery.data?.error,
-        droidDynamicModelsQuery.error,
       ),
       opencode: modelDiscoveryError(
         openCodeDynamicModelsQuery.data?.error,
         openCodeDynamicModelsQuery.error,
       ),
-      pi: modelDiscoveryError(piDynamicModelsQuery.data?.error, piDynamicModelsQuery.error),
-      omp: modelDiscoveryError(ompDynamicModelsQuery.data?.error, ompDynamicModelsQuery.error),
     }),
     [
       antigravityModelsQuery.data?.error,
       antigravityModelsQuery.error,
       claudeDynamicModelsQuery.data?.error,
       codexDynamicModelsQuery.data?.error,
-      cursorDynamicModelsQuery.data?.error,
-      cursorDynamicModelsQuery.error,
-      devinDynamicModelsQuery.data?.error,
-      devinDynamicModelsQuery.error,
-      droidDynamicModelsQuery.data?.error,
-      droidDynamicModelsQuery.error,
-      grokDynamicModelsQuery.data?.error,
-      grokDynamicModelsQuery.error,
       openCodeDynamicModelsQuery.data?.error,
       openCodeDynamicModelsQuery.error,
-      piDynamicModelsQuery.data?.error,
-      piDynamicModelsQuery.error,
-      ompDynamicModelsQuery.data?.error,
-      ompDynamicModelsQuery.error,
     ],
   );
 
@@ -856,21 +637,9 @@ export function useProviderModelCatalog(input: {
       ? claudeDynamicModelsQuery
       : selectedProvider === "codex"
         ? codexDynamicModelsQuery
-        : selectedProvider === "cursor"
-          ? cursorDynamicModelsQuery
-          : selectedProvider === "antigravity"
-            ? antigravityModelsQuery
-            : selectedProvider === "grok"
-              ? grokDynamicModelsQuery
-              : selectedProvider === "droid"
-                ? droidDynamicModelsQuery
-                : selectedProvider === "opencode"
-                  ? openCodeDynamicModelsQuery
-                  : selectedProvider === "pi"
-                    ? piDynamicModelsQuery
-                    : selectedProvider === "omp"
-                      ? ompDynamicModelsQuery
-                      : devinDynamicModelsQuery;
+        : selectedProvider === "antigravity"
+          ? antigravityModelsQuery
+          : openCodeDynamicModelsQuery;
   const selectedProviderModelsLoading =
     selectedProviderRuntimeModelDiscoveryPending ||
     (loadingModelProviders[selectedProvider] === undefined &&

@@ -16,7 +16,6 @@ import {
   normalizeModelSlug,
   trimOrNull,
 } from "@saint/shared/model";
-import { normalizeCursorModelVariantBaseId } from "../../cursorModelVariants";
 import { normalizeClaudeModelOptionSlug } from "../../providerModelOptions";
 
 function runtimeEffortLabel(value: string): string {
@@ -64,14 +63,7 @@ export function resolveRuntimeModelDescriptor(input: {
     const normalizedCandidate = normalizeModelSlug(candidate.slug, provider) ?? candidate.slug;
     const normalizedResolvedModel =
       normalizeModelSlug(candidate.resolvedModel, provider) ?? candidate.resolvedModel;
-    if (normalizedCandidate === normalizedModel || normalizedResolvedModel === normalizedModel) {
-      return true;
-    }
-    return (
-      provider === "cursor" &&
-      normalizeCursorModelVariantBaseId(normalizedCandidate) ===
-        normalizeCursorModelVariantBaseId(normalizedModel)
-    );
+    return normalizedCandidate === normalizedModel || normalizedResolvedModel === normalizedModel;
   });
   if (exactMatch || provider !== "claudeAgent" || getClaudeContextWindowSuffix(model)) {
     return exactMatch;
@@ -99,10 +91,7 @@ export function getRuntimeAwareModelCapabilities(input: {
       ? false
       : input.provider === "antigravity"
         ? (input.runtimeModel?.supportsFastMode ?? staticCapabilities.supportsFastMode)
-        : (input.provider === "codex" ||
-              input.provider === "cursor" ||
-              input.provider === "devin") &&
-            input.runtimeModel
+        : input.provider === "codex" && input.runtimeModel
           ? input.runtimeModel.supportsFastMode === true
           : staticCapabilities.supportsFastMode;
   const supportsThinkingToggle =
@@ -126,18 +115,12 @@ export function getRuntimeAwareModelCapabilities(input: {
           (effort) => effort.value !== "default",
         )
       : input.runtimeModel?.supportedReasoningEfforts;
-  // Providers with dynamic catalogs, including Droid, expose model-specific effort ladders here.
+  // Providers with dynamic catalogs expose model-specific effort ladders here.
   if (
     (input.provider !== "claudeAgent" &&
       input.provider !== "codex" &&
-      input.provider !== "cursor" &&
       input.provider !== "antigravity" &&
-      input.provider !== "grok" &&
-      input.provider !== "droid" &&
-      input.provider !== "opencode" &&
-      input.provider !== "pi" &&
-      input.provider !== "devin" &&
-      input.provider !== "omp") ||
+      input.provider !== "opencode") ||
     !runtimeEfforts ||
     (runtimeEfforts.length === 0 && input.provider !== "claudeAgent")
   ) {

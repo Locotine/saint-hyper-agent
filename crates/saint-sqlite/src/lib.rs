@@ -660,6 +660,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn selections_of_removed_providers_fall_back_to_codex() {
+        let normalized = |mut selection: serde_json::Value| {
+            SqliteStore::normalize_model_selection(&mut selection);
+            selection
+        };
+        let codex = serde_json::json!({
+            "provider": "codex", "instanceId": "codex", "model": "gpt-6-astra",
+        });
+        for removed in [
+            serde_json::json!({ "provider": "grok", "instanceId": "grok", "model": "grok-4.6",
+                "options": { "reasoningEffort": "high" } }),
+            serde_json::json!({ "instanceId": "cursor_work", "model": "auto" }),
+        ] {
+            assert_eq!(normalized(removed), codex);
+        }
+        let kept = serde_json::json!({ "provider": "opencode", "instanceId": "opencode", "model": "x-ai/grok-4" });
+        assert_eq!(normalized(kept.clone()), kept);
+    }
+
+    #[test]
     fn provider_delivery_reconciliation_is_atomic_and_state_checked() {
         let db = SqliteStore::open_in_memory().unwrap();
         db.run_migrations().unwrap();

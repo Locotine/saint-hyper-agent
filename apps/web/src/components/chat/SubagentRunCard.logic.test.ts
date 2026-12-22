@@ -434,7 +434,7 @@ describe("deriveSubagentRunCard", () => {
             ...thread,
             id: ThreadId.makeUnsafe("independent-child"),
             session: {
-              provider: "devin",
+              provider: "opencode",
               status: "ready",
               orchestrationStatus: "interrupted",
               createdAt: startedAt,

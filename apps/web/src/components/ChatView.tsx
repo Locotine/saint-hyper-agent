@@ -262,7 +262,6 @@ import {
   DismissedProviderHealthBannersSchema,
   PullRequestDialogState,
   appendVoiceTranscriptToPrompt,
-  buildCollapsedCursorModelOptionsReset,
   buildLocalDraftThread,
   buildThreadBreadcrumbs,
   canApplyComposerFocus,
@@ -1568,8 +1567,6 @@ export default function ChatView({
     selectedProviderInstanceId,
     providerInstances: selectedProviderInstances,
   });
-  // Cursor model variants always render collapsed in the composer picker.
-  const showExpandedCursorModelVariants = false;
   const {
     selectedComposerSkills,
     selectedComposerMentions,
@@ -2459,8 +2456,6 @@ export default function ChatView({
     providerModelDiscoveryCwd,
     providerOptionsForDispatch,
     gitCwd,
-    piAgentDir: settings.piAgentDir,
-    ompAgentDir: settings.ompAgentDir,
     discoverNativeCompaction:
       selectedProvider === "claudeAgent" &&
       (isContextWindowMeterOpen || activeThread?.claudeCacheReview != null),
@@ -4189,23 +4184,6 @@ export default function ChatView({
             scopeThread(chatHost.hostId, activeThread.id),
             nextModelSelection,
           );
-          if (provider === "cursor" && !selectionOptions?.modelOptions) {
-            setComposerDraftProviderModelOptions(
-              activeThread.id,
-              provider,
-              undefined,
-              buildCollapsedCursorModelOptionsReset({
-                provider,
-                instanceId: resolvedInstanceId,
-                model: resolvedModel,
-                showExpandedCursorModelVariants,
-              }) ?? {
-                persistSticky: true,
-                model: resolvedModel,
-                instanceId: resolvedInstanceId,
-              },
-            );
-          }
         },
       });
       if (!didCommitSelection) {
@@ -4233,7 +4211,6 @@ export default function ChatView({
       settings,
       setComposerDraftModelSelectionAndSticky,
       setComposerDraftProviderModelOptions,
-      showExpandedCursorModelVariants,
     ],
   );
 

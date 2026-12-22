@@ -8,16 +8,16 @@ import { describe, expect, it } from "vitest";
 import { providerModelDiscoveryInvalidationFingerprint } from "./providerDiscoveryInvalidation";
 
 const BASE_PROVIDER_STATUS = {
-  provider: "cursor",
-  instanceId: "cursor",
-  driver: "cursor",
+  provider: "opencode",
+  instanceId: "opencode",
+  driver: "opencode",
   status: "ready",
   available: true,
   authStatus: "unknown",
   version: "2026.06.04-8f81907",
   checkedAt: "2026-06-04T10:00:00.000Z",
   message:
-    "Cursor Agent CLI is installed. Sign in with Cursor if a session prompts for authentication.",
+    "OpenCode CLI is installed. Sign in with OpenCode if a session prompts for authentication.",
   versionAdvisory: {
     status: "current",
     currentVersion: "2026.06.04-8f81907",
@@ -36,7 +36,7 @@ describe("providerModelDiscoveryInvalidationFingerprint", () => {
         {
           ...BASE_PROVIDER_STATUS,
           checkedAt: "2026-06-04T10:05:00.000Z",
-          message: "Cursor Agent CLI is still installed.",
+          message: "OpenCode CLI is still installed.",
           versionAdvisory: {
             ...BASE_PROVIDER_STATUS.versionAdvisory,
             checkedAt: "2026-06-04T10:05:00.000Z",
@@ -75,7 +75,7 @@ describe("providerModelDiscoveryInvalidationFingerprint", () => {
       {
         ...BASE_PROVIDER_STATUS,
         instanceId: "cursor_personal",
-        driver: "cursor",
+        driver: "opencode",
       },
     ]);
 
@@ -84,7 +84,7 @@ describe("providerModelDiscoveryInvalidationFingerprint", () => {
         {
           ...BASE_PROVIDER_STATUS,
           instanceId: "cursor_work",
-          driver: "cursor",
+          driver: "opencode",
         },
       ]),
     ).not.toBe(previous);

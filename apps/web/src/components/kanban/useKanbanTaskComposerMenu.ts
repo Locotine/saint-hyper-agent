@@ -65,8 +65,6 @@ interface UseKanbanTaskComposerMenuInput {
   readonly providerOptionsForDispatch: ProviderStartOptions | undefined;
   readonly hiddenProviders: readonly ProviderKind[];
   readonly providerOrder: readonly ProviderKind[];
-  readonly piAgentDir: string | null;
-  readonly ompAgentDir: string | null;
   readonly handleProviderModelChange: (
     provider: ProviderKind,
     model: ModelSlug,
@@ -99,8 +97,6 @@ export function useKanbanTaskComposerMenu(input: UseKanbanTaskComposerMenuInput)
     providerOptionsForDispatch,
     hiddenProviders,
     providerOrder,
-    piAgentDir,
-    ompAgentDir,
     handleProviderModelChange,
     setInteractionMode,
     onCreate,
@@ -140,8 +136,6 @@ export function useKanbanTaskComposerMenu(input: UseKanbanTaskComposerMenuInput)
     providerOptionsForDispatch,
     hiddenProviders,
     providerOrder,
-    piAgentDir,
-    ompAgentDir,
   });
   const activeComposerMenuItem =
     composerMenuItems.find((item) => item.id === composerHighlightedItemId) ??
@@ -165,7 +159,6 @@ export function useKanbanTaskComposerMenu(input: UseKanbanTaskComposerMenuInput)
     composerSkills,
     composerMentions,
     scratchThreadId,
-    selectedProvider,
     handleProviderModelChange,
     setInteractionMode,
     onCreate,

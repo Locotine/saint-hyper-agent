@@ -125,7 +125,7 @@ describe("buildOpenThreadTabs", () => {
         }),
         // A live session wins over the stored model selection, as in the sidebar.
         serverSource("handed-off", {
-          session: { provider: "cursor" } as SidebarThreadSummary["session"],
+          session: { provider: "opencode" } as SidebarThreadSummary["session"],
         }),
         serverSource("shell", {}, true),
       ],
@@ -133,7 +133,7 @@ describe("buildOpenThreadTabs", () => {
 
     expect(tabs).toEqual([
       expect.objectContaining({ title: "Refactor rows", provider: "claudeAgent" }),
-      expect.objectContaining({ threadId: "handed-off", provider: "cursor" }),
+      expect.objectContaining({ threadId: "handed-off", provider: "opencode" }),
       expect.objectContaining({ threadId: "shell", isTerminal: true }),
     ]);
   });

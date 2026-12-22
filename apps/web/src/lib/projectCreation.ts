@@ -45,8 +45,7 @@ export async function createOrRecoverProjectFromPath(input: {
   /** Overrides the active-space default; `null` files the project in Void. */
   spaceId?: SpaceId | null;
   /** Persisted default provider (settings.defaultProvider) that seeds the new
-   * project's default model selection. Defaults to codex when omitted, and pi
-   * falls back to codex because it has no default model slug. */
+   * project's default model selection. Defaults to codex when omitted. */
   defaultProvider?: ProviderKind;
   loadSnapshot: () => Promise<OrchestrationShellSnapshot | null>;
   maxAttempts?: number;
@@ -70,10 +69,7 @@ export async function createOrRecoverProjectFromPath(input: {
   const additionalFolders = (input.additionalFolders ?? [])
     .map((folder) => folder.trim())
     .filter((folder) => folder.length > 0);
-  const seedProvider =
-    input.defaultProvider === "pi" || input.defaultProvider === "omp"
-      ? "codex"
-      : (input.defaultProvider ?? "codex");
+  const seedProvider = input.defaultProvider ?? "codex";
 
   try {
     await input.api.orchestration.dispatchCommand({

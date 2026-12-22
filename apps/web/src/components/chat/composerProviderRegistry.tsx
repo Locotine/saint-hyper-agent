@@ -11,18 +11,12 @@ import {
   type ProviderModelOptions,
 } from "@saint/contracts";
 import {
-  getDefaultContextWindow,
   getDefaultEffort,
-  hasContextWindowOption,
   hasEffortLevel,
   isClaudeUltrathinkPrompt,
   normalizeAntigravityModelOptions,
   normalizeClaudeModelOptions,
-  normalizeCursorModelOptions,
-  normalizeOmpModelOptions,
   normalizeOpenCodeModelOptions,
-  normalizePiModelOptions,
-  resolveDevinModelVariant,
   resolveLabeledOptionValue,
   supportsAutoEffortRouting,
   trimOrNull,
@@ -88,37 +82,10 @@ export function getComposerProviderState(input: ComposerProviderStateInput): Com
       normalizedOptions = normalizeClaudeModelOptions(model, providerOptions, caps);
       break;
     }
-    case "cursor": {
-      const providerOptions = modelOptions?.cursor;
-      rawEffort = trimOrNull(providerOptions?.reasoningEffort);
-      normalizedOptions = normalizeCursorModelOptions(model, providerOptions, caps);
-      break;
-    }
     case "antigravity": {
       const providerOptions = modelOptions?.antigravity;
       rawEffort = trimOrNull(providerOptions?.reasoningEffort);
       normalizedOptions = normalizeAntigravityModelOptions(model, providerOptions, caps);
-      break;
-    }
-    case "grok": {
-      const providerOptions = modelOptions?.grok;
-      rawEffort = trimOrNull(providerOptions?.reasoningEffort);
-      const defaultReasoningEffort = getDefaultEffort(caps);
-      const reasoningEffort =
-        rawEffort && hasEffortLevel(caps, rawEffort) && rawEffort !== defaultReasoningEffort
-          ? providerOptions?.reasoningEffort
-          : undefined;
-      normalizedOptions = reasoningEffort ? { reasoningEffort } : undefined;
-      break;
-    }
-    case "droid": {
-      const providerOptions = modelOptions?.droid;
-      rawEffort = trimOrNull(providerOptions?.reasoningEffort);
-      // Droid's advertised "default" is the mutable current CLI preference.
-      // Once the user selects an effort, always dispatch it explicitly.
-      const reasoningEffort =
-        rawEffort && hasEffortLevel(caps, rawEffort) ? providerOptions?.reasoningEffort : undefined;
-      normalizedOptions = reasoningEffort ? { reasoningEffort } : undefined;
       break;
     }
     case "opencode": {
@@ -139,68 +106,6 @@ export function getComposerProviderState(input: ComposerProviderStateInput): Com
         break;
       }
       normalizedOptions = normalizeOpenCodeModelOptions(providerOptions);
-      break;
-    }
-    case "pi": {
-      const providerOptions = modelOptions?.pi;
-      rawEffort = trimOrNull(providerOptions?.thinkingLevel);
-      normalizedOptions = normalizePiModelOptions(providerOptions);
-      break;
-    }
-    case "devin": {
-      const providerOptions = modelOptions?.devin;
-      rawEffort = trimOrNull(providerOptions?.reasoningEffort);
-      const defaultReasoningEffort = getDefaultEffort(caps);
-      const reasoningEffort =
-        rawEffort && hasEffortLevel(caps, rawEffort) && rawEffort !== defaultReasoningEffort
-          ? rawEffort
-          : undefined;
-      const rawContextWindow = trimOrNull(providerOptions?.contextWindow);
-      const defaultContextWindow = getDefaultContextWindow(caps);
-      const contextWindow =
-        rawContextWindow &&
-        hasContextWindowOption(caps, rawContextWindow) &&
-        rawContextWindow !== defaultContextWindow
-          ? rawContextWindow
-          : undefined;
-      const fastModeEnabled = caps.supportsFastMode && providerOptions?.fastMode === true;
-      const requestedThinking =
-        caps.supportsThinkingToggle && providerOptions?.thinking !== undefined
-          ? providerOptions.thinking
-          : undefined;
-      const modelVariant = resolveDevinModelVariant({
-        model,
-        runtimeModel,
-        modelVariant: providerOptions?.modelVariant,
-        reasoningEffort: rawEffort && hasEffortLevel(caps, rawEffort) ? rawEffort : undefined,
-        fastMode: caps.supportsFastMode ? providerOptions?.fastMode : undefined,
-        thinking: requestedThinking,
-        contextWindow:
-          rawContextWindow && hasContextWindowOption(caps, rawContextWindow)
-            ? rawContextWindow
-            : undefined,
-      });
-      const nextOptions = {
-        ...(reasoningEffort ? { reasoningEffort } : {}),
-        ...(fastModeEnabled ? { fastMode: true } : {}),
-        ...(requestedThinking !== undefined ? { thinking: requestedThinking } : {}),
-        ...(contextWindow ? { contextWindow } : {}),
-        ...(modelVariant &&
-        (Boolean(reasoningEffort) ||
-          fastModeEnabled ||
-          requestedThinking !== undefined ||
-          Boolean(contextWindow) ||
-          Boolean(providerOptions?.modelVariant))
-          ? { modelVariant }
-          : {}),
-      };
-      normalizedOptions = Object.keys(nextOptions).length > 0 ? nextOptions : undefined;
-      break;
-    }
-    case "omp": {
-      const providerOptions = modelOptions?.omp;
-      rawEffort = trimOrNull(providerOptions?.thinkingLevel);
-      normalizedOptions = normalizeOmpModelOptions(providerOptions);
       break;
     }
   }

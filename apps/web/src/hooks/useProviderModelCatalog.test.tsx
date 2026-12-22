@@ -78,27 +78,17 @@ const instanceModelQueries = new Map<string, QueryResultLike>();
 const agentQueries = new Map<ProviderKind, QueryResultLike>();
 let lastInstanceQueryResults: QueryResultLike[] = [];
 let lastCombinedInstanceQueryResults: unknown;
-const MODEL_HINTS = { cursor: "composer-2" } as const;
+const MODEL_HINTS = { opencode: "opencode/big-pickle" } as const;
 const SETTINGS = {
   antigravityBinaryPath: "",
   codexAccounts: [],
   codexHomePath: "",
-  cursorApiEndpoint: "",
-  cursorBinaryPath: "",
   customAntigravityModels: [],
   customClaudeModels: [],
   customCodexModels: [],
-  customCursorModels: ["cursor-custom"],
-  customDroidModels: [],
-  customGrokModels: [],
   customOpenCodeModels: [],
-  customPiModels: [],
-  droidBinaryPath: "",
-  grokBinaryPath: "",
   hiddenProviders: [],
   openCodeBinaryPath: "",
-  piAgentDir: "",
-  piBinaryPath: "",
   providerInstances: {},
   selectedCodexAccountId: "",
 };
@@ -288,7 +278,7 @@ describe("useProviderModelCatalog", () => {
       let finishActive!: () => void;
       const catalog = { models: [{ slug: "same-model", name: "Same model" }], source: "runtime" };
       const listModels = vi.fn().mockImplementation(({ provider, refresh }) => {
-        if (provider === "opencode") {
+        if (provider === "claudeAgent") {
           return new Promise((resolve) => {
             finishActive = () => resolve(catalog);
           });
@@ -302,9 +292,9 @@ describe("useProviderModelCatalog", () => {
         provider: { listModels },
       } as unknown as NativeApi);
       const client = mocks.useQueryClient() as QueryClient;
-      const active = client.fetchQuery(providerModelsQueryOptions({ provider: "opencode" }));
+      const active = client.fetchQuery(providerModelsQueryOptions({ provider: "claudeAgent" }));
       await vi.waitFor(() => expect(finishActive).toBeDefined());
-      const background = client.fetchQuery(providerModelsQueryOptions({ provider: "pi" }));
+      const background = client.fetchQuery(providerModelsQueryOptions({ provider: "opencode" }));
       const prefetch = client
         .fetchQuery({
           ...providerModelsQueryOptions({ provider: "codex", instanceId: "codex_work" }),
@@ -324,10 +314,10 @@ describe("useProviderModelCatalog", () => {
       await Promise.all([active, background, prefetch]);
       expect(await outcome).toBe("completed");
       expect(listModels.mock.calls.map(([input]) => input)).toEqual([
-        { provider: "opencode" },
+        { provider: "claudeAgent" },
         { provider: "codex", instanceId: "codex_work" },
         { provider: "codex", instanceId: "codex_work", refresh: "now" },
-        { provider: "pi" },
+        { provider: "opencode" },
       ]);
       client.clear();
     },
@@ -424,7 +414,7 @@ describe("useProviderModelCatalog", () => {
   });
 
   it("keeps the foreground effect dependency stable across unrelated renders", () => {
-    readCatalogRenders({ selectedProvider: "cursor", discoveryEnabled: true });
+    readCatalogRenders({ selectedProvider: "opencode", discoveryEnabled: true });
     const [first, second] = mocks.useEffect.mock.calls;
     // React uses Object.is on each dependency: an equal-but-new query key
     // would release/reacquire ownership and reorder split-view selections.
@@ -434,11 +424,11 @@ describe("useProviderModelCatalog", () => {
   });
 
   it.each([
-    { selectedProvider: "cursor", discoveryEnabled: true, cwd: "/first" },
-    { selectedProvider: "pi", discoveryEnabled: true, cwd: "/second" },
+    { selectedProvider: "antigravity", discoveryEnabled: true, cwd: "/other" },
+    { selectedProvider: "opencode", discoveryEnabled: true, cwd: "/second" },
   ] as const)("changes foreground ownership when the selected query changes: %j", (nextInput) => {
     readCatalogRenders(
-      { selectedProvider: "pi", discoveryEnabled: true, cwd: "/first" },
+      { selectedProvider: "antigravity", discoveryEnabled: true, cwd: "/first" },
       nextInput,
     );
     const [first, second] = mocks.useEffect.mock.calls;
@@ -447,7 +437,7 @@ describe("useProviderModelCatalog", () => {
 
   it("keeps aggregate identities stable when inputs and query data are unchanged", () => {
     const [first, second] = readCatalogRenders({
-      selectedProvider: "cursor",
+      selectedProvider: "opencode",
       discoveryEnabled: true,
       modelHintByProvider: MODEL_HINTS,
     });
@@ -467,7 +457,7 @@ describe("useProviderModelCatalog", () => {
         ...SETTINGS,
         providerInstances: {
           [customInstanceId]: {
-            driver: "cursor",
+            driver: "opencode",
             displayName: "Cursor Work",
             config: {
               binaryPath: "/opt/cursor-work",
@@ -481,7 +471,7 @@ describe("useProviderModelCatalog", () => {
     instanceModelQueries.set(customInstanceId, {
       data: {
         models: [{ slug: "composer-work", name: "Composer Work" }],
-        source: "cursor.cli",
+        source: "opencode",
         cached: false,
       },
       isError: false,
@@ -491,7 +481,7 @@ describe("useProviderModelCatalog", () => {
     });
 
     const catalog = readCatalogRenders({
-      selectedProvider: "cursor",
+      selectedProvider: "opencode",
       selectedProviderInstanceId: customInstanceId,
       discoveryEnabled: false,
     }).at(-1);
@@ -500,7 +490,7 @@ describe("useProviderModelCatalog", () => {
       catalog?.modelOptionsByProviderInstance[customInstanceId]?.map((model) => model.slug),
     ).toEqual(["composer-work", "work-custom"]);
     expect(
-      catalog?.modelOptionsByProviderInstance.cursor?.some(
+      catalog?.modelOptionsByProviderInstance.opencode?.some(
         (model) => model.slug === "composer-work" || model.slug === "work-custom",
       ),
     ).toBe(false);
@@ -544,13 +534,13 @@ describe("useProviderModelCatalog", () => {
   });
 
   it("discovers core agents only when selected unless eager-core is requested", () => {
-    readCatalogRenders({ selectedProvider: "cursor", discoveryEnabled: false });
+    readCatalogRenders({ selectedProvider: "opencode", discoveryEnabled: false });
     expect(readAgentQueryEnabled("claudeAgent")).toBe(false);
     expect(readAgentQueryEnabled("codex")).toBe(false);
 
     mocks.useQuery.mockClear();
     readCatalogRenders({
-      selectedProvider: "cursor",
+      selectedProvider: "opencode",
       discoveryEnabled: false,
       agentDiscoveryPolicy: "eager-core",
     });
@@ -560,26 +550,26 @@ describe("useProviderModelCatalog", () => {
 
   it("does not prefetch providers hidden from picker surfaces", () => {
     mocks.useAppSettings.mockReturnValue({
-      settings: { ...SETTINGS, hiddenProviders: ["cursor"] },
+      settings: { ...SETTINGS, hiddenProviders: ["opencode"] },
       serverSettings: DEFAULT_SERVER_SETTINGS,
     });
 
     readCatalogRenders({ selectedProvider: "codex", discoveryEnabled: true });
 
     expect(readModelQueryEnabled("codex")).toBe(true);
-    expect(readModelQueryEnabled("cursor")).toBe(false);
+    expect(readModelQueryEnabled("opencode")).toBe(false);
     expect(readModelQueryEnabled("antigravity")).toBe(true);
   });
 
   it("keeps an enabled selected provider discoverable when it is hidden", () => {
     mocks.useAppSettings.mockReturnValue({
-      settings: { ...SETTINGS, hiddenProviders: ["cursor"] },
+      settings: { ...SETTINGS, hiddenProviders: ["opencode"] },
       serverSettings: DEFAULT_SERVER_SETTINGS,
     });
 
-    readCatalogRenders({ selectedProvider: "cursor", discoveryEnabled: false });
+    readCatalogRenders({ selectedProvider: "opencode", discoveryEnabled: false });
 
-    expect(readModelQueryEnabled("cursor")).toBe(true);
+    expect(readModelQueryEnabled("opencode")).toBe(true);
   });
 
   it("does not discover a disabled provider even when it is selected", () => {
@@ -589,17 +579,17 @@ describe("useProviderModelCatalog", () => {
         ...DEFAULT_SERVER_SETTINGS,
         providers: {
           ...DEFAULT_SERVER_SETTINGS.providers,
-          cursor: {
-            ...DEFAULT_SERVER_SETTINGS.providers.cursor,
+          opencode: {
+            ...DEFAULT_SERVER_SETTINGS.providers.opencode,
             enabled: false,
           },
         },
       },
     });
 
-    readCatalogRenders({ selectedProvider: "cursor", discoveryEnabled: true });
+    readCatalogRenders({ selectedProvider: "opencode", discoveryEnabled: true });
 
-    expect(readModelQueryEnabled("cursor")).toBe(false);
+    expect(readModelQueryEnabled("opencode")).toBe(false);
   });
 
   it("keeps discovering while the server settings are unavailable", () => {
@@ -617,15 +607,15 @@ describe("useProviderModelCatalog", () => {
   it("keeps discovering the selected provider when the settings omit it", () => {
     // A client talking to a server whose provider set it does not fully know must not
     // lose model discovery over the unknown key — and must not throw reading it.
-    const { cursor: _cursor, ...providersWithoutCursor } = DEFAULT_SERVER_SETTINGS.providers;
+    const { opencode: _opencode, ...providersWithoutOpenCode } = DEFAULT_SERVER_SETTINGS.providers;
     mocks.useAppSettings.mockReturnValue({
       settings: SETTINGS,
-      serverSettings: { ...DEFAULT_SERVER_SETTINGS, providers: providersWithoutCursor },
+      serverSettings: { ...DEFAULT_SERVER_SETTINGS, providers: providersWithoutOpenCode },
     });
 
-    readCatalogRenders({ selectedProvider: "cursor", discoveryEnabled: false });
+    readCatalogRenders({ selectedProvider: "opencode", discoveryEnabled: false });
 
-    expect(readModelQueryEnabled("cursor")).toBe(true);
+    expect(readModelQueryEnabled("opencode")).toBe(true);
   });
 
   it("restricts non-picker prefetch to the requested providers", () => {
@@ -637,268 +627,19 @@ describe("useProviderModelCatalog", () => {
 
     expect(readModelQueryEnabled("codex")).toBe(true);
     expect(readModelQueryEnabled("opencode")).toBe(true);
-    expect(readModelQueryEnabled("cursor")).toBe(false);
+    expect(readModelQueryEnabled("claudeAgent")).toBe(false);
     expect(readModelQueryEnabled("antigravity")).toBe(false);
   });
 
-  it("warms droid discovery only when a surface explicitly prefetches it", () => {
-    readCatalogRenders({
-      selectedProvider: "codex",
-      discoveryEnabled: true,
-      prefetchProviders: ["codex", "droid", "opencode"],
-    });
-    expect(readModelQueryEnabled("droid")).toBe(true);
-
-    mocks.useQuery.mockClear();
-    readCatalogRenders({ selectedProvider: "codex", discoveryEnabled: true });
-    expect(readModelQueryEnabled("droid")).toBe(false);
-  });
-
-  it("keeps droid cold when the surface is inactive even if it prefetches droid", () => {
-    readCatalogRenders({
-      selectedProvider: "opencode",
-      discoveryEnabled: false,
-      prefetchProviders: ["codex", "droid", "opencode"],
-    });
-
-    expect(readModelQueryEnabled("droid")).toBe(false);
-  });
-
-  it("reports OMP as loading during its initial model discovery", () => {
-    // OMP has no static model fallback and (unlike other providers) opts out of
-    // placeholderData, so its first `omp models` fetch reports a genuine
-    // `isLoading` pending state. The catalog must flag OMP as loading in that
-    // window so the picker renders the "Loading models" skeleton — not a false
-    // "No matches" — during the ~3s discovery.
-    modelQueries.set("omp", {
-      isFetching: true,
-      isLoading: true,
-      isPlaceholderData: false,
-      isError: false,
-    });
-
-    const catalog = readCatalogRenders({
-      selectedProvider: "omp",
-      discoveryEnabled: true,
-    }).at(-1);
-
-    expect(catalog?.loadingModelProviders.omp).toBe(true);
-  });
-
-  it("clears OMP loading once discovery resolves with models", () => {
-    modelQueries.set("omp", {
-      data: {
-        models: [{ slug: "anthropic/claude-sonnet-4", name: "Claude Sonnet 4" }],
-        source: "omp-cli",
-        cached: false,
-      },
-      isFetching: false,
-      isLoading: false,
-      isPlaceholderData: false,
-      isError: false,
-    });
-
-    const catalog = readCatalogRenders({
-      selectedProvider: "omp",
-      discoveryEnabled: true,
-    }).at(-1);
-
-    expect(catalog?.loadingModelProviders.omp).toBe(false);
-    expect(catalog?.modelOptionsByProvider.omp.map((m) => m.slug)).toEqual([
-      "anthropic/claude-sonnet-4",
-    ]);
-  });
-
-  it("retains real OMP models and thinking metadata but ignores legacy discovery roles", () => {
-    // An older server or cached payload may carry roles; only real models
-    // participate in either the provider or account-specific picker catalog.
-    const discovery = {
-      models: [
-        {
-          slug: "anthropic/claude-sonnet-4",
-          name: "Claude Sonnet 4",
-          supportedReasoningEfforts: [{ value: "high", label: "High" }],
-        },
-      ],
-      roles: [{ name: "smol", model: "anthropic/claude-sonnet-4" }],
-      source: "omp-cli",
-      cached: false,
-    };
-    modelQueries.set("omp", {
-      data: discovery,
-      isFetching: false,
-      isLoading: false,
-      isPlaceholderData: false,
-      isError: false,
-    });
-    instanceModelQueries.set("omp", { ...EMPTY_QUERY, data: discovery });
-
-    const catalog = readCatalogRenders({
-      selectedProvider: "omp",
-      discoveryEnabled: true,
-    }).at(-1);
-
-    expect(catalog?.modelOptionsByProvider.omp.map((model) => model.slug)).toEqual([
-      "anthropic/claude-sonnet-4",
-    ]);
-    expect(
-      catalog?.modelOptionsByProvider.omp.some((model) => model.slug.startsWith("role:")),
-    ).toBe(false);
-    expect(catalog?.modelOptionsByProviderInstance.omp?.map((model) => model.slug)).toEqual([
-      "anthropic/claude-sonnet-4",
-    ]);
-    expect(catalog?.runtimeModelsByProvider.omp).toEqual(discovery.models);
-    expect(catalog?.runtimeModelsByProviderInstance.omp).toEqual(discovery.models);
-  });
-
-  it.each(["omp", "omp_work"])(
-    "does not resurrect a stale role: hint as a custom model for %s",
-    (instanceId) => {
-      mocks.useAppSettings.mockReturnValue({
-        settings: {
-          ...SETTINGS,
-          providerInstances: {
-            omp_work: {
-              driver: "omp",
-              displayName: "Work",
-              config: { customModels: ["work/custom", "role:smol"] },
-            },
-          },
-          customOmpModels: ["personal/custom", "role:smol"],
-        },
-        serverSettings: DEFAULT_SERVER_SETTINGS,
-      });
-      const discovery = {
-        ...EMPTY_QUERY,
-        data: { models: [{ slug: "upstream/model", name: "Model" }], source: "omp-cli" },
-      };
-      modelQueries.set("omp", discovery);
-      instanceModelQueries.set(instanceId, discovery);
-
-      const catalog = readCatalogRenders({
-        selectedProvider: "omp",
-        selectedProviderInstanceId: instanceId,
-        modelHintByProvider: { omp: " role:smol " },
-        discoveryEnabled: true,
-      }).at(-1)!;
-
-      expect(catalog.modelOptionsByProvider.omp.map((model) => model.slug)).toEqual([
-        "upstream/model",
-        "personal/custom",
-      ]);
-      expect(
-        catalog.modelOptionsByProviderInstance[instanceId]?.map((model) => model.slug),
-      ).toEqual(["upstream/model", instanceId === "omp" ? "personal/custom" : "work/custom"]);
-    },
-  );
-
-  it("does not change OMP query ownership when only the project changes", () => {
-    readCatalogRenders(
-      { selectedProvider: "omp", discoveryEnabled: true, cwd: "/first" },
-      { selectedProvider: "omp", discoveryEnabled: true, cwd: "/second" },
-    );
-    const [first, second] = mocks.useEffect.mock.calls;
-    expect(first?.[1][0]).toBe(second?.[1][0]);
-  });
-
-  it("retains an exact discovery-proven OMP model whose opaque id starts with role:", () => {
-    const discovery = {
-      ...EMPTY_QUERY,
-      data: { models: [{ slug: "role:real-model", name: "Real Model" }], source: "omp-cli" },
-    };
-    modelQueries.set("omp", discovery);
-    instanceModelQueries.set("omp", discovery);
-    const catalog = readCatalogRenders({
-      selectedProvider: "omp",
-      modelHintByProvider: { omp: "role:real-model" },
-      discoveryEnabled: true,
-    }).at(-1)!;
-    expect(catalog.modelOptionsByProvider.omp.map((model) => model.slug)).toEqual([
-      "role:real-model",
-    ]);
-    expect(catalog.modelOptionsByProviderInstance.omp?.map((model) => model.slug)).toEqual([
-      "role:real-model",
-    ]);
-  });
-
-  it("clears OMP loading and options on terminal discovery failure", () => {
-    // OMP has no static model fallback. A terminal discovery failure (retries
-    // exhausted) must NOT park the picker on the skeleton (the documented
-    // isInitialModelDiscoveryPending contract: "a failed provider must not park
-    // the model control on a skeleton") NOR collapse to the hint-only static
-    // list (previously-selected model as the sole OMP entry). Instead loading
-    // clears and the options are emptied so the picker surfaces a load-failure
-    // message.
-    modelQueries.set("omp", {
-      isFetching: false,
-      isLoading: false,
-      isPlaceholderData: false,
-      isError: true,
-    });
-
-    const catalog = readCatalogRenders({
-      selectedProvider: "omp",
-      discoveryEnabled: true,
-    }).at(-1);
-
-    expect(catalog?.loadingModelProviders.omp).toBe(false);
-    expect(catalog?.modelOptionsByProvider.omp).toEqual([]);
-  });
-
-  it("keeps user-configured OMP custom models on terminal discovery failure", () => {
-    // The picker renders the discovery error line above whatever options
-    // remain, so a failed `omp models` must not hide the user's own
-    // configured models — only the hint placeholder is dropped.
+  it("merges a settled runtime catalog with custom models without reporting loading", () => {
     mocks.useAppSettings.mockReturnValue({
-      settings: { ...SETTINGS, customOmpModels: ["acme/my-omp-model"] },
+      settings: { ...SETTINGS, customOpenCodeModels: ["custom/model"] },
       serverSettings: DEFAULT_SERVER_SETTINGS,
     });
-    modelQueries.set("omp", {
-      isFetching: false,
-      isLoading: false,
-      isPlaceholderData: false,
-      isError: true,
-    });
-
-    const catalog = readCatalogRenders({
-      selectedProvider: "omp",
-      discoveryEnabled: true,
-    }).at(-1);
-
-    expect(catalog?.loadingModelProviders.omp).toBe(false);
-    expect(catalog?.modelOptionsByProvider.omp.map((m) => m.slug)).toEqual(["acme/my-omp-model"]);
-  });
-
-  it("clears OMP loading on a settled non-catalog result", () => {
-    // A settled {source:"disabled"} answer is not an error and not a real
-    // catalog — it must still end pending or the picker parks on the skeleton
-    // forever (the query never refetches once settled).
-    modelQueries.set("omp", {
+    modelQueries.set("opencode", {
       data: {
-        models: [],
-        source: "disabled",
-        cached: false,
-      },
-      isFetching: false,
-      isLoading: false,
-      isPlaceholderData: false,
-      isError: false,
-    });
-
-    const catalog = readCatalogRenders({
-      selectedProvider: "omp",
-      discoveryEnabled: true,
-    }).at(-1);
-
-    expect(catalog?.loadingModelProviders.omp).toBe(false);
-    expect(catalog?.modelOptionsByProvider.omp).toEqual([]);
-  });
-
-  it("merges a settled runtime catalog with custom models without reporting loading", () => {
-    modelQueries.set("cursor", {
-      data: {
-        models: [{ slug: "composer-2", name: "Composer 2" }],
-        source: "cursor.cli",
+        models: [{ slug: "opencode/big-pickle", name: "Composer 2" }],
+        source: "opencode",
         cached: false,
       },
       isFetching: true,
@@ -908,42 +649,20 @@ describe("useProviderModelCatalog", () => {
     });
 
     const catalog = readCatalogRenders({
-      selectedProvider: "cursor",
+      selectedProvider: "opencode",
       discoveryEnabled: true,
       modelHintByProvider: MODEL_HINTS,
     }).at(-1);
 
-    expect(catalog?.modelOptionsByProvider.cursor.map((model) => model.slug)).toEqual([
-      "composer-2",
-      "cursor-custom",
+    expect(catalog?.modelOptionsByProvider.opencode.map((model) => model.slug)).toEqual([
+      "opencode/big-pickle",
+      "custom/model",
     ]);
-    expect(catalog?.loadingModelProviders.cursor).toBe(false);
+    expect(catalog?.loadingModelProviders.opencode).toBe(false);
     expect(catalog?.selectedProviderModelsLoading).toBe(false);
-    expect(catalog?.runtimeModelsByProvider.cursor).toEqual([
-      { slug: "composer-2", name: "Composer 2" },
+    expect(catalog?.runtimeModelsByProvider.opencode).toEqual([
+      { slug: "opencode/big-pickle", name: "Composer 2" },
     ]);
-  });
-
-  it("surfaces devin discovery errors even when the result falls back to devin.static", () => {
-    modelQueries.set("devin", {
-      data: {
-        models: [],
-        source: "devin.static",
-        cached: false,
-        error: "Devin CLI failed",
-      },
-      isFetching: false,
-      isLoading: false,
-      isPlaceholderData: false,
-      isError: false,
-    });
-
-    const catalog = readCatalogRenders({
-      selectedProvider: "codex",
-      discoveryEnabled: true,
-    }).at(-1);
-
-    expect(catalog?.discoveryErrorsByProvider.devin).toBe("Devin CLI failed");
   });
 
   it("surfaces a rejected discovery after retries are exhausted", () => {

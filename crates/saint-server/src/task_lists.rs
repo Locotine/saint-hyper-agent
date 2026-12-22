@@ -49,6 +49,15 @@ pub(crate) fn from_acp_plan(update: &Value) -> Option<Value> {
     (!tasks.is_empty()).then(|| with_explanation(tasks, &update["explanation"]))
 }
 
+/// The `steps` of Antigravity's `update_steps`.
+pub(crate) fn from_acp_todos(todos: &Value) -> Option<Value> {
+    let todos = todos.as_array()?.iter();
+    let tasks: Vec<Value> = todos
+        .filter_map(|todo| item(text(todo, &["content", "title"]), &todo["status"]))
+        .collect();
+    (!tasks.is_empty()).then(|| with_explanation(tasks, &Value::Null))
+}
+
 fn with_explanation(tasks: Vec<Value>, explanation: &Value) -> Value {
     let mut payload = json!({ "tasks": tasks });
     if let Some(explanation) = explanation.as_str().filter(|text| !text.is_empty()) {

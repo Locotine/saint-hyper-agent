@@ -145,7 +145,7 @@ Cập nhật ngày 22/12/2026. Mục tiêu là Rust hỗ trợ toàn bộ hành 
          - [x] Mọi provider đăng ký server `saint` tại `/mcp`, nên tool phía Claude tên `mcp__saint__*` khớp nhãn trên web. Token Codex đọc từ `SAINT_AGENT_GATEWAY_TOKEN`. Đã bỏ route `/api/mcp/fast-tools`.
          - [x] ACP chọn transport theo `agentCapabilities.mcpCapabilities.http` như `buildAcpSaintMcpServers`. Agent không hỗ trợ HTTP dùng `saint-server mcp gateway-proxy` (`gateway_stdio_proxy.rs`, port `stdioProxyScript.ts`), URL và token nằm trong env của proxy. Connector chỉ có khi dùng HTTP.
          - [x] Chỉ cấp token gateway cho Claude, Codex và provider ACP (những đường thật sự gửi server). Các CLI khác không có token, nên harness policy nói đúng là không có quyền điều khiển Saint.
-         - [ ] OpenCode: TS thêm server qua `mcp.add` của OpenCode server; Rust chạy `opencode run` nên không có gateway. Pi: TS nạp tool gateway dạng native (`listAgentGatewayMcpTools`/`callAgentGatewayMcpTool`); Rust chưa có. Cursor/Antigravity khi rơi về CLI print mode cũng không có gateway, và prompt đã dựng với policy có gateway.
+         - [ ] OpenCode: TS thêm server qua `mcp.add` của OpenCode server; Rust chạy `opencode run` nên không có gateway. Antigravity khi rơi về CLI print mode cũng không có gateway, và prompt đã dựng với policy có gateway.
          - [ ] Route `POST /mcp/bootstrap` (token dùng một lần, hạn 30 s) chỉ phục vụ plugin Antigravity CLI toàn cục.
       7. [x] `sessionLease.ts` và `inFlightRequestRegistry.ts`:
          - Rust chạy một process provider cho mỗi lượt (`kill_on_drop`), nên token theo lượt sống đúng bằng process. TS cần lease theo phiên vì process của nó sống qua nhiều lượt.
@@ -185,7 +185,8 @@ Cập nhật ngày 22/12/2026. Mục tiêu là Rust hỗ trợ toàn bộ hành 
   - TypeScript: `cyberSecurity/` (3.678 dòng). Rust: `features.rs` (`cyberSecurity.*`).
   - Đợt này đã sửa `cyberSecurity.status` trả `scanners: []` khi chưa có đánh giá. Khi có đánh giá, Rust vẫn liệt kê scanner theo PATH với trạng thái `pending` dù không chạy chúng.
   - Xong khi: `start` chạy đúng các scanner, ghi scanner run, `status` đọc từ bảng; có test với scanner giả trong PATH.
-- [ ] **W8. Provider adapter.** Rust chạy Codex (app-server), Claude, Antigravity và nhóm ACP. Cần đối chiếu từng adapter TypeScript: `CursorAdapter.ts`, `DevinAdapter.ts`, `DroidAdapter.ts`, `GrokAdapter.ts`, `OmpAdapter.ts`, `OpenCodeAdapter.ts`, `PiAdapter.ts`, `AntigravityAcpAdapter.ts`, cùng `ProviderRuntimeReconciler.ts` và `ProviderHealth.ts`. Ghi nhật ký `provider_runtime_events` như `ProviderRuntimeIngestion.ts`/`ProviderService.ts` (giữ 512 sự kiện được chấp nhận) để `saint_read_thread_runtime_events` và `server.readThreadDiagnostics` (source `runtime`) có dữ liệu.
+- [ ] **W8. Provider adapter.** Saint chỉ còn hỗ trợ bốn provider: Codex, Claude, Antigravity (Gemini) và OpenCode (quyết định ngày 22/12/2026, xem mục con đầu tiên). Cần đối chiếu `OpenCodeAdapter.ts`, `AntigravityAcpAdapter.ts`, cùng `ProviderRuntimeReconciler.ts` và `ProviderHealth.ts`. Ghi nhật ký `provider_runtime_events` như `ProviderRuntimeIngestion.ts`/`ProviderService.ts` (giữ 512 sự kiện được chấp nhận) để `saint_read_thread_runtime_events` và `server.readThreadDiagnostics` (source `runtime`) có dữ liệu.
+  - [x] Gỡ Cursor, Devin, Droid, Grok, Oh My Pi và Pi khỏi contracts, web, server và tài liệu. Dữ liệu cũ: thread và settings trỏ tới provider đã gỡ chuyển sang Codex với model mặc định, tùy chọn cũ bị bỏ, transcript vẫn đọc được; thống kê cũ của chúng tính là `unknown`; agent gọi gateway với provider đã gỡ nhận lỗi nêu bốn provider còn lại. Trình soạn thảo Cursor ("Open in") không phải provider và được giữ.
   - [x] Payload `context-window.updated` theo `ThreadTokenUsageSnapshot` (`token_usage.rs`):
     - Codex `thread/tokenUsage/updated`: `normalizeCodexTokenUsage`, `usageSessionId` là thread Codex.
     - ACP `usage_update`: `tokenUsageSnapshotFromAcpUsageUpdate`, `usageSessionId` là session ACP.
@@ -226,9 +227,17 @@ Cập nhật ngày 22/12/2026. Mục tiêu là Rust hỗ trợ toàn bộ hành 
   - [x] Cập nhật nhánh, worktree và PR của thread sau mỗi turn và khi có `vcs_state_changed` (`thread_git_metadata.rs`). PR được hỏi bằng `gh pr view` trên nhánh đang mở, thay cho `gh pr list` theo từng head của TypeScript.
   - [x] Claude: quan sát bộ nhớ đệm (`claude_cache.rs`, trường `claudeCache` trong mức dùng ngữ cảnh và trong cursor), và hỏi trước khi gửi vào hội thoại lớn đã nghỉ trên 70 phút (`cache_review.rs`, chỉ khi bật `confirmColdCacheResume`).
     - Khác TypeScript: không đăng ký hook `SessionStart`, nên trạng thái chỉ dựa vào lần gọi cuối Saint thấy. Tin đang chờ nằm trong bộ nhớ: sau khi khởi động lại server chỉ còn huỷ được, tin vẫn nằm trong hội thoại để gửi lại. Khi đang chờ trả lời, lệnh gửi khác nhận lỗi thay vì bị bỏ qua.
-  - [ ] ACP: chế độ kế hoạch (`session/set_mode`), kế hoạch đề xuất của Droid, Grok, Cursor, Antigravity.
-  - [ ] OpenCode và Pi: hiện chạy CLI một lần mỗi lượt, không nối tiếp phiên, không có gateway.
+  - [x] ACP viết lại thành module riêng (`rpc/orchestration/acp/`), chạy tuần tự: khởi tạo, đăng nhập khi cần, mở phiên, chọn model, chọn chế độ, gửi prompt.
+    - Chỉ phục vụ Antigravity. Thiếu chế độ cần dùng thì lượt lỗi thay vì chạy. Kế hoạch lấy từ tệp `plan.md` hoặc câu trả lời cuối.
+    - Yêu cầu của agent: quyền và biểu mẫu elicitation. Yêu cầu lạ nhận `-32601`.
+    - Quyền: lập kế hoạch thì từ chối, `full-access` thì cho phép, mọi chế độ khác (gồm `auto`) hỏi người dùng.
+    - Đăng nhập không mở trình duyệt; biến môi trường của instance áp dụng cho tiến trình; lượt im lặng quá lâu bị dừng (`SAINT_ANTIGRAVITY_TURN_IDLE_TIMEOUT_MS`). Lệnh gạch chéo mà ứng dụng tự xử lý (`/usage`, `/model`…) bị từ chối nếu tới bằng đường khác. `SAINT_ANTIGRAVITY_TRANSPORT=print` dùng kiểu in một lần.
+    - Test: `rpc/orchestration/acp/tests.rs` dùng agent giả. Đã thử đặt model, mức suy nghĩ và chế độ với `agy` 1.6.0 thật, không gửi prompt (W16).
+    - Khác TypeScript, giữ lại: mỗi lượt là một tiến trình, nên "cho phép cả phiên" chỉ dài hơn một lượt khi agent tự nhớ; CLI không nói ACP chỉ chạy kiểu in một lần khi `full-access`, không lập kế hoạch và chỉ có một thư mục; model Antigravity theo từng mức (`gemini-…-high`) được đặt qua `session/set_model`; chưa có câu hỏi dự phòng cho Antigravity bản cũ không có elicitation.
+  - [ ] OpenCode: hiện chạy CLI một lần mỗi lượt, không nối tiếp phiên, không có gateway.
   - Xong khi: mỗi provider có bảng so sánh model, effort, approval, steer, hủy, resume và usage; khác biệt nào giữ lại thì ghi lý do.
+- [ ] **W23. Model tự host (Qwen 4).** Người dùng khai báo máy chủ model riêng có API tương thích OpenAI (địa chỉ, khóa, tên model) và dùng nó trong Saint qua OpenCode.
+  - Xong khi: khai báo trong Settings, model hiện trong bộ chọn, một lượt chạy tới máy chủ giả đúng địa chỉ, khóa và model; khóa không lộ ra web, log hay tệp cấu hình của người dùng.
 - [ ] **W9. Text generation không cần đăng nhập bằng tệp.** Digest của Project Agent trong Rust từ chối khi Codex không có đăng nhập bằng tệp (`Codex file-based login required for isolated text generation.`). TypeScript vẫn gọi Codex CLI. Kiểm tra lý do cô lập trong Rust còn đúng không, rồi chọn một hành vi và ghi lại.
 - [ ] **W10. Liên kết tin nhắn người dùng với lượt.** TypeScript ghi `turnId: null` cho tin nhắn người dùng và nối lượt qua `pending_message_id`. Rust ghi `turnId` của lượt vào tin nhắn, và `project_agent_wake.rs`, revert (`orchestration.rs`) đang dựa vào giá trị này. Chuyển sang cách của TypeScript cần sửa các chỗ đọc đó trước.
   - Xong khi: snapshot và sự kiện `thread.message-sent` cho `turnId: null`; revert, wake của coordinator và fork vẫn qua test.

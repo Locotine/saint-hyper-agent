@@ -322,7 +322,7 @@ describe("selected provider discovery", () => {
   });
   it("times out without substituting another available provider", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "performance"] });
-    const others: ServerProviderStatus[] = [{ ...ready, provider: "pi" }];
+    const others: ServerProviderStatus[] = [{ ...ready, provider: "opencode" }];
     const result = expect(
       waitForSelectedProvider({
         provider: "codex",

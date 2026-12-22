@@ -2302,14 +2302,8 @@ export function toLegacyProvider(providerName: string | null): ProviderKind {
   if (
     providerName === "codex" ||
     providerName === "claudeAgent" ||
-    providerName === "cursor" ||
     providerName === "antigravity" ||
-    providerName === "grok" ||
-    providerName === "droid" ||
-    providerName === "opencode" ||
-    providerName === "pi" ||
-    providerName === "devin" ||
-    providerName === "omp"
+    providerName === "opencode"
   ) {
     return providerName;
   }

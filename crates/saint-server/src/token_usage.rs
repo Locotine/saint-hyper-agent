@@ -288,7 +288,7 @@ mod tests {
         assert_eq!(
             context_window_payload(
                 json!({"usedTokens": 0, "compactsAutomatically": true}),
-                "grok",
+                "antigravity",
                 None
             ),
             None

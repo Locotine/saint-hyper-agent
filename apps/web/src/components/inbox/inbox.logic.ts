@@ -230,7 +230,7 @@ export function compareWithYesterday(
 
 /**
  * Which brand icon a model gets: the model's maker when its name says so (a Claude model
- * served through Cursor still shows Claude), otherwise the provider that ran it. A vendor
+ * served through OpenCode still shows Claude), otherwise the provider that ran it. A vendor
  * prefix ("openai/gpt-5") does not hide the maker.
  */
 export function modelIconProvider(
@@ -240,8 +240,6 @@ export function modelIconProvider(
   const name = model.toLowerCase();
   if (/(^|[/:])(gpt|o\d|codex|chatgpt)/.test(name)) return "codex";
   if (/claude|opus|sonnet|haiku/.test(name)) return "claudeAgent";
-  if (/grok/.test(name)) return "grok";
-  if (/composer|cursor/.test(name)) return "cursor";
   return provider === "unknown" ? null : provider;
 }
 

@@ -112,8 +112,8 @@ export function useScratchModelCatalog(input: {
     }
   }, [runtimeMode, runtimeModelForCapabilities, selectedProvider, selectedProviderStatus]);
 
-  // Providers without a static default (e.g. Pi) resolve their model once discovery
-  // delivers the catalog. This is not a user choice, so it skips the sticky selection.
+  // An unresolved selection takes its model from the catalog once discovery
+  // delivers it. This is not a user choice, so it skips the sticky selection.
   useEffect(() => {
     if (selectedModel !== null) {
       return;

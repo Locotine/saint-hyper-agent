@@ -21,7 +21,7 @@ describe("ProviderListModelsResult", () => {
           supportedReasoningEfforts: [{ value: "high", label: "High" }],
         },
       ],
-      source: "omp-cli",
+      source: "opencode-cli",
       cached: true,
       degraded: true,
     };

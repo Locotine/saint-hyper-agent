@@ -27,6 +27,7 @@ use crate::{
     AppState,
 };
 
+mod acp;
 pub(crate) mod cache_review;
 pub(crate) mod claude_live;
 mod claude_requests;
@@ -1606,11 +1607,6 @@ pub(crate) async fn dispatch_command_scoped(
                         | "codex"
                         | "antigravity"
                         | "opencode"
-                        | "cursor"
-                        | "devin"
-                        | "droid"
-                        | "grok"
-                        | "omp"
                 );
                 if !supports_native_images {
                     for (p, mime) in &image_attachments {
@@ -4615,7 +4611,6 @@ pub(crate) fn native_session_id(provider: &str, cursor: &Value) -> Option<String
         "codex" => &["threadId"],
         "antigravity" => &["sessionId", "conversationId", "providerThreadId", "id"],
         "opencode" => &["openCodeSessionId", "sessionId"],
-        "pi" => &["sessionFile", "sessionFilePath", "nativeHandle", "path", "sessionId"],
         _ => &["sessionId"],
     };
     std::iter::once(cursor.as_str())
@@ -5243,11 +5238,9 @@ fn prepare_fast_tools_mcp_config(
     if port == 0 {
         return None;
     }
-    // Only Claude, Codex, and ACP sessions are handed the server; the other CLIs run without it,
-    // so they get no credential and their host policy says Saint control is unavailable.
-    if !matches!(provider, "claudeAgent" | "codex")
-        && !crate::provider_runtime::provider_supports_acp(provider)
-    {
+    // Only Claude, Codex, and Antigravity are handed the server; OpenCode runs without it,
+    // so it gets no credential and its host policy says Saint control is unavailable.
+    if !matches!(provider, "claudeAgent" | "codex" | "antigravity") {
         return None;
     }
     // A turn without an absolute workspace gets no Saint MCP server.
@@ -5634,14 +5627,6 @@ fn build_provider_command(
             }
             cmd.arg("-");
         }
-        "cursor" => {
-            cmd.stdin(Stdio::null());
-            cmd.args(["--print", "--output-format", "stream-json"]);
-            if let Some(m) = model.filter(|m| !m.is_empty() && *m != "default" && *m != "auto") {
-                cmd.args(["--model", m]);
-            }
-            cmd.arg(&effective_prompt);
-        }
         "opencode" => {
             cmd.stdin(Stdio::null());
             cmd.arg("run");
@@ -5893,10 +5878,10 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
         // at the start of its provider session (TypeScript `takeSaintHarnessPolicyForSession`);
         // a native slash command must still start the payload.
         let slash_command = crate::harness_policy::is_native_slash_command(&req.prompt);
-        let prompt = if provider == "claudeAgent" || slash_command {
-            req.prompt.clone()
-        } else {
-            let host_context = if current_resume_id.is_none() {
+        let host_context =
+            if provider == "claudeAgent" || slash_command || current_resume_id.is_some() {
+                String::new()
+            } else {
                 let capabilities = crate::harness_policy::HarnessCapabilities::for_provider(
                     &provider,
                     fast_tools_mcp.is_some(),
@@ -5906,77 +5891,82 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
                     "{}\n\n",
                     crate::harness_policy::saint_host_context(capabilities)
                 )
-            } else {
-                String::new()
             };
-            format!("{host_context}{}", req.prompt)
-        };
-        // 1. Unified ACP JSON-RPC path (`antigravity`, `cursor`, `devin`, `droid`, `grok`, `omp`).
-        //    Default Antigravity & ACP providers to ACP first; fall back cleanly to CLI print mode if ACP cannot start.
-        if crate::provider_runtime::provider_supports_acp(&provider) {
-            let acp_params = crate::provider_runtime::AcpTurnParams {
-                additional_directories: &req.additional_directories,
+        // 1. Antigravity speaks ACP. A CLI that does not runs once in print mode, where nothing
+        //    can be asked.
+        if provider == "antigravity" {
+            let config = settings.pointer(&format!("/providerInstances/{instance_id}/config"));
+            let config = config.or_else(|| settings.pointer(&format!("/providers/{provider}")));
+            let turn = acp::AcpTurn {
                 state: &req.state,
-                provider: &provider,
-                bin_path: &bin_path,
+                binary: &bin_path,
+                config: config.unwrap_or(&Value::Null),
                 thread_id: &req.thread_id,
                 turn_id: &req.turn_id,
                 cwd: req.cwd.as_deref(),
+                additional_directories: &req.additional_directories,
                 model: model.as_deref(),
                 effort: effort.as_deref(),
                 runtime_mode: &req.runtime_mode,
+                plan_mode: req.interaction_mode == "plan",
                 resume_id: current_resume_id.as_deref(),
-                prompt: &prompt,
-                image_attachments: &req.image_attachments,
-                fast_tools_mcp_url: fast_tools_mcp.as_ref().map(|m| m.url.as_str()),
-                fast_tools_mcp_token: fast_tools_mcp.as_ref().map(|m| m.token.as_str()),
+                preamble: &host_context,
+                prompt: &req.prompt,
+                images: &req.image_attachments,
+                has_attachments: !req.all_attachment_paths.is_empty(),
+                gateway: fast_tools_mcp
+                    .as_ref()
+                    .map(|mcp| (mcp.url.as_str(), mcp.token.as_str())),
                 connectors: fast_tools_mcp
                     .as_ref()
-                    .map(|m| m.connectors.as_slice())
+                    .map(|mcp| mcp.connectors.as_slice())
                     .unwrap_or_default(),
             };
             let mut segment = crate::provider_runtime::AssistantSegment::new(
                 &assistant_msg_id,
                 &assistant_created_at,
             );
-            let acp_outcome = crate::provider_runtime::run_acp_turn(
-                &acp_params,
-                &mut cancel_rx,
-                &mut accumulated_text,
-                &mut observed_resume_id,
-                &mut reasoning,
-                &mut segment,
-                &emit_delta,
-                &emit_activity,
-                &emit_reasoning_activity,
-                &seal_segment_message,
-            )
-            .await;
+            let output = acp::Output {
+                text: &mut accumulated_text,
+                resume_id: &mut observed_resume_id,
+                reasoning: &mut reasoning,
+                segment: &mut segment,
+                emit_delta: &emit_delta,
+            };
+            let outcome = acp::run_turn(&turn, &mut cancel_rx, output).await;
             assistant_msg_id = segment.msg_id.clone();
             assistant_created_at = segment.created_at.clone();
             claude_sealed_output |= segment.sealed_any;
-            match acp_outcome {
-                crate::provider_runtime::AcpTurnOutcome::Completed => {
+            match outcome {
+                acp::Outcome::Completed => {
                     exit_status = Ok(std::process::ExitStatus::default());
                     break;
                 }
-                crate::provider_runtime::AcpTurnOutcome::Interrupted => {
+                acp::Outcome::Interrupted => {
                     interrupted = true;
                     break;
                 }
-                crate::provider_runtime::AcpTurnOutcome::Failed(err_msg) => {
-                    stream_error = Some(err_msg);
+                acp::Outcome::Failed(error) => {
+                    stream_error = Some(error);
                     break;
                 }
-                crate::provider_runtime::AcpTurnOutcome::FallbackToCli(reason) => {
-                    if !req.additional_directories.is_empty() {
-                        stream_error = Some(format!("Multi-folder projects require ACP: {reason}"));
+                acp::Outcome::Unavailable(reason) => {
+                    if turn.plan_mode
+                        || req.runtime_mode != "full-access"
+                        || !req.additional_directories.is_empty()
+                    {
+                        stream_error = Some(if reason.is_empty() {
+                            format!("{provider} does not support the Agent Client Protocol.")
+                        } else {
+                            reason
+                        });
                         break;
                     }
                     tracing::debug!(provider = %provider, %reason, "ACP unavailable; falling back to CLI mode");
                 }
             }
         }
+        let prompt = format!("{host_context}{}", req.prompt);
 
         // 2. Codex `app-server` JSON-RPC path (live steer, interactive approvals, native localImage).
         //    Falls back cleanly to `codex exec --json` if `app-server` cannot start/initialize.
@@ -7727,13 +7717,11 @@ mod search_tests {
         Arc::make_mut(&mut app.config).port = 45987;
         let state = Arc::new(app);
         let root = std::env::temp_dir();
-        // CLIs that are not handed the server get no credential.
-        for provider in ["opencode", "pi"] {
-            assert!(
-                prepare_fast_tools_mcp_config(provider, &state, false, root.to_str(), None)
-                    .is_none()
-            );
-        }
+        // OpenCode is not handed the server and gets no credential.
+        assert!(
+            prepare_fast_tools_mcp_config("opencode", &state, false, root.to_str(), None)
+                .is_none()
+        );
         for provider in ["claudeAgent", "codex", "antigravity"] {
             let config =
                 prepare_fast_tools_mcp_config(provider, &state, false, root.to_str(), None)

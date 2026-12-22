@@ -8,18 +8,7 @@ import { ProcessEnvRecord, TrimmedNonEmptyString } from "./baseSchemas";
 import { ProviderOptionDescriptor } from "./model";
 import { ProviderInstanceId } from "./providerInstance";
 
-const ProviderDiscoveryKind = Schema.Literals([
-  "codex",
-  "claudeAgent",
-  "cursor",
-  "antigravity",
-  "grok",
-  "droid",
-  "opencode",
-  "pi",
-  "devin",
-  "omp",
-]);
+const ProviderDiscoveryKind = Schema.Literals(["codex", "claudeAgent", "antigravity", "opencode"]);
 
 export const ProviderSkillInterface = Schema.Struct({
   displayName: Schema.optional(TrimmedNonEmptyString),
@@ -74,7 +63,6 @@ export const ProviderListSkillsInput = Schema.Struct({
   instanceId: Schema.optional(ProviderInstanceId),
   cwd: TrimmedNonEmptyString,
   threadId: Schema.optional(TrimmedNonEmptyString),
-  agentDir: Schema.optional(TrimmedNonEmptyString),
   binaryPath: Schema.optional(TrimmedNonEmptyString),
   homePath: Schema.optional(TrimmedNonEmptyString),
   shadowHomePath: Schema.optional(TrimmedNonEmptyString),
@@ -92,7 +80,7 @@ export const ProviderListSkillsResult = Schema.Struct({
 export type ProviderListSkillsResult = typeof ProviderListSkillsResult.Type;
 
 // Unified cross-provider skills catalog (Saint portable skills). Descriptors use
-// `scope` to carry the origin label ("saint", "codex", "claude", "cursor", ...).
+// `scope` to carry the origin label ("saint", "codex", "claude", "opencode", ...).
 export const ProviderSkillsCatalogInput = Schema.Struct({
   cwd: Schema.optional(TrimmedNonEmptyString),
 });
@@ -123,7 +111,6 @@ export const ProviderListCommandsInput = Schema.Struct({
   serverPassword: Schema.optional(TrimmedNonEmptyString),
   experimentalWebSockets: Schema.optional(Schema.Boolean),
   enableArtifacts: Schema.optional(Schema.Boolean),
-  agentDir: Schema.optional(TrimmedNonEmptyString),
   environment: Schema.optional(ProcessEnvRecord),
   forceReload: Schema.optional(Schema.Boolean),
 });
@@ -285,8 +272,6 @@ export const ProviderListModelsInput = Schema.Struct({
   homePath: Schema.optional(TrimmedNonEmptyString),
   shadowHomePath: Schema.optional(TrimmedNonEmptyString),
   accountId: Schema.optional(TrimmedNonEmptyString),
-  apiEndpoint: Schema.optional(TrimmedNonEmptyString),
-  agentDir: Schema.optional(TrimmedNonEmptyString),
   serverUrl: Schema.optional(TrimmedNonEmptyString),
   serverPassword: Schema.optional(TrimmedNonEmptyString),
   experimentalWebSockets: Schema.optional(Schema.Boolean),
@@ -309,18 +294,6 @@ export const ProviderContextWindowDescriptor = Schema.Struct({
 });
 export type ProviderContextWindowDescriptor = typeof ProviderContextWindowDescriptor.Type;
 
-// Some provider CLIs expose a family-level model with a matrix of concrete
-// process-start variants. The web app uses this mapping to keep the friendly
-// effort/context/fast controls separate from the provider's opaque model UID.
-export const ProviderModelVariantDescriptor = Schema.Struct({
-  model: TrimmedNonEmptyString,
-  reasoningEffort: Schema.optional(TrimmedNonEmptyString),
-  contextWindow: Schema.optional(TrimmedNonEmptyString),
-  fastMode: Schema.optional(Schema.Boolean),
-  thinking: Schema.optional(Schema.Boolean),
-});
-export type ProviderModelVariantDescriptor = typeof ProviderModelVariantDescriptor.Type;
-
 export const ProviderModelDescriptor = Schema.Struct({
   slug: TrimmedNonEmptyString,
   resolvedModel: Schema.optional(TrimmedNonEmptyString),
@@ -338,7 +311,6 @@ export const ProviderModelDescriptor = Schema.Struct({
   supportsAutoMode: Schema.optional(Schema.Boolean),
   contextWindowOptions: Schema.optional(Schema.Array(ProviderContextWindowDescriptor)),
   defaultContextWindow: Schema.optional(TrimmedNonEmptyString),
-  modelVariants: Schema.optional(Schema.Array(ProviderModelVariantDescriptor)),
 });
 export type ProviderModelDescriptor = typeof ProviderModelDescriptor.Type;
 

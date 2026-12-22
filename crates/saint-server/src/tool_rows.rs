@@ -515,6 +515,21 @@ struct AcpCall {
 }
 
 impl AcpCalls {
+    /// Whether a subagent is at work, which can stay silent for long.
+    pub fn runs_subagent(&self) -> bool {
+        self.0.values().any(|call| {
+            call.kind.as_deref() == Some(SUBAGENT_KIND)
+                && !matches!(call.status, Some("completed" | "failed"))
+        })
+    }
+
+    /// Why a call failed, in the agent's own words.
+    pub fn failure(&self, id: &str) -> Option<String> {
+        let call = self.0.get(id)?;
+        let said = call.detail.clone().or_else(|| call.title.clone());
+        (call.status == Some("failed")).then(|| said.unwrap_or_else(|| "Tool call failed.".into()))
+    }
+
     /// Takes a `tool_call` or `tool_call_update` in. `None` when it changes nothing worth a row.
     pub fn on_update(&mut self, update: &Value, now: Instant) -> Option<ToolRow> {
         let id = text(&update["toolCallId"])?;

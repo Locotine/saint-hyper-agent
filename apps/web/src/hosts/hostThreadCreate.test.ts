@@ -155,13 +155,13 @@ describe("createHostThread", () => {
     // A newly booted remote SSH server (SAINT_PROVIDERS=codex,claudeAgent) projects
     // only disabled non-allowlisted providers until providerHealth.refresh runs.
     hostProviders = [
-      status("cursor", false, { enabled: false }),
+      status("antigravity", false, { enabled: false }),
       status("antigravity", false, { enabled: false }),
     ];
     refreshedHostProviders = [
       status("codex", false),
       status("claudeAgent", true),
-      status("cursor", false, { enabled: false }),
+      status("antigravity", false, { enabled: false }),
     ];
 
     await createHostThread(hostId, projectId);

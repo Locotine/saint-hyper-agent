@@ -246,41 +246,41 @@ describe("EnvironmentUsageSection", () => {
     const queryClient = createQueryClient();
     queryClient.setQueryData(serverQueryKeys.allProviderUsage(), [
       snapshot(
-        "droid",
+        "opencode",
         [],
-        [{ label: "Limits", value: "Remaining limits stay in the Droid CLI." }],
+        [{ label: "Limits", value: "Remaining limits stay in the OpenCode CLI." }],
       ),
     ]);
     queryClient.setQueryData(serverQueryKeys.settings(), DEFAULT_SERVER_SETTINGS_VIEW);
 
     await render(
       <QueryClientProvider client={queryClient}>
-        <EnvironmentUsageSection provider="droid" />
+        <EnvironmentUsageSection provider="opencode" />
       </QueryClientProvider>,
     );
 
     await expect
-      .element(page.getByRole("button", { name: "Droid usage: Connected" }))
+      .element(page.getByRole("button", { name: "OpenCode usage: Connected" }))
       .toBeVisible();
   });
 
   it("hides the section when the active provider is disabled", async () => {
     const queryClient = createQueryClient();
     queryClient.setQueryData(serverQueryKeys.allProviderUsage(), [
-      snapshot("cursor", [{ window: "Current", usedPercent: 30 }]),
+      snapshot("opencode", [{ window: "Current", usedPercent: 30 }]),
       snapshot("codex", [{ window: "Weekly", usedPercent: 18 }]),
     ]);
     queryClient.setQueryData(serverQueryKeys.settings(), {
       ...DEFAULT_SERVER_SETTINGS_VIEW,
       providers: {
         ...DEFAULT_SERVER_SETTINGS_VIEW.providers,
-        cursor: { ...DEFAULT_SERVER_SETTINGS_VIEW.providers.cursor, enabled: false },
+        opencode: { ...DEFAULT_SERVER_SETTINGS_VIEW.providers.opencode, enabled: false },
       },
     });
 
     await render(
       <QueryClientProvider client={queryClient}>
-        <EnvironmentUsageSection provider="cursor" />
+        <EnvironmentUsageSection provider="opencode" />
       </QueryClientProvider>,
     );
 

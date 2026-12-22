@@ -4,7 +4,6 @@ import {
   type ProviderKind,
   type ServerProviderStatus,
 } from "@saint/contracts";
-import { useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { page } from "vitest/browser";
 import { render } from "vitest-browser-react";
@@ -14,7 +13,7 @@ import {
   type ProviderModelOptionsByProviderInstance,
   type ProviderModelPickerInstance,
 } from "./ProviderModelPicker";
-import { mergeDynamicModelOptions, type ProviderModelOption } from "../../providerModelOptions";
+import { type ProviderModelOption } from "../../providerModelOptions";
 import { FAVORITE_MODEL_STORAGE_KEYS } from "../../lib/modelFavorites";
 import { appHistory } from "../../appNavigation";
 
@@ -27,22 +26,6 @@ const MODEL_OPTIONS_BY_PROVIDER = {
   codex: [
     { slug: "gpt-5-codex", name: "GPT-5 Codex" },
     { slug: "gpt-5.3-codex", name: "GPT-5.3 Codex" },
-  ],
-  cursor: [
-    { slug: "auto", name: "Auto" },
-    { slug: "composer-2", name: "Composer 2" },
-  ],
-  grok: [
-    { slug: "grok-build-0.1", name: "Grok Build 0.1" },
-    { slug: "grok-build", name: "Grok 4.3" },
-  ],
-  droid: [
-    {
-      slug: "gpt-5.6-luna",
-      name: "GPT-5.6 Luna",
-      description: "0.4x Factory token rate",
-    },
-    { slug: "custom:GPT-5.6-Luna-0", name: "Custom GPT-5.6 Luna" },
   ],
   opencode: [
     {
@@ -58,23 +41,6 @@ const MODEL_OPTIONS_BY_PROVIDER = {
       upstreamProviderName: "OpenAI",
     },
   ],
-  devin: [
-    {
-      slug: "devin/swe-1.7",
-      name: "SWE 1.7",
-      upstreamProviderId: "devin",
-      upstreamProviderName: "Devin",
-    },
-  ],
-  pi: [
-    {
-      slug: "anthropic/claude-sonnet-4-5",
-      name: "Claude Sonnet 4.5",
-      upstreamProviderId: "anthropic",
-      upstreamProviderName: "Anthropic",
-    },
-  ],
-  omp: [],
   antigravity: [
     {
       slug: "Gemini 3.5 Flash",
@@ -119,25 +85,6 @@ const OPENCODE_DUPLICATE_NAME_MODELS = [
     upstreamProviderName: "OpenCode Go",
   },
 ] satisfies ReadonlyArray<ProviderModelOption & { slug: ModelSlug }>;
-
-const PI_BRANDED_MODELS = mergeDynamicModelOptions({
-  provider: "pi",
-  staticOptions: [],
-  dynamicModels: [
-    {
-      slug: "zai/glm-5.3-flash",
-      name: "GLM-5.3-Flash",
-      upstreamProviderId: "zai",
-      upstreamProviderName: "Z.AI",
-    },
-    {
-      slug: "deepseek/deepseek-v4-flash",
-      name: "Deepseek V4 Flash",
-      upstreamProviderId: "deepseek",
-      upstreamProviderName: "DeepSeek",
-    },
-  ],
-}) satisfies ReadonlyArray<ProviderModelOption & { slug: ModelSlug }>;
 
 function providerStatus(
   provider: ProviderKind,
@@ -603,196 +550,18 @@ describe("ProviderModelPicker", () => {
     }
   });
 
-  it.each(["omp", "omp_work"] as const)(
-    "requires an explicit real-model selection for a stale role key on %s",
-    async (instanceId) => {
-      const mounted = await mountPicker({
-        provider: "omp",
-        model: " role:smol ",
-        lockedProvider: "omp",
-        selectedProviderInstanceId: instanceId,
-        providerInstances: [
-          {
-            instanceId,
-            provider: "omp",
-            label: "OMP",
-            enabled: true,
-            isDefault: instanceId === "omp",
-          },
-        ],
-        modelOptionsByProvider: { ...MODEL_OPTIONS_BY_PROVIDER, omp: [] },
-        modelOptionsByProviderInstance: {
-          [instanceId]: [{ slug: "upstream/catalog-model", name: "Catalog Model" }],
-        },
-      });
-
-      try {
-        await page.getByRole("button", { name: /Select OMP model/ }).click();
-        await expect
-          .element(page.getByRole("status"))
-          .toHaveTextContent(
-            "This saved OMP role is no longer supported. Choose an OMP model before sending.",
-          );
-        expect(mounted.onProviderModelChange).not.toHaveBeenCalled();
-        await expect
-          .element(page.getByRole("menuitemradio", { name: "Catalog Model" }))
-          .toHaveAttribute("aria-checked", "false");
-
-        await page.getByRole("menuitemradio", { name: "Catalog Model" }).click();
-        expect(mounted.onProviderModelChange).toHaveBeenCalledExactlyOnceWith(
-          "omp",
-          "upstream/catalog-model",
-          instanceId,
-        );
-      } finally {
-        await mounted.cleanup();
-      }
-    },
-  );
-
-  it("commits an opaque OMP model selector unchanged without a role dispatch path", async () => {
-    const mounted = await mountPicker({
-      provider: "omp",
-      model: "opaque-custom-selector",
-      lockedProvider: "omp",
-      modelOptionsByProvider: {
-        ...MODEL_OPTIONS_BY_PROVIDER,
-        omp: [
-          {
-            slug: "provider/router:max",
-            name: "Private Router",
-          },
-        ],
-      },
-    });
-
-    try {
-      await page.getByRole("button").click();
-      await page.getByRole("menuitemradio", { name: "Private Router" }).click();
-
-      expect(mounted.onProviderModelChange).toHaveBeenCalledExactlyOnceWith(
-        "omp",
-        "provider/router:max",
-        "omp",
-      );
-    } finally {
-      await mounted.cleanup();
-    }
-  });
-
-  it.each(["role:smol", "opaque-private-model"])(
-    "keeps OMP selector %s when explicitly changing accounts, without a model fallback",
-    async (model) => {
-      const mounted = await mountPicker({
-        provider: "omp",
-        model,
-        lockedProvider: "omp",
-        selectedProviderInstanceId: "omp",
-        providerInstances: [
-          { instanceId: "omp", provider: "omp", label: "Personal", enabled: true, isDefault: true },
-          {
-            instanceId: "omp_work",
-            provider: "omp",
-            label: "Work",
-            enabled: true,
-            isDefault: false,
-          },
-        ],
-        providers: [providerStatus("omp"), providerStatus("omp", { instanceId: "omp_work" })],
-        modelOptionsByProviderInstance: {
-          omp_work: [{ slug: "upstream/work-model", name: "Work Model" }],
-        },
-      });
-      try {
-        await page.getByRole("button").click();
-        expect(mounted.onProviderModelChange).not.toHaveBeenCalled();
-        await page.getByRole("menuitemradio", { name: "Work", exact: true }).click();
-        expect(mounted.onProviderModelChange).toHaveBeenCalledExactlyOnceWith(
-          "omp",
-          model,
-          "omp_work",
-        );
-      } finally {
-        await mounted.cleanup();
-      }
-    },
-  );
-
-  it("keeps branded Pi model labels stable after selection", async () => {
-    const host = document.createElement("div");
-    document.body.append(host);
-
-    function ControlledPiPicker() {
-      const [model, setModel] = useState<ModelSlug>("deepseek/deepseek-v4-flash");
-      return (
-        <ProviderModelPicker
-          provider="pi"
-          model={model}
-          lockedProvider="pi"
-          modelOptionsByProvider={{
-            ...MODEL_OPTIONS_BY_PROVIDER,
-            pi: PI_BRANDED_MODELS,
-          }}
-          onProviderModelChange={(_provider, nextModel) => setModel(nextModel)}
-        />
-      );
-    }
-
-    const screen = await render(<ControlledPiPicker />, { container: host });
-    try {
-      await expect.element(page.getByRole("button", { name: /DeepSeek V4 Flash/u })).toBeVisible();
-      await page.getByRole("button", { name: /DeepSeek V4 Flash/u }).click();
-      await page.getByRole("menuitemradio", { name: "GLM 5.3 Flash" }).click();
-
-      await expect.element(page.getByRole("button", { name: /GLM 5.3 Flash/u })).toBeVisible();
-      expect(document.body.textContent ?? "").not.toContain("Glm 5.3 Flash");
-    } finally {
-      await screen.unmount();
-      host.remove();
-    }
-  });
-
-  it("shows live Droid cost multipliers without adding one to BYOK models", async () => {
-    const mounted = await mountPicker({
-      provider: "droid",
-      model: "gpt-5.6-luna",
-      lockedProvider: "droid",
-    });
-
-    try {
-      await page.getByRole("button").click();
-
-      const rows = Array.from(document.querySelectorAll('[role="menuitemradio"]'));
-      const pricedRow = rows.find((row) => row.textContent?.includes("GPT-5.6 Luna"));
-      const byokRow = rows.find((row) => row.textContent?.includes("Custom GPT-5.6 Luna"));
-
-      expect(pricedRow?.textContent).toContain("0.4×");
-      expect(pricedRow?.querySelector('[title="0.4x Factory token rate"]')).not.toBeNull();
-      expect(byokRow?.textContent).not.toContain("×");
-      await expect
-        .element(
-          page.getByRole("menuitemradio", {
-            name: "GPT-5.6 Luna 0.4x Factory token rate",
-          }),
-        )
-        .toBeInTheDocument();
-    } finally {
-      await mounted.cleanup();
-    }
-  });
-
   it("notifies after a model selection commits so the composer can refocus", async () => {
     const onSelectionCommitted = vi.fn();
     const mounted = await mountPicker({
-      provider: "grok",
-      model: "grok-build",
-      lockedProvider: "grok",
+      provider: "antigravity",
+      model: "Gemini 3.5 Flash",
+      lockedProvider: "antigravity",
       onSelectionCommitted,
     });
 
     try {
       await page.getByRole("button").click();
-      await page.getByRole("menuitemradio", { name: "Grok 4.3" }).click();
+      await page.getByRole("menuitemradio", { name: "Gemini 3.5 Flash" }).click();
 
       await vi.waitFor(() => {
         expect(onSelectionCommitted).toHaveBeenCalledTimes(1);
@@ -922,10 +691,10 @@ describe("ProviderModelPicker", () => {
 
   it("shows a loading skeleton instead of fallback models for loading providers", async () => {
     const mounted = await mountPicker({
-      provider: "cursor",
+      provider: "opencode",
       model: "auto",
-      lockedProvider: "cursor",
-      loadingModelProviders: { cursor: true },
+      lockedProvider: "opencode",
+      loadingModelProviders: { opencode: true },
     });
 
     try {

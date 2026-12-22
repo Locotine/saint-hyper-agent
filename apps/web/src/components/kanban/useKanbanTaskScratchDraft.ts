@@ -56,11 +56,11 @@ export function useKanbanTaskScratchDraft(input: {
   } | null>(null);
 
   useEffect(() => {
-    const nextSkills = filterPromptSkillReferences(prompt, composerSkills, selectedProvider);
+    const nextSkills = filterPromptSkillReferences(prompt, composerSkills);
     if (!providerSkillReferencesEqual(composerSkills, nextSkills)) {
       useComposerDraftStore.getState().setSkills(scopeLocalThread(scratchThreadId), nextSkills);
     }
-  }, [composerSkills, prompt, scratchThreadId, selectedProvider]);
+  }, [composerSkills, prompt, scratchThreadId]);
 
   useEffect(() => {
     const nextMentions = filterPromptProviderMentionReferences(prompt, composerMentions);

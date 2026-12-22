@@ -12,7 +12,7 @@ import type { ProviderInstanceOption } from "../appSettings";
 
 export type ThreadImportProviderKind = Extract<
   ProviderKind,
-  "codex" | "claudeAgent" | "cursor" | "antigravity" | "droid" | "opencode" | "omp"
+  "codex" | "claudeAgent" | "antigravity" | "opencode"
 >;
 
 export interface ThreadImportTarget {
@@ -27,11 +27,8 @@ function supportsThreadImportProvider(
   return (
     provider === "codex" ||
     provider === "claudeAgent" ||
-    provider === "cursor" ||
     provider === "antigravity" ||
-    provider === "droid" ||
-    provider === "opencode" ||
-    provider === "omp"
+    provider === "opencode"
   );
 }
 

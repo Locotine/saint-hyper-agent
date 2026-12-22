@@ -62,7 +62,7 @@ async fn server_subscriptions_emit_initial_snapshots_and_live_updates() {
     let initial_prov = recv_chunk(&mut prov_rx).await;
     assert_eq!(
         initial_prov["providers"].as_array().map(Vec::len),
-        Some(10),
+        Some(4),
         "initial provider statuses snapshot must emit immediately"
     );
 
@@ -84,7 +84,7 @@ async fn server_subscriptions_emit_initial_snapshots_and_live_updates() {
     assert_eq!(initial_cfg["type"], "snapshot");
     assert_eq!(
         initial_cfg["config"]["providers"].as_array().map(Vec::len),
-        Some(10)
+        Some(4)
     );
 
     // 3. server.subscribeSettings immediately emits `{ settings }`.
@@ -154,7 +154,7 @@ async fn server_subscriptions_emit_initial_snapshots_and_live_updates() {
     .await;
     assert!(matches!(refresh_outcome, RpcOutcome::Unary(Ok(_))));
     let pushed_prov = recv_chunk(&mut prov_rx).await;
-    assert_eq!(pushed_prov["providers"].as_array().map(Vec::len), Some(10));
+    assert_eq!(pushed_prov["providers"].as_array().map(Vec::len), Some(4));
     let pushed_cfg = recv_chunk(&mut cfg_rx).await;
     assert_eq!(pushed_cfg["type"], "providerStatuses");
 

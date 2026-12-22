@@ -289,8 +289,8 @@ describe("resolveVoiceTranscriptionTarget", () => {
       resolveVoiceTranscriptionTarget({
         statuses: [codexStatus("codex", false), codexStatus("codex_work", true)],
         providerInstances,
-        selectedProvider: "grok",
-        selectedProviderInstanceId: "grok",
+        selectedProvider: "antigravity",
+        selectedProviderInstanceId: "antigravity",
       })?.instanceId,
     ).toBe("codex_work");
   });
@@ -315,16 +315,16 @@ describe("resolveVoiceTranscriptionTarget", () => {
       resolveVoiceTranscriptionTarget({
         statuses,
         providerInstances: instances,
-        selectedProvider: "grok",
-        selectedProviderInstanceId: "grok",
+        selectedProvider: "antigravity",
+        selectedProviderInstanceId: "antigravity",
       })?.instanceId,
     ).toBe("codex_alpha");
     expect(
       resolveVoiceTranscriptionTarget({
         statuses: [...statuses].reverse(),
         providerInstances: [...instances].reverse(),
-        selectedProvider: "grok",
-        selectedProviderInstanceId: "grok",
+        selectedProvider: "antigravity",
+        selectedProviderInstanceId: "antigravity",
       })?.instanceId,
     ).toBe("codex_alpha");
   });
@@ -356,8 +356,8 @@ describe("resolveVoiceTranscriptionTarget", () => {
       resolveVoiceTranscriptionTarget({
         statuses: [codexStatus("codex_removed", true)],
         providerInstances: [],
-        selectedProvider: "grok",
-        selectedProviderInstanceId: "grok",
+        selectedProvider: "antigravity",
+        selectedProviderInstanceId: "antigravity",
       }),
     ).toBeNull();
   });
@@ -367,8 +367,8 @@ describe("resolveVoiceTranscriptionTarget", () => {
       resolveVoiceTranscriptionTarget({
         statuses: [{ ...codexStatus("codex", true), available: false }],
         providerInstances: providerInstances.slice(0, 1),
-        selectedProvider: "grok",
-        selectedProviderInstanceId: "grok",
+        selectedProvider: "antigravity",
+        selectedProviderInstanceId: "antigravity",
       }),
     ).toBeNull();
   });
@@ -404,12 +404,12 @@ describe("isProviderUsable", () => {
 
   it("allows the local custom-binary confirmation fallback to start a session", () => {
     const normalized = normalizeProviderStatusForLocalConfig({
-      provider: "grok",
+      provider: "antigravity",
       status: {
         ...BASE_STATUS,
-        provider: "grok",
-        instanceId: "grok",
-        driver: "grok",
+        provider: "antigravity",
+        instanceId: "antigravity",
+        driver: "antigravity",
       },
       customBinaryPath: "/opt/homebrew/bin/grok",
     });
@@ -417,7 +417,7 @@ describe("isProviderUsable", () => {
     expect(normalized?.status).toBe("warning");
     expect(isProviderUsable(normalized)).toBe(true);
     expect(
-      resolveProviderSendAvailability({ provider: "grok", statuses: [normalized!] }),
+      resolveProviderSendAvailability({ provider: "antigravity", statuses: [normalized!] }),
     ).toMatchObject({
       usable: true,
     });
@@ -449,14 +449,14 @@ describe("resolveAvailableProviderPreference", () => {
           },
           {
             ...READY_STATUS,
-            provider: "cursor",
-            instanceId: "cursor",
-            driver: "cursor",
+            provider: "opencode",
+            instanceId: "opencode",
+            driver: "opencode",
           },
         ],
-        providerOrder: ["claudeAgent", "cursor"],
+        providerOrder: ["claudeAgent"],
       }),
-    ).toBe("cursor");
+    ).toBe("opencode");
   });
 
   it("falls back when the preferred provider is installed but unauthenticated", () => {
@@ -719,9 +719,9 @@ describe("resolveProviderInstancesForHost", () => {
     const disabledOnlyStatuses: ServerProviderStatus[] = [
       {
         ...BASE_STATUS,
-        provider: "cursor",
-        driver: "cursor",
-        instanceId: "cursor",
+        provider: "opencode",
+        driver: "opencode",
+        instanceId: "opencode",
         enabled: false,
         available: false,
       },

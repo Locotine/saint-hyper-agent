@@ -16,7 +16,7 @@ import { useQuery } from "@tanstack/react-query";
 import { useCallback, useMemo, useState } from "react";
 
 import {
-  CUSTOM_MODEL_EDITOR_PROVIDER_SETTINGS,
+  MODEL_PROVIDER_SETTINGS,
   type AppSettingsBinding,
   MAX_CUSTOM_MODEL_LENGTH,
   getCustomModelsForProvider,
@@ -96,7 +96,7 @@ export function validateCustomModelInput(input: {
 }
 
 function isCustomModelEditorProvider(value: string | null): value is ProviderKind {
-  return CUSTOM_MODEL_EDITOR_PROVIDER_SETTINGS.some((config) => config.provider === value);
+  return MODEL_PROVIDER_SETTINGS.some((config) => config.provider === value);
 }
 
 export function ModelsSettingsPanel({
@@ -118,7 +118,7 @@ export function ModelsSettingsPanel({
   const [showAllCustomModels, setShowAllCustomModels] = useState(false);
   const enabledCustomModelProviderSettings = useMemo(
     () =>
-      CUSTOM_MODEL_EDITOR_PROVIDER_SETTINGS.filter(
+      MODEL_PROVIDER_SETTINGS.filter(
         (config) => !settings.disabledProviders.includes(config.provider),
       ),
     [settings.disabledProviders],

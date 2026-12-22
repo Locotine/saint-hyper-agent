@@ -302,7 +302,7 @@ it.effect("decodes providerless Codex account selections from instance-id payloa
   }),
 );
 
-it.effect("infers Antigravity and Droid for providerless model selections", () =>
+it.effect("infers Antigravity and Claude for providerless model selections", () =>
   Effect.gen(function* () {
     const antigravity = yield* decodeModelSelection({
       instanceId: "work",
@@ -314,43 +314,35 @@ it.effect("infers Antigravity and Droid for providerless model selections", () =
       model: "antigravity-pro",
     });
 
-    const droid = yield* decodeModelSelection({
+    const claude = yield* decodeModelSelection({
       instanceId: "work",
-      model: "droid-sonnet",
+      model: "custom-sonnet",
     });
-    assert.deepStrictEqual(droid, {
+    assert.deepStrictEqual(claude, {
       provider: "claudeAgent",
       instanceId: "work",
-      model: "droid-sonnet",
-    });
-
-    const droidDirect = yield* decodeModelSelection({
-      instanceId: "work",
-      model: "droid-v2",
-    });
-    assert.deepStrictEqual(droidDirect, {
-      provider: "droid",
-      instanceId: "work",
-      model: "droid-v2",
+      model: "custom-sonnet",
     });
   }),
 );
 
-it.effect("preserves Pi model selections through the JSON codec", () =>
+it.effect("resets selections of removed providers to the Codex defaults", () =>
   Effect.gen(function* () {
-    const codec = Schema.fromJsonString(ModelSelection);
-    const parsed = yield* Schema.decodeUnknownEffect(codec)(
-      JSON.stringify({
-        provider: "pi",
-        model: "openai/gpt-5.5",
-      }),
-    );
-
-    assert.deepStrictEqual(parsed, {
-      provider: "pi",
-      instanceId: "pi",
-      model: "openai/gpt-5.5",
-    });
+    const codexDefaults = { provider: "codex", instanceId: "codex", model: "gpt-6-astra" };
+    for (const removed of ["cursor", "devin", "droid", "grok", "omp", "pi"]) {
+      const selections = [
+        { provider: removed, model: "some-model", options: { thinkingLevel: "high" } },
+        { provider: removed, instanceId: `${removed}_work`, model: "some-model" },
+        { instanceId: `${removed}_work`, model: "claude-sonnet-5" },
+      ];
+      for (const selection of selections) {
+        assert.deepStrictEqual(yield* decodeModelSelection(selection), codexDefaults);
+      }
+    }
+    // Names that only share a prefix are not references to a removed provider.
+    const custom = yield* decodeModelSelection({ instanceId: "pilot", model: "claude-sonnet-5" });
+    assert.strictEqual(custom.instanceId, "pilot");
+    assert.strictEqual(custom.provider, "claudeAgent");
   }),
 );
 

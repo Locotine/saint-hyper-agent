@@ -5,7 +5,7 @@ import { render } from "vitest-browser-react";
 import { useSubagentRunControls } from "./useSubagentRunControls";
 
 const state = vi.hoisted(() => ({
-  provider: "devin",
+  provider: "codex",
   nested: false,
   dispatch: vi.fn(async (_command: unknown) => {}),
 }));
@@ -45,8 +45,6 @@ beforeEach(() => {
   vi.clearAllMocks();
 });
 it.each([
-  ["devin", false],
-  ["devin", true],
   ["claudeAgent", false],
   ["claudeAgent", true],
 ] as const)(
@@ -57,14 +55,10 @@ it.each([
     await render(<Controls />);
     await page.getByRole("button", { name: "Stop child" }).click();
     expect(state.dispatch).toHaveBeenCalledExactlyOnceWith(
-      expect.objectContaining(
-        provider === "devin"
-          ? { type: "thread.task.stop", threadId: "parent", taskId: "child-agent" }
-          : {
-              type: "thread.turn.interrupt",
-              threadId: `subagent:${nested ? "outer-child" : "parent"}:child-agent`,
-            },
-      ),
+      expect.objectContaining({
+        type: "thread.turn.interrupt",
+        threadId: `subagent:${nested ? "outer-child" : "parent"}:child-agent`,
+      }),
     );
   },
 );

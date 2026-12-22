@@ -34,11 +34,10 @@ which tool policy treats as trusted.
 
 ## Provider coverage
 
-| Provider                      | Connectors                                                                                                        |
-| ----------------------------- | ----------------------------------------------------------------------------------------------------------------- |
-| Claude, Codex, OpenCode       | Yes, via Saint Code Mode (`api.connectors.*` on `/mcp`) by default; optional direct `/mcp/connectors/<id>` proxy  |
-| Cursor, Grok, Droid, Oh My Pi | Yes, via Saint Code Mode (`api.connectors.*` on `/mcp`); direct proxy also supported when ACP HTTP MCP is enabled |
-| Antigravity, Pi, Devin        | Yes, via Saint Code Mode (`api.connectors.*` on `/mcp`)                                                           |
+| Provider                | Connectors                                                                                                       |
+| ----------------------- | ---------------------------------------------------------------------------------------------------------------- |
+| Claude, Codex, OpenCode | Yes, via Saint Code Mode (`api.connectors.*` on `/mcp`) by default; optional direct `/mcp/connectors/<id>` proxy |
+| Antigravity             | Yes, via Saint Code Mode (`api.connectors.*` on `/mcp`)                                                          |
 
 Running sessions keep the connector set they started with. A disconnected connector answers its
 remaining calls with a JSON-RPC error.

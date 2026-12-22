@@ -656,39 +656,6 @@ describe("composerDraftStore terminal contexts", () => {
     expect(mergedState.projectDraftThreadIdByProjectId).toEqual({});
   });
 
-  it("drops unsupported restored Grok reasoning efforts from legacy draft storage", () => {
-    const persistApi = useComposerDraftStore.persist as unknown as {
-      getOptions: () => {
-        merge: (
-          persistedState: unknown,
-          currentState: ReturnType<typeof useComposerDraftStore.getState>,
-        ) => ReturnType<typeof useComposerDraftStore.getState>;
-      };
-    };
-    const mergedState = persistApi.getOptions().merge(
-      {
-        draftsByThreadId: {
-          [scopeLocalThread(threadId)]: {
-            provider: "grok",
-            model: "grok-build",
-            modelOptions: {
-              grok: {
-                reasoningEffort: "xhigh",
-              },
-            },
-          },
-        },
-        draftThreadsByThreadId: {},
-        projectDraftThreadIdByProjectId: {},
-      },
-      useComposerDraftStore.getInitialState(),
-    );
-
-    expect(
-      mergedState.draftsByThreadId[scopeLocalThread(threadId)]?.modelSelectionByProvider.grok,
-    ).toEqual(modelSelection("grok", "grok-build"));
-  });
-
   it("trims a runtime-discovered Codex effort from legacy draft storage", () => {
     const persistApi = useComposerDraftStore.persist as unknown as {
       getOptions: () => {
@@ -730,18 +697,16 @@ describe("composerDraftStore terminal contexts", () => {
     const codexSelection = modelSelection("codex", "gpt-5.6-sol", {
       reasoningEffort: "ultra",
     });
-    const cursorSelection = modelSelection("cursor", "cursor-auto", {
-      reasoningEffort: "high",
-    });
+    const openCodeSelection = modelSelection("opencode", "openai/gpt-5", { variant: "high" });
     const mergedState = persistApi.getOptions().merge(
       {
         draftsByThreadId: {
           [scopeLocalThread(threadId)]: {
             modelSelectionByProvider: {
               codex: codexSelection,
-              cursor: cursorSelection,
+              opencode: openCodeSelection,
             },
-            activeProvider: "cursor",
+            activeProvider: "opencode",
           },
         },
         draftThreadsByThreadId: {},
@@ -752,8 +717,8 @@ describe("composerDraftStore terminal contexts", () => {
 
     const draft = mergedState.draftsByThreadId[scopeLocalThread(threadId)];
     expect(draft?.modelSelectionByProvider.codex).toEqual(codexSelection);
-    expect(draft?.modelSelectionByProvider.cursor).toEqual(cursorSelection);
-    expect(draft?.activeProvider).toBe("cursor");
+    expect(draft?.modelSelectionByProvider.opencode).toEqual(openCodeSelection);
+    expect(draft?.activeProvider).toBe("opencode");
   });
 });
 

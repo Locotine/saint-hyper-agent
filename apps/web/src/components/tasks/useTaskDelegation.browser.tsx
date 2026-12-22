@@ -84,7 +84,7 @@ it("blocks unlink throughout an in-flight start and restores recovery when its r
           setPrompt: () => {},
           selectedProvider: "codex",
           selectedProviderInstanceId: "codex",
-          selectedModel: null,
+          selectedModel: "gpt-5.5",
           selectedModelSupportsAutoMode: undefined,
           selectedProviderModelOptions: undefined,
           handleProviderModelChange: () => {},
