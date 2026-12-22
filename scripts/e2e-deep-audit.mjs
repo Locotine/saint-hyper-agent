@@ -187,6 +187,7 @@ try {
       model: "claude-opus-4-8",
       options: { effort: "auto" },
     },
+    steps: ["scanner:gitleaks"],
   });
   ws.close();
 

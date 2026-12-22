@@ -1105,74 +1105,29 @@ pub async fn handle(
             RpcOutcome::Unary(res)
         }
         "server.listLocalServers" => {
-            let mut guard = state.dev_servers.lock().await;
-            let mut dead = Vec::new();
-            let mut servers = Vec::new();
-            for (id, proc_entry) in guard.iter_mut() {
-                if let Ok(Some(_)) = proc_entry.child.try_wait() {
-                    dead.push(id.clone());
-                    continue;
-                }
-                let Some(pid) = proc_entry.child.id().filter(|p| *p > 0) else {
-                    continue;
-                };
-                servers.push(json!({
-                    "id": proc_entry.id,
-                    "pid": pid,
-                    "command": proc_entry.command,
-                    "displayName": proc_entry.name,
-                    "cwd": proc_entry.cwd,
-                    "args": "",
-                    "ports": [],
-                    "addresses": [],
-                    "isStoppable": true,
-                }));
-            }
-            for id in dead {
-                guard.remove(&id);
-            }
+            let servers = crate::local_servers::list().await;
             RpcOutcome::Unary(Ok(json!({
                 "generatedAt": Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-                "servers": servers,
+                "servers": servers.iter().map(|server| server.to_json()).collect::<Vec<_>>(),
             })))
         }
         "server.stopLocalServer" => {
-            let pid_target = payload.get("pid").and_then(Value::as_u64).map(|p| p as u32);
-            let id_target = payload.get("id").and_then(Value::as_str);
-            let mut guard = state.dev_servers.lock().await;
-            let matched_key = guard.iter().find_map(|(k, v)| {
-                if (pid_target.is_some() && v.child.id() == pid_target)
-                    || id_target == Some(k.as_str())
-                {
-                    Some(k.clone())
-                } else {
-                    None
-                }
-            });
-            if let Some(key) = matched_key {
-                if let Some(entry) = guard.get_mut(&key) {
-                    let pid = entry.child.id().unwrap_or(pid_target.unwrap_or(1));
-                    if let Err(error) = entry.stop().await {
-                        return RpcOutcome::Unary(Err(error));
-                    }
-                    guard.remove(&key);
-                    RpcOutcome::Unary(Ok(json!({
-                        "pid": pid.max(1),
-                        "stopped": true,
-                    })))
-                } else {
-                    RpcOutcome::Unary(Ok(json!({
-                        "pid": pid_target.unwrap_or(1).max(1),
-                        "stopped": false,
-                    })))
-                }
-            } else {
-                RpcOutcome::Unary(Ok(json!({
-                    "pid": pid_target.unwrap_or(1).max(1),
-                    "stopped": false,
-                    "message": "No matching managed local server process found.",
-                })))
+            let pid = payload.get("pid").and_then(Value::as_u64);
+            let port = payload.get("port").and_then(Value::as_u64);
+            let (Some(pid), Some(port)) = (
+                pid.and_then(|pid| u32::try_from(pid).ok()).filter(|p| *p > 0),
+                port.and_then(|port| u16::try_from(port).ok()).filter(|p| *p > 0),
+            ) else {
+                return RpcOutcome::Unary(Err(RpcError::with_code(
+                    "Missing required field: pid and port",
+                    "INVALID_INPUT",
+                )));
+            };
+            let stopped = crate::local_servers::stop(pid, port).await;
+            if let Some(server) = stopped.server {
+                super::projects_and_git::forget_dev_server_of(&state, &server).await;
             }
+            RpcOutcome::Unary(Ok(stopped.result))
         }
         "server.getProviderUsageSnapshot" => {
             let provider = payload

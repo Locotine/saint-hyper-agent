@@ -10,6 +10,9 @@ async fn main() {
     if saint_server::gateway_stdio_proxy::is_proxy_command(&args) {
         std::process::exit(saint_server::gateway_stdio_proxy::run().await);
     }
+    if let Some(status) = saint_server::cyber_security::run_relay(&args).await {
+        std::process::exit(status);
+    }
     if let Some(command) =
         saint_server::external_mcp_bridge::parse_cli(&std::env::args().skip(1).collect::<Vec<_>>())
     {
@@ -58,6 +61,7 @@ async fn main() {
         std::process::exit(1);
     }
     let terminal_for_shutdown = state.terminal.clone();
+    let dev_servers_for_shutdown = state.dev_servers.clone();
     let gitlab_auth_for_shutdown = state.gitlab_auth.clone();
     if config.upstream_url.is_none() {
         if let Some(db) = &state.db {
@@ -102,6 +106,7 @@ async fn main() {
         .await
         .expect("axum serve");
 
+    dev_servers_for_shutdown.lock().await.clear();
     gitlab_auth_for_shutdown.dispose_all().await;
     terminal_for_shutdown.close_all();
 }

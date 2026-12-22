@@ -418,14 +418,14 @@ mod tests {
             said("m1", "user", None),
             said("steer1", "user", None),
             said("m2", "user", None),
-            said("a1", "assistant", Some("t1")),
+            said("a1", "assistant", Some("turn-1")),
             said("steer2", "user", None),
-            said("a2", "assistant", Some("t2")),
-            said("old", "user", Some("t3")),
+            said("a2", "assistant", Some("turn-2")),
+            said("old", "user", Some("turn-3")),
         ];
-        let started = [("t1", "m1"), ("t2", "m2")];
+        let started = [("turn-1", "m1"), ("turn-2", "m2")];
         let started = started.map(|(turn, id)| (turn.to_string(), id.to_string()));
-        let removed = ["t2", "t3"].map(ToString::to_string);
+        let removed = ["turn-2", "turn-3"].map(ToString::to_string);
         let found = messages_of(&messages, &removed, &started);
         assert_eq!(found, ["m2", "steer2", "a2", "old"]);
     }

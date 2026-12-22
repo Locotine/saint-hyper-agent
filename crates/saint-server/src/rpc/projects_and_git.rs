@@ -58,8 +58,28 @@ impl crate::DevServerProcess {
             self.child.wait().await.map_err(failed)?;
         }
         #[cfg(not(windows))]
-        self.child.kill().await.map_err(failed)?;
+        {
+            self.kill_group();
+            self.child.kill().await.map_err(failed)?;
+        }
         Ok(())
+    }
+
+    /// The managed process is a shell that leads its own process group; killing only the shell
+    /// leaves the actual server running.
+    #[cfg(not(windows))]
+    fn kill_group(&self) {
+        if let Some(pid) = self.child.id().and_then(|pid| i32::try_from(pid).ok()) {
+            // SAFETY: the child has not been reaped, so its id still names its own group.
+            unsafe { libc::kill(-pid, libc::SIGKILL) };
+        }
+    }
+}
+
+#[cfg(not(windows))]
+impl Drop for crate::DevServerProcess {
+    fn drop(&mut self) {
+        self.kill_group();
     }
 }
 
@@ -978,88 +998,13 @@ pub async fn handle_with_scope(
             Ok(json!({ "relativePath": rel, "kind": kind }))
         }
         "projects.discoverScripts" => {
-            let cwd = req_str(&payload, "cwd")?;
-            let max_depth = payload
-                .get("depth")
-                .or_else(|| payload.get("maxDepth"))
-                .and_then(Value::as_u64)
-                .unwrap_or(2)
-                .clamp(0, 3) as usize;
-            let root = Path::new(cwd);
-            let mut targets = Vec::new();
-            for entry in WalkDir::new(root)
-                .max_depth(max_depth + 1)
-                .follow_links(false)
-                .into_iter()
-                .filter_entry(|e| {
-                    if e.depth() == 0 {
-                        return true;
-                    }
-                    let name = e.file_name().to_string_lossy();
-                    !is_ignored_dir(&name)
-                })
-                .flatten()
-            {
-                if !entry.file_type().is_file() || entry.file_name() != "package.json" {
-                    continue;
-                }
-                let pkg_path = entry.path();
-                let Some(pkg_dir) = pkg_path.parent() else {
-                    continue;
-                };
-                let rel_dir = pkg_dir
-                    .strip_prefix(root)
-                    .ok()
-                    .map(|p| p.to_string_lossy().replace('\\', "/"))
-                    .unwrap_or_default();
-                if let Ok(raw) = std::fs::read_to_string(pkg_path) {
-                    if let Ok(val) = serde_json::from_str::<Value>(&raw) {
-                        let pkg_name = val
-                            .get("name")
-                            .and_then(Value::as_str)
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(ToString::to_string);
-                        let scripts: Vec<Value> = val
-                            .get("scripts")
-                            .and_then(Value::as_object)
-                            .map(|obj| {
-                                obj.iter()
-                                    .filter_map(|(name, cmd)| {
-                                        let name_trimmed = name.trim();
-                                        let cmd_trimmed = cmd.as_str()?.trim();
-                                        if name_trimmed.is_empty() || cmd_trimmed.is_empty() {
-                                            return None;
-                                        }
-                                        Some(json!({
-                                            "name": name_trimmed,
-                                            "command": cmd_trimmed,
-                                        }))
-                                    })
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        if !scripts.is_empty() {
-                            let mut target = json!({
-                                "cwd": pkg_dir.to_string_lossy(),
-                                "relativePath": rel_dir,
-                                "packageJsonPath": pkg_path.to_string_lossy(),
-                                "scripts": scripts,
-                            });
-                            if let Some(name) = pkg_name {
-                                target["packageName"] = Value::String(name);
-                            }
-                            targets.push(target);
-                        }
-                    }
-                }
-            }
-            targets.sort_by(|a, b| {
-                a["relativePath"]
-                    .as_str()
-                    .unwrap_or("")
-                    .cmp(b["relativePath"].as_str().unwrap_or(""))
-            });
+            let cwd = req_str(&payload, "cwd")?.to_string();
+            let depth = payload.get("depth").and_then(Value::as_u64);
+            let targets = tokio::task::spawn_blocking(move || {
+                super::project_scripts::discover(Path::new(&cwd), depth)
+            })
+            .await
+            .map_err(|e| RpcError::new(e.to_string()))?;
             Ok(json!({ "targets": targets }))
         }
         "projects.listDevServers" => {
@@ -1091,8 +1036,10 @@ pub async fn handle_with_scope(
                 c.args(["/C", &command]);
                 c
             } else {
+                // Not a login shell: `/etc/profile` may reset the PATH the server already read from
+                // the user's own shell, and with it lose npm, bun or node.
                 let mut c = no_window_cmd("sh");
-                c.args(["-lc", &command]);
+                c.args(["-c", &command]);
                 c
             };
             cmd.current_dir(&cwd)
@@ -1113,6 +1060,8 @@ pub async fn handle_with_scope(
             }
             #[cfg(windows)]
             cmd.creation_flags(0x0800_0000);
+            #[cfg(not(windows))]
+            cmd.process_group(0);
             let mut servers = state.dev_servers.lock().await;
             if let Some(prev) = servers.get_mut(&project_id) {
                 prev.stop().await?;
@@ -2470,6 +2419,34 @@ pub async fn list_dev_servers_values(state: &AppState, cwd_filter: Option<&str>)
         guard.remove(&id);
     }
     servers
+}
+
+/// Closes the tracked project run behind a local server that was just stopped (TypeScript
+/// `stopLocalServerAndTrackedProjectRun`): by process first, then by folder for tools whose
+/// listening child hides the original process.
+pub(crate) async fn forget_dev_server_of(
+    state: &Arc<AppState>,
+    server: &crate::local_servers::LocalServer,
+) {
+    let project_id = {
+        let servers = state.dev_servers.lock().await;
+        let by_process = servers.values().find(|run| {
+            run.child
+                .id()
+                .is_some_and(|pid| pid == server.pid || Some(pid) == server.ppid)
+        });
+        let by_folder = || {
+            let folder = Path::new(server.cwd.as_deref()?);
+            servers.values().find(|run| folder.starts_with(&run.cwd))
+        };
+        by_process.or_else(by_folder).map(|run| run.id.clone())
+    };
+    if let Some(project_id) = project_id {
+        let payload = json!({ "projectId": project_id });
+        if let Err(error) = handle(state.clone(), "projects.stopDevServer", payload).await {
+            tracing::warn!(%project_id, message = %error.message, "Could not close the dev server run");
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

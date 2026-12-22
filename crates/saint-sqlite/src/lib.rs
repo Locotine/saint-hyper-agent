@@ -12,6 +12,7 @@ pub mod token_stats;
 pub mod repo;
 pub mod repo_agent_gateway;
 pub mod repo_client_ownership;
+pub mod repo_cyber_security;
 pub mod repo_features;
 pub mod repo_hub_work;
 pub mod repo_project_agent;

@@ -167,6 +167,7 @@ try {
       model: "claude-opus-4-8",
       options: { effort: "auto" },
     },
+    steps: ["scanner:gitleaks"],
   });
   const secStatus = await ws.call("cyberSecurity.status", { projectId: "p-1" });
   console.log(

@@ -28,7 +28,7 @@ pub(super) const FLOW_GATE_DEFAULT_RESAMPLE_RATE: f64 = 0.1;
 const FLOW_ALWAYS_PROTECTED: &[&str] = &["flows/**"];
 const GIT_TIMEOUT: Duration = Duration::from_secs(60);
 /// After a kill, how long the output readers may take to drain before they are dropped.
-const KILL_DRAIN_GRACE: Duration = Duration::from_secs(2);
+pub(crate) const KILL_DRAIN_GRACE: Duration = Duration::from_secs(2);
 
 /// Ambient provider credentials a gate never inherits (TypeScript `PROVIDER_CREDENTIAL_KEYS`).
 const PROVIDER_CREDENTIAL_KEYS: &[&str] = &[
@@ -311,16 +311,18 @@ pub(super) async fn changed_files(cwd: &Path) -> Vec<String> {
 // Gate process
 // ---------------------------------------------------------------------------
 
-/// Reads a pipe to the end, keeping at most `GATE_OUTPUT_LIMIT_BYTES` (TypeScript
-/// `outputMode: "truncate"`).
-async fn read_limited<R: tokio::io::AsyncRead + Unpin>(mut pipe: R) -> Vec<u8> {
+/// Reads a pipe to the end, keeping at most `limit` bytes (TypeScript `outputMode: "truncate"`).
+pub(crate) async fn read_limited<R: tokio::io::AsyncRead + Unpin>(
+    mut pipe: R,
+    limit: usize,
+) -> Vec<u8> {
     let mut kept = Vec::new();
     let mut buf = [0u8; 16 * 1024];
     loop {
         match pipe.read(&mut buf).await {
             Ok(0) | Err(_) => return kept,
             Ok(n) => {
-                let room = GATE_OUTPUT_LIMIT_BYTES.saturating_sub(kept.len());
+                let room = limit.saturating_sub(kept.len());
                 kept.extend_from_slice(&buf[..n.min(room)]);
             }
         }
@@ -341,7 +343,9 @@ pub(super) fn gate_command(cmd_text: &str) -> tokio::process::Command {
     {
         let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
         let mut cmd = tokio::process::Command::new(shell);
-        cmd.args(["-lc", cmd_text]);
+        // Not a login shell: `/etc/profile` may reset the PATH the server already read from the
+        // user's own shell, and a gate such as `npm test` would fail as "not found".
+        cmd.args(["-c", cmd_text]);
         // Its own process group, so a kill reaches every process the gate started.
         cmd.process_group(0);
         cmd
@@ -393,8 +397,8 @@ pub(super) async fn run_flow_gate(
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     let (mut child, tree) = saint_providers::process_tree::spawn(&mut command)?;
-    let stdout = child.stdout.take().map(|p| tokio::spawn(read_limited(p)));
-    let stderr = child.stderr.take().map(|p| tokio::spawn(read_limited(p)));
+    let stdout = child.stdout.take().map(|p| tokio::spawn(read_limited(p, GATE_OUTPUT_LIMIT_BYTES)));
+    let stderr = child.stderr.take().map(|p| tokio::spawn(read_limited(p, GATE_OUTPUT_LIMIT_BYTES)));
 
     enum Ended {
         Exited(Option<std::process::ExitStatus>),

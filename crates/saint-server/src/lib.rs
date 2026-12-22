@@ -34,6 +34,8 @@ pub(crate) mod project_agent_documents;
 pub mod project_agent_library;
 pub(crate) mod provider_instances;
 mod claude_cache;
+pub mod cyber_security;
+mod local_servers;
 mod claude_monitor;
 mod claude_notices;
 mod claude_workflows;

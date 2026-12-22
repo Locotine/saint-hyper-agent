@@ -805,19 +805,36 @@ async function runCoreSuite() {
       },
     );
 
-    await check("WS cyberSecurity.* real static secret scan + effort enforcement", async () => {
-      fs.writeFileSync(path.join(repo, ".env"), "AWS_KEY=AKIAIOSFODNN7EXAMPLE\n");
-      const res = await ws.call("cyberSecurity.start", {
+    await check("WS cyberSecurity.* real secret scan with gitleaks", async () => {
+      // Split, so scanning this repository does not report the sample itself.
+      fs.writeFileSync(
+        path.join(repo, ".env"),
+        `GITHUB_TOKEN=ghp_${"9fK2mQ7xVb4LpR8sTz3N".repeat(2).slice(0, 36)}\n`,
+      );
+      // Only the scanner: an audit step would start a real provider turn.
+      await ws.call("cyberSecurity.start", {
         projectId: "proj-1",
         modelSelection: {
           provider: "codex",
           model: "gpt-5.4",
           options: { reasoningEffort: "high" },
         },
+        steps: ["scanner:gitleaks"],
       });
-      if (res.findingsCount < 1) throw new Error("Expected scanner to detect .env/AKIA secret");
-      const st = await ws.call("cyberSecurity.status", { projectId: "proj-1" });
-      if (st.findings.length < 1) throw new Error("Findings not persisted");
+      let st;
+      const deadline = Date.now() + 120_000;
+      do {
+        await new Promise((r) => setTimeout(r, 500));
+        st = await ws.call("cyberSecurity.status", { projectId: "proj-1" });
+      } while (st.assessment.verdict === "running" && Date.now() < deadline);
+      const [scanner] = st.scanners;
+      // The first run fetches the pinned gitleaks release from github.com.
+      if (scanner?.status === "unavailable") return `skipped (${scanner.summary})`;
+      if (st.assessment.verdict !== "fail" || st.findings.length < 1) {
+        throw new Error(
+          `Expected a secret: ${JSON.stringify({ ...st, findings: st.findings.length })}`,
+        );
+      }
       return `findings=${st.findings.length}`;
     });
 
@@ -1283,6 +1300,7 @@ async function runFrontendChromeSuite() {
         model: "claude-opus-4-8",
         options: { effort: "auto" },
       },
+      steps: ["scanner:gitleaks"],
     });
     const hubRepo = path.join(TMP_ROOT, "fe-hub");
     fs.mkdirSync(hubRepo, { recursive: true });
