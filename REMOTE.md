@@ -66,7 +66,7 @@ You can also bind `--host 0.0.0.0` and connect through the Tailnet IP, but bindi
 
 ## 3) Remote SSH hosts
 
-Saint (Stable and Beta) can run a server on another machine and use it from the app window, similar to Orca's remote hosts. Agents, git, and terminals then run on that machine.
+Saint can run a server on another machine and use it from the app window, similar to Orca's remote hosts. Agents, git, and terminals then run on that machine.
 
 Open **Settings → Remote hosts**, enter an alias from `~/.ssh/config` (or `user@host`), and select **Connect**. The desktop app:
 
@@ -94,7 +94,7 @@ The remote server listens only on the remote loopback interface. The auth token 
 | Quit Saint           | Closes tunnels only. Chats running on a host keep running there.                                                                           |
 | Close the app window | Quits Saint like any other close. Tunnels close and remote servers keep running.                                                           |
 
-Remote layout, relative to the remote home (shared folder `.saint-remote`, `.saint-beta-remote` for Beta):
+Remote layout, relative to the remote home (shared folder `.saint-remote`):
 
 | Path                                 | Contents                                                                                    |
 | ------------------------------------ | ------------------------------------------------------------------------------------------- |
@@ -106,7 +106,7 @@ Remote layout, relative to the remote home (shared folder `.saint-remote`, `.sai
 
 `<build>` is the app version plus the first 12 hex digits of a SHA-256 of the server bundle (for example `1.0.12-3f2a9c1b7d4e`). A rebuild that keeps the version number therefore installs and starts its own server instead of reusing an older one, and the older install is removed once no server runs it. `<hash>` is the first 12 hex digits of the dependency pack's SHA-256 (recorded in `apps/server/remote-deps/deps.json`), and `<abi>` is `process.versions.modules` of the host's `node`, so upgrading Node.js on the host unpacks the pack again on the next connect.
 
-An administrator can install a build once for every account of a host. Copy a connected account's `versions/<build>` and the `deps/` folder it links to into one read-only folder (for example `cp -R ~/.saint-beta-remote/versions ~/.saint-beta-remote/deps <shared>/`, which keeps the relative links), and set `SAINT_REMOTE_SHARED_STORE=<shared>` (an absolute path) in the environment of every user's login shell. A desktop whose build and Node.js ABI match a version there runs it in place and uploads and installs nothing; otherwise it installs into its own account as usual. Clients never write to or remove from the shared folder, so the administrator removes old builds. Make it writable only by the administrator: every account runs its code.
+An administrator can install a build once for every account of a host. Copy a connected account's `versions/<build>` and the `deps/` folder it links to into one read-only folder (for example `cp -R ~/.saint-remote/versions ~/.saint-remote/deps <shared>/`, which keeps the relative links), and set `SAINT_REMOTE_SHARED_STORE=<shared>` (an absolute path) in the environment of every user's login shell. A desktop whose build and Node.js ABI match a version there runs it in place and uploads and installs nothing; otherwise it installs into its own account as usual. Clients never write to or remove from the shared folder, so the administrator removes old builds. Make it writable only by the administrator: every account runs its code.
 
 `<client-id>` is the local user name plus 8 random hex digits (for example `anh-0a1b2c3d`), created once per desktop install and stored in `userdata/remote-ssh-client-id`. Desktops that reach the same remote account therefore run separate servers, with their own data and tmux session, and never see each other's threads. They share only the installed versions; the first to finish installing a version publishes it with one atomic rename and the others reuse it. This separates data per desktop, not per Unix user: anyone with a shell on that remote account can still read every folder.
 

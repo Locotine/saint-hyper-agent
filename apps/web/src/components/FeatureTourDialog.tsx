@@ -1,7 +1,6 @@
 import { useQuery } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
 
-import { isBetaFeatureOn } from "~/betaFeatures";
 import { FEATURE_TOUR_SLIDES } from "~/featureTour/content";
 import { FeatureTourPreview } from "~/featureTour/FeatureTourPreview";
 import {
@@ -63,7 +62,7 @@ export function FeatureTourDialog() {
     FeatureTourSeenSchema,
   );
   const startupBlocking = useOnboardingDialogStore(
-    (state) => !state.startupGateSettled || state.isOpen || state.betaWelcomePending,
+    (state) => !state.startupGateSettled || state.isOpen,
   );
   const importing = useProjectImportDialogStore((state) => state.isOpen);
   const importAnnouncement = useProjectImportAnnouncement();
@@ -96,9 +95,6 @@ export function FeatureTourDialog() {
       setSeen((current) => (current.includes(installation) ? current : [...current, installation]));
     useFeatureTourStore.getState().close();
   };
-  const slides = FEATURE_TOUR_SLIDES.filter(
-    (slide) => !slide.feature || isBetaFeatureOn(slide.feature),
-  );
   const open = Boolean(
     installation && ready && !blocked && (replay || (!handedOff && !seen.includes(installation))),
   );
@@ -108,7 +104,7 @@ export function FeatureTourDialog() {
     <FeatureTourSlides
       key={replay ? "replay" : "startup"}
       open={open}
-      slides={slides}
+      slides={FEATURE_TOUR_SLIDES}
       onDismiss={dismiss}
       replay={replay}
     />

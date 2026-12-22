@@ -10,7 +10,6 @@ export const PULL_REQUEST_AUTO_FIX_HINT_MESSAGE = "Want to turn on auto-fix for 
 export const PULL_REQUEST_AUTO_FIX_HINT_ACTION_LABEL = "Turn on";
 
 export interface PullRequestAutoFixHintInput {
-  readonly featureOn: boolean;
   /** Only a chat the server knows can be watched; an unsent draft cannot. */
   readonly isServerThread: boolean;
   /** The PR git status reports for the chat's checked-out branch. */
@@ -25,7 +24,6 @@ export interface PullRequestAutoFixHintInput {
 /** Shows once per user, only beside an open PR, while the chat is idle and auto-fix is off. */
 export function shouldShowPullRequestAutoFixHint(input: PullRequestAutoFixHintInput): boolean {
   return (
-    input.featureOn &&
     input.isServerThread &&
     input.pullRequestState === "open" &&
     !input.dismissed &&

@@ -62,7 +62,7 @@ describe("rail item order", () => {
     expect(normalizeHiddenRailItems(["home", "kanban", "gone", "kanban"])).toEqual(["kanban"]);
   });
 
-  it("drops hidden items unless active, and Studio or Inbox unless available", () => {
+  it("drops hidden items unless active, and Studio unless available", () => {
     const order = normalizeRailItemOrder([]);
     expect(
       buildRailItemOrder({
@@ -70,10 +70,10 @@ describe("rail item order", () => {
         hidden: new Set(["spaces", "automations"]),
         activeItem: "automations",
         studioAvailable: false,
-        inboxAvailable: false,
       }),
     ).toEqual([
       "home",
+      "inbox",
       "kanban",
       "tasks",
       "pullRequests",
@@ -88,15 +88,15 @@ describe("rail item order", () => {
         hidden: new Set(),
         activeItem: "home",
         studioAvailable: true,
-        inboxAvailable: true,
       }),
     ).toEqual(order);
   });
 
-  it("offers Inbox and Studio in Customize only where they exist", () => {
-    const stable = { studioAvailable: false, inboxAvailable: false };
-    expect(RAIL_ORDERABLE_ITEM_IDS.filter((id) => isRailItemAvailable(id, stable))).toEqual([
+  it("offers Studio in Customize only where it exists", () => {
+    const withoutStudio = { studioAvailable: false };
+    expect(RAIL_ORDERABLE_ITEM_IDS.filter((id) => isRailItemAvailable(id, withoutStudio))).toEqual([
       "home",
+      "inbox",
       "spaces",
       "kanban",
       "tasks",
@@ -106,9 +106,6 @@ describe("rail item order", () => {
       "cyberSecurity",
       "hostEconomy",
     ]);
-    expect(isRailItemAvailable("inbox", { studioAvailable: false, inboxAvailable: true })).toBe(
-      true,
-    );
   });
 });
 

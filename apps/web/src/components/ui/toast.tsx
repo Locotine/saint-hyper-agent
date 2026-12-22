@@ -3,9 +3,7 @@
 import { Toast, type ToastObject } from "@base-ui/react/toast";
 import { useMemo, useEffect, useState, type CSSProperties } from "react";
 import { useParams } from "@tanstack/react-router";
-import { ThreadId, type DesktopDiagnosticIssue } from "@saint/contracts";
-import { reportHandledIssue } from "~/lib/rendererErrorDiagnostics";
-import { DiagnosticReportAction } from "../DiagnosticReportAction";
+import { ThreadId } from "@saint/contracts";
 import { CopyTextButton } from "./copyTextButton";
 import {
   CircleAlertIcon,
@@ -48,7 +46,6 @@ type ThreadToastData = {
   compactContextual?: boolean;
   copyItems?: ReadonlyArray<ToastCopyItem>;
   copyText?: string;
-  diagnosticId?: string;
   onClose?: () => void;
   secondaryActionProps?: React.ComponentProps<typeof Button>;
   threadId?: ThreadId | null;
@@ -67,16 +64,6 @@ const toastManager = Toast.createToastManager<ThreadToastData>();
 const anchoredToastManager = Toast.createToastManager<ThreadToastData>();
 type ToastId = ReturnType<typeof toastManager.add>;
 
-/** Enrich the existing error toast asynchronously; diagnostics never delays its display. */
-export function reportToastIssue(
-  id: ToastId,
-  issue: DesktopDiagnosticIssue,
-  data?: ThreadToastData,
-): void {
-  void reportHandledIssue(issue).then((diagnosticId) => {
-    if (diagnosticId) toastManager.update(id, { data: { ...data, diagnosticId } });
-  });
-}
 const threadToastVisibleTimeoutRemainingMs = new Map<ToastId, number>();
 
 const TOAST_ICONS = {
@@ -298,23 +285,19 @@ function ToastActions({
   actionProps,
   copyItems,
   copyText,
-  diagnosticId,
   secondaryActionProps,
 }: {
   actionProps: ToastObject<ThreadToastData>["actionProps"];
   copyItems: ThreadToastData["copyItems"];
   copyText: string | undefined;
-  diagnosticId: string | undefined;
   secondaryActionProps: ThreadToastData["secondaryActionProps"];
 }) {
   const { copyToClipboard, isCopied } = useCopyToClipboard();
 
-  if (!actionProps && !copyText && !secondaryActionProps && !copyItems?.length && !diagnosticId)
-    return null;
+  if (!actionProps && !copyText && !secondaryActionProps && !copyItems?.length) return null;
 
   return (
     <div className="-ms-2 mt-1.5 flex flex-wrap items-center gap-0.5">
-      {diagnosticId ? <DiagnosticReportAction id={diagnosticId} /> : null}
       {copyText && (
         <Button
           aria-label={isCopied ? "Copied error message" : "Copy error message"}
@@ -566,7 +549,6 @@ function ToastSurface({
             actionProps={toast.actionProps}
             copyItems={toast.data?.copyItems}
             copyText={toast.data?.copyText}
-            diagnosticId={toast.data?.diagnosticId}
             secondaryActionProps={toast.data?.secondaryActionProps}
           />
         ) : null}

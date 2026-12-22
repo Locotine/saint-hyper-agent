@@ -9,7 +9,6 @@ import { localThreadId, type ScopedThreadId } from "@saint/shared/hostId";
 import { isWorkspaceRootWithin, workspaceRootsEqual } from "@saint/shared/threadWorkspace";
 import { isGroupContainerKind } from "@saint/shared/projectContainers";
 
-import { GROUPS_ON } from "../betaFeatures";
 import type { DraftThreadState } from "../composerDraftStore";
 import { readLocalNativeApi } from "../nativeApi";
 import { useStore } from "../store";
@@ -44,8 +43,7 @@ export function isGroupContainerProject(
   project: Pick<Project, "cwd" | "kind"> | null | undefined,
   paths: ServerWorkspacePaths,
 ): boolean {
-  // Without Groups (Stable) a group folder is an ordinary project.
-  if (!project || !GROUPS_ON) {
+  if (!project) {
     return false;
   }
   if (project.kind === "group") {

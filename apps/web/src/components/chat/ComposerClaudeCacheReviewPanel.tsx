@@ -1,8 +1,6 @@
 import type { PendingClaudeCacheReview } from "@saint/contracts";
 import { assessClaudeCache } from "@saint/shared/claudeCache";
-import { useEffect, useRef, useState } from "react";
-import { DiagnosticReportAction } from "../DiagnosticReportAction";
-import { diagnosticIssueReason, reportHandledIssue } from "~/lib/rendererErrorDiagnostics";
+import { useRef, useState } from "react";
 import { formatContextWindowTokens } from "~/lib/contextWindow";
 import { cn } from "~/lib/utils";
 import { formatCacheDuration } from "./ClaudeCacheDetails";
@@ -35,24 +33,7 @@ export function ComposerClaudeCacheReviewPanel({
 }) {
   const submittedReviewRef = useRef<PendingClaudeCacheReview | null>(null);
   const [submittedReview, setSubmittedReview] = useState<PendingClaudeCacheReview | null>(null);
-  const reportGenerationRef = useRef(0);
   const [dispatchError, setDispatchError] = useState<string | null>(null);
-  const [diagnostic, setDiagnostic] = useState<{ reviewId: string; id: string } | null>(null);
-  useEffect(() => {
-    if (review.status !== "failed" && review.status !== "uncertain") return;
-    let disposed = false;
-    const generation = reportGenerationRef.current;
-    void reportHandledIssue({
-      code: review.status === "failed" ? "claude.cache.failed" : "claude.cache.uncertain",
-      reason: diagnosticIssueReason(review.error),
-    }).then((id) => {
-      if (!disposed && id && reportGenerationRef.current === generation)
-        setDiagnostic({ reviewId: review.reviewId, id });
-    });
-    return () => {
-      disposed = true;
-    };
-  }, [review.reviewId, review.status, review.error]);
   const actionable = review.status === "pending" || review.status === "failed";
   const disabled = !actionable || submittedReview === review;
   const contextTokens = review.assessment.contextTokens;
@@ -77,9 +58,6 @@ export function ComposerClaudeCacheReviewPanel({
     submittedReviewRef.current = review;
     setSubmittedReview(review);
     setDispatchError(null);
-    setDiagnostic(null);
-    const generation = ++reportGenerationRef.current;
-    const startedAt = performance.now();
     void onRespond(review, decision).catch((error: unknown) => {
       if (submittedReviewRef.current !== review) return;
       submittedReviewRef.current = null;
@@ -87,14 +65,6 @@ export function ComposerClaudeCacheReviewPanel({
       setDispatchError(
         error instanceof Error ? error.message : "Could not submit this choice. Try again.",
       );
-      void reportHandledIssue({
-        code: "claude.cache.request-failed",
-        reason: diagnosticIssueReason(error),
-        durationMs: performance.now() - startedAt,
-      }).then((id) => {
-        if (id && reportGenerationRef.current === generation)
-          setDiagnostic({ reviewId: review.reviewId, id });
-      });
     });
   };
 
@@ -118,10 +88,6 @@ export function ComposerClaudeCacheReviewPanel({
         <p role="alert" className="mt-2 text-ui leading-relaxed text-destructive">
           {dispatchError ?? review.error}
         </p>
-      ) : null}
-      {diagnostic?.reviewId === review.reviewId &&
-      (dispatchError || review.status === "failed" || review.status === "uncertain") ? (
-        <DiagnosticReportAction key={diagnostic.id} id={diagnostic.id} />
       ) : null}
       <div className="mt-2.5 space-y-0.5">
         {isCompactionRequest ? (

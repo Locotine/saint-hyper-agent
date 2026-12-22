@@ -184,7 +184,7 @@ also enables writes, patches and replacements. Provider approvals still apply.
 
 ## Keep Saint responsive
 
-Settings → Agent providers → **Keep Saint responsive** is enabled by default in Stable and Beta.
+Settings → Agent providers → **Keep Saint responsive** is enabled by default.
 Saint gives newly launched local agent processes a moderate CPU scheduling priority:
 nice +5 on macOS/Linux and Below Normal on Windows. Their children normally inherit it,
 including tests, compilers, and browsers. Processes that explicitly change their own priority

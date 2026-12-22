@@ -358,7 +358,6 @@ import { SnoozeUntilDialog } from "./SnoozeUntilDialog";
 import { SNOOZE_PRESETS } from "../lib/threadSnooze";
 import { APP_VERSION } from "../branding";
 import ReleaseHistoryDialog from "./ReleaseHistoryDialog";
-import { GROUPS_ON, INBOX_ON, isBetaFeatureOn } from "../betaFeatures";
 import { WHATS_NEW_ENTRIES } from "../whatsNew/entries";
 import { sortEntriesByVersionDesc } from "../whatsNew/logic";
 import { SidebarSearchPalette, type SidebarSearchPaletteMode } from "./SidebarSearchPalette";
@@ -2039,7 +2038,7 @@ export default function Sidebar() {
   // Projects is always available; Groups and the standalone Chats footer can be hidden
   // independently from Settings.
   const chatsSectionVisible = appSettings.showChatsSection;
-  const groupsSectionVisible = GROUPS_ON && appSettings.showGroupsSection;
+  const groupsSectionVisible = appSettings.showGroupsSection;
   const { handleNewThread } = useHandleNewThread();
   const { handleNewChat } = useHandleNewChat();
   const { handleNewGroupChat } = useHandleNewGroupChat();
@@ -2405,10 +2404,7 @@ export default function Sidebar() {
         ),
       [displaySidebarTreeThreads, groupProjectIdSet, summariesByProjectId],
     );
-  // Inbox is available in both Stable and Beta.
-  const inboxAvailable = INBOX_ON;
   const inboxBadge = useMemo(() => {
-    if (!inboxAvailable) return null;
     const count = countNeedsYouActions(
       visibleNonGroupSidebarThreads,
       activeSidebarThreadId,
@@ -2420,12 +2416,7 @@ export default function Sidebar() {
           accessibleLabel: `${count} ${pluralize(count, "thread needs", "threads need")} you`,
         }
       : null;
-  }, [
-    activeSidebarThreadId,
-    dismissedThreadStatusKeyByThreadId,
-    inboxAvailable,
-    visibleNonGroupSidebarThreads,
-  ]);
+  }, [activeSidebarThreadId, dismissedThreadStatusKeyByThreadId, visibleNonGroupSidebarThreads]);
   const dismissThreadStatus = useCallback(
     (threadId: ThreadId, statusKey: string | null | undefined) => {
       if (!statusKey) {
@@ -4038,7 +4029,6 @@ export default function Sidebar() {
       // Group actions only make sense for threads in ordinary (non-group)
       // projects; group threads, workers included, already belong to a group.
       const canUseHubActions =
-        GROUPS_ON &&
         !mayBelongToGroup({
           threadId,
           projectId: thread.projectId,
@@ -4048,8 +4038,7 @@ export default function Sidebar() {
           summariesByProjectId,
           coordinatorThreadIds,
           membersLoaded,
-        }) &&
-        !thread.parentThreadId;
+        }) && !thread.parentThreadId;
       // Paused and archived groups can't run a coordinator turn, so they
       // aren't move targets — the server refuses the turn either way.
       const eligibleGroups = canUseHubActions
@@ -6736,7 +6725,6 @@ export default function Sidebar() {
   }, [desktopUpdateState?.status, desktopUpdateState?.errorContext]);
 
   const showDesktopUpdateButton = isElectron && shouldShowDesktopUpdateButton(desktopUpdateState);
-  const isBetaDesktopFlavor = desktopUpdateState?.flavor === "beta";
 
   const desktopUpdateButtonDisabled =
     isDesktopUpdateButtonDisabled(desktopUpdateState) || installingDesktopUpdate;
@@ -7072,15 +7060,6 @@ export default function Sidebar() {
     setAllProjectsExpanded(true);
   }, [allProjectsExpanded, collapseProjectsExcept, focusedProjectId, setAllProjectsExpanded]);
 
-  const betaBadge = isBetaDesktopFlavor ? (
-    <span
-      aria-label="Saint Beta"
-      className="inline-flex shrink-0 items-center rounded-full bg-[var(--beta-pill)] px-1.5 py-0.5 text-ui-xs font-semibold leading-none text-[var(--beta-pill-ink)]"
-    >
-      Beta
-    </span>
-  ) : null;
-
   // Home and Spaces switch the panel; route items navigate (prewarm included). The store's
   // active item keeps one item selected.
   const isOnThreadsSection =
@@ -7181,7 +7160,7 @@ export default function Sidebar() {
       onFocus: item.onFocus,
     };
   };
-  const railAvailability = { studioAvailable: openRailStudio !== null, inboxAvailable };
+  const railAvailability = { studioAvailable: openRailStudio !== null };
   const railVisibleItemIds = buildRailItemOrder({
     order: railItemOrder,
     hidden: hiddenRailItems,
@@ -7291,7 +7270,7 @@ export default function Sidebar() {
   const handleRailItemReorder = (activeId: string, overId: string) => {
     // Same rule as the nav: an unshipped item (Inbox on Stable) stays out of the saved order.
     // Groups keeps its slot, since it is only switched off, not missing from the build.
-    const order = railItemOrder.filter((id) => id !== "inbox" || inboxAvailable);
+    const order = railItemOrder;
     const fromIndex = order.indexOf(activeId as RailOrderableItemId);
     const toIndex = order.indexOf(overId as RailOrderableItemId);
     if (fromIndex < 0 || toIndex < 0) return;
@@ -7551,7 +7530,6 @@ export default function Sidebar() {
                         onClick={() => setActivityViewEnabledSmoothly(!activityViewEnabled)}
                       />
                     ) : null}
-                    {betaBadge}
                     {isMobile ? (
                       <SidebarIconButton
                         icon={XIcon}
@@ -8438,7 +8416,7 @@ function SidebarSearchPaletteController(props: {
   const importTargets = filterThreadImportTargetsByCapabilities(
     importCandidates,
     importProviderCapabilityQueries.map((query) => query.data),
-  ).filter((target) => isBetaFeatureOn(target.provider));
+  );
   // `threads` is rebuilt on every streamed store flush, so this projection is
   // cheap by construction (message text is cached per thread-messages array
   // below) and its result keeps the previous identity while nothing the

@@ -519,9 +519,8 @@ export interface DesktopUpdateState {
   errorContext: "check" | "download" | "install" | null;
   canRetry: boolean;
   installFailureCount: number;
-  // Build flavor of the running desktop app ("production" | "beta" | "canary" | "cua").
-  // The web UI uses it for beta-only branding; production builds never see it.
-  flavor: "production" | "beta" | "canary" | "cua";
+  // Build flavor of the running desktop app.
+  flavor: "production" | "canary" | "cua";
   // Public URL where the user can manually download the release when the
   // in-app updater cannot apply it (silent installer failure, unsigned build,
   // read-only install location, unsupported platform). Null when no GitHub
@@ -533,55 +532,6 @@ export interface DesktopUpdateActionResult {
   accepted: boolean;
   completed: boolean;
   state: DesktopUpdateState;
-}
-
-/** In-flight or failed beta download/install reported by the stable side. */
-export interface DesktopBetaInstallProgress {
-  readonly phase: "downloading" | "verifying" | "installing" | "opening" | "error";
-  /** 0-100 while the download reports a content length; null when indeterminate. */
-  readonly percent: number | null;
-  readonly message?: string;
-}
-
-/** Result of a stable-side probe for a parallel Saint Beta install. */
-export interface DesktopBetaChannelState {
-  /** False on web builds and unsupported probing environments. */
-  readonly supported: boolean;
-  /** Flavor of the running desktop app; the card only acts on "production". */
-  readonly flavor: "production" | "beta" | "canary" | "cua";
-  readonly installed: boolean;
-  readonly version: string | null;
-  /** True when this platform can install beta in place (macOS today). */
-  readonly canInstall: boolean;
-  /** Beta's server pid is alive (its launch marker/runtime file says so). */
-  readonly running: boolean;
-  /** Timestamp of the last completed data import reported by the beta app. */
-  readonly lastImportAt: string | null;
-  readonly lastImportError: string | null;
-  /** Public download page handed to the user when beta is not installed. */
-  readonly downloadUrl: string;
-  /** Live download/install progress; an `error` phase stays until the next attempt. */
-  readonly install: DesktopBetaInstallProgress | null;
-  /** Beta only: a stable Saint app was found to switch back to. */
-  readonly stableInstalled: boolean;
-  /** Beta only: leaving can also move the beta app to the Trash (macOS). */
-  readonly canMoveBetaToTrash: boolean;
-  /** Stable download page offered from beta when stable is not installed. */
-  readonly stableDownloadUrl: string;
-}
-
-export type DesktopBetaActionError =
-  | "not-supported"
-  | "not-installed"
-  | "beta-running"
-  | "install-failed"
-  | "launch-failed"
-  | "internal";
-
-export interface DesktopBetaActionResult {
-  readonly ok: boolean;
-  readonly error?: DesktopBetaActionError;
-  readonly message?: string;
 }
 
 export interface BrowserTabState {
@@ -856,7 +806,7 @@ export interface DesktopCustomTitleBarState {
   restartRequired: boolean;
 }
 
-export const DesktopAppIcon = Schema.Literals(["default", "icon", "dark", "beta"]);
+export const DesktopAppIcon = Schema.Literals(["default", "icon", "dark"]);
 export type DesktopAppIcon = typeof DesktopAppIcon.Type;
 
 /** Keybinding commands whose effective shortcut is mirrored onto a native application menu item. */
@@ -948,82 +898,6 @@ export interface DesktopAgentCursorStyle {
   readonly rim?: string;
   readonly shadow?: string;
 }
-
-export const DESKTOP_RENDERER_ERROR_MESSAGE_MAX_LENGTH = 1024;
-export const DESKTOP_RENDERER_ERROR_STACK_MAX_LENGTH = 8 * 1024;
-
-/** Fixed, bounded exception fields accepted by Beta's diagnostics IPC. */
-export interface DesktopRendererError {
-  readonly message: string;
-  readonly stack?: string | undefined;
-}
-
-/** Fixed categories only: never carry RPC arguments, DOM text, paths, or IDs. */
-export const DesktopDiagnosticActivity = Schema.Literals([
-  "chat.send",
-  "chat.stop",
-  "chat.open",
-  "chat.unblock",
-  "workspace.change",
-  "project.create",
-  "project.import",
-  "project.import.preview",
-  "project.import.catalog",
-  "workspace.search",
-  "workspace.read",
-  "browser.open",
-  "browser.navigate",
-  "browser.resize",
-  "window.resize",
-  "transport.reconnect",
-  "renderer.ready",
-]);
-export type DesktopDiagnosticActivity = typeof DesktopDiagnosticActivity.Type;
-export const DesktopDiagnosticBreadcrumb = Schema.Struct({
-  activity: DesktopDiagnosticActivity,
-  phase: Schema.Literals(["started", "succeeded", "failed"]),
-});
-export type DesktopDiagnosticBreadcrumb = typeof DesktopDiagnosticBreadcrumb.Type;
-
-/** Handled failures carry fixed categories, never exception text or operation arguments. */
-export const DesktopDiagnosticIssue = Schema.Struct({
-  code: Schema.Literals([
-    "server.event-loop.stall",
-    "git.request.failed",
-    "git.branch.failed",
-    "git.commit.failed",
-    "git.push.failed",
-    "git.pr.failed",
-    "voice.record.failed",
-    "voice.transcribe.failed",
-    "claude.compaction.request-failed",
-    "claude.compaction.uncertain",
-    "claude.cache.request-failed",
-    "claude.cache.failed",
-    "claude.cache.uncertain",
-    "startup.database-locked",
-    "startup.migration-recovery-required",
-    "startup.migration-divergence-consent-required",
-    "startup.migration-runtime-identity-mismatch",
-    "startup.migration-schema-too-new",
-    "startup.migration-startup-block-invalid",
-  ]),
-  reason: Schema.optional(
-    Schema.Literals([
-      "unknown",
-      "auth",
-      "invalid-response",
-      "timeout",
-      "output-limit",
-      "live-owner",
-      "unknown-owner",
-    ]),
-  ),
-  durationMs: Schema.optional(Schema.Finite),
-});
-export type DesktopDiagnosticIssue = typeof DesktopDiagnosticIssue.Type;
-export const DESKTOP_DIAGNOSTIC_ISSUE_PREFIX = "SAINT_DIAGNOSTIC_ISSUE ";
-export type DesktopDiagnosticReportStatus = "queued" | "sent" | "unavailable";
 
 /** Where a remote SSH host is in connect, install, start, tunnel, or stop. */
 export type DesktopRemoteSshPhase =
@@ -1184,14 +1058,6 @@ export interface DesktopLanRelayState {
 }
 
 export interface DesktopBridge {
-  /** Present only when the desktop main process enables baked-in Beta diagnostics. */
-  betaDiagnostics?: {
-    rendererReady: () => void;
-    reportError: (error: DesktopRendererError) => void;
-    recordActivity?: (breadcrumb: DesktopDiagnosticBreadcrumb) => void;
-    reportIssue?: (issue: DesktopDiagnosticIssue) => Promise<string | null>;
-    getReportStatus?: (id: string) => Promise<DesktopDiagnosticReportStatus>;
-  };
   safariAccess?: {
     getInfo: () => Promise<DesktopSafariAccessInfo>;
     openSettings: () => Promise<boolean>;
@@ -1268,7 +1134,7 @@ export interface DesktopBridge {
   };
   /**
    * Loudness of the Mac's audio output and/or the microphone, in 0..1, for the
-   * message trail. Desktop on macOS only, in Stable and Beta; the main process
+   * message trail. Desktop on macOS only; the main process
    * refuses it elsewhere. Levels stream only while this window has a source set
    * (`null` stops), and silence arrives once as 0. `microphoneId` picks the
    * input device by `DesktopAudioInputDevice.id`; omitted or `null` follows
@@ -1303,8 +1169,7 @@ export interface DesktopBridge {
   /**
    * Remote SSH hosts: run a Saint server on another machine and use it through
    * an SSH tunnel, in its own window or by switching the app window onto it.
-   * Beta only; absent on Stable and in host popup windows, and the main process
-   * refuses it there. The app window keeps it while it runs on a host.
+   * Absent in host popup windows, and the main process refuses it there. The app window keeps it while it runs on a host.
    */
   remoteSsh?: {
     getState: () => Promise<DesktopRemoteSshState>;
@@ -1366,23 +1231,6 @@ export interface DesktopBridge {
     revokeSession: (input: { readonly sessionId: string }) => Promise<DesktopLanRelayState>;
     revokeAllSessions: () => Promise<DesktopLanRelayState>;
     onState: (listener: (state: DesktopLanRelayState) => void) => () => void;
-  };
-  /** Stable→Beta opt-in surface. Absent on builds that do not ship it. */
-  beta?: {
-    getState: () => Promise<DesktopBetaChannelState>;
-    /** Downloads and installs Saint Beta when missing (macOS), then opens it. */
-    install: () => Promise<DesktopBetaActionResult>;
-    /**
-     * Installs Saint Beta when missing (macOS), writes the import marker, and
-     * launches it to consume the import.
-     */
-    importAndLaunch: () => Promise<DesktopBetaActionResult>;
-    launch: () => Promise<DesktopBetaActionResult>;
-    /**
-     * Beta only: opens stable Saint, optionally moves the beta app to the
-     * Trash (macOS), then quits beta. Beta data stays in the beta home.
-     */
-    leave: (input: { readonly moveToTrash: boolean }) => Promise<DesktopBetaActionResult>;
   };
   notifications: {
     isSupported: () => Promise<boolean>;

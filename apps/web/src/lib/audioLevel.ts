@@ -5,8 +5,6 @@
 // Exports: getAudioLevelSubscriber, isAudioLevelAvailable
 
 import type { DesktopAudioLevelSource } from "@saint/contracts";
-import { AUDIO_TRAIL_BETA_FEATURE } from "@saint/shared/betaFeatures";
-import { isBetaFeatureOn } from "~/betaFeatures";
 import { isMacNavigatorPlatform } from "./utils";
 
 type LevelListener = (level: number) => void;
@@ -29,14 +27,13 @@ const RELEASE_DELAY_MS = 1_000;
 
 /**
  * Whether this host can stream audio levels at all. The desktop main process
- * re-checks platform and flavor, so this only hides entry points.
+ * re-checks the platform, so this only hides entry points.
  */
 export function isAudioLevelAvailable(): boolean {
   return (
     typeof window !== "undefined" &&
     isMacNavigatorPlatform() &&
-    window.desktopBridge?.audioLevel !== undefined &&
-    isBetaFeatureOn(AUDIO_TRAIL_BETA_FEATURE)
+    window.desktopBridge?.audioLevel !== undefined
   );
 }
 

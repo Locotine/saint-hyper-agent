@@ -4,13 +4,7 @@
 
 import "../index.css";
 import { page } from "vitest/browser";
-import { expect, it, vi } from "vitest";
-
-// Resolve the real feature policy as a packaged Stable host, independent of HTTP test hosting.
-vi.mock("@saint/shared/betaFeatures", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("@saint/shared/betaFeatures")>()),
-  desktopFlavorFromProtocol: () => "production",
-}));
+import { expect, it } from "vitest";
 import { render } from "vitest-browser-react";
 import { useEditorRailStore } from "../editorRailStore";
 import { installEditorWorkspaceFixture, makeView } from "./EditorWorkspaceView.test-support";

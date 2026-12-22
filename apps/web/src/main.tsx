@@ -18,13 +18,10 @@ import { isElectron } from "./env";
 import { readDesktopWindowTranslucency } from "./lib/desktopWindowTranslucency";
 import { installGlassOverlayCutout } from "./lib/glassOverlayCutout";
 import { installPwaSafeAreaSync } from "./lib/pwaSafeArea";
-import { installRendererErrorDiagnostics } from "./lib/rendererErrorDiagnostics";
 
-const disposeRendererDiagnostics = installRendererErrorDiagnostics();
 const disposePwaSafeAreaSync = installPwaSafeAreaSync();
 if (import.meta.hot) {
   import.meta.hot.dispose(() => {
-    disposeRendererDiagnostics?.();
     disposePwaSafeAreaSync();
   });
 }

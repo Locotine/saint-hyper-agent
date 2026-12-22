@@ -2,16 +2,11 @@
 // Purpose: Tasks takes Kanban's place unless the connected server refuses it.
 //          Older servers may not offer Tasks; refusal restores Kanban for the session.
 // Layer: Web feature gate
-// Exports: TASKS_OFFERED_BY_BUILD, isTasksSurfaceEnabled, useTasksSurfaceEnabled,
+// Exports: isTasksSurfaceEnabled, useTasksSurfaceEnabled,
 //          isTasksRefusal, noteTasksRefusal
 
 import { TASKS_UNAVAILABLE_ERROR_CODE } from "@saint/contracts";
 import { create } from "zustand";
-
-import { isBetaFeatureOn } from "./betaFeatures";
-
-/** Tasks replaces Kanban in Stable and Beta, with the board accessible from its switch. */
-export const TASKS_OFFERED_BY_BUILD = isBetaFeatureOn("tasks");
 
 const useTasksRefusalStore = create<{ refused: boolean }>(() => ({ refused: false }));
 
@@ -33,9 +28,9 @@ export function noteTasksRefusal(error: unknown): boolean {
 
 /** For non-React callers such as route guards. */
 export function isTasksSurfaceEnabled(): boolean {
-  return TASKS_OFFERED_BY_BUILD && !useTasksRefusalStore.getState().refused;
+  return !useTasksRefusalStore.getState().refused;
 }
 
 export function useTasksSurfaceEnabled(): boolean {
-  return useTasksRefusalStore((state) => TASKS_OFFERED_BY_BUILD && !state.refused);
+  return useTasksRefusalStore((state) => !state.refused);
 }

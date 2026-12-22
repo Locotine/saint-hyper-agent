@@ -7,9 +7,6 @@ same instructions and memory, and files the threads deliver land in one shared L
 A hub does not need a repository. It works just as well for research, writing, planning, or any
 other non-code work.
 
-> **Stable and Beta.** Hubs are available in Saint 1.0.2 Stable and Saint Beta.
-> Each app keeps its own Hubs, chats, settings, and data home; Beta data is not copied back to Stable.
-
 > **Compatibility:** Existing hubs keep their files and saved settings. The on-disk parent folder
 > remains `~/Documents/Saint/Groups/`; the stored feature key and API identifiers retain `groups`.
 > The canonical navigation route is `/hubs`; existing `/groups` and `/studio` links redirect there.

@@ -7,7 +7,7 @@ import {
   type ThreadId,
   type TurnId,
 } from "@saint/contracts";
-import { VISIBLE_PROVIDER_DESCRIPTORS } from "./betaFeatures";
+import { PROVIDER_DESCRIPTORS } from "@saint/shared/providerMetadata";
 
 import { orderedActivities, parseTaskListTasks } from "./workLog";
 
@@ -56,7 +56,7 @@ export const PROVIDER_OPTIONS: Array<{
   value: ProviderPickerKind;
   label: string;
   available: boolean;
-}> = VISIBLE_PROVIDER_DESCRIPTORS.map((descriptor) => ({
+}> = PROVIDER_DESCRIPTORS.map((descriptor) => ({
   value: descriptor.kind,
   label: descriptor.displayName,
   available: descriptor.available,

@@ -1,12 +1,10 @@
 // FILE: UpdatesSettingsPanel.browser.tsx
-// Purpose: Lock the desktop-only Updates panel and the Beta channel card copy/entry points.
+// Purpose: Lock the desktop-only Updates panel copy and entry points.
 // Layer: Browser UI test
 
 import "../../index.css";
 
-import type { DesktopBetaChannelState, DesktopUpdateState } from "@saint/contracts";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import type { ReactNode } from "react";
+import type { DesktopUpdateState } from "@saint/contracts";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { render } from "vitest-browser-react";
 
@@ -34,20 +32,14 @@ vi.mock("~/components/ui/toast", () => ({
   toastManager: { add: harness.toastAdd },
 }));
 
-import { BetaChannelSettingsPanel, UpdatesSettingsPanel } from "./DesktopSettingsPanels";
+import { UpdatesSettingsPanel } from "./DesktopSettingsPanels";
 
 const RELEASES_URL = "https://github.com/Locotine/saint-hyper-agent/releases";
-
-const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-
-function withQueryClient(children: ReactNode) {
-  return <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>;
-}
 
 const IDLE_STATE: DesktopUpdateState = {
   enabled: true,
   status: "idle",
-  currentVersion: "1.2.3-beta.4",
+  currentVersion: "1.2.3",
   hostArch: "arm64",
   appArch: "arm64",
   runningUnderArm64Translation: false,
@@ -59,24 +51,8 @@ const IDLE_STATE: DesktopUpdateState = {
   errorContext: null,
   canRetry: false,
   installFailureCount: 0,
-  flavor: "beta",
+  flavor: "production",
   releaseUrl: RELEASES_URL,
-};
-
-const BETA_STATE: DesktopBetaChannelState = {
-  supported: true,
-  flavor: "beta",
-  installed: true,
-  version: "1.2.3-beta.4",
-  canInstall: false,
-  running: true,
-  lastImportAt: null,
-  lastImportError: null,
-  downloadUrl: RELEASES_URL,
-  install: null,
-  stableInstalled: false,
-  canMoveBetaToTrash: false,
-  stableDownloadUrl: RELEASES_URL,
 };
 
 function setDesktopBridge(value: unknown): void {
@@ -108,7 +84,6 @@ beforeEach(() => {
   harness.openExternalLink.mockReset();
   harness.persistAppStateNow.mockReset();
   harness.toastAdd.mockReset();
-  queryClient.clear();
   setDesktopBridge(undefined);
 });
 
@@ -123,25 +98,25 @@ describe("UpdatesSettingsPanel", () => {
     const downloaded: DesktopUpdateState = {
       ...IDLE_STATE,
       status: "downloaded",
-      availableVersion: "1.2.3-beta.5",
-      downloadedVersion: "1.2.3-beta.5",
+      availableVersion: "1.2.4",
+      downloadedVersion: "1.2.4",
     };
     bridge.installUpdate.mockResolvedValue({ accepted: true, completed: false, state: downloaded });
     setDesktopBridge(bridge);
 
     const mounted = await render(<UpdatesSettingsPanel active />);
-    await expect.element(mounted.getByText("1.2.3-beta.4")).toBeVisible();
+    await expect.element(mounted.getByText("1.2.3")).toBeVisible();
     await expect.element(mounted.getByText("Not checked yet.")).toBeVisible();
 
     await mounted.getByRole("button", { name: "Check for updates" }).click();
     await expect
-      .element(mounted.getByText("You're up to date on 1.2.3-beta.4. Click to check again."))
+      .element(mounted.getByText("You're up to date on 1.2.3. Click to check again."))
       .toBeVisible();
     expect(bridge.checkForUpdates).toHaveBeenCalledOnce();
 
     listenerRef.current?.(downloaded);
     await expect
-      .element(mounted.getByText("Update 1.2.3-beta.5 is ready. Click to restart and install."))
+      .element(mounted.getByText("Update 1.2.4 is ready. Click to restart and install."))
       .toBeVisible();
     await mounted.getByRole("button", { name: "Restart to update" }).click();
     await vi.waitFor(() => {
@@ -155,23 +130,6 @@ describe("UpdatesSettingsPanel", () => {
 
     await mounted.unmount();
     expect(unsubscribe).toHaveBeenCalledOnce();
-  });
-
-  it("works the same for the Stable (production) flavor", async () => {
-    const { bridge } = updaterBridge({
-      ...IDLE_STATE,
-      flavor: "production",
-      currentVersion: "1.3.0",
-    });
-    setDesktopBridge(bridge);
-
-    const mounted = await render(<UpdatesSettingsPanel active />);
-    await expect.element(mounted.getByText("1.3.0")).toBeVisible();
-    await mounted.getByRole("button", { name: "Check for updates" }).click();
-    await expect
-      .element(mounted.getByText("You're up to date on 1.3.0. Click to check again."))
-      .toBeVisible();
-    await mounted.unmount();
   });
 
   it("disables the check when automatic updates are off", async () => {
@@ -188,56 +146,6 @@ describe("UpdatesSettingsPanel", () => {
 
   it("renders nothing without the desktop updater bridge", async () => {
     const mounted = await render(<UpdatesSettingsPanel active />);
-    expect(mounted.container.textContent).toBe("");
-    await mounted.unmount();
-  });
-});
-
-describe("BetaChannelSettingsPanel", () => {
-  it("does not claim Beta shares diagnostics when diagnostics are off", async () => {
-    const openExternal = vi.fn().mockResolvedValue(true);
-    const getState = vi.fn().mockResolvedValue(BETA_STATE);
-    setDesktopBridge({ beta: { getState }, openExternal });
-
-    const mounted = await render(withQueryClient(<BetaChannelSettingsPanel active />));
-    await expect.element(mounted.getByText("You're on Saint Beta")).toBeVisible();
-    expect(mounted.container.textContent).not.toContain("shares");
-    expect(mounted.getByRole("button", { name: "What Beta shares" }).query()).toBeNull();
-
-    await mounted.getByRole("button", { name: "Get Saint" }).click();
-    await vi.waitFor(() => expect(openExternal).toHaveBeenCalledWith(RELEASES_URL));
-    await mounted.unmount();
-  });
-
-  it("keeps the sharing disclosure when the operator enabled diagnostics", async () => {
-    setDesktopBridge({
-      beta: { getState: vi.fn().mockResolvedValue(BETA_STATE) },
-      betaDiagnostics: { rendererReady: vi.fn() },
-      openExternal: vi.fn(),
-    });
-
-    const mounted = await render(withQueryClient(<BetaChannelSettingsPanel active />));
-    await expect
-      .element(mounted.getByRole("button", { name: "What Beta shares" }))
-      .toBeInTheDocument();
-    await mounted.unmount();
-  });
-
-  it.each([
-    ["not installed", { installed: false, version: null }],
-    ["installed", { installed: true }],
-  ] as const)("shows nothing on Stable when Beta is %s", async (_label, beta) => {
-    const getState = vi.fn().mockResolvedValue({
-      ...BETA_STATE,
-      ...beta,
-      flavor: "production",
-      running: false,
-    } satisfies DesktopBetaChannelState);
-    setDesktopBridge({ beta: { getState }, openExternal: vi.fn() });
-
-    const mounted = await render(withQueryClient(<BetaChannelSettingsPanel active />));
-    await vi.waitFor(() => expect(getState).toHaveBeenCalled());
-    await new Promise((resolve) => setTimeout(resolve, 0));
     expect(mounted.container.textContent).toBe("");
     await mounted.unmount();
   });

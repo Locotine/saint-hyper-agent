@@ -6,14 +6,11 @@
 
 import type { RefObject } from "react";
 
-import { NATIVE_EDITOR_ON } from "~/betaFeatures";
 import type { ChatFileReference } from "~/lib/chatReferences";
 import { PanelStateMessage } from "../chat/PanelStateMessage";
 import {
   EditorSurfaceBoundary,
   EditorSurfaceRetry,
-  PIERRE_ENGINE_PANES,
-  PierreEnginePane,
   useCodeEditorSaveKeyDownHandler,
 } from "./CodeEditorPane";
 import type { CodeEditHistoryControls, CodeEditHistoryState } from "./codeEditHistory";
@@ -41,14 +38,6 @@ export function CodeDiffEditorPane(props: CodeDiffEditorPaneProps) {
       <p>Loading diff editor…</p>
     </PanelStateMessage>
   );
-  if (!NATIVE_EDITOR_ON) {
-    const PierreDiffPane = PIERRE_ENGINE_PANES.diff;
-    return (
-      <PierreEnginePane loading={loading}>
-        <PierreDiffPane {...props} />
-      </PierreEnginePane>
-    );
-  }
   return (
     <div
       className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"

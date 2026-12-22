@@ -40,7 +40,7 @@ describe("RemoteHostsSettingsPanel", () => {
   it("renders Targets card with Import and Add Target header buttons, row details, and actions", () => {
     mockStateRef.current = {
       configHosts: ["gpu-cluster", "staging-box"],
-      defaultRemoteRoot: ".saint-beta-remote",
+      defaultRemoteRoot: ".saint-remote",
       savedHosts: [
         {
           host: "devbox.internal",
@@ -97,7 +97,7 @@ describe("RemoteHostsSettingsPanel", () => {
   it("shows Connecting spinner, disables destructive actions, and renders progress line under the card while connecting", () => {
     mockStateRef.current = {
       configHosts: [],
-      defaultRemoteRoot: ".saint-beta-remote",
+      defaultRemoteRoot: ".saint-remote",
       savedHosts: [
         {
           host: "buildbox",
@@ -109,7 +109,7 @@ describe("RemoteHostsSettingsPanel", () => {
           host: "buildbox",
           hostKey: "deadbeef",
           epoch: 1,
-          remoteRoot: ".saint-beta-remote",
+          remoteRoot: ".saint-remote",
           phase: "installing",
           message: null,
           localPort: null,

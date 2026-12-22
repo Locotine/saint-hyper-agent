@@ -17,18 +17,16 @@ Read only what the task needs:
 
 - Product and ownership semantics: [core concepts](docs/core-concepts.md) and [providers](docs/providers.md).
 - Contribution and verification conventions: [CONTRIBUTING.md](CONTRIBUTING.md) and the affected package's scripts.
-- Release/signing work: [release guide](docs/release.md). Beta channel and flavor work: [Beta guide](BETA.md).
+- Release/signing work: [release guide](docs/release.md).
 - Current commands, toolchain requirements, and patched dependencies: [package.json](package.json), `bun.lock`, and `.mise.toml`. Resolve current paths from the checkout rather than relying on an old repository map.
 
-## Beta and Stable
+## One app, one channel
 
-Saint ships two desktop apps from the same `main`: **Saint** (Stable) and **Saint Beta**. [BETA.md](BETA.md) has the full picture; these rules apply to every change:
+Saint ships one desktop app from `main`; the Beta app and channel are retired. These rules apply to every change:
 
-- There is no Beta branch. Merge into `main`; the release tag picks the app (`vX.Y.Z` is Stable, `vX.Y.Z-beta.N` is Beta). Beta tags carry the _next_ Stable version (`v0.9.2` → `v0.9.3-beta.1`).
-- Beta and Stable have separate identities, data homes (`~/.saint` vs `~/.saint-beta`), and update feeds. Do not add code that reads, writes, or updates across them, except the one-way Stable → Beta copy in the Beta channel code.
-- Everything you merge ships in both apps. To keep a feature out of Stable, add its key to `BETA_ONLY_FEATURES` in `packages/shared/src/betaFeatures.ts`, refuse it on the server (authoritative), hide its entry points on the web, and make persisted state for it inert on Stable. Hiding UI alone is not a gate.
-- Migrations run in both apps. A migration added for a Beta-only feature must be additive so Stable ignores it safely.
-- Diagnostics are Beta-only. Never send diagnostics from Stable, and route every field through the shared allowlist and `diagnosticsRedaction.ts`. Never collect chat content, prompts, file contents, project names, credentials, or identity.
+- Everything you merge reaches every user. Do not add a second channel, a per-channel feature gate, or code that reads or writes the old `~/.saint-beta` data home.
+- Migrations must be additive: released databases, including ones written by the former Beta, share the same history.
+- Do not send diagnostics or usage data from the app. Never collect chat content, prompts, file contents, project names, credentials, or identity.
 
 ## Transcript and UI safeguards
 

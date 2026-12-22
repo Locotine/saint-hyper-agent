@@ -8,10 +8,6 @@
       "types": "./src/turnStopActivity.ts",
       "import": "./src/turnStopActivity.ts"
     },
-    "./diagnosticIssue": {
-      "types": "./src/diagnosticIssue.ts",
-      "import": "./src/diagnosticIssue.ts"
-    },
     "./scannerRelease": {
       "types": "./src/scannerRelease.ts",
       "import": "./src/scannerRelease.ts"
@@ -23,10 +19,6 @@
     "./remoteClientId": {
       "types": "./src/remoteClientId.ts",
       "import": "./src/remoteClientId.ts"
-    },
-    "./betaFeatures": {
-      "types": "./src/betaFeatures.ts",
-      "import": "./src/betaFeatures.ts"
     },
     "./antigravitySlashCommands": {
       "types": "./src/antigravitySlashCommands.ts",
@@ -167,14 +159,6 @@
     "./desktopIdentity": {
       "types": "./src/desktopIdentity.ts",
       "import": "./src/desktopIdentity.ts"
-    },
-    "./betaChannel": {
-      "types": "./src/betaChannel.ts",
-      "import": "./src/betaChannel.ts"
-    },
-    "./diagnosticsRedaction": {
-      "types": "./src/diagnosticsRedaction.ts",
-      "import": "./src/diagnosticsRedaction.ts"
     },
     "./Net": {
       "types": "./src/Net.ts",

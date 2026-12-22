@@ -61,7 +61,6 @@ version, release notes and lockfile are final.
   [release recovery](#resume-a-failed-release) for the limits.
 - Publishes one versioned GitHub Release with all produced files.
   - Versions with a suffix after `X.Y.Z` (for example `1.2.3-alpha.1`) are published as GitHub prereleases.
-  - A `beta` prerelease identifier (`vX.Y.Z-beta.N`) selects the beta lane: the desktop artifact builds with `--flavor beta`, updater manifests publish under the `beta` channel, and the release never becomes Latest, never bumps `main` versions, and never touches the npm `latest` dist-tag. See [Beta channel](../BETA.md).
   - Stable clean-lane releases are GitHub Latest; the 0.4.x compatibility release remains historical.
 - Publishes default `latest*.yml` metadata plus byte-identical `saint*.yml` aliases on every stable release so existing packaged binaries keep working.
 - Keeps the historical 0.4.x compatibility release unchanged; current stable payloads stay on their own GitHub Latest release.
@@ -79,9 +78,9 @@ version, release notes and lockfile are final.
   - Background checks run on startup delay + interval.
   - New updates are prepared/downloaded in the background after detection; install/restart stays manual.
   - The desktop UI shows a rocket update button while preparing and switches to an install action once the update is ready.
-- Provider: GitHub Releases (`provider: github`) configured at build time; see [Updates from GitHub Releases](../BETA.md#updates-from-github-releases). `SAINT_DESKTOP_UPDATE_FEED_URL` moves update checks to a static `provider: generic` feed.
+- Provider: GitHub Releases (`provider: github`) configured at build time. `SAINT_DESKTOP_UPDATE_FEED_URL` moves update checks to a static `provider: generic` feed.
 - Repository visibility: public. The authenticated private-repository provider does not honor custom channel filenames.
-- Runtime channel: `saint` for stable builds, `beta` for beta builds (resolved by `desktopUpdateChannel` in `packages/shared/src/desktopIdentity.ts`). Stable clean-lane releases publish both `latest` and `saint` metadata; beta releases publish `beta` channel aliases of the same default `latest` manifests, and beta builds run with `allowPrerelease=true` so they follow their own prerelease feed.
+- Runtime channel: `saint`. Clean-lane releases publish both `latest` and `saint` metadata.
 - Repository slug source:
   - `SAINT_DESKTOP_UPDATE_REPOSITORY` (format `owner/repo`), if set.
   - otherwise `GITHUB_REPOSITORY` from GitHub Actions.
@@ -141,7 +140,6 @@ Checklist:
 - Optional jobs stay disabled unless repository variables enable them:
   - `SAINT_PUBLISH_CLI=1`
   - `SAINT_FINALIZE_RELEASE=1`
-  - `SAINT_AUTO_BETA=1` — tag the next `vX.Y.(Z+1)-beta.1` on the stable commit after each stable publish (see [BETA.md](../BETA.md)).
 
 ## 1) Build-only native CI validation
 
@@ -469,8 +467,6 @@ full subject distinguished name.
 ## 4) Ongoing release checklist
 
 1. Inspect the checkout and current `main` CI results; preserve unrelated work.
-   Select the release source before checks. Follow [BETA.md](../BETA.md) for the
-   separate Beta version commit; Beta package versions must not land on `main`.
 2. Finalize the version with `node scripts/update-release-package-versions.ts X.Y.Z`,
    then finish the changelog, in-app notes and documentation. Confirm the four
    release package versions and `bun.lock` match. Prepare website copy in parallel.
@@ -480,7 +476,7 @@ full subject distinguished name.
    Vitest tests. Include `bun run windows-runtime:check`, `bun run migrations:check`
    and relevant browser/native checks when their boundaries change.
    Migration history is checked for the family selected by matching server and
-   desktop package versions: Stable and Beta share history; Remote checks its own
+   desktop package versions: every release shares history; Remote checks its own
    releases because its data home and updater are isolated. Legacy shared tags
    remain protected. An unknown or mismatched package version fails the check.
    The single tag workflow supplies the final full workspace test suite through
@@ -510,9 +506,8 @@ full subject distinguished name.
    quality gates, server shards, packaging, verification and publication; use the
    recovery procedure below when a stage fails.
 7. Confirm the versioned release is public with all expected installers, manifests
-   and provenance. Stable must be GitHub Latest and carry all three `latest`
-   manifests plus byte-identical `saint` aliases; Beta must remain a prerelease
-   with its own feed. Verify the historical compatibility release is unchanged.
+   and provenance. It must be GitHub Latest and carry all three `latest`
+   manifests plus byte-identical `saint` aliases. Verify the historical compatibility release is unchanged.
 8. Verify public downloads and the authorized website deployment. Report packaged
    startup proof separately from manual installation, installed-app updates and
    live-provider behavior; do not claim checks that were not performed.
@@ -563,8 +558,8 @@ Unsigned installers can be built outside CI on a Linux x64 machine or container
 ```bash
 bun install --frozen-lockfile
 bun run build:desktop
-SAINT_DESKTOP_OUTPUT_DIR=release node scripts/build-desktop-artifact.ts --platform linux --target deb --arch x64 --flavor beta
-SAINT_DESKTOP_OUTPUT_DIR=release node scripts/build-desktop-artifact.ts --platform win --target nsis --arch x64 --flavor beta
+SAINT_DESKTOP_OUTPUT_DIR=release node scripts/build-desktop-artifact.ts --platform linux --target deb --arch x64
+SAINT_DESKTOP_OUTPUT_DIR=release node scripts/build-desktop-artifact.ts --platform win --target nsis --arch x64
 ```
 
 | Target     | Linux host requirements and behavior                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |

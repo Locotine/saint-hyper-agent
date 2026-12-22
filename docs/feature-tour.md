@@ -6,15 +6,14 @@ The post-startup tour introduces the largest user-facing changes merged after
 
 ## Curated highlights
 
-| Slide       | Changes inspected                                                                                                                                         | Availability                    |
-| ----------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------- |
-| Workspace   | Rail and customization (#1353, #1364), open-thread tabs (#1383), window appearance (#1382, #1421), unified tabs and Hugeicons (#1513)                     | Stable and Beta                 |
-| Agents      | Multiple provider accounts (#1165), account picker (#1402), guided sign-in and Stable OMP (#1459), per-account usage (#1474), same-thread handoff (#1494) | Stable and Beta                 |
-| Code review | PRs and issues, list/detail layout and side chats (#1400), sorting (`155c99309`), agent handoff (#1441)                                                   | Stable and Beta                 |
-| Teams       | Hubs and Library (#1378, #1390, #1490), Tasks with List/Kanban and delegation (#1368, #1379)                                                              | Hubs and Tasks: Stable and Beta |
+| Slide       | Changes inspected                                                                                                                                         |
+| ----------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Workspace   | Rail and customization (#1353, #1364), open-thread tabs (#1383), window appearance (#1382, #1421), unified tabs and Hugeicons (#1513)                     |
+| Agents      | Multiple provider accounts (#1165), account picker (#1402), guided sign-in and Stable OMP (#1459), per-account usage (#1474), same-thread handoff (#1494) |
+| Code review | PRs and issues, list/detail layout and side chats (#1400), sorting (`155c99309`), agent handoff (#1441)                                                   |
+| Teams       | Hubs and Library (#1378, #1390, #1490), Tasks with List/Kanban and delegation (#1368, #1379)                                                              |
 
-Inbox is available in Stable and Beta; its to-do controls use Tasks in both apps.
-Auto-fix CI is also available in both apps and remains opt-in.
+Inbox uses Tasks for its to-do controls. Auto-fix CI remains opt-in.
 
 Small fixes, internal refactors, and existing features with minor refinements are
 omitted to keep this tour short. Provider/model availability remains determined by
@@ -27,7 +26,7 @@ the installed runtime and accounts; the illustrations do not initiate requests.
   installation is not greeted with a second tour. Provisional startup auto-hiding and
   a manual welcome replay do not acknowledge them. Configured installations see the
   edition once, regardless of their previous application version.
-- Onboarding, Beta welcome, project import, the announcement slot, and other open
+- Onboarding, project import, the announcement slot, and other open
   dialogs block the tour. A short quiet interval also waits for exit transitions.
 - Confirming an announcement that opens a follow-on flow defers automatic display
   until another launch. The tour does not acknowledge itself when deferred.
@@ -40,5 +39,4 @@ the installed runtime and accounts; the illustrations do not initiate requests.
   pitch, and a few highlights; it embeds no live application surfaces.
 
 Maintain content in `apps/web/src/featureTour/content.ts`. For another edition,
-change the storage key alongside the copy. Do not advertise Beta-only features on
-Stable or put unreleased highlights into an older release entry.
+change the storage key alongside the copy. Do not put unreleased highlights into an older release entry.

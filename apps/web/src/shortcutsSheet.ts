@@ -12,7 +12,6 @@ import {
   type ResolvedKeybindingRule,
   type ResolvedKeybindingsConfig,
 } from "@saint/contracts";
-import { NATIVE_EDITOR_ON } from "./betaFeatures";
 import { isMacPlatform } from "./lib/utils";
 import { formatShortcutLabel, resolveKeybindingForCommand } from "./keybindings";
 import { commandForProjectScript } from "./projectScripts";
@@ -467,7 +466,7 @@ export function listShortcutEditorDefinitions(): ShortcutEditorDefinition[] {
           !spaceJumpCommands.has(definition.command as KeybindingCommand),
       ),
     ),
-    ...(NATIVE_EDITOR_ON ? singleCommandEditorDefinitions(CODE_EDITOR_DEFINITIONS) : []),
+    ...singleCommandEditorDefinitions(CODE_EDITOR_DEFINITIONS),
     ...singleCommandEditorDefinitions(WORKSPACE_DEFINITIONS),
     {
       id: "thread.jump",
@@ -486,14 +485,8 @@ export function listShortcutEditorDefinitions(): ShortcutEditorDefinition[] {
   ];
 
   const covered = new Set(definitions.flatMap((definition) => definition.commands));
-  // Keep editor commands aligned with the editing engine available on this host.
-  const hidden = new Set(
-    NATIVE_EDITOR_ON
-      ? []
-      : singleCommandEditorDefinitions(CODE_EDITOR_DEFINITIONS).flatMap((d) => d.commands),
-  );
   for (const command of STATIC_KEYBINDING_COMMANDS) {
-    if (covered.has(command) || hidden.has(command) || command.startsWith("terminal.split")) {
+    if (covered.has(command) || command.startsWith("terminal.split")) {
       continue;
     }
     definitions.push({
@@ -676,9 +669,8 @@ export function buildShortcutSheetSections(
   }
 
   // The editor runs these only while it has focus, which the terminal then does not.
-  // Stable edits with the Pierre engine, which has none of these commands.
   const codeEditorEntries = definitionsToEntries(
-    NATIVE_EDITOR_ON ? CODE_EDITOR_DEFINITIONS : [],
+    CODE_EDITOR_DEFINITIONS,
     options.keybindings,
     options.platform,
     { ...options.context, terminalFocus: false },

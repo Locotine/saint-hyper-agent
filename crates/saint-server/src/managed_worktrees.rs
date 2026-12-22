@@ -6,7 +6,7 @@
 //! expire after 30 days.
 //!
 //! Deviation: TypeScript keeps snapshots in `~/worktree-snapshots`, shared by every Saint
-//! install of the user. Rust keeps them in the app's own data home, so Beta and Stable never
+//! install of the user. Rust keeps them in the app's own data home, so installs with separate data homes never
 //! expire or discard each other's snapshots.
 
 use std::collections::{HashMap, HashSet};

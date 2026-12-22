@@ -3,9 +3,6 @@
 // Layer: Route/UI support
 // Exports: section ids, nav items, and search normalization helper
 
-import { MCP_CONNECTORS_BETA_FEATURE, REMOTE_SSH_BETA_FEATURE } from "@saint/shared/betaFeatures";
-
-import { isBetaFeatureOn } from "~/betaFeatures";
 import { KEYBINDINGS_ICON_NAME } from "~/lib/icons";
 import { useSyncExternalStore } from "react";
 import { remoteSshBridge } from "./lib/devLoopbackHosts";
@@ -55,12 +52,6 @@ export type SettingsNavItem = {
   /** Basename of a SVG under `/central-icons-reversed`. */
   icon: string;
   eyebrow: string;
-  /**
-   * Maturity label shown beside the section name, in the sidebar and on the
-   * panel's own heading. Absent for a settled feature; one source so the two
-   * places can never disagree about what is still in beta.
-   */
-  badge?: string;
 };
 
 export const SETTINGS_NAV_GROUPS: ReadonlyArray<{
@@ -73,12 +64,6 @@ export const SETTINGS_NAV_GROUPS: ReadonlyArray<{
   { id: "system", label: "System" },
   { id: "archived", label: "Archived" },
 ] as const;
-
-/** Sections that exist only where their Beta-only feature is on. */
-const SETTINGS_SECTION_BETA_FEATURES: Partial<Record<SettingsSectionId, string>> = {
-  connectors: MCP_CONNECTORS_BETA_FEATURE,
-  "remote-hosts": REMOTE_SSH_BETA_FEATURE,
-};
 
 /**
  * Remote hosts run in the desktop main process, whose preload exposes them only
@@ -96,19 +81,17 @@ function hasDesktopUpdaterBridge(): boolean {
 }
 
 /**
- * False for a Beta-only section on Stable, or a desktop-only section in a browser:
+ * False for a desktop-only section in a browser:
  * no nav entry, search result, or deep link.
  */
 export function isSettingsSectionAvailable(
   section: SettingsSectionId,
-  isOn: (feature: string) => boolean = isBetaFeatureOn,
   hasDesktopRemoteSsh: () => boolean = hasRemoteSshBridge,
   hasDesktopUpdater: () => boolean = hasDesktopUpdaterBridge,
 ): boolean {
   if (section === "remote-hosts" && !hasDesktopRemoteSsh()) return false;
   if (section === "updates" && !hasDesktopUpdater()) return false;
-  const feature = SETTINGS_SECTION_BETA_FEATURES[section];
-  return feature === undefined || isOn(feature);
+  return true;
 }
 
 const ALL_SETTINGS_NAV_ITEMS: readonly SettingsNavItem[] = [
@@ -183,7 +166,6 @@ const ALL_SETTINGS_NAV_ITEMS: readonly SettingsNavItem[] = [
     description: "Let agents see and control this computer's desktop, and check backend status.",
     icon: "computer-use",
     eyebrow: "Desktop control",
-    badge: "Beta",
   },
   {
     id: "connectors",

@@ -1,20 +1,17 @@
 // FILE: DesktopSettingsPanels.tsx
 // Purpose: Own settings panels whose behavior depends on browser or desktop-native lifecycles.
 // Layer: Settings UI components
-// Exports: NotificationsSettingsPanel, AppSnapSettingsPanel, UpdatesSettingsPanel,
-//          BetaChannelSettingsPanel
+// Exports: NotificationsSettingsPanel, AppSnapSettingsPanel, UpdatesSettingsPanel
 
 import {
   type DesktopAppSnapSettingsPane,
   type DesktopAppSnapState,
-  type DesktopBetaActionResult,
-  type DesktopBetaChannelState,
   type ResolvedKeybindingsConfig,
 } from "@saint/contracts";
 import { appSnapShortcutLabels } from "@saint/shared/appSnapShortcut";
-import { SAINT_RELEASES_URL } from "@saint/shared/betaChannel";
+import { SAINT_RELEASES_URL } from "@saint/shared/desktopIdentity";
 import { useQuery } from "@tanstack/react-query";
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import type { AppSettingsBinding } from "~/appSettings";
 import { createLatestAppSnapRequestGuard } from "~/appSnap.logic";
@@ -50,19 +47,7 @@ import {
 import { AppSnapShortcutControl } from "./AppSnapShortcutControl";
 import { SettingResetButton } from "./SettingControls";
 import { SettingsCard, SettingsRow, SettingsSection } from "./SettingsPanelPrimitives";
-import {
-  AlertDialog,
-  AlertDialogClose,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogPopup,
-  AlertDialogTitle,
-} from "~/components/ui/alert-dialog";
 import { Button } from "~/components/ui/button";
-import { Checkbox } from "~/components/ui/checkbox";
-import { DisclosureChevron } from "~/components/ui/DisclosureChevron";
-import { DisclosureRegion } from "~/components/ui/DisclosureRegion";
 import { Switch } from "~/components/ui/switch";
 import { toastManager } from "~/components/ui/toast";
 import { serverConfigQueryOptions } from "~/lib/serverReactQuery";
@@ -582,208 +567,4 @@ export function UpdatesSettingsPanel({ active }: { readonly active: boolean }) {
       </SettingsSection>
     </div>
   );
-}
-
-/**
- * Beta → stable: opens stable Saint and quits beta. Beta data is never copied
- * back because beta can hold data for features stable does not have yet.
- */
-function LeaveBetaDialog({
-  open,
-  canMoveToTrash,
-  onOpenChange,
-  onLeave,
-}: {
-  readonly open: boolean;
-  readonly canMoveToTrash: boolean;
-  readonly onOpenChange: (open: boolean) => void;
-  readonly onLeave: (moveToTrash: boolean) => Promise<DesktopBetaActionResult>;
-}) {
-  const [moveToTrash, setMoveToTrash] = useState(true);
-  const [pending, setPending] = useState(false);
-  const trashCheckboxId = useId();
-
-  async function leave() {
-    setPending(true);
-    try {
-      const result = await onLeave(canMoveToTrash && moveToTrash).catch(
-        (error: unknown): DesktopBetaActionResult => ({
-          ok: false,
-          message: error instanceof Error ? error.message : String(error),
-        }),
-      );
-      if (!result.ok) {
-        toastManager.add({
-          type: "warning",
-          title: "Could not switch back to Saint",
-          description: result.message ?? "Open Saint from your Applications folder.",
-        });
-        onOpenChange(false);
-      }
-    } finally {
-      setPending(false);
-    }
-  }
-
-  return (
-    <AlertDialog open={open} onOpenChange={(next) => !pending && onOpenChange(next)}>
-      <AlertDialogPopup>
-        <AlertDialogHeader>
-          <AlertDialogTitle>Switch back to Saint?</AlertDialogTitle>
-          <AlertDialogDescription>
-            Saint opens with the chats and settings it had before you tried Beta. Beta closes, and
-            any chats still running in Beta stop.
-          </AlertDialogDescription>
-          <AlertDialogDescription>
-            Anything you did in Beta stays in Beta. It can't be moved into Saint, because Beta can
-            include features Saint doesn't have yet.
-          </AlertDialogDescription>
-          {canMoveToTrash ? (
-            <label
-              htmlFor={trashCheckboxId}
-              className="flex cursor-pointer select-none items-start gap-2 pt-2 text-ui text-foreground"
-            >
-              <Checkbox
-                id={trashCheckboxId}
-                className="mt-0.5"
-                checked={moveToTrash}
-                disabled={pending}
-                onCheckedChange={(checked) => setMoveToTrash(checked === true)}
-              />
-              <span className="space-y-0.5">
-                <span className="block">Move Saint Beta to the Trash</span>
-                <span className="block text-ui-sm text-muted-foreground">
-                  Your Beta data is kept, so you can pick up where you left off if you come back.
-                </span>
-              </span>
-            </label>
-          ) : null}
-        </AlertDialogHeader>
-        <AlertDialogFooter>
-          <AlertDialogClose disabled={pending} render={<Button variant="outline" size="sm" />}>
-            Stay on Beta
-          </AlertDialogClose>
-          <Button size="sm" disabled={pending} onClick={() => void leave()}>
-            {pending ? "Switching…" : "Switch to Saint"}
-          </Button>
-        </AlertDialogFooter>
-      </AlertDialogPopup>
-    </AlertDialog>
-  );
-}
-
-function BetaChannelMark() {
-  return (
-    <img src="/app-icons/beta.png" alt="Saint Beta" className="mt-0.5 size-9 shrink-0 rounded-xl" />
-  );
-}
-
-/**
- * Saint Beta status card. Rendered inside General settings; only the Beta app
- * shows it (with the diagnostics disclosure and the way back to Saint). Stable
- * shows nothing, since Beta is retired.
- */
-export function BetaChannelSettingsPanel({ active }: { readonly active: boolean }) {
-  const betaBridge = isElectron ? window.desktopBridge?.beta : undefined;
-  const betaStateQuery = useQuery({
-    queryKey: ["desktop-beta-channel-state"],
-    queryFn: () => betaBridge!.getState(),
-    enabled: active && betaBridge !== undefined,
-    refetchInterval: 30_000,
-  });
-  const [leaveDialogOpen, setLeaveDialogOpen] = useState(false);
-  const [sharesDisclosureOpen, setSharesDisclosureOpen] = useState(false);
-  // The preload exposes this bridge only when main runs diagnostics, which needs an
-  // operator-configured endpoint; without it Beta shares nothing.
-  const diagnosticsEnabled = window.desktopBridge?.betaDiagnostics !== undefined;
-  const state: DesktopBetaChannelState | null = betaStateQuery.data ?? null;
-
-  if (!active || !betaBridge || !state?.supported) return null;
-
-  async function openStableDownloadPage() {
-    if (state?.stableDownloadUrl && window.desktopBridge?.openExternal) {
-      await window.desktopBridge.openExternal(state.stableDownloadUrl);
-    }
-  }
-
-  if (state.flavor === "beta") {
-    return (
-      <SettingsCard divided={false} className="flex items-start gap-3 px-4 py-3.5">
-        <BetaChannelMark />
-        <div className="min-w-0 flex-1 space-y-1">
-          <p className={SETTINGS_CARD_ROW_TITLE_CLASS_NAME}>You're on Saint Beta</p>
-          {diagnosticsEnabled ? (
-            <>
-              <p className={SETTINGS_CARD_ROW_DESCRIPTION_CLASS_NAME}>
-                To help us fix problems, Beta shares crash reports, app errors, and anonymous usage
-                counts. Crash reports may include private information.
-              </p>
-              <button
-                type="button"
-                className="flex cursor-pointer items-center gap-1.5 pt-1 text-ui-sm text-muted-foreground transition-colors hover:text-foreground"
-                aria-expanded={sharesDisclosureOpen}
-                onClick={() => setSharesDisclosureOpen((open) => !open)}
-              >
-                <DisclosureChevron open={sharesDisclosureOpen} />
-                What Beta shares
-              </button>
-              <DisclosureRegion open={sharesDisclosureOpen}>
-                <div className="space-y-2 pt-1.5">
-                  <div>
-                    <p className="m-0 text-ui-sm font-medium text-foreground">Shared</p>
-                    <ul className="m-0 list-disc space-y-0.5 pl-4 pt-0.5 text-ui-sm text-muted-foreground">
-                      <li>A random ID for this install, not linked to you</li>
-                      <li>When Beta opens, closes, installs, or is removed</li>
-                      <li>Crashes and errors; error details are filtered</li>
-                      <li>App version, OS version, and language</li>
-                      <li>
-                        Which providers you use, and how many projects, chats, and turns (just
-                        counts)
-                      </li>
-                      <li>Whether updates install correctly</li>
-                    </ul>
-                  </div>
-                  <div>
-                    <p className="m-0 text-ui-sm font-medium text-foreground">
-                      Not included in usage counts
-                    </p>
-                    <ul className="m-0 list-disc space-y-0.5 pl-4 pt-0.5 text-ui-sm text-muted-foreground">
-                      <li>Your chats, prompts, or agent replies</li>
-                      <li>Your code, files, or project names</li>
-                      <li>Keys, passwords, or account details</li>
-                    </ul>
-                  </div>
-                  <p className="m-0 text-ui-xs text-muted-foreground">
-                    Error details are filtered, but may still include private information. Crash
-                    dumps include app memory that can't be filtered. Reports and dumps are kept with
-                    no expiry date.
-                  </p>
-                </div>
-              </DisclosureRegion>
-            </>
-          ) : null}
-          <div className="flex flex-wrap items-center gap-2 pt-1.5">
-            {state.stableInstalled ? (
-              <Button size="xs" variant="outline" onClick={() => setLeaveDialogOpen(true)}>
-                Switch back to Saint
-              </Button>
-            ) : (
-              <Button size="xs" variant="outline" onClick={() => void openStableDownloadPage()}>
-                Get Saint
-              </Button>
-            )}
-          </div>
-        </div>
-        <LeaveBetaDialog
-          open={leaveDialogOpen}
-          canMoveToTrash={state.canMoveBetaToTrash}
-          onOpenChange={setLeaveDialogOpen}
-          onLeave={(moveToTrash) => betaBridge!.leave({ moveToTrash })}
-        />
-      </SettingsCard>
-    );
-  }
-
-  // Saint Beta is retired: Stable no longer offers to install it or copy data into it.
-  return null;
 }

@@ -92,8 +92,7 @@ import {
 } from "~/components/ui/menu";
 import { ComposerPickerMenuPopup } from "~/components/chat/ComposerPickerMenuPopup";
 import { Popover, PopoverPopup, PopoverTrigger } from "~/components/ui/popover";
-import { toastManager, reportToastIssue } from "~/components/ui/toast";
-import { diagnosticIssueReason } from "~/lib/rendererErrorDiagnostics";
+import { toastManager } from "~/components/ui/toast";
 import { openInPreferredEditor } from "~/editorPreferences";
 import { useWorkspaceFileOpener } from "~/lib/workspaceFileOpener";
 import {
@@ -784,7 +783,6 @@ export default function GitActionsControl({
         shouldPushBeforePr,
       });
       const actionId = randomUUID();
-      const diagnosticStartedAt = performance.now();
       const resolvedProgressToastId =
         progressToastId ??
         toastManager.add({
@@ -962,15 +960,6 @@ export default function GitActionsControl({
           threadId: activeThreadId,
         });
         toastManager.update(resolvedProgressToastId, failureToast);
-        reportToastIssue(
-          resolvedProgressToastId,
-          {
-            code: `git.${actionProgress.failure?.phase ?? actionProgress.phase ?? "request"}.failed`,
-            reason: diagnosticIssueReason(actionProgress.failure?.message ?? err),
-            durationMs: performance.now() - diagnosticStartedAt,
-          },
-          failureToast.data,
-        );
       }
     },
     [

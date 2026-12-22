@@ -253,7 +253,6 @@ pub fn is_trusted_origin(origin: &str, headers: &HeaderMap, config: &ServerConfi
             | "https://tauri.localhost"
             | "tauri://localhost"
             | "saint://app"
-            | "saint-beta://app"
             | "saint-canary://app"
             | "saint-cua://app"
     ) {

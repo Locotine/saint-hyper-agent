@@ -260,7 +260,6 @@ pub fn attach_cors_headers_with_public(
                 | "https://tauri.localhost"
                 | "tauri://localhost"
                 | "saint://app"
-                | "saint-beta://app"
                 | "saint-canary://app"
                 | "saint-cua://app"
         )

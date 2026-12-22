@@ -2,11 +2,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { getAudioLevelSubscriber } from "./audioLevel";
 
-vi.mock("~/betaFeatures", async () => {
-  const { isBetaFeatureEnabled } = await import("@saint/shared/betaFeatures");
-  return { isBetaFeatureOn: (feature: string) => isBetaFeatureEnabled(feature, "production") };
-});
-
 beforeEach(() => vi.useFakeTimers());
 afterEach(() => {
   vi.useRealTimers();
@@ -18,7 +13,7 @@ describe("audio level subscription admission", () => {
     ["Win32", false],
     ["Linux x86_64", false],
     ["MacIntel", true],
-  ])("requests Mac audio in Stable only on a supported platform: %s", (platform, supported) => {
+  ])("requests Mac audio only on a supported platform: %s", (platform, supported) => {
     const setSource = vi.fn().mockResolvedValue("unsupported");
     vi.stubGlobal("navigator", { platform });
     vi.stubGlobal("document", {

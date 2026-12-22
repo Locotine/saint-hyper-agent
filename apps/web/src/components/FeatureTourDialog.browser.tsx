@@ -1,7 +1,6 @@
 import "../index.css";
 
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { isBetaFeatureEnabled } from "@saint/shared/betaFeatures";
 import { act, useState } from "react";
 import { page, userEvent } from "vitest/browser";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -19,16 +18,12 @@ import { Dialog, DialogPopup, DialogTitle } from "./ui/dialog";
 import { ToastProvider, toastManager } from "./ui/toast";
 
 let installation = "/first/worktrees";
-let flavor: "production" | "beta" = "production";
 vi.mock("../lib/serverReactQuery", () => ({
   serverConfigQueryOptions: () => ({
     queryKey: ["server", "config", installation],
     queryFn: async () => ({ worktreesDir: installation }),
     staleTime: Infinity,
   }),
-}));
-vi.mock("../betaFeatures", () => ({
-  isBetaFeatureOn: (feature: string) => isBetaFeatureEnabled(feature, flavor),
 }));
 vi.mock("@tanstack/react-router", () => ({
   useNavigate: () => vi.fn(),
@@ -45,14 +40,12 @@ const originalBridge = window.desktopBridge;
 beforeEach(async () => {
   await page.viewport(1280, 900);
   installation = "/first/worktrees";
-  flavor = "production";
   localStorage.removeItem(tourKey);
   localStorage.setItem(importKey, JSON.stringify([installation]));
   localStorage.removeItem("saint:appsnap-welcome:v1");
   useOnboardingDialogStore.setState({
     isOpen: false,
     startupGateSettled: true,
-    betaWelcomePending: false,
   });
   useProjectImportDialogStore.setState({ isOpen: false });
   useAnnouncementSheetSlotStore.setState({ owner: null, handedOff: false });
@@ -77,7 +70,7 @@ async function show(children = <FeatureTourDialog />) {
   return screen;
 }
 
-it("navigates Stable highlights, remembers dismissal per installation, and replays after a handoff", async () => {
+it("navigates the highlights, remembers dismissal per installation, and replays after a handoff", async () => {
   const screen = await show();
   await expect
     .element(page.getByRole("dialog", { name: "A new home for your work" }))
@@ -128,8 +121,7 @@ it("announces again when the browser connects to a different installation", asyn
   ]);
 });
 
-it("shows Beta highlights and waits for onboarding and other modal flows to close", async () => {
-  flavor = "beta";
+it("waits for onboarding and other modal flows to close", async () => {
   useOnboardingDialogStore.setState({ startupGateSettled: false });
   function Flow() {
     const [open, setOpen] = useState(true);

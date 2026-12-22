@@ -1,4 +1,3 @@
-import { isBetaFeatureEnabled } from "@saint/shared/betaFeatures";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
   createMemoryHistory,
@@ -20,10 +19,6 @@ const fixture = vi.hoisted(() => ({
   activity: vi.fn(),
   listTodos: vi.fn(),
 }));
-vi.mock("~/betaFeatures", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("~/betaFeatures")>()),
-  INBOX_ON: isBetaFeatureEnabled("inbox", "production"),
-}));
 vi.mock("@tanstack/react-router", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@tanstack/react-router")>()),
   useNavigate: () => fixture.navigate,
@@ -41,7 +36,7 @@ vi.mock("~/hooks/useActivityThreads", () => ({ useActivityThreads: fixture.activ
 
 vi.mock("~/tasksSurface", async (importOriginal) => ({
   ...(await importOriginal<typeof import("~/tasksSurface")>()),
-  useTasksSurfaceEnabled: () => isBetaFeatureEnabled("tasks", "production"),
+  useTasksSurfaceEnabled: () => true,
 }));
 vi.mock("../RouteInsetSurface", () => ({
   RouteInsetSurface: ({ children }: { children: import("react").ReactNode }) => (
@@ -56,7 +51,7 @@ vi.mock("../RouteSurface", async (importOriginal) => ({
 import InboxView from "./InboxView";
 import { Route as inboxRoute } from "~/routes/_chat.inbox";
 
-it("opens a Stable Inbox deep link", async () => {
+it("opens an Inbox deep link", async () => {
   const mounted = vi.fn();
   const root = createRootRoute();
   const home = createRoute({ getParentRoute: () => root, path: "/", component: () => <p>Home</p> });

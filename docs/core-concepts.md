@@ -57,7 +57,7 @@ decoration pauses while its chat is hidden.
   Both Archive and Done offer an **Undo** toast; undoing an action on the open thread returns to it.
 - **Code review** — pull requests and issues from the GitHub repositories of your projects, with a
   detail pane and three actions on every item (see [Code review](#code-review))
-- **Tasks** (Stable and Beta) — a to-do list for anything you need to do, with or without
+- **Tasks** — a to-do list for anything you need to do, with or without
   a project. Select a to-do to open its floating card, then hand it to an agent with **Start**: pick the
   provider, model, and effort, the project or folder it works in, and a new or existing chat. The
   agent receives the to-do's current title and note. The to-do then follows the chat's status — Running, Needs you, Review when the agent finishes, or
@@ -78,10 +78,10 @@ decoration pauses while its chat is hidden.
   ordinary project; local composer drafts remain client-only. Gateway draft creation uses
   the local checkout; isolated worktree callers can create a task instead. These tools do
   not change the Tasks to-do records; the `saint_*_todo` tools do.
-- **Inbox** (Stable and Beta) — chats needing attention, running and finished work, review
+- **Inbox** — chats needing attention, running and finished work, review
   requests, and the day’s agent recap, starting at 4am. Inbox also shows today’s due and overdue
   to-dos: add one due today, or select it to edit and delegate through the same card as Tasks.
-  **All tasks** opens the complete backlog in both Stable and Beta.
+  **All tasks** opens the complete backlog.
 - **Conversation** — user messages, agent responses, plans, tools, approvals, and subagent activity.
   The standalone Rust server keeps approvals and questions tied to the turn that requested
   them. Reconnecting shows outstanding requests. Restarting closes requests whose provider
@@ -208,7 +208,7 @@ using the same highlighting limit as file previews. Find, Copy code, and soft wr
 
 ### Inline visuals
 
-In Saint and Saint Beta, an agent can answer with a visual inside its reply: headline numbers, a bar or
+An agent can answer with a visual inside its reply: headline numbers, a bar or
 line chart, a table, a side-by-side comparison, a checklist or step list, a note, a small
 calculator, follow-up choices, or tabs that combine them. Ask for one ("show this as a chart") and
 the agent calls the `saint_show_visual` tool, then places the visual in its answer like a
@@ -309,7 +309,7 @@ When due, the thread returns to recent activity and Saint shows a reminder using
 your notification settings. If Saint and its server are closed, the overdue
 reminder is recovered when they start again.
 
-In Stable and Beta, **Auto-fix CI** in the Environment panel's pull request menu watches open PRs
+**Auto-fix CI** in the Environment panel's pull request menu watches open PRs
 for this chat, including other PRs in its stack. One chat can own the active watch for a
 PR. A paused watch releases ownership; resuming it requires that no other chat owns it.
 The server checks every minute and starts at most one fix turn for each failing commit,

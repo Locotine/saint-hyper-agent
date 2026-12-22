@@ -2,8 +2,7 @@ import type { MessageId, ThreadId } from "@saint/contracts";
 import { useHostHandle } from "~/hosts/hostScope";
 import { scopeThread } from "@saint/shared/hostId";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { toastManager, reportToastIssue } from "../components/ui/toast";
-import { diagnosticIssueReason } from "../lib/rendererErrorDiagnostics";
+import { toastManager } from "../components/ui/toast";
 import { newCommandId, newMessageId } from "../lib/utils";
 import { useClaudeCompactionRequests } from "../lib/claudeCompactionRequests";
 import { getThreadFromState } from "../threadDerivation";
@@ -119,7 +118,6 @@ export function useClaudeContextCompaction({
     inFlightThreadIdsRef.current.add(threadId);
     setSubmittingThreadIds((current) => new Set([...current, threadId]));
     onBegin({ expectedUserMessageId: messageId });
-    const startedAt = performance.now();
     try {
       await api.orchestration.dispatchCommand(command);
       useClaudeCompactionRequests
@@ -150,18 +148,13 @@ export function useClaudeContextCompaction({
           .getState()
           .forget(scopeThread(chatHost.hostId, threadId), command.commandId);
       if (activeThreadIdRef.current === threadId) onFailure();
-      const toastId = toastManager.add({
+      toastManager.add({
         type: "error",
         title: rejected ? "Could not request compaction" : "Could not confirm compaction",
         description:
           rejected && error instanceof Error
             ? error.message
             : "Retry to confirm the same request. A second compaction will not be created.",
-      });
-      reportToastIssue(toastId, {
-        code: rejected ? "claude.compaction.request-failed" : "claude.compaction.uncertain",
-        reason: diagnosticIssueReason(error),
-        durationMs: performance.now() - startedAt,
       });
       return false;
     } finally {

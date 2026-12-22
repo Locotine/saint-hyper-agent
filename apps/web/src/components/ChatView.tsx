@@ -136,7 +136,6 @@ import {
   resolveThreadMentionForThreadId,
   useComposerCommandMenuItems,
 } from "../hooks/useComposerCommandMenuItems";
-import { MCP_CONNECTORS_ON } from "../betaFeatures";
 import { mcpConnectorsQueryOptions } from "../lib/mcpConnectorsReactQuery";
 import { providerSupportsMcpConnectors } from "@saint/shared/mcpConnectors";
 import { useComposerThreadMentionDrop } from "../hooks/useComposerThreadMentionDrop";
@@ -2619,8 +2618,7 @@ export default function ChatView({
     activeThread !== undefined &&
     threadExportBlockedReason(activeThread) === null;
   // Connectors are mentionable only where the session receives them.
-  const connectorsMentionable =
-    MCP_CONNECTORS_ON && providerSupportsMcpConnectors(selectedProvider);
+  const connectorsMentionable = providerSupportsMcpConnectors(selectedProvider);
   const connectorsQuery = useQuery({
     ...mcpConnectorsQueryOptions(chatHost.hostId),
     enabled: connectorsMentionable,

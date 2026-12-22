@@ -53,7 +53,6 @@ import {
   type FastModeNotice,
 } from "./lib/fastModeState";
 import { stripProposedPlanBlocksFromText } from "./proposedPlan";
-import { INLINE_VISUALS_ON } from "./betaFeatures";
 import {
   APP_SLASH_COMMAND_RESULT_ACTIVITY_KIND,
   decodeAppSlashCommandResult,
@@ -1973,7 +1972,7 @@ function toDerivedWorkLogEntry(activity: OrchestrationThreadActivity): DerivedWo
       entry.slashCommandResult = result;
     }
   }
-  if (activity.kind === INLINE_VISUAL_ACTIVITY_KIND && INLINE_VISUALS_ON) {
+  if (activity.kind === INLINE_VISUAL_ACTIVITY_KIND) {
     const inlineVisual = Option.getOrUndefined(decodeInlineVisualPayload(activity.payload));
     if (inlineVisual) {
       entry.inlineVisual = inlineVisual;

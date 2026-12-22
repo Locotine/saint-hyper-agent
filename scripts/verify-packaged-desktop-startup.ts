@@ -293,7 +293,6 @@ export function createPackagedDesktopSmokeEnvironment(
     XDG_CACHE_HOME: join(root, "xdg-cache"),
     XDG_DATA_HOME: join(root, "xdg-data"),
     SAINT_HOME: join(root, "saint-home"),
-    SAINT_BETA_HOME: join(root, "saint-beta-home"),
     SAINT_DISABLE_AUTO_UPDATE: "1",
     ELECTRON_ENABLE_LOGGING: "1",
   };
@@ -307,17 +306,11 @@ export function createPackagedDesktopSmokeEnvironment(
     env.XDG_CACHE_HOME,
     env.XDG_DATA_HOME,
     env.SAINT_HOME,
-    env.SAINT_BETA_HOME,
   ]) {
     if (path) mkdirSync(path, { recursive: true });
   }
   if (options.platform === "mac") {
-    const userDataPath = join(
-      env.HOME!,
-      "Library",
-      "Application Support",
-      options.executableName === "saint-beta" ? "saint-beta" : "saint",
-    );
+    const userDataPath = join(env.HOME!, "Library", "Application Support", "saint");
     mkdirSync(userDataPath, { recursive: true });
     // Prevent the packaged app's update-only icon repair from registering this
     // temporary bundle in the runner's normal Launch Services database.
@@ -421,9 +414,7 @@ export async function verifyPackagedDesktopStartup(
     const launch = prepareLaunch(options, extractionRoot);
     const env = createPackagedDesktopSmokeEnvironment(join(temporaryRoot, "state"), options);
     verifyPackagedRuntimeDependencies(launch.runtime, env, options.timeoutMs);
-    // Beta deliberately ignores SAINT_HOME to avoid opening Stable's data.
-    const appHome =
-      options.executableName === "saint-beta" ? env.SAINT_BETA_HOME! : env.SAINT_HOME!;
+    const appHome = env.SAINT_HOME!;
     logDirectory = join(appHome, "userdata", "logs");
     const logPath = join(logDirectory, "desktop-main.log");
     child = spawn(launch.command, [...launch.args], {

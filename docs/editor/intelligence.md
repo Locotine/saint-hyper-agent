@@ -1,6 +1,6 @@
 # Native editor intelligence
 
-The native editor is available in Stable and Beta builds from current `main` (see [BETA.md](../../BETA.md)). Both use the Code OSS editing engine for files, editable diffs and editable previews, expose the `editor.*` RPCs, and include editor commands in the Shortcuts sheet and Settings → Keybindings. Existing published Stable builds retain their previous editor until updated.
+The native editor uses the Code OSS editing engine for files, editable diffs and editable previews, exposes the `editor.*` RPCs, and includes editor commands in the Shortcuts sheet and Settings → Keybindings.
 
 Saint keeps its Files, Changes, file headers, chat, search, Git, terminal, and document sessions. Editable previews, file editors, docked editors, and editable diffs use the native document session as their shared buffer. Monaco-backed surfaces share one text model for that session. There is no Code-OSS workbench, alternate IDE mode, new explorer, extension host, or second disk writer in this change.
 

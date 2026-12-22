@@ -167,7 +167,7 @@ The latest release is **v1.6.3** (see [CHANGELOG.md](./CHANGELOG.md)). Download 
   xattr -dr com.apple.quarantine "/Applications/Saint Hyper Agent.app"
   ```
 - **Git requirement**: Workspace Git features require [Git 2.29+](https://github.com/git/git/blob/v2.29.0/Documentation/RelNotes/2.29.0.txt).
-- **Unified Stable channel**: All previously Beta features (Remote SSH, native editor, MCP connectors, Groups, Tasks, and audio trail) ship in Stable; Saint Beta is retired.
+- **One app**: Everything that used to be Beta-only (Remote SSH, native editor, MCP connectors, Groups, Tasks, and audio trail) is part of Saint; there is no separate Beta app or update channel.
 
 </details>
 

@@ -16,10 +16,6 @@ const fixture = vi.hoisted(() => ({
   updateTodo: vi.fn(),
   updateTodoAsync: vi.fn(),
 }));
-vi.mock("~/betaFeatures", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("~/betaFeatures")>()),
-  INBOX_ON: true,
-}));
 vi.mock("@tanstack/react-router", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@tanstack/react-router")>()),
   useNavigate: () => vi.fn(),

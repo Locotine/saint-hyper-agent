@@ -14,16 +14,13 @@ import type { ReleaseArtifactProvenanceManifest } from "./release-artifact-prove
 const roots: string[] = [];
 afterEach(() => roots.splice(0).forEach((root) => rmSync(root, { recursive: true, force: true })));
 
-function checkpoint(
-  platform: "linux" | "mac" | "win" = "linux",
-  flavor: "production" | "beta" = "production",
-) {
+function checkpoint(platform: "linux" | "mac" | "win" = "linux") {
   const assetsDirectory = mkdtempSync(join(tmpdir(), "saint-checkpoint-"));
   roots.push(assetsDirectory);
-  const version = flavor === "beta" ? "1.2.3-beta.1" : "1.2.3";
+  const version = "1.2.3";
   // Electron Builder's AppImage target emits x86_64 while provenance records x64.
   const nativeFileArch = platform === "linux" ? "x86_64" : "x64";
-  const stem = `${flavor === "beta" ? "Saint-Beta" : "Saint"}-${version}-${nativeFileArch}`;
+  const stem = `Saint-${version}-${nativeFileArch}`;
   const payload = `${stem}.${platform === "mac" ? "dmg" : platform === "win" ? "exe" : "AppImage"}`;
   const updater =
     platform === "mac"
@@ -57,7 +54,7 @@ function checkpoint(
     arch: "x64",
     target: platform === "mac" ? "dmg" : platform === "win" ? "nsis" : "AppImage",
     version,
-    flavor,
+    flavor: "production",
     sourceCommit: "a".repeat(40),
     sourceTag: `v${version}`,
     lockfileSha256: "b".repeat(64),
@@ -129,17 +126,10 @@ function signedWindowsCheckpoint() {
 }
 
 describe("same-run release artifact checkpoint", () => {
-  it.each([
-    ["linux", "production"],
-    ["linux", "beta"],
-    ["mac", "production"],
-    ["mac", "beta"],
-    ["win", "production"],
-    ["win", "beta"],
-  ] as const)(
-    "accepts the native producer's %s %s payload and its full inventory",
-    async (platform, flavor) => {
-      const { input } = checkpoint(platform, flavor);
+  it.each(["linux", "mac", "win"] as const)(
+    "accepts the native producer's %s payload and its full inventory",
+    async (platform) => {
+      const { input } = checkpoint(platform);
       const verified = await verifyReleaseArtifactCheckpoint(input);
       expect(verified.source.commit).toBe(input.sourceCommit);
     },
@@ -227,13 +217,6 @@ describe("same-run release artifact checkpoint", () => {
       manifest.artifacts = [manifest.artifacts[1]];
     });
     await expect(verifyReleaseArtifactCheckpoint(input)).rejects.toThrow("missing required asset");
-  });
-
-  it("rejects Stable payload names when qualifying the Beta flavor", async () => {
-    const { input } = checkpoint();
-    await expect(verifyReleaseArtifactCheckpoint({ ...input, flavor: "beta" })).rejects.toThrow(
-      "unexpected or duplicate artifact name",
-    );
   });
 
   it("requires the current version-scoped Windows exception on every qualification", async () => {

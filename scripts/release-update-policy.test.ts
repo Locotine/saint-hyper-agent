@@ -37,20 +37,15 @@ describe("release update policy", () => {
       isPrerelease: true,
       makeLatest: false,
       mirrorToStableChannel: false,
-      channel: "beta",
-      desktopFlavor: "beta",
-    });
-  });
-
-  it("routes only the beta prerelease identifier onto the beta channel and flavor", () => {
-    expect(resolveReleaseUpdatePolicy("0.6.0", cleanConfig)).toMatchObject({
       channel: "saint",
       desktopFlavor: "production",
     });
-    expect(resolveReleaseUpdatePolicy("0.6.0-beta.4", cleanConfig)).toMatchObject({
-      channel: "beta",
-      desktopFlavor: "beta",
-      isPrerelease: true,
+  });
+
+  it("keeps every prerelease on the one channel without making it Latest", () => {
+    expect(resolveReleaseUpdatePolicy("0.6.0", cleanConfig)).toMatchObject({
+      channel: "saint",
+      desktopFlavor: "production",
     });
     expect(resolveReleaseUpdatePolicy("0.6.0-alpha.1", cleanConfig)).toMatchObject({
       channel: "saint",
@@ -64,21 +59,21 @@ describe("release update policy", () => {
     });
   });
 
-  it("copies manifests under the resolved beta channel name", () => {
+  it("copies manifests under an explicit channel name", () => {
     const root = mkdtempSync(join(tmpdir(), "saint-release-policy-"));
     try {
       for (const name of defaultManifestNames) {
         writeFileSync(resolve(root, name), name);
       }
 
-      expect(prepareReleaseUpdateManifests(root, cleanConfig, "beta")).toEqual([
+      expect(prepareReleaseUpdateManifests(root, cleanConfig, "nightly")).toEqual([
         ...defaultManifestNames,
-        ...channelManifestNames("beta"),
+        ...channelManifestNames("nightly"),
       ]);
       for (const channelName of channelManifestNames("saint")) {
         expect(existsSync(resolve(root, channelName))).toBe(false);
       }
-      for (const [index, channelName] of channelManifestNames("beta").entries()) {
+      for (const [index, channelName] of channelManifestNames("nightly").entries()) {
         const defaultName = defaultManifestNames[index];
         if (!defaultName) throw new Error(`Missing default manifest mapping for ${channelName}`);
         expect(readFileSync(resolve(root, channelName), "utf8")).toBe(

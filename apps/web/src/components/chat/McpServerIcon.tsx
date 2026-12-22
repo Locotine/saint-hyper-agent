@@ -8,7 +8,6 @@
 import { MCP_CONNECTOR_SERVER_NAME_SUFFIX } from "@saint/shared/mcpConnectors";
 import { useQuery } from "@tanstack/react-query";
 
-import { MCP_CONNECTORS_ON } from "~/betaFeatures";
 import { McpIcon } from "~/lib/icons";
 import { mcpConnectorsQueryOptions } from "~/lib/mcpConnectorsReactQuery";
 
@@ -18,7 +17,7 @@ export function McpServerIcon(props: { serverName: string; className: string }) 
   const isConnector = props.serverName.endsWith(MCP_CONNECTOR_SERVER_NAME_SUFFIX);
   const connectorsQuery = useQuery({
     ...mcpConnectorsQueryOptions(),
-    enabled: MCP_CONNECTORS_ON && isConnector,
+    enabled: isConnector,
     staleTime: 60_000,
   });
   const connector = isConnector

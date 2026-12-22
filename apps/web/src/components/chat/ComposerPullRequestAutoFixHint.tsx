@@ -9,7 +9,6 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
 import { useAppSettings } from "~/appSettings";
 import { useHostId } from "~/hosts/hostScope";
-import { PULL_REQUEST_AUTO_FIX_ON } from "~/betaFeatures";
 import { GitPullRequestIcon } from "~/lib/icons";
 import {
   pullRequestAutoFixQueryOptions,
@@ -45,8 +44,7 @@ export function ComposerPullRequestAutoFixHint({
   const { settings, updateSettings } = useAppSettings();
   const dismissed = settings.dismissedPullRequestAutoFixHint;
   // Only ask the server once the cheap local checks pass.
-  const candidate =
-    PULL_REQUEST_AUTO_FIX_ON && isServerThread && !dismissed && pullRequest?.state === "open";
+  const candidate = isServerThread && !dismissed && pullRequest?.state === "open";
   const autoFixQuery = useQuery(pullRequestAutoFixQueryOptions(threadId, candidate, hostId));
   const mutation = useMutation(pullRequestSetAutoFixMutationOptions(queryClient, hostId));
   const turnOn = (pullRequestUrl: string) =>
@@ -66,7 +64,6 @@ export function ComposerPullRequestAutoFixHint({
     );
 
   const visible = shouldShowPullRequestAutoFixHint({
-    featureOn: PULL_REQUEST_AUTO_FIX_ON,
     isServerThread,
     pullRequestState: pullRequest?.state ?? null,
     dismissed,

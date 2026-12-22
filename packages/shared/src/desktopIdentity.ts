@@ -5,6 +5,8 @@ export const SAINT_DESKTOP_SCHEME = "saint";
 export const SAINT_DESKTOP_ORIGIN = `${SAINT_DESKTOP_SCHEME}://app`;
 export const SAINT_DESKTOP_ENTRY_URL = `${SAINT_DESKTOP_ORIGIN}/index.html`;
 export const SAINT_DESKTOP_UPDATE_CHANNEL = "saint";
+/** Public release listing for every Saint build this fork publishes. */
+export const SAINT_RELEASES_URL = "https://github.com/Locotine/saint-hyper-agent/releases";
 export const SAINT_PRODUCTION_BUNDLE_ID = "com.locotine.saint";
 export const SAINT_DEVELOPMENT_BUNDLE_ID = `${SAINT_PRODUCTION_BUNDLE_ID}.dev`;
 export const SAINT_CANARY_BUNDLE_ID = `${SAINT_PRODUCTION_BUNDLE_ID}.canary`;
@@ -17,25 +19,12 @@ export const SAINT_CUA_BUNDLE_ID = `${SAINT_PRODUCTION_BUNDLE_ID}.cua`;
 export const SAINT_CUA_DESKTOP_SCHEME = "saint-cua";
 export const SAINT_CUA_DESKTOP_ORIGIN = `${SAINT_CUA_DESKTOP_SCHEME}://app`;
 export const SAINT_CUA_DESKTOP_ENTRY_URL = `${SAINT_CUA_DESKTOP_ORIGIN}/index.html`;
-export const SAINT_BETA_BUNDLE_ID = `${SAINT_PRODUCTION_BUNDLE_ID}.beta`;
-export const SAINT_BETA_DESKTOP_SCHEME = "saint-beta";
-export const SAINT_BETA_DESKTOP_ORIGIN = `${SAINT_BETA_DESKTOP_SCHEME}://app`;
-export const SAINT_BETA_DESKTOP_ENTRY_URL = `${SAINT_BETA_DESKTOP_ORIGIN}/index.html`;
 export const SAINT_SOURCE_DESKTOP_BUILD_MARKER = "saint-source-desktop-build-v2";
 export const SAINT_DESKTOP_SMOKE_USER_DATA_ENV = "SAINT_DESKTOP_SMOKE_USER_DATA";
 
-export type SaintDesktopFlavor = "production" | "development" | "canary" | "cua" | "beta";
-export const SAINT_PACKAGED_DESKTOP_FLAVORS = ["production", "canary", "cua", "beta"] as const;
+export type SaintDesktopFlavor = "production" | "development" | "canary" | "cua";
+export const SAINT_PACKAGED_DESKTOP_FLAVORS = ["production", "canary", "cua"] as const;
 export type SaintPackagedDesktopFlavor = (typeof SAINT_PACKAGED_DESKTOP_FLAVORS)[number];
-
-/**
- * electron-updater matches the update channel against the release tag's
- * prerelease identifier, so the beta flavor must use the `beta` channel to see
- * `vX.Y.Z-beta.N` releases. Every other flavor keeps the `saint` channel.
- */
-export function desktopUpdateChannel(flavor: SaintDesktopFlavor): string {
-  return flavor === "beta" ? "beta" : SAINT_DESKTOP_UPDATE_CHANNEL;
-}
 
 export interface SaintDesktopIdentity {
   readonly flavor: SaintDesktopFlavor;
@@ -61,9 +50,6 @@ export function resolveSaintDesktopFlavor(input: {
   if (requestedFlavor === "canary") {
     return "canary";
   }
-  if (requestedFlavor === "beta") {
-    return "beta";
-  }
   if (
     requestedFlavor === "development" &&
     (input.isDevelopment || input.allowDevelopmentOverride === true)
@@ -83,7 +69,7 @@ export function resolveSaintDesktopRuntimeFlavor(input: {
 }): SaintDesktopFlavor {
   if (input.isPackaged && input.packagedFlavor !== undefined) {
     const flavor = input.packagedFlavor;
-    if (flavor === "production" || flavor === "canary" || flavor === "cua" || flavor === "beta") {
+    if (flavor === "production" || flavor === "canary" || flavor === "cua") {
       return flavor;
     }
     throw new Error("The packaged Saint desktop flavor is invalid. Rebuild the application.");
@@ -103,7 +89,6 @@ export function canOverrideDesktopSmokeUserData(input: {
 }): boolean {
   return (
     input.packagedFlavor === "cua" ||
-    input.packagedFlavor === "beta" ||
     (input.packagedFlavor === undefined &&
       input.sourceBuildMarker === SAINT_SOURCE_DESKTOP_BUILD_MARKER)
   );
@@ -134,19 +119,6 @@ export function saintDesktopIdentity(flavor: SaintDesktopFlavor): SaintDesktopId
       userDataDirectoryName: "saint-canary",
       defaultHomeDirectoryName: ".saint-canary",
       usesScriptedUpdates: true,
-    };
-  }
-  if (flavor === "beta") {
-    return {
-      flavor,
-      displayName: "Saint Beta",
-      bundleId: SAINT_BETA_BUNDLE_ID,
-      scheme: SAINT_BETA_DESKTOP_SCHEME,
-      origin: SAINT_BETA_DESKTOP_ORIGIN,
-      entryUrl: SAINT_BETA_DESKTOP_ENTRY_URL,
-      userDataDirectoryName: "saint-beta",
-      defaultHomeDirectoryName: ".saint-beta",
-      usesScriptedUpdates: false,
     };
   }
   if (flavor === "development") {

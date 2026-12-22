@@ -41,7 +41,7 @@ export function DesktopUpdateRailButton({
       <span
         className={cn(
           "inline-flex min-h-7 min-w-7 shrink-0 items-center justify-center rounded-full text-white",
-          state.flavor === "beta" ? "bg-[image:var(--beta-gradient)]" : "bg-[var(--info)]",
+          "bg-[var(--info)]",
         )}
       >
         {percent !== null ? (

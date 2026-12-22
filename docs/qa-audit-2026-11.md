@@ -78,7 +78,7 @@ Cuộc kiểm toán QA toàn diện được thực hiện song song trên 5 ph�
 ## 3. Quyết định bổ sung đã chốt & triển khai (100% hoàn tất)
 
 1. **`Q-IME-Popup` (`Q-S3-2`) — Đã triển khai:** Đóng băng cập nhật popup gợi ý `@`/`/` trong lúc đang gõ dấu tiếng Việt/CJK (`isComposing === true`) và tự động làm mới ngay khi `compositionend` / `blur` (`ComposerPromptEditor.tsx`, `useChatComposerCommands.ts`, `useChatPendingInteractions.ts`, `useKanbanTaskComposerEditor.ts`, kèm browser test trong `ComposerPromptEditor.browser.tsx`).
-2. **`Q-Beta-Removal` — Giữ khung rỗng an toàn:** Giữ `BETA_ONLY_FEATURES = []` trong `packages/shared/src/betaFeatures.ts` và tài liệu `BETA.md` ở trạng thái rỗng an toàn (mọi tính năng đã mở trên Stable, không làm vỡ hợp đồng IPC/update).
+2. **`Q-Beta-Removal` — Gỡ hẳn (2026-12):** Kênh Beta, `betaFeatures.ts`, chẩn đoán chỉ dành cho Beta và `BETA.md` đã xóa. Mọi tính năng từng là Beta luôn bật.
 3. **`Q-Version-Bump` — Đã tăng lên `1.2.11`:** Đồng bộ phiên bản `1.2.11` trên toàn bộ manifest/lockfile (`apps/desktop-rust/package.json`, `tauri.conf.json`, `Cargo.toml`, `Cargo.lock`, `apps/server/package.json`, `apps/web/package.json`, `packages/contracts/package.json`, `bun.lock`), `CHANGELOG.md`, `apps/web/src/whatsNew/entries.ts`, và `README.md`.
 
 ---

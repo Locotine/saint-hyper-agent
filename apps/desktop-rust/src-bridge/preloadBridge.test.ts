@@ -112,9 +112,7 @@ describe("createTauriDesktopBridge", () => {
     expect(bridge.windowTranslucency).toBe("native");
     expect(bridge.storageMigration.readSnapshot()).toEqual(snapshot);
 
-    // Omitted per user architectural decision: no beta, no browser.vault, no safariAccess
-    expect(bridge.beta).toBeUndefined();
-    expect(bridge.betaDiagnostics).toBeUndefined();
+    // Omitted per user architectural decision: no browser.vault, no safariAccess
     expect(bridge.safariAccess).toBeUndefined();
     expect(bridge.browser.vault).toBeUndefined();
     expect(bridge.remoteSsh).toBeDefined();

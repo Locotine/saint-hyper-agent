@@ -210,8 +210,8 @@ function currentMigrationLineageFamily(): MigrationLineageFamily {
 }
 
 /**
- * Every release in this database family, newest first. Stable and Beta share
- * migration history; Remote has its own isolated home and updater. Keep legacy
+ * Every release in this database family, newest first. Stable and the
+ * retired Beta share migration history; Remote has its own isolated home and updater. Keep legacy
  * non-Remote tag shapes (including v0.0.18.1) in shared history.
  */
 export function resolveReleaseTags(

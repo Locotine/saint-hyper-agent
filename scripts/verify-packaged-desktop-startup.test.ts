@@ -64,11 +64,11 @@ describe("packaged desktop startup verification", () => {
         "--version",
         "1.2.3",
         "--executable-name",
-        "saint-beta",
+        "saint-canary",
       ]),
-    ).toMatchObject({ executableName: "saint-beta" });
+    ).toMatchObject({ executableName: "saint-canary" });
 
-    for (const bad of ["../outside", "a/b", "..", "saint\\beta"]) {
+    for (const bad of ["../outside", "a/b", "..", "saint\\canary"]) {
       expect(() =>
         parsePackagedDesktopStartupArgs([
           "--assets-dir",
@@ -107,7 +107,7 @@ describe("packaged desktop startup verification", () => {
 
     const env = createPackagedDesktopSmokeEnvironment(
       root,
-      { platform: "linux", version: "1.2.3", executableName: "saint-beta" },
+      { platform: "linux", version: "1.2.3", executableName: "saint-canary" },
       {
         PATH: process.env.PATH,
         SAINT_AUTH_TOKEN: "must-not-leak",
@@ -126,12 +126,10 @@ describe("packaged desktop startup verification", () => {
       "XDG_CACHE_HOME",
       "XDG_DATA_HOME",
       "SAINT_HOME",
-      "SAINT_BETA_HOME",
     ] as const) {
       expect(env[name]?.startsWith(root)).toBe(true);
       expect(existsSync(env[name]!)).toBe(true);
     }
-    expect(env.SAINT_BETA_HOME).not.toBe(env.SAINT_HOME);
   });
 
   it("rejects a missing packaged peer even when the development tree provides it", () => {

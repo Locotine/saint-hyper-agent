@@ -27,8 +27,7 @@ export const RAIL_PANEL_ITEM_LABELS: Record<RailPanelItemId, string> = {
   spaces: "Spaces",
 };
 /**
- * Rail items that navigate to a route. "New thread" stays in the panel, never the rail;
- * Inbox is available in Stable and Beta (see INBOX_ON).
+ * Rail items that navigate to a route. "New thread" stays in the panel, never the rail.
  */
 export type RailRouteItemId = Exclude<SidebarNavItemId, "newThread"> | "studio" | "settings";
 export type RailItemId = RailPanelItemId | RailRouteItemId;
@@ -79,13 +78,11 @@ export interface RailAvailability {
   /** Studio needs its section enabled in Settings. */
   readonly studioAvailable: boolean;
   /** Whether this host offers Inbox. */
-  readonly inboxAvailable: boolean;
 }
 
 /** Whether an item exists on this host at all: the rail and its Customize list agree. */
 export function isRailItemAvailable(id: RailOrderableItemId, availability: RailAvailability) {
   if (id === "studio") return availability.studioAvailable;
-  if (id === "inbox") return availability.inboxAvailable;
   return true;
 }
 

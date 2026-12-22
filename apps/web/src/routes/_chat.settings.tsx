@@ -9,7 +9,7 @@ import {
   type ProviderKind,
   type SidechatExpiry,
 } from "@saint/contracts";
-import { GROUPS_ON, VISIBLE_PROVIDER_DESCRIPTORS } from "../betaFeatures";
+import { PROVIDER_DESCRIPTORS } from "@saint/shared/providerMetadata";
 import { sameAppSnapShortcut } from "@saint/shared/appSnapShortcut";
 import { getModelCapabilities, getModelOptions } from "@saint/shared/model";
 import { isDefaultModelProvider } from "~/composerDraftModels";
@@ -54,7 +54,6 @@ import {
 } from "~/components/settings/ConversationStorageSettingsPanels";
 import {
   AppSnapSettingsPanel,
-  BetaChannelSettingsPanel,
   NotificationsSettingsPanel,
   UpdatesSettingsPanel,
 } from "~/components/settings/DesktopSettingsPanels";
@@ -104,7 +103,6 @@ import {
   AutocompleteList,
   AutocompletePopup,
 } from "../components/ui/autocomplete";
-import { Badge } from "../components/ui/badge";
 import { Button } from "../components/ui/button";
 import { useOnboardingDialogStore } from "../onboarding/onboardingDialogStore";
 import { Input } from "../components/ui/input";
@@ -189,7 +187,7 @@ const CHAT_WIDTH_OPTIONS = [
   description: string;
 }>;
 
-const PROVIDER_SELECT_OPTIONS = VISIBLE_PROVIDER_DESCRIPTORS.map((descriptor) => descriptor.kind);
+const PROVIDER_SELECT_OPTIONS = PROVIDER_DESCRIPTORS.map((descriptor) => descriptor.kind);
 
 const TIMESTAMP_FORMAT_LABELS = {
   locale: "System default",
@@ -512,9 +510,7 @@ function SettingsRouteView() {
       ? ["Working and unread on top"]
       : []),
     ...(settings.showChatsSection !== defaults.showChatsSection ? ["Chats section"] : []),
-    ...(GROUPS_ON && settings.showGroupsSection !== defaults.showGroupsSection
-      ? ["Hubs section"]
-      : []),
+    ...(settings.showGroupsSection !== defaults.showGroupsSection ? ["Hubs section"] : []),
     ...(settings.showAutomationRunThreads !== defaults.showAutomationRunThreads
       ? ["Automation runs"]
       : []),
@@ -707,7 +703,6 @@ function SettingsRouteView() {
   const renderGeneralPanel = () => (
     <div className="space-y-6">
       <SafariAccessSetupButton />
-      <BetaChannelSettingsPanel active={true} />
       <SettingsSection title="Core defaults">
         <SettingsRow
           title="Default provider"
@@ -1031,15 +1026,13 @@ function SettingsRouteView() {
           ariaLabel: "Show the Chats section in the sidebar",
         })}
 
-        {GROUPS_ON
-          ? renderBooleanSettingRow({
-              settingKey: "showGroupsSection",
-              title: "Hubs",
-              description: "Show the Hubs tab in the sidebar switcher.",
-              resetLabel: "hubs section",
-              ariaLabel: "Show the Hubs section in the sidebar",
-            })
-          : null}
+        {renderBooleanSettingRow({
+          settingKey: "showGroupsSection",
+          title: "Hubs",
+          description: "Show the Hubs tab in the sidebar switcher.",
+          resetLabel: "hubs section",
+          ariaLabel: "Show the Hubs section in the sidebar",
+        })}
 
         {renderBooleanSettingRow({
           settingKey: "showAutomationRunThreads",
@@ -1904,16 +1897,8 @@ function SettingsRouteView() {
               {activeSection !== "profile" ? (
                 <div className="mb-6 flex flex-col gap-3 sm:mb-8 sm:flex-row sm:items-start sm:justify-between sm:gap-4">
                   <div className="min-w-0">
-                    <h1 className="flex items-center gap-2 text-xl font-medium tracking-tight text-foreground">
+                    <h1 className="text-xl font-medium tracking-tight text-foreground">
                       {activeSectionItem.label}
-                      {activeSectionItem.badge ? (
-                        <Badge
-                          variant="outline"
-                          className="rounded-full px-2 font-normal tracking-normal text-muted-foreground"
-                        >
-                          {activeSectionItem.badge}
-                        </Badge>
-                      ) : null}
                     </h1>
                     <p className="mt-1.5 text-ui leading-relaxed text-muted-foreground">
                       {activeSectionItem.description}

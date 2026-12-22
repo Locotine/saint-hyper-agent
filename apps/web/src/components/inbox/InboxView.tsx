@@ -1,5 +1,5 @@
 // FILE: InboxView.tsx
-// Purpose: The Inbox page (Stable and Beta): a task column (what needs the user, what is running,
+// Purpose: The Inbox page: a task column (what needs the user, what is running,
 //          what finished, and today's to-dos) beside the day told as short written cards ("Your best model
 //          was ..."). Cards and groups exist only when the user's data does, and the grid
 //          closes the gaps they leave. Colors come from the theme.
@@ -17,7 +17,6 @@ import { useNavigate } from "@tanstack/react-router";
 import { useEffect, useMemo, useRef, type ReactNode } from "react";
 
 import { useAppSettings } from "~/appSettings";
-import { INBOX_ON } from "~/betaFeatures";
 import { Button } from "~/components/ui/button";
 import { Skeleton } from "~/components/ui/skeleton";
 import { resolveProviderUsageSummary } from "~/hooks/useProviderUsageSummary";
@@ -485,11 +484,6 @@ function RecapDigest({
 
 export default function InboxView() {
   const navigate = useNavigate();
-  const inboxAvailable = INBOX_ON;
-  useEffect(() => {
-    if (!inboxAvailable) void navigate({ to: "/", replace: true });
-  }, [inboxAvailable, navigate]);
-
   const nowMs = useNowMs(true, 60_000);
   const day = resolveInboxDay(nowMs);
 
@@ -519,7 +513,7 @@ export default function InboxView() {
       previousDayInput: recapInputForRange(workingDay.previousDay),
     };
   }, [dayStartMs]);
-  const recapQuery = useQuery(serverRecapQueryOptions(todayInput, { enabled: inboxAvailable }));
+  const recapQuery = useQuery(serverRecapQueryOptions(todayInput));
   // Refresh the recap when a turn finishes while the Inbox is open, instead of waiting for
   // the next poll: the newest completion across the visible threads changes exactly then.
   // Completions that land close together share one refresh.
@@ -535,7 +529,7 @@ export default function InboxView() {
   const seenCompletionAtRef = useRef(latestCompletionAt);
   const lastCompletionRefetchAtRef = useRef(0);
   useEffect(() => {
-    if (!inboxAvailable || seenCompletionAtRef.current === latestCompletionAt) return;
+    if (seenCompletionAtRef.current === latestCompletionAt) return;
     const waitMs = Math.max(
       0,
       lastCompletionRefetchAtRef.current + RECAP_REFETCH_MIN_INTERVAL_MS - Date.now(),
@@ -546,26 +540,25 @@ export default function InboxView() {
       void refetchRecap();
     }, waitMs);
     return () => window.clearTimeout(timer);
-  }, [inboxAvailable, latestCompletionAt, refetchRecap]);
+  }, [latestCompletionAt, refetchRecap]);
   // Yesterday waits for today so the page never holds two expensive reads at once.
   const previousRecapQuery = useQuery(
     serverRecapQueryOptions(previousDayInput, {
-      enabled: inboxAvailable && recapQuery.isSuccess,
+      enabled: recapQuery.isSuccess,
       live: false,
     }),
   );
   // Only asked when there is a GitHub-backed project to ask about.
   const reviewRequestQuery = useQuery({
     ...githubInboxReviewBadgeQueryOptions(settings.githubInboxSort),
-    enabled: inboxAvailable && projects.some((project) => project.kind === "project"),
+    enabled: projects.some((project) => project.kind === "project"),
   });
   // Shares the ["automations"] cache the sidebar keeps live.
   const automationsQuery = useQuery({
     queryKey: automationQueryKey,
     queryFn: () => ensureLocalNativeApi().automation.list({}),
-    enabled: inboxAvailable,
   });
-  const usageQuery = useQuery(serverAllProviderUsageQueryOptions(inboxAvailable));
+  const usageQuery = useQuery(serverAllProviderUsageQueryOptions(true));
   const quotaSnapshots = useMemo(
     () =>
       selectVisibleProviderUsageSnapshots(usageQuery.data ?? []).filter(
@@ -610,7 +603,7 @@ export default function InboxView() {
   const dateLabel = LONG_DATE_FORMAT.format(nowMs);
 
   // Today's to-dos, where the connected server offers Tasks.
-  const tasksAvailable = useTasksSurfaceEnabled() && inboxAvailable;
+  const tasksAvailable = useTasksSurfaceEnabled();
   const { todos } = useTodoList(tasksAvailable);
   const todoMutations = useTodoMutations();
   // Ticks faster than the page: a just-linked chat settles from Starting to missing.
@@ -637,8 +630,6 @@ export default function InboxView() {
   const taskSummary =
     openTaskCount > 0 ? ` ${openTaskCount} ${pluralize(openTaskCount, "task")} to do.` : "";
   const showsTaskColumn = hasTasks || tasksAvailable;
-
-  if (!inboxAvailable) return null;
 
   const summary = !threadsHydrated
     ? `${dateLabel}.`

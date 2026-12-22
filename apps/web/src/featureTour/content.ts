@@ -7,7 +7,6 @@ export interface FeatureTourSlide {
   description: string;
   highlights: readonly string[];
   icon: LucideIcon;
-  feature?: string;
 }
 
 // Curated from v0.9.2..HEAD. Keep this tour about changes, not the full feature inventory.
@@ -59,6 +58,5 @@ export const FEATURE_TOUR_SLIDES: readonly FeatureTourSlide[] = [
       "Open Inbox for today's tasks, review requests, and activity recap.",
     ],
     icon: WorkflowIcon,
-    feature: "groups",
   },
 ];

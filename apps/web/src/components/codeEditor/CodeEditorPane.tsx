@@ -1,16 +1,15 @@
 // FILE: CodeEditorPane.tsx
 // Purpose: The editable file surface: lazy engine load with a plain-text
 //          fallback, the configured save chord, and the shared props contract
-//          used by the preview, file editor and diff editor panes. Stable and
-//          Beta use the same native (Code OSS) engine.
+//          used by the preview, file editor and diff editor panes,
+//          over the native (Code OSS) engine.
 // Layer: Web editor UI
 // Exports: CodeEditorPane, CodeEditorPaneProps, EditorSurfaceBoundary,
-//          EditorSurfaceRetry, PierreEnginePane, useCodeEditorSaveKeyDownHandler
+//          EditorSurfaceRetry, useCodeEditorSaveKeyDownHandler
 
 import { Component, lazy, Suspense, useRef, type ReactNode, type RefObject } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 
-import { NATIVE_EDITOR_ON } from "~/betaFeatures";
 import type { ChatFileReference } from "~/lib/chatReferences";
 import { PanelStateMessage } from "../chat/PanelStateMessage";
 import { Button } from "../ui/button";
@@ -23,19 +22,6 @@ export { useCodeEditorSaveKeyDownHandler };
 
 const EditorSurface = lazy(() => import("./MonacoEditorSurface"));
 export type EditorSurfaceComponent = typeof EditorSurface;
-// The alternative engine stays lazy when native editing is enabled.
-const PierreFilePane = lazy(() =>
-  import("./PierreEditorPanes").then((module) => ({ default: module.PierreCodeEditorPane })),
-);
-const PierreDiffPane = lazy(() =>
-  import("./PierreEditorPanes").then((module) => ({ default: module.PierreCodeDiffEditorPane })),
-);
-export const PIERRE_ENGINE_PANES = { file: PierreFilePane, diff: PierreDiffPane } as const;
-
-/** Mounts the Pierre pane behind the same loading message as the native surface. */
-export function PierreEnginePane(props: { loading: ReactNode; children: ReactNode }) {
-  return <Suspense fallback={props.loading}>{props.children}</Suspense>;
-}
 export interface CodeEditorPaneProps {
   value: string;
   valueVersion: number;
@@ -114,13 +100,6 @@ export function CodeEditorPane(props: CodeEditorPaneProps) {
       <p>Loading editor…</p>
     </PanelStateMessage>
   );
-  if (!NATIVE_EDITOR_ON) {
-    return (
-      <PierreEnginePane loading={loading}>
-        <PierreFilePane {...props} />
-      </PierreEnginePane>
-    );
-  }
   return (
     <div
       className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"

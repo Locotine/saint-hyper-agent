@@ -82,7 +82,7 @@ Token không vào state persist; `wsUrl(host)` gọi mới mỗi epoch.
 - Migration có phiên bản v8→v9 cho các store persist: khoá thread/project thô → `local~<raw>`; đọc được bản cũ (fallback), ghi bản mới; test migration từng store (fixture trước/sau).
 - `saint:renderer-state:v8` (project theo cwd) → khoá `hostId + cwd`; `cwd` remote là POSIX, so sánh phân biệt hoa/thường.
 - Dọn khi `forget host`: xoá draft/tab/ghim/terminal state mang host đó + GC khi khởi động.
-- Downgrade: bản cũ không đọc được khoá v9 ⇒ ghi rõ trong BETA.md; giữ bản sao v8 một release để rollback.
+- Downgrade: bản cũ không đọc được khoá v9 ⇒ ghi rõ trong CHANGELOG.md; giữ bản sao v8 một release để rollback.
 - Không có migration DB server.
 
 ### 2.6 Định tuyến theo bề mặt
@@ -134,13 +134,11 @@ Trạng thái thực hiện từng phase: [multi-host-p0-inventory.md](multi-hos
 Quy tắc: font `text-ui*`; tái dùng `RemoteHostsSidebarSection` (StatusDot, `SIDEBAR_*`), `DisclosureChevron`/`disclosureMotion.ts`, `Tooltip`, `MenuSub`/`contextMenuGroup.ts`; không `has-*` chồng `*:`; test `hasSelectorVariants.test.ts`, `uiFontSize.test.ts` xanh.
 Quyết định còn mở (hỏi user trước P5): D1 phẳng+badge (khuyến nghị) vs nhóm theo host; D2 host offline mờ (khuyến nghị) vs ẩn; D3 Space: remote hiện ở mọi Space như Chats (cần xác minh) vs chỉ Void; D5 split chéo host.
 
-## 5. Gating Beta/Stable
+## 5. Phát hành
 
-- `MULTI_HOST_BETA_FEATURE="multi-host"` trong `packages/shared/src/betaFeatures.ts`, thêm vào `BETA_ONLY_FEATURES` từ P5 tới hết P6 bake.
-- Ranh giới authoritative = desktop main (tunnel, token, IPC): Stable từ chối IPC mới, giữ `activate`; web ẩn U1–U7; state remote persist inert trên Stable.
-- Thành thật: server không phân biệt client đa host ⇒ không có "server refuse" có nghĩa. P0–P4 là refactor nội bộ không đổi hành vi nên ship cả Stable.
-- Diagnostics: không thêm trường; nếu thêm thì qua allowlist + `diagnosticsRedaction.ts`, không gửi tên host/path.
-- Docs cùng PR: REMOTE.md (§3 bước 4, bảng Disconnect/Close, "While the app window is on a host", "Remote windows share…"), BETA.md, docs/README.md, CHANGELOG.md.
+- Không còn kênh Beta (đã gỡ hẳn), nên không có khóa tính năng theo kênh: mỗi phase chỉ merge khi dùng được cho mọi người.
+- Ranh giới authoritative = desktop main (tunnel, token, IPC). Server không phân biệt client đa host.
+- Docs cùng PR: REMOTE.md (§3 bước 4, bảng Disconnect/Close, "While the app window is on a host", "Remote windows share…"), docs/README.md, CHANGELOG.md.
 
 ## 6. Kiểm thử
 

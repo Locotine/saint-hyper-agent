@@ -10,11 +10,10 @@
 //             new-chat hook.
 
 import { isSidechatThread } from "@saint/shared/sidechatThread";
-import { createFileRoute, redirect, useNavigate } from "@tanstack/react-router";
+import { createFileRoute, useNavigate } from "@tanstack/react-router";
 import { useEffect, useState } from "react";
 
 import { useAppSettings } from "../appSettings";
-import { GROUPS_ON } from "../betaFeatures";
 import {
   RestoreOrCreateChatRoute,
   type RestoreRouteResolver,
@@ -180,11 +179,5 @@ function HubsIndexRouteView() {
 }
 
 export const Route = createFileRoute("/_chat/hubs/")({
-  // If the shared feature policy disables Hubs, direct and legacy links return home.
-  beforeLoad: () => {
-    if (!GROUPS_ON) {
-      throw redirect({ to: "/", replace: true });
-    }
-  },
   component: HubsIndexRouteView,
 });

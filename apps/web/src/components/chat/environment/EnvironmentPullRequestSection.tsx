@@ -58,7 +58,6 @@ import {
   assessPullRequestStack,
   pullRequestMergeBlocker,
 } from "../../pullRequest/pullRequestStack.logic";
-import { PULL_REQUEST_AUTO_FIX_ON } from "~/betaFeatures";
 import { addChatPullRequestContext } from "~/lib/chatReferences";
 import { gitPullRequestSnapshotQueryOptions, gitStatusQueryOptions } from "~/lib/gitReactQuery";
 import {
@@ -415,8 +414,7 @@ export function EnvironmentPullRequestSection({
     displayPr && projectId && pullRequestRepository && repositoryBelongsToProject
       ? { projectId, repository: pullRequestRepository, number: displayPr.number }
       : null;
-  const autoFixAvailable =
-    PULL_REQUEST_AUTO_FIX_ON && activeThreadId !== null && displayPr?.state === "open";
+  const autoFixAvailable = activeThreadId !== null && displayPr?.state === "open";
   // Merge capabilities (allowed methods, stack state) and the merged/closed timestamps only
   // live on the detail query. Fetch it lazily while the menu is open so the row itself stays
   // as cheap as before. With Auto-fix CI it also loads once while the panel is open,

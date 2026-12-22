@@ -87,7 +87,7 @@ fn is_hex(value: &str, min: usize, max: usize) -> bool {
     (min..=max).contains(&value.len()) && all(value, |c| matches!(c, '0'..='9' | 'a'..='f'))
 }
 
-/// One tmux session per install folder, so Stable, Beta and custom folders never collide.
+/// One tmux session per install folder, so the default and custom folders never collide.
 pub fn tmux_session_name(remote_root: &str) -> String {
     let mut out = String::new();
     let mut in_bad_run = false;

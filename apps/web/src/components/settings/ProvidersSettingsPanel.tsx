@@ -12,7 +12,7 @@ import {
   type ServerProviderStatus,
   type ServerSettings,
 } from "@saint/contracts";
-import { isBetaFeatureOn, VISIBLE_PROVIDER_DESCRIPTORS } from "../../betaFeatures";
+import { PROVIDER_DESCRIPTORS } from "@saint/shared/providerMetadata";
 import {
   normalizeProviderCliAlias,
   providerCliCommandName,
@@ -184,7 +184,7 @@ type ProviderInstallSettings = {
   readonly fields: readonly ProviderInstallField[];
 };
 
-const PROVIDER_VISIBILITY_OPTIONS = VISIBLE_PROVIDER_DESCRIPTORS.map((descriptor) => ({
+const PROVIDER_VISIBILITY_OPTIONS = PROVIDER_DESCRIPTORS.map((descriptor) => ({
   provider: descriptor.kind,
   title: descriptor.displayName,
 }));
@@ -346,12 +346,6 @@ const PROVIDER_INSTALL_SETTINGS: readonly ProviderInstallSettings[] = [
     ],
   },
 ];
-
-// Beta-only providers keep their stored install fields but
-// their install row is hidden.
-const VISIBLE_PROVIDER_INSTALL_SETTINGS = PROVIDER_INSTALL_SETTINGS.filter((config) =>
-  isBetaFeatureOn(config.provider),
-);
 
 function isProviderInstallFieldDirty(
   field: ProviderInstallField,
@@ -2303,7 +2297,7 @@ export function ProvidersSettingsPanel({
           >
             <div className="mt-4">
               <div className={SETTINGS_INSET_LIST_CLASS_NAME}>
-                {VISIBLE_PROVIDER_INSTALL_SETTINGS.filter(
+                {PROVIDER_INSTALL_SETTINGS.filter(
                   (config) => !disabledProviderSet.has(config.provider),
                 ).map((config) => (
                   <ProviderToolRow

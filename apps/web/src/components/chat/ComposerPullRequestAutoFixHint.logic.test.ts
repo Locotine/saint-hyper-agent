@@ -7,7 +7,6 @@ import {
 } from "./ComposerPullRequestAutoFixHint.logic";
 
 const visible: PullRequestAutoFixHintInput = {
-  featureOn: true,
   isServerThread: true,
   pullRequestState: "open",
   dismissed: false,
@@ -27,7 +26,6 @@ describe("shouldShowPullRequestAutoFixHint", () => {
       { isServerThread: false },
       { isWorking: true },
       { dismissed: true },
-      { featureOn: false },
     ];
     for (const override of hidden) {
       expect(shouldShowPullRequestAutoFixHint({ ...visible, ...override })).toBe(false);

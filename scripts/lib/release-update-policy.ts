@@ -23,7 +23,7 @@ export interface ResolvedReleaseUpdatePolicy {
   readonly lane: ReleaseLane;
   readonly bridgeTag: string;
   readonly channel: string;
-  readonly desktopFlavor: "production" | "beta";
+  readonly desktopFlavor: "production";
 }
 
 const VERSION_PATTERN = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/;
@@ -32,7 +32,6 @@ const CHANNEL_PATTERN = /^[a-z0-9-]+$/;
 function parseVersion(value: string): {
   core: readonly number[];
   isPrerelease: boolean;
-  prereleaseId: string | null;
 } {
   const match = VERSION_PATTERN.exec(value);
   if (!match) throw new Error(`Invalid release version: ${value}`);
@@ -40,7 +39,6 @@ function parseVersion(value: string): {
   return {
     core: [Number(match[1]), Number(match[2]), Number(match[3])],
     isPrerelease: prerelease !== undefined,
-    prereleaseId: prerelease?.split(".")[0] ?? null,
   };
 }
 
@@ -99,11 +97,6 @@ export function resolveReleaseUpdatePolicy(
     );
   }
 
-  // `beta` is the only prerelease identifier with its own updater channel and
-  // packaged desktop flavor; every other suffix keeps the stable channel so
-  // prerelease assets stay inert to the shipped feed.
-  const betaChannel = requested.prereleaseId === "beta";
-
   return {
     version,
     tag: `v${version}`,
@@ -112,8 +105,8 @@ export function resolveReleaseUpdatePolicy(
     mirrorToStableChannel: false,
     lane: normalizedConfig.lane,
     bridgeTag: `v${normalizedConfig.bridgeVersion}`,
-    channel: betaChannel ? "beta" : normalizedConfig.channel,
-    desktopFlavor: betaChannel ? "beta" : "production",
+    channel: normalizedConfig.channel,
+    desktopFlavor: "production",
   };
 }
 

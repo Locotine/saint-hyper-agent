@@ -5,7 +5,7 @@
 // Layer: Web UI component
 
 import type { ProviderKind, ServerProviderStatus } from "@saint/contracts";
-import { VISIBLE_PROVIDER_DESCRIPTORS } from "../../betaFeatures";
+import { PROVIDER_DESCRIPTORS } from "@saint/shared/providerMetadata";
 import { useQuery } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState } from "react";
 
@@ -133,7 +133,7 @@ export function ProvidersStep(props: { readonly detection: ProviderDetection }) 
     void detection.detect({ silent: true });
   }, [detection]);
 
-  const rows = VISIBLE_PROVIDER_DESCRIPTORS.map((descriptor) => {
+  const rows = PROVIDER_DESCRIPTORS.map((descriptor) => {
     const status = findProviderStatus(statuses, descriptor.kind);
     const state = classifyProviderSetup({
       status,

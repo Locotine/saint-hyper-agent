@@ -2,9 +2,7 @@
 
 Connectors let agents in Saint use remote MCP servers such as Supabase, Linear, or Notion.
 The user signs in once in **Settings → Connectors**, and new chats get the server's tools.
-Connectors are available in Stable and Beta builds from current `main`, including RPCs, OAuth
-callbacks and proxy routes. Each app reads only its own saved connectors; credentials are not
-copied from Beta into Stable. Existing published Stable builds do not gain this support until updated.
+Connectors include RPCs, OAuth callbacks and proxy routes.
 
 One sign-in covers every provider account configured in Saint on this machine, such as all
 Claude accounts, Codex, and OpenCode, because the tokens live in Saint's own store rather than

@@ -54,7 +54,6 @@ fn gateway_control_lines(workspace_write: bool) -> Vec<&'static str> {
         "For a plural thread request, submit one exact saint_create_threads plan whose array length is the requested count. If it fails before returning an operationId, correct the plan and reuse its requestId; after an operationId, retry the same requestId and exact plan. No replacement threads without a new user request.",
         "Select provider, model, and options only from saint_capabilities.targetConstruction; never guess a slug or silently substitute. Codex options.reasoningEffort and Claude Agent options.effort are not interchangeable.",
         "For results, repeat saint_wait_for_threads with runIds until allTerminal, then synthesize. Await native subagents.",
-        // Inline visuals are not Beta-only (`BETA_ONLY_FEATURES` is empty), so always offered.
         "When a chart, table, or comparison says more than prose, call saint_show_visual and place its block in your reply.",
         "Prefer saint_create_automation with suggested: true unless the user explicitly asked to create one.",
         "An automation-dispatched turn carries a run envelope in the current user message only, never in a later manual follow-up such as \"continue\". Such a turn saves durable context with saint_update_automation_memory and must finish with saint_report_automation_result (\"silent\" only for a successful run needing no attention). Never call this tool for a manual follow-up turn.",

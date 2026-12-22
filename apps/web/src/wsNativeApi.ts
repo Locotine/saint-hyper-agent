@@ -66,7 +66,6 @@ import { LOCAL_HOST_ID } from "@saint/shared/hostId";
 import { Schema } from "effect";
 
 import { showConfirmDialogFallback } from "./confirmDialogFallback";
-import { TASKS_OFFERED_BY_BUILD } from "./tasksSurface";
 import { showContextMenuFallback } from "./contextMenuFallback";
 import { requireHttpExternalUrl } from "./lib/externalUrl";
 import { withNativeMenuIcons } from "./lib/nativeMenuIcons";
@@ -655,12 +654,9 @@ function buildNativeApi(
     transport.subscribe(WS_CHANNELS.automationEvent, (message) => {
       automationEventListeners.emit(message.data);
     });
-    // Do not open the Tasks stream when the connected server has refused it.
-    if (TASKS_OFFERED_BY_BUILD) {
-      transport.subscribe(WS_CHANNELS.todoEvent, (message) => {
-        todoEventListeners.emit(message.data);
-      });
-    }
+    transport.subscribe(WS_CHANNELS.todoEvent, (message) => {
+      todoEventListeners.emit(message.data);
+    });
     transport.subscribe(DEVICE_WS_CHANNELS.event, (message) => {
       deviceEventListeners.emit(message.data);
     });

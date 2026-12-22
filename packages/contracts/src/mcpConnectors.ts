@@ -2,7 +2,7 @@ import { Schema } from "effect";
 
 import { IsoDateTime, TrimmedNonEmptyString } from "./baseSchemas";
 
-// Connectors (Beta): remote MCP servers the user signs in to from Settings.
+// Connectors: remote MCP servers the user signs in to from Settings.
 // Saint keeps their OAuth tokens and proxies provider sessions to them.
 
 export const McpConnectorId = TrimmedNonEmptyString;

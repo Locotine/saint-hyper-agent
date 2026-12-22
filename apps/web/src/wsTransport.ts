@@ -3,7 +3,6 @@
 // Layer: Web transport
 // Exports: WsTransport plus stream-selection helpers used by tests.
 
-import { recordRendererActivity, rendererRpcActivity } from "./lib/rendererErrorDiagnostics";
 import { LOCAL_HOST_ID, type HostId } from "@saint/shared/hostId";
 
 import {
@@ -1190,7 +1189,7 @@ export class WsTransport {
         if (hiddenFor < 4_000) return;
       }
       this.wakeProbeInFlight = true;
-      void this.requestInternal(WS_METHODS.serverGetRuntimeStatus, {}, { timeoutMs: 3_000 })
+      void this.request(WS_METHODS.serverGetRuntimeStatus, {}, { timeoutMs: 3_000 })
         .catch(() => {
           if (this.disposed || this.reconnectPromise || this.isRecoveryTripped()) return;
           void this.reconnect().catch(() => undefined);
@@ -1224,24 +1223,6 @@ export class WsTransport {
   }
 
   async request<T = unknown>(
-    method: string,
-    params?: unknown,
-    options?: WsRequestOptions,
-  ): Promise<T> {
-    const activity = rendererRpcActivity(method, params);
-    if (!activity) return this.requestInternal<T>(method, params, options);
-    recordRendererActivity(activity, "started");
-    try {
-      const result = await this.requestInternal<T>(method, params, options);
-      recordRendererActivity(activity, "succeeded");
-      return result;
-    } catch (error) {
-      recordRendererActivity(activity, "failed");
-      throw error;
-    }
-  }
-
-  private async requestInternal<T = unknown>(
     method: string,
     params?: unknown,
     options?: WsRequestOptions,
@@ -1468,7 +1449,6 @@ export class WsTransport {
           this.recovery.episodeRef ?? undefined,
         );
         if (transportFailure !== null) {
-          recordRendererActivity("transport.reconnect", "started");
           failure = new WsTransportRequestInterruptedError({
             message: formatTransportFailureMessage(transportFailure.ref),
             code: "WS_REQUEST_RECONNECTED",
@@ -1481,7 +1461,6 @@ export class WsTransport {
           isRuntimeInterruptFailure(error) ||
           Schema.is(RpcClientError.RpcClientError)(error)
         ) {
-          recordRendererActivity("transport.reconnect", "started");
           failure = new WsTransportRequestInterruptedError({
             message: `WebSocket RPC ${method} was interrupted by a transport reconnect.`,
             code: "WS_REQUEST_RECONNECTED",
