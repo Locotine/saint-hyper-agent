@@ -80,10 +80,12 @@ impl Intent {
             None => command["enableComputerControl"] == true,
         };
         let invoked = by_user(origin) && invocation(text).is_some();
+        // Saint itself writes this for the task of an external integration that may use Computer.
+        let granted = origin == Some("agent") && mode == Some("request");
         Self {
             mode: if chat {
                 Mode::Chat
-            } else if invoked {
+            } else if invoked || granted {
                 Mode::Request
             } else {
                 Mode::Off
@@ -551,6 +553,11 @@ mod tests {
             computer.begin_turn(&state, "t", turn)
         };
         assert!(!start("u1", json!({}), "hello"));
+        let request = json!({ "computerControlMode": "request" });
+        assert!(!start("u1", request.clone(), "hello"));
+        computer.remember("a1", Intent::of(&request, "hello", Some("agent")));
+        assert!(computer.begin_turn(&state, "t", "a1"));
+        assert!(!computer.begin_turn(&state, "t", "a2"));
         assert!(start("u2", json!({}), "/computer-use look"));
         assert!(computer.is_on("t", Some("u2")) && !computer.is_on("t", Some("u1")));
         // The command was for one message only.

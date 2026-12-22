@@ -663,10 +663,10 @@ async fn prepare(
         return Err(format!("Your thread runs in \"{caller_mode}\" mode, so created threads cannot use higher-privileged \"{runtime_mode}\".").into());
     }
     if spec["enableComputerControl"] == true {
-        if context.external().is_some() {
-            return Err(super::external::computer_control_unavailable());
-        }
-        return Err("Threads cannot delegate computer control to tasks they create.".into());
+        let Some(client) = context.external() else {
+            return Err("Threads cannot delegate computer control to tasks they create.".into());
+        };
+        client.assert_computer_control()?;
     }
     let title = spec["title"].as_str().map_or_else(
         || prompt_title_fallback(spec["prompt"].as_str().unwrap_or_default()),
@@ -961,6 +961,7 @@ async fn dispatch_entry(
         }
     };
     context.assert_authority(state)?;
+    let computer = entry.spec["enableComputerControl"] == true;
     dispatch(
         state,
         json!({
@@ -978,6 +979,7 @@ async fn dispatch_entry(
             "dispatchOrigin": "agent",
             "runtimeMode": entry.runtime_mode,
             "interactionMode": mode,
+            "computerControlMode": if computer { "request" } else { "off" },
             "createdAt": now(),
         }),
     )

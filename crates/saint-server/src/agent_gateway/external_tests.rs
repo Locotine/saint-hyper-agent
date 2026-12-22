@@ -144,6 +144,7 @@ async fn an_integration_creates_follows_and_messages_its_task() {
         "tasks:read",
         "tasks:wait",
         "tasks:message",
+        "computer:control",
     ];
     let credential = pair(&state, "i-work", &scopes, 100);
     let client = serve(&state, credential, &tmp).await;
@@ -179,8 +180,10 @@ async fn an_integration_creates_follows_and_messages_its_task() {
     assert_eq!(overview["providers"].as_array().unwrap().len(), 4);
     assert_eq!(overview["limits"]["concurrentAgentTasks"], 1);
 
+    let mut docs = task("r-1", "Write the docs");
+    docs["enableComputerControl"] = json!(true);
     let created = client
-        .tool("saint_create_task", task("r-1", "Write the docs"))
+        .tool("saint_create_task", docs.clone())
         .await
         .unwrap();
     let thread_id = created["threadIds"][0].as_str().unwrap().to_string();
@@ -191,10 +194,16 @@ async fn an_integration_creates_follows_and_messages_its_task() {
     assert_eq!(shell["sourceThreadId"], Value::Null);
     assert_eq!(shell["envMode"], "worktree");
     assert_eq!(shell["runtimeMode"], "approval-required");
-    let again = client
-        .tool("saint_create_task", task("r-1", "Write the docs"))
-        .await
-        .unwrap();
+    let started: String = {
+        let db = state.db.as_ref().unwrap().lock().unwrap();
+        let sql = "SELECT payload_json FROM orchestration_events
+                   WHERE event_type = 'thread.turn-start-requested' AND stream_id = ?1";
+        let row = |r: &rusqlite::Row| r.get(0);
+        db.connection().query_row(sql, [&thread_id], row).unwrap()
+    };
+    let started: Value = serde_json::from_str(&started).unwrap();
+    assert_eq!(started["computerControlMode"], "request");
+    let again = client.tool("saint_create_task", docs).await.unwrap();
     assert_eq!(again, created);
     let other = client
         .tool("saint_create_task", task("r-1", "Something else"))
@@ -255,7 +264,7 @@ async fn an_integration_creates_follows_and_messages_its_task() {
 #[tokio::test]
 async fn scopes_projects_limits_and_revocation_hold() {
     let (state, tmp) = setup();
-    let credential = pair(&state, "i-small", &["projects:read", "tasks:create"], 6);
+    let credential = pair(&state, "i-small", &["projects:read", "tasks:create"], 7);
     let client = serve(&state, credential, &tmp).await;
 
     let mut elsewhere = task("r-1", "x");
@@ -265,6 +274,10 @@ async fn scopes_projects_limits_and_revocation_hold() {
     let mut local = task("r-1", "x");
     local["environment"] = json!("local");
     let denied = client.tool("saint_create_task", local).await;
+    assert_eq!(code(denied), "capability_denied");
+    let mut computer = task("r-1", "x");
+    computer["enableComputerControl"] = json!(true);
+    let denied = client.tool("saint_create_task", computer).await;
     assert_eq!(code(denied), "capability_denied");
     let mut full = task("r-1", "x");
     full["runtimeMode"] = json!("full-access");

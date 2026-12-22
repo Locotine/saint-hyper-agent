@@ -69,7 +69,11 @@
         "title": { "type": "string", "maxLength": 240 },
         "environment": { "type": "string", "enum": ["worktree", "local"] },
         "runtimeMode": { "type": "string", "enum": ["approval-required", "full-access"] },
-        "baseRef": { "type": "string" }
+        "baseRef": { "type": "string" },
+        "enableComputerControl": {
+          "type": "boolean",
+          "description": "Give the created task the computer-control tool family (observe, click, type, menus, clipboard). Requires the \"computer:control\" integration scope; every computer action still goes through operator approval."
+        }
       },
       "required": ["requestId", "projectId", "provider", "model", "prompt"],
       "additionalProperties": false

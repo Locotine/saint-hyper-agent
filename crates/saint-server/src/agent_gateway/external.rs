@@ -37,14 +37,6 @@ fn denied(code: &'static str, message: impl Into<String>) -> ToolFailure {
     GatewayError::new(code, message, None).into()
 }
 
-/// Computer tools are not served by this server (roadmap W2.6), so a task cannot be given them.
-pub(super) fn computer_control_unavailable() -> ToolFailure {
-    denied(
-        "computer_control_unavailable",
-        "Computer control is not available for tasks on this Saint server.",
-    )
-}
-
 /// The terminal state a session alone shows (its turn may never have started).
 fn session_end(shell: &Value) -> Option<&'static str> {
     match shell["session"]["status"].as_str() {
@@ -102,6 +94,16 @@ impl ExternalClient {
 
     pub(super) fn has(&self, capability: &str) -> bool {
         self.client.capabilities.iter().any(|c| c == capability)
+    }
+
+    pub(super) fn assert_computer_control(&self) -> Result<(), ToolFailure> {
+        if self.has("computer:control") {
+            return Ok(());
+        }
+        Err(denied(
+            "capability_denied",
+            "Computer control requires the explicit \"computer:control\" scope.",
+        ))
     }
 
     pub(super) fn permitted_tools(&self) -> Vec<&'static GatewayTool> {
@@ -440,11 +442,8 @@ impl ExternalClient {
             input["environment"].as_str(),
             input["runtimeMode"].as_str().filter(|mode| *mode != "auto"),
         )?;
-        if input["enableComputerControl"] == true && !self.has("computer:control") {
-            return Err(denied(
-                "capability_denied",
-                "Computer control requires the explicit \"computer:control\" scope.",
-            ));
+        if input["enableComputerControl"] == true {
+            self.assert_computer_control()?;
         }
         let mut target = json!({ "provider": input["provider"], "model": input["model"] });
         for key in ["instanceId", "options"] {
