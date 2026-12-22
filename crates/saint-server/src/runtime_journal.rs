@@ -160,6 +160,35 @@ fn activity_event(kind: &str, summary: &str, payload: &Value) -> Option<RuntimeE
             event.item_id = text(&payload["data"]["toolCallId"]);
             event
         }
+        "task.started" => RuntimeEvent::new("task.started", renamed(payload, "description")),
+        "task.progress" if payload["taskId"].is_string() => {
+            RuntimeEvent::new("task.progress", without(&["detail"]))
+        }
+        "task.updated" => RuntimeEvent::new("task.updated", renamed(payload, "error")),
+        "task.completed" => RuntimeEvent::new("task.completed", renamed(payload, "summary")),
+        "tool.summary" => {
+            let mut fields = json!({ "summary": payload["detail"] });
+            if let Some(ids) = payload["data"].get("precedingToolUseIds") {
+                fields["precedingToolUseIds"] = ids.clone();
+            }
+            RuntimeEvent::new("tool.summary", fields)
+        }
+        "context-compaction" if payload["state"].is_string() => {
+            RuntimeEvent::new("thread.state.changed", payload.clone())
+        }
+        "context-compaction" => RuntimeEvent::new(
+            if payload["status"] == "inProgress" {
+                "item.updated"
+            } else {
+                "item.completed"
+            },
+            without(&["detail"]),
+        ),
+        "model.rerouted" => RuntimeEvent::new("model.rerouted", renamed(payload, "reason")),
+        "account.rate-limits.updated" => RuntimeEvent::new(
+            "account.rate-limits.updated",
+            json!({ "rateLimits": without(&["provider"]) }),
+        ),
         "context-window.updated" if payload["usedTokens"].is_number() => RuntimeEvent::new(
             "thread.token-usage.updated",
             json!({ "usage": without(&["provider", "usageSessionId", "usage"]) }),
@@ -203,6 +232,15 @@ fn activity_event(kind: &str, summary: &str, payload: &Value) -> Option<RuntimeE
         ),
         _ => return None,
     })
+}
+
+/// The payload with its `detail` under the name the event gives it.
+fn renamed(payload: &Value, name: &str) -> Value {
+    let mut fields = payload.as_object().cloned().unwrap_or_default();
+    if let Some(detail) = fields.remove("detail") {
+        fields.insert(name.into(), detail);
+    }
+    Value::Object(fields)
 }
 
 fn request_event(kind: &'static str, activity: &Value, payload: Value) -> RuntimeEvent {

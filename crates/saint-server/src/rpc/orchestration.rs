@@ -4813,6 +4813,102 @@ fn emit_activity_record(
     );
 }
 
+struct ClaudeOpenCalls<'a> {
+    main: &'a crate::tool_rows::ClaudeCalls,
+    children: &'a native_subagents::ChildConversationStreams,
+}
+
+impl ClaudeOpenCalls<'_> {
+    fn find(
+        &self,
+        matches: impl Fn(&crate::tool_rows::ClaudeCalls) -> bool,
+    ) -> Option<crate::claude_notices::Caller> {
+        use crate::claude_notices::Caller;
+        if matches(self.main) {
+            return Some(Caller::Main);
+        }
+        self.children.caller(matches).map(Caller::Child)
+    }
+}
+
+impl crate::claude_notices::OpenCalls for ClaudeOpenCalls<'_> {
+    fn by_id(&self, tool_use_id: &str) -> Option<crate::claude_notices::Caller> {
+        self.find(|calls| calls.has(tool_use_id))
+    }
+
+    fn by_description(&self, description: &str) -> Option<crate::claude_notices::Caller> {
+        self.find(|calls| calls.describes(description))
+    }
+}
+
+fn emit_notice(req: &LiveTurnRequest, notice: crate::claude_notices::Notice) {
+    let id = notice.id.map_or_else(
+        || Uuid::new_v4().to_string(),
+        |id| format!("{}:{}:{id}", req.thread_id, req.turn_id),
+    );
+    emit_activity_record(
+        &req.state,
+        notice.child.as_deref().unwrap_or(&req.thread_id),
+        Some(&req.turn_id),
+        &id,
+        &now_iso(),
+        notice.tone,
+        notice.kind,
+        &notice.summary,
+        notice.payload,
+    );
+}
+
+/// Shows what Claude reports next to its conversation, on the thread it concerns.
+fn emit_claude_notice(
+    req: &LiveTurnRequest,
+    notices: &mut crate::claude_notices::ClaudeNotices,
+    calls: &mut crate::tool_rows::ClaudeCalls,
+    children: &mut native_subagents::ChildConversationStreams,
+    subagents: &mut native_subagents::NativeSubagentMaterializer,
+    line: &Value,
+) {
+    let finished = notices
+        .finished_subagent(line)
+        .map(|(id, status)| (id.to_string(), status));
+    let reporter = notices.subagent_of(line).map(str::to_string);
+    let open = ClaudeOpenCalls {
+        main: calls,
+        children,
+    };
+    if let Some(notice) = notices.on_line(line, &open) {
+        emit_notice(req, notice);
+    }
+    // Claude does not forward what a background subagent was told.
+    if line["subtype"] == "task_started" && line["is_backgrounded"] == true {
+        if let Some(id) = notices.subagent_of(line) {
+            let brief = calls.brief(id).map(str::to_string);
+            let child = subagents.child_thread_id(id);
+            if let Some(brief) = brief {
+                subagents.record_brief(&req.state, &child, id, &brief);
+            }
+        }
+    }
+    // A subagent's task reports that subagent's own usage.
+    let usage = crate::token_usage::normalize_claude_token_usage(&line["usage"], None)
+        .and_then(|usage| crate::token_usage::context_window_payload(usage, "claudeAgent", None));
+    if let (Some(id), Some(usage)) = (&reporter, usage) {
+        if let Some(child) = subagents.ensure_child(&req.state, id, None, None) {
+            let (kind, summary) = ("context-window.updated", "Claude usage updated");
+            emit_activity(&req.state, &child, &req.turn_id, "info", kind, summary, usage);
+        }
+    }
+    if let Some((id, status)) = finished {
+        let row = calls
+            .agent_finished(&id, status)
+            .map(|row| (req.thread_id.clone(), row))
+            .or_else(|| children.agent_finished(&id, status));
+        if let Some((thread, row)) = row {
+            emit_tool_row(&req.state, &thread, &req.turn_id, row);
+        }
+    }
+}
+
 /// Writes one stream-json line to Claude.
 async fn write_claude_line(
     pipe: &mut tokio::process::ChildStdin,
@@ -6064,6 +6160,7 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
         let mut claude_account_error = false;
         let mut claude_requests = claude_requests::ClaudeRequests::default();
         let mut claude_calls = crate::tool_rows::ClaudeCalls::default();
+        let mut claude_notices = crate::claude_notices::ClaudeNotices::default();
         let asker = claude_requests::Asker {
             state: &req.state,
             thread_id: &req.thread_id,
@@ -6167,6 +6264,13 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
                                                     &seal_segment_message,
                                                 );
                                                 continue;
+                                            }
+                                            if matches!(
+                                                ev_type,
+                                                "system" | "tool_progress" | "tool_use_summary" | "auth_status" | "rate_limit_event"
+                                            ) {
+                                                let child_streams = &mut child_streams;
+                                                emit_claude_notice(&req, &mut claude_notices, &mut claude_calls, child_streams, &mut subagents, &val);
                                             }
                                             match ev_type {
                                                 "control_request" | "control_cancel_request" => {
@@ -6697,6 +6801,14 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
             .as_mut()
             .map(|session| session.usage.finish_turn());
         let finished = !interrupted && stream_error.is_none();
+        let ended = match (interrupted, finished) {
+            (true, _) => "stopped",
+            (_, true) => "completed",
+            _ => "failed",
+        };
+        for notice in claude_notices.finish(ended) {
+            emit_notice(&req, notice);
+        }
         for row in claude_calls.close(finished) {
             emit_tool_row(&req.state, &req.thread_id, &req.turn_id, row);
         }

@@ -31,6 +31,7 @@ pub mod project_agent;
 pub(crate) mod project_agent_documents;
 pub mod project_agent_library;
 pub(crate) mod provider_instances;
+mod claude_notices;
 mod codex_notices;
 mod proposed_plans;
 mod task_lists;

@@ -54,6 +54,10 @@ for line in sys.stdin:
     if "slow" in text or stuck:
         out({"type": "assistant", "message": {"id": "slow", "usage": {"input_tokens": 7, "output_tokens": 1}, "content": [{"type": "text", "text": "working"}]}})
         continue
+    if "emit [" in text:
+        for value in json.loads(text[text.index("["):]): out(value)
+        result()
+        continue
     if "background" in text:
         out({"type": "system", "subtype": "background_tasks_changed", "tasks": [{"task_id": "b1"}]})
     if "login" in text:
@@ -721,4 +725,41 @@ async fn a_tool_row_keeps_what_the_tool_answered() {
     assert_eq!(done["detail"], "Bash: ls");
     assert_eq!(done["data"]["toolCallId"], started["data"]["toolCallId"]);
     assert_eq!(done["data"]["result"]["type"], "tool_result");
+}
+
+#[tokio::test]
+async fn a_background_subagent_reports_how_it_ended() {
+    let f = fixture();
+    let system = |subtype: &str, mut fields: Value| {
+        fields["type"] = json!("system");
+        fields["subtype"] = json!(subtype);
+        fields
+    };
+    let launch = json!({ "type": "tool_use", "id": "ag", "name": "Agent",
+        "input": { "description": "Look", "prompt": "Find it", "run_in_background": true } });
+    let answer = json!({ "type": "tool_result", "tool_use_id": "ag", "content": "launched" });
+    let lines = json!([
+        { "type": "assistant", "message": { "content": [launch] } },
+        system("task_started", json!({ "task_id": "b", "tool_use_id": "ag",
+            "subagent_type": "Explore", "description": "Look", "is_backgrounded": true })),
+        { "type": "user", "tool_use_result": { "status": "async_launched" },
+            "message": { "content": [answer] } },
+        system("task_notification", json!({ "task_id": "b", "status": "completed",
+            "summary": "Found", "usage": { "total_tokens": 9 } })),
+    ]);
+    f.send(&format!("emit {lines}"), json!({})).await;
+    f.wait("agent", |f| f.turns_completed() == 1).await;
+    let ended = &f.payloads("task.completed")[0];
+    assert_eq!(ended["toolUseId"], "ag");
+    assert_eq!(ended["detail"], "Found");
+    let row = &f.payloads("tool.updated")[0];
+    assert_eq!(row["data"]["agentStates"]["ag"]["status"], "completed");
+    let child = {
+        let db = f.state.db.as_ref().unwrap().lock().unwrap();
+        db.list_thread_messages_json(&format!("subagent:{THREAD}:ag"))
+            .unwrap()
+    };
+    assert_eq!(child[0]["text"], "Find it");
+    let types = f.journal_types();
+    assert!(types.iter().any(|kind| kind == "task.completed"));
 }

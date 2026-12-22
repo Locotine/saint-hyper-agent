@@ -14,9 +14,9 @@ use crate::rpc::orchestration::native_subagents::{
     claude_subagent_receiver_data, codex_collab_item, is_claude_subagent_tool,
 };
 
-const MAX_DETAIL_CHARS: usize = 180;
+pub(crate) const MAX_DETAIL_CHARS: usize = 180;
 const MAX_DATA_CHARS: usize = 16_000;
-const MAX_STRING_CHARS: usize = 2_000;
+pub(crate) const MAX_STRING_CHARS: usize = 2_000;
 const TRUNCATED: &str = "__saintTruncated";
 /// How often a running call may update its row; its completion always does.
 const UPDATE_INTERVAL: Duration = Duration::from_secs(1);
@@ -103,7 +103,11 @@ pub(crate) fn call_id(payload: &Value) -> Option<&str> {
 
 /// The tool calls of one Claude conversation that wait for their result.
 #[derive(Default)]
-pub(crate) struct ClaudeCalls(HashMap<String, (String, Value)>);
+pub(crate) struct ClaudeCalls {
+    open: HashMap<String, (String, Value)>,
+    /// Subagents that go on after their launch was answered.
+    agents: HashMap<String, (String, Value)>,
+}
 
 /// A call and its result.
 pub(crate) struct ClaudeResult {
@@ -122,7 +126,7 @@ impl ClaudeCalls {
             input => input.clone(),
         };
         let row = claude_row(Phase::Started, tool, &input, id, Map::new(), "inProgress");
-        self.0.insert(id.to_string(), (tool.to_string(), input));
+        self.open.insert(id.to_string(), (tool.to_string(), input));
         row
     }
 
@@ -130,7 +134,7 @@ impl ClaudeCalls {
     /// for a call this conversation did not make, or one that already has its result.
     pub fn finished(&mut self, block: &Value, structured: &Value) -> Option<ClaudeResult> {
         let id = block["tool_use_id"].as_str()?;
-        let (tool, input) = self.0.remove(id)?;
+        let (tool, input) = self.open.remove(id)?;
         let mut extra = Map::new();
         if is_claude_subagent_tool(&tool)
             && matches!(
@@ -139,6 +143,8 @@ impl ClaudeCalls {
             )
         {
             extra.insert("background".into(), json!(true));
+            self.agents
+                .insert(id.to_string(), (tool.clone(), input.clone()));
         }
         extra.insert("result".into(), block.clone());
         let status = if block["is_error"] == true {
@@ -150,10 +156,35 @@ impl ClaudeCalls {
         Some(ClaudeResult { tool, input, row })
     }
 
+    /// Whether a call still waits for its result.
+    pub fn has(&self, id: &str) -> bool {
+        self.open.contains_key(id)
+    }
+
+    /// Whether an open call launched work described like this.
+    pub fn describes(&self, description: &str) -> bool {
+        self.open
+            .values()
+            .any(|(_, input)| text(&input["description"]) == Some(description))
+    }
+
+    /// What an open launch told its subagent.
+    pub fn brief(&self, id: &str) -> Option<&str> {
+        self.open.get(id)?.1["prompt"].as_str()
+    }
+
+    /// Updates the row of a background subagent with how it ended.
+    pub fn agent_finished(&mut self, id: &str, status: &str) -> Option<ToolRow> {
+        let (tool, input) = self.agents.remove(id)?;
+        let mut extra = Map::new();
+        extra.insert("agentStates".into(), json!({ id: { "status": status } }));
+        claude_row(Phase::Updated, &tool, &input, id, extra, "completed")
+    }
+
     /// Closes the calls the turn left without a result.
     pub fn close(&mut self, finished: bool) -> Vec<ToolRow> {
         let status = if finished { "completed" } else { "failed" };
-        self.0
+        self.open
             .drain()
             .filter_map(|(id, (tool, input))| {
                 let mut extra = Map::new();
@@ -829,7 +860,7 @@ fn acp_item_type(kind: Option<&str>) -> &'static str {
 // Bounds
 // ---------------------------------------------------------------------------
 
-fn cut(value: &str, limit: usize, marker: &str) -> String {
+pub(crate) fn cut(value: &str, limit: usize, marker: &str) -> String {
     if value.chars().count() <= limit {
         return value.to_string();
     }
@@ -846,7 +877,7 @@ struct Limits {
 }
 
 /// Keeps a payload small enough for snapshots: the fields the cards read survive first.
-fn bounded_data(value: &Value) -> Value {
+pub(crate) fn bounded_data(value: &Value) -> Value {
     let size = |value: &Value| value.to_string().chars().count();
     let total = size(value);
     if total <= MAX_DATA_CHARS {
@@ -1006,6 +1037,13 @@ mod tests {
         let result = calls.finished(&json!({ "tool_use_id": "a" }), &launched);
         let row = result.unwrap().row.unwrap();
         assert_eq!(row.payload["data"]["background"], true);
+        let ended = calls.agent_finished("a", "stopped").unwrap();
+        assert_eq!(ended.kind, "tool.updated");
+        assert_eq!(
+            ended.payload["data"]["agentStates"]["a"]["status"],
+            "stopped"
+        );
+        assert_eq!(calls.agent_finished("a", "stopped"), None);
     }
 
     #[test]

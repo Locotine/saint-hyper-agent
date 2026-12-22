@@ -1305,6 +1305,28 @@ impl ChildConversationStreams {
         &self.turn_id
     }
 
+    /// The child thread whose open calls satisfy `matches`.
+    pub(crate) fn caller(
+        &self,
+        matches: impl Fn(&crate::tool_rows::ClaudeCalls) -> bool,
+    ) -> Option<String> {
+        let mut streams = self.streams.iter();
+        let (child, _) = streams.find(|(_, stream)| matches(&stream.calls))?;
+        Some(child.clone())
+    }
+
+    /// How a background subagent ended, on the thread that launched it.
+    pub(crate) fn agent_finished(
+        &mut self,
+        tool_use_id: &str,
+        status: &str,
+    ) -> Option<(String, crate::tool_rows::ToolRow)> {
+        self.streams.iter_mut().find_map(|(child, stream)| {
+            let row = stream.calls.agent_finished(tool_use_id, status)?;
+            Some((child.clone(), row))
+        })
+    }
+
     pub(crate) fn stream(&mut self, child_thread_id: &str) -> &mut ChildConversationStream {
         let turn_id = self.turn_id.clone();
         self.streams

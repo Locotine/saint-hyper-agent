@@ -219,7 +219,10 @@ Cập nhật ngày 22/12/2026. Mục tiêu là Rust hỗ trợ toàn bộ hành 
   - [x] Hàng công cụ (`tool_rows.rs`): Claude, Codex và ACP lưu `itemType`, `status`, `title`, `detail`, `data` như TypeScript, gồm kết quả lệnh và `tool.updated` của ACP. Ảnh do Codex tạo được chèn vào câu trả lời cuối lượt.
     - Khác TypeScript, giữ lại: ACP ghi tối đa một `tool.updated` mỗi giây cho mỗi lệnh gọi; tham số có khóa bí mật bị che trong `detail`; ảnh mà Codex không báo đường dẫn thì không đoán đường dẫn.
     - Chưa có: bản sao ảnh vào thư mục Studio (`studio.outputs.captured`).
-  - [ ] Claude: `task.started`/`updated`/`completed`, `tool.progress`, `tool.summary`, `auth.status`, nén ngữ cảnh, `api_retry`, hook, giới hạn tài khoản.
+  - [x] Claude (`claude_notices.rs`): `task.started`/`progress`/`updated`/`completed`, việc chuyển sang chạy nền, `tool.progress`, `tool.summary`, `auth.status`, nén ngữ cảnh, `api_retry`, hook lỗi, từ chối quyền, đổi model do từ chối, giới hạn tài khoản. Việc của tác tử con nằm trên luồng con của nó.
+    - `account.rate-limited` chỉ được ghi khi trạng thái nằm ở cấp ngoài của sự kiện, như TypeScript; Claude hiện đặt nó trong `rate_limit_info` nên hàng này không xuất hiện ở cả hai bản.
+  - [ ] Claude: workflow (`claudeWorkflowScript.ts`, `claudeWorkflowRuntime.ts`), nối lại tác tử con qua `SendMessage`, sự kiện Monitor, làm mới git khi có `vcs_state_changed`.
+  - [ ] Claude: quan sát bộ nhớ đệm (`claudeCache`).
   - [ ] ACP: chế độ kế hoạch (`session/set_mode`), kế hoạch đề xuất của Droid, Grok, Cursor, Antigravity.
   - [ ] OpenCode và Pi: hiện chạy CLI một lần mỗi lượt, không nối tiếp phiên, không có gateway.
   - Xong khi: mỗi provider có bảng so sánh model, effort, approval, steer, hủy, resume và usage; khác biệt nào giữ lại thì ghi lý do.
