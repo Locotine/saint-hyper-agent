@@ -2315,6 +2315,21 @@ impl SqliteStore {
             .map_err(Into::into)
     }
 
+    /// Whether `thread_id` coordinates a group that is running: enabled, and neither paused nor
+    /// archived.
+    pub fn is_active_project_agent_coordinator(
+        &self,
+        thread_id: &str,
+    ) -> Result<bool, SqliteStoreError> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM project_agent_configs
+             WHERE coordinator_thread_id = ?1 AND enabled = 1
+               AND paused_at IS NULL AND archived_at IS NULL)",
+            params![thread_id],
+            |r| r.get(0),
+        )?)
+    }
+
     /// The hub project that manages `thread_id` as a worker (TypeScript
     /// `findManagedWorkerByThread`).
     pub fn project_agent_managed_worker_project(

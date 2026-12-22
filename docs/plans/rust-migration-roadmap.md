@@ -203,6 +203,13 @@ Cập nhật ngày 22/12/2026. Mục tiêu là Rust hỗ trợ toàn bộ hành 
     - Khác TypeScript: văn bản trả lời và phần suy nghĩ ghi một lần khi khối kết thúc, không ghi từng mẩu `content.delta`; không lưu `raw`.
     - Luồng con của Codex giờ lưu số token theo dạng của Saint thay vì JSON thô của Codex.
     - Bằng chứng: test cả lượt Claude và Codex với CLI giả; 32/32 sự kiện từ các test đó giải mã được bằng schema `ProviderRuntimeEvent`.
+  - [x] Claude xin quyền, đặt câu hỏi và trình kế hoạch (`claude_requests.rs`, `proposed_plans.rs`). Xong ngày 22/12/2026.
+    - Trước đó Rust không nhận yêu cầu `can_use_tool`: ở chế độ hỏi trước khi làm, CLI tự từ chối mọi lệnh cần duyệt; `AskUserQuestion` không tới người dùng.
+    - Nhiều yêu cầu mở cùng lúc được trả lời theo thứ tự bất kỳ. "Cho phép cả phiên" với lệnh và tệp có hiệu lực tới khi tiến trình Claude kết thúc; với tool MCP chỉ theo gợi ý của chính Claude.
+    - `ExitPlanMode` lưu kế hoạch (`thread.proposed-plan-upserted`, `hasActionableProposedPlan`); lượt có `sourceProposedPlan` đánh dấu kế hoạch đã làm. Lượt bị hoàn tác thì xoá kế hoạch của nó.
+    - Mọi provider: khi lượt kết thúc hoặc bị dừng, yêu cầu còn mở phát `approval.resolved` (`cancel`), nên thẻ không bị treo.
+    - Điều phối viên của nhóm đang chạy không phải duyệt tool Saint của chính nó.
+    - Bằng chứng: 5 test cả lượt trong `claude_requests_tests.rs`; CLI 2.1.353 nhận `--permission-prompt-tool stdio`. Chưa chạy lượt Claude thật (W16).
   - Xong khi: mỗi provider có bảng so sánh model, effort, approval, steer, hủy, resume và usage; khác biệt nào giữ lại thì ghi lý do.
 - [ ] **W9. Text generation không cần đăng nhập bằng tệp.** Digest của Project Agent trong Rust từ chối khi Codex không có đăng nhập bằng tệp (`Codex file-based login required for isolated text generation.`). TypeScript vẫn gọi Codex CLI. Kiểm tra lý do cô lập trong Rust còn đúng không, rồi chọn một hành vi và ghi lại.
 - [ ] **W10. Liên kết tin nhắn người dùng với lượt.** TypeScript ghi `turnId: null` cho tin nhắn người dùng và nối lượt qua `pending_message_id`. Rust ghi `turnId` của lượt vào tin nhắn, và `project_agent_wake.rs`, revert (`orchestration.rs`) đang dựa vào giá trị này. Chuyển sang cách của TypeScript cần sửa các chỗ đọc đó trước.

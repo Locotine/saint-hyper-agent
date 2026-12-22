@@ -105,6 +105,18 @@ pub(crate) fn record_message(
     append(db, thread_id, Some(turn_id), created_at, event);
 }
 
+pub(crate) fn record_proposed_plan(
+    db: &SqliteStore,
+    thread_id: &str,
+    turn_id: &str,
+    created_at: &str,
+    markdown: &str,
+) {
+    let payload = json!({ "planMarkdown": markdown });
+    let event = RuntimeEvent::new("turn.proposed.completed", payload);
+    append(db, thread_id, Some(turn_id), created_at, event);
+}
+
 /// Records the settings a running provider session was switched to.
 pub(crate) fn record_configured(
     db: &SqliteStore,
@@ -249,7 +261,7 @@ fn tool_event(completed: bool, summary: &str, item: &Value) -> RuntimeEvent {
 }
 
 /// TypeScript `classifyToolItemType`.
-fn claude_item_type(tool: &str) -> &'static str {
+pub(crate) fn claude_item_type(tool: &str) -> &'static str {
     let name = tool.to_lowercase();
     let has = |parts: &[&str]| parts.iter().any(|part| name.contains(part));
     let native = name

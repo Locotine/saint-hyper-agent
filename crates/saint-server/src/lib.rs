@@ -30,6 +30,7 @@ pub mod project_agent;
 pub(crate) mod project_agent_documents;
 pub mod project_agent_library;
 pub(crate) mod provider_instances;
+mod proposed_plans;
 mod provider_requests;
 mod runtime_journal;
 pub mod provider_runtime;

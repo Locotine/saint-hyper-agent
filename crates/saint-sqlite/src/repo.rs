@@ -1220,7 +1220,59 @@ impl SqliteStore {
                implementation_thread_id = COALESCE(excluded.implementation_thread_id, projection_thread_proposed_plans.implementation_thread_id)",
             params![plan_id, thread_id, turn_id, plan_markdown, created_at, updated_at, implemented_at, implementation_thread_id],
         )?;
+        self.refresh_actionable_plan(thread_id)
+    }
+
+    /// Whether the thread's latest plan still waits to be implemented.
+    fn refresh_actionable_plan(&self, thread_id: &str) -> Result<(), SqliteStoreError> {
+        self.conn.execute(
+            "UPDATE projection_threads SET has_actionable_proposed_plan = COALESCE((
+               SELECT plan.implemented_at IS NULL FROM projection_thread_proposed_plans AS plan
+               JOIN projection_threads AS thread ON thread.thread_id = plan.thread_id
+               WHERE plan.thread_id = ?1
+               ORDER BY CASE WHEN plan.turn_id = thread.latest_turn_id THEN 0 ELSE 1 END,
+                        plan.updated_at DESC, plan.plan_id DESC
+               LIMIT 1), 0)
+             WHERE thread_id = ?1",
+            [thread_id],
+        )?;
         Ok(())
+    }
+
+    /// Records which plan a turn implements.
+    pub fn set_turn_source_plan(
+        &self,
+        thread_id: &str,
+        turn_id: &str,
+        source_thread_id: &str,
+        plan_id: &str,
+    ) -> Result<(), SqliteStoreError> {
+        self.conn.execute(
+            "UPDATE projection_turns
+             SET source_proposed_plan_thread_id = ?3, source_proposed_plan_id = ?4
+             WHERE thread_id = ?1 AND turn_id = ?2",
+            [thread_id, turn_id, source_thread_id, plan_id],
+        )?;
+        Ok(())
+    }
+
+    /// The thread and plan a turn implements.
+    pub fn turn_source_plan(
+        &self,
+        thread_id: &str,
+        turn_id: &str,
+    ) -> Result<Option<(String, String)>, SqliteStoreError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT source_proposed_plan_thread_id, source_proposed_plan_id
+                 FROM projection_turns
+                 WHERE thread_id = ?1 AND turn_id = ?2 AND source_proposed_plan_thread_id IS NOT NULL
+                   AND source_proposed_plan_id IS NOT NULL",
+                [thread_id, turn_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?)
     }
 
     pub fn list_thread_proposed_plans_json(
@@ -3497,7 +3549,12 @@ impl SqliteStore {
                 "DELETE FROM projection_turns WHERE thread_id = ?1 AND turn_id = ?2",
                 params![thread_id, tid],
             )?;
+            self.conn.execute(
+                "DELETE FROM projection_thread_proposed_plans WHERE thread_id = ?1 AND turn_id = ?2",
+                params![thread_id, tid],
+            )?;
         }
+        self.refresh_actionable_plan(thread_id)?;
         Ok(total)
     }
 

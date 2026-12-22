@@ -41,6 +41,60 @@ fn request_kind(request_type: &str) -> &'static str {
     }
 }
 
+/// The canonical request type of a Claude tool (TypeScript `classifyRequestType`). An MCP tool
+/// is always a tool request, whatever its name says: allowing it for the session must not
+/// allow every command or file change.
+pub(crate) fn claude_request_type(tool: &str) -> &'static str {
+    let name = tool.to_lowercase();
+    if tool.starts_with("mcp__") {
+        return "tool_approval";
+    }
+    if name == "read"
+        || ["read file", "view", "grep", "glob", "search"]
+            .iter()
+            .any(|part| name.contains(part))
+    {
+        return "file_read_approval";
+    }
+    match crate::runtime_journal::claude_item_type(tool) {
+        "command_execution" => "command_execution_approval",
+        "file_change" => "file_change_approval",
+        _ => "tool_approval",
+    }
+}
+
+/// What a Claude tool wants to do (TypeScript `summarizeToolRequest`). It is stored with the
+/// card, so credentials are left out of the arguments.
+pub(crate) fn claude_request_detail(tool: &str, input: &Value) -> String {
+    let command = text(&input["command"]).or_else(|| text(&input["cmd"]));
+    if let Some(command) = command {
+        let command: String = command.chars().take(400).collect();
+        return format!("{tool}: {}", command.trim_end());
+    }
+    let shown = crate::thread_diagnostics::sanitize_diagnostic_value(input).to_string();
+    format!("{tool}: {}", truncated(&shown, 400, "..."))
+}
+
+/// Whether allowing one request for the session allows all of them (TypeScript
+/// `approvalSessionGrantWidensSessionPolicy`).
+pub(crate) fn widens_session(request_type: &str) -> bool {
+    matches!(
+        request_kind(request_type),
+        "command" | "file-read" | "file-change"
+    )
+}
+
+/// The summary of an `approval.requested` activity.
+pub(crate) fn approval_summary(request_type: &str) -> &'static str {
+    match request_kind(request_type) {
+        "command" => "Command approval requested",
+        "file-read" => "File-read approval requested",
+        "file-change" => "File-change approval requested",
+        "permissions" => "Permission approval requested",
+        _ => "Tool approval requested",
+    }
+}
+
 fn text(value: &Value) -> Option<&str> {
     value
         .as_str()
@@ -138,6 +192,9 @@ pub(crate) fn approval_requested(
     if let Some(detail) = detail {
         payload["detail"] = json!(truncated(detail, MAX_DETAIL_CHARS, "..."));
     }
+    if params["sessionApprovalAvailable"].is_boolean() {
+        payload["sessionApprovalAvailable"] = params["sessionApprovalAvailable"].clone();
+    }
     match request_type {
         "permissions_approval" => {
             if let Some(profile) = params["permissions"].as_object().filter(|p| !p.is_empty()) {
@@ -148,7 +205,8 @@ pub(crate) fn approval_requested(
             if let Some(title) = text(&params["_meta"]["tool_title"]) {
                 payload["title"] = json!(truncated(title, 128, "... [truncated]"));
             }
-            if let Some(name) = text(&params["_meta"]["tool_name"]) {
+            let name = text(&params["_meta"]["tool_name"]).or_else(|| text(&params["toolName"]));
+            if let Some(name) = name {
                 payload["toolName"] = json!(name);
             }
             if let Some(rows) = tool_params_display(params) {

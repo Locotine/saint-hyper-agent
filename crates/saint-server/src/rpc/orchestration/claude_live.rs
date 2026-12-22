@@ -574,6 +574,8 @@ pub(super) struct ClaudeSession {
     pub fast_mode: Option<Value>,
     /// Background tasks Claude last listed; they can start a turn of their own.
     pub background_tasks: usize,
+    /// The user allowed every command and file change until this process ends.
+    pub allow_all: bool,
     pub mcp: Option<FastToolsMcpTurnConfig>,
     pub cwd: Option<PathBuf>,
     /// The conversation it holds, which the next turn must want to continue.
@@ -866,7 +868,10 @@ async fn wait_idle(
                 let kind = serde_json::from_str::<Value>(line.trim())
                     .ok()
                     .and_then(|v| v["type"].as_str().map(str::to_string));
-                if matches!(kind.as_deref(), Some("assistant" | "stream_event")) {
+                if matches!(
+                    kind.as_deref(),
+                    Some("assistant" | "stream_event" | "control_request")
+                ) {
                     return Idle::Ended(process);
                 }
             }

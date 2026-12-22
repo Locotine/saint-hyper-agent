@@ -28,6 +28,7 @@ use crate::{
 };
 
 pub(crate) mod claude_live;
+mod claude_requests;
 #[cfg(all(test, unix))]
 mod codex_requests_tests;
 pub(crate) mod client_thread_commands;
@@ -36,7 +37,7 @@ pub mod sidechat;
 mod thread_archive;
 pub(crate) mod thread_metadata;
 
-fn now_iso() -> String {
+pub(crate) fn now_iso() -> String {
     Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
@@ -88,7 +89,7 @@ fn emit_shell_event(state: &AppState, event: Value) {
     let _ = state.events.orchestration_shell.send(event);
 }
 
-pub(super) fn emit_shell_thread_upserted(state: &AppState, thread_id: &str, sequence: i64) {
+pub(crate) fn emit_shell_thread_upserted(state: &AppState, thread_id: &str, sequence: i64) {
     let Some(db_mutex) = &state.db else {
         return;
     };
@@ -142,7 +143,7 @@ fn emit_shell_space_upserted(state: &AppState, space_id: &str, sequence: i64) {
     }
 }
 
-pub(super) fn emit_domain_event(
+pub(crate) fn emit_domain_event(
     state: &AppState,
     aggregate_kind: &str,
     stream_id: &str,
@@ -1357,6 +1358,13 @@ pub(crate) async fn dispatch_command_scoped(
                     "ORCHESTRATION_COMMAND_REJECTED",
                 ));
             }
+            let source_proposed_plan = crate::proposed_plans::source_of(&state, thread_id, &payload)
+                .map_err(|detail| {
+                    RpcError::with_code(
+                        format!("Orchestration command invariant failed ({cmd_type}): {detail}"),
+                        "ORCHESTRATION_COMMAND_REJECTED",
+                    )
+                })?;
             // If editing and resending, validate the target message is the latest rollbackable user
             // message, roll back target + subsequent messages/turns, and reset the provider cursor.
             if cmd_type == "thread.message.edit-and-resend" {
@@ -1827,6 +1835,7 @@ pub(crate) async fn dispatch_command_scoped(
                             cwd: effective_cwd,
                             additional_directories,
                             dispatch_origin: dispatch_origin.map(ToString::to_string),
+                            source_proposed_plan,
                         },
                     )
                     .await;
@@ -1912,6 +1921,7 @@ pub(crate) async fn dispatch_command_scoped(
                     None,
                     "[]",
                 );
+                save_source_plan(&db, thread_id, &turn_id, source_proposed_plan.as_ref());
                 let _ = db.update_thread_latest_turn(thread_id, Some(&turn_id), &now);
                 (session_status, session_turn_id) = turn_start_session(
                     Some(&db),
@@ -1965,23 +1975,27 @@ pub(crate) async fn dispatch_command_scoped(
                 None,
             );
 
+            let mut requested = json!({
+                "threadId": thread_id,
+                "messageId": message_id,
+                "modelSelection": effective_model_selection,
+                "assistantDeliveryMode": assistant_delivery_mode,
+                "dispatchMode": dispatch_mode,
+                "dispatchOrigin": dispatch_origin,
+                "runtimeMode": effective_runtime_mode,
+                "interactionMode": effective_interaction_mode,
+                "createdAt": now,
+            });
+            if let Some(source) = source_proposed_plan {
+                requested["sourceProposedPlan"] = source;
+            }
             let _ = emit_caused_domain_event(
                 &state,
                 "thread",
                 thread_id,
                 "thread.turn-start-requested",
                 command_id,
-                json!({
-                    "threadId": thread_id,
-                    "messageId": message_id,
-                    "modelSelection": effective_model_selection,
-                    "assistantDeliveryMode": assistant_delivery_mode,
-                    "dispatchMode": dispatch_mode,
-                    "dispatchOrigin": dispatch_origin,
-                    "runtimeMode": effective_runtime_mode,
-                    "interactionMode": effective_interaction_mode,
-                    "createdAt": now,
-                }),
+                requested,
                 json!({}),
                 Some(&message_event_id),
             );
@@ -3189,6 +3203,19 @@ fn resolve_thread_execution_context(
     )
 }
 
+/// Remembers on the turn's row which proposed plan it implements.
+fn save_source_plan(
+    db: &saint_sqlite::SqliteStore,
+    thread_id: &str,
+    turn_id: &str,
+    source: Option<&Value>,
+) {
+    let Some(source) = source else { return };
+    if let (Some(thread), Some(plan)) = (source["threadId"].as_str(), source["planId"].as_str()) {
+        let _ = db.set_turn_source_plan(thread_id, turn_id, thread, plan);
+    }
+}
+
 pub(crate) async fn cancel_active_turn(state: &AppState, thread_id: &str) -> bool {
     let runtime_canceled = state
         .turn_runtime
@@ -3245,6 +3272,8 @@ fn start_queued_turn_execution(
                 None,
                 "[]",
             );
+            let source = queued.source_proposed_plan.as_ref();
+            save_source_plan(&db, thread_id, &queued.turn_id, source);
             let _ = db.update_thread_latest_turn(thread_id, Some(&queued.turn_id), &now);
             (session_status, session_turn_id) = turn_start_session(
                 Some(&db),
@@ -3266,22 +3295,26 @@ fn start_queued_turn_execution(
         }
     }
 
+    let mut requested = json!({
+        "threadId": thread_id,
+        "messageId": queued.message_id,
+        "modelSelection": queued.model_selection,
+        "dispatchMode": "queue",
+        "dispatchOrigin": queued.dispatch_origin.as_deref().unwrap_or("user"),
+        "runtimeMode": queued.runtime_mode,
+        "interactionMode": queued.interaction_mode,
+        "createdAt": now,
+    });
+    if let Some(source) = queued.source_proposed_plan {
+        requested["sourceProposedPlan"] = source;
+    }
     let _ = emit_domain_event(
         &state,
         "thread",
         thread_id,
         "thread.turn-start-requested",
         queued.command_id.as_deref(),
-        json!({
-            "threadId": thread_id,
-            "messageId": queued.message_id,
-            "modelSelection": queued.model_selection,
-            "dispatchMode": "queue",
-            "dispatchOrigin": queued.dispatch_origin.as_deref().unwrap_or("user"),
-            "runtimeMode": queued.runtime_mode,
-            "interactionMode": queued.interaction_mode,
-            "createdAt": now,
-        }),
+        requested,
     );
     let session_seq = emit_domain_event(
         &state,
@@ -4550,7 +4583,7 @@ fn save_persisted_resume_id(
     }
 }
 
-fn emit_activity(
+pub(crate) fn emit_activity(
     state: &AppState,
     thread_id: &str,
     turn_id: &str,
@@ -4583,6 +4616,7 @@ fn emit_turn_started_activity(
     provider: &str,
     model: Option<&str>,
 ) {
+    crate::proposed_plans::mark_implemented(state, thread_id, turn_id);
     let model = model.map(str::trim).filter(|m| !m.is_empty());
     if let Some(db) = state.db.as_ref().and_then(|db| db.lock().ok()) {
         crate::runtime_journal::record_turn_started(&db, thread_id, turn_id, &now_iso(), model);
@@ -4729,11 +4763,23 @@ fn emit_activity_record(
     );
 }
 
+/// Writes one stream-json line to Claude.
+async fn write_claude_line(
+    pipe: &mut tokio::process::ChildStdin,
+    line: &str,
+) -> Result<(), String> {
+    use tokio::io::AsyncWriteExt;
+    pipe.write_all(line.as_bytes())
+        .await
+        .map_err(|error| error.to_string())?;
+    pipe.flush().await.map_err(|error| error.to_string())
+}
+
 /// Writes a steer message to Claude's stream-json stdin. Returns whether it was delivered.
 async fn write_claude_steer(pipe: &mut tokio::process::ChildStdin, text: &str) -> bool {
-    use tokio::io::AsyncWriteExt;
-    let frame = build_claude_stream_json_user_line(text, &[]);
-    pipe.write_all(frame.as_bytes()).await.is_ok() && pipe.flush().await.is_ok()
+    write_claude_line(pipe, &build_claude_stream_json_user_line(text, &[]))
+        .await
+        .is_ok()
 }
 
 /// TypeScript `CLAUDE_CONTEXT_USAGE_TIMEOUT_MS`.
@@ -5249,6 +5295,8 @@ fn build_provider_command(
                     cmd.arg("--allow-dangerously-skip-permissions");
                 }
             }
+            // Claude asks this process, over its stream, before it does what needs permission.
+            cmd.args(["--permission-prompt-tool", "stdio"]);
             if let Some(mcp) = fast_tools_mcp {
                 if let Some(cfg_path) = &mcp.temp_config_path {
                     cmd.args(["--mcp-config", &cfg_path.to_string_lossy()]);
@@ -5907,6 +5955,7 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
                     context_window: None,
                     fast_mode: None,
                     background_tasks: 0,
+                    allow_all: false,
                     mcp: fast_tools_mcp.take(),
                     generation: claude_generation,
                     cwd: req.cwd.as_ref().map(PathBuf::from),
@@ -5948,6 +5997,19 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
         let mut claude_reusable = false;
         // A login or billing failure: the process keeps the credentials it started with.
         let mut claude_account_error = false;
+        let mut claude_requests = claude_requests::ClaudeRequests::default();
+        let mut claude_surfaced_tools: HashSet<String> = HashSet::new();
+        let asker = claude_requests::Asker {
+            state: &req.state,
+            thread_id: &req.thread_id,
+            turn_id: &req.turn_id,
+            runtime_mode: &req.runtime_mode,
+            allow_saint_tools: provider == "claudeAgent"
+                && req.state.db.as_ref().and_then(|db| db.lock().ok()).is_some_and(|db| {
+                    db.is_active_project_agent_coordinator(&req.thread_id)
+                        .unwrap_or(false)
+                }),
+        };
 
         if let Some(lines) = stdout_lines.as_mut() {
             loop {
@@ -5994,6 +6056,15 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
                         }
                         break;
                     }
+                    (control_id, answer) = claude_requests.answered() => {
+                        let mut never = false;
+                        let allow_all = claude_session.as_mut().map_or(&mut never, |s| &mut s.allow_all);
+                        let reply = claude_requests.reply(&req.runtime_mode, allow_all, &control_id, answer);
+                        if let (Some(reply), Some(pipe)) = (reply, claude_live_stdin.as_mut()) {
+                            let sent = write_claude_line(pipe, &reply.frame).await;
+                            reply.settle(asker, sent);
+                        }
+                    }
                     Some(steer_text) = steer_rx.recv(), if claude_live_stdin.is_some() => {
                         if let Some(ref mut pipe) = claude_live_stdin {
                             if write_claude_steer(pipe, &steer_text).await {
@@ -6033,6 +6104,13 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
                                                 continue;
                                             }
                                             match ev_type {
+                                                "control_request" | "control_cancel_request" => {
+                                                    let allow_all = claude_session.as_ref().is_some_and(|s| s.allow_all);
+                                                    let answer = claude_requests.on_line(asker, allow_all, &val).await;
+                                                    if let (Some(answer), Some(pipe)) = (answer, claude_live_stdin.as_mut()) {
+                                                        let _ = write_claude_line(pipe, &answer).await;
+                                                    }
+                                                }
                                                 "stream_event" => {
                                                     let inner = val.get("event");
                                                     let inner_type = inner.and_then(|e| e.get("type")).and_then(Value::as_str).unwrap_or("");
@@ -6167,6 +6245,11 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
                                                             if btype == "tool_use" {
                                                                 let tool_name = blk.get("name").and_then(Value::as_str).unwrap_or("tool");
                                                                 let input = blk.get("input").cloned().unwrap_or_else(|| json!({}));
+                                                                if claude_requests::is_client_surfaced_tool(tool_name) {
+                                                                    claude_surfaced_tools
+                                                                        .extend(blk["id"].as_str().map(str::to_string));
+                                                                    continue;
+                                                                }
                                                                 let summary = summarize_tool_use(tool_name, &input);
                                                                 emit_activity(
                                                                     &req.state,
@@ -6222,6 +6305,9 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
                                                         for blk in blocks {
                                                             if blk.get("type").and_then(Value::as_str) == Some("tool_result") {
                                                                 let tool_use_id = blk.get("tool_use_id").and_then(Value::as_str);
+                                                                if tool_use_id.is_some_and(|id| claude_surfaced_tools.contains(id)) {
+                                                                    continue;
+                                                                }
                                                                 let is_err = blk.get("is_error").and_then(Value::as_bool).unwrap_or(false);
                                                                 emit_activity(
                                                                     &req.state,
@@ -7569,7 +7655,7 @@ mod ts_parity_tests {
         rt.register_active_turn(&state, id, "old", oneshot::channel().0, None)
             .await;
         let old = rt
-            .register_pending_approval(&state, id, "old", "a")
+            .register_pending_approval(&state, id, "old", "a", "tool_approval")
             .await
             .unwrap();
         assert_eq!(flags(), (true, false));
@@ -7578,13 +7664,13 @@ mod ts_parity_tests {
         assert_eq!(old.await.unwrap(), "cancel");
         assert_eq!(flags(), (false, false));
         let (approval, input) = tokio::join!(
-            rt.register_pending_approval(&state, id, "new", "b"),
+            rt.register_pending_approval(&state, id, "new", "b", "tool_approval"),
             rt.register_pending_user_input(&state, id, "new", "c")
         );
         rt.finish_active_turn(&state, id, "old").await;
         assert!(!rt.cancel_matching_turn(&state, id, Some("old")).await);
         assert!(rt
-            .register_pending_approval(&state, id, "old", "d")
+            .register_pending_approval(&state, id, "old", "d", "tool_approval")
             .await
             .is_none());
         assert_eq!(flags(), (true, true));

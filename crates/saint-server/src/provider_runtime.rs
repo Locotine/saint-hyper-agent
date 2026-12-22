@@ -50,13 +50,16 @@ pub struct QueuedTurnItem {
     pub cwd: Option<String>,
     /// Who sent the queued message; its promotion's `thread.turn-start-requested` carries it.
     pub dispatch_origin: Option<String>,
+    /// The proposed plan the turn implements.
+    pub source_proposed_plan: Option<Value>,
 }
 
 pub struct ActiveTurnControl {
     pub turn_id: String,
     pub cancel_tx: Option<oneshot::Sender<()>>,
     pub steer_tx: Option<mpsc::UnboundedSender<String>>,
-    approvals: HashMap<String, oneshot::Sender<String>>,
+    /// Open approvals by id, with their canonical request type.
+    approvals: HashMap<String, (oneshot::Sender<String>, &'static str)>,
     user_inputs: HashMap<String, oneshot::Sender<Value>>,
 }
 
@@ -80,7 +83,7 @@ fn record_interaction(
         .unwrap_or(false)
 }
 
-fn settle_response(
+pub(crate) fn settle_response(
     state: &AppState,
     thread: &str,
     turn: &str,
@@ -110,6 +113,34 @@ fn settle_response(
     sent
 }
 
+/// Publishes that a request closed without an answer: an approval when it has a request type,
+/// else a question.
+fn emit_withdrawn(
+    state: &AppState,
+    thread_id: &str,
+    turn_id: &str,
+    request_id: &str,
+    request_type: Option<&str>,
+) {
+    let (tone, kind, summary, payload) = match request_type {
+        Some(request_type) => (
+            "approval",
+            "approval.resolved",
+            "Approval resolved",
+            requests::approval_resolved(request_id, request_type, "cancel"),
+        ),
+        None => (
+            "info",
+            "user-input.resolved",
+            "User input submitted",
+            requests::user_input_resolved(request_id, &json!({})),
+        ),
+    };
+    crate::rpc::orchestration::emit_activity(
+        state, thread_id, turn_id, tone, kind, summary, payload,
+    );
+}
+
 impl ActiveTurnControl {
     fn close_pending(mut self, state: &AppState, thread_id: &str) {
         if let Some(db) = state.db.as_ref().and_then(|db| db.lock().ok()) {
@@ -117,8 +148,13 @@ impl ActiveTurnControl {
                 tracing::error!(%error, "Failed to close pending interactions");
             }
         }
-        for (_, tx) in self.approvals.drain() {
+        // Nobody can answer these any more, so their cards have to close.
+        for (request_id, (tx, request_type)) in self.approvals.drain() {
+            emit_withdrawn(state, thread_id, &self.turn_id, &request_id, Some(request_type));
             let _ = tx.send("cancel".to_string());
+        }
+        for (request_id, _) in self.user_inputs.drain() {
+            emit_withdrawn(state, thread_id, &self.turn_id, &request_id, None);
         }
     }
 }
@@ -291,6 +327,7 @@ impl ThreadTurnRuntime {
         thread_id: &str,
         turn_id: &str,
         request_id: &str,
+        request_type: &'static str,
     ) -> Option<oneshot::Receiver<String>> {
         let mut turns = self.active_turns.lock().await;
         let turn = turns
@@ -302,7 +339,8 @@ impl ThreadTurnRuntime {
             return None;
         }
         let (tx, rx) = oneshot::channel();
-        turn.approvals.insert(request_id.to_string(), tx);
+        turn.approvals
+            .insert(request_id.to_string(), (tx, request_type));
         Some(rx)
     }
 
@@ -335,7 +373,7 @@ impl ThreadTurnRuntime {
         ) {
             return false;
         }
-        if entry.remove().send(decision.to_string()).is_err() {
+        if entry.remove().0.send(decision.to_string()).is_err() {
             record_interaction(
                 state,
                 thread_id,
@@ -349,6 +387,35 @@ impl ThreadTurnRuntime {
             return false;
         }
         true
+    }
+
+    /// Closes a request its provider no longer wants answered.
+    pub(crate) async fn withdraw_pending(
+        &self,
+        state: &AppState,
+        thread_id: &str,
+        request_id: &str,
+    ) {
+        let mut turns = self.active_turns.lock().await;
+        let Some(turn) = turns.get_mut(thread_id) else {
+            return;
+        };
+        let request_type = turn.approvals.remove(request_id).map(|(_, kind)| kind);
+        if request_type.is_none() && turn.user_inputs.remove(request_id).is_none() {
+            return;
+        }
+        let kind = if request_type.is_some() {
+            "approval"
+        } else {
+            "userInput"
+        };
+        let decision = request_type.map(|_| "cancel");
+        for (status, decision) in [("responding", decision), ("confirmed", None)] {
+            record_interaction(
+                state, thread_id, &turn.turn_id, kind, request_id, status, decision, None,
+            );
+        }
+        emit_withdrawn(state, thread_id, &turn.turn_id, request_id, request_type);
     }
 
     pub async fn register_pending_user_input(
@@ -1366,6 +1433,7 @@ where
                                                 params.thread_id,
                                                 params.turn_id,
                                                 &approval_req_id,
+                                                request_type,
                                             )
                                             .await else {
                                                 let _ = child.kill().await;
@@ -1386,6 +1454,8 @@ where
                                             ),
                                         );
                                         let decision = tokio::select! {
+                                            // Cancelling also answers the request with "cancel".
+                                            biased;
                                             _ = &mut *cancel_rx => {
                                                 let _ = child.kill().await;
                                                 return AcpTurnOutcome::Interrupted;
@@ -2027,7 +2097,7 @@ where
                                             let Some(rx) = params
                                                 .state
                                                 .turn_runtime
-                                                .register_pending_approval(params.state, params.thread_id, params.turn_id, &req_id)
+                                                .register_pending_approval(params.state, params.thread_id, params.turn_id, &req_id, request_type)
                                                 .await else {
                                                     let _ = child.kill().await;
                                                     return CodexTurnOutcome::Interrupted;
@@ -2052,6 +2122,8 @@ where
                                                 ),
                                             );
                                             tokio::select! {
+                                                // Cancelling also answers the request with "cancel".
+                                                biased;
                                                 _ = &mut *cancel_rx => {
                                                     let _ = child.kill().await;
                                                     return CodexTurnOutcome::Interrupted;

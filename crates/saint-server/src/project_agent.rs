@@ -4060,6 +4060,7 @@ mod tests {
                             all_attachment_paths: vec![],
                             cwd: None,
                             dispatch_origin: None,
+                            source_proposed_plan: None,
                         },
                     )
                     .await;
