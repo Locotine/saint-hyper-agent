@@ -28,6 +28,8 @@ use crate::{
 };
 
 pub(crate) mod claude_live;
+#[cfg(all(test, unix))]
+mod codex_requests_tests;
 pub(crate) mod client_thread_commands;
 pub(crate) mod native_subagents;
 pub mod sidechat;

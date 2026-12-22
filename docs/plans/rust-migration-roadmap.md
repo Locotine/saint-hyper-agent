@@ -192,6 +192,11 @@ Cập nhật ngày 22/12/2026. Mục tiêu là Rust hỗ trợ toàn bộ hành 
     - Claude `message_start`: snapshot từng lần gọi (`normalizeClaudeTokenUsage`, `tokenAccountingVersion: 1`), đo theo context window lớn nhất mà `result` báo trong process. Vẫn giữ `usage` thô vì flow accounting cộng theo lượt.
     - Claude cuối lượt: đọc `get_context_usage` như TS (trước chỉ đọc khi huỷ). Snapshot có `compactsAutomatically`, token đầu vào/cache/đầu ra và `provider`.
     - Còn lệch: summary vẫn là "Context usage updated"/"Claude usage updated" thay vì "Context window updated" của TS (chữ hiển thị, chưa đổi khi chưa được phép). Claude chưa có `claudeCache` (tỉ lệ cache trong Stats và phần xem cache trên web) và chưa có luồng duyệt `canUseTool`.
+  - [x] Yêu cầu duyệt và câu hỏi (`provider_requests.rs`). Xong ngày 22/12/2026.
+    - Lỗi đã sửa: `approval.requested` của Codex thiếu `requestKind`/`requestType`, nên web bỏ qua và không có thẻ duyệt; Rust không phát `approval.resolved`, `user-input.resolved`; câu hỏi tự do (không có lựa chọn) không hiện.
+    - Elicitation MCP không phải duyệt tool được trả `cancel`; câu hỏi không hiển thị được trả lỗi `-32602`; method lạ trả `-32601`. Trước đó Codex có thể chờ mãi.
+    - Bằng chứng: test cả lượt `codex_requests_reach_the_user_and_unrenderable_ones_are_answered` với app-server giả, và 5 test đơn vị.
+    - Khác TypeScript: dòng `approval.requested` giữ summary hiện có (lệnh hoặc lý do) thay vì "Command approval requested".
   - Xong khi: mỗi provider có bảng so sánh model, effort, approval, steer, hủy, resume và usage; khác biệt nào giữ lại thì ghi lý do.
 - [ ] **W9. Text generation không cần đăng nhập bằng tệp.** Digest của Project Agent trong Rust từ chối khi Codex không có đăng nhập bằng tệp (`Codex file-based login required for isolated text generation.`). TypeScript vẫn gọi Codex CLI. Kiểm tra lý do cô lập trong Rust còn đúng không, rồi chọn một hành vi và ghi lại.
 - [ ] **W10. Liên kết tin nhắn người dùng với lượt.** TypeScript ghi `turnId: null` cho tin nhắn người dùng và nối lượt qua `pending_message_id`. Rust ghi `turnId` của lượt vào tin nhắn, và `project_agent_wake.rs`, revert (`orchestration.rs`) đang dựa vào giá trị này. Chuyển sang cách của TypeScript cần sửa các chỗ đọc đó trước.

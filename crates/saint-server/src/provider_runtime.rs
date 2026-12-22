@@ -24,6 +24,7 @@ use tokio::{
 };
 use uuid::Uuid;
 
+use crate::provider_requests as requests;
 use crate::rpc::orchestration::native_subagents::{
     handle_codex_child_notification, ChildConversationStreams, CodexConversationRouter,
     CodexNotificationTarget, NativeSubagentMaterializer,
@@ -1346,6 +1347,11 @@ where
                                         .and_then(Value::as_array)
                                         .cloned()
                                         .unwrap_or_default();
+                                    let request = val.get("params").cloned().unwrap_or(Value::Null);
+                                    let request_type = requests::acp_request_type(
+                                        request.pointer("/toolCall/kind").and_then(Value::as_str),
+                                    );
+                                    let mut answered: Option<String> = None;
                                     let approval_req_id = format!("apr-{}", Uuid::new_v4());
                                     let outcome = if params.runtime_mode == "approval-required" {
                                         let title = val
@@ -1372,11 +1378,12 @@ where
                                             "approval",
                                             "approval.requested",
                                             title,
-                                            json!({
-                                                "requestId": approval_req_id,
-                                                "requestKind": "tool",
-                                                "detail": val.get("params").cloned().unwrap_or(Value::Null),
-                                            }),
+                                            requests::approval_requested(
+                                                &approval_req_id,
+                                                request_type,
+                                                Some(&requests::acp_request_detail(&request)),
+                                                &request,
+                                            ),
                                         );
                                         let decision = tokio::select! {
                                             _ = &mut *cancel_rx => {
@@ -1385,7 +1392,9 @@ where
                                             }
                                             res = rx => res.unwrap_or_else(|_| "decline".to_string()),
                                         };
-                                        acp_permission_outcome(&decision, &options)
+                                        let outcome = acp_permission_outcome(&decision, &options);
+                                        answered = Some(decision);
+                                        outcome
                                     } else {
                                         acp_permission_outcome("accept", &options)
                                     };
@@ -1403,6 +1412,17 @@ where
                                     ) {
                                         let _ = child.kill().await;
                                         return AcpTurnOutcome::Failed(error);
+                                    }
+                                    if let Some(decision) = answered {
+                                        emit_act(
+                                            params.state,
+                                            params.thread_id,
+                                            params.turn_id,
+                                            "approval",
+                                            "approval.resolved",
+                                            "Approval resolved",
+                                            requests::approval_resolved(&approval_req_id, request_type, &decision),
+                                        );
                                     }
                                 }
                                 continue;
@@ -1980,6 +2000,26 @@ where
                                 | "item/permissions/requestApproval"
                                 | "mcpServer/elicitation/request" => {
                                     if let Some(id_val) = rpc_id {
+                                        let request = val.get("params").cloned().unwrap_or(Value::Null);
+                                        if method == requests::ELICITATION && !requests::is_mcp_tool_approval(&request) {
+                                            // A form or URL prompt, which no card can show.
+                                            let _ = send_rpc(&mut stdin, json!({
+                                                "jsonrpc": "2.0",
+                                                "id": id_val,
+                                                "result": requests::codex_approval_result(method, &request, "cancel"),
+                                            })).await;
+                                            emit_act(
+                                                params.state,
+                                                params.thread_id,
+                                                params.turn_id,
+                                                "error",
+                                                "runtime.error",
+                                                "Saint declined an MCP elicitation it cannot render yet.",
+                                                json!({ "provider": "codex" }),
+                                            );
+                                            continue;
+                                        }
+                                        let request_type = requests::codex_request_type(method);
                                         let req_id = format!("apr-{}", Uuid::new_v4());
                                         let decision = if params.runtime_mode == "full-access" {
                                             "accept".to_string()
@@ -2004,11 +2044,12 @@ where
                                                 "approval",
                                                 "approval.requested",
                                                 summary,
-                                                json!({
-                                                    "requestId": req_id,
-                                                    "method": method,
-                                                    "detail": val.get("params").cloned().unwrap_or(Value::Null),
-                                                }),
+                                                requests::approval_requested(
+                                                    &req_id,
+                                                    request_type,
+                                                    requests::codex_request_detail(&request).as_deref(),
+                                                    &request,
+                                                ),
                                             );
                                             tokio::select! {
                                                 _ = &mut *cancel_rx => {
@@ -2018,21 +2059,7 @@ where
                                                 res = rx => res.unwrap_or_else(|_| "decline".to_string()),
                                             }
                                         };
-                                        let result_body = if method == "item/permissions/requestApproval" {
-                                            let perms = if matches!(decision.as_str(), "accept" | "acceptForSession") {
-                                                val.pointer("/params/permissions").cloned().unwrap_or_else(|| json!({}))
-                                            } else {
-                                                json!({})
-                                            };
-                                            json!({
-                                                "permissions": perms,
-                                                "scope": if decision == "acceptForSession" { "session" } else { "turn" },
-                                            })
-                                        } else if method == "mcpServer/elicitation/request" {
-                                            json!({ "action": if matches!(decision.as_str(), "accept" | "acceptForSession") { "accept" } else { "decline" } })
-                                        } else {
-                                            json!({ "decision": decision })
-                                        };
+                                        let result_body = requests::codex_approval_result(method, &request, &decision);
                                         let sent = send_rpc(&mut stdin, json!({
                                             "jsonrpc": "2.0",
                                             "id": id_val,
@@ -2045,10 +2072,42 @@ where
                                             let _=child.kill().await;
                                             return CodexTurnOutcome::Failed(error);
                                         }
+                                        if params.runtime_mode != "full-access" {
+                                            emit_act(
+                                                params.state,
+                                                params.thread_id,
+                                                params.turn_id,
+                                                "approval",
+                                                "approval.resolved",
+                                                "Approval resolved",
+                                                requests::approval_resolved(&req_id, request_type, &decision),
+                                            );
+                                        }
                                     }
                                 }
                                 "item/tool/requestUserInput" => {
                                     if let Some(id_val) = rpc_id {
+                                        let Some(questions) = requests::codex_questions(&val["params"]) else {
+                                            // Codex would wait forever for a question nobody can see.
+                                            let _ = send_rpc(&mut stdin, json!({
+                                                "jsonrpc": "2.0",
+                                                "id": id_val,
+                                                "error": {
+                                                    "code": -32602,
+                                                    "message": "item/tool/requestUserInput did not include a renderable question.",
+                                                },
+                                            })).await;
+                                            emit_act(
+                                                params.state,
+                                                params.thread_id,
+                                                params.turn_id,
+                                                "error",
+                                                "runtime.error",
+                                                "Codex asked a question Saint could not render, so it was declined.",
+                                                json!({ "provider": "codex" }),
+                                            );
+                                            continue;
+                                        };
                                         let req_id = format!("uin-{}", Uuid::new_v4());
                                         let Some(rx) = params
                                             .state
@@ -2067,7 +2126,7 @@ where
                                             "Codex requested user input",
                                             json!({
                                                 "requestId": req_id,
-                                                "questions": val.pointer("/params/questions").cloned().unwrap_or_else(|| json!([])),
+                                                "questions": questions,
                                             }),
                                         );
                                         let answers = tokio::select! {
@@ -2095,6 +2154,15 @@ where
                                             let _=child.kill().await;
                                             return CodexTurnOutcome::Failed(error);
                                         }
+                                        emit_act(
+                                            params.state,
+                                            params.thread_id,
+                                            params.turn_id,
+                                            "info",
+                                            "user-input.resolved",
+                                            "User input submitted",
+                                            requests::user_input_resolved(&req_id, &answers),
+                                        );
                                     }
                                 }
                                 "item/agentMessage/delta" => {
@@ -2241,7 +2309,18 @@ where
                                     }
                                     return CodexTurnOutcome::Completed;
                                 }
-                                _ => {}
+                                _ => {
+                                    if let Some(id_val) = rpc_id {
+                                        let _ = send_rpc(&mut stdin, json!({
+                                            "jsonrpc": "2.0",
+                                            "id": id_val,
+                                            "error": {
+                                                "code": -32601,
+                                                "message": format!("Unsupported server request: {method}"),
+                                            },
+                                        })).await;
+                                    }
+                                }
                             }
                             continue;
                         }

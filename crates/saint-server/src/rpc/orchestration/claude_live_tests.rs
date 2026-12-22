@@ -70,9 +70,9 @@ for line in sys.stdin:
 note("eof", None)
 "#;
 
-struct Fixture {
-    state: Arc<AppState>,
-    root: PathBuf,
+pub(in crate::rpc::orchestration) struct Fixture {
+    pub state: Arc<AppState>,
+    pub root: PathBuf,
     cli: PathBuf,
 }
 
@@ -82,19 +82,34 @@ impl Drop for Fixture {
     }
 }
 
-const THREAD: &str = "t-claude";
+pub(in crate::rpc::orchestration) const THREAD: &str = "t-claude";
 
 fn fixture() -> Fixture {
+    provider_fixture(
+        "claudeAgent",
+        "claude-sonnet-5-5",
+        FAKE_CLAUDE,
+        "full-access",
+    )
+}
+
+/// A thread of `provider` whose CLI is `script`.
+pub(in crate::rpc::orchestration) fn provider_fixture(
+    provider: &str,
+    model: &str,
+    script: &str,
+    runtime_mode: &str,
+) -> Fixture {
     let (mut state, root) = crate::rpc::features::tests::test_state();
     // A port turns the gateway on; nothing listens, and the fake CLI never connects.
     Arc::make_mut(&mut Arc::get_mut(&mut state).unwrap().config).port = 9;
-    let cli = root.join("claude");
-    std::fs::write(&cli, FAKE_CLAUDE).unwrap();
+    let cli = root.join("cli");
+    std::fs::write(&cli, script).unwrap();
     std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
     std::fs::create_dir_all(state.config.settings_path.parent().unwrap()).unwrap();
     std::fs::write(
         &state.config.settings_path,
-        json!({ "providers": { "claudeAgent": { "binaryPath": cli } } }).to_string(),
+        json!({ "providers": { provider: { "binaryPath": cli } } }).to_string(),
     )
     .unwrap();
     let workspace = root.join("ws");
@@ -109,9 +124,9 @@ fn fixture() -> Fixture {
         .upsert_thread(
             THREAD,
             "p-1",
-            "Claude thread",
-            &json!({ "provider": "claudeAgent", "model": "claude-sonnet-5-5" }).to_string(),
-            "full-access",
+            "Provider thread",
+            &json!({ "provider": provider, "model": model }).to_string(),
+            runtime_mode,
             "default",
             None,
             workspace.to_str(),
@@ -125,7 +140,7 @@ fn fixture() -> Fixture {
 
 impl Fixture {
     /// Sends a prompt; `extra` overrides fields of the command.
-    async fn send(&self, text: &str, extra: Value) {
+    pub async fn send(&self, text: &str, extra: Value) {
         let id = Uuid::new_v4().to_string();
         let mut command = json!({
             "type": "thread.turn.start",
@@ -141,7 +156,7 @@ impl Fixture {
         dispatch_command(self.state.clone(), command).await.unwrap();
     }
 
-    async fn wait(&self, what: &str, ready: impl Fn(&Self) -> bool) {
+    pub async fn wait(&self, what: &str, ready: impl Fn(&Self) -> bool) {
         for _ in 0..1500 {
             if ready(self) {
                 return;
@@ -151,7 +166,7 @@ impl Fixture {
         panic!("timed out waiting for {what}: {:?}", self.trace(0));
     }
 
-    fn turns_completed(&self) -> usize {
+    pub fn turns_completed(&self) -> usize {
         self.payloads("checkpoint.captured").len()
     }
 
@@ -178,7 +193,7 @@ impl Fixture {
             .clone()
     }
 
-    fn payloads(&self, kind: &str) -> Vec<Value> {
+    pub fn payloads(&self, kind: &str) -> Vec<Value> {
         self.events()
             .iter()
             .map(|event| event["payload"]["activity"].clone())
@@ -215,7 +230,7 @@ impl Fixture {
             .collect()
     }
 
-    fn log(&self, kind: &str) -> Vec<(u64, Value)> {
+    pub fn log(&self, kind: &str) -> Vec<(u64, Value)> {
         std::fs::read_to_string(format!("{}.log", self.cli.display()))
             .unwrap_or_default()
             .lines()
