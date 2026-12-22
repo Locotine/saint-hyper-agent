@@ -3163,6 +3163,51 @@ pub(crate) async fn library_add(
     Ok(result)
 }
 
+/// `/api/library/upload`: saves a file under the library's own history, so a file of the same
+/// name can be restored.
+pub(crate) async fn library_upload(
+    state: &AppState,
+    project_id: &str,
+    directory: &str,
+    name: &str,
+    body: &[u8],
+) -> Result<Value, RpcError> {
+    if lib::normalize_library_relative_path(name)? != name || name.contains('/') {
+        return Err(RpcError::with_code(
+            "Library upload name must be a file name, not a path.",
+            "INVALID",
+        ));
+    }
+    let relative_path = match directory {
+        "" => name.to_string(),
+        directory => format!("{}/{name}", lib::normalize_library_relative_path(directory)?),
+    };
+    let root_lock = state.library_locks.project_root_lock(project_id).await;
+    let _rg = root_lock.lock().await;
+    let resolved = resolve_group_library(state, project_id)?;
+    let q_lock = state.library_locks.queue_lock(&resolved.root).await;
+    let _qg = q_lock.lock().await;
+    lib::ensure_library_repo(&resolved.root, project_id, resolved.is_managed).await?;
+    let target = lib::resolve_create_target_within_root(&resolved.root, &relative_path)?;
+    crate::keybindings::write_file_atomically(&target, body)
+        .map_err(|e| RpcError::new(format!("Failed to save library file: {e}")))?;
+    lib::commit_library_change(&resolved.root, &format!("Add {relative_path}")).await?;
+    let (locks, root) = (state.library_locks.clone(), resolved.root.clone());
+    tokio::spawn(async move {
+        let q_lock = locks.queue_lock(&root).await;
+        let _qg = q_lock.lock().await;
+        let remote = resolved.remote_url.as_deref();
+        lib::push_library_if_configured(&root, remote, resolved.push_on_change).await;
+    });
+    Ok(json!({
+        "name": name,
+        "relativePath": relative_path,
+        "kind": "file",
+        "sizeBytes": body.len(),
+        "modifiedAt": now_iso(),
+    }))
+}
+
 async fn handle_library_mkdir(state: &AppState, params: Value) -> Result<Value, RpcError> {
     let project_id = req_str(&params, "projectId")?;
     let relative_path = req_str(&params, "relativePath")?;
@@ -3344,6 +3389,35 @@ mod tests {
         }
         let names: Vec<&str> = roots.iter().filter_map(|r| r.rsplit('/').next()).collect();
         assert_eq!(names, ["doi-hub-thu", "doi-hub-thu-2", "group"]);
+        let _ = std::fs::remove_dir_all(tmp);
+    }
+
+    #[tokio::test]
+    async fn an_uploaded_file_joins_the_library_history() {
+        let (state, tmp) = isolated_state();
+        configured_hub(&state, &tmp).await;
+        let upload = |directory: &'static str, name: &'static str, body: &'static str| {
+            let state = state.clone();
+            async move { library_upload(&state, "hub-1", directory, name, body.as_bytes()).await }
+        };
+        upload("Notes", "a.txt", "one").await.unwrap();
+        let entry = upload("Notes", "a.txt", "two").await.unwrap();
+        assert_eq!(entry["relativePath"], "Notes/a.txt");
+        let path = json!({ "projectId": "hub-1", "relativePath": "Notes/a.txt" });
+        let history = handle_library_history(&state, path).await.unwrap();
+        assert_eq!(history["commits"].as_array().unwrap().len(), 2, "{history}");
+        let root = PathBuf::from(history["root"].as_str().unwrap());
+        assert_eq!(std::fs::read(root.join("Notes/a.txt")).unwrap(), b"two");
+        for (directory, name) in [
+            (".git/hooks", "post-commit"),
+            ("", ".git/hooks/post-commit"),
+            ("..", "a.txt"),
+            ("", "Notes/b.txt"),
+        ] {
+            let refused = upload(directory, name, "bad").await;
+            assert!(refused.is_err(), "{directory} {name}");
+        }
+        assert!(!root.join(".git/hooks/post-commit").exists());
         let _ = std::fs::remove_dir_all(tmp);
     }
 

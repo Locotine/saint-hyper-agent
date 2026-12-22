@@ -623,11 +623,6 @@ pub fn build_router(state: AppState) -> Router {
                 post(http_native::post_desktop_shutdown),
             )
             .route(
-                "/api/desktop/computer/emergency-stop",
-                post(http_native::post_computer_emergency_stop)
-                    .options(http_native::options_cors_preflight),
-            )
-            .route(
                 "/api/html-preview/{*path}",
                 get(http_native::get_html_preview),
             )

@@ -52,6 +52,16 @@ fn voice_codex_target(
     })
 }
 
+/// `server.transcribeVoice`, which the web sends to `/api/voice/transcribe`.
+pub(crate) async fn transcribe_voice(state: &AppState, payload: &Value) -> Result<Value, RpcError> {
+    // TS admits the upload before resolving the instance, so a full gate fails fast without
+    // touching Codex.
+    let _permit = crate::voice_transcription::acquire_upload_permit()?;
+    let target = voice_codex_target(state, payload)?;
+    let clip = crate::voice_transcription::parse_clip_input(payload)?;
+    crate::voice_transcription::transcribe_voice(&target, &clip).await
+}
+
 fn codex_models(rows: &[Value]) -> Vec<Value> {
     fn field<'a>(row: &'a Value, keys: &[&str]) -> Option<&'a str> {
         keys.iter()
@@ -1067,17 +1077,7 @@ pub async fn handle(
             Ok(target) => crate::voice_transcription::prewarm_voice(&target).await,
             Err(error) => Err(error),
         }),
-        "server.transcribeVoice" => RpcOutcome::Unary(
-            async {
-                // TS admits the upload before resolving the instance, so a full
-                // gate fails fast without touching Codex.
-                let _permit = crate::voice_transcription::acquire_upload_permit()?;
-                let target = voice_codex_target(&state, &payload)?;
-                let clip = crate::voice_transcription::parse_clip_input(&payload)?;
-                crate::voice_transcription::transcribe_voice(&target, &clip).await
-            }
-            .await,
-        ),
+        "server.transcribeVoice" => RpcOutcome::Unary(transcribe_voice(&state, &payload).await),
         "server.consumeCodexResetCredit" => {
             let account_id = payload
                 .get("accountId")

@@ -12,6 +12,7 @@ use std::{
     sync::Arc,
 };
 
+use base64::Engine as _;
 use axum::{
     body::Body,
     extract::{Query, State},
@@ -437,6 +438,89 @@ pub async fn get_ws_negotiate(
     resp
 }
 
+fn error_response(status: StatusCode, message: &str, headers: &HeaderMap) -> Response {
+    let mut resp = (status, Json(json!({ "error": message }))).into_response();
+    attach_dev_cors_headers(&mut resp, headers);
+    resp
+}
+
+/// The answer to an upload that may not happen. A page of any other site can post here from the
+/// user's browser, also when this server asks nobody to sign in, so its origin is checked first.
+fn upload_denied(
+    state: &AppState,
+    headers: &HeaderMap,
+    query: Option<&str>,
+    owner_only: bool,
+) -> Option<Response> {
+    if auth::should_reject_untrusted_origin(headers, &state.config) {
+        let message = "Trusted request origin required.";
+        return Some(error_response(StatusCode::FORBIDDEN, message, headers));
+    }
+    if !state.config.requires_auth() {
+        return None;
+    }
+    let Some(session) = auth::authenticate_request(state, headers, query) else {
+        return Some(unauthorized_response(headers));
+    };
+    let message = "Owner authorization is required for this operation.";
+    (owner_only && session.role != "owner")
+        .then(|| error_response(StatusCode::FORBIDDEN, message, headers))
+}
+
+/// TypeScript `isPlainUploadFileName`: one path segment.
+fn is_plain_upload_name(name: &str) -> bool {
+    (1..=255).contains(&name.encode_utf16().count())
+        && name.trim() == name
+        && !matches!(name, "." | "..")
+        && !name.contains(['/', '\\', '\0'])
+}
+
+/// Writes an upload under the first free name (`a.pdf`, `a (1).pdf`, ...) and returns that name.
+fn write_new_file(
+    cwd: &Path,
+    directory: &str,
+    name: &str,
+    body: &[u8],
+) -> Result<String, (StatusCode, String)> {
+    use std::io::Write;
+    let path = Path::new(name);
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    let ext = path
+        .extension()
+        .map(|ext| format!(".{}", ext.to_string_lossy()))
+        .unwrap_or_default();
+    let others = (1..1000).map(|index| format!("{stem} ({index}){ext}"));
+    for candidate in std::iter::once(name.to_string()).chain(others) {
+        let relative = match directory {
+            "" => candidate,
+            directory => format!("{directory}/{candidate}"),
+        };
+        let target = resolve_contained_path(cwd, &relative)
+            .map_err(|message| (StatusCode::BAD_REQUEST, message.to_string()))?;
+        let failed = |error: std::io::Error| {
+            let message = format!("Failed to write uploaded file: {error}");
+            (StatusCode::INTERNAL_SERVER_ERROR, message)
+        };
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent).map_err(failed)?;
+        }
+        let mut options = std::fs::OpenOptions::new();
+        match options.write(true).create_new(true).open(&target) {
+            Ok(mut file) => {
+                file.write_all(body).map_err(|error| {
+                    let _ = std::fs::remove_file(&target);
+                    failed(error)
+                })?;
+                return Ok(relative);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(failed(error)),
+        }
+    }
+    let message = format!("Too many files are already named like '{name}'.");
+    Err((StatusCode::INTERNAL_SERVER_ERROR, message))
+}
+
 pub async fn post_workspace_upload(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -444,107 +528,43 @@ pub async fn post_workspace_upload(
     Query(params): Query<HashMap<String, String>>,
     body: axum::body::Bytes,
 ) -> Response {
-    if !is_authorized(&state, &headers, uri.query()) {
-        return unauthorized_response(&headers);
+    if let Some(denied) = upload_denied(&state, &headers, uri.query(), true) {
+        return denied;
     }
-    let Some(cwd) = params.get("cwd").filter(|s| !s.trim().is_empty()) else {
-        let mut resp = (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "Missing cwd query parameter." })),
-        )
-            .into_response();
+    let param = |key: &str| params.get(key).map(String::as_str).unwrap_or_default();
+    let cwd = param("cwd").trim().to_string();
+    let name = param("name").to_string();
+    if !Path::new(&cwd).is_absolute() || !is_plain_upload_name(&name) {
+        let message = "Workspace upload metadata is invalid.";
+        return error_response(StatusCode::BAD_REQUEST, message, &headers);
+    }
+    let own = cwd.clone();
+    let denied = crate::client_access::http_access_denied(&state, &params, move |access| {
+        access.may_use_path(&own)
+    });
+    if let Some(mut resp) = denied.await {
         attach_dev_cors_headers(&mut resp, &headers);
         return resp;
-    };
-    {
-        let cwd = cwd.trim().to_string();
-        if let Some(mut resp) =
-            crate::client_access::http_access_denied(&state, &params, move |access| {
-                access.may_use_path(&cwd)
-            })
-            .await
-        {
+    }
+    let directory = param("directory").trim().trim_matches('/').to_string();
+    let size = body.len();
+    let written = tokio::task::spawn_blocking(move || {
+        write_new_file(Path::new(&cwd), &directory, &name, &body)
+    });
+    match written.await {
+        Ok(Ok(relative)) => {
+            let saved = json!({ "relativePath": relative, "sizeBytes": size });
+            let mut resp = (StatusCode::CREATED, Json(saved)).into_response();
             attach_dev_cors_headers(&mut resp, &headers);
-            return resp;
+            resp
         }
-    }
-    let name = params
-        .get("name")
-        .or_else(|| params.get("relativePath"))
-        .map(String::as_str)
-        .unwrap_or("upload.bin");
-    let target_dir = params
-        .get("directory")
-        .or_else(|| params.get("dir"))
-        .map(String::as_str)
-        .unwrap_or("");
-    let relative = if target_dir.is_empty() {
-        name.to_string()
-    } else {
-        format!(
-            "{}/{}",
-            target_dir.trim_matches('/'),
-            name.trim_start_matches('/')
-        )
-    };
-    let mut target = match resolve_contained_path(Path::new(cwd), &relative) {
-        Ok(p) => p,
-        Err(msg) => {
-            let mut resp = (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))).into_response();
-            attach_dev_cors_headers(&mut resp, &headers);
-            return resp;
-        }
-    };
-    let mut final_relative = relative;
-    if target.exists() {
-        let stem = target
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("upload")
-            .to_string();
-        let ext = target
-            .extension()
-            .and_then(|s| s.to_str())
-            .map(|e| format!(".{e}"))
-            .unwrap_or_default();
-        if let Some(parent) = target.parent() {
-            for idx in 1..1000u32 {
-                let candidate_name = format!("{stem} ({idx}){ext}");
-                let candidate = parent.join(&candidate_name);
-                if !candidate.exists() {
-                    target = candidate;
-                    final_relative = if target_dir.is_empty() {
-                        candidate_name
-                    } else {
-                        format!("{}/{}", target_dir.trim_matches('/'), candidate_name)
-                    };
-                    break;
-                }
-            }
-        }
-    }
-    if let Some(parent) = target.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    if let Err(err) = tokio::fs::write(&target, &body).await {
-        let mut resp = (
+        Ok(Err((status, message))) => error_response(status, &message, &headers),
+        Err(error) => error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": format!("Failed to write uploaded file: {err}") })),
-        )
-            .into_response();
-        attach_dev_cors_headers(&mut resp, &headers);
-        return resp;
+            &error.to_string(),
+            &headers,
+        ),
     }
-    let mut resp = (
-        StatusCode::CREATED,
-        Json(json!({
-            "relativePath": final_relative,
-            "sizeBytes": body.len(),
-        })),
-    )
-        .into_response();
-    attach_dev_cors_headers(&mut resp, &headers);
-    resp
 }
 
 pub async fn get_workspace_download(
@@ -1277,8 +1297,8 @@ pub async fn post_attachment_upload(
     Query(params): Query<HashMap<String, String>>,
     body: axum::body::Bytes,
 ) -> Response {
-    if !is_authorized(&state, &headers, uri.query()) {
-        return unauthorized_response(&headers);
+    if let Some(denied) = upload_denied(&state, &headers, uri.query(), false) {
+        return denied;
     }
     let thread_id = params
         .get("threadId")
@@ -1479,17 +1499,8 @@ pub async fn post_attachment_cancel(
     uri: axum::http::Uri,
     body: axum::body::Bytes,
 ) -> Response {
-    if !is_authorized(&state, &headers, uri.query()) {
-        return unauthorized_response(&headers);
-    }
-    if auth::should_reject_untrusted_origin(&headers, &state.config) {
-        let mut resp = (
-            StatusCode::FORBIDDEN,
-            Json(json!({ "error": "Trusted request origin required." })),
-        )
-            .into_response();
-        attach_dev_cors_headers(&mut resp, &headers);
-        return resp;
+    if let Some(denied) = upload_denied(&state, &headers, uri.query(), false) {
+        return denied;
     }
     if body.len() > MAX_CANCEL_BODY_BYTES {
         let mut resp = (
@@ -1977,101 +1988,41 @@ pub async fn post_library_upload(
     Query(params): Query<HashMap<String, String>>,
     body: axum::body::Bytes,
 ) -> Response {
-    if !is_authorized(&state, &headers, uri.query()) {
-        return unauthorized_response(&headers);
+    if let Some(denied) = upload_denied(&state, &headers, uri.query(), true) {
+        return denied;
     }
-    let Some(project_id) = params
-        .get("projectId")
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-    else {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "Missing projectId query parameter." })),
-        )
-            .into_response();
-    };
-    {
-        let owner_project = project_id.to_string();
-        if let Some(mut resp) =
-            crate::client_access::http_access_denied(&state, &params, move |access| {
-                access.may_use_project(&owner_project)
-            })
-            .await
-        {
-            attach_dev_cors_headers(&mut resp, &headers);
-            return resp;
-        }
+    let param = |key: &str| params.get(key).map(String::as_str).unwrap_or_default();
+    let (project_id, name) = (param("projectId").trim().to_string(), param("name"));
+    if project_id.is_empty() || name.is_empty() {
+        let message = "Library upload metadata is invalid.";
+        return error_response(StatusCode::BAD_REQUEST, message, &headers);
     }
-    let name = params
-        .get("name")
-        .map(String::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or("upload.bin");
-    let sub_dir = params
-        .get("relativePath")
-        .or_else(|| params.get("dir"))
-        .map(String::as_str)
-        .unwrap_or("");
-    let relative = if sub_dir.is_empty() {
-        name.to_string()
-    } else {
-        format!(
-            "{}/{}",
-            sub_dir.trim_matches('/'),
-            name.trim_start_matches('/')
-        )
-    };
-    let lib_root = match crate::project_agent_library::resolve_library_root(
-        &state.config.state_dir,
-        project_id,
-        None,
-    ) {
-        Ok(root) => root,
-        Err(err) => {
-            let mut resp = (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "error": err.message })),
-            )
-                .into_response();
-            attach_dev_cors_headers(&mut resp, &headers);
-            return resp;
-        }
-    };
-    let _ = std::fs::create_dir_all(&lib_root);
-    let target = match resolve_contained_path(&lib_root, &relative) {
-        Ok(p) => p,
-        Err(msg) => {
-            let mut resp = (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))).into_response();
-            attach_dev_cors_headers(&mut resp, &headers);
-            return resp;
-        }
-    };
-    if let Some(parent) = target.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    if let Err(err) = tokio::fs::write(&target, &body).await {
-        let mut resp = (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": format!("Failed to save library file: {err}") })),
-        )
-            .into_response();
+    let own = project_id.clone();
+    let denied = crate::client_access::http_access_denied(&state, &params, move |access| {
+        access.may_use_project(&own)
+    });
+    if let Some(mut resp) = denied.await {
         attach_dev_cors_headers(&mut resp, &headers);
         return resp;
     }
-    let mut resp = (
-        StatusCode::CREATED,
-        Json(json!({
-            "name": name,
-            "relativePath": relative,
-            "kind": "file",
-            "sizeBytes": body.len(),
-            "modifiedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-        })),
-    )
-        .into_response();
-    attach_dev_cors_headers(&mut resp, &headers);
-    resp
+    let directory = param("relativePath").trim();
+    match crate::project_agent::library_upload(&state, &project_id, directory, name, &body).await {
+        Ok(entry) => {
+            let mut resp = (StatusCode::CREATED, Json(entry)).into_response();
+            attach_dev_cors_headers(&mut resp, &headers);
+            resp
+        }
+        Err(error) => {
+            let status = match error.code.as_deref() {
+                Some("FORBIDDEN") => StatusCode::FORBIDDEN,
+                Some("NOT_FOUND") => StatusCode::NOT_FOUND,
+                Some("CONFLICT") => StatusCode::CONFLICT,
+                Some(_) => StatusCode::BAD_REQUEST,
+                None => StatusCode::INTERNAL_SERVER_ERROR,
+            };
+            error_response(status, &error.message, &headers)
+        }
+    }
 }
 
 pub async fn get_thread_export(
@@ -2281,77 +2232,96 @@ pub async fn post_voice_transcribe(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     uri: axum::http::Uri,
+    Query(params): Query<HashMap<String, String>>,
     body: axum::body::Bytes,
 ) -> Response {
-    if !is_authorized(&state, &headers, uri.query()) {
-        return unauthorized_response(&headers);
+    if let Some(denied) = upload_denied(&state, &headers, uri.query(), false) {
+        return denied;
     }
-    let Some(whisper_bin) = saint_providers::generic_cli::resolve_binary_path("whisper") else {
-        let mut resp = (
-            StatusCode::NOT_IMPLEMENTED,
-            Json(json!({ "error": "Local voice transcription requires `whisper` CLI on PATH." })),
-        )
-            .into_response();
+    let param = |key: &str| params.get(key).map(|value| value.trim()).unwrap_or_default();
+    let count = |key: &str| param(key).parse::<u64>().ok();
+    let (cwd, thread_id) = (param("cwd").to_string(), param("threadId").to_string());
+    let (Some(rate), Some(duration), false) =
+        (count("sampleRateHz"), count("durationMs"), cwd.is_empty())
+    else {
+        let message = "Voice transcription metadata is invalid.";
+        return error_response(StatusCode::BAD_REQUEST, message, &headers);
+    };
+    let clip = json!({
+        "provider": param("provider"),
+        "providerInstanceId": param("providerInstanceId"),
+        "cwd": cwd,
+        "mimeType": param("mimeType"),
+        "sampleRateHz": rate,
+        "durationMs": duration,
+        "audioBase64": base64::engine::general_purpose::STANDARD.encode(&body),
+    });
+    let denied = crate::client_access::http_access_denied(&state, &params, move |access| {
+        access.may_use_path(&cwd) && (thread_id.is_empty() || access.may_use_thread(&thread_id))
+    });
+    if let Some(mut resp) = denied.await {
         attach_dev_cors_headers(&mut resp, &headers);
         return resp;
-    };
-    let tmp_dir = std::env::temp_dir().join(format!("saint-voice-{}", uuid::Uuid::new_v4()));
-    let _ = tokio::fs::create_dir_all(&tmp_dir).await;
-    let audio_path = tmp_dir.join("input.wav");
-    if tokio::fs::write(&audio_path, &body).await.is_err() {
-        let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": "Failed to stage audio." })),
-        )
-            .into_response();
     }
-    let mut wcmd = crate::provider_runtime::build_spawn_command(&whisper_bin);
-    let out = wcmd
-        .arg(&audio_path)
-        .args(["--output_format", "txt", "--output_dir"])
-        .arg(&tmp_dir)
-        .output()
-        .await;
-    let text = tokio::fs::read_to_string(tmp_dir.join("input.txt"))
-        .await
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
-    match (out, text) {
-        (Ok(o), Some(txt)) if o.status.success() => {
-            let mut resp = Json(json!({ "text": txt })).into_response();
+    match crate::rpc::server_and_provider::transcribe_voice(&state, &clip).await {
+        Ok(text) => {
+            let mut resp = Json(text).into_response();
             attach_dev_cors_headers(&mut resp, &headers);
             resp
         }
-        _ => {
-            let mut resp = (
-                StatusCode::BAD_GATEWAY,
-                Json(json!({ "error": "Voice transcription failed." })),
-            )
-                .into_response();
-            attach_dev_cors_headers(&mut resp, &headers);
-            resp
+        Err(error) => {
+            use crate::voice_transcription::VOICE_UPLOAD_CAPACITY_ERROR_MESSAGE;
+            let status = if error.message == VOICE_UPLOAD_CAPACITY_ERROR_MESSAGE {
+                StatusCode::TOO_MANY_REQUESTS
+            } else if error.code.as_deref() == Some("INVALID_INPUT") {
+                StatusCode::BAD_REQUEST
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            error_response(status, &error.message, &headers)
         }
     }
 }
 
-pub async fn post_computer_emergency_stop(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    uri: axum::http::Uri,
-) -> Response {
-    if !is_authorized(&state, &headers, uri.query()) {
-        return unauthorized_response(&headers);
+#[cfg(test)]
+mod upload_tests {
+    use super::*;
+
+    async fn upload(state: &Arc<AppState>, cwd: &Path, name: &str, origin: &str) -> StatusCode {
+        let mut headers = HeaderMap::new();
+        headers.insert(ORIGIN, HeaderValue::from_str(origin).unwrap());
+        let cwd = cwd.to_string_lossy().into_owned();
+        let params = [("cwd", cwd.as_str()), ("name", name)];
+        let params = params.map(|(key, value)| (key.to_string(), value.to_string()));
+        let query = Query(HashMap::from(params));
+        let uri = axum::http::Uri::from_static("/api/workspace/upload");
+        let body = axum::body::Bytes::from_static(b"new");
+        let state = State(state.clone());
+        let resp = post_workspace_upload(state, headers, uri, query, body).await;
+        resp.status()
     }
-    let _ = state.events.computer.send(json!({
-        "type": "emergencyStop",
-        "stoppedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-    }));
-    let mut resp = (StatusCode::ACCEPTED, Json(json!({ "accepted": true }))).into_response();
-    attach_dev_cors_headers(&mut resp, &headers);
-    resp
+
+    #[tokio::test]
+    async fn an_upload_needs_this_app_and_never_replaces_a_file() {
+        let state = Arc::new(AppState::with_db(None, None));
+        let dir = std::env::temp_dir().join(format!("saint-upload-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), "old").unwrap();
+        let app = "http://localhost:3773";
+        for origin in ["https://evil.example", "null"] {
+            let status = upload(&state, &dir, "a.txt", origin).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{origin}");
+        }
+        for name in ["", "..", "sub/a.txt", "sub\\a.txt", " a.txt"] {
+            let status = upload(&state, &dir, name, app).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{name}");
+        }
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        assert_eq!(upload(&state, &dir, "a.txt", app).await, StatusCode::CREATED);
+        assert_eq!(std::fs::read(dir.join("a.txt")).unwrap(), b"old");
+        assert_eq!(std::fs::read(dir.join("a (1).txt")).unwrap(), b"new");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }
 
 #[cfg(test)]
