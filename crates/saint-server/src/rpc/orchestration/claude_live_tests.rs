@@ -60,6 +60,10 @@ for line in sys.stdin:
         out({"type": "assistant", "error": "authentication_failed", "message": {"content": [{"type": "text", "text": "Not logged in"}]}})
         result(is_error=True, result="Not logged in")
         continue
+    if "task" in text:
+        name, use, answer = json.loads(text[text.index("["):])
+        out({"type": "assistant", "message": {"id": "t", "content": [{"type": "tool_use", "id": "tu", "name": name, "input": use}]}})
+        out({"type": "user", "tool_use_result": answer, "message": {"content": [{"type": "tool_result", "tool_use_id": "tu", "content": "ok"}]}})
     reply = "re: " + text
     out({"type": "assistant", "message": {"id": "msg-%d" % turns, "usage": {"input_tokens": 10, "cache_read_input_tokens": 30, "output_tokens": 2}, "content": [{"type": "text", "text": reply}]}})
     result(result=reply)
@@ -642,4 +646,64 @@ async fn removing_a_directory_first_ends_the_processes_working_in_it() {
     assert!(!f.idle());
     // It returned only after the process was gone.
     assert_eq!(f.log("eof").len(), 1);
+}
+
+#[tokio::test]
+async fn tasks_and_the_conversation_survive_a_new_process() {
+    let f = fixture();
+    // What the TypeScript server saved: `threadId` is Saint's own id.
+    let cursor = json!({ "threadId": THREAD, "resume": "native-1", "turnCount": 3 });
+    f.state
+        .db
+        .as_ref()
+        .unwrap()
+        .lock()
+        .unwrap()
+        .upsert_provider_session_runtime(
+            THREAD,
+            "claudeAgent",
+            None,
+            "full-access",
+            "running",
+            Some(&cursor.to_string()),
+            None,
+            &now_iso(),
+        )
+        .unwrap();
+    let call =
+        |name: &str, input: Value, answer: Value| format!("task {}", json!([name, input, answer]));
+    let created = json!({ "task": { "id": "1", "subject": "Build" } });
+    let create = json!({ "subject": "Build", "activeForm": "Building" });
+    f.send(&call("TaskCreate", create, created), json!({}))
+        .await;
+    f.wait("task", |f| f.turns_completed() == 1).await;
+    let start = json!({ "taskId": "1", "status": "in_progress" });
+    // Another runtime mode needs another process.
+    f.send(
+        &call("TaskUpdate", start, json!({ "success": true })),
+        json!({ "runtimeMode": "approval-required" }),
+    )
+    .await;
+    f.wait("update", |f| f.turns_completed() == 2).await;
+    let tasks: Vec<Value> = f
+        .payloads("turn.tasks.updated")
+        .into_iter()
+        .map(|payload| payload["tasks"].clone())
+        .collect();
+    assert_eq!(
+        tasks,
+        [
+            json!([{ "task": "Build", "status": "pending" }]),
+            json!([{ "task": "Building", "status": "inProgress" }])
+        ]
+    );
+    let resumed: Vec<bool> = f
+        .log("launch")
+        .iter()
+        .map(|(_, launch)| {
+            let args = launch["args"].as_array().unwrap();
+            args.windows(2).any(|w| w == ["--resume", "native-1"])
+        })
+        .collect();
+    assert_eq!(resumed, [true, true]);
 }

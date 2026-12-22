@@ -210,6 +210,16 @@ Cập nhật ngày 22/12/2026. Mục tiêu là Rust hỗ trợ toàn bộ hành 
     - Mọi provider: khi lượt kết thúc hoặc bị dừng, yêu cầu còn mở phát `approval.resolved` (`cancel`), nên thẻ không bị treo.
     - Điều phối viên của nhóm đang chạy không phải duyệt tool Saint của chính nó.
     - Bằng chứng: 5 test cả lượt trong `claude_requests_tests.rs`; CLI 2.1.353 nhận `--permission-prompt-tool stdio`. Chưa chạy lượt Claude thật (W16).
+  - [x] Nối tiếp phiên cũ, danh sách việc và chế độ kế hoạch của Codex (`task_lists.rs`, `codex_notices.rs`). Xong ngày 22/12/2026.
+    - Con trỏ phiên do TypeScript lưu: Rust từng đọc nhầm `threadId` của Saint làm mã phiên Claude nên luồng cũ mất ngữ cảnh. Nay đọc đúng khoá của từng provider.
+    - `turn.tasks.updated` cho Claude (`TodoWrite`, `Task*`, lưu cùng con trỏ phiên) và Codex (`turn/plan/updated`).
+    - Codex nhận `collaborationMode`; kế hoạch được lưu; không rơi về `codex exec` khi đang lập kế hoạch vì chế độ đó sẽ thực thi luôn.
+    - Codex còn ghi giới hạn tài khoản, đổi model, cảnh báo, thử lại và nén ngữ cảnh. Steer bị Codex từ chối không còn làm hỏng cả lượt.
+    - Khác TypeScript, giữ lại: `reasoning_effort` theo cấu hình của người dùng thay vì ép `medium`; "cho phép cả phiên" của Codex chỉ tự trả lời các yêu cầu sau (hết hạn sau 30 phút không dùng, hoặc khi đổi chế độ chạy) chứ không chuyển sandbox sang toàn quyền.
+  - [ ] Hàng công cụ: lưu `itemType`, `status`, `title`, `detail`, `data` như TypeScript cho Claude, Codex và ACP. Hiện hàng hoàn tất của Claude không có kết quả lệnh.
+  - [ ] Claude: `task.started`/`updated`/`completed`, `tool.progress`, `tool.summary`, `auth.status`, nén ngữ cảnh, `api_retry`, hook, giới hạn tài khoản.
+  - [ ] ACP: chế độ kế hoạch (`session/set_mode`), kế hoạch đề xuất của Droid, Grok, Cursor, Antigravity.
+  - [ ] OpenCode và Pi: hiện chạy CLI một lần mỗi lượt, không nối tiếp phiên, không có gateway.
   - Xong khi: mỗi provider có bảng so sánh model, effort, approval, steer, hủy, resume và usage; khác biệt nào giữ lại thì ghi lý do.
 - [ ] **W9. Text generation không cần đăng nhập bằng tệp.** Digest của Project Agent trong Rust từ chối khi Codex không có đăng nhập bằng tệp (`Codex file-based login required for isolated text generation.`). TypeScript vẫn gọi Codex CLI. Kiểm tra lý do cô lập trong Rust còn đúng không, rồi chọn một hành vi và ghi lại.
 - [ ] **W10. Liên kết tin nhắn người dùng với lượt.** TypeScript ghi `turnId: null` cho tin nhắn người dùng và nối lượt qua `pending_message_id`. Rust ghi `turnId` của lượt vào tin nhắn, và `project_agent_wake.rs`, revert (`orchestration.rs`) đang dựa vào giá trị này. Chuyển sang cách của TypeScript cần sửa các chỗ đọc đó trước.

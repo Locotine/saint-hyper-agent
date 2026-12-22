@@ -91,7 +91,8 @@ pub fn resolve_provider_transcript_path(
 ) -> Option<PathBuf> {
     match provider {
         "claudeAgent" => {
-            let session_id = safe_id_field(resume_cursor, "resume")?;
+            let session_id = safe_id_field(resume_cursor, "resume")
+                .or_else(|| safe_id_field(resume_cursor, "sessionId"))?;
             let dirs = unique_dirs(
                 homes
                     .claude_config_dirs

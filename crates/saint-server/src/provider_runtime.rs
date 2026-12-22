@@ -8,7 +8,7 @@
 //! - Fork/Handoff bootstrap context & local CLI project import discovery
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     process::Stdio,
     sync::Arc,
@@ -163,7 +163,14 @@ impl ActiveTurnControl {
 pub struct ThreadTurnRuntime {
     active_turns: Mutex<HashMap<String, ActiveTurnControl>>,
     queued_turns: Mutex<HashMap<String, VecDeque<QueuedTurnItem>>>,
+    /// Codex threads whose user allowed commands and file changes for the session: the runtime
+    /// mode it was allowed in and when it was last used. Codex runs one process per turn, so
+    /// its own memory of the answer ends with the turn.
+    session_grants: std::sync::Mutex<HashMap<String, (String, std::time::Instant)>>,
 }
+
+/// How long an unused session-wide approval lasts, like an idle provider session.
+const SESSION_GRANT_IDLE: Duration = Duration::from_secs(30 * 60);
 
 /// Result of offering a steer message to the active turn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -179,6 +186,36 @@ pub enum SteerAttempt {
 impl ThreadTurnRuntime {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn grant_session(&self, thread_id: &str, runtime_mode: &str) {
+        if let Ok(mut grants) = self.session_grants.lock() {
+            let grant = (runtime_mode.to_string(), std::time::Instant::now());
+            grants.insert(thread_id.to_string(), grant);
+        }
+    }
+
+    /// Whether the session-wide approval still holds. Another runtime mode ends it.
+    fn use_session_grant(&self, thread_id: &str, runtime_mode: &str) -> bool {
+        let Ok(mut grants) = self.session_grants.lock() else {
+            return false;
+        };
+        let Some((mode, used)) = grants.get_mut(thread_id) else {
+            return false;
+        };
+        let holds = mode == runtime_mode && used.elapsed() < SESSION_GRANT_IDLE;
+        if holds {
+            *used = std::time::Instant::now();
+        } else {
+            grants.remove(thread_id);
+        }
+        holds
+    }
+
+    pub(crate) fn revoke_session_grant(&self, thread_id: &str) {
+        if let Ok(mut grants) = self.session_grants.lock() {
+            grants.remove(thread_id);
+        }
     }
 
     pub(crate) async fn active_thread_ids(&self) -> std::collections::HashSet<String> {
@@ -1564,6 +1601,13 @@ where
                                             update.clone(),
                                         );
                                     }
+                                    "plan" => {
+                                        if let Some(tasks) = crate::task_lists::from_acp_plan(update) {
+                                            crate::rpc::orchestration::emit_tasks(
+                                                params.state, params.thread_id, params.turn_id, tasks,
+                                            );
+                                        }
+                                    }
                                     "usage_update" => {
                                         // TypeScript records Saint's snapshot shape, not ACP's.
                                         let payload = crate::token_usage::acp_usage_snapshot(update)
@@ -1813,6 +1857,7 @@ pub struct CodexAppServerTurnParams<'a> {
     pub model: Option<&'a str>,
     pub effort: Option<&'a str>,
     pub runtime_mode: &'a str,
+    pub plan_mode: bool,
     pub resume_id: Option<&'a str>,
     pub prompt: &'a str,
     pub image_attachments: &'a [(PathBuf, String)],
@@ -1987,6 +2032,15 @@ where
     let mut turn_start_req_id: Option<u64> = None;
     // Sub-agent conversations the root conversation launches write to their own child threads.
     let mut conversation_router = CodexConversationRouter::default();
+    let mut plan_draft = crate::codex_notices::PlanDraft::default();
+    let mut last_rate_limits: Option<Value> = None;
+    let mut steer_req_ids: HashSet<u64> = HashSet::new();
+    // The gateway authorizes the calls of an active group's coordinator itself.
+    let saint_tools_allowed = !params.plan_mode
+        && params.state.db.as_ref().and_then(|db| db.lock().ok()).is_some_and(|db| {
+            db.is_active_project_agent_coordinator(params.thread_id)
+                .unwrap_or(false)
+        });
 
     loop {
         tokio::select! {
@@ -2009,6 +2063,7 @@ where
                     if let (Some(ref ptid), Some(ref pturn)) = (&provider_thread_id, &provider_turn_id) {
                         let s_id = next_id;
                         next_id += 1;
+                        steer_req_ids.insert(s_id);
                         let _ = send_rpc(&mut stdin, json!({
                             "jsonrpc": "2.0",
                             "id": s_id,
@@ -2063,6 +2118,19 @@ where
                                     }
                                 }
                             }
+                            if rpc_id.is_none() {
+                                if let Some(plan) = plan_draft.on_notification(method, &val["params"]) {
+                                    crate::proposed_plans::propose(params.state, params.thread_id, params.turn_id, &plan);
+                                }
+                                if let Some((tone, kind, summary, payload)) = crate::codex_notices::notice(method, &val["params"]) {
+                                    // Codex repeats unchanged limits with every request.
+                                    let repeated = kind == "account.rate-limits.updated"
+                                        && last_rate_limits.replace(payload.clone()).as_ref() == Some(&payload);
+                                    if !repeated {
+                                        emit_act(params.state, params.thread_id, params.turn_id, tone, kind, &summary, payload);
+                                    }
+                                }
+                            }
                             match method {
                                 "item/commandExecution/requestApproval"
                                 | "item/fileChange/requestApproval"
@@ -2091,7 +2159,11 @@ where
                                         }
                                         let request_type = requests::codex_request_type(method);
                                         let req_id = format!("apr-{}", Uuid::new_v4());
-                                        let decision = if params.runtime_mode == "full-access" {
+                                        let unasked = params.runtime_mode == "full-access"
+                                            || (saint_tools_allowed && requests::is_saint_tool_approval(method, &request))
+                                            || (requests::widens_session(request_type)
+                                                && params.state.turn_runtime.use_session_grant(params.thread_id, params.runtime_mode));
+                                        let decision = if unasked {
                                             "accept".to_string()
                                         } else {
                                             let Some(rx) = params
@@ -2139,12 +2211,15 @@ where
                                         })).await;
                                         if let Err(error) = settle_response(
                                             params.state, params.thread_id, params.turn_id, "approval",
-                                            (params.runtime_mode != "full-access").then_some(req_id.as_str()), sent,
+                                            (!unasked).then_some(req_id.as_str()), sent,
                                         ) {
                                             let _=child.kill().await;
                                             return CodexTurnOutcome::Failed(error);
                                         }
-                                        if params.runtime_mode != "full-access" {
+                                        if decision == "acceptForSession" && requests::widens_session(request_type) {
+                                            params.state.turn_runtime.grant_session(params.thread_id, params.runtime_mode);
+                                        }
+                                        if !unasked {
                                             emit_act(
                                                 params.state,
                                                 params.thread_id,
@@ -2391,6 +2466,19 @@ where
                                 .and_then(Value::as_str)
                                 .unwrap_or("Codex app-server error")
                                 .to_string();
+                            // A refused steer does not end the turn it was meant for.
+                            if resp_id.is_some_and(|id| steer_req_ids.remove(&id)) {
+                                emit_act(
+                                    params.state,
+                                    params.thread_id,
+                                    params.turn_id,
+                                    "info",
+                                    "runtime.warning",
+                                    "Runtime warning",
+                                    json!({ "message": msg, "detail": msg }),
+                                );
+                                continue;
+                            }
                             if !initialized {
                                 let _ = child.kill().await;
                                 return CodexTurnOutcome::FallbackToExec(msg);
@@ -2510,6 +2598,22 @@ where
                             }
                             if let Some(eff) = params.effort.filter(|e| !e.is_empty() && *e != "auto") {
                                 turn_params["effort"] = json!(eff);
+                            }
+                            let mode = crate::codex_notices::collaboration_mode(
+                                params.plan_mode,
+                                turn_params["model"].as_str(),
+                                turn_params["effort"].as_str(),
+                                &val["result"],
+                            );
+                            match mode {
+                                Some(mode) => turn_params["collaborationMode"] = mode,
+                                None if params.plan_mode => {
+                                    let _ = child.kill().await;
+                                    return CodexTurnOutcome::Failed(
+                                        "This Codex CLI has no plan mode. Update it, then try again.".to_string(),
+                                    );
+                                }
+                                None => {}
                             }
                             if let Some(fast) = params.fast_mode {
                                 turn_params["serviceTier"] = json!(if fast { "fast" } else { "default" });

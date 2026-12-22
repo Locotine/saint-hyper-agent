@@ -1338,6 +1338,24 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// Keeps `value` in the saved resume cursor of a thread bound to `provider`.
+    pub fn set_provider_cursor_field(
+        &self,
+        thread_id: &str,
+        provider: &str,
+        key: &str,
+        value: &Value,
+    ) -> Result<(), SqliteStoreError> {
+        self.conn.execute(
+            "UPDATE provider_session_runtime
+             SET resume_cursor_json = json_set(resume_cursor_json, '$.' || ?3, json(?4))
+             WHERE thread_id = ?1 AND provider_name = ?2 AND json_valid(resume_cursor_json)
+               AND json_type(resume_cursor_json) = 'object'",
+            params![thread_id, provider, key, value.to_string()],
+        )?;
+        Ok(())
+    }
+
     pub fn clear_provider_session_runtime(&self, thread_id: &str) -> Result<(), SqliteStoreError> {
         self.conn.execute(
             "DELETE FROM provider_session_runtime WHERE thread_id = ?1",

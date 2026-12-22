@@ -118,3 +118,91 @@ async fn codex_requests_reach_the_user_and_unrenderable_ones_are_answered() {
         .gateway_child_completed_run(THREAD, turn.as_str().unwrap())
         .unwrap());
 }
+
+/// Answers a plan turn with a plan and any other turn with two commands that need approval.
+const FAKE_PLANNER: &str = r##"#!/usr/bin/env python3
+import json, os, sys
+log = open(__file__ + ".log", "a")
+def note(kind, value):
+    log.write(json.dumps([kind, os.getpid(), value]) + "\n"); log.flush()
+def out(value):
+    print(json.dumps({"jsonrpc": "2.0", **value}), flush=True)
+def tell(method, params):
+    out({"method": method, "params": {"threadId": "codex-thread", "turnId": "codex-turn", **params}})
+for line in sys.stdin:
+    msg = json.loads(line)
+    method = msg.get("method")
+    if method in ("thread/start", "thread/resume"):
+        note(method, msg["params"])
+        out({"id": msg["id"], "result": {"thread": {"id": "codex-thread"}, "model": "gpt-own", "reasoningEffort": "low"}})
+    elif method == "turn/start":
+        note(method, msg["params"])
+        out({"id": msg["id"], "result": {"turn": {"id": "codex-turn"}}})
+        if msg["params"]["collaborationMode"]["mode"] == "plan":
+            tell("turn/plan/updated", {"plan": [{"step": "read", "status": "inProgress"}]})
+            for used in (1, 1, 2):
+                tell("account/rateLimits/updated", {"rateLimits": {"primary": {"usedPercent": used}}})
+            tell("item/plan/delta", {"itemId": "p", "delta": "# Pl"})
+            tell("item/completed", {"item": {"type": "plan", "id": "p", "text": "# Plan"}})
+        else:
+            for id in ("a1", "a2"):
+                out({"id": id, "method": "item/commandExecution/requestApproval", "params": {"command": "ls", "itemId": id}})
+                while True:
+                    answer = json.loads(sys.stdin.readline())
+                    if answer.get("id") == id: break
+                note("answer", answer["result"]["decision"])
+        tell("item/agentMessage/delta", {"itemId": "m1", "delta": "finished"})
+        tell("turn/completed", {"turn": {"id": "codex-turn", "status": "completed"}})
+    elif "id" in msg and method:
+        out({"id": msg["id"], "result": {}})
+"##;
+
+#[tokio::test]
+async fn codex_plans_first_and_remembers_a_session_wide_approval() {
+    let f = provider_fixture("codex", "gpt-5.4", FAKE_PLANNER, "approval-required");
+    f.send("plan it", json!({ "interactionMode": "plan" }))
+        .await;
+    f.wait("plan", |f| f.turns_completed() == 1).await;
+    let plan = {
+        let db = f.state.db.as_ref().unwrap().lock().unwrap();
+        db.list_thread_proposed_plans_json(THREAD).unwrap()
+    };
+    assert_eq!(plan[0]["planMarkdown"], "# Plan");
+    assert_eq!(
+        f.payloads("turn.tasks.updated"),
+        [json!({ "tasks": [{ "task": "read", "status": "inProgress" }] })]
+    );
+    // An unchanged report is not stored again.
+    assert_eq!(f.payloads("account.rate-limits.updated").len(), 2);
+
+    f.send("do it", json!({ "interactionMode": "default" }))
+        .await;
+    f.wait("approval", |f| f.payloads("approval.requested").len() == 1)
+        .await;
+    let request = f.payloads("approval.requested")[0]["requestId"].clone();
+    respond(
+        &f,
+        json!({ "type": "thread.approval.respond", "requestId": request,
+            "decision": "acceptForSession" }),
+    )
+    .await;
+    f.wait("work", |f| f.turns_completed() == 2).await;
+    // The next turn is a new process, and still does not ask.
+    f.send("again", json!({ "interactionMode": "default" }))
+        .await;
+    f.wait("more work", |f| f.turns_completed() == 3).await;
+    assert_eq!(f.payloads("approval.requested").len(), 1);
+    let answers: Vec<Value> = f.log("answer").into_iter().map(|e| e.1).collect();
+    assert_eq!(answers, ["acceptForSession", "accept", "accept", "accept"]);
+
+    let turns: Vec<Value> = f.log("turn/start").into_iter().map(|e| e.1).collect();
+    let modes: Vec<&Value> = turns
+        .iter()
+        .map(|t| &t["collaborationMode"]["mode"])
+        .collect();
+    assert_eq!(modes, ["plan", "default", "default"]);
+    assert_eq!(
+        turns[0]["collaborationMode"]["settings"]["model"],
+        "gpt-5.4"
+    );
+}

@@ -3557,6 +3557,22 @@ pub(crate) fn forget_claude_session(state: &AppState, thread_id: &str) {
         sessions.remove(thread_id);
     }
     state.claude_processes.retire(thread_id);
+    state.turn_runtime.revoke_session_grant(thread_id);
+}
+
+/// The task list Claude keeps, saved with the conversation it belongs to.
+fn load_claude_tasks(state: &AppState, thread_id: &str) -> crate::task_lists::ClaudeTasks {
+    let binding = state
+        .db
+        .as_ref()
+        .and_then(|db| db.lock().ok())
+        .and_then(|db| db.get_provider_session_binding(thread_id).ok().flatten())
+        .filter(|(provider, _)| provider == "claudeAgent");
+    let mut tasks = binding
+        .map(|(_, cursor)| crate::task_lists::ClaudeTasks::restore(&cursor["trackedTasks"]))
+        .unwrap_or_default();
+    tasks.forget_finished();
+    tasks
 }
 
 fn settle_thread_session(
@@ -4534,15 +4550,26 @@ fn load_persisted_resume_id(state: &AppState, thread_id: &str, provider: &str) -
     if stored_provider != provider {
         return None;
     }
-    if let Some(s) = cursor.as_str().filter(|s| !s.trim().is_empty()) {
-        return Some(s.to_string());
-    }
-    cursor
-        .get("sessionId")
-        .or_else(|| cursor.get("conversationId"))
-        .or_else(|| cursor.get("threadId"))
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
+    native_session_id(provider, &cursor)
+}
+
+/// The provider's own conversation id in a saved resume cursor. Cursors written by the
+/// TypeScript server are read too: Claude's has the id under `resume` and Saint's own thread id
+/// under `threadId`.
+pub(crate) fn native_session_id(provider: &str, cursor: &Value) -> Option<String> {
+    let keys: &[&str] = match provider {
+        "claudeAgent" => &["resume", "sessionId"],
+        "codex" => &["threadId"],
+        "antigravity" => &["sessionId", "conversationId", "providerThreadId", "id"],
+        "opencode" => &["openCodeSessionId", "sessionId"],
+        "pi" => &["sessionFile", "sessionFilePath", "nativeHandle", "path", "sessionId"],
+        _ => &["sessionId"],
+    };
+    std::iter::once(cursor.as_str())
+        .chain(keys.iter().map(|key| cursor[*key].as_str()))
+        .flatten()
+        .map(str::trim)
+        .find(|id| !id.is_empty())
         .map(ToString::to_string)
 }
 
@@ -4566,21 +4593,35 @@ fn save_persisted_resume_id(
         let cursor = match provider {
             "antigravity" => json!({ "conversationId": session_id }),
             "codex" => json!({ "threadId": session_id }),
+            "claudeAgent" => json!({ "resume": session_id }),
             _ => json!({ "sessionId": session_id }),
         };
         if let Ok(guard) = db.lock() {
+            // A cursor of the same conversation may hold more than its id.
+            let known = guard.get_provider_session_binding(thread_id).ok().flatten();
+            let same = known.is_some_and(|(saved, cursor)| {
+                saved == provider
+                    && native_session_id(provider, &cursor).as_deref() == Some(session_id.trim())
+            });
+            let cursor = (!same).then(|| cursor.to_string());
             let _ = guard.upsert_provider_session_runtime(
                 thread_id,
                 provider,
                 Some(instance_id),
                 runtime_mode,
                 "running",
-                Some(&cursor.to_string()),
+                cursor.as_deref(),
                 None,
                 &now_iso(),
             );
         }
     }
+}
+
+/// Publishes the whole task list a provider reported.
+pub(crate) fn emit_tasks(state: &AppState, thread_id: &str, turn_id: &str, tasks: Value) {
+    use crate::task_lists::{KIND, SUMMARY};
+    emit_activity(state, thread_id, turn_id, "info", KIND, SUMMARY, tasks);
 }
 
 pub(crate) fn emit_activity(
@@ -5506,6 +5547,11 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
 
     let settings = load_settings(&req.state);
     let mut current_resume_id = load_persisted_resume_id(&req.state, &req.thread_id, &provider);
+    let mut claude_tasks = if provider == "claudeAgent" {
+        load_claude_tasks(&req.state, &req.thread_id)
+    } else {
+        Default::default()
+    };
     let claude_options = claude_live::ClaudeOptions::new(
         model.as_deref(),
         effort.as_deref(),
@@ -5744,6 +5790,7 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
                 model: model.as_deref(),
                 effort: effort.as_deref(),
                 runtime_mode: &req.runtime_mode,
+                plan_mode: req.interaction_mode == "plan",
                 resume_id: current_resume_id.as_deref(),
                 prompt: &prompt,
                 image_attachments: &req.image_attachments,
@@ -5788,6 +5835,15 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
                 }
                 crate::provider_runtime::CodexTurnOutcome::Failed(err_msg) => {
                     stream_error = Some(err_msg);
+                    break;
+                }
+                // `codex exec` has no plan mode, so it would carry the plan out.
+                crate::provider_runtime::CodexTurnOutcome::FallbackToExec(reason)
+                    if req.interaction_mode == "plan" =>
+                {
+                    stream_error = Some(format!(
+                        "Codex plan mode needs `codex app-server`, which did not start: {reason}"
+                    ));
                     break;
                 }
                 crate::provider_runtime::CodexTurnOutcome::FallbackToExec(reason) => {
@@ -5999,6 +6055,8 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
         let mut claude_account_error = false;
         let mut claude_requests = claude_requests::ClaudeRequests::default();
         let mut claude_surfaced_tools: HashSet<String> = HashSet::new();
+        // Task tool calls that wait for their result: `tool use id -> (tool, input)`.
+        let mut claude_task_calls: std::collections::HashMap<String, (String, Value)> = Default::default();
         let asker = claude_requests::Asker {
             state: &req.state,
             thread_id: &req.thread_id,
@@ -6250,6 +6308,22 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
                                                                         .extend(blk["id"].as_str().map(str::to_string));
                                                                     continue;
                                                                 }
+                                                                // A subagent keeps its own list.
+                                                                if val["parent_tool_use_id"].is_null() {
+                                                                    if tool_name == "TodoWrite" {
+                                                                        if let Some(tasks) = crate::task_lists::from_claude_todos(&input) {
+                                                                            emit_tasks(&req.state, &req.thread_id, &req.turn_id, tasks);
+                                                                        }
+                                                                    } else if let (true, Some(id)) = (
+                                                                        crate::task_lists::ClaudeTasks::is_tool(tool_name),
+                                                                        blk["id"].as_str(),
+                                                                    ) {
+                                                                        claude_task_calls.insert(
+                                                                            id.to_string(),
+                                                                            (tool_name.to_string(), input.clone()),
+                                                                        );
+                                                                    }
+                                                                }
                                                                 let summary = summarize_tool_use(tool_name, &input);
                                                                 emit_activity(
                                                                     &req.state,
@@ -6321,6 +6395,12 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
                                                                         "isError": is_err,
                                                                     }),
                                                                 );
+                                                                let call = tool_use_id.and_then(|id| claude_task_calls.remove(id));
+                                                                if let (false, Some((tool, input))) = (is_err, call) {
+                                                                    if claude_tasks.apply(&tool, &input, &val["tool_use_result"], &blk["content"]) {
+                                                                        emit_tasks(&req.state, &req.thread_id, &req.turn_id, claude_tasks.payload());
+                                                                    }
+                                                                }
                                                             }
                                                         }
                                                     }
@@ -6740,6 +6820,11 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
                 }
             }
             current_resume_id = None;
+            // The tasks belonged to the conversation that is gone.
+            if claude_tasks != Default::default() {
+                claude_tasks = Default::default();
+                emit_tasks(&req.state, &req.thread_id, &req.turn_id, claude_tasks.payload());
+            }
             continue;
         }
         break;
@@ -6835,6 +6920,13 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
                 &req.runtime_mode,
                 sid,
             );
+        }
+    }
+
+    if provider == "claudeAgent" && !conversation_dropped {
+        if let Some(db) = req.state.db.as_ref().and_then(|db| db.lock().ok()) {
+            let saved = claude_tasks.saved();
+            let _ = db.set_provider_cursor_field(&req.thread_id, "claudeAgent", "trackedTasks", &saved);
         }
     }
 

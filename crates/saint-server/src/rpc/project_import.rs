@@ -2275,17 +2275,7 @@ fn save_older_page_boundary(conn: &Connection, history: &HistoryState) -> Result
 
 /// The native conversation id a stored provider cursor resumes.
 fn native_import_id(provider: &str, cursor: &Value) -> Option<String> {
-    let value = match cursor {
-        Value::String(s) => Some(s.as_str()),
-        Value::Object(_) if provider == CODEX => cursor["threadId"].as_str(),
-        Value::Object(_) => cursor["resume"]
-            .as_str()
-            .or_else(|| cursor["sessionId"].as_str()),
-        _ => None,
-    };
-    value
-        .filter(|s| !s.trim().is_empty())
-        .map(ToString::to_string)
+    super::orchestration::native_session_id(provider, cursor)
 }
 
 /// `provider:nativeId` of every visible thread already bound to a Codex or Claude conversation.

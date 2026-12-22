@@ -237,6 +237,23 @@ pub(crate) fn is_mcp_tool_approval(params: &Value) -> bool {
     params["_meta"]["codex_approval_kind"] == "mcp_tool_call"
 }
 
+/// Whether an approval asks to run one of Saint's own gateway tools, which check each call
+/// themselves. Codex builds that leave the tool name out still send the generated message.
+pub(crate) fn is_saint_tool_approval(method: &str, params: &Value) -> bool {
+    if method != ELICITATION || !is_mcp_tool_approval(params) || params["serverName"] != "saint" {
+        return false;
+    }
+    let message = params["message"].as_str().unwrap_or_default();
+    let name = text(&params["_meta"]["tool_name"]).or_else(|| {
+        message
+            .strip_prefix("Allow the saint MCP server to run tool \"")?
+            .strip_suffix("\"?")
+    });
+    name.is_some_and(|name| {
+        name.starts_with("saint_") && name.chars().all(|c| c.is_ascii_lowercase() || c == '_')
+    })
+}
+
 fn persists_for_session(params: &Value) -> bool {
     match &params["_meta"]["persist"] {
         Value::Array(values) => values.contains(&json!("session")),
@@ -326,6 +343,20 @@ pub(crate) fn user_input_resolved(request_id: &str, answers: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_saint_tool_is_a_saint_tool_approval() {
+        let ask = |server: &str, message: &str| {
+            let params = json!({ "serverName": server, "message": message,
+                "_meta": { "codex_approval_kind": "mcp_tool_call" } });
+            is_saint_tool_approval(ELICITATION, &params)
+        };
+        let run = |tool: &str| format!("Allow the saint MCP server to run tool \"{tool}\"?");
+        assert!(ask("saint", &run("saint_list_threads")));
+        assert!(!ask("other", &run("saint_list_threads")));
+        assert!(!ask("saint", &run("saint_x\"? or \"y")));
+        assert!(!ask("saint", "Allow saint_list_threads"));
+    }
 
     #[test]
     fn codex_approvals_carry_the_kind_the_web_needs() {
