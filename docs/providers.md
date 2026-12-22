@@ -540,7 +540,7 @@ boundaries and remaining live validation.
 
 Each turn runs in its own `opencode serve` on a loopback port with a random password, and opens the
 thread's OpenCode session again. Models, agents and commands come from such a server too and are
-kept for ten minutes. Checked with OpenCode 1.18.31.
+kept for ten minutes. Checked with OpenCode 1.18.31 and 1.19.6.
 
 | Access      | What OpenCode may do                                                             |
 | ----------- | -------------------------------------------------------------------------------- |

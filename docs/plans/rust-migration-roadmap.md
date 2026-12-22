@@ -173,7 +173,7 @@ Cập nhật ngày 22/12/2026. Mục tiêu là Rust hỗ trợ toàn bộ hành 
       - Rust: `agent_gateway/external.rs`, `external_input.rs`, `external_tools.json`, `external_mcp_http.rs`, `external_mcp_runtime.rs`, `external_mcp_bridge.rs`, `saint-sqlite/src/repo_external_mcp.rs`.
       - Trước đó chỉ có `saint_overview` và `saint_list_allowed_projects`, đọc thẳng DB, không ghi audit và không giới hạn tốc độ. Nay đủ 7 tool và Code Mode, có audit, giới hạn lệnh gọi mỗi phút, giới hạn task chạy cùng lúc và `requestId` dùng lại được.
       - `mcp serve` chuyển tiếp tới server đang chạy như TypeScript, nên cần mở Saint. Nó kiểm tra server bằng HMAC trước khi gửi thông tin đăng nhập, và tự nối lại khi Saint khởi động lại.
-      - Khác TypeScript, có chủ ý: tin nhắn không có `requestId` và snippet Code Mode không được gửi lại khi có thể đã tới server; id trùng trong một batch bị từ chối trước khi chạy; `enableComputerControl` không được quảng bá và trả `computer_control_unavailable` (W2.6); route HTTP quản lý và ghép cặp không chuyển vì RPC và lệnh `mcp pair` đã làm việc đó.
+      - Khác TypeScript, có chủ ý: tin nhắn không có `requestId` và snippet Code Mode không được gửi lại khi có thể đã tới server; id trùng trong một batch bị từ chối trước khi chạy; `enableComputerControl` cần quyền `computer:control` và bật Computer cho lượt đầu của task (bản TypeScript nhận yêu cầu này nhưng làm rơi mất), người dùng vẫn duyệt trên từng task; route HTTP quản lý và ghép cặp không chuyển vì RPC và lệnh `mcp pair` đã làm việc đó.
       - Bằng chứng: `agent_gateway/external_tests.rs` đi qua toàn bộ đường stdio → HTTP → tool → DB; chạy binary thật: ghép cặp, gọi tool, tắt Saint rồi mở lại ở cổng khác giữa một lệnh gọi, và tắt hẳn (báo lỗi sau 10 giây).
       - Chưa kiểm: client thật (Codex, Claude Code, Claude Desktop); kiểm tra quyền tệp và tiến trình trên Windows chưa chuyển (W17).
       11. [x] MCP Hub (`mcp_hub.rs`). Trước đó nút chia sẻ trong trang Economy lưu cài đặt nhưng không có tác dụng, và danh sách MCP server luôn trống.
@@ -399,7 +399,7 @@ Cập nhật ngày 22/12/2026. Mục tiêu là Rust hỗ trợ toàn bộ hành 
 - [x] **W16. Provider thật.** Xong ngày 22/12/2026 với tài khoản thật của Codex, Claude và Antigravity: lượt hoàn chỉnh, ngắt, steer, tiếp tục sau khi khởi động lại, digest Project Agent; usage với Codex và Claude.
   - Lỗi tìm thấy: steer trong lúc Claude chạy lệnh làm lượt treo mãi. Claude trả một `result` chung cho hai tin, còn Rust chờ hai. Nay mỗi tin có `uuid` và số tin đã trả lời lấy từ `user_message_uuids`. Test: `a_steer_ends_the_turn_with_its_own_result_or_with_the_prompts`.
   - OpenCode chưa chạy thật vì máy này không cài.
-- [ ] **W17. Windows đóng gói.** Chạy `bun run windows-runtime:check`, bộ đối chiếu trên Windows (mục [Chạy lại trên Windows](#chạy-lại-trên-windows)) và bản cài đã ký. Source test không chứng minh hành vi Windows đóng gói.
+- [ ] **W17. Windows đóng gói.** Chạy `bun run windows-runtime:check`, bộ đối chiếu trên Windows (mục [Chạy lại trên Windows](#chạy-lại-trên-windows)) và bản cài đã ký. Source test không chứng minh hành vi Windows đóng gói. Ngày 22/12/2026: server từng không biên dịch được cho Windows (`local_servers.rs`), đã sửa; server và app desktop qua `cargo check` cho Windows và macOS từ Linux, CI kiểm việc này cho server.
 - [x] **W18. Remote SSH.** Cài gói qua SSH thật, mất kết nối, kết nối lại; shim GitLab qua SSH (W22).
   - 22/12/2026: test `live_ssh_lifecycle` đạt hai lần với `sshd` thật trong container (cài gói, chạy server, chuyển tiếp cổng, mất kết nối, nối lại).
   - Lỗi đã sửa: đường dẫn data home dài làm socket dùng chung kết nối SSH vượt giới hạn độ dài.
@@ -497,7 +497,11 @@ App desktop chạy trên X11 ảo và server web chạy trong trình duyệt, v�
 
 Các tính năng Rust từng thiếu và đã thêm trong đợt này: điều kiện dừng, thời gian tối đa, chờ thread đang bận và khôi phục sau sự cố của automation (kiểm bằng test), tiêu đề và tên branch do AI viết, và các tool browser, Computer.
 
-Chưa chạy thật: bước cuối của connector ngoài, OpenCode, Windows, macOS.
+OpenCode 1.19.6 chạy thật với một máy chủ model tự host trả lời theo kịch bản, vì gói miễn phí đã hết lượt: danh sách model, ghi tệp, hỏi tiếp, dừng, steer, duyệt (một lần, cả phiên, từ chối, huỷ), câu hỏi, plan mode, subagent, tool của Saint, nối lại sau khi khởi động lại server, nén, lỗi 400, 401 và 429, OpenCode đứng 52 giây giữa lượt.
+
+Ứng dụng MCP ngoài chạy thật qua `mcp pair` và `mcp serve`: ghép cặp, mã dùng một lần, tạo task, chờ, đọc, nhắn tiếp, Computer, từ chối quyền thiếu, thu hồi.
+
+Chưa chạy thật: đăng nhập một connector (cần tài khoản và chấp nhận điều khoản của dịch vụ; vòng OAuth có test), OpenCode với model thật, OpenCode 2, Windows, macOS.
 
 ### Đối chiếu Linux đợt hai ngày 21/12/2026
 
