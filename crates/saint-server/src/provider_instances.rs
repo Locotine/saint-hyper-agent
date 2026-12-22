@@ -64,6 +64,29 @@ pub(crate) fn environment_value(settings: &Value, instance_id: &str, name: &str)
         .filter(|v| !v.trim().is_empty())
 }
 
+/// A server an OpenCode account names, by the settings of its address and its secret. The
+/// secret always comes from where the address does, so one account's never goes to another
+/// account's server.
+pub(crate) fn opencode_server(
+    settings: &Value,
+    instance_id: &str,
+    url: &str,
+    secret: &str,
+) -> Option<(String, Option<String>)> {
+    let text = |config: &Value, key: &str| {
+        let value = config[key].as_str().map(str::trim)?;
+        (!value.is_empty()).then(|| value.to_string())
+    };
+    let own = &settings["providerInstances"][instance_id]["config"];
+    let inherits = instance_id == "opencode" || !own.is_object();
+    let config = if text(own, url).is_none() && inherits {
+        &settings["providers"]["opencode"]
+    } else {
+        own
+    };
+    Some((text(config, url)?, text(config, secret)))
+}
+
 /// TypeScript `stableSlugHash`: FNV-1a over UTF-16 code units, in base 36, padded to 7.
 fn stable_slug_hash(value: &str) -> String {
     let mut hash: u32 = 0x811c_9dc5;

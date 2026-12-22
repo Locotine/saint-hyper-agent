@@ -1,0 +1,468 @@
+//! Turns against a fake `opencode serve`: the CLI is a script that names a server in this
+//! process, and each test plays the events.
+
+use std::{
+    collections::HashMap,
+    convert::Infallible,
+    sync::{Arc, Mutex},
+};
+
+use axum::{
+    body::Bytes,
+    http::{HeaderMap, Method, StatusCode, Uri},
+    response::{
+        sse::{Event, Sse},
+        IntoResponse, Response,
+    },
+    Json, Router,
+};
+use futures_util::StreamExt;
+use serde_json::{json, Value};
+use tokio::sync::broadcast;
+
+use super::super::{
+    claude_live::tests::{provider_fixture, Fixture, THREAD},
+    dispatch_command, now_iso,
+};
+
+struct Fake {
+    base: String,
+    log: Mutex<Vec<(String, Value)>>,
+    answers: Mutex<HashMap<String, (u16, Value)>>,
+    events: broadcast::Sender<Value>,
+}
+
+impl Fake {
+    fn answer(&self, request: &str, status: u16, body: Value) {
+        let mut answers = self.answers.lock().unwrap();
+        answers.insert(request.to_string(), (status, body));
+    }
+
+    fn got(&self, request: &str) -> Vec<Value> {
+        let log = self.log.lock().unwrap();
+        let of = log.iter().filter(|(name, _)| name == request);
+        of.map(|(_, body)| body.clone()).collect()
+    }
+
+    fn event(&self, kind: &str, properties: Value) {
+        let event = json!({ "id": "evt", "type": kind, "properties": properties });
+        self.events.send(event).unwrap();
+    }
+
+    fn part(&self, session: &str, part: Value) {
+        let mut part = part;
+        part["sessionID"] = json!(session);
+        self.event(
+            "message.part.updated",
+            json!({ "sessionID": session, "part": part }),
+        );
+    }
+
+    fn message(&self, info: Value) {
+        let mut info = info;
+        info["sessionID"] = json!("ses_1");
+        info["providerID"] = json!("p");
+        info["modelID"] = json!("m");
+        self.event(
+            "message.updated",
+            json!({ "sessionID": "ses_1", "info": info }),
+        );
+    }
+
+    fn status(&self, kind: &str) {
+        self.event(
+            "session.status",
+            json!({ "sessionID": "ses_1", "status": { "type": kind } }),
+        );
+    }
+
+    /// A whole answer.
+    fn reply(&self, message: &str, said: &str) {
+        self.status("busy");
+        self.message(json!({ "id": message, "role": "assistant" }));
+        let id = format!("prt_{message}");
+        self.part(
+            "ses_1",
+            json!({ "id": id, "messageID": message, "type": "text", "text": said }),
+        );
+        self.message(json!({ "id": message, "role": "assistant", "finish": "stop" }));
+        self.status("idle");
+    }
+}
+
+async fn serve(
+    fake: Arc<Fake>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if !headers.contains_key("authorization") {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let request = format!("{method} {}", uri.path());
+    if request == "GET /event" {
+        let hello = json!({ "type": "server.connected", "properties": {} });
+        let events = futures_util::stream::unfold(fake.events.subscribe(), |mut events| async {
+            events.recv().await.ok().map(|event| (event, events))
+        });
+        let events = futures_util::stream::iter([hello]).chain(events);
+        let events =
+            events.map(|event| Ok::<_, Infallible>(Event::default().data(event.to_string())));
+        return Sse::new(events).into_response();
+    }
+    let body: Value = serde_json::from_slice(&body).unwrap_or_default();
+    fake.log.lock().unwrap().push((request.clone(), body));
+    let answer = fake.answers.lock().unwrap().get(&request).cloned();
+    match answer {
+        Some((status, body)) => (StatusCode::from_u16(status).unwrap(), Json(body)).into_response(),
+        None => Json(Value::Null).into_response(),
+    }
+}
+
+/// A thread whose OpenCode is the fake.
+async fn opencode(runtime_mode: &str) -> (Fixture, Arc<Fake>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let fake = Arc::new(Fake {
+        base: base.clone(),
+        log: Mutex::default(),
+        answers: Mutex::default(),
+        events: broadcast::channel(256).0,
+    });
+    fake.answer("GET /api/info", 404, Value::Null);
+    fake.answer("POST /session", 200, json!({ "id": "ses_1" }));
+    fake.answer("GET /permission", 200, json!([]));
+    fake.answer("GET /question", 200, json!([]));
+    fake.answer("GET /session/ses_1/message", 200, json!([]));
+    let models = json!({ "m": { "limit": { "context": 1000 } } });
+    fake.answer(
+        "GET /config/providers",
+        200,
+        json!({ "providers": [{ "id": "p", "models": models }] }),
+    );
+    let served = fake.clone();
+    let app = Router::new().fallback(move |method, uri, headers, body| {
+        serve(served.clone(), method, uri, headers, body)
+    });
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    let script = format!(
+        "#!/bin/sh\n[ \"$1\" = serve ] || {{ echo ran-once; exit 0; }}\n\
+         echo \"$OPENCODE_PERMISSION\" > \"$0.asks\"\n\
+         echo 'opencode server listening on {base}'\nexec sleep 60\n"
+    );
+    let f = provider_fixture("opencode", "p/m", &script, runtime_mode);
+    (f, fake)
+}
+
+async fn prompted(f: &Fixture, fake: &Fake, times: usize) {
+    f.wait("the prompt", |_| {
+        fake.got("POST /session/ses_1/prompt_async").len() == times
+    })
+    .await;
+}
+
+async fn respond(f: &Fixture, mut command: Value) {
+    command["commandId"] = json!(uuid::Uuid::new_v4().to_string());
+    command["threadId"] = json!(THREAD);
+    command["createdAt"] = json!(now_iso());
+    dispatch_command(f.state.clone(), command).await.unwrap();
+}
+
+/// What the assistant said, by message.
+fn said(f: &Fixture) -> Vec<String> {
+    let db = f.state.db.as_ref().unwrap().lock().unwrap();
+    let messages = db.list_thread_messages_json(THREAD).unwrap();
+    let messages = messages.iter().filter(|m| m["role"] == "assistant");
+    let text = |message: &Value| message["text"].as_str().unwrap().to_string();
+    messages.map(text).collect()
+}
+
+async fn ended(f: &Fixture, turns: usize) -> Value {
+    f.wait("the end", |f| f.turns_completed() == turns).await;
+    f.payloads("turn.completed").pop().unwrap()
+}
+
+#[tokio::test]
+async fn a_turn_streams_and_the_next_one_continues_it() {
+    let (f, fake) = opencode("full-access").await;
+    f.send("hello", json!({})).await;
+    prompted(&f, &fake, 1).await;
+    let prompt = fake.got("POST /session/ses_1/prompt_async").remove(0);
+    assert_eq!(prompt["agent"], "build");
+    assert_eq!(
+        prompt["model"],
+        json!({ "providerID": "p", "modelID": "m" })
+    );
+    let text = prompt["parts"][0]["text"].as_str().unwrap();
+    assert!(text.ends_with("hello") && text.len() > "hello".len());
+    let tools = fake.got("POST /mcp").remove(0);
+    assert_eq!(tools["name"], "saint");
+    let token = tools["config"]["headers"]["Authorization"].as_str();
+    assert!(token.unwrap().starts_with("Bearer "));
+    let allow = json!([{ "permission": "*", "pattern": "*", "action": "allow" }]);
+    assert_eq!(fake.got("POST /session")[0]["permission"], allow);
+
+    fake.status("busy");
+    fake.message(json!({ "id": "msg_1", "role": "user" }));
+    fake.part(
+        "ses_1",
+        json!({ "id": "prt_0", "messageID": "msg_1", "type": "text", "text": "hello" }),
+    );
+    // A part may come before its message.
+    let part =
+        |text: &str| json!({ "id": "prt_1", "messageID": "msg_2", "type": "text", "text": text });
+    fake.part("ses_1", part("one "));
+    fake.message(json!({ "id": "msg_2", "role": "assistant" }));
+    fake.event(
+        "message.part.delta",
+        json!({ "sessionID": "ses_1", "messageID": "msg_2", "partID": "prt_1", "field": "text", "delta": "two" }),
+    );
+    fake.part("ses_1", part("one two"));
+    let call = |status: &str| {
+        json!({ "id": "prt_2", "messageID": "msg_2", "type": "tool", "tool": "bash", "callID": "c1",
+            "state": { "status": status, "input": { "command": "ls" }, "output": "out" } })
+    };
+    fake.part("ses_1", call("pending"));
+    fake.part("ses_1", call("completed"));
+    fake.message(json!({
+        "id": "msg_2", "role": "assistant", "finish": "tool-calls", "cost": 0.5,
+        "tokens": { "input": 10, "output": 5, "reasoning": 1, "cache": { "read": 4, "write": 0 } },
+    }));
+    // Idle between a tool and the next step does not end the turn.
+    fake.status("idle");
+    fake.reply("msg_3", "done");
+    let end = ended(&f, 1).await;
+    assert_eq!(end["state"], "completed");
+    assert_eq!(end["totalCostUsd"], 0.5);
+    assert_eq!(said(&f), ["one two", "done"]);
+    assert_eq!(f.payloads("tool.completed").len(), 1);
+    let usage = f.payloads("context-window.updated").pop().unwrap();
+    assert_eq!(usage["usedTokens"], 20);
+    assert_eq!(usage["maxTokens"], 1000);
+
+    let session = json!({ "id": "ses_1", "permission": allow });
+    fake.answer("GET /session/ses_1", 200, session);
+    fake.answer(
+        "GET /session/ses_1/message",
+        200,
+        json!([{ "info": { "id": "msg_3" }, "parts": [] }]),
+    );
+    f.send("again", json!({})).await;
+    prompted(&f, &fake, 2).await;
+    fake.message(json!({ "id": "msg_3", "role": "assistant" }));
+    fake.part(
+        "ses_1",
+        json!({ "id": "prt_9", "messageID": "msg_3", "type": "text", "text": "stale" }),
+    );
+    fake.reply("msg_4", "more");
+    ended(&f, 2).await;
+    assert_eq!(fake.got("POST /session").len(), 1);
+    assert!(fake.got("PATCH /session/ses_1").is_empty());
+    assert_eq!(said(&f), ["one two", "done", "more"]);
+    let prompt = fake.got("POST /session/ses_1/prompt_async").remove(1);
+    assert_eq!(prompt["parts"][0]["text"], "again");
+}
+
+#[tokio::test]
+async fn the_user_approves_and_answers_for_subagents_too() {
+    let (f, fake) = opencode("approval-required").await;
+    f.send("go", json!({})).await;
+    prompted(&f, &fake, 1).await;
+    let asks = std::fs::read_to_string(format!("{}.asks", f.cli.display())).unwrap();
+    assert_eq!(asks.trim(), r#"{"*":"ask"}"#);
+    assert_eq!(
+        fake.got("POST /session")[0]["permission"][0]["action"],
+        "ask"
+    );
+
+    fake.status("busy");
+    fake.event(
+        "permission.asked",
+        json!({ "id": "per_1", "sessionID": "ses_child", "permission": "bash", "patterns": ["rm x"], "always": ["rm *"] }),
+    );
+    f.wait("card", |f| f.payloads("approval.requested").len() == 1)
+        .await;
+    let card = f.payloads("approval.requested").remove(0);
+    assert_eq!(card["requestType"], "command_execution_approval");
+    assert_eq!(card["detail"], "rm x");
+    respond(&f, json!({ "type": "thread.approval.respond", "requestId": card["requestId"], "decision": "acceptForSession" })).await;
+    f.wait("grant", |_| !fake.got("PATCH /session/ses_1").is_empty())
+        .await;
+    assert_eq!(
+        fake.got("POST /permission/per_1/reply"),
+        [json!({ "reply": "always" })]
+    );
+    assert_eq!(
+        fake.got("PATCH /session/ses_1"),
+        [json!({ "permission": [{ "permission": "bash", "pattern": "rm *", "action": "allow" }] })]
+    );
+
+    fake.event(
+        "question.asked",
+        json!({ "id": "que_1", "sessionID": "ses_1", "questions": [
+            { "header": "DB", "question": "Which?", "options": [{ "label": "A", "description": "a" }] },
+        ] }),
+    );
+    f.wait("question", |f| {
+        f.payloads("user-input.requested").len() == 1
+    })
+    .await;
+    let card = f.payloads("user-input.requested").remove(0);
+    let id = card["questions"][0]["id"].as_str().unwrap();
+    respond(&f, json!({ "type": "thread.user-input.respond", "requestId": card["requestId"], "answers": { id: "A" } })).await;
+    f.wait("answer", |_| {
+        !fake.got("POST /question/que_1/reply").is_empty()
+    })
+    .await;
+    assert_eq!(
+        fake.got("POST /question/que_1/reply"),
+        [json!({ "answers": [["A"]] })]
+    );
+    fake.reply("msg_1", "ok");
+    assert_eq!(ended(&f, 1).await["state"], "completed");
+    assert_eq!(f.payloads("approval.resolved").len(), 1);
+    assert_eq!(f.payloads("user-input.resolved").len(), 1);
+}
+
+#[tokio::test]
+async fn a_planning_turn_refuses_tools_and_proposes_the_plan() {
+    let (f, fake) = opencode("full-access").await;
+    f.send("plan it", json!({ "interactionMode": "plan" }))
+        .await;
+    prompted(&f, &fake, 1).await;
+    let prompt = fake.got("POST /session/ses_1/prompt_async").remove(0);
+    assert_eq!(prompt["agent"], "plan");
+    assert_eq!(
+        fake.got("POST /session")[0]["permission"][0]["action"],
+        "deny"
+    );
+    fake.status("busy");
+    fake.event(
+        "permission.asked",
+        json!({ "id": "per_1", "sessionID": "ses_1", "permission": "bash", "patterns": ["ls"] }),
+    );
+    f.wait("refusal", |_| {
+        !fake.got("POST /permission/per_1/reply").is_empty()
+    })
+    .await;
+    assert_eq!(
+        fake.got("POST /permission/per_1/reply"),
+        [json!({ "reply": "reject" })]
+    );
+    fake.reply("msg_1", "<proposed_plan>\n# Do it\n</proposed_plan>");
+    ended(&f, 1).await;
+    assert!(f.payloads("approval.requested").is_empty());
+    let db = f.state.db.as_ref().unwrap().lock().unwrap();
+    let plans = db.list_thread_proposed_plans_json(THREAD).unwrap();
+    assert_eq!(plans.len(), 1);
+}
+
+#[tokio::test]
+async fn interrupting_stops_the_session() {
+    let (f, fake) = opencode("full-access").await;
+    f.send("go", json!({})).await;
+    prompted(&f, &fake, 1).await;
+    fake.status("busy");
+    respond(&f, json!({ "type": "thread.turn.interrupt" })).await;
+    assert_eq!(ended(&f, 1).await["state"], "interrupted");
+    assert_eq!(fake.got("POST /session/ses_1/abort").len(), 1);
+}
+
+#[tokio::test]
+async fn errors_and_lost_sessions_fail_the_turn() {
+    let (f, fake) = opencode("full-access").await;
+    f.send("go", json!({})).await;
+    prompted(&f, &fake, 1).await;
+    fake.status("busy");
+    let error = |name: &str, message: &str| json!({ "sessionID": "ses_1", "error": { "name": name, "data": { "message": message } } });
+    fake.event("session.error", error("ContextOverflowError", "too long"));
+    f.wait("compaction", |f| {
+        f.payloads("context-compaction").len() == 1
+    })
+    .await;
+    fake.event("session.error", error("APIError", "no credit"));
+    let end = ended(&f, 1).await;
+    assert_eq!(end["errorMessage"], "no credit");
+
+    // The session is gone: starting over would silently lose the conversation.
+    let gone = json!({ "name": "NotFoundError", "data": { "message": "Session not found" } });
+    fake.answer("GET /session/ses_1", 404, gone);
+    f.send("again", json!({})).await;
+    let end = ended(&f, 2).await;
+    let message = end["errorMessage"].as_str().unwrap();
+    assert!(message.contains("could not resume"), "{message}");
+    assert_eq!(fake.got("POST /session").len(), 1);
+}
+
+#[tokio::test]
+async fn only_a_free_turn_falls_back_to_the_plain_cli() {
+    let version_2 = json!({ "version": "2.0.0", "pid": 1, "urls": [] });
+    let (f, fake) = opencode("full-access").await;
+    fake.answer("GET /api/info", 200, version_2.clone());
+    f.send("go", json!({})).await;
+    assert_eq!(ended(&f, 1).await["state"], "completed");
+    assert_eq!(said(&f), ["ran-once\n"]);
+
+    let (f, fake) = opencode("approval-required").await;
+    fake.answer("GET /api/info", 200, version_2);
+    f.send("go", json!({})).await;
+    let end = ended(&f, 1).await;
+    assert_eq!(end["state"], "failed");
+    assert!(said(&f).iter().all(|text| !text.contains("ran-once")));
+}
+
+#[tokio::test]
+async fn an_external_server_gets_no_credential_and_no_subagents() {
+    let (f, fake) = opencode("approval-required").await;
+    let opencode = json!({ "binaryPath": f.cli, "serverUrl": fake.base, "serverPassword": "p" });
+    let settings = json!({ "providers": { "opencode": opencode } });
+    std::fs::write(&f.state.config.settings_path, settings.to_string()).unwrap();
+    fake.answer("GET /session/ses_other", 200, json!({ "id": "ses_other" }));
+    f.send("go", json!({})).await;
+    prompted(&f, &fake, 1).await;
+    assert!(fake.got("POST /mcp").is_empty());
+    let session = fake.got("POST /session").remove(0);
+    let rules = session["permission"].as_array().unwrap();
+    assert_eq!(rules.last().unwrap()["permission"], "task");
+    assert_eq!(rules.last().unwrap()["action"], "deny");
+    // Another client's session is none of the thread's business.
+    fake.event(
+        "permission.asked",
+        json!({ "id": "per_1", "sessionID": "ses_other", "permission": "bash", "patterns": ["ls"] }),
+    );
+    fake.reply("msg_1", "ok");
+    assert_eq!(ended(&f, 1).await["state"], "completed");
+    assert!(f.payloads("approval.requested").is_empty());
+    assert!(!std::path::Path::new(&format!("{}.asks", f.cli.display())).exists());
+}
+
+#[tokio::test]
+async fn a_command_of_opencode_runs_as_one() {
+    let (f, fake) = opencode("full-access").await;
+    fake.answer("GET /command", 200, json!([{ "name": "review" }]));
+    f.send("/review the diff", json!({})).await;
+    let command = "POST /session/ses_1/command";
+    f.wait("the command", |_| fake.got(command).len() == 1)
+        .await;
+    let sent = fake.got(command).remove(0);
+    assert_eq!(sent["command"], "review");
+    assert_eq!(sent["arguments"], "the diff");
+    assert_eq!(sent["model"], "p/m");
+    fake.reply("msg_1", "fine");
+    ended(&f, 1).await;
+    assert_eq!(said(&f), ["fine"]);
+
+    // One it does not know is what the user says.
+    fake.answer("GET /session/ses_1", 200, json!({ "id": "ses_1" }));
+    f.send("/etc/hosts is empty", json!({})).await;
+    prompted(&f, &fake, 1).await;
+    fake.reply("msg_2", "so it is");
+    ended(&f, 2).await;
+
+    let refusal = json!({ "data": { "message": "bad template" } });
+    fake.answer(command, 400, refusal);
+    f.send("/review", json!({})).await;
+    let end = ended(&f, 3).await;
+    assert_eq!(end["errorMessage"], "bad template (HTTP 400)");
+}

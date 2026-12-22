@@ -500,6 +500,88 @@ fn codex_item_type(raw: &str) -> &'static str {
 const SUBAGENT_KIND: &str = "agent";
 const IMAGE_KIND: &str = "image_generation";
 
+/// The last row of a call, so that one which reports often does not fill the thread.
+#[derive(Default)]
+struct Shown(Option<(ToolRow, Instant)>);
+
+impl Shown {
+    fn pass(&mut self, row: ToolRow, phase: Phase, now: Instant) -> Option<ToolRow> {
+        if let Some((last, at)) = &self.0 {
+            let early = phase == Phase::Updated
+                && last.kind == row.kind
+                && now.duration_since(*at) < UPDATE_INTERVAL;
+            if early || *last == row {
+                return None;
+            }
+        }
+        self.0 = Some((row.clone(), now));
+        Some(row)
+    }
+}
+
+/// The tool calls of one OpenCode turn, by call id.
+#[derive(Default)]
+pub(crate) struct OpenCodeCalls(HashMap<String, Shown>);
+
+impl OpenCodeCalls {
+    /// Takes a `tool` message part in. `None` when it changes nothing worth a row.
+    pub fn on_part(&mut self, part: &Value, now: Instant) -> Option<ToolRow> {
+        let id = text(&part["callID"])?;
+        let tool = text(&part["tool"])?;
+        // The task list and the question card show these.
+        if matches!(tool, "todowrite" | "todoread" | "question") {
+            return None;
+        }
+        let state = &part["state"];
+        let (phase, status, detail) = match state["status"].as_str() {
+            Some("pending") => (Phase::Started, "inProgress", None),
+            Some("completed") => (Phase::Completed, "completed", text(&state["output"])),
+            Some("error") => (Phase::Completed, "failed", text(&state["error"])),
+            _ => (Phase::Updated, "inProgress", text(&state["title"])),
+        };
+        let title = (phase == Phase::Updated).then(|| text(&state["title"]));
+        let mut data = json!({
+            "tool": tool, "toolName": tool, "toolCallId": id, "callID": id, "state": state,
+        });
+        if !state["input"].is_null() {
+            data["input"] = state["input"].clone();
+        }
+        let row = row(Item {
+            phase,
+            item_type: opencode_item_type(tool),
+            status: Some(status),
+            title: title.flatten().or(Some(tool)),
+            detail,
+            data: &data,
+        })?;
+        self.0
+            .entry(id.to_string())
+            .or_default()
+            .pass(row, phase, now)
+    }
+}
+
+/// TypeScript `toToolLifecycleItemType`.
+fn opencode_item_type(tool: &str) -> &'static str {
+    let name = tool.to_lowercase();
+    let has = |parts: &[&str]| parts.iter().any(|part| name.contains(part));
+    if has(&["bash", "command"]) {
+        "command_execution"
+    } else if has(&["edit", "write", "patch"]) {
+        "file_change"
+    } else if has(&["web"]) {
+        "web_search"
+    } else if has(&["mcp"]) {
+        "mcp_tool_call"
+    } else if has(&["image"]) {
+        "image_view"
+    } else if has(&["task", "agent"]) {
+        "collab_agent_tool_call"
+    } else {
+        "dynamic_tool_call"
+    }
+}
+
 /// The tool calls of one ACP turn. Updates are sparse, so each builds on what is known.
 #[derive(Default)]
 pub(crate) struct AcpCalls(HashMap<String, AcpCall>);
@@ -511,7 +593,7 @@ struct AcpCall {
     status: Option<&'static str>,
     detail: Option<String>,
     data: Map<String, Value>,
-    last: Option<(ToolRow, Instant)>,
+    shown: Shown,
 }
 
 impl AcpCalls {
@@ -550,16 +632,7 @@ impl AcpCalls {
             detail: call.detail.as_deref(),
             data: &Value::Object(call.data.clone()),
         })?;
-        if let Some((last, at)) = &call.last {
-            let early = phase == Phase::Updated
-                && last.kind == row.kind
-                && now.duration_since(*at) < UPDATE_INTERVAL;
-            if early || *last == row {
-                return None;
-            }
-        }
-        call.last = Some((row.clone(), now));
-        Some(row)
+        call.shown.pass(row, phase, now)
     }
 }
 
@@ -862,7 +935,7 @@ fn parse_acp_call(id: &str, update: &Value, fallback: Option<&'static str>) -> A
         status,
         detail,
         data,
-        last: None,
+        shown: Shown::default(),
     }
 }
 

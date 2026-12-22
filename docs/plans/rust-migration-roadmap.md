@@ -145,7 +145,7 @@ Cập nhật ngày 22/12/2026. Mục tiêu là Rust hỗ trợ toàn bộ hành 
          - [x] Mọi provider đăng ký server `saint` tại `/mcp`, nên tool phía Claude tên `mcp__saint__*` khớp nhãn trên web. Token Codex đọc từ `SAINT_AGENT_GATEWAY_TOKEN`. Đã bỏ route `/api/mcp/fast-tools`.
          - [x] ACP chọn transport theo `agentCapabilities.mcpCapabilities.http` như `buildAcpSaintMcpServers`. Agent không hỗ trợ HTTP dùng `saint-server mcp gateway-proxy` (`gateway_stdio_proxy.rs`, port `stdioProxyScript.ts`), URL và token nằm trong env của proxy. Connector chỉ có khi dùng HTTP.
          - [x] Chỉ cấp token gateway cho Claude, Codex và provider ACP (những đường thật sự gửi server). Các CLI khác không có token, nên harness policy nói đúng là không có quyền điều khiển Saint.
-         - [ ] OpenCode: TS thêm server qua `mcp.add` của OpenCode server; Rust chạy `opencode run` nên không có gateway. Antigravity khi rơi về CLI print mode cũng không có gateway, và prompt đã dựng với policy có gateway.
+         - [x] OpenCode: thêm server qua `POST /mcp` của `opencode serve` (W8). Khi OpenCode hoặc Antigravity rơi về CLI chạy một lần, prompt được dựng lại với policy không có gateway.
          - [ ] Route `POST /mcp/bootstrap` (token dùng một lần, hạn 30 s) chỉ phục vụ plugin Antigravity CLI toàn cục.
       7. [x] `sessionLease.ts` và `inFlightRequestRegistry.ts`:
          - Rust chạy một process provider cho mỗi lượt (`kill_on_drop`), nên token theo lượt sống đúng bằng process. TS cần lease theo phiên vì process của nó sống qua nhiều lượt.
@@ -234,7 +234,13 @@ Cập nhật ngày 22/12/2026. Mục tiêu là Rust hỗ trợ toàn bộ hành 
     - Đăng nhập không mở trình duyệt; biến môi trường của instance áp dụng cho tiến trình; lượt im lặng quá lâu bị dừng (`SAINT_ANTIGRAVITY_TURN_IDLE_TIMEOUT_MS`). Lệnh gạch chéo mà ứng dụng tự xử lý (`/usage`, `/model`…) bị từ chối nếu tới bằng đường khác. `SAINT_ANTIGRAVITY_TRANSPORT=print` dùng kiểu in một lần.
     - Test: `rpc/orchestration/acp/tests.rs` dùng agent giả. Đã thử đặt model, mức suy nghĩ và chế độ với `agy` 1.6.0 thật, không gửi prompt (W16).
     - Khác TypeScript, giữ lại: mỗi lượt là một tiến trình, nên "cho phép cả phiên" chỉ dài hơn một lượt khi agent tự nhớ; CLI không nói ACP chỉ chạy kiểu in một lần khi `full-access`, không lập kế hoạch và chỉ có một thư mục; model Antigravity theo từng mức (`gemini-…-high`) được đặt qua `session/set_model`; chưa có câu hỏi dự phòng cho Antigravity bản cũ không có elicitation.
-  - [ ] OpenCode: hiện chạy CLI một lần mỗi lượt, không nối tiếp phiên, không có gateway.
+  - [x] OpenCode chạy qua `opencode serve`, giao thức bản 1 (`rpc/orchestration/opencode/`): nối tiếp phiên, xin quyền, câu hỏi, kế hoạch, danh sách việc, dòng công cụ (kể cả của tác tử con), mức dùng ngữ cảnh, chi phí, dừng lượt, công cụ của Saint, máy chủ ngoài (`serverUrl`).
+    - Test: `opencode/tests.rs` với máy chủ giả. Đã chạy OpenCode 1.18.31 thật với máy chủ model giả, ở `approval-required` và `full-access`.
+    - Khác TypeScript, giữ lại: mỗi lượt là một tiến trình, phiên nằm trên đĩa nên lượt sau mở lại được; quyền "cho phép cả phiên" được ghi vào phiên để còn sau khi tiến trình tắt.
+    - Chặt hơn TypeScript: luật của phiên không áp dụng cho tác tử con, nên trước đây tác tử con chạy lệnh mà không hỏi. Rust đặt thêm `OPENCODE_PERMISSION` cho tiến trình; máy chủ ngoài thì không cho dùng tác tử con, trừ khi `full-access`.
+    - Máy chủ ngoài không nhận công cụ của Saint: danh sách MCP là chung cho cả máy chủ, nên mã truy cập sẽ lộ cho người dùng khác của nó.
+  - [x] OpenCode: model, tác tử và lệnh lấy từ một `opencode serve` ngắn hạn (`opencode/discovery.rs`), nhớ 10 phút. Lệnh gạch chéo của OpenCode chạy qua API lệnh; TypeScript chỉ gửi như chữ thường nên lệnh không chạy.
+  - [ ] OpenCode: giao thức bản 2 (`openCodeV2*.ts`). Gặp bản 2, Saint báo lỗi, hoặc chạy một lần nếu là `full-access` và chưa có phiên.
   - Xong khi: mỗi provider có bảng so sánh model, effort, approval, steer, hủy, resume và usage; khác biệt nào giữ lại thì ghi lý do.
 - [x] **W23. Model tự host (Qwen 4).** Người dùng khai báo máy chủ model riêng có API tương thích OpenAI (địa chỉ, khóa, tên model) và dùng nó trong Saint qua OpenCode.
   - Xong khi: khai báo trong Settings, model hiện trong bộ chọn, một lượt chạy tới máy chủ giả đúng địa chỉ, khóa và model; khóa không lộ ra web, log hay tệp cấu hình của người dùng.
@@ -262,6 +268,11 @@ Cập nhật ngày 22/12/2026. Mục tiêu là Rust hỗ trợ toàn bộ hành 
 - [ ] **W19. macOS.** Keychain đăng nhập Claude (Rust đang giả định đã đăng nhập), `device.screenshot` với simulator đang chạy và đã tắt.
 - [ ] **W20. Browser CI.** `verify:fast-harness` còn thiếu Chromium của Playwright trên máy Linux này; cài khi được phép tải rồi chạy lại.
 - [ ] **W21. Tải RAM thật.** Áp lực bộ nhớ kéo dài qua một chu kỳ đồng hồ Flow; so `MemAvailable` trên Linux với `os.freemem()` của TypeScript.
+- [ ] **W24. Giao diện subagent, PWA và web.** Làm sau W17–W22 (yêu cầu của người dùng, 22/12/2026).
+  - Ấn vào một subagent thì cuộn chưa đúng chỗ.
+  - Ấn vào chi tiết subagent thì giao diện lỗi. Trên màn hình điện thoại, dòng của subagent bị chồng chữ: tên, model, "background" nằm đè lên trạng thái, phần trăm và thời gian.
+  - Kiểm tra cả PWA lẫn web, ở màn hình hẹp và rộng.
+  - Xong khi: hai lỗi tái hiện được, đã sửa và có test; ảnh chụp ở khổ điện thoại và máy tính không còn chồng chữ.
 
 ### Khác biệt đang giữ lại
 

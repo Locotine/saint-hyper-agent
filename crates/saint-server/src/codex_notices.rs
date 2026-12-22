@@ -37,7 +37,7 @@ fn text(value: &Value) -> Option<&str> {
         .filter(|text| !text.is_empty())
 }
 
-fn warning(message: &str, summary: &str, params: &Value, extra: Value) -> Notice {
+pub(crate) fn warning(message: &str, summary: &str, params: &Value, extra: Value) -> Notice {
     let message: String = message.chars().take(2_000).collect();
     let mut payload = json!({
         "message": message,
@@ -50,12 +50,19 @@ fn warning(message: &str, summary: &str, params: &Value, extra: Value) -> Notice
     ("info", "runtime.warning", summary.to_string(), payload)
 }
 
+/// The row for a conversation being summarized to fit, or done with it.
+pub(crate) fn compaction(done: bool) -> Notice {
+    let (summary, status) = if done {
+        ("Context compacted", "completed")
+    } else {
+        ("Compacting context", "inProgress")
+    };
+    let payload = json!({ "itemType": "context_compaction", "status": status });
+    ("info", "context-compaction", summary.to_string(), payload)
+}
+
 /// The activity a notification of the turn's own conversation shows, if any.
 pub(crate) fn notice(method: &str, params: &Value) -> Option<Notice> {
-    let compaction = |summary: &str, status: &str| {
-        let payload = json!({ "itemType": "context_compaction", "status": status });
-        ("info", "context-compaction", summary.to_string(), payload)
-    };
     let kind = params.pointer("/item/type").and_then(Value::as_str);
     Some(match method {
         "turn/plan/updated" => (
@@ -106,12 +113,8 @@ pub(crate) fn notice(method: &str, params: &Value) -> Option<Notice> {
             let extra = json!({ "willRetry": true });
             warning(message, "Provider retrying", params, extra)
         }
-        "item/started" if kind == Some("contextCompaction") => {
-            compaction("Compacting context", "inProgress")
-        }
-        "item/completed" if kind == Some("contextCompaction") => {
-            compaction("Context compacted", "completed")
-        }
+        "item/started" if kind == Some("contextCompaction") => compaction(false),
+        "item/completed" if kind == Some("contextCompaction") => compaction(true),
         _ => return None,
     })
 }

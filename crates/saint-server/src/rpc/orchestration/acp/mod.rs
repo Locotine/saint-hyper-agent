@@ -12,7 +12,6 @@ mod questions;
 mod tests;
 
 use std::{
-    collections::HashMap,
     path::{Path, PathBuf},
     process::Stdio,
     sync::Arc,
@@ -25,18 +24,18 @@ use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines},
     process::{ChildStdin, ChildStdout},
     sync::oneshot,
-    task::JoinSet,
     time::Instant,
 };
-use uuid::Uuid;
 
 use super::{
-    claude_requests::Answer, emit_activity, emit_reasoning_activity, emit_tasks, emit_tool_row,
+    claude_requests::Answer,
+    emit_activity, emit_reasoning_activity, emit_tasks, emit_tool_row, now_iso,
     seal_segment_message,
+    user_requests::{answered_any, Answered, Asker, UserRequests},
 };
 use crate::{
     provider_requests as requests,
-    provider_runtime::{settle_response, AssistantSegment, ReasoningTracker},
+    provider_runtime::{AssistantSegment, ReasoningTracker},
     AppState,
 };
 use launch::Env;
@@ -114,6 +113,41 @@ pub(crate) struct Output<'a> {
     pub emit_delta: &'a EmitDelta<'a>,
 }
 
+impl Output<'_> {
+    /// Adds to the answer.
+    pub(super) fn say(&mut self, state: &AppState, thread_id: &str, turn_id: &str, said: &str) {
+        if let Some(sealed) = self.segment.before_text(self.text, &now_iso()) {
+            seal_segment_message(state, thread_id, turn_id, &sealed);
+        }
+        self.text.push_str(said);
+        (self.emit_delta)(
+            state,
+            thread_id,
+            turn_id,
+            &self.segment.msg_id,
+            &self.segment.created_at,
+            said,
+            self.text,
+        );
+    }
+
+    /// Adds to the reasoning; what is said next starts a new message.
+    pub(super) fn think(&mut self, state: &AppState, thread_id: &str, turn_id: &str, said: &str) {
+        self.segment.mark_break();
+        let at = std::time::Instant::now();
+        if let Some(row) = self.reasoning.push(said, &now_iso(), at) {
+            emit_reasoning_activity(state, thread_id, turn_id, &row);
+        }
+    }
+
+    /// Something other than reasoning goes on, which ends it.
+    pub(super) fn work(&mut self, state: &AppState, thread_id: &str, turn_id: &str) {
+        if let Some(row) = self.reasoning.settle("completed") {
+            emit_reasoning_activity(state, thread_id, turn_id, &row);
+        }
+    }
+}
+
 pub(crate) enum Outcome {
     Completed,
     Interrupted,
@@ -142,17 +176,10 @@ enum Limit {
     Idle(Duration),
 }
 
-enum Kind {
-    Approval(&'static str),
-    Question,
-}
-
 /// A request of the agent that waits for the user.
 struct Open {
     rpc_id: Value,
-    request_id: String,
     params: Value,
-    kind: Kind,
 }
 
 struct Client<'a> {
@@ -177,8 +204,7 @@ struct Client<'a> {
     /// All a planning turn said, across its messages.
     plan_text: String,
     usage: Option<Value>,
-    open: HashMap<String, Open>,
-    waiting: JoinSet<(String, Option<Answer>)>,
+    open: UserRequests<Open>,
 }
 
 fn permission_outcome(decision: &str, options: &Value) -> Value {
@@ -219,7 +245,26 @@ fn written_plan(call: &Value) -> Option<&str> {
     })
 }
 
-impl Client<'_> {
+/// The agent's result for what the user said.
+fn result_for(params: &Value, answer: &Answer) -> Value {
+    match answer {
+        Answer::Decision(decision) => {
+            json!({ "outcome": permission_outcome(decision, &params["options"]) })
+        }
+        Answer::Answers(answers) if answered_any(answers) => questions::form_reply(params, answers),
+        Answer::Answers(_) => questions::declined(),
+    }
+}
+
+impl<'a> Client<'a> {
+    fn asker(&self) -> Asker<'a> {
+        Asker {
+            state: self.turn.state,
+            thread_id: self.turn.thread_id,
+            turn_id: self.turn.turn_id,
+        }
+    }
+
     async fn send(&mut self, message: Value) -> Result<(), String> {
         let written = async {
             self.stdin
@@ -253,10 +298,8 @@ impl Client<'_> {
                 // Cancelling also answers the open requests, so it has to be seen first.
                 biased;
                 _ = &mut *self.cancel, if !self.leaving => return Err(Stop::Interrupted),
-                Some(answered) = self.waiting.join_next() => {
-                    if let Ok((key, answer)) = answered {
-                        self.answered(&key, answer).await?;
-                    }
+                answered = self.open.answered() => {
+                    self.answered(answered).await?;
                     deadline = Instant::now() + wait;
                     continue;
                 }
@@ -364,38 +407,17 @@ impl Client<'_> {
                     .map_err(Stop::Broken);
             }
         }
-        let request_id = format!("apr-{}", Uuid::new_v4());
         let request_type = requests::acp_request_type(params["toolCall"]["kind"].as_str());
-        let runtime = &turn.state.turn_runtime;
-        let answer = runtime
-            .register_pending_approval(
-                turn.state,
-                turn.thread_id,
-                turn.turn_id,
-                &request_id,
-                request_type,
-            )
-            .await
-            .ok_or(Stop::Interrupted)?;
-        let key = rpc_id.to_string();
-        let waited = key.clone();
-        self.waiting
-            .spawn(async move { (waited, answer.await.ok().map(Answer::Decision)) });
         let detail = requests::acp_request_detail(params);
-        self.emit(
-            "approval",
-            "approval.requested",
-            requests::approval_summary(request_type),
-            requests::approval_requested(&request_id, request_type, Some(&detail), params),
-        );
+        let (key, asker) = (rpc_id.to_string(), self.asker());
         let open = Open {
             rpc_id,
-            request_id,
             params: params.clone(),
-            kind: Kind::Approval(request_type),
         };
-        self.open.insert(key, open);
-        Ok(())
+        self.open
+            .approve(asker, key, request_type, &detail, params, open)
+            .await
+            .map_err(|_| Stop::Interrupted)
     }
 
     async fn ask(&mut self, rpc_id: Value, params: &Value) -> Result<(), Stop> {
@@ -405,90 +427,22 @@ impl Client<'_> {
                 .await
                 .map_err(Stop::Broken);
         };
-        let turn = self.turn;
-        let request_id = Uuid::new_v4().to_string();
-        let runtime = &turn.state.turn_runtime;
-        let answer = runtime
-            .register_pending_user_input(turn.state, turn.thread_id, turn.turn_id, &request_id)
-            .await
-            .ok_or(Stop::Interrupted)?;
-        let key = rpc_id.to_string();
-        let waited = key.clone();
-        self.waiting
-            .spawn(async move { (waited, answer.await.ok().map(Answer::Answers)) });
-        let payload = json!({ "requestId": request_id, "questions": questions });
-        self.emit(
-            "info",
-            "user-input.requested",
-            "User input requested",
-            payload,
-        );
+        let (key, asker) = (rpc_id.to_string(), self.asker());
         let open = Open {
             rpc_id,
-            request_id,
             params: params.clone(),
-            kind: Kind::Question,
         };
-        self.open.insert(key, open);
-        Ok(())
+        self.open
+            .question(asker, key, &questions, open)
+            .await
+            .map_err(|_| Stop::Interrupted)
     }
 
     /// Passes the user's answer on and records that the agent has it.
-    async fn answered(&mut self, key: &str, answer: Option<Answer>) -> Result<(), Stop> {
-        let Some(open) = self.open.remove(key) else {
-            return Ok(());
-        };
-        let (kind, result, row) = match (&open.kind, answer) {
-            (Kind::Approval(request_type), answer) => {
-                let decision = match answer {
-                    Some(Answer::Decision(decision)) => decision,
-                    _ => "cancel".to_string(),
-                };
-                let outcome = permission_outcome(&decision, &open.params["options"]);
-                let payload =
-                    requests::approval_resolved(&open.request_id, request_type, &decision);
-                let row = (
-                    "approval",
-                    "approval.resolved",
-                    "Approval resolved",
-                    payload,
-                );
-                ("approval", json!({ "outcome": outcome }), row)
-            }
-            (Kind::Question, answer) => {
-                let answers = match answer {
-                    Some(Answer::Answers(answers)) => answers,
-                    _ => json!({}),
-                };
-                let given = answers
-                    .as_object()
-                    .is_some_and(|answers| !answers.is_empty());
-                let result = if given {
-                    questions::form_reply(&open.params, &answers)
-                } else {
-                    questions::declined()
-                };
-                let payload = requests::user_input_resolved(&open.request_id, &answers);
-                let summary = "User input submitted";
-                let row = ("info", "user-input.resolved", summary, payload);
-                ("userInput", result, row)
-            }
-        };
-        let sent = self.reply(open.rpc_id, result).await;
-        let turn = self.turn;
-        let request = Some(open.request_id.as_str());
-        settle_response(
-            turn.state,
-            turn.thread_id,
-            turn.turn_id,
-            kind,
-            request,
-            sent,
-        )
-        .map_err(Stop::Broken)?;
-        let (tone, activity, summary, payload) = row;
-        self.emit(tone, activity, summary, payload);
-        Ok(())
+    async fn answered(&mut self, answered: Answered<Open>) -> Result<(), Stop> {
+        let result = result_for(&answered.data.params, &answered.answer);
+        let sent = self.reply(answered.data.rpc_id.clone(), result).await;
+        answered.settle(self.asker(), sent).map_err(Stop::Broken)
     }
 
     // -----------------------------------------------------------------------
@@ -524,39 +478,17 @@ impl Client<'_> {
             "agent_message_chunk" | "tool_call" | "tool_call_update" | "plan"
         );
         if work {
-            if let Some(row) = self.out.reasoning.settle("completed") {
-                emit_reasoning_activity(state, thread_id, turn_id, &row);
-            }
+            self.out.work(state, thread_id, turn_id);
         }
-        let now = || chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         let said = update["content"]["text"].as_str().unwrap_or_default();
         match kind {
             "agent_message_chunk" if !said.is_empty() => {
-                let out = &mut self.out;
-                if let Some(sealed) = out.segment.before_text(out.text, &now()) {
-                    seal_segment_message(state, thread_id, turn_id, &sealed);
-                }
-                out.text.push_str(said);
                 if turn.plan_mode {
                     self.plan_text.push_str(said);
                 }
-                (out.emit_delta)(
-                    state,
-                    thread_id,
-                    turn_id,
-                    &out.segment.msg_id,
-                    &out.segment.created_at,
-                    said,
-                    out.text,
-                );
+                self.out.say(state, thread_id, turn_id, said);
             }
-            "agent_thought_chunk" => {
-                self.out.segment.mark_break();
-                let at = std::time::Instant::now();
-                if let Some(row) = self.out.reasoning.push(said, &now(), at) {
-                    emit_reasoning_activity(state, thread_id, turn_id, &row);
-                }
-            }
+            "agent_thought_chunk" => self.out.think(state, thread_id, turn_id, said),
             "tool_call" | "tool_call_update" => self.tool_call(update),
             "plan" => self.show_tasks(crate::task_lists::from_acp_plan(update)),
             _ => {}
@@ -858,11 +790,8 @@ impl Client<'_> {
         let cancel = json!({ "jsonrpc": "2.0", "method": "session/cancel", "params": { "sessionId": session } });
         let stopped = async {
             self.send(cancel).await.map_err(Stop::Broken)?;
-            for (_, open) in std::mem::take(&mut self.open) {
-                let result = match &open.kind {
-                    Kind::Approval(_) => json!({ "outcome": { "outcome": "cancelled" } }),
-                    Kind::Question => questions::declined(),
-                };
+            for (open, answer) in self.open.drain() {
+                let result = result_for(&open.params, &answer);
                 self.reply(open.rpc_id, result)
                     .await
                     .map_err(Stop::Broken)?;
@@ -968,8 +897,7 @@ pub(crate) async fn run_turn(
         failed_tool: None,
         plan_text: String::new(),
         usage: None,
-        open: HashMap::new(),
-        waiting: JoinSet::new(),
+        open: UserRequests::default(),
     };
     let hello = json!({
         "protocolVersion": 1,

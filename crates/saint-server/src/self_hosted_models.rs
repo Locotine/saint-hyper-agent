@@ -31,18 +31,13 @@ impl ModelServer {
     /// The server an OpenCode account uses. The key always comes from where the address does, so
     /// one account's key never goes to another account's server.
     fn configured(settings: &Value, instance_id: &str) -> Option<Self> {
-        let own = &settings["providerInstances"][instance_id]["config"];
-        let shared = &settings["providers"]["opencode"];
-        let inherits = instance_id == "opencode" || !own.is_object();
-        let config = if text(own, "selfHostedUrl").is_none() && inherits {
-            shared
-        } else {
-            own
-        };
-        Some(Self {
-            url: text(config, "selfHostedUrl")?.to_string(),
-            api_key: text(config, "selfHostedApiKey").map(str::to_string),
-        })
+        let (url, api_key) = crate::provider_instances::opencode_server(
+            settings,
+            instance_id,
+            "selfHostedUrl",
+            "selfHostedApiKey",
+        )?;
+        Some(Self { url, api_key })
     }
 
     /// The API root. A bare `http://host:8000` means its `/v1`, where these servers answer.

@@ -252,7 +252,7 @@ pub(crate) fn is_saint_tool_approval(method: &str, params: &Value) -> bool {
     name.is_some_and(is_saint_tool)
 }
 
-fn is_saint_tool(name: &str) -> bool {
+pub(crate) fn is_saint_tool(name: &str) -> bool {
     name.starts_with("saint_") && name.chars().all(|c| c.is_ascii_lowercase() || c == '_')
 }
 

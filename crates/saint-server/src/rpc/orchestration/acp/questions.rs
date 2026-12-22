@@ -3,16 +3,10 @@
 
 use serde_json::{json, Map, Value};
 
-use super::text;
+use super::{super::user_requests::values, text};
 
 fn choice(label: &str, description: Option<&str>) -> Value {
     json!({ "label": label, "description": description.unwrap_or(label) })
-}
-
-fn values(answers: &Value, id: &str) -> Vec<String> {
-    let given = answers[id]["answers"].as_array();
-    let given = given.into_iter().flatten().filter_map(text);
-    given.map(str::to_string).collect()
 }
 
 fn property_options(property: &Value) -> Vec<Value> {

@@ -107,6 +107,36 @@ pub(crate) fn acp_usage_snapshot(update: &Value) -> Option<Value> {
     Some(snapshot)
 }
 
+/// TypeScript `normalizeOpenCodeTokenUsage`: the tokens of one OpenCode message.
+pub(crate) fn opencode_usage_snapshot(tokens: &Value, max: Option<u64>) -> Option<Value> {
+    let input = tokens["input"].as_u64()?;
+    let output = tokens["output"].as_u64()?;
+    let reasoning = tokens["reasoning"].as_u64()?;
+    let cached = tokens["cache"]["read"].as_u64()? + tokens["cache"]["write"].as_u64()?;
+    let total = input + cached + output + reasoning;
+    if total == 0 {
+        return None;
+    }
+    let used = max.map_or(total, |max| total.min(max));
+    let mut snapshot = json!({
+        "usedTokens": used,
+        "totalProcessedTokens": total,
+        "inputTokens": input,
+        "cachedInputTokens": cached,
+        "outputTokens": output,
+        "reasoningOutputTokens": reasoning,
+        "lastUsedTokens": used,
+        "lastInputTokens": input,
+        "lastCachedInputTokens": cached,
+        "lastOutputTokens": output,
+        "lastReasoningOutputTokens": reasoning,
+    });
+    if let Some(max) = max {
+        snapshot["maxTokens"] = json!(max);
+    }
+    Some(snapshot)
+}
+
 /// The `context-window.updated` payload of a Codex `thread/tokenUsage/updated`: TypeScript
 /// records Saint's snapshot shape, not Codex's.
 pub(crate) fn codex_context_window(params: &Value, session: Option<&str>) -> Option<Value> {

@@ -28,6 +28,7 @@ use crate::{
 };
 
 mod acp;
+pub(crate) mod opencode;
 pub(crate) mod cache_review;
 pub(crate) mod claude_live;
 mod claude_requests;
@@ -37,6 +38,7 @@ mod codex_requests_tests;
 mod opencode_tests;
 pub(crate) mod client_thread_commands;
 pub(crate) mod native_subagents;
+mod user_requests;
 pub mod sidechat;
 mod thread_archive;
 pub(crate) mod thread_metadata;
@@ -5240,9 +5242,10 @@ fn prepare_fast_tools_mcp_config(
     if port == 0 {
         return None;
     }
-    // Only Claude, Codex, and Antigravity are handed the server; OpenCode runs without it,
-    // so it gets no credential and its host policy says Saint control is unavailable.
-    if !matches!(provider, "claudeAgent" | "codex" | "antigravity") {
+    if !matches!(
+        provider,
+        "claudeAgent" | "codex" | "antigravity" | "opencode"
+    ) {
         return None;
     }
     // A turn without an absolute workspace gets no Saint MCP server.
@@ -5759,8 +5762,8 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
     };
     // This turn's process, once the turn is over and it can serve the next one.
     let mut settled_claude: Option<claude_live::ClaudeProcess> = None;
-    // Claude's token and cost fields for the `turn.completed` row.
-    let mut claude_accounting: Option<Value> = None;
+    // The token and cost fields of the `turn.completed` row, when the provider reports them.
+    let mut turn_accounting: Option<Value> = None;
     let mut claude_announced = false;
     // A fast-mode state a result reported; TypeScript publishes it after `turn.completed`.
     let mut claude_fast_mode: Option<Value> = None;
@@ -5855,6 +5858,8 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
         // TypeScript `agentGatewayCapabilitiesFor`: only a full-access session may let
         // Saint-owned tools write workspace files.
         let writable = req.runtime_mode == "full-access" && req.interaction_mode != "plan";
+        let external_opencode = provider == "opencode"
+            && opencode::Account::external(&settings, &instance_id).is_some();
         let mut fast_tools_mcp = prepare_fast_tools_mcp_config(
             &provider,
             &req.state,
@@ -5865,53 +5870,29 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
                 turn_id: Some(req.turn_id.clone()),
                 workspace_write: writable,
             }),
-        );
+        )
+        // Other clients of the account's own OpenCode server would share the credential.
+        .filter(|_| !external_opencode);
         // Claude gets the host policy as its system prompt. Every other provider gets it once,
         // at the start of its provider session (TypeScript `takeSaintHarnessPolicyForSession`);
         // a native slash command must still start the payload.
         let slash_command = crate::harness_policy::is_native_slash_command(&req.prompt);
-        let host_context =
-            if provider == "claudeAgent" || slash_command || current_resume_id.is_some() {
-                String::new()
-            } else {
-                let capabilities = crate::harness_policy::HarnessCapabilities::for_provider(
-                    &provider,
-                    fast_tools_mcp.is_some(),
-                    writable,
-                );
-                format!(
-                    "{}\n\n",
-                    crate::harness_policy::saint_host_context(capabilities)
-                )
-            };
-        // 1. Antigravity speaks ACP. A CLI that does not runs once in print mode, where nothing
-        //    can be asked.
-        if provider == "antigravity" {
-            let turn = acp::AcpTurn {
-                state: &req.state,
-                binary: &bin_path,
-                environment: crate::provider_instances::environment(&settings, &instance_id),
-                thread_id: &req.thread_id,
-                turn_id: &req.turn_id,
-                cwd: req.cwd.as_deref(),
-                additional_directories: &req.additional_directories,
-                model: model.as_deref(),
-                effort: effort.as_deref(),
-                runtime_mode: &req.runtime_mode,
-                plan_mode: req.interaction_mode == "plan",
-                resume_id: current_resume_id.as_deref(),
-                preamble: &host_context,
-                prompt: &req.prompt,
-                images: &req.image_attachments,
-                has_attachments: !req.all_attachment_paths.is_empty(),
-                gateway: fast_tools_mcp
-                    .as_ref()
-                    .map(|mcp| (mcp.url.as_str(), mcp.token.as_str())),
-                connectors: fast_tools_mcp
-                    .as_ref()
-                    .map(|mcp| mcp.connectors.as_slice())
-                    .unwrap_or_default(),
-            };
+        let first_message = provider != "claudeAgent" && !slash_command;
+        let first_message = first_message && current_resume_id.is_none();
+        let context_with = |gateway: bool| {
+            if !first_message {
+                return String::new();
+            }
+            let capabilities = crate::harness_policy::HarnessCapabilities::for_provider(
+                &provider, gateway, writable,
+            );
+            let context = crate::harness_policy::saint_host_context(capabilities);
+            format!("{context}\n\n")
+        };
+        let mut host_context = context_with(fast_tools_mcp.is_some());
+        // 1. Antigravity speaks ACP and OpenCode has a server. A CLI that does not runs once in
+        //    print mode, where nothing can be asked.
+        if matches!(provider.as_str(), "antigravity" | "opencode") {
             let mut segment = crate::provider_runtime::AssistantSegment::new(
                 &assistant_msg_id,
                 &assistant_created_at,
@@ -5923,7 +5904,77 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
                 segment: &mut segment,
                 emit_delta: &emit_delta,
             };
-            let outcome = acp::run_turn(&turn, &mut cancel_rx, output).await;
+            let plan_mode = req.interaction_mode == "plan";
+            let gateway = fast_tools_mcp.as_ref();
+            let connectors = gateway.map(|mcp| mcp.connectors.as_slice());
+            let connectors = connectors.unwrap_or_default();
+            let gateway = gateway.map(|mcp| (mcp.url.as_str(), mcp.token.as_str()));
+            let outcome = if provider == "opencode" {
+                let mut account =
+                    opencode::Account::of(&settings, &instance_id, bin_path.clone());
+                let own_model =
+                    crate::self_hosted_models::turn_env(&settings, &instance_id, model.as_deref());
+                match own_model {
+                    Ok(variables) if external_opencode && !variables.is_empty() => {
+                        stream_error = Some("Self-hosted models need the OpenCode server that Saint starts. Clear the server URL of this OpenCode account to use one.".into());
+                        break;
+                    }
+                    Ok(variables) => {
+                        let variables = variables.into_iter();
+                        account
+                            .environment
+                            .extend(variables.map(|(name, value)| (name.to_string(), value)));
+                    }
+                    Err(message) => {
+                        stream_error = Some(message);
+                        break;
+                    }
+                }
+                let option = |name: &str| req.model_selection["options"][name].as_str();
+                let turn = opencode::OpenCodeTurn {
+                    state: &req.state,
+                    account,
+                    thread_id: &req.thread_id,
+                    turn_id: &req.turn_id,
+                    cwd: req.cwd.as_deref(),
+                    model: model.as_deref(),
+                    variant: option("variant").or(effort.as_deref()),
+                    agent: option("agent"),
+                    runtime_mode: &req.runtime_mode,
+                    plan_mode,
+                    resume_id: current_resume_id.as_deref(),
+                    preamble: &host_context,
+                    prompt: &req.prompt,
+                    images: &req.image_attachments,
+                    gateway,
+                    connectors,
+                };
+                let (outcome, cost) = opencode::run_turn(&turn, &mut cancel_rx, output).await;
+                turn_accounting = cost.map(|cost| json!({ "totalCostUsd": cost }));
+                outcome
+            } else {
+                let turn = acp::AcpTurn {
+                    state: &req.state,
+                    binary: &bin_path,
+                    environment: crate::provider_instances::environment(&settings, &instance_id),
+                    thread_id: &req.thread_id,
+                    turn_id: &req.turn_id,
+                    cwd: req.cwd.as_deref(),
+                    additional_directories: &req.additional_directories,
+                    model: model.as_deref(),
+                    effort: effort.as_deref(),
+                    runtime_mode: &req.runtime_mode,
+                    plan_mode,
+                    resume_id: current_resume_id.as_deref(),
+                    preamble: &host_context,
+                    prompt: &req.prompt,
+                    images: &req.image_attachments,
+                    has_attachments: !req.all_attachment_paths.is_empty(),
+                    gateway,
+                    connectors,
+                };
+                acp::run_turn(&turn, &mut cancel_rx, output).await
+            };
             assistant_msg_id = segment.msg_id.clone();
             assistant_created_at = segment.created_at.clone();
             claude_sealed_output |= segment.sealed_any;
@@ -5941,7 +5992,7 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
                     break;
                 }
                 acp::Outcome::Unavailable(reason) => {
-                    if turn.plan_mode
+                    if plan_mode
                         || req.runtime_mode != "full-access"
                         || !req.additional_directories.is_empty()
                     {
@@ -5952,7 +6003,10 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
                         });
                         break;
                     }
-                    tracing::debug!(provider = %provider, %reason, "ACP unavailable; falling back to CLI mode");
+                    tracing::debug!(provider = %provider, %reason, "no live session; falling back to CLI mode");
+                    // Run once, the CLI has no way to reach Saint's tools.
+                    fast_tools_mcp = None;
+                    host_context = context_with(false);
                 }
             }
         }
@@ -6956,7 +7010,7 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
             drop(claude_live_stdin.take());
             exit_status = child.wait().await;
         }
-        claude_accounting = claude_session
+        turn_accounting = claude_session
             .as_mut()
             .map(|session| session.usage.finish_turn());
         let finished = !interrupted && stream_error.is_none();
@@ -7142,9 +7196,11 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
 
     // Only persist a newly observed session/conversation ID once the turn actually succeeded or
     // produced output so an interrupted first turn never poisons subsequent turns with a dead `--resume`.
+    // OpenCode has a session on disk before the first prompt, so its id is never a dead one.
+    let durable_session = provider == "opencode";
     if let Some(ref sid) = observed_resume_id {
         if !conversation_dropped
-            && (turn_state == "completed" || !final_text.trim().is_empty())
+            && (turn_state == "completed" || !final_text.trim().is_empty() || durable_session)
         {
             save_persisted_resume_id(
                 &req.state,
@@ -7286,7 +7342,7 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
                 &turn_completed_activity(
                     &provider,
                     turn_state,
-                    claude_accounting.clone(),
+                    turn_accounting.clone(),
                     last_error.as_deref(),
                 )
                 .2,
@@ -7326,7 +7382,7 @@ async fn run_live_provider_turn(req: LiveTurnRequest) {
         &req.turn_id,
         &provider,
         turn_state,
-        claude_accounting,
+        turn_accounting,
         last_error.as_deref(),
     );
     if let Some(state) = claude_fast_mode {
@@ -7719,12 +7775,7 @@ mod search_tests {
         Arc::make_mut(&mut app.config).port = 45987;
         let state = Arc::new(app);
         let root = std::env::temp_dir();
-        // OpenCode is not handed the server and gets no credential.
-        assert!(
-            prepare_fast_tools_mcp_config("opencode", &state, false, root.to_str(), None)
-                .is_none()
-        );
-        for provider in ["claudeAgent", "codex", "antigravity"] {
+        for provider in ["claudeAgent", "codex", "antigravity", "opencode"] {
             let config =
                 prepare_fast_tools_mcp_config(provider, &state, false, root.to_str(), None)
                     .unwrap();

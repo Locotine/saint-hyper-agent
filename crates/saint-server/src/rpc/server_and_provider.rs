@@ -1346,6 +1346,13 @@ pub async fn handle(
                     {
                         listed["error"] = st["message"].clone();
                     }
+                    if requested == "opencode" && st["enabled"] == true && st["available"] == true {
+                        let instance = st["instanceId"].as_str().unwrap_or(requested);
+                        let cwd = payload_cwd(&state, &payload);
+                        let offered =
+                            opencode_offers(&state, instance, &cwd, force, "models").await;
+                        add_opencode_models(&mut listed, offered);
+                    }
                     RpcOutcome::Unary(Ok(listed))
                 }
                 None => {
@@ -4308,10 +4315,13 @@ fn composer_capabilities(provider: &str, enabled: bool) -> Value {
         "provider": provider,
         "supportsSkillMentions": on(true),
         "supportsSkillDiscovery": on(true),
-        "supportsNativeSlashCommandDiscovery": on(provider == "claudeAgent"),
+        "supportsNativeSlashCommandDiscovery": on(matches!(provider, "claudeAgent" | "opencode")),
         "supportsPluginMentions": on(false),
         "supportsPluginDiscovery": on(provider == "claudeAgent"),
-        "supportsRuntimeModelList": on(matches!(provider, "codex" | "claudeAgent" | "antigravity")),
+        "supportsRuntimeModelList": on(matches!(
+            provider,
+            "codex" | "claudeAgent" | "antigravity" | "opencode"
+        )),
         "supportsThreadCompaction": false,
         "supportsThreadImport": on(provider == "claudeAgent"),
     })
@@ -4436,15 +4446,52 @@ fn unavailable_list(field: &str, source: &str) -> Value {
     json!({ field: [], "source": source, "cached": false })
 }
 
+/// Adds what OpenCode offers to the models Saint knows without asking it.
+fn add_opencode_models(listed: &mut Value, offered: Result<Value, RpcError>) {
+    match offered {
+        Ok(offered) => {
+            let found = offered["models"].as_array().cloned().unwrap_or_default();
+            if let Some(models) = listed["models"].as_array_mut() {
+                // The same model saved by hand as a custom one knows less.
+                models.retain(|known| !found.iter().any(|model| model["slug"] == known["slug"]));
+                models.extend(found);
+            }
+            listed["cached"] = offered["cached"].clone();
+        }
+        Err(error) => {
+            listed["degraded"] = json!(true);
+            if listed["error"].is_null() {
+                listed["error"] = json!(error.message);
+            }
+        }
+    }
+}
+
+/// One of the lists an OpenCode account offers.
+async fn opencode_offers(
+    state: &Arc<AppState>,
+    instance: &str,
+    cwd: &Path,
+    force: bool,
+    field: &str,
+) -> Result<Value, RpcError> {
+    let offered = super::orchestration::opencode::offers(state, instance, cwd, force).await;
+    let (offered, cached) = offered.map_err(RpcError::new)?;
+    Ok(json!({ field: offered[field], "source": "opencode", "cached": cached }))
+}
+
 async fn handle_list_commands(state: &Arc<AppState>, payload: &Value) -> Result<Value, RpcError> {
     let (provider, instance) = discovery_target(payload);
     if !provider_instance_enabled(&load_settings(state), &provider, &instance) {
         return Ok(unavailable_list("commands", "disabled"));
     }
+    let cwd = payload_cwd(state, payload);
+    if provider == "opencode" {
+        return opencode_offers(state, &instance, &cwd, payload_force(payload), "commands").await;
+    }
     if provider != "claudeAgent" {
         return Ok(unavailable_list("commands", "unsupported"));
     }
-    let cwd = payload_cwd(state, payload);
     let (init, cached) = claude_initialize(state, &instance, &cwd, payload_force(payload))
         .await
         .map_err(RpcError::new)?;
@@ -4462,10 +4509,13 @@ async fn handle_list_agents(state: &Arc<AppState>, payload: &Value) -> Result<Va
     if !provider_instance_enabled(&load_settings(state), &provider, &instance) {
         return Ok(unavailable_list("agents", "disabled"));
     }
+    let cwd = payload_cwd(state, payload);
+    if provider == "opencode" {
+        return opencode_offers(state, &instance, &cwd, payload_force(payload), "agents").await;
+    }
     if provider != "claudeAgent" {
         return Ok(unavailable_list("agents", "unsupported"));
     }
-    let cwd = payload_cwd(state, payload);
     let (init, cached) = claude_initialize(state, &instance, &cwd, payload_force(payload))
         .await
         .map_err(RpcError::new)?;
