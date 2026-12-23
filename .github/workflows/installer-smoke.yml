@@ -1,0 +1,39 @@
+name: Installer smoke
+on:
+  push:
+    branches: ["ci/installer-smoke"]
+permissions:
+  contents: read
+  actions: read
+env:
+  BUILD: "51239203902"
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v8
+        with: { name: tauri-desktop-win-x64, run-id: "${{ env.BUILD }}", github-token: "${{ github.token }}", path: app }
+      - shell: pwsh
+        run: ./smoke.ps1
+      - if: always()
+        uses: actions/upload-artifact@v6
+        with: { name: shots-windows, path: shots }
+  mac:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: macos-15, arch: arm64 }
+          - { runner: macos-15-intel, arch: x64 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v8
+        with: { name: "tauri-desktop-mac-${{ matrix.arch }}", run-id: "${{ env.BUILD }}", github-token: "${{ github.token }}", path: app }
+      - run: bash smoke-mac.sh
+      - if: always()
+        uses: actions/upload-artifact@v6
+        with: { name: "shots-mac-${{ matrix.arch }}", path: shots }
