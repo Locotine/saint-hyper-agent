@@ -29,6 +29,7 @@
 - Terminals keep their history across restarts and stop their whole process tree when closed.
 - Subagent details and Economy rows fit on phones.
 - Voice input is transcribed with the Codex account.
+- On Windows, removing a worktree that is already gone is no longer an error, and a check that runs out of time reports no exit code.
 - Folder downloads, large files and project icons are served correctly.
 - After writing a TypeScript or JavaScript file, agents see its syntax errors even when the project has no `typescript` package.
 

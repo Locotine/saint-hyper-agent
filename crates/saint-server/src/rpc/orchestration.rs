@@ -8360,7 +8360,10 @@ mod ts_parity_tests {
     #[tokio::test]
     async fn project_create_preserves_disjoint_folders_and_rejects_nested_ones() {
         let state = Arc::new(AppState::with_db(None, None));
-        let root = std::env::temp_dir().join(format!("saint-multi-{}", Uuid::new_v4()));
+        // Projects keep real paths; Windows may shorten the temp folder's.
+        let root = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        let root = saint_providers::skills_catalog::display_path(root)
+            .join(format!("saint-multi-{}", Uuid::new_v4()));
         let extra = root.join("extra");
         std::fs::create_dir_all(&extra).unwrap();
         let err = dispatch_command(

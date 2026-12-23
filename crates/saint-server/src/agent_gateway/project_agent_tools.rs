@@ -485,6 +485,12 @@ mod tests {
         .unwrap();
     }
 
+    /// The folder of `repo`; absolute paths have a drive on Windows.
+    fn repo_root() -> String {
+        let folder = std::env::temp_dir().join("saint-repo");
+        folder.to_string_lossy().into_owned()
+    }
+
     /// The Hub of `hub_with_item`, with an active goal, a managed `worker` on a running task, a
     /// `member` thread living in the Hub, an `outsider` and an ordinary repository `repo`.
     fn hub_with_principals(state: &Arc<AppState>) -> String {
@@ -498,7 +504,7 @@ mod tests {
                 "repo",
                 "project",
                 "Repo",
-                "/tmp/saint-repo",
+                &repo_root(),
                 None,
                 "[]",
                 false,
@@ -876,7 +882,7 @@ mod tests {
             &call(
                 "coord",
                 "saint_project_link_repository",
-                json!({"projectId": "hub", "workspacePath": "/tmp/./saint-repo/"}),
+                json!({"projectId": "hub", "workspacePath": format!("{}/./saint-repo/", std::env::temp_dir().display())}),
             )
             .await,
         );

@@ -3502,7 +3502,7 @@ mod tests {
         let mode = std::fs::metadata(&shared).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
-        std::fs::remove_dir_all(dir).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -3620,7 +3620,7 @@ mod tests {
                 .unwrap();
         assert_eq!(agy["usageLines"], json!(build_token_lines(15, 45, 45)));
         assert_eq!(agy["updatedAt"], stamp(0));
-        std::fs::remove_dir_all(tmp).unwrap();
+        let _ = std::fs::remove_dir_all(tmp);
     }
 
     #[tokio::test]
@@ -3642,7 +3642,7 @@ mod tests {
         assert!(!cached.can_reuse(stamps().await.ok().as_deref(), now, false));
         std::fs::remove_file(&path).unwrap();
         assert!(!cached.can_reuse(stamps().await.ok().as_deref(), now, false));
-        std::fs::remove_dir_all(tmp).unwrap();
+        let _ = std::fs::remove_dir_all(tmp);
     }
 
     #[tokio::test]
@@ -3717,7 +3717,7 @@ mod tests {
             snapshot().await.unwrap()["usageLines"],
             json!(build_token_lines(42, 72, 83))
         );
-        std::fs::remove_dir_all(tmp).unwrap();
+        let _ = std::fs::remove_dir_all(tmp);
     }
 
     #[tokio::test]
@@ -3750,7 +3750,7 @@ mod tests {
         assert_eq!(row["source"], "claude-project-transcripts");
         assert_eq!(row["usageLines"][0]["value"], "12 tokens");
         assert!(row.get("instanceId").is_none());
-        std::fs::remove_dir_all(tmp).unwrap();
+        let _ = std::fs::remove_dir_all(tmp);
     }
 
     #[test]

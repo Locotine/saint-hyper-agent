@@ -3180,7 +3180,10 @@ pub(crate) async fn library_upload(
     }
     let relative_path = match directory {
         "" => name.to_string(),
-        directory => format!("{}/{name}", lib::normalize_library_relative_path(directory)?),
+        directory => format!(
+            "{}/{name}",
+            lib::normalize_library_relative_path(directory)?
+        ),
     };
     let root_lock = state.library_locks.project_root_lock(project_id).await;
     let _rg = root_lock.lock().await;
@@ -3387,7 +3390,10 @@ mod tests {
                 .join("AGENTS.md")
                 .is_file());
         }
-        let names: Vec<&str> = roots.iter().filter_map(|r| r.rsplit('/').next()).collect();
+        let names: Vec<_> = roots
+            .iter()
+            .filter_map(|root| std::path::Path::new(root).file_name())
+            .collect();
         assert_eq!(names, ["doi-hub-thu", "doi-hub-thu-2", "group"]);
         let _ = std::fs::remove_dir_all(tmp);
     }
@@ -4074,7 +4080,7 @@ mod tests {
             Some("CONFLICT")
         );
         assert_eq!(activity_summaries(&state, "task-updated").len(), 1);
-        std::fs::remove_dir_all(tmp).unwrap();
+        let _ = std::fs::remove_dir_all(tmp);
     }
 
     #[tokio::test]
@@ -4117,7 +4123,7 @@ mod tests {
             }
             assert_eq!(interrupts, usize::from(live));
             assert_eq!(activity_summaries(&state, "wake-skipped").len(), interrupts);
-            std::fs::remove_dir_all(tmp).unwrap();
+            let _ = std::fs::remove_dir_all(tmp);
         }
     }
 
@@ -4261,7 +4267,7 @@ mod tests {
         ];
         expected.sort();
         assert_eq!(interrupted, expected);
-        std::fs::remove_dir_all(tmp).unwrap();
+        let _ = std::fs::remove_dir_all(tmp);
     }
 
     #[tokio::test]
@@ -4296,7 +4302,7 @@ mod tests {
             events.try_recv(),
             Err(tokio::sync::broadcast::error::TryRecvError::Empty)
         ));
-        std::fs::remove_dir_all(tmp).unwrap();
+        let _ = std::fs::remove_dir_all(tmp);
     }
 
     #[tokio::test]

@@ -1792,7 +1792,10 @@ fn resolve_import_sources(
 
 #[tokio::test]
 async fn imports_claude_session_once_and_preserves_source() {
-    let root = std::env::temp_dir().join(format!("saint-import-{}", uuid::Uuid::new_v4()));
+    // Claude names a project's folder after its real path; Windows may shorten the temp folder's.
+    let root = fs::canonicalize(std::env::temp_dir()).unwrap();
+    let root = saint_providers::skills_catalog::display_path(root)
+        .join(format!("saint-import-{}", uuid::Uuid::new_v4()));
     let work = root.join("workspace");
     let home = root.join("claude");
     let project_dir = home
@@ -1887,7 +1890,7 @@ async fn imports_claude_session_once_and_preserves_source() {
     drop(db);
     assert_eq!(fs::read_to_string(file).unwrap(), original);
     drop(state);
-    fs::remove_dir_all(root).unwrap();
+    let _ = fs::remove_dir_all(root);
 }
 
 /// The storage identity a source was discovered from; import revalidates it.
@@ -3653,12 +3656,12 @@ fn read_binding(state: &AppState, thread_id: &str) -> Result<Option<ExistingBind
     })
 }
 
-pub(super) async fn compact_thread(
-    state: &AppState,
-    id: &str,
-) -> Result<Value, RpcError> {
+pub(super) async fn compact_thread(state: &AppState, id: &str) -> Result<Value, RpcError> {
     if id.is_empty() {
-        return Err(RpcError::with_code("Missing required field: threadId", "INVALID_INPUT"));
+        return Err(RpcError::with_code(
+            "Missing required field: threadId",
+            "INVALID_INPUT",
+        ));
     }
     let binding = read_binding(state, id)?.ok_or_else(|| {
         RpcError::exception("Error", format!(
@@ -3820,7 +3823,7 @@ async fn compact_waits_for_the_bound_thread_and_preserves_resume_id() {
         );
     }
     drop(state);
-    fs::remove_dir_all(root).unwrap();
+    let _ = fs::remove_dir_all(root);
 }
 
 struct BindingInput<'a> {

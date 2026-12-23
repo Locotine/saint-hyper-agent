@@ -1618,7 +1618,8 @@ mod tests {
             .expect("write");
 
         let mut saw_output = false;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        // PowerShell can take several seconds to start on a busy machine.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
         let mut collected = String::new();
         while tokio::time::Instant::now() < deadline {
             match tokio::time::timeout(Duration::from_millis(500), rx.recv()).await {

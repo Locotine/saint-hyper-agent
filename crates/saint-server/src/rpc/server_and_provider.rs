@@ -4588,7 +4588,7 @@ pub(crate) mod tests {
             .await
             .unwrap()
             .is_none());
-        std::fs::remove_dir_all(tmp).unwrap();
+        let _ = std::fs::remove_dir_all(tmp);
     }
 
     #[tokio::test]
@@ -4611,7 +4611,7 @@ pub(crate) mod tests {
         );
         assert_eq!(event["payload"]["providers"], json!([]));
         assert!(state.provider_statuses_cache.read().unwrap().is_none());
-        std::fs::remove_dir_all(tmp).unwrap();
+        let _ = std::fs::remove_dir_all(tmp);
     }
 
     #[tokio::test]
@@ -4644,7 +4644,7 @@ pub(crate) mod tests {
             config.try_recv().unwrap(),
             json!({"type":"settingsUpdated","payload":{"settings":view}})
         );
-        std::fs::remove_dir_all(tmp).unwrap();
+        let _ = std::fs::remove_dir_all(tmp);
     }
 
     #[test]
@@ -4662,7 +4662,7 @@ pub(crate) mod tests {
             .collect();
         assert_eq!(kept.len(), 1);
         assert!(std::fs::read_to_string(&kept[0]).unwrap().starts_with("{ \"settings\""));
-        std::fs::remove_dir_all(tmp).unwrap();
+        let _ = std::fs::remove_dir_all(tmp);
     }
 
     #[test]
@@ -4695,7 +4695,7 @@ pub(crate) mod tests {
         assert_eq!(saved["backgroundCompactionEnabled"], true);
         assert_eq!(saved["githubInboxIncludeUpstreams"], true);
         assert_eq!(saved["economy"]["warnUsedPct"], 50);
-        std::fs::remove_dir_all(tmp).unwrap();
+        let _ = std::fs::remove_dir_all(tmp);
     }
 
     #[tokio::test]
@@ -4751,7 +4751,7 @@ pub(crate) mod tests {
             view["providers"]["opencode"]["selfHostedApiKeyConfigured"],
             false
         );
-        std::fs::remove_dir_all(tmp).unwrap();
+        let _ = std::fs::remove_dir_all(tmp);
     }
 
     #[tokio::test]
@@ -4772,7 +4772,7 @@ pub(crate) mod tests {
         assert!(matches!(result, RpcOutcome::Unary(Err(_))));
         assert!(config.try_recv().is_err());
         assert!(settings.try_recv().is_err());
-        std::fs::remove_dir_all(tmp).unwrap();
+        let _ = std::fs::remove_dir_all(tmp);
     }
 
     #[test]

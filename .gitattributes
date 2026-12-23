@@ -12,6 +12,9 @@
 *.css text eol=lf
 *.jsonc text eol=lf
 *.cjs text eol=lf
+# Rust sources compile these into prompts and SQL.
+crates/**/*.txt text eol=lf
+crates/**/*.sql text eol=lf
 
 bun.lock text eol=lf linguist-generated=true
 *.patch text eol=lf linguist-vendored=true

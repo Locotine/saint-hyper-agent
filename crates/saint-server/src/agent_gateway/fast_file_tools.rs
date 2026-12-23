@@ -1291,8 +1291,9 @@ async fn run_check_process(
     Ok(CheckRun {
         stdout,
         stderr,
-        // A process stopped by a signal has no exit code, as in Node.
-        code: status.and_then(|s| s.code()),
+        // A process stopped by a signal has no exit code, as in Node. Windows reports the code
+        // we stopped it with instead.
+        code: status.filter(|_| !timed_out).and_then(|s| s.code()),
         timed_out,
         truncated: out_cut || err_cut,
     })

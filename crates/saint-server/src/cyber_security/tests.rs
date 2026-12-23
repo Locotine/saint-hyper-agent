@@ -119,7 +119,7 @@ echo '[{"RuleID":"github-pat","File":"a.js","StartLine":3,"Secret":"ghp_value"}]
         .unwrap();
     let status = handle(&state, "cyberSecurity.status", &ask).await.unwrap();
     assert_eq!(status["assessment"]["verdict"], "pass");
-    std::fs::remove_dir_all(folder).unwrap();
+    let _ = std::fs::remove_dir_all(folder);
 }
 
 #[tokio::test]
@@ -154,7 +154,7 @@ async fn refuses_what_it_cannot_run() {
     );
     let latest = db(&state).unwrap().latest_cyber_assessment(PROJECT);
     assert!(latest.unwrap().is_none());
-    std::fs::remove_dir_all(folder).unwrap();
+    let _ = std::fs::remove_dir_all(folder);
 }
 
 #[tokio::test]
@@ -195,7 +195,7 @@ async fn nothing_that_did_not_run_reads_as_clean() {
     save_run(&state, "c", "trivy", "unavailable");
     let note = Some("Scanners not run: trivy.".to_string());
     assert_eq!(assess("c"), ("pass".into(), note));
-    std::fs::remove_dir_all(folder).unwrap();
+    let _ = std::fs::remove_dir_all(folder);
 }
 
 #[tokio::test]
@@ -219,7 +219,7 @@ async fn findings_are_stored_once_and_stay_with_their_project() {
     );
     assert!(change(PROJECT, "gone").is_err());
     assert_eq!(change(PROJECT, "fixing").unwrap()["status"], "fixing");
-    std::fs::remove_dir_all(folder).unwrap();
+    let _ = std::fs::remove_dir_all(folder);
 }
 
 #[test]
@@ -327,5 +327,5 @@ true"#,
             "{stderr}"
         );
     }
-    std::fs::remove_dir_all(folder).unwrap();
+    let _ = std::fs::remove_dir_all(folder);
 }

@@ -446,6 +446,8 @@ mod tests {
         fn new() -> Self {
             let repo = Self(Scratch::new().unwrap());
             repo.git(&["init", "-q"]);
+            // Git for Windows would write these files back with its own line endings.
+            repo.git(&["config", "core.autocrlf", "false"]);
             repo.write("a.txt", "1\n2\n3\n4\n5\n6\n7\n8\n9\n");
             repo.git(&["add", "."]);
             repo.git(&["commit", "-qm", "base"]);

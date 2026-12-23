@@ -452,13 +452,16 @@ pub(crate) fn discard_empty_parent(worktrees_dir: &Path, worktree_path: &Path) {
 }
 
 /// TypeScript `isManagedWorktreePathCanonical`: strictly inside the managed directory, with
-/// aliases resolved (a removed path through its parent).
+/// aliases resolved (a removed path through the nearest folder that is still there: its own
+/// parent goes with it).
 pub(crate) fn is_managed_worktree_path(worktrees_dir: &Path, worktree_path: &Path) -> bool {
-    let Ok(root) = std::fs::canonicalize(worktrees_dir) else {
+    use crate::client_access::{canonicalize_path, is_path_within};
+    if !worktrees_dir.is_dir() {
         return false;
-    };
-    let target = canonicalize_removed(worktree_path);
-    target != root && target.starts_with(&root)
+    }
+    let root = canonicalize_path(worktrees_dir);
+    let target = canonicalize_path(worktree_path);
+    is_path_within(&root, &target) && !is_path_within(&target, &root)
 }
 
 /// TypeScript `archivedWorktreeHasNoOtherOwners`: only `thread_id` records the worktree.
