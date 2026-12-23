@@ -32,6 +32,7 @@
 - A Claude subagent's own thread shows what it writes and thinks while it works, not only the tools it runs.
 - Antigravity and OpenCode subagents get a thread of their own as well, with what they write, think and run, instead of one silent row or tools mixed into the parent chat.
 - OpenCode chats started at the same moment right after OpenCode was installed all get Saint's tools.
+- Windows: a terminal that is not on screen no longer hangs before its command starts, and closing one no longer leaves a hidden console process behind that keeps a processor core busy.
 - A running subagent's line in the chat says what it is doing right now, also while the list is folded.
 - A thread that an agent opens, on any provider, is nested under its opener in the sidebar.
 - On Windows, removing a worktree that is already gone is no longer an error, and a check that runs out of time reports no exit code.

@@ -3,11 +3,13 @@
 //! Replaces the TypeScript/node-pty `TerminalManager` in `apps/server`:
 //! - [`output`] reads what a terminal prints: scrollback, agent reports and screen modes;
 //! - [`identity`] and [`activity`] tell what runs in it;
+//! - [`cursor`] answers the question a Windows console asks before it starts anything;
 //! - [`managed`] holds the commands and shell startup files Saint adds;
 //! - scrollback is saved, so a terminal opened after a restart shows what it had;
 //! - one thread per manager saves scrollback and looks at the processes.
 
 mod activity;
+mod cursor;
 pub mod identity;
 pub mod managed;
 mod output;
@@ -21,6 +23,7 @@ use std::{
 };
 
 use activity::Snapshot;
+use cursor::Cursor;
 use identity::CliKind;
 use output::AgentEvent;
 
@@ -323,6 +326,7 @@ struct SessionState {
     sign_in: Option<String>,
     stream_output: bool,
     writer: Writer,
+    cursor: Cursor,
     master: Option<Box<dyn MasterPty + Send>>,
     killer: Option<Box<dyn ChildKiller + Send + Sync>>,
     flow: Arc<OutputFlowControl>,
@@ -485,7 +489,9 @@ impl SessionState {
         let teardown = Teardown {
             pid: self.snapshot.pid,
             killer: self.killer.take(),
-            _writer: self.writer.clone(),
+            #[cfg(windows)]
+            unanswered: self.cursor.answer_now(),
+            writer: self.writer.clone(),
             _master: self.master.take(),
         };
         self.detached = true;
@@ -497,8 +503,12 @@ impl SessionState {
 struct Teardown {
     pid: Option<u32>,
     killer: Option<Box<dyn ChildKiller + Send + Sync>>,
+    /// The console still waits to hear where the cursor is.
+    #[cfg(windows)]
+    unanswered: bool,
     /// Dropping it types an end of file: the shell would leave before what it runs is known.
-    _writer: Writer,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    writer: Writer,
     /// Closing it earlier would take the terminal away before its programs can end.
     _master: Option<Box<dyn MasterPty + Send>>,
 }
@@ -547,6 +557,9 @@ impl Teardown {
     #[cfg(windows)]
     fn run(self) {
         use std::os::windows::process::CommandExt;
+        if self.unanswered {
+            cursor::answer(&self.writer);
+        }
         let (Some(pid), Some(mut killer)) = (self.pid, self.killer) else {
             return;
         };
@@ -776,6 +789,12 @@ impl TerminalManager {
             .spawn_command(cmd)
             .map_err(|e| TerminalError::Pty(format!("failed to spawn {program}: {e}")))?;
         drop(pair.slave);
+        let mut cursor = Cursor::new(cfg!(windows));
+        if !opts.stream_output.unwrap_or(true) && cursor.answer_now() {
+            // Nobody sees the question, so nobody else answers it.
+            let _ = writer.write_all(cursor::ANSWER.as_bytes());
+            cursor = Cursor::Known;
+        }
         if let Some(initial) = opts.initial_command.filter(|text| !text.is_empty()) {
             let _ = writer.write_all(format!("{initial}\r").as_bytes());
             let _ = writer.flush();
@@ -802,12 +821,14 @@ impl TerminalManager {
             output_seq: 0,
         };
         let flow = Arc::new(OutputFlowControl::new());
+        let stream_output = opts.stream_output.unwrap_or(true);
         let state = SessionState {
             snapshot,
             shell: opts.shell,
             sign_in: opts.sign_in.map(|sign_in| sign_in.account),
-            stream_output: opts.stream_output.unwrap_or(true),
+            stream_output,
             writer: Arc::new(Mutex::new(Some(writer))),
+            cursor,
             master: Some(pair.master),
             killer: Some(child.clone_killer()),
             flow: flow.clone(),
@@ -879,12 +900,17 @@ impl TerminalManager {
                     let chunk = String::from_utf8_lossy(&carry[..valid]).into_owned();
                     carry.drain(..valid);
                     if chunk_tx.send(chunk).is_err() {
-                        return;
+                        break;
                     }
                 }
             }
             if !carry.is_empty() {
                 let _ = chunk_tx.send(String::from_utf8_lossy(&carry).into_owned());
+            }
+            drop(chunk_tx);
+            // Windows closes a console only once everything it still prints has been read.
+            if cfg!(windows) {
+                while matches!(reader.read(&mut buf), Ok(read) if read > 0) {}
             }
         });
 
@@ -917,6 +943,7 @@ impl TerminalManager {
             // the terminal itself.
             if cfg!(windows) {
                 if let Some(session) = waiting.upgrade() {
+                    answer_cursor(&session);
                     let master = lock(&session).master.take();
                     drop(master);
                 }
@@ -926,6 +953,15 @@ impl TerminalManager {
                 Self(manager).exited(&session, status.ok());
             }
         });
+        if cfg!(windows) && stream_output {
+            let asking = Arc::downgrade(&session);
+            std::thread::spawn(move || {
+                std::thread::sleep(cursor::VIEWER_ANSWERS);
+                if let Some(session) = asking.upgrade() {
+                    answer_cursor(&session);
+                }
+            });
+        }
         self.watch();
         Ok(view)
     }
@@ -1005,12 +1041,17 @@ impl TerminalManager {
         if only_if_idle {
             check_idle(&session)?;
         }
-        let (writer, identity) = {
+        let (writer, identity, data) = {
             let mut st = lock(&session);
             if !st.is_running() {
                 // Typed while it ended.
                 return Ok(None);
             }
+            let data = st.cursor.typed(data);
+            if data.is_empty() {
+                return Ok(None);
+            }
+            let data = data.as_ref();
             let identity = identity::consume_input(&mut st.typed, data);
             let before = (st.cli_kind, st.busy);
             if let Some(identity) = identity.as_ref().filter(|it| it.cli_kind != st.cli_kind) {
@@ -1024,7 +1065,7 @@ impl TerminalManager {
             if before != (st.cli_kind, st.busy) {
                 self.send(st.activity());
             }
-            (st.writer.clone(), identity)
+            (st.writer.clone(), identity, data.to_string())
         };
         self.0.bell.ring();
         // Away from the terminal's lock: a program that does not read makes this wait.
@@ -1227,6 +1268,18 @@ impl TerminalManager {
         });
         self.0.bell.ring();
     }
+}
+
+/// Tells the console where the cursor is, unless a viewer already did.
+fn answer_cursor(session: &Session) {
+    let writer = {
+        let mut st = lock(session);
+        if !st.cursor.answer_now() {
+            return;
+        }
+        st.writer.clone()
+    };
+    cursor::answer(&writer);
 }
 
 fn watch(inner: &Weak<Inner>, bell: &Bell) {
@@ -1610,17 +1663,18 @@ mod tests {
         assert_eq!(snap.status, "running");
         assert!(snap.pid.is_some());
 
-        #[cfg(windows)]
-        mgr.write("t-pty", "default", "\x1b[1;1Recho SAINT_RUST_PTY_OK\r\n")
-            .expect("write");
-        #[cfg(not(windows))]
-        mgr.write("t-pty", "default", "echo SAINT_RUST_PTY_OK\r")
-            .expect("write");
+        // Nobody answers the console's question about the cursor here, as in a terminal that
+        // is not on screen.
+        let line = if cfg!(windows) {
+            "echo \"SAINT_$(40+2)_OK\"\r"
+        } else {
+            "echo SAINT_$((40+2))_OK\r"
+        };
+        mgr.write("t-pty", "default", line).expect("write");
 
         let mut saw_output = false;
-        // PowerShell can take more than half a minute to start on a busy machine.
         let started = tokio::time::Instant::now();
-        let deadline = started + Duration::from_secs(120);
+        let deadline = started + Duration::from_secs(60);
         let mut collected = String::new();
         let mut arrivals = Vec::new();
         while tokio::time::Instant::now() < deadline {
@@ -1628,7 +1682,7 @@ mod tests {
                 Ok(Ok(TerminalEvent::Output { data, .. })) => {
                     collected.push_str(&data);
                     arrivals.push((started.elapsed().as_millis(), data.len()));
-                    if collected.contains("SAINT_RUST_PTY_OK") {
+                    if collected.contains("SAINT_42_OK") {
                         saw_output = true;
                         break;
                     }
@@ -1646,6 +1700,49 @@ mod tests {
         mgr.ack_output("t-pty", "default", 128).expect("ack output");
         mgr.clear("t-pty", "default").expect("clear");
         mgr.close("t-pty", Some("default")).expect("close");
+    }
+
+    /// A console host that is left behind takes a whole processor core for good.
+    #[cfg(windows)]
+    #[test]
+    fn a_closed_terminal_leaves_no_console_host() {
+        let hosts = || {
+            let below = Snapshot::take().unwrap().below(std::process::id());
+            let hosts = below
+                .into_iter()
+                .filter(|it| it.command.contains("conhost"));
+            hosts.map(|it| it.pid).collect::<Vec<_>>()
+        };
+        for (watched, started_for) in [(true, 0), (false, 0), (true, 1_500)] {
+            let mgr = TerminalManager::new();
+            let before = hosts();
+            mgr.open(TerminalOpenOptions {
+                thread_id: "t-host".to_string(),
+                terminal_id: "default".to_string(),
+                cwd: std::env::temp_dir().to_string_lossy().to_string(),
+                shell: None,
+                cols: 80,
+                rows: 24,
+                env: None,
+                initial_command: None,
+                stream_output: Some(watched),
+                sign_in: None,
+            })
+            .expect("open pty");
+            let opened: Vec<u32> = hosts()
+                .into_iter()
+                .filter(|it| !before.contains(it))
+                .collect();
+            assert!(!opened.is_empty(), "no console host was seen");
+            std::thread::sleep(Duration::from_millis(started_for));
+            mgr.close("t-host", None).expect("close");
+            // Another test may have opened one of them; that one closes its own as well.
+            let deadline = Instant::now() + Duration::from_secs(90);
+            while hosts().iter().any(|it| opened.contains(it)) {
+                assert!(Instant::now() < deadline, "watched={watched}: still there");
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
     }
 
     #[test]
