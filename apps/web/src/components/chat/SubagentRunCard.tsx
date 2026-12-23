@@ -1,10 +1,10 @@
 // FILE: SubagentRunCard.tsx
 // Purpose: The transcript card a turn's subagents fold into, at the point the
 // parent launched them: a header ("2 subagents · 1 running · 12s", Stop all) and
-// one unboxed line per subagent (name, role, model, live state with the
-// current command, or the past-tense outcome with a one-line result). Nested
-// subagents sit collapsed under the row that launched them. Live cards start
-// expanded; finished ones fold into a single work row that expands on click.
+// one unboxed line per subagent (name, role, model, live state, or the
+// past-tense outcome with a one-line result), and under a live one what it is
+// doing now. Nested subagents sit collapsed under the row that launched them.
+// Cards start folded; a live one still says what its subagents are doing.
 // Layer: Chat transcript UI
 // Exports: SubagentRunCard, SubagentIdentityLine
 
@@ -40,6 +40,7 @@ import {
   describeSubagentRunHeader,
   describeSubagentRunRow,
   isLaunchTurnLive,
+  liveSubagentRunRows,
   type SubagentRunAction,
   type SubagentRunRow,
 } from "./SubagentRunCard.logic";
@@ -86,6 +87,33 @@ function ActionText({ action }: { action: SubagentRunAction }) {
     <code className="min-w-0 truncate">{action.command}</code>
   ) : (
     <span className="min-w-0 truncate">{action.label}</span>
+  );
+}
+
+/** How many live subagents a folded card follows. */
+const FOLDED_LIVE_LINES = 3;
+
+/** What a live subagent does right now: its tool, its thinking, or what it writes. */
+function SubagentNowLine({ row, named }: { row: SubagentRunRow; named?: boolean }) {
+  return (
+    <span
+      data-testid="subagent-now"
+      className="chat-markdown flex min-w-0 items-center gap-1.5 text-ui-sm text-muted-foreground/70"
+    >
+      {named ? (
+        <>
+          <span className="max-w-[40%] shrink-0 truncate">{row.item.primaryLabel}</span>
+          <Separator />
+        </>
+      ) : null}
+      {row.now ? (
+        <ActionText action={row.now} />
+      ) : (
+        <span className="truncate">
+          {describeSubagentRunRow(row, { nowMs: 0, allStopped: false }).word}
+        </span>
+      )}
+    </span>
   );
 }
 
@@ -142,40 +170,40 @@ function SubagentRunRowView({
           onClick={openThread}
           aria-label={`Open ${row.item.primaryLabel}`}
         >
-          {/* Name and state share a line only where both fit. */}
-          <span className="flex min-w-0 flex-1 items-center gap-2 @max-md:flex-col @max-md:items-start @max-md:gap-0">
-            <SubagentIdentityLine item={row.item} />
-            <span className="chat-markdown flex max-w-full min-w-0 items-center gap-1.5 text-ui-sm text-muted-foreground/70">
-              {live || row.phase === "starting" ? (
-                <LiveStatusSpinner
-                  className={cn("size-3 shrink-0", subagentStatusTextToneClassName("running"))}
-                />
-              ) : row.phase === "done" ? (
-                <CheckIcon className={cn("size-3 shrink-0", wordToneClassName)} />
-              ) : null}
-              <span className={cn("shrink-0", wordToneClassName)}>{description.word}</span>
-              {description.detail?.kind === "action" ? (
-                <ActionText action={description.detail.action} />
-              ) : null}
-              {description.durationLabel ? (
-                <>
-                  <Separator />
-                  <span className="shrink-0 tabular-nums">{description.durationLabel}</span>
-                </>
-              ) : null}
-              {description.detail?.kind === "outcome" ? (
-                <span className="min-w-0 truncate">
-                  <span aria-hidden="true">→ </span>
-                  {renderInlineCode(description.detail.text)}
-                </span>
-              ) : null}
-              {description.detail?.kind === "was-running" ? (
-                <span className="flex min-w-0 items-center gap-1.5">
-                  <span className="shrink-0">→ was running</span>
-                  <ActionText action={description.detail.action} />
-                </span>
-              ) : null}
+          <span className="flex min-w-0 flex-1 flex-col">
+            {/* Name and state share a line only where both fit. */}
+            <span className="flex min-w-0 items-center gap-2 @max-xl:flex-col @max-xl:items-start @max-xl:gap-0">
+              <SubagentIdentityLine item={row.item} />
+              <span className="chat-markdown flex max-w-full min-w-0 items-center gap-1.5 text-ui-sm text-muted-foreground/70">
+                {live || row.phase === "starting" ? (
+                  <LiveStatusSpinner
+                    className={cn("size-3 shrink-0", subagentStatusTextToneClassName("running"))}
+                  />
+                ) : row.phase === "done" ? (
+                  <CheckIcon className={cn("size-3 shrink-0", wordToneClassName)} />
+                ) : null}
+                <span className={cn("shrink-0", wordToneClassName)}>{description.word}</span>
+                {description.durationLabel ? (
+                  <>
+                    <Separator />
+                    <span className="shrink-0 tabular-nums">{description.durationLabel}</span>
+                  </>
+                ) : null}
+                {description.detail?.kind === "outcome" ? (
+                  <span className="min-w-0 truncate">
+                    <span aria-hidden="true">→ </span>
+                    {renderInlineCode(description.detail.text)}
+                  </span>
+                ) : null}
+                {description.detail?.kind === "was-running" ? (
+                  <span className="flex min-w-0 items-center gap-1.5">
+                    <span className="shrink-0">→ was running</span>
+                    <ActionText action={description.detail.action} />
+                  </span>
+                ) : null}
+              </span>
             </span>
+            {row.phase === "running" && row.now ? <SubagentNowLine row={row} /> : null}
           </span>
         </button>
         {childContextUsage ? (
@@ -313,7 +341,15 @@ export function SubagentRunCard({ workEntry }: { workEntry: WorkLogEntry }) {
 
   // Finished rows read their result from the child thread, which may not be
   // loaded yet; hold its detail while the card is open.
-  const threadIdsKey = expanded ? collectThreadIds(card.rows).toSorted().join("\n") : "";
+  // A folded live card follows only the subagents it names.
+  const followedRows = expanded ? [] : liveSubagentRunRows(card.rows).slice(0, FOLDED_LIVE_LINES);
+  const threadIdsKey = (
+    expanded
+      ? collectThreadIds(card.rows)
+      : followedRows.flatMap((row) => (row.threadId ? [row.threadId as string] : []))
+  )
+    .toSorted()
+    .join("\n");
   useEffect(() => {
     if (!threadIdsKey) return;
     const releases = threadIdsKey
@@ -435,6 +471,13 @@ export function SubagentRunCard({ workEntry }: { workEntry: WorkLogEntry }) {
           </Button>
         ) : null}
       </div>
+      {followedRows.length > 0 ? (
+        <div className="ml-[1.375rem] flex min-w-0 flex-col pb-0.5">
+          {followedRows.map((row) => (
+            <SubagentNowLine key={row.key} row={row} named={card.counts.running > 1} />
+          ))}
+        </div>
+      ) : null}
       <DisclosureRegion open={expanded}>
         {/* Rows hang under the header's label, unboxed, like an expanded tool group. */}
         <div className="ml-4 pb-0.5">

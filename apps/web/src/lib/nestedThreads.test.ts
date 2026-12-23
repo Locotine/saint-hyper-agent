@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  agentThreadParents,
   groupNestedThreads,
   nestedThreadsSummaryLabel,
   summarizeNestedThreads,
@@ -21,6 +22,34 @@ describe("nested threads", () => {
       thread("gone", "p", { archivedAt: "3" }),
     ]);
     expect(grouped.get("p")?.map((entry) => entry.id)).toEqual(["a", "b"]);
+  });
+
+  it("puts a thread an agent opened under its opener, whatever its provider", () => {
+    const listed = (id: string, createdAt: string, extra: object = {}) => ({
+      ...thread(id, null, extra),
+      projectId: "one",
+      createdAt,
+      ...extra,
+    });
+    const openedBy = (sourceThreadId: string) => ({ creationSource: "saint_mcp", sourceThreadId });
+    const threads = [
+      listed("claude", "1"),
+      listed("codex", "2", openedBy("claude")),
+      listed("gemini", "3", openedBy("codex")),
+      listed("pinned", "3", { ...openedBy("claude"), isPinned: true }),
+      listed("elsewhere", "3", { ...openedBy("claude"), projectId: "two" }),
+      listed("orphan", "3", openedBy("gone")),
+      listed("forked", "3", { creationSource: "fork_continue", sourceThreadId: "claude" }),
+      { ...listed("native", "4"), parentThreadId: "codex" },
+    ];
+    const parents = agentThreadParents(threads);
+    expect([...parents]).toEqual([
+      ["codex", "claude"],
+      ["gemini", "codex"],
+    ]);
+    const grouped = groupNestedThreads(threads, parents);
+    expect(grouped.get("codex")?.map((entry) => entry.id)).toEqual(["gemini", "native"]);
+    expect(summarizeNestedThreads(grouped, "claude").count).toBe(3);
   });
 
   it("counts every nested session and the failed ones", () => {

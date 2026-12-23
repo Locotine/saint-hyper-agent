@@ -16,6 +16,7 @@ import { isGroupThreadRoute } from "./SidebarGroupsSurface.logic";
 import { isSidechatThread } from "@saint/shared/sidechatThread";
 import { pluralize } from "@saint/shared/text";
 import { collectSubagentDescendants } from "@saint/shared/threadHierarchy";
+import { isAgentOpenedThread } from "../lib/nestedThreads";
 import { resolveThreadEnvironmentMode } from "@saint/shared/threadEnvironment";
 import { isWorkspaceRootWithin, workspaceRootsEqual } from "@saint/shared/threadWorkspace";
 import type { SidebarProjectSortOrder, SidebarThreadSortOrder } from "../appSettings";
@@ -1602,13 +1603,17 @@ export function mergeGroupMemberThreadsIntoProjectBuckets(input: {
 export function resolveSidebarRootThreadId(
   threadId: ThreadId | null,
   summaries: Readonly<Record<string, Pick<SidebarThreadSummary, "parentThreadId">>>,
+  agentParents?: ReadonlyMap<ThreadId, ThreadId>,
 ): ThreadId | null {
   const visited = new Set<ThreadId>();
   let current = threadId;
-  while (current !== null && summaries[current]?.parentThreadId) {
+  while (current !== null) {
+    const parent: ThreadId | null | undefined =
+      summaries[current]?.parentThreadId || agentParents?.get(current);
+    if (!parent) break;
     if (visited.has(current)) return threadId;
     visited.add(current);
-    current = summaries[current]!.parentThreadId!;
+    current = parent;
   }
   return current;
 }
@@ -1636,7 +1641,12 @@ export function deriveSidebarProjectData(input: {
     const statusThreads = input.statusThreadsByProjectId?.get(project.id);
     const projectStatus = resolveProjectStatusIndicator(
       (statusThreads
-        ? [...allProjectThreads, ...statusThreads.filter((thread) => thread.parentThreadId)]
+        ? [
+            ...allProjectThreads,
+            ...statusThreads.filter(
+              (thread) => thread.parentThreadId || isAgentOpenedThread(thread),
+            ),
+          ]
         : allProjectThreads
       ).map((thread) =>
         input.resolveThreadStatus

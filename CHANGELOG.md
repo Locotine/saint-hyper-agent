@@ -29,6 +29,9 @@
 - Terminals keep their history across restarts and stop their whole process tree when closed.
 - Subagent details and Economy rows fit on phones.
 - Voice input is transcribed with the Codex account.
+- A Claude subagent's own thread shows what it writes and thinks while it works, not only the tools it runs.
+- A running subagent's line in the chat says what it is doing right now, also while the list is folded.
+- A thread that an agent opens, on any provider, is nested under its opener in the sidebar.
 - On Windows, removing a worktree that is already gone is no longer an error, and a check that runs out of time reports no exit code.
 - Folder downloads, large files and project icons are served correctly.
 - After writing a TypeScript or JavaScript file, agents see its syntax errors even when the project has no `typescript` package.

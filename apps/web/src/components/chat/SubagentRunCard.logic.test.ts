@@ -700,7 +700,7 @@ describe("deriveSubagentRunCard", () => {
     const [running, done] = model.rows;
     expect(running!.phase).toBe("running");
     expect(running!.threadId).toBe("subagent:parent:a");
-    expect(running!.action).toEqual({ command: null, label: "cat README.md" });
+    expect(running!.now).toEqual({ command: null, label: "cat README.md" });
     expect(done!.phase).toBe("done");
     expect(done!.outcomeText).toBe("Result");
     expect(done!.endedAtMs! - done!.startedAtMs!).toBe(8_000);
@@ -715,12 +715,55 @@ describe("deriveSubagentRunCard", () => {
     expect(describeSubagentRunRow(running!, { nowMs, allStopped: false })).toMatchObject({
       word: "Running",
       durationLabel: "12s",
-      detail: { kind: "action", action: { label: "cat README.md" } },
+      detail: null,
     });
     expect(describeSubagentRunRow(done!, { nowMs, allStopped: false })).toMatchObject({
       word: "Done",
       durationLabel: "8s",
       detail: { kind: "outcome", text: "Result" },
+    });
+  });
+
+  it("says what a live subagent runs, thinks, or writes, whichever came last", () => {
+    const at = (second: number) => `2026-10-10T00:00:0${second}.000Z`;
+    const activity = (second: number, kind: string, summary: string, payload: object) =>
+      ({
+        id: `act-${second}`,
+        createdAt: at(second),
+        tone: "tool",
+        turnId: null,
+        kind,
+        summary,
+        payload,
+      }) as never;
+    const ran = activity(1, "tool.started", "Ran command", {
+      itemType: "command_execution",
+      status: "inProgress",
+      data: { toolCallId: "call-1", command: "cat f1.txt" },
+    });
+    const thought = activity(2, "task.progress", "Reasoning trace", {
+      detail: "First line\nComparing the files",
+      data: { toolCallId: "reasoning-1" },
+    });
+    const wrote = {
+      ...assistantMessage("Done with f1.\nNow I read f2"),
+      createdAt: at(3),
+      streaming: true,
+    };
+    const now = (overrides: object) =>
+      card(
+        [{ threadId: "a", nickname: "A", statusLabel: "Running", isActive: true }],
+        [childThread("subagent:parent:a", overrides)],
+        [{ key: "a" }],
+      ).rows[0]!.now;
+    expect(now({ activities: [ran] })).toEqual({ command: "cat f1.txt", label: null });
+    expect(now({ activities: [ran, thought] })).toEqual({
+      command: null,
+      label: "Comparing the files",
+    });
+    expect(now({ activities: [ran, thought], messages: [wrote] })).toEqual({
+      command: null,
+      label: "Now I read f2",
     });
   });
 

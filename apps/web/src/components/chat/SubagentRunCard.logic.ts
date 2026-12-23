@@ -36,6 +36,7 @@ import {
   toSubagentStripItem,
   type ComposerSubagentStripItem,
 } from "./ComposerSubagentStrip.logic";
+import { isReasoningUpdateWorkEntry } from "./agentActivity.logic";
 
 const SUBAGENT_RUN_ENTRY_ID_PREFIX = "subagent-run:";
 const OUTCOME_PREVIEW_MAX_LENGTH = 160;
@@ -269,6 +270,8 @@ export interface SubagentRunRow {
   startedAtMs: number | null;
   endedAtMs: number | null;
   action: SubagentRunAction | null;
+  /** What a live subagent does right now: its tool, its thinking, or what it writes. */
+  now: SubagentRunAction | null;
   /** One-line result preview (done) or cause (failed). */
   outcomeText: string | null;
   nested: SubagentRunRow[];
@@ -389,7 +392,12 @@ function latestChildAction(thread: SubagentRunThread): SubagentRunAction | null 
     const entries = deriveWorkLogEntries(thread.activities, undefined);
     for (let index = entries.length - 1; index >= 0; index -= 1) {
       const entry = entries[index]!;
-      if (entry.tone !== "tool" || entry.subagentRun || (entry.subagents?.length ?? 0) > 0) {
+      if (
+        entry.tone !== "tool" ||
+        isReasoningUpdateWorkEntry(entry) ||
+        entry.subagentRun ||
+        (entry.subagents?.length ?? 0) > 0
+      ) {
         continue;
       }
       const command = entry.command?.trim() || null;
@@ -402,6 +410,32 @@ function latestChildAction(thread: SubagentRunThread): SubagentRunAction | null 
   }
   childActionByActivities.set(thread.activities, action);
   return action;
+}
+
+function lastLine(text: string): string {
+  const trimmed = text.trimEnd();
+  return trimmed.slice(trimmed.lastIndexOf("\n") + 1);
+}
+
+// What the child last did, thought or wrote. The array order of activities and
+// messages is chronological, so only their newest members compete.
+function latestChildStep(thread: SubagentRunThread): SubagentRunAction | null {
+  const message = thread.messages.findLast(
+    (candidate) => candidate.role === "assistant" && candidate.text.trim().length > 0,
+  );
+  // Thinking is a row of its own among the tools.
+  const activity = thread.activities.findLast((candidate) => candidate.tone === "tool");
+  // A streamed message keeps the time it began, and a tool it calls comes later.
+  if (message && (!activity || message.createdAt > activity.createdAt)) {
+    const label = firstLinePreview(message.streaming ? lastLine(message.text) : message.text);
+    if (label) return { command: null, label };
+  }
+  if (activity?.kind === "task.progress") {
+    const detail = (activity.payload as { detail?: unknown } | null)?.detail;
+    const label = typeof detail === "string" ? firstLinePreview(lastLine(detail)) : null;
+    if (label) return { command: null, label };
+  }
+  return latestChildAction(thread);
 }
 
 // Progress steps read "Running <what>"; the row already says the verb.
@@ -644,6 +678,7 @@ function nestedRowsFor(input: {
         phase,
         ...rowTiming(phase, null, thread),
         action: latestChildAction(thread),
+        now: latestChildStep(thread),
         outcomeText: outcomeTextFor(phase, thread),
         nested,
       };
@@ -765,6 +800,7 @@ export function deriveSubagentRunCard(input: {
         item.isBackground,
       ),
       action: childAction ?? actionFromStep(member?.latestStep ?? null),
+      now: (thread ? latestChildStep(thread) : null) ?? actionFromStep(member?.latestStep ?? null),
       outcomeText: outcomeTextFor(phase, thread, member?.failure ?? null),
       nested,
     };
@@ -824,7 +860,6 @@ function elapsedLabel(
 }
 
 export type SubagentRunRowDetail =
-  | { kind: "action"; action: SubagentRunAction }
   | { kind: "outcome"; text: string }
   | { kind: "was-running"; action: SubagentRunAction };
 
@@ -847,12 +882,7 @@ export function describeSubagentRunRow(
     case "starting":
       return { statusKind, word: "Starting", durationLabel: null, detail: null };
     case "running":
-      return {
-        statusKind,
-        word: "Running",
-        durationLabel,
-        detail: row.action ? { kind: "action", action: row.action } : null,
-      };
+      return { statusKind, word: "Running", durationLabel, detail: null };
     case "waiting": {
       const liveNested = row.nested.filter(isRowLive).length;
       return {
@@ -923,12 +953,15 @@ export function describeSubagentRunHeader(
   };
 }
 
+/** The rows still at work, nested ones included, in the order the card lists them. */
+export function liveSubagentRunRows(rows: ReadonlyArray<SubagentRunRow>): SubagentRunRow[] {
+  return flattenRows(rows).filter(isRowLive);
+}
+
 export function collectLiveSubagentRunItems(
   rows: ReadonlyArray<SubagentRunRow>,
 ): ComposerSubagentStripItem[] {
-  return flattenRows(rows)
-    .filter(isRowLive)
-    .map((row) => row.item);
+  return liveSubagentRunRows(rows).map((row) => row.item);
 }
 
 /** Whether the turn that launched a card's subagents is still in progress. */

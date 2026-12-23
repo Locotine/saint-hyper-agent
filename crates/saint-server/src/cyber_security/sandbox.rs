@@ -294,12 +294,11 @@ async fn carry(listener: TcpListener, socket: PathBuf) {
 #[cfg(not(unix))]
 async fn carry(_listener: TcpListener, _socket: PathBuf) {}
 
-#[cfg(test)]
+// Windows has no sandbox.
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
-    // Windows has no sandbox to mount a home into.
-    #[cfg(unix)]
     #[test]
     fn hides_credentials_and_keeps_the_rest_of_home() {
         let home = super::super::install::tests::scratch();
@@ -321,7 +320,6 @@ mod tests {
         std::fs::remove_dir_all(home).unwrap();
     }
 
-    #[cfg(unix)]
     #[test]
     fn the_macos_profile_denies_the_network_and_writes_to_the_project() {
         let read_only = [PathBuf::from("/Users/me/pro\"ject")];

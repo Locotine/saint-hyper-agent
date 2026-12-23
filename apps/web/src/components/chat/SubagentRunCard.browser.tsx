@@ -381,10 +381,34 @@ it("centers a card far up a long transcript, past rows the list has not measured
   expect(Math.abs(offset)).toBeLessThan(40);
 });
 
-it("keeps the name and the state of a subagent apart on a phone", async () => {
+it("says what a running subagent does while the card is folded", async () => {
+  const value = context();
+  const [running, ...others] = value.threads;
+  const message = {
+    id: MessageId.makeUnsafe("now"),
+    role: "assistant" as const,
+    text: "Reading the second file",
+    createdAt: launchedAt,
+    streaming: true,
+  };
+  const screen = await render(
+    <div style={{ width: 470 }}>
+      <SubagentRunContext.Provider
+        value={{ ...value, threads: [{ ...running!, messages: [message] }, ...others] }}
+      >
+        <SubagentRunCard workEntry={entry} />
+      </SubagentRunContext.Provider>
+    </div>,
+  );
+  const disclosure = screen.getByTestId("subagent-run-card").element().querySelector("button")!;
+  expect(disclosure).toHaveAttribute("aria-expanded", "false");
+  await expect.element(screen.getByText("Reading the second file").first()).toBeVisible();
+});
+
+it.each([330, 470])("keeps the name and the state of a subagent apart at %i px", async (width) => {
   await page.viewport(390, 700);
   const screen = await render(
-    <div style={{ width: 330 }}>
+    <div style={{ width }}>
       <SubagentRunContext.Provider value={context()}>
         <SubagentRunCard workEntry={entry} />
       </SubagentRunContext.Provider>
@@ -392,8 +416,8 @@ it("keeps the name and the state of a subagent apart on a phone", async () => {
   );
   await userEvent.click(screen.getByTestId("subagent-run-card").element().querySelector("button")!);
   const open = screen.getByRole("button", { name: "Open Survey calc.py" }).element();
-  const [identity, state] = [...open.firstElementChild!.children].map((element) =>
-    element.getBoundingClientRect(),
+  const [identity, state] = [...open.firstElementChild!.firstElementChild!.children].map(
+    (element) => element.getBoundingClientRect(),
   );
   expect(identity!.bottom).toBeLessThanOrEqual(state!.top + 1);
   const stop = screen.getByRole("button", { name: "Stop Survey calc.py" }).element();

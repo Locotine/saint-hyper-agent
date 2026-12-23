@@ -5324,30 +5324,46 @@ fn build_claude_stream_json_user_line(
     format!("{msg}\n")
 }
 
-/// Claude binaries that rejected `--thinking-display` during this server run.
-static CLAUDE_NO_THINKING_DISPLAY: std::sync::Mutex<Vec<PathBuf>> =
+/// Shows summaries of the model's thinking.
+const THINKING_DISPLAY_FLAG: &str = "--thinking-display";
+/// Sends what a subagent writes and thinks, not only the tools it calls.
+const SUBAGENT_TEXT_FLAG: &str = "--forward-subagent-text";
+
+/// Flags a Claude binary rejected during this server run.
+static CLAUDE_REJECTED_FLAGS: std::sync::Mutex<Vec<(PathBuf, &str)>> =
     std::sync::Mutex::new(Vec::new());
 
-fn claude_rejects_thinking_display(bin_path: &Path) -> bool {
-    CLAUDE_NO_THINKING_DISPLAY
+fn claude_rejects(bin_path: &Path, flag: &str) -> bool {
+    CLAUDE_REJECTED_FLAGS
         .lock()
-        .map(|known| known.iter().any(|p| p == bin_path))
+        .map(|known| known.iter().any(|(bin, rejected)| bin == bin_path && *rejected == flag))
         .unwrap_or(false)
 }
 
-fn remember_claude_rejects_thinking_display(bin_path: &Path) {
-    if let Ok(mut known) = CLAUDE_NO_THINKING_DISPLAY.lock() {
-        if !known.iter().any(|p| p == bin_path) {
-            known.push(bin_path.to_path_buf());
-        }
+/// Remembers the flag that `stderr` says this binary does not know. Returns whether that is
+/// news, so that starting again without the flag can help.
+fn remember_claude_rejected_flag(bin_path: &Path, stderr: &str) -> bool {
+    let Some(flag) = unknown_claude_flag(stderr) else {
+        return false;
+    };
+    if claude_rejects(bin_path, flag) {
+        return false;
     }
+    CLAUDE_REJECTED_FLAGS
+        .lock()
+        .map(|mut known| known.push((bin_path.to_path_buf(), flag)))
+        .is_ok()
 }
 
 /// Commander reports an unrecognized flag as `error: unknown option '--thinking-display'`.
-fn is_unknown_thinking_display_error(stderr: &str) -> bool {
+fn unknown_claude_flag(stderr: &str) -> Option<&'static str> {
     let lower = stderr.to_ascii_lowercase();
-    lower.contains("thinking-display")
-        && (lower.contains("unknown option") || lower.contains("unrecognized"))
+    if !lower.contains("unknown option") && !lower.contains("unrecognized") {
+        return None;
+    }
+    [THINKING_DISPLAY_FLAG, SUBAGENT_TEXT_FLAG]
+        .into_iter()
+        .find(|flag| lower.contains(flag))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5475,8 +5491,11 @@ fn build_provider_command(
                 cmd.args(["--effort", "max"]);
             }
             // Claude Code omits thinking text in print mode unless a display is requested.
-            if claude.thinking != Some(false) && !claude_rejects_thinking_display(bin_path) {
-                cmd.args(["--thinking-display", "summarized"]);
+            if claude.thinking != Some(false) && !claude_rejects(bin_path, THINKING_DISPLAY_FLAG) {
+                cmd.args([THINKING_DISPLAY_FLAG, "summarized"]);
+            }
+            if !claude_rejects(bin_path, SUBAGENT_TEXT_FLAG) {
+                cmd.arg(SUBAGENT_TEXT_FLAG);
             }
             cmd.args(["--settings", &claude.spawn_settings().to_string()]);
             if claude.permission_mode == "bypassPermissions" {
@@ -6177,7 +6196,7 @@ async fn run_live_provider_turn(mut req: LiveTurnRequest) {
             });
             let equipment = claude_live::ClaudeEquipment {
                 thinking_display: claude_options.thinking != Some(false)
-                    && !claude_rejects_thinking_display(&bin_path),
+                    && !claude_rejects(&bin_path, THINKING_DISPLAY_FLAG),
                 attachments: !req.all_attachment_paths.is_empty() && attachments_dir.is_dir(),
                 writable,
                 connectors: fast_tools_mcp
@@ -7162,14 +7181,11 @@ async fn run_live_provider_turn(mut req: LiveTurnRequest) {
         if died_idle {
             continue;
         }
-        // Older Claude CLIs do not know `--thinking-display`; remember that and retry without it.
-        if !retried
-            && provider == "claudeAgent"
+        // Older Claude CLIs do not know every flag and name one at a time; start again without it.
+        if provider == "claudeAgent"
             && failed_before_output
-            && is_unknown_thinking_display_error(&stderr_text)
+            && remember_claude_rejected_flag(&bin_path, &stderr_text)
         {
-            retried = true;
-            remember_claude_rejects_thinking_display(&bin_path);
             continue;
         }
         if let Some(swap) = claude_copy.take_if(|_| failed_before_output) {
@@ -7776,20 +7792,19 @@ mod claude_flag_tests {
     use super::*;
 
     #[test]
-    fn detects_old_cli_rejecting_thinking_display() {
-        assert!(is_unknown_thinking_display_error(
-            "error: unknown option '--thinking-display'\n"
-        ));
-        assert!(!is_unknown_thinking_display_error(
-            "error: unknown option '--foo'"
-        ));
-        assert!(!is_unknown_thinking_display_error(
-            "API Error: 529 overloaded"
-        ));
+    fn an_old_cli_loses_only_the_flags_it_names() {
         let bin = Path::new("C:/fake/old-claude.cmd");
-        assert!(!claude_rejects_thinking_display(bin));
-        remember_claude_rejects_thinking_display(bin);
-        assert!(claude_rejects_thinking_display(bin));
+        for flag in [THINKING_DISPLAY_FLAG, SUBAGENT_TEXT_FLAG] {
+            let stderr = format!("error: unknown option '{flag}'\n");
+            assert!(!claude_rejects(bin, flag));
+            assert!(remember_claude_rejected_flag(bin, &stderr));
+            assert!(claude_rejects(bin, flag));
+            // Once is enough: the same failure again has another cause.
+            assert!(!remember_claude_rejected_flag(bin, &stderr));
+        }
+        for stderr in ["error: unknown option '--foo'", "API Error: 529 overloaded"] {
+            assert!(!remember_claude_rejected_flag(bin, stderr));
+        }
     }
 }
 

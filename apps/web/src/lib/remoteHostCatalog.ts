@@ -17,7 +17,7 @@ import { sortThreadsForSidebar, type SidebarThreadSortInput } from "../component
 import { isRemoteHostBusy, remoteHostRows } from "../components/settings/remoteHostsSettingsModel";
 import type { AppState } from "../storeState";
 import type { Thread } from "../types";
-import { groupNestedThreads } from "./nestedThreads";
+import { agentThreadParents, groupNestedThreads } from "./nestedThreads";
 
 /** Threads listed per project before the sidebar shows a count instead. */
 export const REMOTE_CATALOG_THREAD_LIMIT = 8;
@@ -71,6 +71,9 @@ interface CatalogThreadInput {
   readonly updatedAt?: string | undefined;
   readonly archivedAt?: string | null | undefined;
   readonly parentThreadId?: string | null | undefined;
+  readonly creationSource?: string | null | undefined;
+  readonly sourceThreadId?: string | null | undefined;
+  readonly isPinned?: boolean | undefined;
   readonly createdAt?: string | undefined;
   readonly latestUserMessageAt?: string | null | undefined;
   readonly snoozeReminderAt?: string | null | undefined;
@@ -168,10 +171,11 @@ function buildCatalog(
   const sortOrder = options?.sortOrder ?? DEFAULT_REMOTE_THREAD_SORT_ORDER;
   const attentionFirst = options?.attentionFirst ?? DEFAULT_REMOTE_THREAD_ATTENTION_FIRST;
   const live = allThreads.filter((thread) => !thread.archivedAt);
-  const nestedByParent = groupNestedThreads(live);
+  const agentParents = agentThreadParents(live);
+  const nestedByParent = groupNestedThreads(live, agentParents);
   const threadsByProject = new Map<string, CatalogThreadInput[]>();
   for (const thread of live) {
-    if (thread.parentThreadId) continue;
+    if (thread.parentThreadId || agentParents.has(thread.id)) continue;
     const list = threadsByProject.get(thread.projectId);
     if (list) list.push(thread);
     else threadsByProject.set(thread.projectId, [thread]);

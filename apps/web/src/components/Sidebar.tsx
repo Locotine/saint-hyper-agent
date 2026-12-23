@@ -326,7 +326,11 @@ import { SidebarMetaChipStack } from "./SidebarMetaChip";
 import { ThreadRowTrailingCluster } from "./ThreadRowTrailingCluster";
 import { RemoteThreadRow, useRemotePinnedThreads } from "./RemoteThreadRow";
 import { NestedThreadsToggle, SidebarNestedThreads } from "./SidebarNestedThreads";
-import { groupNestedThreads, summarizeNestedThreads } from "../lib/nestedThreads";
+import {
+  agentThreadParents,
+  groupNestedThreads,
+  summarizeNestedThreads,
+} from "../lib/nestedThreads";
 import { useNestedThreadsStore } from "../nestedThreadsStore";
 import { SidebarRowHoverActions } from "./SidebarRowHoverActions";
 import { SidebarSectionToolbar } from "./SidebarSectionToolbar";
@@ -2348,17 +2352,7 @@ export default function Sidebar() {
   const removeFromSelection = useThreadSelectionStore((s) => s.removeFromSelection);
   const setSelectionAnchor = useThreadSelectionStore((s) => s.setAnchor);
 
-  // Row layout (a collapsed folder's open row, the preview cap's forced reveal)
-  // follows the route, not the pointer-down optimistic id. Rebuilding the list
-  // between press and release moves the row out from under the pointer, so the
-  // click never fires and the thread never opens.
-  const routeActiveSidebarThreadId = resolveSidebarRootThreadId(
-    routeThreadId,
-    sidebarThreadSummaryById,
-  );
-  // Hidden child routes reveal their root row without treating that root as the open chat.
   const activeSidebarThreadId = optimisticActiveThreadId ?? routeThreadId;
-  const visualActiveSidebarThreadId = optimisticActiveThreadId ?? routeActiveSidebarThreadId;
   const hideAutomationRunThreads = !appSettings.showAutomationRunThreads;
   const selectSidebarTreeThreads = useMemo(
     () => createSidebarDisplayThreadsSelector({ hideAutomationRunThreads }),
@@ -2379,22 +2373,12 @@ export default function Sidebar() {
     visibleNonGroupThreads: visibleNonGroupSidebarThreads,
     activityNonGroupThreads: activityNonGroupSidebarThreads,
   } = useActivityThreads({ hideAutomationRunThreads });
-  // Subagent sessions nest under their parent row instead of listing on their own.
-  const nestedThreadsByParentId = useMemo(
-    () =>
-      groupNestedThreads(
-        displaySidebarThreads.filter(
-          (thread) => !isSidechatThread(thread) && thread.snoozedUntil == null,
-        ),
-      ),
-    [displaySidebarThreads],
-  );
   const nestedOpenThreadIds = useNestedThreadsStore((store) => store.openThreadIds);
   const displaySidebarTreeThreads = useMemo(
     () => excludeHiddenProjectAgentCoordinatorThreads(sidebarTreeThreads, coordinatorThreadIds),
     [coordinatorThreadIds, sidebarTreeThreads],
   );
-  const { nonGroupThreads: nonGroupSidebarTreeThreads, groupThreads: groupSidebarTreeThreads } =
+  const { nonGroupThreads: listedSidebarTreeThreads, groupThreads: groupSidebarTreeThreads } =
     useMemo(
       () =>
         partitionSidebarThreadsByProjectIds(
@@ -2404,6 +2388,40 @@ export default function Sidebar() {
         ),
       [displaySidebarTreeThreads, groupProjectIdSet, summariesByProjectId],
     );
+  // Subagent sessions, and threads an agent opened, nest under their parent row instead of
+  // listing on their own.
+  const agentParents = useMemo(
+    () => agentThreadParents(listedSidebarTreeThreads),
+    [listedSidebarTreeThreads],
+  );
+  const nonGroupSidebarTreeThreads = useMemo(
+    () =>
+      agentParents.size === 0
+        ? listedSidebarTreeThreads
+        : listedSidebarTreeThreads.filter((thread) => !agentParents.has(thread.id)),
+    [agentParents, listedSidebarTreeThreads],
+  );
+  const nestedThreadsByParentId = useMemo(
+    () =>
+      groupNestedThreads(
+        displaySidebarThreads.filter(
+          (thread) => !isSidechatThread(thread) && thread.snoozedUntil == null,
+        ),
+        agentParents,
+      ),
+    [agentParents, displaySidebarThreads],
+  );
+  // Row layout (a collapsed folder's open row, the preview cap's forced reveal)
+  // follows the route, not the pointer-down optimistic id. Rebuilding the list
+  // between press and release moves the row out from under the pointer, so the
+  // click never fires and the thread never opens.
+  const routeActiveSidebarThreadId = resolveSidebarRootThreadId(
+    routeThreadId,
+    sidebarThreadSummaryById,
+    agentParents,
+  );
+  // Hidden child routes reveal their root row without treating that root as the open chat.
+  const visualActiveSidebarThreadId = optimisticActiveThreadId ?? routeActiveSidebarThreadId;
   const inboxBadge = useMemo(() => {
     const count = countNeedsYouActions(
       visibleNonGroupSidebarThreads,
@@ -4974,8 +4992,11 @@ export default function Sidebar() {
   }, [isCustomizingNav]);
 
   const sidebarThreadsByProjectId = useMemo(
-    () => groupSidebarThreadsByProjectId(displaySidebarTreeThreads),
-    [displaySidebarTreeThreads],
+    () =>
+      groupSidebarThreadsByProjectId(
+        displaySidebarTreeThreads.filter((thread) => !agentParents.has(thread.id)),
+      ),
+    [agentParents, displaySidebarTreeThreads],
   );
   // Rows hold still while the pointer is over the list, so opening an unread
   // chat or a chat starting work never moves the row the user is about to click.

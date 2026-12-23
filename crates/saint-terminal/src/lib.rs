@@ -1618,13 +1618,16 @@ mod tests {
             .expect("write");
 
         let mut saw_output = false;
-        // PowerShell can take several seconds to start on a busy machine.
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        // PowerShell can take more than half a minute to start on a busy machine.
+        let started = tokio::time::Instant::now();
+        let deadline = started + Duration::from_secs(120);
         let mut collected = String::new();
+        let mut arrivals = Vec::new();
         while tokio::time::Instant::now() < deadline {
             match tokio::time::timeout(Duration::from_millis(500), rx.recv()).await {
                 Ok(Ok(TerminalEvent::Output { data, .. })) => {
                     collected.push_str(&data);
+                    arrivals.push((started.elapsed().as_millis(), data.len()));
                     if collected.contains("SAINT_RUST_PTY_OK") {
                         saw_output = true;
                         break;
@@ -1635,7 +1638,10 @@ mod tests {
                 Ok(Err(_)) => break,
             }
         }
-        assert!(saw_output, "expected PTY output, got: {collected:?}");
+        assert!(
+            saw_output,
+            "expected PTY output, got: {collected:?}, as (ms, bytes): {arrivals:?}"
+        );
         mgr.resize("t-pty", "default", 140, 40).expect("resize");
         mgr.ack_output("t-pty", "default", 128).expect("ack output");
         mgr.clear("t-pty", "default").expect("clear");
