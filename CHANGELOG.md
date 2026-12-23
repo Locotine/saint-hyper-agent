@@ -1,5 +1,49 @@
 # Changelog
 
+## 2.0.0 — 2026-12-23
+
+**Completes the move to the native Rust server: the agent gateway, automations, hubs, Computer and the in-app browser now run on it. Saint now supports four providers (Claude, Codex, Antigravity and OpenCode) plus self-hosted models, and Saint Beta is retired.**
+
+### Breaking changes
+
+- **Four providers**: Cursor, Devin, Droid, Grok, Oh My Pi and Pi are no longer supported. Threads and settings that name one of them move to Codex with its default model; their settings and accounts are ignored, and their past usage is counted as "unknown".
+- **Saint Beta is retired**: there is one app and one update channel. Everything that was Beta-only is on for everyone. Data in `~/.saint-beta` is neither read nor changed.
+
+### Added
+
+- **Self-hosted models**: an OpenCode account can name a server with an OpenAI-compatible API (vLLM, Ollama, llama.cpp, LM Studio), so models such as Qwen 4 can be used in Saint.
+- **OpenCode through its server**: approvals, saved sessions and OpenCode 2 servers.
+- **Agent gateway on Rust**: threads, tasks, hubs, flows, automations, Kanban, to-dos, editor tools, run checks, visuals and Code Mode (JavaScript and TypeScript).
+- **External MCP clients**: pair over HTTP or `saint-server mcp serve`, with scopes, an audit trail and rate limits. MCP servers marked as shared run once for all agents.
+- **Browser and Computer for agents**: agents and annotations can drive the desktop app's embedded browser, and the Computer preview shows what an agent sees. On Linux, agents can look at the screen but not click or type.
+- **Live Claude sessions**: one Claude process stays alive per thread, and the thread shows its background tasks, workflows, retries, hooks and compaction.
+- **Economy**: memory history, CPU and memory per agent, sleep for idle agents, and a view of every connected host.
+- **Accounts**: each provider account is checked, updated and signed in separately, and shows its own usage.
+- **Security scans** run real scanners.
+
+### Fixed
+
+- Saint reconnects at once when the network changes.
+- Undoing file changes keeps your own edits and messages.
+- Work left open by a server that was killed is settled at the next start.
+- Terminals keep their history across restarts and stop their whole process tree when closed.
+- Subagent details and Economy rows fit on phones.
+- Voice input is transcribed with the Codex account.
+- Folder downloads, large files and project icons are served correctly.
+
+### Security
+
+- Uploads from other websites are refused.
+- Sign-ins and settings are saved with owner-only permissions.
+- The gateway token is kept out of the shell commands a model runs.
+- Threads opened from fork pull requests get their own branch and remote, and never overwrite commits that exist only on this computer.
+
+### Not verified for this release
+
+- The packaged Windows installer, and Computer control on a real Mac.
+- Sending a message into a running OpenCode turn with a real model.
+- Controlling the iOS Simulator and its live view are not available in the Rust server yet.
+
 ## 1.6.3 — 2026-12-18
 
 **Completed native Rust server parity for live provider usage rings, login-shell PATH hydration, GitLab authentication, chat/orchestration streaming, PTY terminals, Git workflows, and Remote SSH per-client isolated auto-upgrades; preserved exact LF bytes and long paths in Windows Hub Library git commands; and fixed a retired-identity string in a Remote SSH unit test.**

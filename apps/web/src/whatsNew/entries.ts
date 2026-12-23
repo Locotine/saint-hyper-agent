@@ -22,6 +22,36 @@ import type { WhatsNewEntry } from "./logic";
 
 export const WHATS_NEW_ENTRIES: readonly WhatsNewEntry[] = [
   {
+    version: "2.0.0",
+    date: "Dec 23",
+    features: [
+      {
+        id: "four-providers-and-self-hosted-models",
+        title: "Four Providers, Plus Your Own Models",
+        description:
+          "Saint now supports Claude, Codex, Antigravity and OpenCode. An OpenCode account can also use a model server you run yourself, such as vLLM, Ollama or LM Studio with Qwen 4. Threads that used a removed provider move to Codex.",
+      },
+      {
+        id: "agents-browser-computer-and-gateway",
+        title: "Agents Can Do More in Saint",
+        description:
+          "Agents can drive the in-app browser, show what they see through Computer, and work with your threads, tasks, hubs, flows, automations and Kanban boards. External MCP clients can connect with the access you choose.",
+      },
+      {
+        id: "live-sessions-and-economy",
+        title: "Live Claude Sessions & Economy",
+        description:
+          "Claude stays running between turns and shows its background tasks, workflows and compaction. Economy puts idle agents to sleep and shows memory and CPU for every connected host.",
+      },
+      {
+        id: "one-app-and-safer-by-default",
+        title: "One App, Safer and Quicker to Reconnect",
+        description:
+          "Saint Beta is retired and its features are on for everyone. Saint reconnects at once when your network changes, refuses uploads from other websites, and keeps saved sign-ins private.",
+      },
+    ],
+  },
+  {
     version: "1.6.3",
     date: "Dec 18",
     features: [
