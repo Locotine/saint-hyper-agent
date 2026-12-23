@@ -1,0 +1,16 @@
+name: Windows terminal probe
+on:
+  push:
+    branches: ["ci/windows-terminal-probe"]
+jobs:
+  probe:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --workspace --no-run
+      - name: Probe
+        shell: pwsh
+        run: ./probe.ps1
