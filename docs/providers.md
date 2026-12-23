@@ -328,7 +328,7 @@ catalog.
 
 Saint works with the servers of OpenCode 1 and OpenCode 2. It asks the server for `/api/info` first
 and then uses the protocol that server speaks, without a setting. Releases 2.0.25 and 2.6.6 were
-tested. When the CLI cannot start a server, a full-access turn that does not continue a session
+tested. When its server stops at once, Saint starts it a second time. When the CLI cannot start a server, a full-access turn that does not continue a session
 still runs once through `opencode run`; other turns fail with the reason instead of running without
 approvals.
 
@@ -388,7 +388,7 @@ Capabilities vary. Do not assume a control available for one provider exists for
 
 ### Provider-native subagents
 
-Each subagent a Claude or Codex agent launches gets its own child thread under the task. Its
+Each subagent an agent launches, on any provider, gets its own child thread under the task. Its
 brief, and any later message its launcher sends it on resume, opens the child thread as a
 message marked as sent by the agent. A resumed Claude subagent continues on the same child
 thread while its routing identity is retained. Claude bounds each inactive ownership cache to
@@ -405,6 +405,10 @@ Children are named after their description, nickname or brief, never after a pro
 Codex multi-agent v2 encrypts spawn briefs, so its children are named after their task name and
 open without a brief. Saint shows up to 20 provider-native subagents per turn and notes on the
 parent thread when more ran.
+
+Antigravity reports only a subagent's commands over ACP, so Saint reads what it writes, thinks and
+runs from the transcript the CLI keeps under `antigravity-cli/brain` while the turn runs. When that
+transcript is missing, the commands stay in the parent thread.
 
 The parent transcript groups adjacent child launches from the same turn in a compact card at
 their launch position; assistant narration separates groups. Cards start collapsed and preserve

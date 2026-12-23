@@ -10,7 +10,7 @@ use super::super::{
 };
 
 const FAKE_AGENT: &str = r#"#!/usr/bin/env python3
-import json, os, sys
+import json, os, sys, time
 offer = json.loads(os.environ.get("FAKE", "{}"))
 log = open(__file__ + ".log", "a")
 def note(kind, value):
@@ -41,7 +41,7 @@ while True:
         else:
             if method == "session/load":
                 out({"method": "session/update", "params": {"update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "old"}}}})
-            result = {"sessionId": params.get("sessionId", "s1"), "modes": offer.get("modes"), "models": offer.get("models"), "configOptions": config}
+            result = {"sessionId": params.get("sessionId", offer.get("session", "s1")), "modes": offer.get("modes"), "models": offer.get("models"), "configOptions": config}
     elif method == "session/set_config_option":
         for option in config:
             if option["id"] == params["configId"]: option["currentValue"] = params["value"]
@@ -57,7 +57,12 @@ while True:
                     note(got.get("method") or "answer", got.get("params", got.get("result")))
                     stopped = got.get("method") == "session/cancel"
                 break
-            if "sessionUpdate" in step:
+            if "write" in step:
+                path = os.path.join(os.environ["HOME"], step["write"])
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(path, "a") as file: file.write(step["text"])
+                time.sleep(step.get("wait", 0))
+            elif "sessionUpdate" in step:
                 out({"method": "session/update", "params": {"update": step}})
             elif step.get("notify"): out(step)
             else:
@@ -365,4 +370,93 @@ async fn an_interrupt_tells_the_agent_to_stop() {
     f.wait("end", |f| !f.payloads("turn.completed").is_empty())
         .await;
     assert_ne!(f.payloads("turn.completed")[0]["state"], "completed");
+}
+
+#[tokio::test]
+async fn a_subagent_works_in_a_thread_of_its_own() {
+    let f = agent("auto", "full-access", json!({ "session": "aa" }));
+    let home = f.state.config.settings_path.parent().unwrap().join("home");
+    std::fs::create_dir_all(home.join(".gemini/antigravity-cli/brain/aa")).unwrap();
+    let path = &f.state.config.settings_path;
+    let mut settings: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    let variables = &mut settings["providerInstances"]["antigravity"]["environment"];
+    let variables = variables.as_array_mut().unwrap();
+    variables.push(json!({ "name": "HOME", "value": home }));
+    std::fs::write(path, settings.to_string()).unwrap();
+
+    let brain = ".gemini/antigravity-cli/brain";
+    let lines =
+        |lines: &[Value]| -> String { lines.iter().map(|line| format!("{line}\n")).collect() };
+    let start = |status: &str| {
+        json!({ "sessionUpdate": if status == "completed" { "tool_call_update" } else { "tool_call" },
+            "toolCallId": "call_1", "status": status, "kind": "other", "title": "Run invoke_subagent",
+            "rawInput": { "Role": "Reader", "Prompt": "Read it" } })
+    };
+    let first = lines(&[
+        json!({ "step_index": 0, "source": "SYSTEM", "type": "SYSTEM_MESSAGE", "status": "DONE",
+            "content": "<SYSTEM_MESSAGE>\n[Message] sender=aa content=Read it\nnow\n</SYSTEM_MESSAGE>" }),
+        json!({ "step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+            "thinking": "Which file?", "content": "I will read it.",
+            "tool_calls": [{ "name": "run_command", "args": { "CommandLine": "cat a" } }] }),
+    ]);
+    let second = lines(&[
+        json!({ "step_index": 2, "source": "MODEL", "type": "GENERIC", "status": "ERROR",
+            "content": "Created At: x\nCompleted At: y\nno such file" }),
+        json!({ "step_index": 3, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+            "tool_calls": [{ "name": "send_message", "args": { "Message": "It is gone.", "Recipient": "aa" } }] }),
+        json!({ "step_index": 4, "source": "MODEL", "type": "GENERIC", "status": "DONE", "content": "Message sent" }),
+        json!({ "step_index": 5, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+            "content": "Reported." }),
+    ]);
+    let log = format!("{brain}/bb/.system_generated/logs/transcript_full.jsonl");
+    let work = steps(json!([
+        start("in_progress"),
+        start("completed"),
+        { "write": format!("{brain}/aa/.system_generated/subagents/bb.json"),
+          "text": r#"{"conversationId":"bb","subagentDescriptor":{"role":"Reader"}}"# },
+        { "write": log, "text": first, "wait": 1.2 },
+        { "sessionUpdate": "tool_call", "toolCallId": "bb:call_9", "status": "in_progress",
+          "kind": "execute", "title": "cat a", "rawInput": { "CommandLine": "cat a" } },
+        { "write": log, "text": second, "wait": 1.2 },
+        said("Done."),
+    ]));
+    let turn = run(&f, &work, json!({})).await;
+    assert_eq!(turn["state"], "completed", "{turn}");
+
+    let db = f.state.db.as_ref().unwrap().lock().unwrap();
+    let child = format!("subagent:{THREAD}:bb");
+    let shell = db.get_thread_shell_json(&child).unwrap().unwrap();
+    assert_eq!(shell["title"], "Reader");
+    let messages = db.list_thread_messages_json(&child).unwrap();
+    let texts: Vec<&str> = messages.iter().filter_map(|m| m["text"].as_str()).collect();
+    assert_eq!(
+        texts,
+        [
+            "Read it\nnow",
+            "I will read it.",
+            "It is gone.",
+            "Reported."
+        ]
+    );
+    let shown = db.list_thread_activities_json(&child).unwrap();
+    let has = |kind: &str, words: &str| {
+        let mut rows = shown.iter();
+        rows.any(|row| row["kind"] == kind && row.to_string().contains(words))
+    };
+    assert!(shown
+        .iter()
+        .any(|row| row.to_string().contains("Which file?")));
+    assert!(has("tool.updated", "cat a") && has("tool.completed", "no such file"));
+
+    // The turn's own thread has one row for it, which stays open as long as it works.
+    let rows = db.list_thread_activities_json(THREAD).unwrap();
+    assert!(rows.iter().all(|row| !row.to_string().contains("cat a")));
+    let states: Vec<&Value> = rows
+        .iter()
+        .filter(|row| row["payload"]["data"]["receiverThreadId"] == "bb")
+        .map(|row| &row["payload"]["data"]["agentStates"]["bb"]["status"])
+        .collect();
+    assert_eq!(states, ["running", "completed"]);
+    let done = |row: &&Value| row["kind"] == "tool.completed";
+    assert_eq!(rows.iter().filter(done).count(), 1);
 }

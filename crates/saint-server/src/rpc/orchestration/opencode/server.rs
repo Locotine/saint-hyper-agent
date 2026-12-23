@@ -1,7 +1,11 @@
 //! The `opencode serve` process a turn talks to, or the server the account names (TypeScript
 //! `opencodeRuntime.ts` and `openCodeProtocol.ts`).
 
-use std::{net::TcpListener, process::Stdio, time::Duration};
+use std::{
+    net::TcpListener,
+    process::Stdio,
+    time::{Duration, Instant},
+};
 
 use base64::Engine;
 use reqwest::{Method, Response};
@@ -17,6 +21,7 @@ use super::{Account, NAME};
 use crate::AppState;
 
 const START_LIMIT: Duration = Duration::from_secs(20);
+const RESTART_AFTER: Duration = Duration::from_millis(500);
 const REQUEST_LIMIT: Duration = Duration::from_secs(30);
 const USERNAME: &str = "opencode";
 const READY: &str = "listening on ";
@@ -119,7 +124,19 @@ impl Server {
                 },
                 process: None,
             },
-            None => Self::start(state, account, directory, asks).await?,
+            None => {
+                let begun = Instant::now();
+                match Self::start(state, account, directory, asks).await {
+                    // Two that start together before there is a database both create it, and one
+                    // of them stops over that. It works once the database is there.
+                    Err(NoServer::Unavailable(reason)) if begun.elapsed() < START_LIMIT => {
+                        tracing::info!(%reason, "starting OpenCode once more");
+                        tokio::time::sleep(RESTART_AFTER).await;
+                        Self::start(state, account, directory, asks).await?
+                    }
+                    started => started?,
+                }
+            }
         };
         server.link.v2 = server.is_v2().await?;
         Ok(server)

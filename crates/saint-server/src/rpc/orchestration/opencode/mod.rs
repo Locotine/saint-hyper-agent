@@ -11,6 +11,7 @@ mod discovery;
 mod rules;
 mod server;
 mod sessions;
+mod subagents;
 #[cfg(all(test, unix))]
 mod tests;
 mod v2;
@@ -201,6 +202,7 @@ struct Session<'a> {
     said: HashMap<String, Said>,
     last_part: String,
     calls: crate::tool_rows::OpenCodeCalls,
+    subagents: subagents::Subagents,
     costs: HashMap<String, f64>,
     usage: Option<Value>,
     /// What the server knows about its models, once it was needed.
@@ -652,6 +654,9 @@ impl<'a> Session<'a> {
         if !own && !self.children.contains(session) {
             return Ok(Turn::Rests);
         }
+        if !own {
+            self.subagent_ended(event);
+        }
         let had_work = !self.work.is_done();
         self.work.on_event(event);
         let done = self.work.is_done();
@@ -715,9 +720,12 @@ impl<'a> Session<'a> {
         ];
         let session = session.into_iter().find_map(text).unwrap_or_default();
         if self.children.contains(session) {
-            // Of a subagent the thread shows only its tools.
             if kind == "message.part.updated" && props["part"]["type"] == "tool" {
                 self.tool(&props["part"]);
+            } else {
+                let emit_delta = self.out.emit_delta;
+                self.subagents
+                    .hear(self.turn, emit_delta, session, kind, props);
             }
             return Ok(Turn::Goes);
         }
@@ -885,19 +893,36 @@ impl<'a> Session<'a> {
     }
 
     fn tool(&mut self, part: &Value) {
-        let state = &part["state"];
-        let metadata = [&state["metadata"], &part["metadata"]];
-        let child = metadata.into_iter().find_map(|metadata| {
-            text(&metadata["sessionId"]).or_else(|| text(&metadata["sessionID"]))
-        });
+        let child = crate::tool_rows::opencode_subagent(part);
+        let turn = self.turn;
+        let asker = part["sessionID"].as_str().unwrap_or_default();
+        let nested = self.children.contains(asker);
         if let Some(child) = child.filter(|child| *child != self.id) {
             self.children.insert(child.to_string());
+            let opener = nested.then_some(asker);
+            self.subagents.started(turn, child, opener, part);
         }
-        let turn = self.turn;
+        if nested {
+            return self.subagents.tool(turn, asker, part);
+        }
         self.out.work(turn.state, turn.thread_id, turn.turn_id);
         self.out.segment.mark_break();
         if let Some(row) = self.calls.on_part(part, std::time::Instant::now()) {
             emit_tool_row(turn.state, turn.thread_id, turn.turn_id, row);
+        }
+    }
+
+    /// The end of a subagent that worked in the background, on the call that started it.
+    fn subagent_ended(&mut self, event: &Value) {
+        let state = match event["type"].as_str().unwrap_or_default() {
+            "session.execution.succeeded" => "completed",
+            "session.execution.failed" => "failed",
+            "session.execution.interrupted" => "stopped",
+            _ => return,
+        };
+        let session = event["data"]["sessionID"].as_str().unwrap_or_default();
+        if let Some(part) = self.subagents.ended(session, state) {
+            self.tool(&part);
         }
     }
 
@@ -1065,6 +1090,7 @@ pub(crate) async fn run_turn(
         said: HashMap::new(),
         last_part: String::new(),
         calls: Default::default(),
+        subagents: subagents::Subagents::new(turn),
         costs: HashMap::new(),
         usage: None,
         models: None,
@@ -1094,6 +1120,7 @@ pub(crate) async fn run_turn(
     } else if !session.id.is_empty() {
         session.leave().await;
     }
+    session.subagents.close(turn, ended.is_ok());
     let cost: f64 = session.costs.values().sum();
     drop(session);
     let outcome = match ended {

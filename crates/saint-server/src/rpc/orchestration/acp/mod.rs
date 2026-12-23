@@ -8,6 +8,7 @@
 mod launch;
 mod options;
 mod questions;
+mod subagents;
 #[cfg(all(test, unix))]
 mod tests;
 
@@ -50,6 +51,8 @@ const SUBAGENT_IDLE: Duration = Duration::from_secs(60 * 60);
 /// How long a stopped agent gets to save its session.
 const LEAVE_LIMIT: Duration = Duration::from_millis(2_500);
 const METHOD_NOT_FOUND: i64 = -32601;
+/// How often the subagents are looked at.
+const SUBAGENT_LOOK: Duration = Duration::from_millis(700);
 const PROVIDER: &str = "antigravity";
 const NAME: &str = "Antigravity";
 
@@ -194,6 +197,8 @@ struct Client<'a> {
     modes: Value,
     models: Vec<(String, String)>,
     calls: crate::tool_rows::AcpCalls,
+    subagents: subagents::Subagents,
+    look: tokio::time::Interval,
     /// The session's past is being replayed, which the thread already has.
     replaying: bool,
     /// The turn is over; the agent only has to stop.
@@ -301,6 +306,10 @@ impl<'a> Client<'a> {
                 answered = self.open.answered() => {
                     self.answered(answered).await?;
                     deadline = Instant::now() + wait;
+                    continue;
+                }
+                _ = self.look.tick(), if !self.leaving => {
+                    self.look_at_subagents();
                     continue;
                 }
                 line = self.lines.next_line() => match line {
@@ -497,10 +506,18 @@ impl<'a> Client<'a> {
         }
     }
 
+    fn look_at_subagents(&mut self) {
+        self.subagents
+            .look(self.turn, self.out.emit_delta, &mut self.calls);
+    }
+
     fn tool_call(&mut self, update: &Value) {
-        self.out.segment.mark_break();
         let turn = self.turn;
         let id = update["toolCallId"].as_str().unwrap_or_default();
+        if self.subagents.owns(id) {
+            return;
+        }
+        self.out.segment.mark_break();
         let title = update["title"].as_str().unwrap_or_default();
         if title.to_lowercase().contains("update_steps") {
             self.show_tasks(crate::task_lists::from_acp_todos(
@@ -510,7 +527,11 @@ impl<'a> Client<'a> {
         if let (true, Some(plan)) = (turn.plan_mode, written_plan(update)) {
             self.propose(plan);
         }
-        let row = self.calls.on_update(update, std::time::Instant::now());
+        let mut update = update.clone();
+        if self.calls.is_subagent(id) {
+            self.subagents.launched(&mut update);
+        }
+        let row = self.calls.on_update(&update, std::time::Instant::now());
         self.failed_tool = self.calls.failure(id).or(self.failed_tool.take());
         if let Some(row) = row {
             emit_tool_row(turn.state, turn.thread_id, turn.turn_id, row);
@@ -763,7 +784,9 @@ impl<'a> Client<'a> {
         }
         opened?;
         self.choose_model().await?;
-        self.choose_mode().await
+        self.choose_mode().await?;
+        self.subagents.open(&self.session);
+        Ok(())
     }
 
     async fn work(&mut self, idle: Duration) -> Result<Outcome, Stop> {
@@ -880,6 +903,8 @@ pub(crate) async fn run_turn(
     } else {
         SaintTools::Ask
     };
+    let home = env.first(&["HOME", "USERPROFILE"]).map(PathBuf::from);
+    let home = home.unwrap_or_else(|| turn.state.config.home_dir.clone());
     let mut client = Client {
         turn,
         out,
@@ -892,6 +917,8 @@ pub(crate) async fn run_turn(
         modes: json!({}),
         models: Vec::new(),
         calls: Default::default(),
+        subagents: subagents::Subagents::new(turn, home),
+        look: tokio::time::interval(SUBAGENT_LOOK),
         replaying: false,
         leaving: false,
         saint_tools,
@@ -928,6 +955,10 @@ pub(crate) async fn run_turn(
     if prompting && stopped {
         client.leave(client.next_id - 1).await;
     }
+    let finished = matches!(ended, Ok(Outcome::Completed));
+    client
+        .subagents
+        .close(turn, client.out.emit_delta, &mut client.calls, finished);
     let answered = !client.out.text.is_empty() || client.out.segment.sealed_any;
     drop(client);
     let _ = child.kill().await;

@@ -546,6 +546,13 @@ impl OpenCodeCalls {
         if !state["input"].is_null() {
             data["input"] = state["input"].clone();
         }
+        if let Some(child) = opencode_subagent(part) {
+            let works = state["metadata"]["background"] == true || status == "inProgress";
+            let ended = text(&state["metadata"]["ended"]);
+            let state = ended.unwrap_or(if works { "running" } else { status });
+            data["receiverThreadId"] = json!(child);
+            data["agentStates"] = json!({ child: { "status": state } });
+        }
         let row = row(Item {
             phase,
             item_type: opencode_item_type(tool),
@@ -559,6 +566,14 @@ impl OpenCodeCalls {
             .or_default()
             .pass(row, phase, now)
     }
+}
+
+/// The session of the subagent a tool part started.
+pub(crate) fn opencode_subagent(part: &Value) -> Option<&str> {
+    let metadata = [&part["state"]["metadata"], &part["metadata"]];
+    metadata
+        .into_iter()
+        .find_map(|about| text(&about["sessionId"]).or_else(|| text(&about["sessionID"])))
 }
 
 /// TypeScript `toToolLifecycleItemType`.
@@ -603,6 +618,22 @@ impl AcpCalls {
             call.kind.as_deref() == Some(SUBAGENT_KIND)
                 && !matches!(call.status, Some("completed" | "failed"))
         })
+    }
+
+    /// Whether a call starts a subagent.
+    pub fn is_subagent(&self, id: &str) -> bool {
+        let call = self.0.get(id);
+        call.is_some_and(|call| call.kind.as_deref() == Some(SUBAGENT_KIND))
+    }
+
+    /// Adds what is known about a call besides the agent's own updates.
+    pub fn describe(&mut self, id: &str, about: Map<String, Value>) {
+        if let Some(call) = self.0.get_mut(id) {
+            if !about.is_empty() {
+                call.data.extend(about);
+                call.shown = Shown::default();
+            }
+        }
     }
 
     /// Why a call failed, in the agent's own words.

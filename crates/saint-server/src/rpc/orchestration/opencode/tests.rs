@@ -858,3 +858,84 @@ async fn a_model_writes_texts_without_tools_or_a_session_left() {
     );
     assert_eq!(ask().await.unwrap_err().message, "No credit");
 }
+
+#[tokio::test]
+async fn a_subagent_works_in_a_thread_of_its_own() {
+    let (f, fake) = opencode("full-access").await;
+    f.send("go", json!({})).await;
+    prompted(&f, &fake, 1).await;
+    fake.status("busy");
+    fake.message(json!({ "id": "msg_2", "role": "assistant" }));
+    let task = |status: &str| {
+        json!({ "id": "prt_1", "messageID": "msg_2", "type": "tool", "tool": "task", "callID": "c1",
+            "state": { "status": status, "output": "seven", "metadata": { "sessionId": "ses_kid" },
+                "input": { "description": "Count", "subagent_type": "general", "prompt": "Count it" } } })
+    };
+    fake.part("ses_1", task("running"));
+    let kid = |info: Value| {
+        fake.event(
+            "message.updated",
+            json!({ "sessionID": "ses_kid", "info": info }),
+        );
+    };
+    let part = |id: &str, message: &str, kind: &str, text: &str| {
+        fake.part(
+            "ses_kid",
+            json!({ "id": id, "messageID": message, "type": kind, "text": text }),
+        );
+    };
+    kid(json!({ "id": "msg_k1", "sessionID": "ses_kid", "role": "user" }));
+    part("prt_k0", "msg_k1", "text", "Count it");
+    // A part may come before its message.
+    part("prt_k1", "msg_k2", "reasoning", "How many?");
+    kid(json!({ "id": "msg_k2", "sessionID": "ses_kid", "role": "assistant" }));
+    part("prt_k2", "msg_k2", "text", "I will ");
+    fake.event(
+        "message.part.delta",
+        json!({ "sessionID": "ses_kid", "messageID": "msg_k2", "partID": "prt_k2", "field": "text", "delta": "count." }),
+    );
+    fake.part(
+        "ses_kid",
+        json!({ "id": "prt_k3", "messageID": "msg_k2", "type": "tool", "tool": "bash", "callID": "k1",
+            "state": { "status": "completed", "input": { "command": "wc" }, "output": "7" } }),
+    );
+    part("prt_k4", "msg_k2", "text", "seven");
+    fake.part("ses_1", task("completed"));
+    fake.message(json!({ "id": "msg_2", "role": "assistant", "finish": "tool-calls" }));
+    fake.reply("msg_3", "It is seven.");
+    assert_eq!(ended(&f, 1).await["state"], "completed");
+
+    assert_eq!(said(&f), ["It is seven."]);
+    let db = f.state.db.as_ref().unwrap().lock().unwrap();
+    let child = format!("subagent:{THREAD}:ses_kid");
+    let shell = db.get_thread_shell_json(&child).unwrap().unwrap();
+    assert_eq!(shell["title"], "Count [general]");
+    let messages = db.list_thread_messages_json(&child).unwrap();
+    let texts: Vec<&str> = messages.iter().filter_map(|m| m["text"].as_str()).collect();
+    assert_eq!(texts, ["Count it", "I will count.", "seven"]);
+    let shown = db.list_thread_activities_json(&child).unwrap();
+    let has = |words: &str| shown.iter().any(|row| row.to_string().contains(words));
+    assert!(has("How many?") && has("wc"));
+    let rows = db.list_thread_activities_json(THREAD).unwrap();
+    assert!(rows.iter().all(|row| !row.to_string().contains("wc")));
+    let states = rows.iter().filter_map(|row| {
+        let data = &row["payload"]["data"];
+        (data["receiverThreadId"] == "ses_kid")
+            .then(|| data["agentStates"]["ses_kid"]["status"].as_str().unwrap())
+    });
+    assert_eq!(states.collect::<Vec<_>>(), ["running", "completed"]);
+}
+
+#[tokio::test]
+async fn a_server_that_stops_at_once_is_started_again() {
+    let (f, fake) = opencode("full-access").await;
+    let works = std::fs::read_to_string(&f.cli).unwrap();
+    let first =
+        "#!/bin/sh\n[ -e \"$0.tried\" ] || { touch \"$0.tried\"; echo locked >&2; exit 1; }\n";
+    std::fs::write(&f.cli, works.replacen("#!/bin/sh\n", first, 1)).unwrap();
+    f.send("hello", json!({})).await;
+    prompted(&f, &fake, 1).await;
+    fake.reply("msg_2", "hi");
+    ended(&f, 1).await;
+    assert_eq!(said(&f), ["hi"]);
+}
