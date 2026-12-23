@@ -7,8 +7,8 @@
 
 import type { FilesystemBrowseResult } from "@saint/contracts";
 import { LOCAL_HOST_ID, type HostId } from "@saint/shared/hostId";
-import { useQuery } from "@tanstack/react-query";
-import { useState } from "react";
+import { queryOptions, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useEffect, useRef, useState } from "react";
 
 import { apiFor } from "../hosts/hostScope";
 import { useRemoteFolderPickerStore } from "../remoteFolderPickerStore";
@@ -44,6 +44,20 @@ export function remotePickerBrowsePath(directory: string): string {
   return usesBackslash ? `${trimmed}\\` : `${trimmed}/`;
 }
 
+function browseQueryOptions(hostId: HostId, directory: string) {
+  return queryOptions<FilesystemBrowseResult>({
+    queryKey: ["remote-folder-picker", hostId, directory],
+    queryFn: async () => {
+      const api = apiFor(hostId);
+      if (!api) throw new Error("The host's server is unavailable.");
+      return api.filesystem.browse({ partialPath: remotePickerBrowsePath(directory) });
+    },
+    // A host reconnect swaps the transport mid-request; the retry reads the new one.
+    retry: (failureCount, error) => failureCount < 2 && error.message === "Transport disposed",
+    staleTime: 5_000,
+  });
+}
+
 export function RemoteFolderPickerDialog() {
   const resolve = useRemoteFolderPickerStore((state) => state.resolve);
   const settle = useRemoteFolderPickerStore((state) => state.settle);
@@ -67,17 +81,16 @@ function RemoteFolderPickerContent(props: {
   const [draftPath, setDraftPath] = useState<string | null>(null);
   const [showHidden, setShowHidden] = useState(false);
 
-  const browseQuery = useQuery<FilesystemBrowseResult>({
-    queryKey: ["remote-folder-picker", hostId, directory],
-    queryFn: async () => {
-      const api = apiFor(hostId);
-      if (!api) throw new Error("The host's server is unavailable.");
-      return api.filesystem.browse({ partialPath: remotePickerBrowsePath(directory) });
-    },
-    // A host reconnect swaps the transport mid-request; the retry reads the new one.
-    retry: (failureCount, error) => failureCount < 2 && error.message === "Transport disposed",
-    staleTime: 5_000,
-  });
+  const queryClient = useQueryClient();
+  const openRef = useRef(true);
+  useEffect(() => {
+    openRef.current = true;
+    return () => {
+      openRef.current = false;
+    };
+  }, []);
+
+  const browseQuery = useQuery(browseQueryOptions(hostId, directory));
 
   const resolvedDirectory = browseQuery.data?.parentPath ?? null;
   const entries = (browseQuery.data?.entries ?? []).filter(
@@ -89,10 +102,21 @@ function RemoteFolderPickerContent(props: {
     setDraftPath(null);
     setDirectory(next.trim() || HOME_DIRECTORY);
   };
-  const choose = () => {
-    if (!resolvedDirectory) return;
-    lastPickedDirectoryByHost.set(hostId, resolvedDirectory);
-    props.onSettle(resolvedDirectory);
+  const typedPath = draftPath?.trim() ?? "";
+  const choose = async () => {
+    let chosen = resolvedDirectory;
+    if (typedPath && typedPath !== resolvedDirectory) {
+      // The list still shows the folder before the typed one. A path that cannot be read
+      // keeps the dialog open with its error, as Enter does.
+      navigate(typedPath);
+      chosen = await queryClient.fetchQuery(browseQueryOptions(hostId, typedPath)).then(
+        (listing) => listing.parentPath,
+        () => null,
+      );
+    }
+    if (!chosen || !openRef.current) return;
+    lastPickedDirectoryByHost.set(hostId, chosen);
+    props.onSettle(chosen);
   };
 
   return (
@@ -217,8 +241,8 @@ function RemoteFolderPickerContent(props: {
           <Button
             variant="prominent"
             className="px-4 text-ui-lg transition-opacity hover:scale-100 sm:text-ui-lg"
-            disabled={!resolvedDirectory}
-            onClick={choose}
+            disabled={!resolvedDirectory && !typedPath}
+            onClick={() => void choose()}
           >
             Open
           </Button>

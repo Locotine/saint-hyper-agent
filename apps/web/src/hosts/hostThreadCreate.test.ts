@@ -152,8 +152,8 @@ describe("createHostThread", () => {
       providerOrder: ["codex", "claudeAgent"],
       hiddenProviders: ["claudeAgent"],
     };
-    // A newly booted remote SSH server (SAINT_PROVIDERS=codex,claudeAgent) projects
-    // only disabled non-allowlisted providers until providerHealth.refresh runs.
+    // A newly booted remote server can list only disabled providers until
+    // providerHealth.refresh runs.
     hostProviders = [
       status("antigravity", false, { enabled: false }),
       status("antigravity", false, { enabled: false }),

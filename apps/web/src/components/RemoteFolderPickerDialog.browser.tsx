@@ -101,6 +101,24 @@ describe("RemoteFolderPickerDialog", () => {
     await expect(picked).resolves.toBeNull();
   });
 
+  it("opens the typed path, not the folder still listed", async () => {
+    installBrowse();
+    await mountDialog();
+
+    const picked = pickRemoteFolder();
+    const pathInput = page.getByLabelText("Folder path on the remote host");
+    await page.getByRole("button", { name: "Home folder" }).click();
+    await expect.element(page.getByText("notes")).toBeVisible();
+
+    await pathInput.fill("/missing");
+    await page.getByRole("button", { name: "Open" }).click();
+    await expect.element(page.getByText("ENOENT: /missing/")).toBeVisible();
+
+    await pathInput.fill("/home/pt/app");
+    await page.getByRole("button", { name: "Open" }).click();
+    await expect(picked).resolves.toBe("/home/pt/app");
+  });
+
   it("handles Windows drive and backslash paths in folder picker helpers", () => {
     expect(remotePickerBrowsePath("~")).toBe("~/");
     expect(remotePickerBrowsePath("/home/pt")).toBe("/home/pt/");

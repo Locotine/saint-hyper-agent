@@ -1031,7 +1031,6 @@ quote() {{ printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }}
   echo "export PATH=$(quote "$PATH")"
   echo "SAINT_AUTH_TOKEN=\$(cat $(quote "$run_dir/token"))"
   echo 'export SAINT_AUTH_TOKEN'
-  echo 'export SAINT_PROVIDERS=codex,claudeAgent'
   echo 'export SAINT_PROVIDER_RUNTIME_IDLE_STOP_MS={PROVIDER_RUNTIME_IDLE_STOP_MS}'
   echo 'export SAINT_IDLE_EXIT_MS={SERVER_IDLE_EXIT_MS}'
   echo 'export SAINT_CLIENT_SCOPED=1'
@@ -1526,6 +1525,10 @@ mod tests {
             install_script(&t).unwrap(),
             start_script(&t, "abc123", None).unwrap(),
         ] {
+            assert!(
+                !script.contains("SAINT_PROVIDERS"),
+                "a remote host may run every provider installed on it"
+            );
             assert!(
                 !script.contains("/var/tmp/saint-remote"),
                 "must not fall back to world-writable /var/tmp/saint-remote"

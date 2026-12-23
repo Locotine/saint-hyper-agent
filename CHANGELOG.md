@@ -37,6 +37,8 @@
 - A thread that an agent opens, on any provider, is nested under its opener in the sidebar.
 - On Windows, removing a worktree that is already gone is no longer an error, and a check that runs out of time reports no exit code.
 - Folder downloads, large files and project icons are served correctly.
+- Remote SSH hosts can use Antigravity and OpenCode as well, not only Claude and Codex.
+- Choosing a folder on a remote host: **Open** takes the path that was typed, not the folder still listed.
 - After writing a TypeScript or JavaScript file, agents see its syntax errors even when the project has no `typescript` package.
 
 ### Security

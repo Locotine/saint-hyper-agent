@@ -25,10 +25,7 @@ import {
 } from "../appSettings";
 import { resolveRuntimeModelDescriptor } from "../components/chat/runtimeModelCapabilities";
 import { withHostKey } from "../lib/projectReactQuery";
-import {
-  isRemoteSupportedProvider,
-  resolveProviderInstancesForHost,
-} from "../lib/providerAvailability";
+import { resolveProviderInstancesForHost } from "../lib/providerAvailability";
 import { serverConfigQueryOptions } from "../lib/serverReactQuery";
 import {
   isInitialModelDiscoveryPending,
@@ -306,7 +303,7 @@ export function useProviderModelCatalog(input: {
     return (
       prefetchProviderSet?.has(provider) ??
       (catalogHostId !== LOCAL_HOST_ID
-        ? isRemoteSupportedProvider(provider)
+        ? providerInstances.some((instance) => instance.provider === provider && instance.enabled)
         : !hiddenProviderSet.has(provider))
     );
   };

@@ -11,14 +11,14 @@ import { isProviderKind } from "../providerOrdering";
 const CUSTOM_BINARY_CONFIRMATION_SUFFIX =
   "Availability will be confirmed when you start a session.";
 
-// Remote SSH daemons ship only these providers (see REMOTE.md / remoteServerInstall.ts).
-const REMOTE_SUPPORTED_PROVIDERS: ReadonlySet<ProviderKind> = new Set<ProviderKind>([
+// What a remote host is assumed to have until it reports its own providers.
+const REMOTE_ASSUMED_PROVIDERS: ReadonlySet<ProviderKind> = new Set<ProviderKind>([
   "codex",
   "claudeAgent",
 ]);
 
-export function isRemoteSupportedProvider(provider: ProviderKind): boolean {
-  return REMOTE_SUPPORTED_PROVIDERS.has(provider);
+function isAssumedRemoteProvider(provider: ProviderKind): boolean {
+  return REMOTE_ASSUMED_PROVIDERS.has(provider);
 }
 
 /**
@@ -43,7 +43,7 @@ export function resolveRemoteFallbackProvider(input: {
   );
   const isCandidateAllowed = (provider: ProviderKind) =>
     !disabled.has(provider) &&
-    (isRemoteSupportedProvider(provider) || explicitlyEnabled.has(provider));
+    (isAssumedRemoteProvider(provider) || explicitlyEnabled.has(provider));
 
   if (isCandidateAllowed(input.defaultProvider)) {
     return input.defaultProvider;
@@ -152,8 +152,7 @@ export function providerStatusInstanceKey(
 
 /**
  * True when a server's status list contains at least one enabled provider entry.
- * A newly started remote SSH server (`SAINT_PROVIDERS=codex,claudeAgent`) projects
- * only disabled entries for the non-allowlisted providers until its first health
+ * A newly started remote server can list only disabled entries until its first health
  * refresh probes its enabled providers.
  */
 export function hasProbedEnabledProviderStatuses(
@@ -186,7 +185,7 @@ export function resolveProviderInstancesForHost(input: {
       .filter(
         (instance) =>
           instance.isDefault &&
-          isRemoteSupportedProvider(instance.provider) &&
+          isAssumedRemoteProvider(instance.provider) &&
           !disabledProviders.has(instance.provider),
       )
       .map((instance) => ({ ...instance, enabled: true }));
