@@ -22,6 +22,30 @@ import type { WhatsNewEntry } from "./logic";
 
 export const WHATS_NEW_ENTRIES: readonly WhatsNewEntry[] = [
   {
+    version: "2.0.2",
+    date: "Dec 23",
+    features: [
+      {
+        id: "running-turns-stay-visible",
+        title: "Running Turns Stay Visible",
+        description:
+          "A second Saint server can no longer end the turns of the first. A turn that was marked as interrupted by mistake shows as running again and takes new messages.",
+      },
+      {
+        id: "commands-in-order",
+        title: "Stop and Queue in Order",
+        description:
+          "Everything you do in a thread happens in the order you did it, so Stop also works right after sending. Queued messages survive a server restart.",
+      },
+      {
+        id: "saint-tools-for-every-model",
+        title: "Saint's Tools for Every Model",
+        description:
+          "Every Claude and Codex model is told how to use Saint's own tools, also after its context was compacted. Compact now works again with the current Codex.",
+      },
+    ],
+  },
+  {
     version: "2.0.1",
     date: "Dec 23",
     features: [

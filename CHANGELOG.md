@@ -1,5 +1,25 @@
 # Changelog
 
+## 2.0.2 — 2026-12-23
+
+**A thread no longer loses its running turn, Stop and queued messages keep their order, and Claude and Codex models know how to use Saint's tools.**
+
+### Fixed
+
+- Starting a second Saint server on the same data no longer ends the turns of the first. `saint-server --version` and `--help` answer and exit; they used to start a whole server.
+- A running turn that was marked as interrupted by mistake shows as running again and takes new messages.
+- Commands of one thread run in the order they were sent. Stop right after sending used to be ignored, and the turn went on.
+- Messages waiting in the queue survive a server restart.
+- **Compact now** works with Codex 0.179, which no longer sends the old notification; Saint used to wait until it gave up.
+- Every Claude and Codex model is told which built-in tool each Saint tool replaces, Codex also how to call them, and again after a compaction. Claude's subagents get them too.
+- Saint's tools understand line anchors, tool names and arguments the way models write them, and a call with wrong arguments is answered with the right ones.
+- A copied link keeps its icon.
+- On Windows, a passphrase entered for an SSH key could get lost on its way to SSH.
+
+### Not verified
+
+- Claude Fable and the models of Antigravity and OpenCode could not be tried because of used-up quotas. Antigravity lists all Saint tools; OpenCode was tried with a stand-in model. The built desktop app, macOS and remote SSH hosts were not tried.
+
 ## 2.0.1 — 2026-12-23
 
 **Claude chats stay free while subagents work, and hand-offs, the message queue, remote hosts and the usage ring are fixed.**
