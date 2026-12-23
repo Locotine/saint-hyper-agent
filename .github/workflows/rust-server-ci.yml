@@ -24,8 +24,13 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
+      # The editor tools use the TypeScript compiler of the project they work on.
+      - name: Setup workspace
+        uses: ./.github/actions/setup-workspace
+        with:
+          scope: runtime
       - name: Cargo test
-        run: cargo test --workspace
+        run: cargo test --workspace --no-fail-fast
       - name: Cargo clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Cargo build release (saint-server)

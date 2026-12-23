@@ -5698,6 +5698,26 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn automation_runs_proposals_ledger_and_terminal_ack_work_against_sqlite() {
         let (state, tmp) = test_state();
+        // A Codex that never answers keeps the run going until it is cancelled, whether or
+        // not this computer has the real one.
+        let codex = tmp.join(if cfg!(windows) { "codex.cmd" } else { "codex" });
+        let script = if cfg!(windows) {
+            "@ping -n 60 127.0.0.1 >nul\r\n"
+        } else {
+            "#!/bin/sh\nexec sleep 60\n"
+        };
+        std::fs::write(&codex, script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        std::fs::create_dir_all(state.config.settings_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &state.config.settings_path,
+            json!({ "providers": { "codex": { "binaryPath": codex } } }).to_string(),
+        )
+        .unwrap();
         let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         {
             let db = state.db.as_ref().unwrap().lock().unwrap();

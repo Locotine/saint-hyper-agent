@@ -30,6 +30,7 @@
 - Subagent details and Economy rows fit on phones.
 - Voice input is transcribed with the Codex account.
 - Folder downloads, large files and project icons are served correctly.
+- After writing a TypeScript or JavaScript file, agents see its syntax errors even when the project has no `typescript` package.
 
 ### Security
 

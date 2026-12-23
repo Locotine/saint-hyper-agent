@@ -43,6 +43,7 @@ mod model_capabilities;
 mod project_agent_tools;
 mod sap_tools;
 mod schema_sanitize;
+mod syntax_check;
 mod target;
 mod thread_read_tools;
 pub(crate) mod thread_write_tools;

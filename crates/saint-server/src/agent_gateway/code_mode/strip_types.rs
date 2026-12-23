@@ -15,7 +15,7 @@ use oxc::transformer::{TransformOptions, Transformer};
 /// Stack for a thread that calls [`strip_types`]. The parser recurses without a depth limit
 /// and an overflow would abort the server: 64 KiB of `[[[[…` as a type needs up to 128 MiB in
 /// a release build and up to 512 MiB in a debug build. Only touched pages use memory.
-pub(super) const STACK_BYTES: usize = if cfg!(debug_assertions) { 1024 } else { 256 } * 1024 * 1024;
+pub(in crate::agent_gateway) const STACK_BYTES: usize = if cfg!(debug_assertions) { 1024 } else { 256 } * 1024 * 1024;
 
 /// `source` without its types, or the first syntax error. `source` must be one wrapper line
 /// followed by the snippet, so that the error names the snippet's own line.

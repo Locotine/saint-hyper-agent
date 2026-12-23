@@ -181,7 +181,7 @@ fn is_lsp_eligible(path: &str) -> bool {
 }
 
 /// TypeScript `utf16OffsetToLineCharacter`: 1-based line and character.
-fn utf16_line_character(contents: &str, offset: usize) -> (usize, usize) {
+pub(super) fn utf16_line_character(contents: &str, offset: usize) -> (usize, usize) {
     let units: Vec<u16> = contents.encode_utf16().collect();
     let clamped = offset.min(units.len());
     let (mut line, mut line_start) = (1, 0);
@@ -256,7 +256,8 @@ fn diff_new_diagnostics(before: &[Value], after: &[Value]) -> Vec<Value> {
 }
 
 /// TypeScript `checkSyntaxTsFallback` for a TS/JS file whose engine check passed: the
-/// TypeScript parser's diagnostics. Keeps the engine's result when the parser is unavailable.
+/// TypeScript parser's diagnostics. Without Node or a `typescript` package the built-in parser
+/// answers, because the engine's own check only matches brackets.
 async fn ts_syntax(
     state: &AppState,
     cwd: &str,
@@ -270,11 +271,13 @@ async fn ts_syntax(
         "cwd": cwd,
         "path": path,
         "language": language,
-        "text": text,
+        "text": &text,
     });
     match state.editor.request(payload).await {
         Ok(result) if result["checked"] == true => result,
-        _ => engine_syntax,
+        _ => super::syntax_check::check(path, language, text)
+            .await
+            .unwrap_or(engine_syntax),
     }
 }
 

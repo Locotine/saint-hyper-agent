@@ -315,12 +315,18 @@ mod tests {
 
     #[test]
     fn new_files_show_in_every_scope_but_staged() {
+        // A name git would read as a pattern. Windows allows no `*` in names.
+        let odd_name = if cfg!(windows) {
+            "sub/[a]b.txt"
+        } else {
+            "sub/[a]*.txt"
+        };
         let dir = repo();
         write(&dir, "new before any commit.txt", "one\n");
         assert!(diff(&dir, "workingTree", None).patch.contains("+one"));
         commit(&dir);
         write(&dir, "new before any commit.txt", "two\n");
-        write(&dir, "sub/[a]*.txt", "Xin chào\n");
+        write(&dir, odd_name, "Xin chào\n");
         write(&dir, "pixel.bin", [0u8, 1, 2]);
         write(&dir, ".gitignore", "ignored\n");
         write(&dir, "ignored", "secret\n");
@@ -340,7 +346,7 @@ mod tests {
         let index_after = std::fs::read(dir.path().join(".git/index")).unwrap();
         assert_eq!(index, index_after, "the repository's index is only read");
 
-        let one = diff(&dir, "workingTree", Some("sub/[a]*.txt")).patch;
+        let one = diff(&dir, "workingTree", Some(odd_name)).patch;
         assert!(one.contains("+Xin chào") && !one.contains("+two"));
     }
 

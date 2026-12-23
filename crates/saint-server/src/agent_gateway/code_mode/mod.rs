@@ -22,6 +22,7 @@ use serde_json::{json, Value};
 pub(crate) use connector_bridge::{ConnectorBridge, Upstream, UpstreamFuture, UpstreamReply};
 use saint_script::{Limits, RpcRequest, DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS};
 use sdk_catalog::{ConnectorRef, SdkEntry};
+pub(super) use strip_types::STACK_BYTES as PARSER_STACK_BYTES;
 
 use super::external::ExternalClient;
 use super::{GatewayCaller, GatewayError, GatewayTool, ToolFailure};
