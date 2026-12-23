@@ -108,6 +108,13 @@ pub(crate) fn request_passphrase_from_coordinator(
     Ok(Some(passphrase))
 }
 
+/// Ends the answer before the socket closes. Windows can reset a connection that is just closed,
+/// and the helper then loses the passphrase it was sent.
+fn close_after_answer(mut stream: TcpStream) {
+    let _ = stream.shutdown(Shutdown::Write);
+    let _ = std::io::copy(&mut stream, &mut std::io::sink());
+}
+
 pub(crate) fn is_passphrase_prompt(prompt: &str) -> bool {
     let lower = prompt.to_ascii_lowercase();
     lower.contains("passphrase") || lower.contains("pin for")
@@ -317,6 +324,7 @@ impl SshPassphraseCoordinator {
             while !stop_thread.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((stream, _)) => {
+                        let closing = stream.try_clone();
                         Self::handle_client(
                             stream,
                             &coordinator,
@@ -327,6 +335,9 @@ impl SshPassphraseCoordinator {
                             &prompted_user_thread,
                             &on_state_change,
                         );
+                        if let Ok(stream) = closing {
+                            close_after_answer(stream);
+                        }
                     }
                     Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                         std::thread::sleep(Duration::from_millis(15));

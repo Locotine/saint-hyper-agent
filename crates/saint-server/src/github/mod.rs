@@ -166,6 +166,7 @@ impl Target {
 
 impl GitHub {
     #[cfg(test)]
+    #[cfg_attr(windows, allow(dead_code))]
     fn with_program(program: std::path::PathBuf) -> Self {
         let mut github = Self::default();
         github.cli.program = program;

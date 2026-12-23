@@ -6,6 +6,7 @@
 
 import { type MouseEvent, useContext } from "react";
 
+import { LINK_CHIP_URL_ATTRIBUTE } from "~/lib/chatSelectionCopy";
 import { describeLinkChip, openExternalLink } from "~/lib/linkChips";
 import {
   ChatLinkActionsContext,
@@ -86,6 +87,7 @@ export function InlineLinkChip({
         type="button"
         className={cn(chipClassName, CHAT_INLINE_CHIP_SELECTION_CLASS_NAME)}
         title={url}
+        {...{ [LINK_CHIP_URL_ATTRIBUTE]: url }}
         onClick={onClick}
         onContextMenu={onContextMenu}
       >

@@ -285,7 +285,7 @@ pub(crate) async fn apply_sidechat_expire(
 /// no running turn, so unloading drops the queued turns, the cached Claude session id and the
 /// idle Claude process; the projected session row is left as is.
 async fn unload_expired_sidechat_session(state: &Arc<AppState>, thread_id: &str) {
-    state.turn_runtime.clear_queued_turns(thread_id).await;
+    state.turn_runtime.clear_queued_turns(state, thread_id).await;
     super::cancel_active_turn(state, thread_id).await;
     super::forget_claude_session(state, thread_id);
 }

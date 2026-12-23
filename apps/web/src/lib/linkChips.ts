@@ -118,10 +118,23 @@ export function parseBareComposerLink(text: string): string | null {
     : null;
 }
 
+/** Splits text that ends with a link after other words, or returns null for any other text. */
+export function splitTrailingComposerLink(
+  text: string,
+): { before: string; url: string; after: string } | null {
+  const start = text.search(/\S+$/);
+  if (start <= 0) return null;
+  const token = trimTrailingLinkPunctuation(text.slice(start));
+  const url = parseBareComposerLink(token);
+  return url
+    ? { before: text.slice(0, start), url, after: text.slice(start + token.length) }
+    : null;
+}
+
 export interface LinkChipDescriptor {
   /** Display label: shortened GitHub reference, or the de-schemed URL. */
   label: string;
-  /** Whether to show the GitHub mark (true) or the globe icon (false). */
+  /** Whether to show the GitHub mark (true) or the site's own icon (false). */
   isGitHub: boolean;
 }
 
@@ -132,16 +145,8 @@ function stripGitSuffix(repo: string): string {
 // Shortens the common GitHub URL shapes into compact references:
 //   pull/issue → owner/repo#155, commit → owner/repo@abc1234,
 //   repo root  → owner/repo,      user/org → owner.
-// Any other GitHub path returns null so it renders as a plain globe link.
-function shortenGitHubLink(url: string): string | null {
-  const parsed = parseUrlForLinkChip(url);
-  if (!parsed) return null;
-
-  const host = parsed.hostname.toLowerCase();
-  if (host !== "github.com" && host !== "www.github.com") {
-    return null;
-  }
-
+// Any other GitHub path returns null so it keeps its full address as the label.
+function shortenGitHubLink(parsed: URL): string | null {
   const parts = parsed.pathname.split("/").filter((part) => part.length > 0);
   const owner = parts[0];
   if (!owner) {
@@ -168,7 +173,7 @@ function shortenGitHubLink(url: string): string | null {
     return `${owner}/${repo}@${ref.slice(0, 7)}`;
   }
 
-  // tree/blob/compare/releases/etc. are not "common forms" — fall back to globe.
+  // tree/blob/compare/releases/etc. are not "common forms" — keep the full address.
   return null;
 }
 
@@ -183,11 +188,12 @@ function prettifyUrl(url: string): string {
 
 /** Describes how a URL should render as an inline chip. */
 export function describeLinkChip(url: string): LinkChipDescriptor {
-  const shortened = shortenGitHubLink(url);
-  if (shortened) {
-    return { label: shortened, isGitHub: true };
+  const parsed = parseUrlForLinkChip(url);
+  const host = parsed?.hostname.toLowerCase();
+  if (!parsed || (host !== "github.com" && host !== "www.github.com")) {
+    return { label: prettifyUrl(url), isGitHub: false };
   }
-  return { label: prettifyUrl(url), isGitHub: false };
+  return { label: shortenGitHubLink(parsed) ?? prettifyUrl(url), isGitHub: true };
 }
 
 /** Opens a URL in the user's external browser, falling back to a new tab. */

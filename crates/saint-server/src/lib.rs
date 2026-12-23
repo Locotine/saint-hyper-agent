@@ -30,6 +30,7 @@ mod tool_rows;
 pub(crate) mod token_usage;
 mod hub_outputs;
 mod file_response;
+pub mod home_lock;
 pub mod http_native;
 pub mod keybindings;
 pub mod idle_exit;

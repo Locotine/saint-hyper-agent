@@ -175,6 +175,8 @@ pub struct ThreadTurnRuntime {
     /// The turn each thread is busy with, from before its provider starts until its results are
     /// saved. `active_turns` covers only the time in which the provider can be reached.
     occupied: std::sync::Mutex<HashMap<String, String>>,
+    /// The turns that have a thread but no provider yet, and whether Stop came meanwhile.
+    starting: std::sync::Mutex<HashMap<String, (String, bool)>>,
     /// Codex threads whose user allowed commands and file changes for the session: the runtime
     /// mode it was allowed in and when it was last used. Codex runs one process per turn, so
     /// its own memory of the answer ends with the turn.
@@ -195,6 +197,15 @@ pub enum SteerAttempt {
     TurnClosing,
     /// The active turn cannot take live input.
     Unsupported,
+}
+
+/// Dropped messages must not come back with the next server.
+fn forget_waiting(state: &AppState, thread_id: &str, message_id: Option<&str>) {
+    let Some(db) = &state.db else { return };
+    let db = db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Err(error) = db.cancel_waiting_messages(thread_id, message_id) {
+        tracing::warn!(%error, thread_id, "Could not drop the waiting messages");
+    }
 }
 
 impl ThreadTurnRuntime {
@@ -283,6 +294,11 @@ impl ThreadTurnRuntime {
         steer_tx: Option<mpsc::UnboundedSender<String>>,
     ) {
         let mut guard = self.active_turns.lock().await;
+        let starting = self.starting_turns().remove(thread_id);
+        if starting.is_some_and(|(turn, stopped)| stopped && turn == turn_id) {
+            let _ = cancel_tx.send(());
+            return;
+        }
         if let Some(mut prev) = guard.insert(
             thread_id.to_string(),
             ActiveTurnControl {
@@ -388,7 +404,12 @@ impl ThreadTurnRuntime {
             return false;
         }
         let Some(mut turn) = turns.remove(thread_id) else {
-            return false;
+            // It stops as soon as it registers.
+            let mut starting = self.starting_turns();
+            return starting.get_mut(thread_id).is_some_and(|turn| {
+                turn.1 = true;
+                true
+            });
         };
         if let Some(tx) = turn.cancel_tx.take() {
             let _ = tx.send(());
@@ -402,6 +423,12 @@ impl ThreadTurnRuntime {
 
     fn occupants(&self) -> std::sync::MutexGuard<'_, HashMap<String, String>> {
         self.occupied
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn starting_turns(&self) -> std::sync::MutexGuard<'_, HashMap<String, (String, bool)>> {
+        self.starting
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -424,12 +451,22 @@ impl ThreadTurnRuntime {
     pub(crate) fn hand_over(&self, thread_id: &str, turn_id: &str) {
         self.occupants()
             .insert(thread_id.to_string(), turn_id.to_string());
+        let mut starting = self.starting_turns();
+        // The turn itself does this again, after a Stop may have come.
+        let known = starting.get(thread_id).is_some_and(|(turn, _)| turn == turn_id);
+        if !known {
+            starting.insert(thread_id.to_string(), (turn_id.to_string(), false));
+        }
     }
 
     pub(crate) fn release(&self, thread_id: &str, turn_id: &str) {
         let mut occupied = self.occupants();
         if occupied.get(thread_id).is_some_and(|turn| turn == turn_id) {
             occupied.remove(thread_id);
+        }
+        let mut starting = self.starting_turns();
+        if starting.get(thread_id).is_some_and(|(turn, _)| turn == turn_id) {
+            starting.remove(thread_id);
         }
     }
 
@@ -450,6 +487,11 @@ impl ThreadTurnRuntime {
         }
     }
 
+    pub(crate) async fn queued_turn_count(&self, thread_id: &str) -> usize {
+        let queue = self.queued_turns.lock().await;
+        queue.get(thread_id).map_or(0, VecDeque::len)
+    }
+
     pub async fn enqueue_turn(&self, thread_id: &str, item: QueuedTurnItem) -> usize {
         let mut q = self.queued_turns.lock().await;
         let deque = q.entry(thread_id.to_string()).or_default();
@@ -466,7 +508,8 @@ impl ThreadTurnRuntime {
         item
     }
 
-    pub async fn remove_queued_message(&self, thread_id: &str, message_id: &str) {
+    pub async fn remove_queued_message(&self, state: &AppState, thread_id: &str, message_id: &str) {
+        forget_waiting(state, thread_id, Some(message_id));
         let mut q = self.queued_turns.lock().await;
         if let Some(items) = q.get_mut(thread_id) {
             items.retain(|item| item.message_id != message_id);
@@ -476,7 +519,8 @@ impl ThreadTurnRuntime {
         }
     }
 
-    pub async fn clear_queued_turns(&self, thread_id: &str) {
+    pub async fn clear_queued_turns(&self, state: &AppState, thread_id: &str) {
+        forget_waiting(state, thread_id, None);
         self.queued_turns.lock().await.remove(thread_id);
     }
 

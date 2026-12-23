@@ -1089,6 +1089,7 @@ impl ClaudeProcesses {
     }
 
     #[cfg(test)]
+    #[cfg_attr(windows, allow(dead_code))]
     pub fn is_idle(&self, thread_id: &str) -> bool {
         self.lock().idle.contains_key(thread_id)
     }

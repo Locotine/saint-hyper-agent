@@ -133,7 +133,7 @@ fn check_anchor(
     let parsed = parse_anchor(anchor).ok_or_else(|| {
         FastToolsError::new(
             "invalid_input",
-            format!("Malformed anchor \"{anchor}\". Expected \"L#hh\" (e.g. \"42#a3\")."),
+            format!("Malformed anchor \"{anchor}\". Copy the text before \"|\" from saint_code_read, for example \"42#a3\" for line 42."),
         )
     })?;
     if parsed.line == 0 {

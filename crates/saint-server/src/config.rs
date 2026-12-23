@@ -36,6 +36,70 @@ pub struct ServerConfig {
     pub server_build: String,
 }
 
+const USAGE: &str = "Usage: saint-server [options]
+       saint-server mcp <pair|serve> [options]
+
+  --port <port>             Port to listen on
+  --host <address>          Address to listen on
+  --home-dir <folder>       Data folder (default: ~/.saint)
+  --auth-token <token>      Token that clients must send
+  --public-url <url>        Address that other devices use
+  --allow-insecure-remote   Allow other devices without HTTPS
+  --static-dir <folder>     Folder of the web app
+  --mode <web|desktop>      How the server is used
+  --no-browser              Do not open a browser
+  --version                 Show the version
+  --help                    Show this help";
+
+/// What `--version` and `--help` print, or why the arguments are refused. A server that ignored
+/// an argument would start on the user's real data instead.
+pub fn check_args(args: &[String]) -> Result<Option<String>, String> {
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--version" | "-V" => {
+                return Ok(Some(format!("saint-server {}", env!("CARGO_PKG_VERSION"))))
+            }
+            "--help" | "-h" => return Ok(Some(USAGE.to_string())),
+            "--allow-insecure-remote" | "--no-browser" => {}
+            "--port" => match args.next().map(|port| port.parse::<u16>()) {
+                Some(Ok(_)) => {}
+                _ => return Err(format!("--port needs a port number.\n\n{USAGE}")),
+            },
+            "--host" | "--auth-token" | "--public-url" | "--mode" | "--static-dir"
+            | "--home-dir" | "--state-dir" | "--base-dir" | "--upstream-url" => {
+                if args.next().is_none() {
+                    return Err(format!("{arg} needs a value.\n\n{USAGE}"));
+                }
+            }
+            _ => return Err(format!("Unknown argument: {arg}\n\n{USAGE}")),
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(test)]
+mod args_tests {
+    use super::check_args;
+
+    fn check(args: &[&str]) -> Result<Option<String>, String> {
+        check_args(&args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn only_known_arguments_start_a_server() {
+        assert_eq!(check(&[]), Ok(None));
+        let remote = ["--mode", "web", "--port", "0", "--home-dir", "--x", "--no-browser"];
+        assert_eq!(check(&remote), Ok(None));
+        let version = check(&["--no-browser", "--version"]).unwrap().unwrap();
+        assert!(version.ends_with(env!("CARGO_PKG_VERSION")));
+        assert!(check(&["-h"]).unwrap().unwrap().contains("--home-dir"));
+        for refused in [&["--verison"][..], &["start"], &["--port"], &["--port", "x"]] {
+            assert!(check(refused).is_err(), "{refused:?}");
+        }
+    }
+}
+
 impl ServerConfig {
     pub fn from_env_and_args() -> Self {
         let mut host = std::env::var("SAINT_RUST_SERVER_HOST")

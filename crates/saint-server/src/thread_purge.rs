@@ -609,7 +609,7 @@ async fn wait_for_purge_fence(state: &AppState, thread_id: &str) -> bool {
 
 /// TypeScript `cleanupThreadBeforePurge`: the provider work and terminals of the thread.
 async fn cleanup_before_purge(state: &AppState, thread_id: &str) {
-    state.turn_runtime.clear_queued_turns(thread_id).await;
+    state.turn_runtime.clear_queued_turns(state, thread_id).await;
     if let Ok(mut sessions) = state.claude_sessions.lock() {
         sessions.remove(thread_id);
     }

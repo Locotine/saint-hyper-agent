@@ -43,6 +43,7 @@ fn split_command_line(line: &str) -> Vec<String> {
 }
 
 /// The command line that [`split_command_line`] reads back as `args`.
+#[cfg_attr(windows, allow(dead_code))]
 pub(crate) fn join_command_line<'a>(args: impl IntoIterator<Item = &'a str>) -> String {
     let quoted = args.into_iter().map(|arg| {
         let plain =

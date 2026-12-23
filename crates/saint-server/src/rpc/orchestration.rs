@@ -1167,7 +1167,7 @@ pub(crate) async fn dispatch_command_scoped(
                 .and_then(Value::as_str)
                 .ok_or_else(|| RpcError::new("Missing threadId."))?;
             thread_archive::prepare_delete(&state, cmd_type, thread_id, command_id, &now)?;
-            state.turn_runtime.clear_queued_turns(thread_id).await;
+            state.turn_runtime.clear_queued_turns(&state, thread_id).await;
             // The cleanup below stops the idle process.
             state.claude_processes.invalidate(thread_id);
             cancel_active_turn(&state, thread_id).await;
@@ -1207,7 +1207,7 @@ pub(crate) async fn dispatch_command_scoped(
             let turn_id = payload.get("turnId").and_then(Value::as_str);
             goals::pause(&state, thread_id);
             state.computer.stop(&state, thread_id);
-            state.turn_runtime.clear_queued_turns(thread_id).await;
+            state.turn_runtime.clear_queued_turns(&state, thread_id).await;
             // The end of a subagent settles its thread; the turn around it goes on.
             let had_active = turn_tasks::stop_subagent(&state, thread_id).await
                 || cancel_active_turn(&state, thread_id).await;
@@ -1246,7 +1246,7 @@ pub(crate) async fn dispatch_command_scoped(
                 .ok_or_else(|| RpcError::new("Missing threadId."))?;
             goals::pause(&state, thread_id);
             state.computer.stop(&state, thread_id);
-            state.turn_runtime.clear_queued_turns(thread_id).await;
+            state.turn_runtime.clear_queued_turns(&state, thread_id).await;
             cache_review::drop_held(&state, thread_id);
             // First, so the cancelled turn stops its Claude process instead of keeping it.
             forget_claude_session(&state, thread_id);
@@ -1805,6 +1805,10 @@ pub(crate) async fn dispatch_command_scoped(
             // A turn that is starting or saving its results counts too: a second one beside it
             // would settle or overwrite the first.
             let active_turn_running = !state.turn_runtime.occupy(thread_id, &turn_id);
+            // The app took the thread for idle and offered no choice, so the running turn gets
+            // the message if it can take one.
+            let seemed_idle = active_turn_running
+                && startup_recovery::restore_live_turn(&state, thread_id).await;
 
             // Whoever sends these acts on the result of the turn, not on what follows it.
             let waits_for_tasks = payload["waitsForTasks"] == true
@@ -1813,7 +1817,7 @@ pub(crate) async fn dispatch_command_scoped(
             // Live steer fast path: Codex app-server (`turn/steer`) and Claude stream-json stdin
             // take the message without tearing down the active turn.
             let steer_attempt = if active_turn_running
-                && dispatch_mode == "steer"
+                && (dispatch_mode == "steer" || seemed_idle)
                 && image_attachments.is_empty()
             {
                 Some(
@@ -1941,7 +1945,35 @@ pub(crate) async fn dispatch_command_scoped(
                     dispatch_mode,
                 );
                 let full_prompt = full_prompt + &delegated;
-                let queue_pos = state
+                // Saved before the running turn can take it from the queue, or its start would be
+                // recorded first and the message would be sent again by the next server.
+                let queued_seq = emit_domain_event(
+                    &state,
+                    "thread",
+                    thread_id,
+                    "thread.turn-queued",
+                    command_id,
+                    json!({
+                        "threadId": thread_id,
+                        "messageId": message_id,
+                        "turnId": turn_id,
+                        "position": state.turn_runtime.queued_turn_count(thread_id).await + 1,
+                        "modelSelection": effective_model_selection,
+                        "runtimeMode": effective_runtime_mode,
+                        "interactionMode": effective_interaction_mode,
+                        "dispatchMode": dispatch_mode,
+                        "dispatchOrigin": dispatch_origin,
+                        "createdAt": now,
+                    }),
+                );
+                if let Some(db) = state.db.as_ref().and_then(|db| db.lock().ok()) {
+                    let saved =
+                        db.save_waiting_message(queued_seq, thread_id, &message_id, dispatch_mode);
+                    if let Err(error) = saved {
+                        tracing::warn!(%error, thread_id, "Could not save a waiting message");
+                    }
+                }
+                state
                     .turn_runtime
                     .enqueue_turn(
                         thread_id,
@@ -1963,20 +1995,6 @@ pub(crate) async fn dispatch_command_scoped(
                         },
                     )
                     .await;
-                let _ = emit_domain_event(
-                    &state,
-                    "thread",
-                    thread_id,
-                    "thread.turn-queued",
-                    command_id,
-                    json!({
-                        "threadId": thread_id,
-                        "messageId": message_id,
-                        "turnId": turn_id,
-                        "position": queue_pos,
-                        "createdAt": now,
-                    }),
-                );
                 // A turn that is already closing finishes on its own; interrupting it would
                 // discard a complete answer, so the steer simply runs next.
                 let turn_closing =
@@ -2042,6 +2060,7 @@ pub(crate) async fn dispatch_command_scoped(
                     &now,
                     &now,
                 );
+                let _ = db.promote_waiting_message(thread_id, &message_id);
                 let _ = db.update_thread_last_message_at(
                     thread_id,
                     &now,
@@ -2092,7 +2111,7 @@ pub(crate) async fn dispatch_command_scoped(
                 "messageId": message_id,
                 "role": "user",
                 "text": message_text,
-                "turnId": Value::Null,
+                "turnId": review.is_none().then_some(&turn_id),
                 "streaming": false,
                 "source": message_source,
                 "attachments": attachments,
@@ -3234,6 +3253,35 @@ fn start_woken_turn(turn_id: String, process: claude_live::ClaudeProcess) {
     start_turn_execution(state, &thread_id, turn, Some(Box::new(process)));
 }
 
+/// Tells the clients which turn a waiting message started, so its answer shows under it.
+fn announce_message_turn(
+    state: &AppState,
+    thread_id: &str,
+    queued: &crate::provider_runtime::QueuedTurnItem,
+) {
+    let message = state.db.as_ref().and_then(|db| {
+        let db = db.lock().ok()?;
+        db.thread_message_json(thread_id, &queued.message_id).ok()?
+    });
+    let Some(mut message) = message else { return };
+    let Some(fields) = message.as_object_mut() else {
+        return;
+    };
+    fields.remove("id");
+    fields.insert("threadId".into(), json!(thread_id));
+    fields.insert("messageId".into(), json!(queued.message_id));
+    fields.insert("turnId".into(), json!(queued.turn_id));
+    fields.insert("startsNewTurn".into(), json!(true));
+    emit_domain_event(
+        state,
+        "thread",
+        thread_id,
+        "thread.message-sent",
+        queued.command_id.as_deref(),
+        message,
+    );
+}
+
 fn start_turn_execution(
     state: Arc<AppState>,
     thread_id: &str,
@@ -3280,6 +3328,7 @@ fn start_turn_execution(
             );
             let source = queued.source_proposed_plan.as_ref();
             save_source_plan(&db, thread_id, &queued.turn_id, source);
+            let _ = db.promote_waiting_message(thread_id, &queued.message_id);
             let _ = db.update_thread_latest_turn(thread_id, Some(&queued.turn_id), &now);
             (session_status, session_turn_id) = turn_start_session(
                 Some(&db),
@@ -3300,6 +3349,8 @@ fn start_turn_execution(
             );
         }
     }
+
+    announce_message_turn(&state, thread_id, &queued);
 
     let mut requested = json!({
         "threadId": thread_id,
@@ -6095,13 +6146,23 @@ async fn run_live_provider_turn(mut req: LiveTurnRequest) {
         // a native slash command must still start the payload.
         let slash_command = crate::harness_policy::is_native_slash_command(&req.prompt);
         let takes_context = provider != "claudeAgent" && !slash_command;
+        // A summary keeps the work, not Saint's rules, so the next turn says them again.
+        let forgot = takes_context
+            && req.state.db.as_ref().is_some_and(|db| {
+                let db = db.lock().ok();
+                db.is_some_and(|db| db.compacted_since_last_turn(&req.thread_id, &req.turn_id).unwrap_or(false))
+            });
         let context_with = |gateway: bool| {
             let mut parts = Vec::new();
-            if takes_context && current_resume_id.is_none() {
+            if takes_context && (forgot || current_resume_id.is_none()) {
                 let capabilities = crate::harness_policy::HarnessCapabilities::for_provider(
                     &provider, gateway, writable,
                 );
-                let policy = crate::harness_policy::render_saint_harness_policy(capabilities);
+                let policy = if provider == "codex" {
+                    crate::harness_policy::codex_harness_instructions(capabilities)
+                } else {
+                    crate::harness_policy::render_saint_harness_policy(capabilities)
+                };
                 parts.push(policy);
             }
             if takes_context && gateway && computer {
@@ -6225,7 +6286,7 @@ async fn run_live_provider_turn(mut req: LiveTurnRequest) {
                         });
                         break;
                     }
-                    tracing::debug!(provider = %provider, %reason, "no live session; falling back to CLI mode");
+                    tracing::warn!(provider = %provider, %reason, "No live session; this turn runs in CLI mode without Saint's tools");
                     // Run once, the CLI has no way to reach Saint's tools.
                     fast_tools_mcp = None;
                     host_context = context_with(false);
@@ -8188,6 +8249,27 @@ mod search_tests {
     }
 
     #[tokio::test]
+    async fn stop_reaches_a_turn_that_has_no_provider_yet() {
+        let state = AppState::with_db(None, None);
+        let rt = &state.turn_runtime;
+        rt.hand_over("t", "turn");
+        assert!(rt.cancel_matching_turn(&state, "t", None).await);
+        rt.hand_over("t", "turn");
+        let (stop, stopped) = oneshot::channel();
+        rt.register_active_turn(&state, "t", "turn", stop, None).await;
+        assert!(stopped.await.is_ok());
+        assert!(!rt.has_active_turn("t").await);
+        // It ends there: the next turn runs, and a free thread has nothing to stop.
+        rt.hand_over("t", "next");
+        let (stop, mut stopped) = oneshot::channel();
+        rt.register_active_turn(&state, "t", "next", stop, None).await;
+        assert!(stopped.try_recv().is_err() && rt.has_active_turn("t").await);
+        rt.finish_active_turn(&state, "t", "next").await;
+        rt.release("t", "next");
+        assert!(!rt.cancel_matching_turn(&state, "t", None).await);
+    }
+
+    #[tokio::test]
     async fn quit_resume_records_only_active_turns_before_interrupting() {
         let mut state = AppState::with_db(None, None);
         let dir = std::env::temp_dir().join(format!("saint-quit-{}", Uuid::new_v4()));
@@ -8331,6 +8413,165 @@ mod ts_parity_tests {
             &now,
         )
         .expect("seed thread");
+    }
+
+    #[tokio::test]
+    async fn a_waiting_message_is_announced_with_the_turn_it_started() {
+        let state = AppState::with_db(None, None);
+        seed_thread(&state, "t");
+        let queued = |message: &str| crate::provider_runtime::QueuedTurnItem {
+            command_id: None,
+            message_id: message.into(),
+            turn_id: "turn-2".into(),
+            model_selection: json!({}),
+            runtime_mode: "full-access".into(),
+            interaction_mode: "default".into(),
+            prompt: "with hidden context".into(),
+            image_attachments: Vec::new(),
+            all_attachment_paths: Vec::new(),
+            cwd: None,
+            additional_directories: Vec::new(),
+            dispatch_origin: None,
+            source_proposed_plan: None,
+            waits_for_tasks: false,
+        };
+        let sent_at = "2026-01-01T00:00:00.000Z";
+        {
+            let db = state.db.as_ref().unwrap().lock().unwrap();
+            db.upsert_thread_message_full(
+                "t", "waiting", None, "user", "as typed", false, None, None, None, "native",
+                Some("queue"), Some("user"), sent_at, sent_at,
+            )
+            .unwrap();
+        }
+        let mut events = state.events.orchestration.subscribe();
+        announce_message_turn(&state, "t", &queued(""));
+        announce_message_turn(&state, "t", &queued("waiting"));
+        let event = serde_json::to_value(events.try_recv().unwrap()).unwrap();
+        assert_eq!(event["type"], "thread.message-sent");
+        let expected = json!({
+            "threadId": "t", "messageId": "waiting", "role": "user", "text": "as typed",
+            "turnId": "turn-2", "streaming": false, "source": "native", "startsNewTurn": true,
+            "dispatchMode": "queue", "dispatchOrigin": "user",
+            "createdAt": sent_at, "updatedAt": sent_at,
+        });
+        assert_eq!(event["payload"], expected);
+        assert!(events.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_live_turn_marked_as_interrupted_runs_again_and_takes_messages() {
+        let state = std::sync::Arc::new(AppState::with_db(None, None));
+        seed_thread(&state, "t");
+        let at = "2026-01-01T00:00:00.000Z";
+        let mark = |turn_state: &str, session: &str| {
+            let db = state.db.as_ref().unwrap().lock().unwrap();
+            db.upsert_projection_turn(
+                "t", "turn-1", None, None, turn_state, at, Some(at), Some(at), None, None, None, "[]",
+            )
+            .unwrap();
+            db.update_thread_latest_turn("t", Some("turn-1"), at).unwrap();
+            db.upsert_thread_session(
+                "t", session, Some("codex"), Some("codex"), "approval-required", None, None, at,
+            )
+            .unwrap();
+        };
+        let shell = || {
+            let db = state.db.as_ref().unwrap().lock().unwrap();
+            db.get_thread_shell_json("t").unwrap().unwrap()
+        };
+        let restore = || startup_recovery::restore_live_turn(&state, "t");
+
+        // Without a live turn, an interrupted one stays as it is.
+        mark("interrupted", "interrupted");
+        assert!(!restore().await);
+
+        let (steer, mut steered) = mpsc::unbounded_channel();
+        let (cancel, _stop) = oneshot::channel();
+        assert!(state.turn_runtime.occupy("t", "turn-1"));
+        state
+            .turn_runtime
+            .register_active_turn(&state, "t", "turn-1", cancel, Some(steer))
+            .await;
+        let send = |id: &str, text: &str| {
+            json!({
+                "type": "thread.turn.start", "commandId": format!("c-{id}"), "threadId": "t",
+                "message": { "messageId": id, "role": "user", "text": text, "attachments": [] },
+                "dispatchMode": "queue", "createdAt": at,
+            })
+        };
+        dispatch_command(state.clone(), send("m-1", "are you there")).await.unwrap();
+        assert!(steered.try_recv().unwrap().contains("are you there"));
+        let row = shell();
+        assert_eq!(row["session"]["status"], "running");
+        assert_eq!(row["session"]["activeTurnId"], "turn-1");
+        assert_eq!(row["latestTurn"]["state"], "running");
+        assert!(row["latestTurn"]["completedAt"].is_null());
+
+        // The app sees the turn again, so its choice to queue counts.
+        dispatch_command(state.clone(), send("m-2", "later")).await.unwrap();
+        assert!(steered.try_recv().is_err());
+        assert!(state.turn_runtime.has_queued_turns("t").await);
+        assert!(!restore().await);
+
+        // A turn that finished or was stopped is not reopened.
+        mark("completed", "ready");
+        assert!(!restore().await);
+        cancel_active_turn(&state, "t").await;
+        mark("interrupted", "interrupted");
+        assert!(!restore().await);
+        assert_eq!(shell()["session"]["status"], "interrupted");
+    }
+
+    #[tokio::test]
+    async fn a_queued_message_waits_in_the_database_until_its_turn_or_a_stop() {
+        let state = std::sync::Arc::new(AppState::with_db(None, None));
+        let waiting = || {
+            let db = state.db.as_ref().unwrap().lock().unwrap();
+            let rows = db.waiting_messages().unwrap();
+            rows.into_iter().map(|w| w.message_id).collect::<Vec<_>>()
+        };
+        let send = |id: &str| {
+            json!({
+                "type": "thread.turn.start", "commandId": format!("c-{id}"), "threadId": "t",
+                "message": { "messageId": id, "role": "user", "text": id, "attachments": [] },
+                "dispatchMode": "queue", "runtimeMode": "approval-required",
+            })
+        };
+        seed_thread(&state, "t");
+        assert!(state.turn_runtime.occupy("t", "turn-1"));
+        for id in ["m-1", "m-2", "m-3"] {
+            dispatch_command(state.clone(), send(id)).await.unwrap();
+        }
+        assert_eq!(waiting(), ["m-1", "m-2", "m-3"]);
+
+        // The next server puts them back in the same order, and each keeps one row.
+        let next = AppState {
+            turn_runtime: Default::default(),
+            ..(*state).clone()
+        };
+        assert!(next.turn_runtime.occupy("t", "resumed"));
+        startup_recovery::send_waiting_messages(&next).await;
+        assert_eq!(waiting(), ["m-1", "m-2", "m-3"]);
+        let first = next.turn_runtime.pop_next_queued_turn("t").await.unwrap();
+        assert_eq!((first.message_id.as_str(), first.runtime_mode.as_str()), ("m-1", "approval-required"));
+        assert!(first.prompt.contains("m-1"));
+
+        // A message whose turn started does not wait, even if its row was not updated in time.
+        {
+            let db = state.db.as_ref().unwrap().lock().unwrap();
+            let at = now_iso();
+            db.upsert_projection_turn(
+                "t", "turn-2", Some("m-1"), None, "running", &at, None, None, None, None, None, "[]",
+            )
+            .unwrap();
+        }
+        assert_eq!(waiting(), ["m-2", "m-3"]);
+        next.turn_runtime.remove_queued_message(&next, "t", "m-2").await;
+        assert_eq!(waiting(), ["m-3"]);
+        next.turn_runtime.clear_queued_turns(&next, "t").await;
+        assert!(waiting().is_empty());
+        assert!(!next.turn_runtime.has_queued_turns("t").await);
     }
 
     #[tokio::test]

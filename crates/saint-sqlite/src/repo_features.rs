@@ -1291,6 +1291,30 @@ impl SqliteStore {
             .map_err(Into::into)
     }
 
+    /// Whether the conversation was summarized since the turn before `turn_id` began, by that
+    /// turn or while the thread was idle.
+    pub fn compacted_since_last_turn(
+        &self,
+        thread_id: &str,
+        turn_id: &str,
+    ) -> Result<bool, SqliteStoreError> {
+        let found = self.conn.query_row(
+            "SELECT EXISTS(
+               SELECT 1 FROM projection_thread_activities
+               WHERE thread_id = ?1 AND kind = 'context-compaction' AND tone != 'error'
+                 AND COALESCE(json_extract(payload_json, '$.status'), '') NOT IN ('inProgress', 'started')
+                 AND created_at >= (
+                   SELECT requested_at FROM projection_turns
+                   WHERE thread_id = ?1 AND turn_id IS NOT NULL AND turn_id != ?2
+                   ORDER BY row_id DESC LIMIT 1
+                 )
+             )",
+            params![thread_id, turn_id],
+            |row| row.get(0),
+        )?;
+        Ok(found)
+    }
+
     /// The latest successful run of each automation whose stop condition was not checked
     /// against it (TypeScript `listRunsNeedingCompletionEvaluation`, which read older runs too:
     /// only the last one says whether to go on). In every mode, unlike the view for heartbeats.
@@ -2656,6 +2680,32 @@ mod tests {
         let store = SqliteStore::open_in_memory().expect("open mem");
         store.run_migrations().expect("migrate");
         store
+    }
+
+    #[test]
+    fn a_summary_counts_until_the_next_turn_has_begun() {
+        let store = open_migrated();
+        let turn = |id: &str, at: &str| {
+            store
+                .upsert_projection_turn("t", id, None, None, "completed", at, None, None, None, None, None, "[]")
+                .unwrap();
+        };
+        let summary = |id: &str, status: &str, at: &str| {
+            let payload = json!({ "status": status }).to_string();
+            store
+                .insert_thread_activity(id, "t", None, "info", "context-compaction", "s", &payload, None, at)
+                .unwrap();
+        };
+        let asks = |turn: &str| store.compacted_since_last_turn("t", turn).unwrap();
+        assert!(!asks("one"));
+        turn("one", "2026-01-01T00:00:01.000Z");
+        summary("a", "inProgress", "2026-01-01T00:00:02.000Z");
+        assert!(!asks("two"), "it is not done yet");
+        summary("b", "completed", "2026-01-01T00:00:03.000Z");
+        assert!(asks("two"));
+        turn("two", "2026-01-01T00:00:04.000Z");
+        assert!(asks("two"), "the turn's own row changes nothing");
+        assert!(!asks("three"));
     }
 
     #[test]

@@ -2006,16 +2006,41 @@ impl SqliteStore {
         &self,
         thread_id: &str,
     ) -> Result<Vec<Value>, SqliteStoreError> {
+        self.thread_messages_json(thread_id, None)
+    }
+
+    pub fn thread_message_json(
+        &self,
+        thread_id: &str,
+        message_id: &str,
+    ) -> Result<Option<Value>, SqliteStoreError> {
+        Ok(self.thread_messages_json(thread_id, Some(message_id))?.pop())
+    }
+
+    /// A user message is saved before its turn exists, so its turn is the one started for it.
+    fn thread_messages_json(
+        &self,
+        thread_id: &str,
+        message_id: Option<&str>,
+    ) -> Result<Vec<Value>, SqliteStoreError> {
         let mut stmt = self.conn.prepare(
-            "SELECT message_id, thread_id, turn_id, role,
+            "SELECT message_id, thread_id,
+                    COALESCE(turn_id, CASE WHEN role = 'user' THEN (
+                      SELECT started.turn_id FROM projection_turns started
+                      WHERE started.thread_id = projection_thread_messages.thread_id
+                        AND started.pending_message_id = projection_thread_messages.message_id
+                      ORDER BY started.row_id DESC LIMIT 1
+                    ) END),
+                    role,
                     COALESCE(json_extract(text_json, '$'), text) AS body,
                     is_streaming, created_at, updated_at,
                     attachments_json, source, skills_json, mentions_json,
                     dispatch_mode, dispatch_origin, starts_new_turn, async_user_input_json
-             FROM projection_thread_messages WHERE thread_id = ?1 ORDER BY rowid ASC",
+             FROM projection_thread_messages
+             WHERE thread_id = ?1 AND (?2 IS NULL OR message_id = ?2) ORDER BY rowid ASC",
         )?;
         let rows = stmt
-            .query_map(params![thread_id], |r| {
+            .query_map(params![thread_id, message_id], |r| {
                 let source = r
                     .get::<_, Option<String>>(9)?
                     .filter(|s| {
@@ -3924,6 +3949,33 @@ mod subagent_thread_tests {
             )
             .expect("thread");
         store
+    }
+
+    #[test]
+    fn a_user_message_belongs_to_the_turn_started_for_it() {
+        let store = store_with_thread("t");
+        let at = "2026-01-01T00:00:00.000Z";
+        for (id, role) in [("asked", "user"), ("waiting", "user"), ("reply", "assistant")] {
+            store
+                .upsert_thread_message_full(
+                    "t", id, None, role, id, false, None, None, None, "native", None, None, at, at,
+                )
+                .unwrap();
+        }
+        for (turn, message) in [("turn-1", "asked"), ("turn-2", "asked"), ("turn-3", "reply")] {
+            store
+                .upsert_projection_turn(
+                    "t", turn, Some(message), None, "running", at, None, None, None, None, None, "[]",
+                )
+                .unwrap();
+        }
+        let messages = store.list_thread_messages_json("t").unwrap();
+        let turns: Vec<_> = messages.iter().map(|m| m["turnId"].as_str()).collect();
+        assert_eq!(turns, [Some("turn-2"), None, None]);
+        let asked = store.thread_message_json("t", "asked").unwrap().unwrap();
+        assert_eq!(asked["text"], "asked");
+        assert_eq!(asked["turnId"], "turn-2");
+        assert!(store.thread_message_json("t", "gone").unwrap().is_none());
     }
 
     #[test]

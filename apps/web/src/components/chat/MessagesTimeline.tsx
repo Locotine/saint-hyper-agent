@@ -63,6 +63,7 @@ import {
   type SubagentThreadPresentation,
 } from "./SubagentThreadIntro";
 import type { WorkingLabel } from "../ChatView.logic";
+import { copyChatSelectionWithLinks } from "~/lib/chatSelectionCopy";
 import { InlineLinkChip } from "../InlineLinkChip";
 import {
   ActivityLoadingIcon,
@@ -3207,7 +3208,12 @@ export const MessagesTimeline = memo(function MessagesTimeline({
   return (
     <BackgroundTaskStopContext.Provider value={onStopBackgroundTask ?? null}>
       <InlineVisualEmbedContext.Provider value={null}>
-        <div ref={timelineRootRef} className="contents" data-messages-timeline-root="true">
+        <div
+          ref={timelineRootRef}
+          className="contents"
+          data-messages-timeline-root="true"
+          onCopy={copyChatSelectionWithLinks}
+        >
           <LegendList<MessagesTimelineRow>
             ref={resolvedListRef}
             data={rows}

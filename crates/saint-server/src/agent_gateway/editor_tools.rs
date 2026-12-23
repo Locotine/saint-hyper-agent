@@ -30,6 +30,13 @@ pub(super) async fn call(
     name: &str,
     args: &Value,
 ) -> ToolResult {
+    // Every other file tool calls it `path`, and models send that here too.
+    let renamed = (args["relativePath"].is_null() && args["path"].is_string()).then(|| {
+        let mut args = args.clone();
+        args["relativePath"] = args["path"].take();
+        args
+    });
+    let args = renamed.as_ref().unwrap_or(args);
     match name {
         "saint_lsp_diagnostics" => lsp_diagnostics(state, caller, args).await,
         "saint_lsp_definition" => lsp_definition(state, caller, args).await,
@@ -1160,7 +1167,7 @@ mod tests {
             "t-ro",
             false,
             "saint_lsp_symbols",
-            json!({ "relativePath": "../x.ts" }),
+            json!({ "path": "../x.ts" }),
         )
         .await;
         assert_eq!(

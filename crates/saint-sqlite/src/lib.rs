@@ -21,6 +21,7 @@ pub mod repo_runtime_events;
 mod repo_async_questions;
 pub mod repo_attachments;
 pub mod repo_startup;
+pub mod repo_queue;
 
 pub const CANONICAL_SCHEMA_SQL: &str = include_str!("schema.sql");
 

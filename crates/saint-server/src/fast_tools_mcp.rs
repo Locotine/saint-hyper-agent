@@ -34,6 +34,15 @@ pub(crate) const JSON_RPC_INVALID_PARAMS: i64 = -32602;
 const MCP_INSTRUCTIONS: &str =
     "Saint tools are thread-scoped. Use browser_* only for Saint's shared in-app browser runtime; follow the provider-delivered <saint_host_context> for full policy.";
 
+/// The file rule also stands here, where some models heed it more than in the system prompt.
+fn instructions(writable: bool) -> String {
+    if !writable {
+        return MCP_INSTRUCTIONS.to_string();
+    }
+    let rule = crate::harness_policy::WORKSPACE_FILE_RULE;
+    format!("{MCP_INSTRUCTIONS}\n{rule}")
+}
+
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     let mut diff = a.len() ^ b.len();
     let max_len = a.len().max(b.len());
@@ -277,7 +286,7 @@ async fn handle_request(
                 "protocolVersion": negotiate_protocol_version(&params["protocolVersion"]),
                 "capabilities": { "tools": { "listChanged": false } },
                 "serverInfo": { "name": "saint", "title": "Saint App Control", "version": "1.0.0" },
-                "instructions": MCP_INSTRUCTIONS,
+                "instructions": instructions(grant.writable),
             }),
         ),
         "ping" => rpc_result(id, json!({})),
@@ -286,6 +295,13 @@ async fn handle_request(
             if let Some(code_mode) = &code_mode {
                 tools.extend(code_mode.definitions().await);
             }
+            // Shows whether a provider really loaded the harness in this session.
+            tracing::info!(
+                thread_id = grant.caller.as_ref().map(|c| c.thread_id.as_str()),
+                provider = grant.provider.as_deref(),
+                tools = tools.len(),
+                "Saint tools listed"
+            );
             rpc_result(id, json!({ "tools": tools }))
         }
         "tools/call" => {
@@ -299,6 +315,19 @@ async fn handle_request(
                 .cloned()
                 .unwrap_or_else(|| json!({}));
             if tool_name == crate::agent_gateway::SAINT_TOOLS_INDEX_TOOL {
+                // Code Mode's own tools are listed next to the gateway's, not among them.
+                if let (Some(code_mode), Some(wanted)) = (&code_mode, arguments["name"].as_str()) {
+                    let definitions = code_mode.definitions().await;
+                    if let Some(tool) = definitions.iter().find(|tool| tool["name"] == wanted) {
+                        let described = json!({ "group": Value::Null, "tools": [{
+                            "name": wanted,
+                            "description": tool["description"],
+                            "inputSchema": tool["inputSchema"],
+                        }] });
+                        let content = json!([{ "type": "text", "text": described.to_string() }]);
+                        return rpc_result(id, json!({ "content": content }));
+                    }
+                }
                 let described =
                     crate::agent_gateway::describe_tools(state, grant.caller.as_ref(), &arguments);
                 return rpc_result(id, described);
@@ -322,6 +351,11 @@ async fn handle_request(
             };
             match result {
                 Some(mut result) => {
+                    // Codex and deferred lists call a tool without having seen its schema either.
+                    let hint = crate::agent_gateway::schema_hint(tool_name, &result);
+                    if let (Some(hint), Some(content)) = (hint, result["content"].as_array_mut()) {
+                        content.push(json!({ "type": "text", "text": hint }));
+                    }
                     // TypeScript `resolveContextPressureHint`: a successful result may carry the
                     // fork-continue suggestion.
                     if result["isError"] != true {
@@ -719,8 +753,23 @@ mod tests {
             .any(|g| g["group"] == "todo"));
         let (_, body) = post(&state, "tok", call("saint_tools", json!({"group": "todo"}))).await;
         assert_eq!(text(&body)["tools"][0]["name"], "saint_create_todo");
-        let (_, body) = post(&state, "tok", call("saint_tools", json!({"group": "nope"}))).await;
-        assert_eq!(body["result"]["isError"], true);
+        for unknown in [json!({"group": "nope"}), json!({"name": "nope"})] {
+            let (_, body) = post(&state, "tok", call("saint_tools", unknown)).await;
+            assert_eq!(body["result"]["isError"], true);
+        }
+        // One tool by name, also when a model sends the name as the group, hidden or not.
+        for (wanted, group) in [
+            (json!({"name": "saint_list_todos"}), json!("todo")),
+            (json!({"group": "saint_list_todos"}), json!("todo")),
+            (json!({"name": "saint_list_threads"}), Value::Null),
+            (json!({"name": "saint_api_execute"}), Value::Null),
+        ] {
+            let (_, body) = post(&state, "tok", call("saint_tools", wanted.clone())).await;
+            let answer = text(&body);
+            assert_eq!(answer["group"], group, "{wanted}");
+            assert_eq!(answer["tools"].as_array().unwrap().len(), 1);
+            assert!(answer["tools"][0]["inputSchema"].is_object());
+        }
 
         let (_, body) = post(
             &state,
@@ -732,6 +781,18 @@ mod tests {
         )
         .await;
         assert!(body["result"]["isError"] != true, "{body}");
+        // Wrong arguments come back with the schema of the tool that was meant.
+        let wrong = json!({"name": "saint_create_todo", "arguments": {"title": "x"}});
+        let (_, body) = post(&state, "tok", call("saint_tool_call", wrong)).await;
+        assert_eq!(body["result"]["isError"], true);
+        let hint = body["result"]["content"][1]["text"].as_str().unwrap();
+        assert!(hint.starts_with("Input schema of saint_create_todo: {"), "{hint}");
+        // A read without an ID, or with a word for it, is about the caller's own thread.
+        for arguments in [json!({}), json!({"threadId": "self"}), json!({"threadId": "t-1"})] {
+            let own = json!({"name": "saint_read_thread_activity", "arguments": arguments});
+            let (_, body) = post(&state, "tok", call("saint_tool_call", own)).await;
+            assert!(body["result"]["isError"] != true, "{body}");
+        }
         let (_, body) = post(
             &state,
             "tok",

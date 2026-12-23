@@ -455,8 +455,8 @@ async fn serve_ws_loop(
     let active_tasks: Arc<tokio::sync::Mutex<HashMap<String, JoinHandle<()>>>> =
         Arc::new(tokio::sync::Mutex::new(HashMap::new()));
 
-    // Requests run side by side, but what is typed into a terminal must arrive in order.
-    let mut typing: HashMap<String, tokio::sync::oneshot::Receiver<()>> = HashMap::new();
+    // Requests run side by side, except those of one lane (`ordered_lane`).
+    let mut lanes: HashMap<String, tokio::sync::oneshot::Receiver<()>> = HashMap::new();
 
     loop {
         let next_msg = if let Some(ref mut rrx) = revoke_rx {
@@ -641,25 +641,29 @@ async fn serve_ws_loop(
                             let req_id_c = req_id.clone();
                             let scope_c = client_scope.clone();
                             let tasks_c = active_tasks.clone();
-                            let turn = (method == "terminal.write").then(|| {
-                                typing.retain(|_, typed| {
-                                    typed.try_recv()
+                            let turn = ordered_lane(&method, &payload).map(|lane| {
+                                lanes.retain(|_, done| {
+                                    done.try_recv()
                                         == Err(tokio::sync::oneshot::error::TryRecvError::Empty)
                                 });
-                                let terminal =
-                                    json!([payload["threadId"], payload["terminalId"]]).to_string();
-                                let (typed, wait) = tokio::sync::oneshot::channel();
-                                (typing.insert(terminal, wait), typed)
+                                let (done, wait) = tokio::sync::oneshot::channel();
+                                (lanes.insert(lane, wait), done)
                             });
                             let mut tasks_guard = active_tasks.lock().await;
                             let handle = tokio::spawn(async move {
-                                // Dropped when this write is done, which lets the next one go.
-                                let _typed = match turn {
-                                    Some((before, typed)) => {
+                                // Dropped when this request is done, which lets the next one go.
+                                let _done = match turn {
+                                    Some((before, done)) => {
                                         if let Some(before) = before {
-                                            let _ = before.await;
+                                            if method == "terminal.write" {
+                                                let _ = before.await;
+                                            } else {
+                                                // One stuck command must not disable Stop.
+                                                let _ =
+                                                    tokio::time::timeout(LANE_WAIT, before).await;
+                                            }
                                         }
-                                        Some(typed)
+                                        Some(done)
                                     }
                                     None => None,
                                 };
@@ -706,6 +710,21 @@ async fn serve_ws_loop(
     }
     drop(out_tx);
     writer_task.abort();
+}
+
+/// How long a command waits for the one before it on the same thread.
+const LANE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Requests with the same lane are handled in the order they were sent: what is typed into a
+/// terminal, and the commands of a thread (a Stop must not overtake the message before it).
+fn ordered_lane(method: &str, payload: &Value) -> Option<String> {
+    match method {
+        "terminal.write" => {
+            Some(json!([payload["threadId"], payload["terminalId"]]).to_string())
+        }
+        "orchestration.dispatchCommand" => payload["threadId"].as_str().map(ToString::to_string),
+        _ => None,
+    }
 }
 
 fn value_to_id(v: &Value) -> String {
@@ -783,4 +802,18 @@ pub fn encode_chunk(request_id: &str, value: Value) -> String {
         "values": [value],
     })
     .to_string()
+}
+
+#[test]
+fn commands_of_one_thread_and_typing_in_one_terminal_share_a_lane() {
+    let command = |kind: &str, thread: &str| {
+        ordered_lane("orchestration.dispatchCommand", &json!({ "type": kind, "threadId": thread }))
+    };
+    let start = command("thread.turn.start", "a");
+    assert!(start.is_some());
+    assert_eq!(start, command("thread.turn.interrupt", "a"));
+    assert_ne!(start, command("thread.turn.interrupt", "b"));
+    let write = json!({ "threadId": "a", "terminalId": "1", "data": "x" });
+    assert!(ordered_lane("terminal.write", &write).is_some_and(|lane| Some(lane) != start));
+    assert_eq!(ordered_lane("orchestration.getSnapshot", &json!({ "threadId": "a" })), None);
 }

@@ -8,9 +8,14 @@
 
 use serde_json::{json, Map, Value};
 
-pub const SAINT_HARNESS_POLICY_VERSION: &str = "2026-12-12.1";
+pub const SAINT_HARNESS_POLICY_VERSION: &str = "2026-12-23.1";
 
 const FOCUS_CONTRACT: &str = "Work directly: do not restate the request or re-summarize files you just read; when facts are missing, call a tool instead of speculating; batch independent reads and searches in one turn; once checks pass, stop and report.";
+
+/// Models with their own file tools (Claude above all) never call Saint's unless a rule names the
+/// built-in tool each one replaces. Only for a full-access session: elsewhere each Saint tool may
+/// ask the user first, while the provider's own reads do not.
+pub(crate) const WORKSPACE_FILE_RULE: &str = "Workspace files: use Saint's tools in place of your built-in ones, from the first call of the turn and also for small edits; a shell command that prints or writes files (cat, heredoc, >>) is not a shortcut around them. Orient: saint_repo_map. Read: saint_code_read, not Read/cat/sed/Get-Content. Search: saint_code_search, not Grep/Glob/rg. Edit: saint_patch_lines, saint_patch_symbol, saint_patch_json, or saint_replace_in_files, not Edit/apply_patch/sed. New file: saint_write_file, not Write. Tests, type checks, lint, and builds: saint_run_check, not Bash. Several steps at once, such as reading two files or an edit and its check: one saint_batch. Use a built-in tool for workspace files only for what Saint's cannot do (images, PDFs, notebooks, paths outside the workspace, git and other shell commands) or after the Saint tool returned an error you cannot correct.";
 
 /// What a provider session can reach (TypeScript `SaintHarnessCapabilities`).
 #[derive(Clone, Copy, Debug, Default)]
@@ -39,7 +44,7 @@ fn gateway_control_lines(workspace_write: bool) -> Vec<&'static str> {
         "Use the saint_* tools for Saint threads, projects, automations, and coordination. Detailed rules live in each tool description.",
     ];
     if workspace_write {
-        lines.push("Start unfamiliar workspaces with saint_repo_map, then prefer saint_code_read (outline/symbol/lines), saint_code_search, saint_write_file (for new files), saint_patch_lines/saint_patch_json/saint_patch_symbol/saint_replace_in_files, saint_batch, and saint_run_check over native reads, oldText rewrites, shell file writes, or raw test logs.");
+        lines.push(WORKSPACE_FILE_RULE);
     }
     // Every session gets grouped tool disclosure (TypeScript's default).
     lines.push("Hidden tool groups: inspect exact schemas via saint_tools {group}, then invoke via saint_tool_call {name, arguments}.");
@@ -102,6 +107,23 @@ pub fn without_host_context(message: &str) -> &str {
     after.map_or(message, |(_, said)| said.trim_start())
 }
 
+/// The policy for Codex, and how its tools are reached (TypeScript `codexAppServerManager.ts`):
+/// Codex runs them inside its own code tool, and the model otherwise concludes that a tool it
+/// cannot see by name does not exist. It stands in the message, not in the collaboration mode's
+/// instructions, because Codex does not give those to its GPT-6 models.
+pub(crate) fn codex_harness_instructions(capabilities: HarnessCapabilities) -> String {
+    let policy = render_saint_harness_policy(capabilities);
+    if !capabilities.gateway_control {
+        return policy;
+    }
+    let writes = if capabilities.workspace_write { CODEX_WRITE_ARGUMENTS } else { "" };
+    format!("{CODEX_TOOL_ROUTING} {writes}\n\n{policy}")
+}
+
+const CODEX_TOOL_ROUTING: &str = "## Saint tool routing\n\nEvery saint_* tool named below is already callable on the MCP server `saint`. Inside `functions.exec` each one is `tools.mcp__saint__<name>`, for example `const r = await tools.mcp__saint__saint_code_read({path: \"src/a.ts\", mode: \"lines\"}); text(r.structuredContent ?? r);`. Tools of a hidden group (browser_*, automations, kanban, to-dos, flows, diagnostics, debug, visual, e2e) run through the dispatcher: `await tools.mcp__saint__saint_tool_call({name: \"browser_open\", arguments: {url: \"https://example.com\"}})`. Their schemas are not shown to you, so use exactly these argument names: saint_repo_map({}); saint_code_read({path, mode: \"lines\"|\"outline\"|\"symbol\", start?, end?, symbol?}) returns lines such as `42#a3|code`; saint_code_search({query}). For any other tool read saint_tools({name}) first. Never report a Saint tool as unavailable before one of these calls failed. Print one representation; errors may only have `content` and `isError`. Forward screenshots with `image(block)`, never as base64 text.";
+
+const CODEX_WRITE_ARGUMENTS: &str = "Arguments of the tools that change files: saint_patch_lines({path, edits: [{start: \"42#a3\", end?: \"44#k2\", content}]}) replaces lines, with after or before instead of start it inserts; saint_patch_symbol({path, symbol, content}); saint_write_file({path, content}); saint_run_check({command: \"npx\", args: [\"tsc\", \"-p\", \".\"]}); saint_batch({calls: [{tool: \"saint_code_read\", arguments: {path}}]}).";
+
 /// Claude's `--append-system-prompt` (TypeScript `buildEmbeddedClaudeSystemPromptAppend`).
 pub fn claude_system_prompt_append(capabilities: HarnessCapabilities) -> String {
     [
@@ -156,6 +178,21 @@ const CLAUDE_SUBAGENTS: &[ClaudeSubagent] = &[
     },
 ];
 
+const SAINT_READ_TOOLS: [&str; 3] = [
+    "mcp__saint__saint_repo_map",
+    "mcp__saint__saint_code_read",
+    "mcp__saint__saint_code_search",
+];
+const SAINT_WRITE_TOOLS: [&str; 7] = [
+    "mcp__saint__saint_batch",
+    "mcp__saint__saint_write_file",
+    "mcp__saint__saint_patch_lines",
+    "mcp__saint__saint_patch_symbol",
+    "mcp__saint__saint_patch_json",
+    "mcp__saint__saint_replace_in_files",
+    "mcp__saint__saint_run_check",
+];
+
 const CLAUDE_WORKER_EFFORT_TIERS: [&str; 4] = ["low", "medium", "high", "xhigh"];
 const CLAUDE_WORKER_PROMPT: &str = "You are a general-purpose worker agent. Complete the assigned task end to end with the available tools, then return a concise report covering what you did, key findings, and any remaining risks.";
 
@@ -164,12 +201,18 @@ const CLAUDE_WORKER_PROMPT: &str = "You are a general-purpose worker agent. Comp
 pub fn claude_subagents() -> Value {
     let mut agents = Map::new();
     for agent in CLAUDE_SUBAGENTS {
+        // A `tools` list hides everything it does not name, Saint's tools too.
+        let mut tools = agent.tools.to_vec();
+        tools.extend(SAINT_READ_TOOLS);
+        if tools.contains(&"Edit") {
+            tools.extend(SAINT_WRITE_TOOLS);
+        }
         agents.insert(
             agent.aliases[0].to_string(),
             json!({
                 "description": agent.description,
                 "prompt": agent.prompt,
-                "tools": agent.tools,
+                "tools": tools,
                 "model": agent.model,
             }),
         );
@@ -373,9 +416,25 @@ mod tests {
     }
 
     #[test]
+    fn claude_subagents_reach_the_saint_file_tools() {
+        let agents = claude_subagents();
+        let has = |agent: &str, tool: &str| {
+            let tools = agents[agent]["tools"].as_array().unwrap();
+            let name = format!("mcp__saint__{tool}");
+            tools.iter().any(|t| *t == name.as_str())
+        };
+        for agent in ["explore", "review", "build", "plan"] {
+            assert!(has(agent, "saint_code_read"), "{agent}");
+            assert_eq!(has(agent, "saint_patch_lines"), agent == "build", "{agent}");
+        }
+        // A worker has no list, so it inherits every tool.
+        assert!(agents["worker-low"].get("tools").is_none());
+    }
+
+    #[test]
     fn policy_is_truthful_about_gateway_control() {
         let none = render_saint_harness_policy(HarnessCapabilities::default());
-        assert!(none.starts_with("[Saint harness policy 2026-12-12.1]"));
+        assert!(none.starts_with("[Saint harness policy 2026-12-23.1]"));
         assert!(none.contains("Saint MCP control is unavailable"));
         assert!(!none.contains("saint_repo_map"));
 
@@ -383,7 +442,7 @@ mod tests {
         let policy = render_saint_harness_policy(read_only);
         assert!(!policy.contains("Saint MCP control is unavailable"));
         assert!(policy.contains("saint_create_threads plan"));
-        assert!(!policy.contains("saint_repo_map"));
+        assert!(!policy.contains("saint_repo_map") && !policy.contains("saint_code_read"));
         // Tools this server does not serve are never advertised.
         assert!(policy.contains("saint_tool_call {name, arguments}"));
         assert!(!policy.contains("device_"));
@@ -392,6 +451,12 @@ mod tests {
         let writable = HarnessCapabilities::for_provider("claudeAgent", true, true);
         let policy = render_saint_harness_policy(writable);
         assert!(policy.contains("saint_patch_symbol") && policy.contains("saint_run_check"));
+        let codex = codex_harness_instructions(writable);
+        assert!(codex.contains("tools.mcp__saint__saint_tool_call(") && codex.ends_with(&policy));
+        assert!(codex.contains("saint_patch_lines({path"));
+        assert!(!codex_harness_instructions(read_only).contains("saint_patch_lines"));
+        let without = codex_harness_instructions(HarnessCapabilities::default());
+        assert!(!without.contains("mcp__saint__"));
         assert!(!HarnessCapabilities::for_provider("gemini", true, true).gateway_control);
         let context = saint_host_context(&render_saint_harness_policy(writable));
         assert!(context.starts_with("<saint_host_context>\n"));

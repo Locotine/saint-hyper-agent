@@ -47,8 +47,12 @@ pub struct ParsedAnchor {
     pub hash: String,
 }
 
+/// Reads `42#a3`. Models also copy the whole line (`42#a3|code`) or write `L42#a3`; both name
+/// the same line, and the hash is still checked.
 pub fn parse_anchor(anchor: &str) -> Option<ParsedAnchor> {
+    let anchor = anchor.split('|').next().unwrap_or(anchor).trim();
     let (line_part, hash_part) = anchor.split_once('#')?;
+    let line_part = line_part.strip_prefix(['L', 'l']).unwrap_or(line_part);
     if hash_part.len() != 2
         || !hash_part
             .bytes()
@@ -150,4 +154,23 @@ pub fn join_file_text(parts: &SplitFileText) -> String {
 pub fn is_likely_binary_bytes(bytes: &[u8]) -> bool {
     let slice = &bytes[..bytes.len().min(8_192)];
     memchr::memchr(0, slice).is_some()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn anchors_are_read_as_models_write_them() {
+        let wanted = Some(ParsedAnchor {
+            line: 42,
+            hash: "a3".to_string(),
+        });
+        for anchor in ["42#a3", "L42#a3", "42#a3|    let x = 1 | 2;", " 42#a3 "] {
+            assert_eq!(parse_anchor(anchor), wanted, "{anchor}");
+        }
+        for anchor in ["L#a3", "42", "42#", "042#a3", "0#a3", "42#a3b"] {
+            assert_eq!(parse_anchor(anchor), None, "{anchor}");
+        }
+    }
 }

@@ -114,6 +114,7 @@ fn parse_endpoint(name: &str) -> Option<(String, u16, &'static str)> {
 }
 
 /// `lsof -F pcPn` records, one row per listening address.
+#[cfg_attr(windows, allow(dead_code))]
 fn parse_lsof_listeners(output: &str) -> Vec<Listener> {
     let mut listeners = Vec::new();
     let mut pid = None;
@@ -151,6 +152,7 @@ fn parse_lsof_listeners(output: &str) -> Vec<Listener> {
 }
 
 /// `ss -H -l -t -n -p` lines, for Linux hosts without `lsof`.
+#[cfg_attr(windows, allow(dead_code))]
 fn parse_ss_listeners(output: &str) -> Vec<Listener> {
     static USERS: OnceLock<Regex> = OnceLock::new();
     static SCOPE: OnceLock<Regex> = OnceLock::new();
@@ -221,6 +223,7 @@ fn parse_netstat_listeners(output: &str) -> Vec<Listener> {
 }
 
 /// `lsof -d cwd -Fn` records: each process's working folder.
+#[cfg_attr(windows, allow(dead_code))]
 fn parse_lsof_cwd(output: &str) -> HashMap<u32, String> {
     let mut folders = HashMap::new();
     let mut pid = None;
@@ -240,6 +243,7 @@ fn parse_lsof_cwd(output: &str) -> HashMap<u32, String> {
 }
 
 /// `ps -o pid=,ppid=,command=` rows.
+#[cfg_attr(windows, allow(dead_code))]
 fn parse_processes(output: &str) -> Processes {
     output
         .lines()

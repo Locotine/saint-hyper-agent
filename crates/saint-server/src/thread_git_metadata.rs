@@ -29,6 +29,7 @@ impl TurnCheckouts {
     }
 
     #[cfg(test)]
+    #[cfg_attr(windows, allow(dead_code))]
     pub fn hold_folder(&self, folder: &Path, turn_id: &str) {
         let mut turns = lock(&self.turns);
         let here = turns.entry(folder.to_path_buf()).or_default();

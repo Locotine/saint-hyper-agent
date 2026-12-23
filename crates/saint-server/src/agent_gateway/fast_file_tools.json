@@ -40,7 +40,7 @@
   },
   {
     "name": "saint_code_read",
-    "description": "Fast workspace-confined code reader returning etag and hash-anchored lines (L#hh|code) ready for saint_patch_lines. Use mode:'outline' for imports + symbol signatures/spans, mode:'symbol' for one named symbol, or mode:'lines' for a bounded line range. Automatic per-thread delta re-read returns unchanged:true or compact anchored hunks when re-reading a file already read in this thread (pass full:true to force full content).",
+    "description": "Fast workspace-confined code reader returning etag and hash-anchored lines (42#a3|code: line number, #, hash) ready for saint_patch_lines. Use mode:'outline' for imports + symbol signatures/spans, mode:'symbol' for one named symbol, or mode:'lines' for a bounded line range. Automatic per-thread delta re-read returns unchanged:true or compact anchored hunks when re-reading a file already read in this thread (pass full:true to force full content).",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -93,7 +93,7 @@
   },
   {
     "name": "saint_code_search",
-    "description": "Fast gitignore-aware workspace text/regex search returning hash-anchored matches (path:line#hh|text) ready for saint_code_read or saint_patch_lines.",
+    "description": "Fast gitignore-aware workspace text/regex search returning hash-anchored matches (path:42#a3|text) ready for saint_code_read or saint_patch_lines.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -143,7 +143,7 @@
   },
   {
     "name": "saint_batch",
-    "description": "Execute up to 20 fast code/file tool calls (saint_repo_map, saint_code_read, saint_code_search, saint_write_file, saint_patch_lines, saint_patch_symbol, saint_patch_json, saint_replace_in_files) in one turn. Consecutive read/search calls run in parallel; write calls run sequentially in order with full per-call capability and active-turn checks.",
+    "description": "Execute up to 20 fast code/file tool calls (saint_repo_map, saint_code_read, saint_code_search, saint_write_file, saint_patch_lines, saint_patch_symbol, saint_patch_json, saint_replace_in_files, saint_run_check) in one turn, for example an edit and then its type check. Consecutive read/search calls run in parallel; write calls run sequentially in order with full per-call capability and active-turn checks.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -164,7 +164,8 @@
                   "saint_patch_lines",
                   "saint_patch_symbol",
                   "saint_replace_in_files",
-                  "saint_patch_json"
+                  "saint_patch_json",
+                  "saint_run_check"
                 ],
                 "description": "Fast file tool name to invoke."
               },
@@ -246,7 +247,7 @@
   },
   {
     "name": "saint_patch_lines",
-    "description": "In-place line patcher using hash anchors (L#hh from saint_code_read/saint_code_search) so you write only new content without retyping oldText. Applies multi-hunk edits atomically preserving EOL/BOM, checks syntax and new TS/JS diagnostics, and returns fresh ±5-line windows if any anchor is stale. Full-access threads only.",
+    "description": "In-place line patcher using hash anchors (the text before | in saint_code_read/saint_code_search lines, for example \"42#a3\") so you write only new content without retyping oldText. Applies multi-hunk edits atomically preserving EOL/BOM, checks syntax and new TS/JS diagnostics, and returns fresh ±5-line windows if any anchor is stale. Full-access threads only.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -266,25 +267,25 @@
           "type": "array",
           "minItems": 1,
           "maxItems": 200,
-          "description": "Non-overlapping edits. Each edit has content plus one of: start (and optional end) to replace lines, after (\"L#hh\" or \"0#00\" to prepend), or before (\"L#hh\"). Empty content on replace deletes the range.",
+          "description": "Non-overlapping edits. Each edit has content plus one of: start (and optional end) to replace lines, after (\"42#a3\", or \"0#00\" to prepend), or before (\"42#a3\"). Empty content on replace deletes the range.",
           "items": {
             "type": "object",
             "properties": {
               "start": {
                 "type": "string",
-                "description": "Start anchor \"L#hh\" to replace."
+                "description": "Start anchor, such as \"42#a3\", to replace."
               },
               "end": {
                 "type": "string",
-                "description": "Optional inclusive end anchor \"L#hh\" (defaults to start)."
+                "description": "Optional inclusive end anchor, such as \"44#k2\" (defaults to start)."
               },
               "after": {
                 "type": "string",
-                "description": "Insert after anchor \"L#hh\" (\"0#00\" prepends to line 1)."
+                "description": "Insert after this anchor, such as \"42#a3\" (\"0#00\" prepends to line 1)."
               },
               "before": {
                 "type": "string",
-                "description": "Insert before anchor \"L#hh\"."
+                "description": "Insert before this anchor, such as \"42#a3\"."
               },
               "content": {
                 "type": "string",
@@ -442,7 +443,7 @@
               "op": {
                 "type": "string",
                 "enum": ["set", "remove"],
-                "description": "Operation."
+                "description": "set creates or replaces the value at pointer; remove deletes it."
               },
               "pointer": {
                 "type": "string",

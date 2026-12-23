@@ -231,7 +231,7 @@ pub(super) async fn handle(
         // Nobody watches an archived thread, so its turn stops too. This comes last: an agent
         // that archives its own thread ends this call with its turn.
         for (target, _) in &targets {
-            state.turn_runtime.clear_queued_turns(target).await;
+            state.turn_runtime.clear_queued_turns(state, target).await;
             super::cancel_active_turn(state, target).await;
         }
     }

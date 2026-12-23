@@ -5,13 +5,17 @@
 
 use std::{
     collections::{BTreeMap, HashSet},
+    sync::Arc,
     time::Duration,
 };
 
 use saint_sqlite::{repo_startup::RunningThread, SqliteStoreError};
 use serde_json::{json, Value};
 
-use super::{emit_activity, seal_assistant_message, settle_thread_session};
+use super::{
+    dispatch_command, emit_activity, emit_domain_event, existing_thread_session_meta, now_iso,
+    seal_assistant_message, settle_thread_session,
+};
 use crate::AppState;
 
 fn text<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
@@ -79,6 +83,54 @@ pub fn settle_previous_process(state: &AppState) -> Result<(), SqliteStoreError>
     Ok(())
 }
 
+/// Sends the messages that waited for a turn when the previous server ended, in their order.
+pub async fn send_waiting_messages(state: &AppState) {
+    let Some(db) = &state.db else { return };
+    let waiting = {
+        let db = db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        db.waiting_messages().and_then(|waiting| {
+            let with_message = |w: saint_sqlite::repo_queue::WaitingMessage| {
+                let message = db.thread_message_json(&w.thread_id, &w.message_id)?;
+                Ok(message.map(|message| (w, message)))
+            };
+            let all: Result<Vec<_>, SqliteStoreError> =
+                waiting.into_iter().map(with_message).collect();
+            Ok(all?.into_iter().flatten().collect::<Vec<_>>())
+        })
+    };
+    let waiting = match waiting {
+        Ok(waiting) => waiting,
+        Err(error) => {
+            tracing::warn!(%error, "Could not read the waiting messages");
+            return;
+        }
+    };
+    for (entry, message) in waiting {
+        let mut command = json!({
+            "type": "thread.turn.start",
+            "commandId": format!("waiting-message:{}", entry.sequence),
+            "threadId": entry.thread_id,
+            "message": { "messageId": entry.message_id, "role": "user", "text": message["text"] },
+            // The turn it was to interrupt ended with the server.
+            "dispatchMode": "queue",
+        });
+        for key in ["attachments", "skills", "mentions"] {
+            if message[key].is_array() {
+                command["message"][key] = message[key].clone();
+            }
+        }
+        for key in ["modelSelection", "runtimeMode", "interactionMode", "dispatchOrigin"] {
+            if !entry.queued[key].is_null() {
+                command[key] = entry.queued[key].clone();
+            }
+        }
+        if let Err(error) = dispatch_command(Arc::new(state.clone()), command).await {
+            let thread_id = &entry.thread_id;
+            tracing::warn!(thread_id, error = %error.message, "Could not send a waiting message");
+        }
+    }
+}
+
 /// Ends the thread's unfinished answer, turn and session.
 fn settle_thread(
     state: &AppState,
@@ -139,8 +191,70 @@ pub fn spawn_stuck_thread_watcher(state: AppState) {
                 Ok(stuck) => suspects = stuck,
                 Err(error) => tracing::warn!(%error, "Could not look for stuck threads"),
             }
+            for thread_id in state.turn_runtime.active_thread_ids().await {
+                restore_live_turn(&state, &thread_id).await;
+            }
         }
     });
+}
+
+/// Shows a turn of this process as running again after something else, such as a second server on
+/// the same database, marked it as interrupted. A turn that is stopped leaves the runtime before
+/// it is marked, so a turn that is still there was not stopped. True when the turn was restored.
+pub(super) async fn restore_live_turn(state: &AppState, thread_id: &str) -> bool {
+    let Some(turn_id) = state.turn_runtime.active_turn_id(thread_id).await else {
+        return false;
+    };
+    let Some(db) = &state.db else {
+        return false;
+    };
+    let (provider, instance, runtime_mode) = existing_thread_session_meta(state, thread_id);
+    let runtime_mode = runtime_mode.as_deref().unwrap_or("full-access");
+    let now = now_iso();
+    {
+        let db = db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let saved = db
+            .reopen_interrupted_turn(thread_id, &turn_id)
+            .and_then(|reopened| {
+                if reopened {
+                    db.upsert_thread_session(
+                        thread_id,
+                        "running",
+                        provider.as_deref(),
+                        instance.as_deref(),
+                        runtime_mode,
+                        Some(&turn_id),
+                        None,
+                        &now,
+                    )?;
+                }
+                Ok(reopened)
+            });
+        match saved {
+            Ok(true) => {}
+            Ok(false) => return false,
+            Err(error) => {
+                tracing::warn!(%error, thread_id, "Could not restore a running turn");
+                return false;
+            }
+        }
+    }
+    let session = json!({
+        "threadId": thread_id,
+        "status": "running",
+        "providerName": provider,
+        "providerInstanceId": instance,
+        "runtimeMode": runtime_mode,
+        "activeTurnId": turn_id,
+        "lastError": null,
+        "lastActivityAt": now,
+        "lastProgressAt": now,
+        "updatedAt": now,
+    });
+    let payload = json!({ "threadId": thread_id, "session": session });
+    emit_domain_event(state, "thread", thread_id, "thread.session-set", None, payload);
+    tracing::warn!(thread_id, turn_id, "Restored a running turn that was marked as interrupted");
+    true
 }
 
 /// Settles the `suspects` that are still stuck and returns the threads that now seem to be.

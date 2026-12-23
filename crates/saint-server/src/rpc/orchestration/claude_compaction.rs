@@ -569,6 +569,7 @@ impl Compactions {
     }
 
     #[cfg(test)]
+    #[cfg_attr(windows, allow(dead_code))]
     pub fn is_ready(&self, thread_id: &str) -> bool {
         let threads = self.lock();
         threads
@@ -577,6 +578,7 @@ impl Compactions {
     }
 
     #[cfg(test)]
+    #[cfg_attr(windows, allow(dead_code))]
     pub fn is_running(&self, thread_id: &str) -> bool {
         let threads = self.lock();
         threads

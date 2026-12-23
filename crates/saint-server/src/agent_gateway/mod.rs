@@ -445,6 +445,38 @@ pub(crate) use context_pressure::context_pressure_hint;
 #[cfg(test)]
 pub(crate) use fast_file_tools::tests::setup as fast_file_tools_test_setup;
 
+/// Whether a read names the caller's own thread the way models do: with no ID or a word for it.
+/// A write must still name its thread exactly.
+fn names_own_thread(tool: &GatewayTool, args: &Value) -> bool {
+    let schema = &tool.definition["inputSchema"];
+    let reads = tool.definition["annotations"]["readOnlyHint"] == true;
+    let wanted = schema["required"].as_array().into_iter().flatten();
+    if !reads || !wanted.into_iter().any(|name| name == "threadId") {
+        return false;
+    }
+    match &args["threadId"] {
+        Value::Null => true,
+        Value::String(id) => {
+            let id = id.trim().to_lowercase();
+            matches!(id.as_str(), "" | "self" | "current" | "this" | "this thread")
+        }
+        _ => false,
+    }
+}
+
+/// After a call that failed on its arguments: the tool's schema, which the model may never have
+/// seen, since many clients list only some tools in full.
+pub(crate) fn schema_hint(name: &str, result: &Value) -> Option<String> {
+    let text = result["content"][0]["text"].as_str().unwrap_or_default();
+    // Any other failure, such as a missing file or a refused access, is not about the schema.
+    let about_arguments = ["Missing required argument", "Argument \"", "Invalid ", "Send exactly", "Pass exactly", "[invalid_input]", "Unsupported batch tool"];
+    if result["isError"] != true || !about_arguments.iter().any(|start| text.starts_with(start)) {
+        return None;
+    }
+    let tool = tools().iter().find(|tool| tool.name() == name)?;
+    Some(format!("Input schema of {name}: {}", tool.definition["inputSchema"]))
+}
+
 pub(crate) async fn call(
     state: &std::sync::Arc<AppState>,
     caller: Option<&GatewayCaller>,
@@ -481,7 +513,10 @@ pub(crate) async fn call(
             ),
         )));
     }
-    let args = if args.is_object() { args } else { json!({}) };
+    let mut args = if args.is_object() { args } else { json!({}) };
+    if names_own_thread(tool, &args) {
+        args["threadId"] = json!(caller.thread_id);
+    }
     let scope = scope_of_caller(state, caller);
     if tool.group == ToolGroup::Browser {
         let call = browser_tools::call(state, caller, name, &args);

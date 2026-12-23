@@ -1714,10 +1714,72 @@ pub async fn get_site_favicon(
     with_cors(resp, &headers)
 }
 
-/// `https://<host>/favicon.ico`, only from a public address, and only when it is a picture: this
-/// server hands it on under its own name, where a page could act as the app.
+const MAX_SITE_ICON_BYTES: usize = 512 * 1024;
+
+/// The icon of a site: `/favicon.ico`, or else the one its front page names. Only the site itself
+/// is asked, never an icon service, so nobody else learns which links a chat shows.
 async fn site_icon(host: &str) -> Option<(Vec<u8>, String)> {
-    let mut url = reqwest::Url::parse(&format!("https://{host}/favicon.ico")).ok()?;
+    let page = reqwest::Url::parse(&format!("https://{host}/")).ok()?;
+    if let Some(icon) = site_image(page.join("/favicon.ico").ok()?).await {
+        return Some(icon);
+    }
+    let (page, kind, html) = site_file(page, true).await?;
+    if !kind.starts_with("text/html") {
+        return None;
+    }
+    for icon in named_site_icons(&page, &String::from_utf8_lossy(&html)) {
+        if let Some(icon) = site_image(icon).await {
+            return Some(icon);
+        }
+    }
+    None
+}
+
+/// Only a picture: this server hands it on under its own name, where a page could act as the app.
+async fn site_image(url: reqwest::Url) -> Option<(Vec<u8>, String)> {
+    let (_, kind, bytes) = site_file(url, false).await?;
+    (kind.starts_with("image/") && !bytes.is_empty()).then_some((bytes, kind))
+}
+
+/// The icons a page names, best first, at most three.
+fn named_site_icons(page: &reqwest::Url, html: &str) -> Vec<reqwest::Url> {
+    static TAG: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)<link\b[^<>]*>").expect("link tag pattern")
+    });
+    static ATTRIBUTE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"(?i)\s(rel|href)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))"#)
+            .expect("link attribute pattern")
+    });
+    let mut icons = Vec::new();
+    for tag in TAG.find_iter(html) {
+        let (mut rel, mut href) = (String::new(), String::new());
+        for found in ATTRIBUTE.captures_iter(tag.as_str()) {
+            let value = (2..5).find_map(|group| found.get(group));
+            let value = value.map(|value| value.as_str()).unwrap_or_default();
+            match found[1].to_ascii_lowercase().as_str() {
+                "rel" => rel = value.to_ascii_lowercase(),
+                _ => href = value.trim().replace("&amp;", "&"),
+            }
+        }
+        let names = |name: &str| rel.split_ascii_whitespace().any(|word| word == name);
+        let rank = match () {
+            () if names("icon") => 0,
+            () if names("apple-touch-icon") => 1,
+            () => continue,
+        };
+        let url = page.join(&href).ok().filter(|url| url.scheme() == "https");
+        if let Some(url) = url.filter(|_| !href.is_empty()) {
+            icons.push((rank, url));
+        }
+    }
+    icons.sort_by_key(|(rank, _)| *rank);
+    icons.truncate(3);
+    icons.into_iter().map(|(_, url)| url).collect()
+}
+
+/// A file from a public address, with the address it was found at and its lower-case kind. A page
+/// is cut at the limit, because its head comes first; any other file over the limit is refused.
+async fn site_file(mut url: reqwest::Url, page: bool) -> Option<(reqwest::Url, String, Vec<u8>)> {
     for _ in 0..4 {
         let client = crate::rpc::server_and_provider::mcp::pinned_client(&url)
             .await
@@ -1739,23 +1801,22 @@ async fn site_icon(host: &str) -> Option<(Vec<u8>, String)> {
             }
             continue;
         }
-        let kind = answer
-            .headers()
-            .get(CONTENT_TYPE)?
-            .to_str()
-            .ok()?
-            .to_string();
-        if !answer.status().is_success() || !kind.to_ascii_lowercase().starts_with("image/") {
+        if !answer.status().is_success() {
             return None;
         }
+        let kind = answer.headers().get(CONTENT_TYPE)?.to_str().ok()?;
+        let kind = kind.to_ascii_lowercase();
         let mut bytes = Vec::new();
         while let Some(chunk) = answer.chunk().await.ok()? {
             bytes.extend_from_slice(&chunk);
-            if bytes.len() > 512 * 1024 {
+            if bytes.len() > MAX_SITE_ICON_BYTES {
+                if page {
+                    break;
+                }
                 return None;
             }
         }
-        return (!bytes.is_empty()).then_some((bytes, kind));
+        return Some((url, kind, bytes));
     }
     None
 }
@@ -2159,6 +2220,31 @@ mod file_route_tests {
         for host in ["localhost", "saint.localhost", "router", "a.b."] {
             assert!(site_icon(host).await.is_none(), "{host}");
         }
+    }
+
+    #[test]
+    fn a_page_names_its_icons() {
+        let page = reqwest::Url::parse("https://example.org/docs/").unwrap();
+        let named = |html: &str| -> Vec<String> {
+            let icons = named_site_icons(&page, html);
+            icons.into_iter().map(String::from).collect()
+        };
+        assert_eq!(
+            named(
+                r##"<link rel="mask-icon" href="/mask.svg"><link rel="fluid-icon" href="/fluid.png">
+                <link rel="apple-touch-icon" href="/touch.png">
+                <link class="x" rel="alternate icon" data-href="/no.png" href="https://cdn.example.net/a.png?v=1&amp;w=2">
+                <link href='logo.svg' rel='shortcut icon'>"##
+            ),
+            [
+                "https://cdn.example.net/a.png?v=1&w=2",
+                "https://example.org/docs/logo.svg",
+                "https://example.org/touch.png",
+            ]
+        );
+        assert!(named("<link rel=icon href=data:,>").is_empty());
+        assert!(named(r#"<link rel="icon" href="http://example.org/a.png">"#).is_empty());
+        assert!(named(r#"<link rel="stylesheet" href="/icon.css">"#).is_empty());
     }
 }
 

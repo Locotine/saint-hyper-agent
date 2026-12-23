@@ -1126,7 +1126,7 @@ async fn interrupt_automation_message(
 ) -> Result<Option<String>, RpcError> {
     state
         .turn_runtime
-        .remove_queued_message(thread, message)
+        .remove_queued_message(state, thread, message)
         .await;
     let turn = state
         .db

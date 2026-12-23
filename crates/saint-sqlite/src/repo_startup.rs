@@ -95,6 +95,20 @@ impl SqliteStore {
         )?)
     }
 
+    /// Puts a turn that still runs back to running. False when it was not marked as interrupted.
+    pub fn reopen_interrupted_turn(
+        &self,
+        thread_id: &str,
+        turn_id: &str,
+    ) -> Result<bool, SqliteStoreError> {
+        let reopened = self.conn.execute(
+            "UPDATE projection_turns SET state = 'running', completed_at = NULL
+             WHERE thread_id = ?1 AND turn_id = ?2 AND state = 'interrupted'",
+            params![thread_id, turn_id],
+        )?;
+        Ok(reopened > 0)
+    }
+
     /// What file changes and Hub listings of a thread reported, newest first.
     pub fn list_file_change_payloads(
         &self,

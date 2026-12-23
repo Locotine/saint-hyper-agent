@@ -2899,7 +2899,8 @@ impl CodexAppServer {
         self.send(json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }))
             .await?;
         // A one-shot server must stay alive past the start acknowledgement until the
-        // requested thread is compacted. The notification can arrive first.
+        // requested thread is compacted. The notification can arrive first. Codex 0.179 no longer
+        // sends `thread/compacted`: there a compaction is a turn, which can also fail.
         let mut waiting = method == "thread/compact/start";
         let mut acknowledged = None;
         let limit = if waiting {
@@ -2919,10 +2920,16 @@ impl CodexAppServer {
                     continue;
                 };
                 if message.get("method").is_some() {
-                    if waiting
-                        && message["method"] == "thread/compacted"
-                        && message["params"]["threadId"] == params["threadId"]
-                    {
+                    let ended = message["method"] == "thread/compacted"
+                        || message["method"] == "turn/completed";
+                    if waiting && ended && message["params"]["threadId"] == params["threadId"] {
+                        let turn = &message["params"]["turn"];
+                        if matches!(turn["status"].as_str(), Some("failed" | "interrupted")) {
+                            let reason = turn["error"]["message"].as_str();
+                            return Err(reason
+                                .unwrap_or("Codex could not compact the conversation.")
+                                .to_string());
+                        }
                         waiting = false;
                         if let Some(response) = acknowledged.take() {
                             return Ok(response);
@@ -3791,13 +3798,16 @@ async fn compact_waits_for_the_bound_thread_and_preserves_resume_id() {
             if (params.threadId === "early") notify("early");
             send({id,result:{}});
             if (params.threadId === "late") notify("late");
+            const ended = turn => send({method:"turn/completed",params:{threadId:params.threadId,turn}});
+            if (params.threadId === "turn") ended({status:"completed"});
+            if (params.threadId === "failed") ended({status:"failed",error:{message:"too long"}});
             process.stdin.destroy();
           }
         });
     "#,
     )
     .unwrap();
-    for native_id in ["wrong", "early", "late"] {
+    for native_id in ["wrong", "early", "late", "turn", "failed"] {
         bind_native_copy(
             &state,
             &BindingInput {
@@ -3816,7 +3826,11 @@ async fn compact_waits_for_the_bound_thread_and_preserves_resume_id() {
         assert!(missing.message.contains("no persisted provider binding"));
         let binding = read_binding(&state, "local").unwrap().unwrap();
         let result = compact_bound_thread(&state, "local", &root, binding).await;
-        assert_eq!(result.is_ok(), native_id != "wrong", "{result:?}");
+        let refused = ["wrong", "failed"].contains(&native_id);
+        assert_eq!(result.is_ok(), !refused, "{result:?}");
+        if native_id == "failed" {
+            assert!(result.unwrap_err().message.contains("too long"));
+        }
         assert_eq!(
             read_binding(&state, "local").unwrap().unwrap().cursor["threadId"],
             native_id

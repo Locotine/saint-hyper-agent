@@ -65,7 +65,7 @@ import {
   matchComposerSlashCommandChipToken,
   splitPromptIntoComposerSegments,
 } from "~/composer-editor-mentions";
-import { parseBareComposerLink } from "~/lib/linkChips";
+import { parseBareComposerLink, splitTrailingComposerLink } from "~/lib/linkChips";
 import { hasExplicitClipboardImageSignal } from "~/hooks/useComposerDropzone";
 import { type TerminalContextDraft } from "~/lib/terminalContext";
 import { shouldCollapsePastedText } from "~/lib/composerPastedText";
@@ -1004,9 +1004,9 @@ function ComposerLinkTransformPlugin(props: { isDomComposingRef: RefObject<boole
   return null;
 }
 
-// A paste whose entire payload is one bare URL chips immediately, with no trailing delimiter,
-// matching how the sent-message bubble renders it. Mixed or prose pastes fall through to the
-// default handler; ComposerLinkTransformPlugin then chips any delimiter-terminated URLs in them.
+// A paste that is one bare URL, or ends with one, chips that URL immediately, with no trailing
+// delimiter, matching how the sent-message bubble renders it. Other pastes fall through to the
+// default handler. ComposerLinkTransformPlugin chips the delimiter-terminated URLs in all of them.
 function ComposerLinkPastePlugin() {
   const [editor] = useLexicalComposerContext();
 
@@ -1024,8 +1024,13 @@ function ComposerLinkPastePlugin() {
         ) {
           return false;
         }
-        const url = parseBareComposerLink(clipboardData?.getData("text/plain") ?? "");
-        if (!url) {
+        const text = clipboardData?.getData("text/plain") ?? "";
+        if (shouldCollapsePastedText(text)) {
+          return false;
+        }
+        const url = parseBareComposerLink(text);
+        const pasted = url ? { before: "", url, after: "" } : splitTrailingComposerLink(text);
+        if (!pasted) {
           return false;
         }
         // Command listeners already run inside an editor update, so read the selection and insert
@@ -1037,7 +1042,16 @@ function ComposerLinkPastePlugin() {
           return false;
         }
         event.preventDefault();
-        selection.insertNodes([$createComposerLinkNode(url)]);
+        if (pasted.before) {
+          selection.insertRawText(pasted.before);
+        }
+        const caret = $getSelection();
+        if ($isRangeSelection(caret)) {
+          caret.insertNodes([$createComposerLinkNode(pasted.url)]);
+        }
+        if (pasted.after) {
+          $getSelection()?.insertText(pasted.after);
+        }
         return true;
       },
       COMMAND_PRIORITY_HIGH,

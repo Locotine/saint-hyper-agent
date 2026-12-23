@@ -313,7 +313,7 @@ pub(crate) fn saint_tool_of_approval<'a>(method: &str, params: &'a Value) -> Opt
 
 fn is_saint_tool(name: &str) -> bool {
     let own =
-        name.starts_with("saint_") && name.chars().all(|c| c.is_ascii_lowercase() || c == '_');
+        name.starts_with("saint_") && name.chars().all(|c| matches!(c, 'a'..='z' | '0'..='9' | '_'));
     own || crate::agent_gateway::is_computer_tool(name)
 }
 
@@ -455,6 +455,7 @@ mod tests {
         assert!(run.allow("saint_report_automation_result"));
         assert!(!run.allow("saint_create_automation") && !run.allow("saint_send_message"));
         assert!(!SaintTools::Ask.allow("saint_report_automation_result"));
+        assert!(SaintTools::All.allow("saint_e2e_review"));
         assert!(SaintTools::All.allow("saint_list_threads") && !SaintTools::All.allow("bash"));
     }
 

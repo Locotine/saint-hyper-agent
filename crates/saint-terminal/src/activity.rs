@@ -92,6 +92,7 @@ impl Snapshot {
         found
     }
 
+    #[cfg_attr(windows, allow(dead_code))]
     fn command(&self, pid: u32) -> Option<&str> {
         let mut all = self.0.values().flatten();
         all.find(|process| process.pid == pid)

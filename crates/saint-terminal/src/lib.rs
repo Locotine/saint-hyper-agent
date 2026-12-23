@@ -293,6 +293,7 @@ const AGENT_PRINTED: Duration = Duration::from_secs(30);
 const AGENT_ASKED: Duration = Duration::from_secs(120);
 /// A shell may not have started a command it was sent this recently.
 const INPUT_SETTLES: Duration = Duration::from_secs(1);
+#[cfg_attr(windows, allow(dead_code))]
 const KILL_GRACE: Duration = Duration::from_secs(1);
 /// What a program printed last may arrive this long after it ended.
 const LAST_OUTPUT: Duration = Duration::from_millis(200);
@@ -710,6 +711,10 @@ impl TerminalManager {
             }
         } else if account.is_none() {
             history = self.0.load(&opts.thread_id, &opts.terminal_id);
+            // The new shell writes below the old output, not into its last line.
+            if !history.is_empty() && !history.ends_with('\n') {
+                history.push_str("\x1b[0m\r\n");
+            }
         }
         self.start(opts, history, false)
     }

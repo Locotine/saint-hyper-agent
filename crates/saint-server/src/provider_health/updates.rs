@@ -441,6 +441,7 @@ fn printed(finished: &bounded_command::Finished) -> Option<String> {
 #[cfg(test)]
 impl Updates {
     /// Stands in for a lookup, so no test asks the network.
+    #[cfg_attr(windows, allow(dead_code))]
     pub(super) fn set_latest(&self, package: &'static str, version: &str) {
         let known = (Instant::now(), Some(version.to_string()));
         lock(&self.latest).insert(Published::Npm(package), known);

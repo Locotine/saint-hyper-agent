@@ -25,7 +25,7 @@ const BATCH_MAX_CALLS: usize = 20;
 const BATCH_READ_CONCURRENCY: usize = 6;
 const MAX_NEW_DIAGNOSTICS: usize = 25;
 /// The tools `saint_batch` runs, in TypeScript `baseTools` order.
-const BATCHABLE: [&str; 8] = [
+const BATCHABLE: [&str; 9] = [
     "saint_repo_map",
     "saint_code_read",
     "saint_code_search",
@@ -34,6 +34,7 @@ const BATCHABLE: [&str; 8] = [
     "saint_patch_symbol",
     "saint_replace_in_files",
     "saint_patch_json",
+    "saint_run_check",
 ];
 
 pub(super) fn tools() -> Vec<GatewayTool> {
@@ -841,6 +842,12 @@ fn line_edits(args: &Value) -> Result<Vec<Value>, ToolFailure> {
             let Some(content) = item["content"].as_str() else {
                 return Err(format!("Argument \"edits[{index}].content\" must be a string.").into());
             };
+            if let Some(key) = ["start", "end", "after", "before"]
+                .into_iter()
+                .find(|key| item[*key].is_number())
+            {
+                return Err(format!("Argument \"edits[{index}].{key}\" must be the anchor text from saint_code_read, such as \"{}#a3\", not a bare line number. Read the lines again to get their anchors.", item[key]).into());
+            }
             let anchor = |key: &str| {
                 item[key]
                     .as_str()
@@ -1078,7 +1085,7 @@ fn structured_ops(args: &Value) -> Result<Vec<Value>, ToolFailure> {
             let op = record.get("op").and_then(Value::as_str);
             if !matches!(op, Some("set" | "remove")) {
                 return Err(
-                    format!("Argument \"ops[{index}].op\" must be \"set\" or \"remove\".").into(),
+                    format!("Argument \"ops[{index}].op\" must be \"set\" (creates or replaces the value) or \"remove\".").into(),
                 );
             }
             let Some(pointer) = record.get("pointer").and_then(Value::as_str) else {
@@ -1835,6 +1842,11 @@ pub(super) mod tests {
             text_of(&call_with(&state, "t-1", true, "saint_patch_lines", json!({ "path": "src/lib.rs", "edits": [{ "start": "1#aa", "after": "1#aa", "content": "" }] })).await),
             "Argument \"edits[0]\" must specify exactly one of \"start\" (replace), \"after\" (insert after), or \"before\" (insert before)."
         );
+        // A bare line number is named as the mistake it is.
+        assert!(
+            text_of(&call_with(&state, "t-1", true, "saint_patch_lines", json!({ "path": "src/lib.rs", "edits": [{ "start": 2, "content": "" }] })).await)
+                .contains("not a bare line number")
+        );
 
         let symbol = body_of(
             &call_with(&state, "t-1", true, "saint_patch_symbol", json!({ "path": "src/lib.rs", "symbol": "one", "content": "pub fn one() -> u8 {\n    9\n}" })).await,
@@ -1921,8 +1933,24 @@ pub(super) mod tests {
         assert!(!root.join("b.txt").exists());
         assert_eq!(
             text_of(&call_with(&state, "t-1", true, "saint_batch", json!({ "calls": [{ "tool": "saint_batch", "arguments": {} }] })).await),
-            "Unsupported batch tool \"saint_batch\" at calls[0]. Allowed: saint_repo_map, saint_code_read, saint_code_search, saint_write_file, saint_patch_lines, saint_patch_symbol, saint_replace_in_files, saint_patch_json."
+            "Unsupported batch tool \"saint_batch\" at calls[0]. Allowed: saint_repo_map, saint_code_read, saint_code_search, saint_write_file, saint_patch_lines, saint_patch_symbol, saint_replace_in_files, saint_patch_json, saint_run_check."
         );
+        // An edit and its check fit in one call.
+        let checked = body_of(
+            &call_with(
+                &state,
+                "t-1",
+                true,
+                "saint_batch",
+                json!({ "calls": [
+                    { "tool": "saint_write_file", "arguments": { "path": "c.txt", "content": "c" } },
+                    { "tool": "saint_run_check", "arguments": { "command": "cargo", "args": ["--version"] } },
+                ] }),
+            )
+            .await,
+        );
+        assert_eq!(checked["ok"], true, "{checked}");
+        assert_eq!(checked["results"][1]["result"]["summary"], "cargo: ok");
         let _ = std::fs::remove_dir_all(tmp);
     }
 

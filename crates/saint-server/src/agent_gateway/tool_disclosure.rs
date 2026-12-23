@@ -141,13 +141,14 @@ pub(super) fn index_definition() -> Value {
     json!({
         "name": SAINT_TOOLS_INDEX_TOOL,
         "description": format!(
-            "List Saint tools that are not loaded directly ({}). Without arguments returns each group and its tool names; with group returns each tool's exact description and input schema. Call them with {SAINT_TOOL_DISPATCH_TOOL}.",
+            "List Saint tools that are not loaded directly ({}). Without arguments returns each group and its tool names; with group returns each tool's exact description and input schema; with name returns one tool's. Call them with {SAINT_TOOL_DISPATCH_TOOL}.",
             SAINT_TOOL_GROUPS.join(", ")
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "group": { "type": "string", "enum": SAINT_TOOL_GROUPS, "description": "Group to describe." },
+                "name": { "type": "string", "description": "Exact name of one tool to describe, instead of a group." },
             },
             "additionalProperties": false,
         },
@@ -201,6 +202,29 @@ pub(super) fn describe_tools(args: &Value, permitted: &[&GatewayTool]) -> Value 
             .iter()
             .filter(move |tool| group_for(tool.name()) == Some(group))
     };
+    let describe = |tool: &&GatewayTool| {
+        json!({
+            "name": tool.definition["name"],
+            "description": tool.definition["description"],
+            "inputSchema": tool.definition["inputSchema"],
+        })
+    };
+    // A model that knows the tool but not its group gives the name, sometimes as the group.
+    let name = ["name", "group"]
+        .into_iter()
+        .filter_map(|key| args.get(key).and_then(Value::as_str))
+        .find(|value| !SAINT_TOOL_GROUPS.contains(value));
+    if let Some(name) = name {
+        let own = own_name(name);
+        if let Some(tool) = permitted.iter().find(|tool| tool.name() == own) {
+            return text_result(&json!({ "group": group_for(own), "tools": [describe(tool)] }));
+        }
+        if args.get("name").is_some_and(|value| value == name) {
+            return error_result(&format!(
+                "No Saint tool named \"{name}\" is available to this thread. Call {SAINT_TOOLS_INDEX_TOOL} without arguments for the list."
+            ));
+        }
+    }
     let Some(requested) = args.get("group").filter(|g| !g.is_null()) else {
         let groups: Vec<Value> = SAINT_TOOL_GROUPS
             .into_iter()
@@ -221,20 +245,24 @@ pub(super) fn describe_tools(args: &Value, permitted: &[&GatewayTool]) -> Value 
         .and_then(|g| SAINT_TOOL_GROUPS.into_iter().find(|known| *known == g))
     else {
         return error_result(&format!(
-            "Unknown group. Use one of: {}.",
+            "Unknown group. Use one of: {}. To look up one tool, pass its exact name as \"name\". Tools for threads, projects, files, and code are in no group: call them directly.",
             SAINT_TOOL_GROUPS.join(", ")
         ));
     };
-    let tools: Vec<Value> = in_group(group)
-        .map(|tool| {
-            json!({
-                "name": tool.definition["name"],
-                "description": tool.definition["description"],
-                "inputSchema": tool.definition["inputSchema"],
-            })
-        })
-        .collect();
+    let tools: Vec<Value> = in_group(group).map(describe).collect();
     text_result(&json!({ "group": group, "tools": tools }))
+}
+
+/// The tool a model means when it writes the name its own client shows: Claude and Codex put
+/// `mcp__saint__` in front, OpenCode `saint_`.
+fn own_name(name: &str) -> &str {
+    let name = name.trim();
+    if let Some(own) = name.strip_prefix("mcp__saint__") {
+        return own;
+    }
+    name.strip_prefix("saint_")
+        .filter(|own| ["saint_", "browser_", "device_"].iter().any(|p| own.starts_with(p)))
+        .unwrap_or(name)
 }
 
 /// TypeScript's `saint_tool_call` checks: the inner tool name and arguments, or the error
@@ -243,6 +271,7 @@ pub(crate) fn unwrap_dispatch(args: &Value) -> Result<(String, Value), Value> {
     let name = args
         .get("name")
         .and_then(Value::as_str)
+        .map(own_name)
         .filter(|name| {
             !name.is_empty() && *name != SAINT_TOOLS_INDEX_TOOL && *name != SAINT_TOOL_DISPATCH_TOOL
         })
@@ -288,6 +317,17 @@ mod tests {
             assert_eq!(group_for(name), group, "{name}");
         }
         assert!(unwrap_dispatch(&json!({"name": "saint_tools"})).is_err());
+        for (written, own) in [
+            ("mcp__saint__saint_list_threads", "saint_list_threads"),
+            ("mcp__saint__browser_open", "browser_open"),
+            ("saint_saint_list_threads", "saint_list_threads"),
+            ("saint_browser_open", "browser_open"),
+            ("saint_list_threads", "saint_list_threads"),
+        ] {
+            let called = unwrap_dispatch(&json!({ "name": written })).unwrap();
+            assert_eq!(called.0, own);
+        }
+        assert!(unwrap_dispatch(&json!({"name": "mcp__saint__saint_tool_call"})).is_err());
         assert!(unwrap_dispatch(&json!({"name": "x", "arguments": []})).is_err());
         assert_eq!(
             unwrap_dispatch(&json!({"name": "x"})).unwrap(),

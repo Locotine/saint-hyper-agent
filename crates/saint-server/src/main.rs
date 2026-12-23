@@ -25,6 +25,17 @@ async fn main() {
         };
         std::process::exit(status);
     }
+    match saint_server::config::check_args(&args) {
+        Ok(None) => {}
+        Ok(Some(answer)) => {
+            println!("{answer}");
+            return;
+        }
+        Err(error) => {
+            eprintln!("{error}");
+            std::process::exit(2);
+        }
+    }
     saint_server::path_env::hydrate_process_path();
 
     // A log line that cannot be written is dropped. Reporting it would panic when a desktop app
@@ -59,6 +70,17 @@ async fn main() {
     } else {
         "standalone-native"
     };
+    // Held until the process ends.
+    let _home = match &config.upstream_url {
+        Some(_) => None,
+        None => match saint_server::home_lock::acquire(&config.db_path, OLD_SERVER_LIMIT).await {
+            Ok(lock) => Some(lock),
+            Err(error) => {
+                tracing::error!("{error}");
+                std::process::exit(1);
+            }
+        },
+    };
     let state = AppState::from_config(config.clone());
     if config.upstream_url.is_none() && state.db.is_none() {
         tracing::error!("Cannot start without the persistent database");
@@ -79,6 +101,7 @@ async fn main() {
         }
         state.start_keep_awake();
         saint_server::rpc::orchestration::resume_after_quit(&state).await;
+        saint_server::rpc::orchestration::startup_recovery::send_waiting_messages(&state).await;
         saint_server::rpc::orchestration::goals::resume_after_start(&state);
         state.start_keybindings_runtime();
         state.warm_config_caches();
@@ -141,6 +164,9 @@ async fn main() {
     // Returning would wait for the read of the desktop app's pipe, which may never end.
     std::process::exit(0);
 }
+
+/// How long a server that is being replaced gets to end.
+const OLD_SERVER_LIMIT: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// How long open connections get to end. The desktop app waits four seconds in all.
 const CLOSE_LIMIT: std::time::Duration = std::time::Duration::from_secs(1);

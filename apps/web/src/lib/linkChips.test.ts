@@ -4,6 +4,7 @@ import {
   describeLinkChip,
   normalizeComposerLinkUrl,
   parseBareComposerLink,
+  splitTrailingComposerLink,
   trimTrailingLinkPunctuation,
 } from "./linkChips";
 
@@ -18,6 +19,28 @@ describe("parseBareComposerLink", () => {
     expect(parseBareComposerLink("just text")).toBeNull();
     expect(parseBareComposerLink("AGENTS.md")).toBeNull();
     expect(parseBareComposerLink("")).toBeNull();
+  });
+});
+
+describe("splitTrailingComposerLink", () => {
+  it("takes the link a text ends with, without its closing punctuation", () => {
+    expect(splitTrailingComposerLink("Xem\nthêm https://a.com/b.")).toEqual({
+      before: "Xem\nthêm ",
+      url: "https://a.com/b",
+      after: ".",
+    });
+  });
+
+  it("leaves other texts to the default paste", () => {
+    for (const text of [
+      "https://a.com",
+      "https://a.com then",
+      "see https://a.com ",
+      "read AGENTS.md",
+      "",
+    ]) {
+      expect(splitTrailingComposerLink(text)).toBeNull();
+    }
   });
 });
 
@@ -66,11 +89,14 @@ describe("describeLinkChip", () => {
     });
   });
 
-  it("treats uncommon GitHub paths as a plain globe link", () => {
-    expect(describeLinkChip("https://github.com/openai/codex/tree/main")).toEqual({
-      label: "github.com/openai/codex/tree/main",
-      isGitHub: false,
-    });
+  it("keeps the GitHub mark and the full address for other GitHub paths", () => {
+    for (const path of ["openai/codex/tree/main", "openai/codex/releases"]) {
+      expect(describeLinkChip(`https://github.com/${path}`)).toEqual({
+        label: `github.com/${path}`,
+        isGitHub: true,
+      });
+    }
+    expect(describeLinkChip("https://github.com.example.org/a/b").isGitHub).toBe(false);
   });
 
   it("renders non-GitHub URLs as a de-schemed globe link", () => {
