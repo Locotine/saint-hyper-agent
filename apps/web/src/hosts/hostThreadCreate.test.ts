@@ -53,7 +53,8 @@ vi.mock("./hostScope", () => ({
     },
   }),
 }));
-vi.mock("../appSettings", () => ({
+vi.mock("../appSettings", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../appSettings")>()),
   readStoredAppSettings: () => storedSettings,
 }));
 

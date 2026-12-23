@@ -26,6 +26,7 @@ pub fn settle_previous_process(state: &AppState) -> Result<(), SqliteStoreError>
     };
     let (requests, threads, activities) = {
         let db = db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        db.complete_handoffs()?;
         let requests = db.open_interactions()?;
         db.close_interactions(None)?;
         (requests, db.threads_left_running()?, db.task_activities()?)
@@ -247,7 +248,10 @@ fn open_tasks(
 
 #[cfg(all(test, unix))]
 mod tests {
-    use super::super::claude_live::tests::{provider_fixture, Fixture, THREAD};
+    use super::super::{
+        claude_live::tests::{provider_fixture, Fixture, THREAD},
+        dispatch_command, now_iso,
+    };
     use super::*;
 
     fn seeded(status: &str, turn: &str) -> Fixture {
@@ -363,6 +367,48 @@ mod tests {
         let rows = f.events().len();
         settle_previous_process(&f.state).unwrap();
         assert_eq!(f.events().len(), rows);
+    }
+
+    #[tokio::test]
+    async fn a_handoff_to_a_new_thread_is_complete_and_older_ones_are_completed() {
+        let f = seeded("ready", "completed");
+        let create = json!({
+            "type": "thread.handoff.create", "commandId": "h", "threadId": "t-new",
+            "sourceThreadId": THREAD, "projectId": "p-1", "title": "T",
+            "modelSelection": { "provider": "codex", "model": "g" },
+            "importedMessages": [], "createdAt": now_iso(),
+        });
+        dispatch_command(f.state.clone(), create).await.unwrap();
+        let handoffs = || {
+            let db = f.state.db.as_ref().unwrap().lock().unwrap();
+            let thread = db.get_thread_shell_json("t-new").unwrap().unwrap();
+            let sql = "SELECT payload_json FROM orchestration_events
+                       WHERE event_type = 'thread.created' AND stream_id = 't-new'";
+            let event: String = db.connection().query_row(sql, [], |row| row.get(0)).unwrap();
+            let event: Value = serde_json::from_str(&event).unwrap();
+            [thread["handoff"].clone(), event["handoff"].clone()]
+        };
+        let complete = |handoff: &Value| {
+            handoff["sourceThreadId"] == THREAD
+                && handoff["importedAt"].is_string()
+                && handoff["bootstrapStatus"] == "pending"
+        };
+        assert!(handoffs().iter().all(complete), "{:?}", handoffs());
+
+        for sql in [
+            "UPDATE projection_threads SET handoff_json =
+                json_remove(handoff_json, '$.importedAt', '$.bootstrapStatus')
+             WHERE thread_id = 't-new'",
+            "UPDATE orchestration_events SET payload_json =
+                json_remove(payload_json, '$.handoff.importedAt', '$.handoff.bootstrapStatus')
+             WHERE event_type = 'thread.created'",
+        ] {
+            let db = f.state.db.as_ref().unwrap().lock().unwrap();
+            db.connection().execute(sql, []).unwrap();
+        }
+        assert!(!handoffs().iter().any(complete));
+        settle_previous_process(&f.state).unwrap();
+        assert!(handoffs().iter().all(complete), "{:?}", handoffs());
     }
 
     #[tokio::test]

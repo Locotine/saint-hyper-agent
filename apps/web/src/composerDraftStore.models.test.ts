@@ -1096,7 +1096,31 @@ describe("resolveDefaultModelSelection", () => {
     ).toBeNull();
   });
 
-  it("drops an effort the model does not support but keeps the model", () => {
+  it("uses models and efforts the provider reports before the catalog knows them", () => {
+    expect(
+      resolveDefaultModelSelection({
+        defaultProvider: "codex",
+        defaultModel: "gpt-99-nova",
+        defaultEffort: "persistent",
+      }),
+    ).toMatchObject({
+      provider: "codex",
+      model: "gpt-99-nova",
+      options: { reasoningEffort: "persistent" },
+    });
+    expect(
+      resolveDefaultModelSelection({
+        defaultProvider: "claudeAgent",
+        defaultModel: "claude-opus-99",
+        defaultEffort: "auto",
+      }),
+    ).toMatchObject({ model: "claude-opus-99", options: { effort: "auto" } });
+    expect(
+      resolveDefaultModelSelection({ defaultProvider: "codex", defaultModel: "claude-opus-99" }),
+    ).toBeNull();
+  });
+
+  it("drops an effort Claude does not have but keeps the model", () => {
     const selection = resolveDefaultModelSelection({
       defaultProvider: "claudeAgent",
       defaultModel: "claude-opus-4-6",

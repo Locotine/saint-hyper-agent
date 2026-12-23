@@ -52,6 +52,11 @@ fn can_pursue(thread: &Value) -> bool {
         && !sidechat::is_expired_sidechat(thread)
 }
 
+/// Whether the end of a turn leads to the next one for the thread's goal.
+pub(super) fn is_pursued(state: &AppState, thread_id: &str) -> bool {
+    shell(state, thread_id).is_some_and(|thread| can_pursue(&thread))
+}
+
 fn is_working(thread: &Value) -> bool {
     let status = thread.pointer("/session/status").and_then(Value::as_str);
     matches!(status, Some("starting" | "running"))
@@ -232,6 +237,7 @@ fn begin(state: &Arc<AppState>, thread_id: &str) {
         cwd,
         dispatch_origin: None,
         source_proposed_plan: None,
+        waits_for_tasks: true,
     };
     start_queued_turn_execution(state.clone(), thread_id, turn);
 }

@@ -14,7 +14,7 @@ use uuid::Uuid;
 
 use super::{
     apply_thread_create, apply_thread_meta_update, emit_domain_event, emit_shell_thread_upserted,
-    record_command_receipt,
+    existing_thread_session_meta, record_command_receipt, settle_thread_session,
 };
 use crate::provider_runtime::{
     AssistantSegment, ReasoningActivity, ReasoningTracker, SealedSegment,
@@ -783,6 +783,29 @@ pub(crate) struct NativeSubagentMaterializer {
     budget_initialized: bool,
     admitted: HashSet<String>,
     overflow_notice_attempted: bool,
+    /// Children whose saved session was set back to running.
+    revived: HashSet<String>,
+}
+
+fn ended_session(status: &str) -> &'static str {
+    match status {
+        "completed" => "ready",
+        "failed" => "error",
+        _ => "interrupted",
+    }
+}
+
+fn set_child_session(state: &AppState, child: &str, status: &str) {
+    let (provider, instance, mode) = existing_thread_session_meta(state, child);
+    settle_thread_session(
+        state,
+        child,
+        status,
+        provider.as_deref(),
+        instance.as_deref(),
+        mode.as_deref(),
+        None,
+    );
 }
 
 fn command_receipt_exists(state: &AppState, command_id: &str) -> bool {
@@ -802,6 +825,45 @@ impl NativeSubagentMaterializer {
             budget_initialized: false,
             admitted: HashSet::new(),
             overflow_notice_attempted: false,
+            revived: HashSet::new(),
+        }
+    }
+
+    /// Children launched from now on belong to the turn `source_turn_id`.
+    pub(crate) fn next_turn(&mut self, source_turn_id: &str) {
+        self.source_turn_id = source_turn_id.to_string();
+        self.budget_initialized = false;
+        self.overflow_notice_attempted = false;
+    }
+
+    /// Shows a resumed subagent as running. Only a child that was interrupted or stopped has a
+    /// session of its own, which would go on saying so.
+    pub(crate) fn revive(&mut self, state: &AppState, provider_thread_id: &str) {
+        let child = self.child_thread_id(provider_thread_id);
+        let has_session = {
+            let Some(db) = state.db.as_ref().and_then(|db| db.lock().ok()) else {
+                return;
+            };
+            let row = db.get_thread_shell_json(&child).ok().flatten();
+            row.is_some_and(|row| row["session"].is_object())
+        };
+        if has_session && self.revived.insert(child.clone()) {
+            set_child_session(state, &child, "running");
+        }
+    }
+
+    /// Ends what [`Self::revive`] began. `status` is `completed`, `failed` or `stopped`.
+    pub(crate) fn settle(&mut self, state: &AppState, provider_thread_id: &str, status: &str) {
+        let child = self.child_thread_id(provider_thread_id);
+        if self.revived.remove(&child) {
+            set_child_session(state, &child, ended_session(status));
+        }
+    }
+
+    /// [`Self::settle`] for the subagents that end with the turn.
+    pub(crate) fn settle_all(&mut self, state: &AppState, status: &str) {
+        for child in self.revived.drain() {
+            set_child_session(state, &child, ended_session(status));
         }
     }
 
@@ -1162,6 +1224,7 @@ impl NativeSubagentMaterializer {
 /// Streaming state of one child conversation: its assistant text segments and reasoning rows.
 pub(crate) struct ChildConversationStream {
     thread_id: String,
+    turn_id: String,
     accumulated: String,
     segment: AssistantSegment,
     current_text_item: Option<String>,
@@ -1176,6 +1239,7 @@ impl ChildConversationStream {
     fn new(thread_id: &str, turn_id: &str) -> Self {
         Self {
             thread_id: thread_id.to_string(),
+            turn_id: turn_id.to_string(),
             accumulated: String::new(),
             segment: AssistantSegment::new(&format!("msg-{}", Uuid::new_v4()), &now_iso_millis()),
             current_text_item: None,
@@ -1301,8 +1365,15 @@ impl ChildConversationStreams {
         }
     }
 
-    pub(crate) fn turn_id(&self) -> &str {
-        &self.turn_id
+    /// Conversations that start from now on belong to `turn_id`; the others keep their turn.
+    pub(crate) fn next_turn(&mut self, turn_id: &str) {
+        self.turn_id = turn_id.to_string();
+    }
+
+    /// The turn a child's conversation belongs to.
+    pub(crate) fn turn_of(&self, child_thread_id: &str) -> &str {
+        let stream = self.streams.get(child_thread_id);
+        stream.map_or(&self.turn_id, |stream| &stream.turn_id)
     }
 
     /// The child thread whose open calls satisfy `matches`.
@@ -1354,12 +1425,21 @@ impl ChildConversationStreams {
         FAct: Fn(&AppState, &str, &str, &str, &str, &str, Value),
     {
         for (child, mut stream) in self.streams.drain() {
-            stream.settle_reasoning(state, &self.turn_id, emit_reasoning);
+            let turn_id = stream.turn_id.clone();
+            let turn_id = turn_id.as_str();
+            stream.settle_reasoning(state, turn_id, emit_reasoning);
             for row in stream.calls.close(finished) {
-                let turn_id = &self.turn_id;
-                emit_act(state, &child, turn_id, "tool", row.kind, &row.summary, row.payload);
+                emit_act(
+                    state,
+                    &child,
+                    turn_id,
+                    "tool",
+                    row.kind,
+                    &row.summary,
+                    row.payload,
+                );
             }
-            stream.seal_text(state, &self.turn_id, seal);
+            stream.seal_text(state, turn_id, seal);
         }
     }
 }
@@ -1608,7 +1688,7 @@ pub(crate) fn handle_codex_child_notification<FDelta, FAct, FReason, FSeal>(
     FReason: Fn(&AppState, &str, &str, &ReasoningActivity),
     FSeal: Fn(&AppState, &str, &str, &SealedSegment),
 {
-    let turn_id = streams.turn_id().to_string();
+    let turn_id = streams.turn_of(child_thread_id).to_string();
     let stream = streams.stream(child_thread_id);
     match method {
         "item/agentMessage/delta" => {
@@ -1809,9 +1889,19 @@ pub(crate) struct ClaudeAgentIds {
 
 impl ClaudeAgentIds {
     /// Names the launching call in a line, whichever call the agent runs under now. `tool` is
-    /// the tool of the call the line names. Returns `false` for news of a run that is over.
-    pub(crate) fn rewrite(&mut self, line: &mut Value, tool: Option<&str>) -> bool {
-        let field = if line["type"] == "system" { "tool_use_id" } else { "parent_tool_use_id" };
+    /// the tool of the call the line names. `launched` looks up the call that launched a task in
+    /// an earlier server process. Returns `false` for news of a run that is over.
+    pub(crate) fn rewrite(
+        &mut self,
+        line: &mut Value,
+        tool: Option<&str>,
+        launched: impl FnOnce(&str) -> Option<String>,
+    ) -> bool {
+        let field = if line["type"] == "system" {
+            "tool_use_id"
+        } else {
+            "parent_tool_use_id"
+        };
         let Some(call) = line[field].as_str().map(str::to_string) else {
             return true;
         };
@@ -1821,7 +1911,9 @@ impl ClaudeAgentIds {
             let known = self.launched_by.get(task).cloned();
             let owner = match known {
                 Some(known) => known,
-                None if agent && tool == Some("SendMessage") => format!("task:{task}"),
+                None if agent && tool == Some("SendMessage") => {
+                    launched(task).unwrap_or_else(|| format!("task:{task}"))
+                }
                 None if agent => call.clone(),
                 None => return true,
             };
@@ -1909,7 +2001,7 @@ pub(crate) fn handle_claude_child_line<FDelta, FAct, FReason, FSeal>(
     let Some(child_thread_id) = subagents.ensure_child(state, tool_use_id, None, None) else {
         return;
     };
-    let turn_id = streams.turn_id().to_string();
+    let turn_id = streams.turn_of(&child_thread_id).to_string();
     match line.get("type").and_then(Value::as_str).unwrap_or("") {
         "stream_event" => {
             let stream = streams.stream(&child_thread_id);
@@ -2473,7 +2565,7 @@ mod tests {
                 "subagent_type": "Explore", "tool_use_id": call })
         };
         let mut rewritten = |mut line: Value, tool: Option<&str>| {
-            ids.rewrite(&mut line, tool).then_some(line)
+            ids.rewrite(&mut line, tool, |_| None).then_some(line)
         };
         let done = |call: &str| {
             json!({ "type": "system", "subtype": "task_notification", "task_id": "t",
@@ -2490,8 +2582,14 @@ mod tests {
         assert_eq!(ids.current_call("a"), "c");
         let mut ids = ClaudeAgentIds::default();
         let mut line = started("s");
-        assert!(ids.rewrite(&mut line, Some("SendMessage")));
+        assert!(ids.rewrite(&mut line, Some("SendMessage"), |_| None));
         assert_eq!(line["tool_use_id"], "task:t");
+        // A new server process finds the launching call in the database.
+        let mut ids = ClaudeAgentIds::default();
+        let mut line = started("s");
+        assert!(ids.rewrite(&mut line, Some("SendMessage"), |_| Some("a".into())));
+        assert_eq!(line["tool_use_id"], "a");
+        assert_eq!(ids.current_call("a"), "s");
     }
 
     #[test]

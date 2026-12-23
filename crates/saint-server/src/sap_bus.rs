@@ -370,6 +370,7 @@ pub(crate) async fn deliver(state: &Arc<AppState>, flow_id: &str, to: &str) -> R
         json!({
             "type": "thread.turn.start",
             "commandId": format!("{key}:turn-start"),
+            "waitsForTasks": true,
             "threadId": thread_id,
             "message": {
                 "messageId": format!("{key}:message"),

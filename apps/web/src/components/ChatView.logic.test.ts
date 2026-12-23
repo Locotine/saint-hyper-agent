@@ -2363,6 +2363,58 @@ describe("hasLiveTurnTakenOver", () => {
     ).toBe(true);
   });
 
+  it("waits while a starting session has not named its turn", () => {
+    const session = {
+      provider: "codex" as const,
+      createdAt: "2026-04-13T00:00:00.000Z",
+      updatedAt: "2026-04-13T00:00:01.000Z",
+    };
+    for (const [phase, orchestrationStatus] of [
+      ["connecting", "starting"],
+      ["running", "running"],
+      ["ready", "ready"],
+    ] as const) {
+      expect(
+        hasLiveTurnTakenOver({
+          localDispatch,
+          phase,
+          latestTurn: null,
+          session: { ...session, status: phase, orchestrationStatus },
+          hasPendingApproval: false,
+          hasPendingUserInput: false,
+          threadError: null,
+        }),
+      ).toBe(false);
+    }
+  });
+
+  it("does not take late timestamps of the previous turn for the new one", () => {
+    const previousTurn = {
+      turnId: "turn-0" as never,
+      state: "completed" as const,
+      requestedAt: "2026-04-12T23:59:00.000Z",
+      startedAt: "2026-04-12T23:59:01.000Z",
+      completedAt: "2026-04-13T00:00:00.500Z",
+      assistantMessageId: null,
+    };
+    expect(
+      hasLiveTurnTakenOver({
+        localDispatch: {
+          ...localDispatch,
+          latestTurnTurnId: previousTurn.turnId,
+          latestTurnStartedAt: previousTurn.startedAt,
+          latestTurnCompletedAt: "2026-04-13T00:00:00.000Z",
+        },
+        phase: "ready",
+        latestTurn: previousTurn,
+        session: null,
+        hasPendingApproval: false,
+        hasPendingUserInput: false,
+        threadError: null,
+      }),
+    ).toBe(false);
+  });
+
   it("takes over when an active turn id appears", () => {
     expect(
       hasLiveTurnTakenOver({

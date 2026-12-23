@@ -146,6 +146,7 @@ pub(super) fn answer(state: &Arc<AppState>, thread_id: &str, review: &Value, dec
         "cancel" => publish(state, thread_id, &Value::Null),
         "compact" => {
             let compaction = QueuedTurnItem {
+                waits_for_tasks: false,
                 command_id: None,
                 // Nobody wrote it, so it shows no message.
                 message_id: String::new(),

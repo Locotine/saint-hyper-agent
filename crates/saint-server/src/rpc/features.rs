@@ -2817,6 +2817,7 @@ async fn apply_flow_node_decision(
             let turn = json!({
                 "type": "thread.turn.start",
                 "commandId": format!("{command_key}:turn-start"),
+                "waitsForTasks": true,
                 "threadId": node["threadId"],
                 "message": {
                     "messageId": format!("{command_key}:message"),
@@ -3045,6 +3046,7 @@ async fn spawn_flow_node(
             json!({
                 "type": "thread.turn.start",
                 "commandId": format!("{command_key}:turn-start"),
+                "waitsForTasks": true,
                 "threadId": thread_id,
                 "message": {
                     "messageId": format!("{command_key}:message"),

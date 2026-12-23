@@ -3,7 +3,9 @@
 //!
 //! A turn owns its process outright. When the turn settles cleanly the process is parked: a
 //! task keeps reading its output, and the next turn of the thread claims it back, applies the
-//! settings that changed through control requests, and writes its prompt. Everything Claude Code
+//! settings that changed through control requests, and writes its prompt. Background tasks go on
+//! meanwhile: subagents write to their own threads, and when Claude itself speaks up, to report
+//! on a task or to ask for one, that starts a turn. Everything Claude Code
 //! fixes at spawn (arguments, environment, working directory, runtime mode) is compared as a
 //! fingerprint; when it differs the process is stopped and a new one resumes the conversation.
 
@@ -25,13 +27,20 @@ use tokio::{
 use uuid::Uuid;
 
 use super::{
-    claude_compaction::Compactions, native_subagents::ClaudeAgentIds, turn_tasks::Outcome,
-    FastToolsMcpTurnConfig,
+    claude_compaction::Compactions,
+    claude_requests::{self, Asker},
+    emit_activity, emit_notice, emit_reasoning_activity,
+    native_subagents::{ChildConversationStreams, ClaudeAgentIds, NativeSubagentMaterializer},
+    route_claude_line, seal_segment_message, start_woken_turn,
+    turn_tasks::{ClaudeTasks, Outcome, TaskCommand, TaskRequest},
+    write_claude_line, FastToolsMcpTurnConfig, LiveTurnRequest,
 };
-use crate::AppState;
+use crate::{
+    claude_monitor::MonitorEvents, claude_notices::ClaudeNotices, tool_rows::ClaudeCalls, AppState,
+};
 
-/// How long background tasks may go on after Claude's answer before its input closes, which
-/// starts Claude's own limit for them.
+/// How long a turn that waits for its background tasks does so after Claude's answer before
+/// Claude's input closes, which starts Claude's own limit for them.
 pub(super) const BACKGROUND_LIMIT: Duration = Duration::from_secs(10 * 60);
 /// TypeScript `ProviderSessionReaper` `DEFAULT_INACTIVITY_THRESHOLD_MS`.
 const IDLE_LIMIT: Duration = Duration::from_secs(30 * 60);
@@ -39,6 +48,8 @@ const IDLE_LIMIT: Duration = Duration::from_secs(30 * 60);
 /// Saint kills the process instead once this passes; the conversation resumes from its cursor.
 pub(super) const INTERRUPT_TIMEOUT: Duration = Duration::from_secs(3);
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
+/// How often a process that wants a turn looks whether the thread is free.
+const TURN_RETRY: Duration = Duration::from_millis(100);
 const EXIT_TIMEOUT: Duration = Duration::from_secs(5);
 const STDERR_LIMIT: usize = 16_384;
 
@@ -241,6 +252,46 @@ pub(super) fn launch_fingerprint(
             .as_bytes(),
     );
     hex::encode(hash.finalize())
+}
+
+// ---------------------------------------------------------------------------
+// Answers
+// ---------------------------------------------------------------------------
+
+/// The messages of a turn that Claude has not answered yet, by uuid.
+#[derive(Debug, Default)]
+pub(super) struct Unanswered(Vec<String>);
+
+impl Unanswered {
+    /// Takes in a stream-json `user` line that was written to Claude.
+    pub fn sent(&mut self, line: &str) {
+        #[derive(serde::Deserialize)]
+        struct Sent {
+            uuid: String,
+        }
+        if let Ok(sent) = serde_json::from_str::<Sent>(line.trim()) {
+            self.0.push(sent.uuid);
+        }
+    }
+
+    /// Whether a `result` answers any of the messages. One result can answer several: Claude
+    /// reads a steer between two tool calls and answers it together with the prompt.
+    pub fn on_result(&mut self, result: &Value) -> bool {
+        let before = self.0.len();
+        if let Some(named) = result["user_message_uuids"].as_array() {
+            self.0.retain(|id| !named.iter().any(|named| named == id));
+        } else if let Some(named) = result["user_message_uuid"].as_str() {
+            self.0.retain(|id| id != named);
+        } else if matches!(result["origin"]["kind"].as_str(), None | Some("human")) {
+            // Failures and older CLIs name no message.
+            self.0.drain(..before.min(1));
+        }
+        self.0.len() < before
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -511,12 +562,15 @@ fn control_response(line: &Value, request_id: &str) -> Option<Option<Value>> {
     Some(succeeded.then(|| line["response"]["response"].clone()))
 }
 
-/// Interrupts the running turn and returns the `result` that settles it. `None` when Claude
-/// does not settle in time or still has a queued message to answer: the process cannot be
-/// reused then. Main-conversation responses that arrive meanwhile still count as usage.
+/// Interrupts the running turn and returns the `result` that settles it. Background tasks go on
+/// and messages Claude has not read are dropped; a CLI that knows neither option stops the tasks
+/// too. `None` when Claude does not settle in time or still has a queued message to answer: the
+/// process cannot be reused then. Main-conversation responses that arrive meanwhile still count
+/// as usage, and what concerns background tasks goes to `skipped`.
 pub(super) async fn interrupt<W, R>(
     pipe: &mut W,
     lines: &mut Lines<R>,
+    skipped: &mut VecDeque<String>,
     usage: &mut ClaudeUsage,
     timeout: Duration,
 ) -> Option<Value>
@@ -525,7 +579,10 @@ where
     R: AsyncBufRead + Unpin,
 {
     let settle = async {
-        let request_id = write_control_request(pipe, json!({ "subtype": "interrupt" })).await?;
+        let request = json!({
+            "subtype": "interrupt", "spare_background_tasks": true, "cancel_queued": true,
+        });
+        let request_id = write_control_request(pipe, request).await?;
         let (mut acknowledged, mut result) = (false, None);
         while !acknowledged || result.is_none() {
             let line = lines.next_line().await.ok()??;
@@ -538,10 +595,18 @@ where
                     return None;
                 }
                 acknowledged = true;
-            } else if val["parent_tool_use_id"].is_null() {
+            } else if !val["parent_tool_use_id"].is_null() {
+                skipped.push_back(line);
+            } else {
                 match val["type"].as_str() {
                     Some("assistant") => usage.on_assistant(&val),
                     Some("result") => result = Some(val),
+                    Some(
+                        "system"
+                        | "control_request"
+                        | "control_cancel_request"
+                        | "control_response",
+                    ) => skipped.push_back(line),
                     _ => {}
                 }
             }
@@ -594,8 +659,8 @@ pub(super) struct ClaudeSession {
     pub context_window: Option<f64>,
     /// The fast-mode state last published (TypeScript `lastFastModeSignature`).
     pub fast_mode: Option<Value>,
-    /// Background tasks Claude last listed; they can start a turn of their own.
-    pub background_tasks: usize,
+    /// The background tasks Claude last listed.
+    pub background_tasks: Vec<String>,
     /// Saint turned off the compaction Claude prepares by itself.
     pub precompute_off: bool,
     /// The user allowed every command and file change until this process ends.
@@ -608,6 +673,136 @@ pub(super) struct ClaudeSession {
     pub generation: u64,
 }
 
+impl ClaudeSession {
+    /// Takes in the full list of what runs in the background, if `line` is one.
+    pub fn hear_tasks(&mut self, line: &Value) -> bool {
+        let listed = line["type"] == "system" && line["subtype"] == "background_tasks_changed";
+        if listed {
+            let tasks = line["tasks"].as_array().into_iter().flatten();
+            let ids = tasks.map(|task| task["task_id"].as_str().unwrap_or_default().to_string());
+            self.background_tasks = ids.collect();
+        }
+        listed
+    }
+}
+
+/// Where the lines go that are not Claude's main conversation.
+pub(super) struct ClaudeWork<'a> {
+    pub subagents: &'a mut NativeSubagentMaterializer,
+    pub children: &'a mut ChildConversationStreams,
+    pub notices: &'a mut ClaudeNotices,
+    pub calls: &'a mut ClaudeCalls,
+    pub agents: &'a mut ClaudeAgentIds,
+}
+
+/// What a turn leaves to its process, so that background tasks can go on without it.
+pub(super) struct Background {
+    /// The last turn, which the news belongs to, without its prompt.
+    pub turn: LiveTurnRequest,
+    pub subagents: NativeSubagentMaterializer,
+    pub children: ChildConversationStreams,
+    pub notices: ClaudeNotices,
+    pub calls: ClaudeCalls,
+    pub agents: ClaudeAgentIds,
+    pub requests: ClaudeTasks,
+    pub monitor_events: MonitorEvents,
+    /// Lines Claude wrote that nobody has handled yet.
+    pub skipped: VecDeque<String>,
+    /// The `init` that announces an answer; Claude's first word after it starts the turn.
+    pub opening: Option<String>,
+}
+
+/// What a line between two turns asks for.
+enum Heard {
+    Nothing,
+    /// This has to be written to Claude.
+    Reply(String),
+    /// Claude needs a turn.
+    Turn,
+}
+
+impl Background {
+    fn hear(&mut self, session: &mut ClaudeSession, text: &str) -> Heard {
+        let Ok(mut line) = serde_json::from_str::<Value>(text.trim()) else {
+            return Heard::Nothing;
+        };
+        let main = line["parent_tool_use_id"].is_null();
+        match line["type"].as_str() {
+            Some("assistant" | "stream_event") if main => return Heard::Turn,
+            Some("system") if line["subtype"] == "init" => {
+                self.opening = Some(text.to_string());
+                return Heard::Nothing;
+            }
+            Some("control_request") => {
+                let turn = &self.turn;
+                let asker = Asker {
+                    state: &turn.state,
+                    thread_id: &turn.thread_id,
+                    turn_id: &turn.turn_id,
+                    runtime_mode: &turn.runtime_mode,
+                    saint_tools: crate::provider_requests::SaintTools::of(
+                        &turn.state,
+                        &turn.thread_id,
+                        &turn.turn_id,
+                    ),
+                };
+                let answer = claude_requests::answer_without_turn(asker, session.allow_all, &line);
+                return answer.map_or(Heard::Turn, Heard::Reply);
+            }
+            _ => {}
+        }
+        let mut work = ClaudeWork {
+            subagents: &mut self.subagents,
+            children: &mut self.children,
+            notices: &mut self.notices,
+            calls: &mut self.calls,
+            agents: &mut self.agents,
+        };
+        if !route_claude_line(&self.turn, &mut work, &mut line) {
+            return Heard::Nothing;
+        }
+        if session.hear_tasks(&line) && session.background_tasks.is_empty() {
+            self.settle(true);
+        }
+        self.requests
+            .on_line(&line)
+            .map_or(Heard::Nothing, Heard::Reply)
+    }
+
+    /// The control request for a command on one task.
+    fn command(&mut self, request: TaskRequest) -> Option<String> {
+        let call = |id: &str| self.agents.current_call(id).to_string();
+        let open = |id: &str| {
+            self.calls
+                .call(id)
+                .or_else(|| self.children.call(id))
+                .is_some()
+        };
+        self.requests.request(request, &self.notices, call, open)
+    }
+
+    fn settle(&mut self, finished: bool) {
+        let state = &self.turn.state;
+        self.children.flush(
+            state,
+            finished,
+            &seal_segment_message,
+            &emit_reasoning_activity,
+            &emit_activity,
+        );
+        let status = if finished { "completed" } else { "stopped" };
+        self.subagents.settle_all(state, status);
+    }
+
+    /// Claude is gone, and its background tasks with it.
+    fn abandon(&mut self) {
+        for notice in self.notices.abandon() {
+            emit_notice(&self.turn, notice);
+        }
+        self.settle(false);
+    }
+}
+
 pub(super) struct ClaudeProcess {
     pub child: Child,
     pub tree: ChildTree,
@@ -616,14 +811,19 @@ pub(super) struct ClaudeProcess {
     pub stderr: StderrTail,
     pub stderr_task: tokio::task::JoinHandle<()>,
     pub session: ClaudeSession,
+    /// Set while no turn owns the process.
+    pub background: Option<Box<Background>>,
 }
 
 impl ClaudeProcess {
     /// Whether the next turn can run in this process.
     pub fn accepts(&self, fingerprint: &str, equipment: &ClaudeEquipment, generation: u64) -> bool {
+        let mut needed = equipment.clone();
+        // Images are part of the prompt, so a missing folder is no reason to end background tasks.
+        needed.attachments &= self.session.background_tasks.is_empty();
         self.session.generation == generation
             && self.session.fingerprint == fingerprint
-            && self.session.equipment.covers(equipment)
+            && self.session.equipment.covers(&needed)
     }
 
     /// Applies the turn's options to the live process (TypeScript `sendTurnCore`). Returns
@@ -644,8 +844,15 @@ impl ClaudeProcess {
         }
         // Sent on every turn: a tool can have changed Claude's mode since.
         requests.push(json!({ "subtype": "set_permission_mode", "mode": next.permission_mode }));
+        // What Claude writes meanwhile is about its background tasks.
+        let mut unread = VecDeque::new();
+        let skipped = match &mut self.background {
+            Some(background) => &mut background.skipped,
+            None => &mut unread,
+        };
         for request in requests {
-            control_request(&mut self.stdin, &mut self.lines, request, CONTROL_TIMEOUT).await?;
+            let (pipe, lines) = (&mut self.stdin, &mut self.lines);
+            control_request_among(pipe, lines, skipped, request, CONTROL_TIMEOUT).await?;
         }
         self.session.options = next.clone();
         if model_changed {
@@ -662,8 +869,12 @@ impl ClaudeProcess {
             stdin,
             mut lines,
             session,
+            background,
             ..
         } = self;
+        if let Some(mut background) = background {
+            background.abandon();
+        }
         drop(stdin);
         let exit = async {
             // A full pipe would keep it from exiting.
@@ -693,8 +904,6 @@ pub(super) fn is_account_error(code: &str) -> bool {
 }
 
 type Claim = oneshot::Sender<ClaudeProcess>;
-/// A control request for an idle process, and where its answer goes.
-type Question = (Value, oneshot::Sender<Outcome>);
 
 /// The idle Claude processes of this server, by thread.
 #[derive(Default)]
@@ -708,7 +917,7 @@ struct IdleEntry {
     id: Uuid,
     /// Dropping it ends the idle task, which stops the process.
     claim: oneshot::Sender<Claim>,
-    questions: mpsc::UnboundedSender<Question>,
+    commands: mpsc::UnboundedSender<TaskRequest>,
     since: Instant,
     cwd: Option<PathBuf>,
     /// Closes when the idle task is done, after the process exited.
@@ -852,18 +1061,31 @@ impl ClaudeProcesses {
         rx.await.ok()
     }
 
-    /// Asks the thread's idle process a control request without taking it over. `None` when
-    /// there is no such process; the answer is dropped when a turn claims it first.
-    pub(super) fn ask(
+    /// Hands the thread's idle process a command without taking it over. `None` when there is no
+    /// such process; the answer is dropped when the process ends first.
+    pub(super) fn control(
         &self,
         thread_id: &str,
-        request: Value,
+        command: TaskCommand,
     ) -> Option<oneshot::Receiver<Outcome>> {
         let (reply, answer) = oneshot::channel();
         let inner = self.lock();
         let entry = inner.idle.get(thread_id)?;
-        entry.questions.send((request, reply)).ok()?;
+        entry.commands.send(TaskRequest { command, reply }).ok()?;
         Some(answer)
+    }
+
+    /// Forgets the idle process `id`. False when it is no longer the thread's.
+    fn leave(&self, thread_id: &str, id: Uuid) -> bool {
+        let mut inner = self.lock();
+        let own = inner
+            .idle
+            .get(thread_id)
+            .is_some_and(|entry| entry.id == id);
+        if own {
+            inner.idle.remove(thread_id);
+        }
+        own
     }
 
     #[cfg(test)]
@@ -879,11 +1101,11 @@ pub(super) fn park(state: &Arc<AppState>, thread_id: &str, process: ClaudeProces
 
 fn park_for(state: &Arc<AppState>, thread_id: &str, process: ClaudeProcess, limit: Duration) {
     if let Some(mcp) = &process.session.mcp {
-        mcp.suspend();
+        mcp.suspend(!process.session.background_tasks.is_empty());
     }
     let id = Uuid::new_v4();
     let (claim, claimed) = oneshot::channel();
-    let (questions, asked) = mpsc::unbounded_channel();
+    let (commands, asked) = mpsc::unbounded_channel();
     let (running, ended) = watch::channel(());
     {
         let mut inner = state.claude_processes.lock();
@@ -896,34 +1118,36 @@ fn park_for(state: &Arc<AppState>, thread_id: &str, process: ClaudeProcess, limi
         let entry = IdleEntry {
             id,
             claim,
-            questions,
+            commands,
             since: Instant::now(),
             cwd: process.session.cwd.clone(),
             ended,
         };
         inner.idle.insert(thread_id.to_string(), entry);
     }
-    let processes = state.claude_processes.clone();
     let thread_id = thread_id.to_string();
+    let state = state.clone();
     tokio::spawn(async move {
-        let process = match wait_idle(process, claimed, asked, limit).await {
+        let idle = IdleProcess {
+            state: &state,
+            thread_id: &thread_id,
+            id,
+        };
+        let end = idle.wait(process, claimed, asked, limit).await;
+        state
+            .turn_runtime
+            .set_background(&state, &thread_id, false)
+            .await;
+        let process = match end {
             Idle::Claimed(claim, process) => match claim.send(process) {
                 Ok(()) => return,
                 // The turn that asked for it is gone.
                 Err(process) => process,
             },
+            Idle::Turn(turn_id, process) => return start_woken_turn(turn_id, process),
             Idle::Ended(process) => process,
         };
-        {
-            let mut inner = processes.lock();
-            if inner
-                .idle
-                .get(&thread_id)
-                .is_some_and(|entry| entry.id == id)
-            {
-                inner.idle.remove(&thread_id);
-            }
-        }
+        state.claude_processes.leave(&thread_id, id);
         process.shutdown().await;
         drop(running);
     });
@@ -931,56 +1155,106 @@ fn park_for(state: &Arc<AppState>, thread_id: &str, process: ClaudeProcess, limi
 
 enum Idle {
     Claimed(Claim, ClaudeProcess),
+    /// Claude needs this turn, which the thread is already taken for.
+    Turn(String, ClaudeProcess),
     Ended(ClaudeProcess),
 }
 
-async fn wait_idle(
-    mut process: ClaudeProcess,
-    mut claimed: oneshot::Receiver<Claim>,
-    mut asked: mpsc::UnboundedReceiver<Question>,
-    limit: Duration,
-) -> Idle {
-    let deadline = tokio::time::sleep(limit);
-    tokio::pin!(deadline);
-    let mut open: HashMap<String, oneshot::Sender<Outcome>> = HashMap::new();
-    loop {
-        tokio::select! {
-            biased;
-            claim = &mut claimed => {
-                return match claim {
-                    Ok(claim) => Idle::Claimed(claim, process),
-                    Err(_) => Idle::Ended(process),
-                };
+struct IdleProcess<'a> {
+    state: &'a Arc<AppState>,
+    thread_id: &'a str,
+    id: Uuid,
+}
+
+impl IdleProcess<'_> {
+    /// Takes the thread for a turn of the process. `None` while another turn has it.
+    fn take_turn(&self) -> Option<String> {
+        let turn_id = Uuid::new_v4().to_string();
+        let runtime = &self.state.turn_runtime;
+        if !runtime.occupy(self.thread_id, &turn_id) {
+            return None;
+        }
+        if self.state.claude_processes.leave(self.thread_id, self.id) {
+            return Some(turn_id);
+        }
+        // Someone takes the process over, or it has to end.
+        runtime.release(self.thread_id, &turn_id);
+        None
+    }
+
+    async fn wait(
+        &self,
+        mut process: ClaudeProcess,
+        mut claimed: oneshot::Receiver<Claim>,
+        mut asked: mpsc::UnboundedReceiver<TaskRequest>,
+        limit: Duration,
+    ) -> Idle {
+        let Some(mut background) = process.background.take() else {
+            return Idle::Ended(process);
+        };
+        let mut works = false;
+        let mut wants_turn = false;
+        let mut deadline = tokio::time::Instant::now() + limit;
+        // The background goes wherever the process goes.
+        macro_rules! end {
+            ($end:expr) => {{
+                process.background = Some(background);
+                return $end(process);
+            }};
+        }
+        loop {
+            let tasks = !process.session.background_tasks.is_empty();
+            if works != tasks {
+                works = tasks;
+                deadline = tokio::time::Instant::now() + limit;
+                let runtime = &self.state.turn_runtime;
+                runtime
+                    .set_background(self.state, self.thread_id, works)
+                    .await;
             }
-            () = &mut deadline => return Idle::Ended(process),
-            Some((request, reply)) = asked.recv() => {
-                match write_control_request(&mut process.stdin, request).await {
-                    Some(id) => {
-                        open.retain(|_, reply| !reply.is_closed());
-                        open.insert(id, reply);
+            let reply = tokio::select! {
+                biased;
+                claim = &mut claimed => match claim {
+                    Ok(claim) => end!(|process| Idle::Claimed(claim, process)),
+                    Err(_) => end!(Idle::Ended),
+                },
+                () = tokio::time::sleep_until(deadline), if !works => end!(Idle::Ended),
+                Some(request) = asked.recv() => background.command(request),
+                () = tokio::time::sleep(TURN_RETRY), if wants_turn => {
+                    if let Some(turn_id) = self.take_turn() {
+                        end!(|process| Idle::Turn(turn_id, process));
                     }
-                    None => return Idle::Ended(process),
+                    None
                 }
-            }
-            line = process.lines.next_line() => {
-                let Ok(Some(line)) = line else {
-                    return Idle::Ended(process);
-                };
-                let line = serde_json::from_str::<Value>(line.trim()).unwrap_or_default();
-                let answered = line["response"]["request_id"].as_str();
-                if let Some((id, reply)) = answered.and_then(|id| open.remove_entry(id)) {
-                    let answer = control_response(&line, &id).flatten();
-                    let refused = || "Claude refused the request.".to_string();
-                    let _ = reply.send(answer.ok_or_else(refused));
-                    continue;
+                line = async {
+                    match background.skipped.pop_front() {
+                        Some(line) => Ok(Some(line)),
+                        None => process.lines.next_line().await,
+                    }
+                }, if !wants_turn => {
+                    let Ok(Some(line)) = line else {
+                        end!(Idle::Ended);
+                    };
+                    match background.hear(&mut process.session, &line) {
+                        Heard::Nothing => None,
+                        Heard::Reply(reply) => Some(reply),
+                        Heard::Turn => {
+                            background.skipped.push_front(line);
+                            if let Some(opening) = background.opening.take() {
+                                background.skipped.push_front(opening);
+                            }
+                            wants_turn = true;
+                            if let Some(turn_id) = self.take_turn() {
+                                end!(|process| Idle::Turn(turn_id, process));
+                            }
+                            None
+                        }
+                    }
                 }
-                // Claude started answering something nobody asked in this thread; there is no
-                // turn to show it in, so the process may not go on.
-                if matches!(
-                    line["type"].as_str(),
-                    Some("assistant" | "stream_event" | "control_request")
-                ) {
-                    return Idle::Ended(process);
+            };
+            if let Some(reply) = reply {
+                if write_claude_line(&mut process.stdin, &reply).await.is_err() {
+                    end!(Idle::Ended);
                 }
             }
         }

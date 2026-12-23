@@ -1,7 +1,10 @@
 //! What a live Claude process says about its context and MCP servers (TypeScript
 //! `ClaudeAdapter.getContextUsage` and `getMcpStatus`). The process answers during a turn and
 //! while it waits for the next one; a thread without a process has no live view.
-use super::{claude_context_categories, rounded, turn_tasks::TaskCommand};
+use super::{
+    claude_context_categories, rounded,
+    turn_tasks::{self, TaskCommand},
+};
 use crate::AppState;
 use serde_json::{json, Map, Value};
 use std::time::Duration;
@@ -12,11 +15,7 @@ const CONTEXT_LIMIT: Duration = Duration::from_secs(1);
 const MCP_LIMIT: Duration = Duration::from_secs(2);
 
 async fn ask(state: &AppState, thread: &str, request: Value, limit: Duration) -> Option<Value> {
-    let command = TaskCommand::Ask(request.clone());
-    let answer = match state.turn_runtime.control_task(thread, command).await {
-        Some(answer) => answer,
-        None => state.claude_processes.ask(thread, request)?,
-    };
+    let answer = turn_tasks::control(state, thread, TaskCommand::Ask(request)).await?;
     tokio::time::timeout(limit, answer).await.ok()?.ok()?.ok()
 }
 

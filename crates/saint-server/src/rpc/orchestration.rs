@@ -1806,6 +1806,10 @@ pub(crate) async fn dispatch_command_scoped(
             // would settle or overwrite the first.
             let active_turn_running = !state.turn_runtime.occupy(thread_id, &turn_id);
 
+            // Whoever sends these acts on the result of the turn, not on what follows it.
+            let waits_for_tasks = payload["waitsForTasks"] == true
+                || dispatch_origin.is_some_and(|origin| origin != "user");
+
             // Live steer fast path: Codex app-server (`turn/steer`) and Claude stream-json stdin
             // take the message without tearing down the active turn.
             let steer_attempt = if active_turn_running
@@ -1955,6 +1959,7 @@ pub(crate) async fn dispatch_command_scoped(
                             additional_directories,
                             dispatch_origin: dispatch_origin.map(ToString::to_string),
                             source_proposed_plan,
+                            waits_for_tasks,
                         },
                     )
                     .await;
@@ -2207,6 +2212,7 @@ pub(crate) async fn dispatch_command_scoped(
                     additional_directories,
                     dispatch_origin: dispatch_origin.map(ToString::to_string),
                     source_proposed_plan: held_plan,
+                    waits_for_tasks,
                 };
                 let held = cache_review::hold(&state, thread_id, turn, requested_seq, &assessment)?;
                 emit_shell_thread_upserted(&state, thread_id, held);
@@ -2225,6 +2231,8 @@ pub(crate) async fn dispatch_command_scoped(
                     cwd: effective_cwd,
                     additional_directories,
                     requested_at: now.to_string(),
+                    waits_for_tasks,
+                    woken: None,
                 };
                 tokio::spawn(async move {
                     run_live_provider_turn(req).await;
@@ -2409,6 +2417,8 @@ pub(super) fn apply_thread_create(
                 json!({
                     "sourceThreadId": src_id,
                     "sourceProvider": src_provider,
+                    "importedAt": now,
+                    "bootstrapStatus": "pending",
                 })
             })
             .unwrap_or(Value::Null)
@@ -3195,6 +3205,41 @@ fn start_queued_turn_execution(
     thread_id: &str,
     queued: crate::provider_runtime::QueuedTurnItem,
 ) -> i64 {
+    start_turn_execution(state, thread_id, queued, None)
+}
+
+/// Starts the turn `turn_id` for a Claude process that went on by itself between two turns.
+fn start_woken_turn(turn_id: String, process: claude_live::ClaudeProcess) {
+    let Some(background) = &process.background else {
+        return;
+    };
+    let last = &background.turn;
+    let (state, thread_id) = (last.state.clone(), last.thread_id.clone());
+    let turn = crate::provider_runtime::QueuedTurnItem {
+        command_id: None,
+        message_id: String::new(),
+        turn_id,
+        model_selection: last.model_selection.clone(),
+        runtime_mode: last.runtime_mode.clone(),
+        interaction_mode: last.interaction_mode.clone(),
+        prompt: String::new(),
+        image_attachments: Vec::new(),
+        all_attachment_paths: Vec::new(),
+        cwd: last.cwd.clone(),
+        additional_directories: last.additional_directories.clone(),
+        dispatch_origin: None,
+        source_proposed_plan: None,
+        waits_for_tasks: false,
+    };
+    start_turn_execution(state, &thread_id, turn, Some(Box::new(process)));
+}
+
+fn start_turn_execution(
+    state: Arc<AppState>,
+    thread_id: &str,
+    queued: crate::provider_runtime::QueuedTurnItem,
+    woken: Option<Box<claude_live::ClaudeProcess>>,
+) -> i64 {
     let now = now_iso();
     state.turn_runtime.hand_over(thread_id, &queued.turn_id);
     let provider = queued
@@ -3323,6 +3368,8 @@ fn start_queued_turn_execution(
         cwd: queued.cwd,
         additional_directories: queued.additional_directories,
         requested_at: now.to_string(),
+        waits_for_tasks: queued.waits_for_tasks,
+        woken,
     };
     tokio::spawn(async move {
         let (state, thread, turn) = (req.state.clone(), req.thread_id.clone(), req.turn_id.clone());
@@ -4304,6 +4351,34 @@ struct LiveTurnRequest {
     additional_directories: Vec<String>,
     /// When the turn's row was created.
     requested_at: String,
+    /// The turn ends only when its background tasks have, because something acts on its result.
+    waits_for_tasks: bool,
+    /// The Claude process that started this turn by itself, to report on a background task or to
+    /// ask for one. Such a turn has no prompt.
+    woken: Option<Box<claude_live::ClaudeProcess>>,
+}
+
+impl LiveTurnRequest {
+    /// The thread and the settings of this turn, for what Claude does after it.
+    fn without_prompt(&self) -> Self {
+        Self {
+            state: self.state.clone(),
+            thread_id: self.thread_id.clone(),
+            turn_id: self.turn_id.clone(),
+            command_id: None,
+            model_selection: self.model_selection.clone(),
+            runtime_mode: self.runtime_mode.clone(),
+            interaction_mode: self.interaction_mode.clone(),
+            prompt: String::new(),
+            image_attachments: Vec::new(),
+            all_attachment_paths: Vec::new(),
+            cwd: self.cwd.clone(),
+            additional_directories: self.additional_directories.clone(),
+            requested_at: self.requested_at.clone(),
+            waits_for_tasks: false,
+            woken: None,
+        }
+    }
 }
 
 fn project_folders(
@@ -4890,6 +4965,7 @@ fn emit_claude_notice(
                 subagents.record_brief(&req.state, &child, call, &brief);
             }
         }
+        subagents.revive(&req.state, id);
     }
     // A subagent's task reports that subagent's own usage.
     let usage = crate::token_usage::normalize_claude_token_usage(&line["usage"], None)
@@ -4901,6 +4977,7 @@ fn emit_claude_notice(
         }
     }
     if let Some((id, status)) = finished {
+        subagents.settle(&req.state, &id, status);
         let row = calls
             .agent_finished(&id, status)
             .map(|row| (req.thread_id.clone(), row))
@@ -4909,6 +4986,55 @@ fn emit_claude_notice(
             emit_tool_row(&req.state, &thread, &req.turn_id, row);
         }
     }
+}
+
+/// Shows a line of Claude that is not part of its main conversation. False when that is all
+/// there is to it: a subagent's conversation, or news of a run that is over.
+fn route_claude_line(
+    req: &LiveTurnRequest,
+    work: &mut claude_live::ClaudeWork<'_>,
+    line: &mut Value,
+) -> bool {
+    let call = line["tool_use_id"].as_str();
+    let call = call.and_then(|id| work.calls.call(id).or_else(|| work.children.call(id)));
+    let tool = call.map(|(tool, _)| tool.clone());
+    let launched = |task: &str| {
+        let db = req.state.db.as_ref()?.lock().ok()?;
+        db.launching_call(&req.thread_id, task).ok()?
+    };
+    if !work.agents.rewrite(line, tool.as_deref(), launched) {
+        return false;
+    }
+    // A subagent's conversation (`parent_tool_use_id`) goes to its child thread.
+    if let Some(tool_use_id) = native_subagents::claude_parent_tool_use_id(line) {
+        native_subagents::handle_claude_child_line(
+            &req.state,
+            work.subagents,
+            work.children,
+            tool_use_id,
+            line,
+            &emit_delta,
+            &emit_activity,
+            &emit_reasoning_activity,
+            &seal_segment_message,
+        );
+        return false;
+    }
+    if matches!(
+        line["type"].as_str(),
+        Some("system" | "tool_progress" | "tool_use_summary" | "auth_status" | "rate_limit_event")
+    ) {
+        emit_claude_notice(
+            req,
+            work.notices,
+            work.calls,
+            work.children,
+            work.subagents,
+            work.agents,
+            line,
+        );
+    }
+    true
 }
 
 /// Writes one stream-json line to Claude.
@@ -4938,11 +5064,45 @@ async fn send_task_request(
     }
 }
 
-/// Writes a steer message to Claude's stream-json stdin. Returns whether it was delivered.
-async fn write_claude_steer(pipe: &mut tokio::process::ChildStdin, text: &str) -> bool {
-    write_claude_line(pipe, &build_claude_stream_json_user_line(text, &[]))
-        .await
-        .is_ok()
+/// Writes a steer message to Claude's stream-json stdin; its answer is awaited from then on.
+async fn write_claude_steer(
+    pipe: &mut tokio::process::ChildStdin,
+    text: &str,
+    unanswered: &mut claude_live::Unanswered,
+) {
+    let line = build_claude_stream_json_user_line(text, &[]);
+    if write_claude_line(pipe, &line).await.is_ok() {
+        unanswered.sent(&line);
+    }
+}
+
+/// Hands Claude the steers that wait.
+async fn deliver_claude_steers(
+    steers: &mut mpsc::UnboundedReceiver<String>,
+    pipe: &mut tokio::process::ChildStdin,
+    unanswered: &mut claude_live::Unanswered,
+) {
+    while let Ok(text) = steers.try_recv() {
+        write_claude_steer(pipe, &text, unanswered).await;
+    }
+}
+
+/// Closes Claude's input, which lets it report on its background tasks and exit. A steer that
+/// was accepted before is still answered first.
+async fn close_claude_input(
+    pipe: &mut Option<tokio::process::ChildStdin>,
+    steers: &mut mpsc::UnboundedReceiver<String>,
+    tasks: &mut mpsc::UnboundedReceiver<turn_tasks::TaskRequest>,
+    unanswered: &mut claude_live::Unanswered,
+) {
+    steers.close();
+    if let Some(pipe) = pipe {
+        deliver_claude_steers(steers, pipe, unanswered).await;
+    }
+    if unanswered.is_empty() {
+        *pipe = None;
+        tasks.close();
+    }
 }
 
 /// TypeScript `CLAUDE_CONTEXT_USAGE_TIMEOUT_MS`.
@@ -5149,7 +5309,8 @@ struct FastToolsMcpTurnConfig {
 impl FastToolsMcpTurnConfig {
     /// Between turns the token of a live Claude process has no turn to act for: requests still
     /// running are cancelled (TypeScript `cancelAgentGatewayTurn`) and it loses write access.
-    fn suspend(&self) {
+    /// Background tasks may finish the requests they are at.
+    fn suspend(&self, tasks_go_on: bool) {
         self.update_grant(|grant| {
             grant.writable = false;
             if let Some(caller) = &mut grant.caller {
@@ -5157,7 +5318,9 @@ impl FastToolsMcpTurnConfig {
                 caller.workspace_write = false;
             }
         });
-        crate::fast_tools_mcp::cancel_in_flight_requests(&self.token);
+        if !tasks_go_on {
+            crate::fast_tools_mcp::cancel_in_flight_requests(&self.token);
+        }
     }
 
     /// Lets this token act for the turn `turn` was prepared for, with that turn's access.
@@ -5623,6 +5786,60 @@ fn build_provider_command(
     (cmd, stdin_payload)
 }
 
+/// Saves and publishes the next piece of an assistant message.
+fn emit_delta(
+    state: &AppState,
+    thread_id: &str,
+    turn_id: &str,
+    msg_id: &str,
+    created_at: &str,
+    delta: &str,
+    full_so_far: &str,
+) {
+    if delta.is_empty() {
+        return;
+    }
+    let updated = now_iso();
+    if let Some(db) = &state.db {
+        if let Ok(guard) = db.lock() {
+            let _ = guard.upsert_thread_message_full(
+                thread_id,
+                msg_id,
+                Some(turn_id),
+                "assistant",
+                full_so_far,
+                true,
+                None,
+                None,
+                None,
+                "native",
+                None,
+                None,
+                created_at,
+                &updated,
+            );
+        }
+    }
+    emit_domain_event(
+        state,
+        "thread",
+        thread_id,
+        "thread.message-sent",
+        None,
+        json!({
+            "threadId": thread_id,
+            "messageId": msg_id,
+            "role": "assistant",
+            "text": delta,
+            "turnId": turn_id,
+            "streaming": true,
+            "source": "native",
+            "createdAt": created_at,
+            "updatedAt": updated,
+        }),
+    );
+}
+
 async fn run_live_provider_turn(mut req: LiveTurnRequest) {
     let _occupied = OccupiedThread::hold(&req);
     let computer = &req.state.computer;
@@ -5761,11 +5978,22 @@ async fn run_live_provider_turn(mut req: LiveTurnRequest) {
     let mut claude_generation = claude_processes.generation(&req.thread_id);
     let mut claude_agents = claude_processes.agents(&req.thread_id);
     // The process the thread's previous turn left running.
-    let mut idle_claude = if provider == "claudeAgent" {
+    let woken = req.woken.is_some();
+    let mut idle_claude = if let Some(process) = req.woken.take() {
+        Some(*process)
+    } else if provider == "claudeAgent" {
         claude_processes.claim(&req.thread_id).await
     } else {
+        // Its background tasks would report into another provider's conversation.
+        claude_processes.stop_idle(&req.thread_id);
         None
     };
+    let waits_for_tasks = req.waits_for_tasks || goals::is_pursued(&req.state, &req.thread_id);
+    // A copy of the conversation would leave the tasks of this process behind.
+    let claude_works_on = woken
+        || idle_claude
+            .as_ref()
+            .is_some_and(|process| !process.session.background_tasks.is_empty());
     let background_compaction =
         provider == "claudeAgent" && crate::background_compaction::enabled(&req.state);
     let ordinary_prompt = !req.prompt.trim_start().starts_with('/');
@@ -5773,7 +6001,7 @@ async fn run_live_provider_turn(mut req: LiveTurnRequest) {
     // not take it.
     let mut claude_copy: Option<ClaudeCopySwap> = None;
     if let Some(ready) = claude_processes.compactions.take(&req.thread_id) {
-        if background_compaction && ordinary_prompt {
+        if background_compaction && ordinary_prompt && !claude_works_on {
             let session = current_resume_id.as_deref();
             if let Some(copy) = ready.replaces(session, &req.model_selection).await {
                 let original = current_resume_id.replace(copy.copy_id.clone());
@@ -5803,11 +6031,11 @@ async fn run_live_provider_turn(mut req: LiveTurnRequest) {
 
     let mut assistant_msg_id = format!("msg-{}", Uuid::new_v4());
     let mut assistant_created_at = now_iso();
-    // The user messages written to Claude's stdin (the prompt and each steer) and how many of
-    // them have their `result`. Reset at the start of every attempt.
     let mut claude_cut_off = false;
-    let mut claude_results_expected: usize;
-    let mut claude_results_seen: usize;
+    // The user messages written to Claude's stdin (the prompt and each steer) without a
+    // `result`, and whether any has one. Reset at the start of every attempt.
+    let mut claude_unanswered: claude_live::Unanswered;
+    let mut claude_answered: bool;
     let mut claude_sealed_output: bool;
     let mut accumulated_text = String::new();
     let mut final_result_text: Option<String>;
@@ -5826,57 +6054,12 @@ async fn run_live_provider_turn(mut req: LiveTurnRequest) {
     let mut subagents =
         native_subagents::NativeSubagentMaterializer::new(&req.thread_id, &req.turn_id);
     let mut child_streams = native_subagents::ChildConversationStreams::new(&req.turn_id);
-
-    let emit_delta = |state: &AppState,
-                      thread_id: &str,
-                      turn_id: &str,
-                      msg_id: &str,
-                      created_at: &str,
-                      delta: &str,
-                      full_so_far: &str| {
-        if delta.is_empty() {
-            return;
-        }
-        let updated = now_iso();
-        if let Some(db) = &state.db {
-            if let Ok(guard) = db.lock() {
-                let _ = guard.upsert_thread_message_full(
-                    thread_id,
-                    msg_id,
-                    Some(turn_id),
-                    "assistant",
-                    full_so_far,
-                    true,
-                    None,
-                    None,
-                    None,
-                    "native",
-                    None,
-                    None,
-                    created_at,
-                    &updated,
-                );
-            }
-        }
-        emit_domain_event(
-            state,
-            "thread",
-            thread_id,
-            "thread.message-sent",
-            None,
-            json!({
-                "threadId": thread_id,
-                "messageId": msg_id,
-                "role": "assistant",
-                "text": delta,
-                "turnId": turn_id,
-                "streaming": true,
-                "source": "native",
-                "createdAt": created_at,
-                "updatedAt": updated,
-            }),
-        );
-    };
+    let mut claude_calls = crate::tool_rows::ClaudeCalls::default();
+    let mut claude_notices = crate::claude_notices::ClaudeNotices::default();
+    let mut monitor_events = crate::claude_monitor::MonitorEvents::since(chrono::Utc::now());
+    let mut claude_task_requests = turn_tasks::ClaudeTasks::default();
+    // What Claude wrote while Saint waited for the answer to a request.
+    let mut skipped_lines = std::collections::VecDeque::new();
 
     loop {
         accumulated_text.clear();
@@ -5884,8 +6067,9 @@ async fn run_live_provider_turn(mut req: LiveTurnRequest) {
         stream_error = None;
         observed_resume_id = None;
         emitted_streaming_delta = false;
-        claude_results_expected = 1;
-        claude_results_seen = 0;
+        claude_unanswered = Default::default();
+        // Nobody asked for what a woken process says.
+        claude_answered = woken;
         claude_sealed_output = false;
 
         // TypeScript `agentGatewayCapabilitiesFor`: only a full-access session may let
@@ -6218,7 +6402,9 @@ async fn run_live_provider_turn(mut req: LiveTurnRequest) {
         {
             let fits = process.session.session_id == current_resume_id
                 && process.accepts(fingerprint, equipment, claude_generation);
-            let applied = if fits {
+            let applied = if woken {
+                Some(false)
+            } else if fits {
                 process.apply_options(&claude_options).await
             } else {
                 None
@@ -6227,6 +6413,19 @@ async fn run_live_provider_turn(mut req: LiveTurnRequest) {
                 Some(model_changed) => {
                     if let (Some(live), Some(turn)) = (&process.session.mcp, &fast_tools_mcp) {
                         live.resume_for(turn);
+                    }
+                    if let Some(left) = process.background.take() {
+                        let left = *left;
+                        subagents = left.subagents;
+                        child_streams = left.children;
+                        subagents.next_turn(&req.turn_id);
+                        child_streams.next_turn(&req.turn_id);
+                        claude_notices = left.notices;
+                        claude_calls = left.calls;
+                        claude_agents = left.agents;
+                        claude_task_requests = left.requests;
+                        monitor_events = left.monitor_events;
+                        skipped_lines = left.skipped;
                     }
                     live_claude = Some((process, model_changed));
                 }
@@ -6316,7 +6515,7 @@ async fn run_live_provider_turn(mut req: LiveTurnRequest) {
                     usage: claude_live::ClaudeUsage::new(current_resume_id.is_some()),
                     context_window: None,
                     fast_mode: None,
-                    background_tasks: 0,
+                    background_tasks: Vec::new(),
                     precompute_off: false,
                     allow_all: false,
                     mcp: fast_tools_mcp.take(),
@@ -6337,7 +6536,7 @@ async fn run_live_provider_turn(mut req: LiveTurnRequest) {
                 claude_start,
             );
         }
-        if let Some(payload_str) = stdin_payload {
+        if let Some(payload_str) = stdin_payload.filter(|_| !woken) {
             use tokio::io::AsyncWriteExt;
             if provider == "claudeAgent" {
                 // Claude's stream-json stdin stays open so mid-turn `steer` messages, and the
@@ -6345,6 +6544,7 @@ async fn run_live_provider_turn(mut req: LiveTurnRequest) {
                 if claude_live_stdin.is_none() {
                     claude_live_stdin = child.stdin.take();
                 }
+                claude_unanswered.sent(&payload_str);
                 if let Some(stdin_pipe) = claude_live_stdin.as_mut() {
                     let _ = stdin_pipe.write_all(payload_str.as_bytes()).await;
                     let _ = stdin_pipe.flush().await;
@@ -6361,14 +6561,15 @@ async fn run_live_provider_turn(mut req: LiveTurnRequest) {
         // A login or billing failure: the process keeps the credentials it started with.
         let mut claude_account_error = false;
         let mut claude_requests = claude_requests::ClaudeRequests::default();
-        let mut claude_calls = crate::tool_rows::ClaudeCalls::default();
-        let mut claude_notices = crate::claude_notices::ClaudeNotices::default();
-        let mut monitor_events = crate::claude_monitor::MonitorEvents::since(chrono::Utc::now());
+        // Claude says something nobody asked for: news of a background task.
+        let mut claude_own_answer = false;
+        // The turn is over once Claude has nothing left to say and nothing to ask.
+        let mut claude_may_leave = woken;
         let mut workflow_tick = tokio::time::interval(std::time::Duration::from_secs(2));
         workflow_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let mut claude_task_requests = turn_tasks::ClaudeTasks::default();
-        // What Claude wrote while Saint waited for the answer to a request.
-        let mut skipped_lines = std::collections::VecDeque::new();
+        // Claude answered while background tasks still ran, and this turn waits for them. It
+        // reports on them by itself, so its process ends with the turn.
+        let mut claude_waited_for_tasks = false;
         // When Claude no longer has to wait for its background tasks.
         let mut background_deadline = tokio::time::Instant::now();
         let asker = claude_requests::Asker {
@@ -6385,6 +6586,42 @@ async fn run_live_provider_turn(mut req: LiveTurnRequest) {
 
         if let Some(lines) = stdout_lines.as_mut() {
             loop {
+                let quiet = claude_may_leave
+                    && claude_unanswered.is_empty()
+                    && !claude_own_answer
+                    && !claude_requests.is_open()
+                    && skipped_lines.is_empty();
+                if let Some(mut pipe) = claude_live_stdin.take_if(|_| quiet) {
+                    steer_rx.close();
+                    deliver_claude_steers(&mut steer_rx, &mut pipe, &mut claude_unanswered).await;
+                    claude_live_stdin = Some(pipe);
+                    if claude_unanswered.is_empty() {
+                        tasks_rx.close();
+                        while let Ok(request) = tasks_rx.try_recv() {
+                            let call = |id: &str| claude_agents.current_call(id).to_string();
+                            let launching = |id: &str| {
+                                claude_calls
+                                    .call(id)
+                                    .or_else(|| child_streams.call(id))
+                                    .is_some()
+                            };
+                            let frame = claude_task_requests.request(
+                                request,
+                                &claude_notices,
+                                call,
+                                launching,
+                            );
+                            send_task_request(
+                                &mut claude_live_stdin,
+                                &mut claude_task_requests,
+                                frame,
+                            )
+                            .await;
+                        }
+                        claude_reusable = true;
+                        break;
+                    }
+                }
                 tokio::select! {
                     _ = &mut cancel_rx => {
                         interrupted = true;
@@ -6393,15 +6630,16 @@ async fn run_live_provider_turn(mut req: LiveTurnRequest) {
                         if let (Some(mut pipe), Some(session)) =
                             (claude_live_stdin.take(), claude_session.as_mut())
                         {
-                            // Claude can go on after an interrupt, unless its conversation was
-                            // dropped, a steer still waits, or a background task would answer.
-                            let keep = session.background_tasks == 0
-                                && claude_results_expected == claude_results_seen + 1
+                            // Claude can go on after an interrupt, and its background tasks with
+                            // it, unless its conversation was dropped.
+                            let keep = (!waits_for_tasks || session.background_tasks.is_empty())
                                 && claude_processes.generation(&req.thread_id) == claude_generation;
-                            if keep {
+                            let answering = !claude_unanswered.is_empty() || claude_own_answer;
+                            if keep && answering {
                                 if let Some(result) = claude_live::interrupt(
                                     &mut pipe,
                                     lines,
+                                    &mut skipped_lines,
                                     &mut session.usage,
                                     claude_live::INTERRUPT_TIMEOUT,
                                 )
@@ -6409,6 +6647,21 @@ async fn run_live_provider_turn(mut req: LiveTurnRequest) {
                                 {
                                     session.usage.on_result(&result);
                                     claude_reusable = true;
+                                }
+                            } else if keep {
+                                claude_reusable = true;
+                            }
+                            if claude_reusable {
+                                for line in &skipped_lines {
+                                    session.hear_tasks(&serde_json::from_str(line).unwrap_or_default());
+                                }
+                                if session.background_tasks.is_empty() {
+                                    skipped_lines.clear();
+                                } else {
+                                    // One of them may wait for an answer the user will not give.
+                                    for refusal in claude_requests.refuse_all() {
+                                        let _ = write_claude_line(&mut pipe, &refusal).await;
+                                    }
                                 }
                             }
                             if let Some(snapshot) = read_claude_context_usage(
@@ -6456,15 +6709,12 @@ async fn run_live_provider_turn(mut req: LiveTurnRequest) {
                         );
                         send_task_request(&mut claude_live_stdin, &mut claude_task_requests, frame).await;
                     }
-                    () = tokio::time::sleep_until(background_deadline), if claude_results_seen >= claude_results_expected && claude_live_stdin.is_some() => {
-                        claude_live_stdin = None;
-                        tasks_rx.close();
+                    () = tokio::time::sleep_until(background_deadline), if claude_waited_for_tasks && claude_unanswered.is_empty() && claude_live_stdin.is_some() => {
+                        close_claude_input(&mut claude_live_stdin, &mut steer_rx, &mut tasks_rx, &mut claude_unanswered).await;
                     }
                     Some(steer_text) = steer_rx.recv(), if claude_live_stdin.is_some() => {
                         if let Some(ref mut pipe) = claude_live_stdin {
-                            if write_claude_steer(pipe, &steer_text).await {
-                                claude_results_expected += 1;
-                            }
+                            write_claude_steer(pipe, &steer_text, &mut claude_unanswered).await;
                         }
                     }
                     next_line = async {
@@ -6500,34 +6750,19 @@ async fn run_live_provider_turn(mut req: LiveTurnRequest) {
                                                     }
                                                 }
                                             }
-                                            let call = val["tool_use_id"].as_str();
-                                            let call = call.and_then(|id| claude_calls.call(id).or_else(|| child_streams.call(id)));
-                                            let tool = call.map(|(tool, _)| tool.clone());
-                                            if !claude_agents.rewrite(&mut val, tool.as_deref()) {
+                                            let mut work = claude_live::ClaudeWork {
+                                                subagents: &mut subagents,
+                                                children: &mut child_streams,
+                                                notices: &mut claude_notices,
+                                                calls: &mut claude_calls,
+                                                agents: &mut claude_agents,
+                                            };
+                                            if !route_claude_line(&req, &mut work, &mut val) {
                                                 continue;
                                             }
                                             let ev_type = val.get("type").and_then(Value::as_str).unwrap_or("");
-                                            // A subagent's conversation (`parent_tool_use_id`) goes to its child thread.
-                                            if let Some(tool_use_id) = native_subagents::claude_parent_tool_use_id(&val) {
-                                                native_subagents::handle_claude_child_line(
-                                                    &req.state,
-                                                    &mut subagents,
-                                                    &mut child_streams,
-                                                    tool_use_id,
-                                                    &val,
-                                                    &emit_delta,
-                                                    &emit_activity,
-                                                    &emit_reasoning_activity,
-                                                    &seal_segment_message,
-                                                );
-                                                continue;
-                                            }
-                                            if matches!(
-                                                ev_type,
-                                                "system" | "tool_progress" | "tool_use_summary" | "auth_status" | "rate_limit_event"
-                                            ) {
-                                                let child_streams = &mut child_streams;
-                                                emit_claude_notice(&req, &mut claude_notices, &mut claude_calls, child_streams, &mut subagents, &claude_agents, &val);
+                                            if matches!(ev_type, "assistant" | "stream_event") && claude_unanswered.is_empty() {
+                                                claude_own_answer = true;
                                             }
                                             let waited = claude_task_requests.on_line(&val);
                                             send_task_request(&mut claude_live_stdin, &mut claude_task_requests, waited).await;
@@ -6645,7 +6880,7 @@ async fn run_live_provider_turn(mut req: LiveTurnRequest) {
                                                         match val["subtype"].as_str() {
                                                             Some("init") => {
                                                                 // An answer nobody asked for here: an event woke Claude.
-                                                                if claude_results_seen > 0 {
+                                                                if claude_answered {
                                                                     emit_monitor_events(&req, &mut monitor_events, &val);
                                                                 }
                                                                 if let Some(state) = fast_mode_change(&mut session.fast_mode, &val) {
@@ -6660,14 +6895,16 @@ async fn run_live_provider_turn(mut req: LiveTurnRequest) {
                                                             }
                                                             // The full list of what still runs in the background.
                                                             Some("background_tasks_changed") => {
-                                                                session.background_tasks =
-                                                                    val["tasks"].as_array().map_or(0, Vec::len);
+                                                                session.hear_tasks(&val);
                                                                 // Claude reports on them if it has to, and ends.
-                                                                if session.background_tasks == 0
-                                                                    && claude_results_seen >= claude_results_expected
-                                                                {
-                                                                    claude_live_stdin = None;
-                                                                    tasks_rx.close();
+                                                                if claude_waited_for_tasks && session.background_tasks.is_empty() && claude_unanswered.is_empty() {
+                                                                    close_claude_input(
+                                                                        &mut claude_live_stdin,
+                                                                        &mut steer_rx,
+                                                                        &mut tasks_rx,
+                                                                        &mut claude_unanswered,
+                                                                    )
+                                                                    .await;
                                                                 }
                                                             }
                                                             _ => {}
@@ -6821,7 +7058,15 @@ async fn run_live_provider_turn(mut req: LiveTurnRequest) {
                                                             json!({ "usage": usage }),
                                                         );
                                                     }
-                                                    if val.get("is_error").and_then(Value::as_bool) == Some(true) {
+                                                    // Claude also ends the turns that news of a background task
+                                                    // starts, even before it reads the prompt; those answer nobody.
+                                                    let answers = claude_unanswered.on_result(&val);
+                                                    claude_answered |= answers;
+                                                    claude_own_answer = false;
+                                                    let stray = !answers && !claude_unanswered.is_empty();
+                                                    if stray {
+                                                        // Its outcome is not this turn's.
+                                                    } else if val.get("is_error").and_then(Value::as_bool) == Some(true) {
                                                         let msg = val
                                                             .get("result")
                                                             .and_then(Value::as_str)
@@ -6851,62 +7096,61 @@ async fn run_live_provider_turn(mut req: LiveTurnRequest) {
                                                             final_result_text = Some(res.to_string());
                                                         }
                                                     }
-                                                    // A steer that Claude reads between two tool calls shares
-                                                    // the result of the prompt.
-                                                    let answered = val["user_message_uuids"].as_array();
-                                                    claude_results_seen += answered.map_or(1, |ids| ids.len().max(1));
-                                                    if claude_results_seen >= claude_results_expected {
-                                                        // Last expected answer: hand over any steer that raced in,
-                                                        // otherwise the turn ends and the process waits for the next.
-                                                        let mut wrote_steer = false;
-                                                        while let Ok(steer_text) = steer_rx.try_recv() {
-                                                            if let Some(ref mut pipe) = claude_live_stdin {
-                                                                if write_claude_steer(pipe, &steer_text).await {
-                                                                    claude_results_expected += 1;
-                                                                    wrote_steer = true;
-                                                                }
-                                                            }
-                                                        }
-                                                        if !wrote_steer {
-                                                            steer_rx.close();
+                                                    let answered_all = claude_unanswered.is_empty();
+                                                    if let Some(mut pipe) = claude_live_stdin.take_if(|_| answered_all) {
+                                                        // Last expected answer: hand over any steer that raced in, otherwise
+                                                        // the turn ends and the process waits for the next.
+                                                        deliver_claude_steers(&mut steer_rx, &mut pipe, &mut claude_unanswered).await;
+                                                        if claude_unanswered.is_empty() {
                                                             // TypeScript reads Claude's own context usage after each
                                                             // turn: it carries the window, the auto-compact threshold,
                                                             // and whether Claude compacts by itself.
-                                                            if let Some(mut pipe) = claude_live_stdin.take() {
-                                                                if let Some(mut snapshot) = read_claude_context_usage(
-                                                                    &mut pipe,
-                                                                    lines,
-                                                                    &mut skipped_lines,
-                                                                    CLAUDE_CONTEXT_USAGE_TIMEOUT,
-                                                                )
-                                                                .await
-                                                                {
-                                                                    claude_window = snapshot["lastUsedTokens"]
-                                                                        .as_f64()
-                                                                        .zip(snapshot["autoCompactThreshold"].as_f64())
-                                                                        .filter(|_| snapshot["compactsAutomatically"] == true);
-                                                                    if let Some(seen) = &claude_cache {
-                                                                        snapshot["claudeCache"] = seen.clone();
-                                                                    }
-                                                                    emit_activity(
-                                                                        &req.state, &req.thread_id, &req.turn_id, "info",
-                                                                        "context-window.updated", "Claude usage updated", snapshot,
-                                                                    );
+                                                            if let Some(mut snapshot) = read_claude_context_usage(
+                                                                &mut pipe,
+                                                                lines,
+                                                                &mut skipped_lines,
+                                                                CLAUDE_CONTEXT_USAGE_TIMEOUT,
+                                                            )
+                                                            .await
+                                                            {
+                                                                claude_window = snapshot["lastUsedTokens"]
+                                                                    .as_f64()
+                                                                    .zip(snapshot["autoCompactThreshold"].as_f64())
+                                                                    .filter(|_| snapshot["compactsAutomatically"] == true);
+                                                                if let Some(seen) = &claude_cache {
+                                                                    snapshot["claudeCache"] = seen.clone();
                                                                 }
-                                                                let tasks = claude_session.as_ref().map(|s| s.background_tasks);
-                                                                if let (false, Some(tasks)) = (claude_account_error, tasks) {
-                                                                    claude_live_stdin = Some(pipe);
-                                                                    if tasks == 0 {
-                                                                        claude_reusable = true;
-                                                                        break;
-                                                                    }
-                                                                    // Background tasks report in this turn, and the user
-                                                                    // can still stop them.
-                                                                    background_deadline = tokio::time::Instant::now()
-                                                                        + claude_live::BACKGROUND_LIMIT;
-                                                                }
+                                                                emit_activity(
+                                                                    &req.state, &req.thread_id, &req.turn_id, "info",
+                                                                    "context-window.updated", "Claude usage updated", snapshot,
+                                                                );
                                                             }
+                                                            let tasks = claude_session.as_ref().is_some_and(|s| !s.background_tasks.is_empty());
+                                                            claude_live_stdin = Some(pipe);
+                                                            if tasks && waits_for_tasks && !claude_account_error {
+                                                                // Background tasks report in this turn. Until then the user
+                                                                // can stop them, and Claude still takes steers.
+                                                                claude_waited_for_tasks = true;
+                                                                background_deadline =
+                                                                    tokio::time::Instant::now() + claude_live::BACKGROUND_LIMIT;
+                                                            } else if claude_waited_for_tasks || claude_account_error {
+                                                                close_claude_input(
+                                                                    &mut claude_live_stdin,
+                                                                    &mut steer_rx,
+                                                                    &mut tasks_rx,
+                                                                    &mut claude_unanswered,
+                                                                )
+                                                                .await;
+                                                            } else {
+                                                                // Background tasks go on without the turn.
+                                                                claude_may_leave = true;
+                                                            }
+                                                        } else {
+                                                            claude_live_stdin = Some(pipe);
                                                         }
+                                                    }
+                                                    if claude_unanswered.is_empty() {
+                                                        // The turn ends here, or goes on with the background tasks.
                                                     } else if stream_error.is_none() {
                                                         // A steered follow-up comes next: seal this answer as its
                                                         // own message so the follow-up lands after the steer.
@@ -7120,15 +7364,23 @@ async fn run_live_provider_turn(mut req: LiveTurnRequest) {
         turn_accounting = claude_session
             .as_mut()
             .map(|session| session.usage.finish_turn());
-        claude_cut_off = provider == "claudeAgent" && claude_was_cut_off(turn_accounting.as_ref());
+        claude_cut_off = provider == "claudeAgent"
+            && !(claude_reusable && claude_answered)
+            && (!claude_answered || claude_was_cut_off(turn_accounting.as_ref()));
         let finished = !interrupted && stream_error.is_none() && !claude_cut_off;
         let ended = match (interrupted || claude_cut_off, finished) {
             (true, _) => "stopped",
             (_, true) => "completed",
             _ => "failed",
         };
-        for notice in claude_notices.finish(ended) {
-            emit_notice(&req, notice);
+        let works_on = claude_reusable
+            && claude_session
+                .as_ref()
+                .is_some_and(|session| !session.background_tasks.is_empty());
+        if !works_on {
+            for notice in claude_notices.finish(ended) {
+                emit_notice(&req, notice);
+            }
         }
         for row in claude_calls.close(finished) {
             emit_tool_row(&req.state, &req.thread_id, &req.turn_id, row);
@@ -7146,12 +7398,12 @@ async fn run_live_provider_turn(mut req: LiveTurnRequest) {
         let died_idle = reused_claude
             && !interrupted
             && !claude_reusable
-            && claude_results_seen == 0
+            && !claude_answered
             && !claude_sealed_output
             && accumulated_text.trim().is_empty();
         if let (true, false, Some(stdin), Some(lines), Some(mut session)) = (
             claude_reusable,
-            failed_before_output,
+            failed_before_output && !works_on && !woken,
             claude_live_stdin.take(),
             stdout_lines.take(),
             claude_session.take(),
@@ -7168,6 +7420,7 @@ async fn run_live_provider_turn(mut req: LiveTurnRequest) {
                 stderr,
                 stderr_task,
                 session,
+                background: None,
             });
             break;
         }
@@ -7178,6 +7431,9 @@ async fn run_live_provider_turn(mut req: LiveTurnRequest) {
         }
         let _ = stderr_task.await;
         stderr_text = stderr.take();
+        if woken {
+            break;
+        }
         if died_idle {
             continue;
         }
@@ -7217,13 +7473,20 @@ async fn run_live_provider_turn(mut req: LiveTurnRequest) {
         break;
     }
     let finished = !interrupted && stream_error.is_none() && !claude_cut_off;
-    child_streams.flush(
-        &req.state,
-        finished,
-        &seal_segment_message,
-        &emit_reasoning_activity,
-        &emit_activity,
-    );
+    // What runs in the background goes on while the thread waits for its next turn.
+    let works_on = settled_claude
+        .as_ref()
+        .is_some_and(|process| !process.session.background_tasks.is_empty());
+    if !works_on {
+        child_streams.flush(
+            &req.state,
+            finished,
+            &seal_segment_message,
+            &emit_reasoning_activity,
+            &emit_activity,
+        );
+        subagents.settle_all(&req.state, if finished { "completed" } else { "stopped" });
+    }
 
     let reasoning_status = if finished { "completed" } else { "failed" };
     if let Some(row) = reasoning.settle(reasoning_status) {
@@ -7231,7 +7494,7 @@ async fn run_live_provider_turn(mut req: LiveTurnRequest) {
     }
 
     if provider == "claudeAgent" {
-        claude_processes.keep_agents(&req.thread_id, claude_generation, claude_agents);
+        claude_processes.keep_agents(&req.thread_id, claude_generation, claude_agents.clone());
     }
 
     // The conversation was dropped (stop, revert, delete) while this turn ran, so neither its
@@ -7263,6 +7526,7 @@ async fn run_live_provider_turn(mut req: LiveTurnRequest) {
             if finished
                 && !conversation_dropped
                 && !claude_compacted
+                && !works_on
                 && ordinary_prompt
                 && !claude_tasks.is_unfinished()
                 && compactions.observe(&req.thread_id, used, threshold)
@@ -7277,6 +7541,18 @@ async fn run_live_provider_turn(mut req: LiveTurnRequest) {
                 compactions.start(&req.thread_id, launch, cut, model);
             }
         }
+        process.background = Some(Box::new(claude_live::Background {
+            turn: req.without_prompt(),
+            subagents,
+            children: child_streams,
+            notices: claude_notices,
+            calls: claude_calls,
+            agents: claude_agents,
+            requests: claude_task_requests,
+            monitor_events,
+            skipped: skipped_lines,
+            opening: None,
+        }));
         claude_live::park(&req.state, &req.thread_id, process);
     }
 

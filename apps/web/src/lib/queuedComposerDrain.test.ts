@@ -646,14 +646,17 @@ describe("queued composer drain watcher", () => {
         .draftsByThreadId[scopeLocalThread(THREAD_ID)]?.queuedTurns.map(({ id }) => id),
     ).toEqual(["queued-2"]);
 
-    seedThread(
-      makeThread({
-        id: THREAD_ID,
-        session: makeSession("running", LIVE_TURN_ID),
-      }),
-    );
-    await flushDrain();
-    expect(dispatch).toHaveBeenCalledTimes(1);
+    // The session starts before it names its turn.
+    for (const session of [
+      makeSession("connecting"),
+      makeSession("running"),
+      makeSession("ready"),
+      makeSession("running", LIVE_TURN_ID),
+    ]) {
+      seedThread(makeThread({ id: THREAD_ID, session }));
+      await flushDrain();
+      expect(dispatch).toHaveBeenCalledTimes(1);
+    }
 
     seedThread(
       makeThread({

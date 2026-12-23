@@ -526,14 +526,8 @@ fn parse_js_int(text: &str) -> Option<i64> {
 /// TypeScript `saint_read_thread`.
 fn read_thread(state: &Arc<AppState>, args: &Value) -> ToolResult {
     let thread_id = super::tool_input::required_string(args, "threadId")?;
-    let thread = state
-        .db
-        .as_ref()
-        .ok_or_else(|| ToolFailure::Text("DB unavailable".into()))?
-        .lock()
-        .map_err(|_| ToolFailure::Text("Database lock poisoned".into()))?
-        .get_thread_json(&thread_id)
-        .map_err(|e| ToolFailure::Text(e.to_string()))?
+    // The lock is released first: whose thread it is, is read from the database too.
+    let thread = db_read(state, |db| db.get_thread_json(&thread_id))?
         .filter(|_| super::thread_visible(state, &thread_id))
         .ok_or_else(|| ToolFailure::Text(format!("Thread \"{thread_id}\" was not found.")))?;
     summarize_thread_detail(&thread, args)
@@ -1142,5 +1136,56 @@ mod tests {
             status(json!({"latestTurn": {"state": "completed"}})),
             "idle"
         );
+    }
+
+    #[test]
+    fn a_client_scoped_server_reads_a_thread_without_locking_itself() {
+        let (state, tmp) = test_state();
+        let now = crate::rpc::features::now_iso();
+        {
+            let db = state.db.as_ref().unwrap().lock().unwrap();
+            let root = tmp.to_string_lossy();
+            db.upsert_project(
+                "p-1", "project", "Proj", &root, None, "[]", false, None, &now, &now,
+            )
+            .unwrap();
+            db.upsert_thread(
+                "t-1",
+                "p-1",
+                "Mine",
+                r#"{"provider":"codex","model":"gpt-5.4"}"#,
+                "approval-required",
+                "default",
+                None,
+                None,
+                "local",
+                &now,
+                &now,
+            )
+            .unwrap();
+            db.connection()
+                .execute(
+                    "UPDATE projection_projects SET owner_client_id = 'desk-a'",
+                    [],
+                )
+                .unwrap();
+        }
+        // On its own thread: a second lock would wait forever, and take the test run with it.
+        let read = |desk: &'static str| {
+            let state = state.clone();
+            let (done, result) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let read = || read_thread(&state, &json!({ "threadId": "t-1" }));
+                let title = agent_gateway::CALLER_SCOPE
+                    .sync_scope(Some(desk.to_string()), read)
+                    .map(|thread| thread["title"].clone());
+                let _ = done.send(title.ok());
+            });
+            result
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("reading a thread must not lock the database twice")
+        };
+        assert_eq!(read("desk-a"), Some(json!("Mine")));
+        assert_eq!(read("desk-b"), None);
     }
 }

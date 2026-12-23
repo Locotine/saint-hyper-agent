@@ -83,8 +83,8 @@ pub(super) async fn dispatch(
     Ok(json!({ "sequence": sequence }))
 }
 
-/// Asks the turn that runs the subagent `thread` to end it. False when `thread` is not a
-/// subagent of a running turn.
+/// Asks the agent that runs the subagent `thread` to end it. False when `thread` is not a
+/// subagent of a running agent.
 pub(super) async fn stop_subagent(state: &Arc<AppState>, thread: &str) -> bool {
     let Some((owner, agent)) = owner_of(state, thread) else {
         return false;
@@ -106,7 +106,23 @@ fn owner_of(state: &AppState, thread: &str) -> Option<(String, String)> {
     Some((owner.to_string(), agent.to_string()))
 }
 
-/// False when `owner` has no turn that takes the command. A refusal is shown on `thread`.
+/// Hands a command to the thread's turn, or to the Claude process that waits for the next one.
+pub(super) async fn control(
+    state: &AppState,
+    thread: &str,
+    command: TaskCommand,
+) -> Option<oneshot::Receiver<Outcome>> {
+    let runtime = &state.turn_runtime;
+    let turn = runtime.control_task(thread, command.clone()).await;
+    if turn.is_some() {
+        return turn;
+    }
+    // Without a background task there is nothing to stop.
+    let takes = matches!(command, TaskCommand::Ask(_)) || runtime.works_in_background(thread);
+    takes.then(|| state.claude_processes.control(thread, command))?
+}
+
+/// False when nothing of `owner` takes the command. A refusal is shown on `thread`.
 async fn send(
     state: &Arc<AppState>,
     owner: &str,
@@ -115,7 +131,7 @@ async fn send(
     kind: &'static str,
     summary: &'static str,
 ) -> bool {
-    let Some(answer) = state.turn_runtime.control_task(owner, command).await else {
+    let Some(answer) = control(state, owner, command).await else {
         return false;
     };
     let (state, thread) = (state.clone(), thread.to_string());
@@ -273,7 +289,7 @@ mod tests {
     };
     use super::*;
 
-    /// Launches a background agent, answers, and ends once its input closes.
+    /// Launches a background agent, answers, and speaks up when the agent was stopped.
     const FAKE_CLAUDE: &str = r#"#!/usr/bin/env python3
 import json, sys
 log = open(__file__ + ".log", "a")
@@ -301,7 +317,9 @@ for line in sys.stdin:
         system("task_notification", task_id="k1", tool_use_id="tu", status="stopped")
         system("background_tasks_changed", tasks=[])
     out({"type": "control_response", "response": answer})
-say("the agent was stopped")
+    if request["subtype"] == "stop_task" and answer["subtype"] == "success":
+        system("init")
+        say("the agent was stopped")
 "#;
 
     const FAKE_CODEX: &str = r#"#!/usr/bin/env python3
@@ -348,8 +366,12 @@ for line in sys.stdin:
             "full-access",
         );
         f.send("go", json!({})).await;
-        // The answer came; the turn waits for the agent.
-        f.wait("usage", |f| f.log("control").len() == 1).await;
+        // The turn is over; the agent works on.
+        f.wait("the answer", |f| completed(f).len() == 1).await;
+        f.wait("the agent", |f| {
+            f.state.turn_runtime.works_in_background(THREAD)
+        })
+        .await;
         let kid = format!("subagent:{THREAD}:tu");
         command(
             &f,
@@ -366,19 +388,16 @@ for line in sys.stdin:
                 && f.payloads("provider.task.stop.failed") == [json!({ "detail": "not this one" })]
         })
         .await;
-        assert!(completed(&f).is_empty());
         command(
             &f,
             json!({ "type": "thread.turn.interrupt", "threadId": kid }),
         )
         .await;
-        f.wait("end", |f| !completed(f).is_empty()).await;
-        assert_eq!(completed(&f)[0]["state"], "completed");
-        let sent = f.log("control");
-        assert_eq!(
-            sent.last().unwrap().1,
-            json!({ "subtype": "stop_task", "task_id": "k1" })
-        );
+        // Claude reports it in a turn of its own.
+        f.wait("the report", |f| completed(f).len() == 2).await;
+        assert_eq!(completed(&f)[1]["state"], "completed");
+        let stop = json!({ "subtype": "stop_task", "task_id": "k1" });
+        assert!(f.log("control").iter().any(|(_, sent)| *sent == stop));
         {
             let db = f.state.db.as_ref().unwrap().lock().unwrap();
             let messages = db.list_thread_messages_json(THREAD).unwrap();

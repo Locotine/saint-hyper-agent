@@ -697,6 +697,7 @@ pub async fn poll_watched_pull_requests_once(state: &AppState) {
                 }
                 let cmd = json!({
                     "type": "thread.turn.start",
+                    "waitsForTasks": true,
                     "commandId": command_id,
                     "threadId": row.thread_id,
                     "message": {

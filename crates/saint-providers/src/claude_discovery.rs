@@ -28,13 +28,47 @@ pub const PROBE_ARGS: &[&str] = &[
 ];
 
 const INITIALIZE_REQUEST_ID: &str = "saint-discovery-initialize";
+const USAGE_REQUEST_ID: &str = "saint-discovery-usage";
+
+/// How long a session that may have renewed its login lives on. The renewed refresh token works
+/// once; stopping Claude before it is stored would leave the saved login dead.
+const LOGIN_SETTLE: Duration = Duration::from_secs(10);
 
 /// Spawns `cmd` (already carrying binary, args, env and cwd), sends the `initialize` control
 /// request, and returns the control response payload. The process tree is always stopped.
 pub async fn run_initialize_probe(
-    mut cmd: tokio::process::Command,
+    cmd: tokio::process::Command,
     timeout: Duration,
 ) -> Result<Value, String> {
+    let line = initialize_request_line();
+    run_probe(cmd, &line, INITIALIZE_REQUEST_ID, timeout, Duration::ZERO).await
+}
+
+/// Asks a session that sends no prompt what is left of the account's limits.
+pub async fn run_usage_probe(
+    cmd: tokio::process::Command,
+    timeout: Duration,
+) -> Result<Value, String> {
+    let usage = json!({
+        "type": "control_request",
+        "request_id": USAGE_REQUEST_ID,
+        // Without the scan of local transcripts.
+        "request": { "subtype": "get_usage", "skip_behaviors": true },
+    });
+    let lines = format!("{}{usage}\n", initialize_request_line());
+    run_probe(cmd, &lines, USAGE_REQUEST_ID, timeout, LOGIN_SETTLE).await
+}
+
+/// Writes `requests` and returns the answer to the one called `request_id`. After an answer the
+/// process lives on in the background for `settle`.
+async fn run_probe(
+    mut cmd: tokio::process::Command,
+    requests: &str,
+    request_id: &str,
+    timeout: Duration,
+    settle: Duration,
+) -> Result<Value, String> {
+    let what = request_name(request_id);
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -66,48 +100,63 @@ pub async fn run_initialize_probe(
             tail
         });
 
-        let line = initialize_request_line();
         stdin
-            .write_all(line.as_bytes())
+            .write_all(requests.as_bytes())
             .await
-            .map_err(|e| format!("Failed to write Claude initialize request: {e}"))?;
+            .map_err(|e| format!("Failed to write Claude {what} request: {e}"))?;
         stdin.flush().await.ok();
 
         let mut lines = BufReader::new(stdout).lines();
         let outcome = tokio::time::timeout(timeout, async {
             while let Ok(Some(raw)) = lines.next_line().await {
-                if let Some(result) = parse_control_response(&raw) {
+                if let Some(result) = parse_response(&raw, request_id) {
                     return Some(result);
                 }
             }
             None
         })
         .await;
-        drop(stdin);
         match outcome {
-            Ok(Some(result)) => result,
+            Ok(Some(result)) => Ok((result, stdin, lines)),
             Ok(None) => {
                 tree.kill();
                 let _ = child.start_kill();
                 let tail = stderr_task.await.unwrap_or_default();
                 let tail = tail.trim();
                 Err(if tail.is_empty() {
-                    "Claude CLI exited before answering the initialize request.".to_string()
+                    format!("Claude CLI exited before answering the {what} request.")
                 } else {
-                    format!("Claude CLI exited before answering the initialize request: {tail}")
+                    format!("Claude CLI exited before answering the {what} request: {tail}")
                 })
             }
             Err(_) => Err(format!(
-                "Claude CLI did not answer the initialize request within {}s.",
+                "Claude CLI did not answer the {what} request within {}s.",
                 timeout.as_secs()
             )),
         }
     }
     .await;
 
-    tree.kill();
-    let _ = child.start_kill();
-    let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
+    let (result, open) = match result {
+        Ok((result, stdin, lines)) => (result, Some((stdin, lines))),
+        Err(error) => (Err(error), None),
+    };
+    let settles = open.is_some() && !settle.is_zero();
+    let stop = async move {
+        if let Some((_stdin, mut lines)) = open.filter(|_| settles) {
+            // A full pipe would block it.
+            let drain = async { while let Ok(Some(_)) = lines.next_line().await {} };
+            let _ = tokio::time::timeout(settle, drain).await;
+        }
+        tree.kill();
+        let _ = child.start_kill();
+        let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
+    };
+    if settles {
+        tokio::spawn(stop);
+    } else {
+        stop.await;
+    }
     result
 }
 
@@ -125,12 +174,25 @@ pub fn initialize_request_line() -> String {
 
 /// Returns the initialize outcome when `line` is the matching control response.
 pub fn parse_control_response(line: &str) -> Option<Result<Value, String>> {
+    parse_response(line, INITIALIZE_REQUEST_ID)
+}
+
+fn request_name(request_id: &str) -> &'static str {
+    if request_id == USAGE_REQUEST_ID {
+        "usage"
+    } else {
+        "initialize"
+    }
+}
+
+fn parse_response(line: &str, request_id: &str) -> Option<Result<Value, String>> {
+    let what = request_name(request_id);
     let value: Value = serde_json::from_str(line.trim()).ok()?;
     if value.get("type").and_then(Value::as_str) != Some("control_response") {
         return None;
     }
     let response = value.get("response")?;
-    if response.get("request_id").and_then(Value::as_str) != Some(INITIALIZE_REQUEST_ID) {
+    if response.get("request_id").and_then(Value::as_str) != Some(request_id) {
         return None;
     }
     match response.get("subtype").and_then(Value::as_str) {
@@ -138,8 +200,8 @@ pub fn parse_control_response(line: &str) -> Option<Result<Value, String>> {
         _ => Some(Err(response
             .get("error")
             .and_then(Value::as_str)
-            .map(|e| format!("Claude initialize failed: {e}"))
-            .unwrap_or_else(|| "Claude initialize failed.".to_string()))),
+            .map(|e| format!("Claude {what} failed: {e}"))
+            .unwrap_or_else(|| format!("Claude {what} failed.")))),
     }
 }
 

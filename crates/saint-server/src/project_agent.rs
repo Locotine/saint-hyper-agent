@@ -4174,6 +4174,7 @@ mod tests {
                             image_attachments: vec![],
                             all_attachment_paths: vec![],
                             cwd: None,
+                            waits_for_tasks: true,
                             dispatch_origin: None,
                             source_proposed_plan: None,
                         },

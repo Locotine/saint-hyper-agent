@@ -52,6 +52,8 @@ pub struct QueuedTurnItem {
     pub dispatch_origin: Option<String>,
     /// The proposed plan the turn implements.
     pub source_proposed_plan: Option<Value>,
+    /// The turn ends only when its background tasks have.
+    pub waits_for_tasks: bool,
 }
 
 pub struct ActiveTurnControl {
@@ -177,6 +179,8 @@ pub struct ThreadTurnRuntime {
     /// mode it was allowed in and when it was last used. Codex runs one process per turn, so
     /// its own memory of the answer ends with the turn.
     session_grants: std::sync::Mutex<HashMap<String, (String, std::time::Instant)>>,
+    /// Threads whose agent has background tasks at work between two turns.
+    background: std::sync::Mutex<HashSet<String>>,
 }
 
 /// How long an unused session-wide approval lasts, like an idle provider session.
@@ -230,6 +234,32 @@ impl ThreadTurnRuntime {
 
     pub(crate) async fn active_thread_ids(&self) -> std::collections::HashSet<String> {
         self.active_turns.lock().await.keys().cloned().collect()
+    }
+
+    /// The threads that work without a turn.
+    pub(crate) fn background_thread_ids(&self) -> HashSet<String> {
+        let background = self.background.lock();
+        background.unwrap_or_else(|held| held.into_inner()).clone()
+    }
+
+    pub(crate) fn works_in_background(&self, thread_id: &str) -> bool {
+        self.background_thread_ids().contains(thread_id)
+    }
+
+    pub(crate) async fn set_background(&self, state: &AppState, thread_id: &str, works: bool) {
+        // Held, so a turn that ends meanwhile sees the change.
+        let turns = self.active_turns.lock().await;
+        let busy = {
+            let background = self.background.lock();
+            let mut background = background.unwrap_or_else(|held| held.into_inner());
+            if works {
+                background.insert(thread_id.to_string());
+            } else {
+                background.remove(thread_id);
+            }
+            !background.is_empty()
+        };
+        state.keep_awake.set_busy(busy || !turns.is_empty());
     }
 
     pub async fn has_active_turn(&self, thread_id: &str) -> bool {
@@ -339,7 +369,9 @@ impl ThreadTurnRuntime {
         {
             if let Some(turn) = turns.remove(thread_id) {
                 turn.close_pending(state, thread_id);
-                state.keep_awake.set_busy(!turns.is_empty());
+                state
+                    .keep_awake
+                    .set_busy(!turns.is_empty() || !self.background_thread_ids().is_empty());
             }
         }
     }
@@ -362,7 +394,9 @@ impl ThreadTurnRuntime {
             let _ = tx.send(());
         }
         turn.close_pending(state, thread_id);
-        state.keep_awake.set_busy(!turns.is_empty());
+        state
+            .keep_awake
+            .set_busy(!turns.is_empty() || !self.background_thread_ids().is_empty());
         true
     }
 

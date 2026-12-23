@@ -109,12 +109,7 @@ impl ClaudeRequests {
                 crate::proposed_plans::propose(asker.state, asker.thread_id, asker.turn_id, plan);
                 return now(deny(PLAN_CAPTURED));
             }
-            _ if asker.runtime_mode == "full-access"
-                || allow_all
-                || tool
-                    .strip_prefix("mcp__saint__")
-                    .is_some_and(|tool| asker.saint_tools.allow(tool)) =>
-            {
+            _ if is_allowed(asker, allow_all, tool) => {
                 return now(json!({ "behavior": "allow", "updatedInput": input }));
             }
             _ => Kind::Approval {
@@ -174,6 +169,19 @@ impl ClaudeRequests {
             },
         );
         None
+    }
+
+    /// Whether a request waits for the user.
+    pub fn is_open(&self) -> bool {
+        !self.open.is_empty()
+    }
+
+    /// Refuses what still waits for the user.
+    pub fn refuse_all(&mut self) -> Vec<String> {
+        self.waiting = JoinSet::new();
+        let open = self.open.drain();
+        open.map(|(control_id, open)| permission(&control_id, &open.tool_use_id, deny(CANCELLED)))
+            .collect()
     }
 
     /// Waits for the user to answer a request; never returns while none is open.
@@ -265,6 +273,34 @@ impl Reply {
             self.activity,
         );
     }
+}
+
+fn is_allowed(asker: Asker<'_>, allow_all: bool, tool: &str) -> bool {
+    let saint = tool.strip_prefix("mcp__saint__");
+    asker.runtime_mode == "full-access"
+        || allow_all
+        || saint.is_some_and(|tool| asker.saint_tools.allow(tool))
+}
+
+/// The answer to a request that comes between two turns; `None` when it takes one.
+pub(super) fn answer_without_turn(
+    asker: Asker<'_>,
+    allow_all: bool,
+    line: &Value,
+) -> Option<String> {
+    let request = &line["request"];
+    let tool = request["tool_name"].as_str().unwrap_or("tool");
+    let allowed = request["subtype"] == "can_use_tool"
+        && !is_client_surfaced_tool(tool)
+        && is_allowed(asker, allow_all, tool);
+    let result = json!({ "behavior": "allow", "updatedInput": request["input"] });
+    allowed.then(|| {
+        permission(
+            line["request_id"].as_str().unwrap_or_default(),
+            &request["tool_use_id"],
+            result,
+        )
+    })
 }
 
 fn deny(message: &str) -> Value {

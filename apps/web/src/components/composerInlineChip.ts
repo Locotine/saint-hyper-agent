@@ -98,7 +98,8 @@ export const COMPOSER_INLINE_CHIP_INLINE_ICON_CLASS_NAME = cn(
   COMPOSER_INLINE_CHIP_TOKEN_ICON_CLASS_NAME,
   COMPOSER_INLINE_CHIP_ICON_LABEL_GAP_CLASS_NAME,
 );
-export const COMPOSER_INLINE_CHIP_LABEL_CLASS_NAME = "inline select-none";
+// Follows its chip: not selectable in the composer, selectable in the chat.
+export const COMPOSER_INLINE_CHIP_LABEL_CLASS_NAME = "inline";
 
 // ── Agent token (per-model color is set inline at render time) ─────────
 export const COMPOSER_INLINE_AGENT_CHIP_CLASS_NAME = cn(
@@ -135,8 +136,20 @@ export function resolveAgentChipColor(color: string | undefined): AgentChipColor
 // ── Sent-message echoes (timeline) ────────────────────────────────────
 // Mirror the in-composer chip exactly (plain, accent color, no fill) so a sent
 // skill/file/folder token reads identically to how it looked while typing.
-export const COMPOSER_INLINE_SKILL_CHIP_CLASS_NAME = COMPOSER_EDITOR_INLINE_CHIP_CLASS_NAME;
-export const COMPOSER_INLINE_MENTION_CHIP_CLASS_NAME = COMPOSER_EDITOR_INLINE_CHIP_CLASS_NAME;
+/** Chips in the chat are text: a selection covers them and a copy keeps their words. In the
+ *  composer they stay one unselectable token. */
+export const CHAT_INLINE_CHIP_SELECTION_CLASS_NAME = "select-text";
+/** The same for chips with a box of their own. WebKit copies a line break around every
+ *  `inline-flex` box, so in the chat they lay out as `inline-block`. */
+export const CHAT_INLINE_BOX_CHIP_CLASS_NAME = cn(
+  CHAT_INLINE_CHIP_SELECTION_CLASS_NAME,
+  "inline-block [&>:first-child]:-my-1 [&>:first-child]:mr-0.5 [&>:first-child]:inline-block [&>:first-child]:align-middle [&>:first-child]:-translate-y-px",
+);
+export const COMPOSER_INLINE_SKILL_CHIP_CLASS_NAME = cn(
+  COMPOSER_EDITOR_INLINE_CHIP_CLASS_NAME,
+  CHAT_INLINE_CHIP_SELECTION_CLASS_NAME,
+);
+export const COMPOSER_INLINE_MENTION_CHIP_CLASS_NAME = COMPOSER_INLINE_SKILL_CHIP_CLASS_NAME;
 export const COMPOSER_INLINE_MENTION_CHIP_ICON_CLASS_NAME =
   COMPOSER_INLINE_CHIP_INLINE_ICON_CLASS_NAME;
 
@@ -146,7 +159,7 @@ export const COMPOSER_INLINE_MENTION_CHIP_ICON_CLASS_NAME =
 export const COMPOSER_INLINE_MENTION_CHIP_INTERACTIVE_CLASS_NAME = composerInlineChipClassName({
   fill: "plain",
   tone: "accent",
-  className: "cursor-pointer text-left hover:underline",
+  className: cn("cursor-pointer text-left hover:underline", CHAT_INLINE_CHIP_SELECTION_CLASS_NAME),
 });
 
 // ── Composer attachment chips (image / selection / terminal context) ──

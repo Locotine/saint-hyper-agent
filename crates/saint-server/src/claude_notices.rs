@@ -519,16 +519,30 @@ impl ClaudeNotices {
     /// Ends what cannot outlive the turn. `status` is how the turn ended: `completed`,
     /// `failed` or `stopped`.
     pub fn finish(&mut self, status: &str) -> Vec<Notice> {
-        let mut out = Vec::new();
-        if std::mem::take(&mut self.compacting) {
-            out.push(compaction("Context compaction failed", "failed"));
-        }
+        let mut out = self.finish_compaction();
         for (id, task) in self.tasks.drain() {
             if task.foreground && !self.background.contains(&id) {
                 out.push(task_completed(&id, &task, status, None, &Value::Null));
             }
         }
         out
+    }
+
+    /// Ends every task, because Claude is gone.
+    pub fn abandon(&mut self) -> Vec<Notice> {
+        let mut out = self.finish_compaction();
+        let tasks = self.tasks.drain();
+        out.extend(
+            tasks.map(|(id, task)| task_completed(&id, &task, "stopped", None, &Value::Null)),
+        );
+        self.background.clear();
+        out
+    }
+
+    fn finish_compaction(&mut self) -> Vec<Notice> {
+        let failed = std::mem::take(&mut self.compacting);
+        let notice = failed.then(|| compaction("Context compaction failed", "failed"));
+        notice.into_iter().collect()
     }
 }
 

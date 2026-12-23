@@ -27,6 +27,8 @@ use crate::{rpc::server_and_provider::load_settings, rpc_ws::RpcError, AppState}
 const CACHE_TTL_OK: Duration = Duration::from_secs(5 * 60);
 const CACHE_TTL_DEGRADED: Duration = Duration::from_secs(60);
 const LOCAL_ARCHIVE_CACHE_TTL: Duration = Duration::from_secs(30);
+/// How long a Claude session may take to report usage.
+const CLAUDE_SESSION_TIMEOUT: Duration = Duration::from_secs(20);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(12);
 const KEYRING_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
 
@@ -596,7 +598,7 @@ async fn fetch_target_usage_cached(
     let stale = snapshot["stale"].as_bool().unwrap_or(false);
     let ttl = if stale {
         Duration::from_secs(0)
-    } else if matches!(status, "error" | "needs-auth") {
+    } else if status == "error" {
         CACHE_TTL_DEGRADED
     } else {
         CACHE_TTL_OK
@@ -923,6 +925,60 @@ fn parse_claude_usage_response(
     )
 }
 
+/// The usage a short Claude session reports. Saint never renews a Claude login itself: a renewal
+/// that is cut off makes the saved login useless. The session owns its token and renews it.
+async fn fetch_claude_session_usage(
+    state: &AppState,
+    target: &UsageTarget,
+    local_lines: &[Value],
+) -> Option<Value> {
+    let id = &target.instance_id;
+    let (binary, _) =
+        crate::rpc::orchestration::resolve_configured_binary(state, "claudeAgent", id)?;
+    let mut environment: Vec<(String, String)> = target.env_overrides.clone().into_iter().collect();
+    environment.sort();
+    let mut command = crate::provider_runtime::build_spawn_command(&binary);
+    command
+        .env_remove("CLAUDECODE")
+        .env("HOME", &state.config.home_dir)
+        .env("ENABLE_CLAUDEAI_MCP_SERVERS", "false")
+        .args(saint_providers::claude_discovery::PROBE_ARGS)
+        .args(["--settings", r#"{"disableAllHooks":true}"#])
+        .envs(environment.iter().map(|(name, value)| (name, value)));
+    if state.config.home_dir.is_dir() {
+        command.current_dir(&state.config.home_dir);
+    }
+    let config_dir = target.home_path.as_deref().map(Path::new);
+    let home = &state.config.home_dir;
+    crate::provider_runtime::apply_claude_process_env(
+        &mut command,
+        home,
+        config_dir,
+        &environment,
+        false,
+    );
+    let answer =
+        saint_providers::claude_discovery::run_usage_probe(command, CLAUDE_SESSION_TIMEOUT).await;
+    let usage = match answer {
+        Ok(usage) => usage,
+        Err(error) => {
+            tracing::warn!(account = %id, %error, "a Claude session could not report usage");
+            return None;
+        }
+    };
+    if usage["rate_limits_available"] != true || !usage["rate_limits"].is_object() {
+        return None;
+    }
+    let plan = usage["subscription_type"].as_str().map(title_case);
+    let limits = &usage["rate_limits"];
+    Some(parse_claude_usage_response(
+        limits,
+        plan,
+        id,
+        local_lines.to_vec(),
+    ))
+}
+
 async fn fetch_claude_usage(state: &AppState, target: &UsageTarget) -> Value {
     let source = "claude-oauth-usage";
     let local_dir = target
@@ -957,6 +1013,9 @@ async fn fetch_claude_usage(state: &AppState, target: &UsageTarget) -> Value {
     let candidates =
         resolve_claude_creds(&state.config.home_dir, target.home_path.as_deref()).await;
     if candidates.is_empty() {
+        if let Some(usage) = fetch_claude_session_usage(state, target, &local_lines).await {
+            return usage;
+        }
         return build_snapshot(
             "claudeAgent",
             Some(&target.instance_id),
@@ -973,6 +1032,8 @@ async fn fetch_claude_usage(state: &AppState, target: &UsageTarget) -> Value {
 
     let client = usage_client();
     let mut last_error: Option<Value> = None;
+    // A saved token was expired or refused, which does not mean that nobody is signed in.
+    let mut token_unusable = false;
 
     for creds in candidates {
         if !creds.scopes.is_empty() && !creds.scopes.iter().any(|s| s == "user:profile") {
@@ -993,6 +1054,7 @@ async fn fetch_claude_usage(state: &AppState, target: &UsageTarget) -> Value {
             continue;
         }
         if creds.expires_at_ms.is_some_and(|exp| exp <= now_ms()) {
+            token_unusable = true;
             continue;
         }
 
@@ -1041,6 +1103,7 @@ async fn fetch_claude_usage(state: &AppState, target: &UsageTarget) -> Value {
             Ok(r) => {
                 let status = r.status().as_u16();
                 if status == 401 || status == 403 {
+                    token_unusable = true;
                     continue;
                 }
                 if status == 429 {
@@ -1131,6 +1194,11 @@ async fn fetch_claude_usage(state: &AppState, target: &UsageTarget) -> Value {
         }
     }
 
+    if token_unusable {
+        if let Some(usage) = fetch_claude_session_usage(state, target, &local_lines).await {
+            return usage;
+        }
+    }
     last_error.unwrap_or_else(|| {
         build_snapshot(
             "claudeAgent",
@@ -3750,6 +3818,56 @@ mod tests {
         assert_eq!(row["source"], "claude-project-transcripts");
         assert_eq!(row["usageLines"][0]["value"], "12 tokens");
         assert!(row.get("instanceId").is_none());
+        let _ = std::fs::remove_dir_all(tmp);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_expired_claude_token_is_not_a_missing_sign_in() {
+        use std::os::unix::fs::PermissionsExt;
+        if std::env::var("CLAUDE_CODE_OAUTH_TOKEN").is_ok_and(|v| !v.trim().is_empty()) {
+            return;
+        }
+        let (state, tmp) = crate::rpc::server_and_provider::tests::isolated_state();
+        let own = tmp.join("own");
+        std::fs::create_dir_all(&own).unwrap();
+        let login = json!({ "claudeAiOauth": { "accessToken": "old", "refreshToken": "r",
+            "expiresAt": 1, "scopes": ["user:profile"], "subscriptionType": "team" } });
+        std::fs::write(own.join(".credentials.json"), login.to_string()).unwrap();
+        let cli = tmp.join("claude");
+        let write_cli = |limits: &str| {
+            let script = format!(
+                r#"#!/bin/sh
+while read -r line; do
+  case "$line" in *get_usage*)
+    echo '{{"type":"control_response","response":{{"subtype":"success","request_id":"saint-discovery-usage","response":{limits}}}}}';;
+  esac
+done
+"#
+            );
+            std::fs::write(&cli, script).unwrap();
+            std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let mut settings = crate::rpc::server_and_provider::load_settings(&state);
+        settings["providers"]["claudeAgent"]["binaryPath"] = json!(cli);
+        crate::rpc::server_and_provider::save_settings(&state, &settings).unwrap();
+        let target = UsageTarget {
+            provider: "claudeAgent".into(),
+            instance_id: "claudeAgent".into(),
+            home_path: Some(own.to_string_lossy().into_owned()),
+            env_overrides: HashMap::new(),
+        };
+        write_cli(
+            r#"{"subscription_type":"team","rate_limits_available":true,"rate_limits":{"five_hour":{"utilization":19},"seven_day":{"utilization":39}}}"#,
+        );
+        let usage = fetch_claude_usage(&state, &target).await;
+        assert_eq!(usage["status"], "ok");
+        assert_eq!(usage["planName"], "Team");
+        assert_eq!(usage["limits"][0]["usedPercent"], 19.0);
+        assert_eq!(usage["limits"][1]["window"], "Weekly");
+        write_cli(r#"{"rate_limits_available":false,"rate_limits":null}"#);
+        let usage = fetch_claude_usage(&state, &target).await;
+        assert_eq!(usage["status"], "needs-auth");
         let _ = std::fs::remove_dir_all(tmp);
     }
 

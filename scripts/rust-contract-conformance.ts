@@ -532,7 +532,23 @@ async function seedFixtures(
     worktreePath: null,
     createdAt,
   });
-  if (!projectOk || !groupOk || !threadOk) return null;
+  // Every thread list must stay readable with a handed off thread in it.
+  const handoffOk = await dispatchSeed({
+    type: "thread.handoff.create",
+    commandId: crypto.randomUUID(),
+    threadId: `${threadId}-handoff`,
+    sourceThreadId: threadId,
+    projectId,
+    title: "Conformance handoff",
+    modelSelection: MODEL_SELECTION,
+    runtimeMode: "full-access",
+    interactionMode: "default",
+    branch: null,
+    worktreePath: null,
+    importedMessages: [],
+    createdAt,
+  });
+  if (!projectOk || !groupOk || !threadOk || !handoffOk) return null;
 
   const autoRes = await callWithValue(
     "seed automation.create",

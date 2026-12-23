@@ -377,7 +377,7 @@ const BUILT_IN_MODEL_SLUGS_BY_PROVIDER: Record<ProviderKind, ReadonlySet<string>
 };
 
 // Stored in place of a model or effort when Settings pins none ("Last used" / "Model default").
-// They match no model slug or effort level, so resolveDefaultModelSelection ignores them.
+// They name no model or effort level; resolveDefaultModelSelection treats them as unset.
 export const LAST_USED_MODEL_VALUE = "__last-used";
 export const MODEL_DEFAULT_EFFORT_VALUE = "__model-default";
 

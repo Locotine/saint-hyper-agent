@@ -2,6 +2,7 @@ import { TerminalIcon } from "~/lib/icons";
 
 import { cn } from "~/lib/utils";
 import {
+  CHAT_INLINE_BOX_CHIP_CLASS_NAME,
   COMPOSER_INLINE_CHIP_CLASS_NAME,
   COMPOSER_INLINE_CHIP_ICON_CLASS_NAME,
   COMPOSER_INLINE_CHIP_LABEL_CLASS_NAME,
@@ -12,6 +13,8 @@ interface TerminalContextInlineChipProps {
   label: string;
   tooltipText: string;
   expired?: boolean;
+  /** In the chat the label can be selected and copied; in the composer the chip is one token. */
+  selectable?: boolean;
 }
 
 export function TerminalContextInlineChip(props: TerminalContextInlineChipProps) {
@@ -25,6 +28,7 @@ export function TerminalContextInlineChip(props: TerminalContextInlineChipProps)
           <span
             className={cn(
               COMPOSER_INLINE_CHIP_CLASS_NAME,
+              props.selectable && CHAT_INLINE_BOX_CHIP_CLASS_NAME,
               expired && "border-destructive/35 bg-destructive/8 text-destructive",
             )}
             data-terminal-context-expired={expired ? "true" : undefined}

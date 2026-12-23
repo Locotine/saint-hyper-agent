@@ -12,7 +12,9 @@ import {
   resolveGitHubItemClickOpener,
   showLinkContextMenu,
 } from "~/lib/linkContextMenu";
+import { cn } from "~/lib/utils";
 import {
+  CHAT_INLINE_CHIP_SELECTION_CLASS_NAME,
   COMPOSER_INLINE_CHIP_INLINE_ICON_CLASS_NAME,
   COMPOSER_INLINE_LINK_CHIP_CLASS_NAME,
 } from "./composerInlineChip";
@@ -82,7 +84,7 @@ export function InlineLinkChip({
     return (
       <button
         type="button"
-        className={chipClassName}
+        className={cn(chipClassName, CHAT_INLINE_CHIP_SELECTION_CLASS_NAME)}
         title={url}
         onClick={onClick}
         onContextMenu={onContextMenu}

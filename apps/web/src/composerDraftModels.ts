@@ -4,6 +4,7 @@
 
 import {
   AUTO_EFFORT_VALUE,
+  CLAUDE_CODE_EFFORT_OPTIONS,
   ProviderInstanceId,
   ProviderKind,
   type ClaudeCodeEffort,
@@ -18,13 +19,17 @@ import {
   getDefaultModel,
   getModelCapabilities,
   getModelOptions,
-  hasEffortLevel,
   normalizeModelSlug,
   resolveModelSlugForProvider,
+  resolveNewestKnownClaudeFamilyModel,
   resolveSelectableModel,
   supportsAutoEffortRouting,
 } from "@saint/shared/model";
-import { resolveAppModelSelection } from "./appSettings";
+import {
+  LAST_USED_MODEL_VALUE,
+  MODEL_DEFAULT_EFFORT_VALUE,
+  resolveAppModelSelection,
+} from "./appSettings";
 import type {
   ComposerThreadDraftState,
   ModelSelectionByProviderInstance,
@@ -696,11 +701,42 @@ export function isDefaultModelProvider(provider: ProviderKind): provider is Defa
   return (DEFAULT_MODEL_PROVIDERS as readonly ProviderKind[]).includes(provider);
 }
 
+/** Whether a model is known to belong to the other provider Settings can pin a model for. */
+function isOtherProvidersModel(provider: DefaultModelProvider, model: string): boolean {
+  if (provider === "codex" && resolveNewestKnownClaudeFamilyModel(model) !== null) return true;
+  return DEFAULT_MODEL_PROVIDERS.some(
+    (other) => other !== provider && getModelOptions(other).some((option) => option.slug === model),
+  );
+}
+
+/**
+ * The effort Settings pins, if it can be sent. Settings offers the levels the provider reports
+ * for the model, which can be newer than the built-in catalog, so a level the catalog lacks is
+ * kept as long as the provider's options can carry it.
+ */
+function resolveDefaultEffort(
+  provider: DefaultModelProvider,
+  model: string,
+  effort: string | null | undefined,
+): string | null {
+  if (!effort || effort === MODEL_DEFAULT_EFFORT_VALUE) return null;
+  if (effort === AUTO_EFFORT_VALUE) {
+    const isCatalogModel = getModelOptions(provider).some((option) => option.slug === model);
+    return !isCatalogModel ||
+      supportsAutoEffortRouting(provider, getModelCapabilities(provider, model))
+      ? effort
+      : null;
+  }
+  return provider === "codex" || (CLAUDE_CODE_EFFORT_OPTIONS as readonly string[]).includes(effort)
+    ? effort
+    : null;
+}
+
 /**
  * The model selection every new chat starts with, from Settings' default provider, model and
- * effort; null when none is pinned (new chats then reuse the most recent model). A model the
- * provider does not offer, or an effort the model does not support, is dropped rather than
- * sent, so a stale setting cannot start a chat on something invalid.
+ * effort; null when none is pinned (new chats then reuse the most recent model). Settings lists
+ * the models the provider reports, so one the built-in catalog does not know yet is used as is;
+ * only a model of the other provider is ignored.
  */
 export function resolveDefaultModelSelection(input: {
   defaultProvider: ProviderKind;
@@ -708,16 +744,10 @@ export function resolveDefaultModelSelection(input: {
   defaultEffort?: string | null | undefined;
 }): ModelSelection | null {
   const provider = input.defaultProvider;
-  if (!isDefaultModelProvider(provider) || !input.defaultModel) return null;
   const model = input.defaultModel;
-  if (!getModelOptions(provider).some((option) => option.slug === model)) return null;
-  const caps = getModelCapabilities(provider, model);
-  const effort =
-    input.defaultEffort &&
-    (hasEffortLevel(caps, input.defaultEffort) ||
-      (input.defaultEffort === AUTO_EFFORT_VALUE && supportsAutoEffortRouting(provider, caps)))
-      ? input.defaultEffort
-      : null;
+  if (!isDefaultModelProvider(provider) || !model || model === LAST_USED_MODEL_VALUE) return null;
+  if (isOtherProvidersModel(provider, model)) return null;
+  const effort = resolveDefaultEffort(provider, model, input.defaultEffort);
   return provider === "claudeAgent"
     ? buildModelSelection(
         "claudeAgent",

@@ -11,7 +11,6 @@ import {
 } from "@saint/contracts";
 import { PROVIDER_DESCRIPTORS } from "@saint/shared/providerMetadata";
 import { sameAppSnapShortcut } from "@saint/shared/appSnapShortcut";
-import { getModelCapabilities, getModelOptions } from "@saint/shared/model";
 import { isDefaultModelProvider } from "~/composerDraftModels";
 import { SafariAccessSetupButton } from "../components/SafariAccessOnboarding";
 import { createFileRoute, useSearch } from "@tanstack/react-router";
@@ -42,7 +41,6 @@ import {
   normalizeTerminalFontSizePx,
   isGitTextGenerationSettingsDirty,
   LAST_USED_MODEL_VALUE,
-  MODEL_DEFAULT_EFFORT_VALUE,
   TERMINAL_FONT_FAMILY_SUGGESTIONS,
   useAppSettings,
 } from "../appSettings";
@@ -58,6 +56,7 @@ import {
   UpdatesSettingsPanel,
 } from "~/components/settings/DesktopSettingsPanels";
 import { ComputerSettingsPanel } from "~/components/settings/ComputerSettingsPanel";
+import { DefaultModelSettingsRows } from "~/components/settings/DefaultModelSettingsRows";
 import { ModelsSettingsPanel } from "~/components/settings/ModelsSettingsPanel";
 import {
   isProviderInstallSettingsDirty,
@@ -681,25 +680,6 @@ function SettingsRouteView() {
     );
   };
 
-  // The pinned default model and its effort levels (Claude and Codex only).
-  const defaultModelOption = isDefaultModelProvider(settings.defaultProvider)
-    ? getModelOptions(settings.defaultProvider).find(
-        (option) => option.slug === settings.defaultModel,
-      )
-    : undefined;
-  const modelEffortLevels = defaultModelOption
-    ? getModelCapabilities(settings.defaultProvider, defaultModelOption.slug).reasoningEffortLevels
-    : [];
-  const defaultEffortLevels = modelEffortLevels.length
-    ? [
-        { value: "auto", label: "Auto" },
-        ...modelEffortLevels.filter((level) => level.value !== "auto"),
-      ]
-    : [];
-  const defaultEffortLevel = defaultEffortLevels.find(
-    (level) => level.value === settings.defaultEffort,
-  );
-
   const renderGeneralPanel = () => (
     <div className="space-y-6">
       <SafariAccessSetupButton />
@@ -711,7 +691,14 @@ function SettingsRouteView() {
             settings.defaultProvider !== defaults.defaultProvider ? (
               <SettingResetButton
                 label="default provider"
-                onClick={() => updateSettings({ defaultProvider: defaults.defaultProvider })}
+                onClick={() =>
+                  // The pinned model and effort belong to the previous provider.
+                  updateSettings({
+                    defaultProvider: defaults.defaultProvider,
+                    defaultModel: defaults.defaultModel,
+                    defaultEffort: defaults.defaultEffort,
+                  })
+                }
               />
             ) : null
           }
@@ -762,83 +749,12 @@ function SettingsRouteView() {
         />
 
         {isDefaultModelProvider(settings.defaultProvider) ? (
-          <>
-            <SettingsRow
-              title="Default model"
-              description="Model every new chat starts with, so you do not pick it again. Last used keeps the model you chose most recently."
-              resetAction={
-                settings.defaultModel !== defaults.defaultModel ? (
-                  <SettingResetButton
-                    label="default model"
-                    onClick={() =>
-                      updateSettings({
-                        defaultModel: defaults.defaultModel,
-                        defaultEffort: defaults.defaultEffort,
-                      })
-                    }
-                  />
-                ) : null
-              }
-              control={
-                <SettingsSelectControl
-                  value={defaultModelOption?.slug ?? LAST_USED_MODEL_VALUE}
-                  onValueChange={(value) =>
-                    updateSettings({
-                      defaultModel: value,
-                      // Effort levels differ per model.
-                      defaultEffort: defaults.defaultEffort,
-                    })
-                  }
-                  ariaLabel="Default model"
-                  valueContent={defaultModelOption?.name ?? "Last used"}
-                >
-                  <SelectItem hideIndicator value={LAST_USED_MODEL_VALUE}>
-                    Last used
-                  </SelectItem>
-                  {getModelOptions(settings.defaultProvider).map((option) => (
-                    <SelectItem hideIndicator key={option.slug} value={option.slug}>
-                      {option.name}
-                    </SelectItem>
-                  ))}
-                </SettingsSelectControl>
-              }
-            />
-            {defaultModelOption && defaultEffortLevels.length > 0 ? (
-              <SettingsRow
-                title="Default effort"
-                description="Reasoning effort every new chat starts with. Model default leaves it to the model."
-                resetAction={
-                  settings.defaultEffort !== defaults.defaultEffort ? (
-                    <SettingResetButton
-                      label="default effort"
-                      onClick={() => updateSettings({ defaultEffort: defaults.defaultEffort })}
-                    />
-                  ) : null
-                }
-                control={
-                  <SettingsSelectControl
-                    value={defaultEffortLevel?.value ?? MODEL_DEFAULT_EFFORT_VALUE}
-                    onValueChange={(value) =>
-                      updateSettings({
-                        defaultEffort: value,
-                      })
-                    }
-                    ariaLabel="Default effort"
-                    valueContent={defaultEffortLevel?.label ?? "Model default"}
-                  >
-                    <SelectItem hideIndicator value={MODEL_DEFAULT_EFFORT_VALUE}>
-                      Model default
-                    </SelectItem>
-                    {defaultEffortLevels.map((level) => (
-                      <SelectItem hideIndicator key={level.value} value={level.value}>
-                        {level.label}
-                      </SelectItem>
-                    ))}
-                  </SettingsSelectControl>
-                }
-              />
-            ) : null}
-          </>
+          <DefaultModelSettingsRows
+            provider={settings.defaultProvider}
+            settings={settings}
+            defaults={defaults}
+            updateSettings={updateSettings}
+          />
         ) : null}
 
         <SettingsRow

@@ -1696,7 +1696,7 @@ const MARKDOWN_COMPONENTS: Components = {
         context.body.length > 0 ? `${context.header}\n${context.body}` : context.header;
       return (
         <TechnicalBidiIsolate active={usesAutomaticBlockDirection}>
-          <TerminalContextInlineChip label={context.header} tooltipText={tooltipText} />
+          <TerminalContextInlineChip label={context.header} tooltipText={tooltipText} selectable />
         </TechnicalBidiIsolate>
       );
     },

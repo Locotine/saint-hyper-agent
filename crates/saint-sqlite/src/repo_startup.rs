@@ -134,6 +134,29 @@ impl SqliteStore {
         Ok(row.optional()?)
     }
 
+    /// Completes the handoffs that earlier servers saved without a time and a status. The app
+    /// cannot read such a thread, nor any list with it.
+    pub fn complete_handoffs(&self) -> Result<usize, SqliteStoreError> {
+        let threads = self.conn.execute(
+            "UPDATE projection_threads
+             SET handoff_json = json_set(handoff_json, '$.importedAt', created_at,
+                                         '$.bootstrapStatus', 'pending')
+             WHERE json_valid(handoff_json) AND json_type(handoff_json) = 'object'
+               AND json_extract(handoff_json, '$.importedAt') IS NULL",
+            [],
+        )?;
+        self.conn.execute(
+            "UPDATE orchestration_events
+             SET payload_json = json_set(payload_json, '$.handoff.importedAt', occurred_at,
+                                         '$.handoff.bootstrapStatus', 'pending')
+             WHERE event_type = 'thread.created'
+               AND json_type(payload_json, '$.handoff') = 'object'
+               AND json_extract(payload_json, '$.handoff.importedAt') IS NULL",
+            [],
+        )?;
+        Ok(threads)
+    }
+
     /// The live threads that sleep, and until when.
     pub fn snoozed_threads(&self) -> Result<Vec<(String, String)>, SqliteStoreError> {
         let mut rows = self.conn.prepare(
@@ -142,6 +165,28 @@ impl SqliteStore {
         )?;
         let rows = rows.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
         Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// The tool call that launched a Claude subagent of the thread, by the subagent's task id.
+    /// Later runs of it were started by other calls.
+    pub fn launching_call(
+        &self,
+        thread_id: &str,
+        task_id: &str,
+    ) -> Result<Option<String>, SqliteStoreError> {
+        let call = self.conn.query_row(
+            "SELECT json_extract(payload_json, '$.toolUseId') AS call
+             FROM projection_thread_activities
+             WHERE thread_id IN (SELECT ?1 UNION
+                    SELECT thread_id FROM projection_threads WHERE parent_thread_id = ?1)
+                AND kind = 'task.started'
+                AND json_extract(payload_json, '$.taskId') = ?2
+                AND call NOT LIKE 'task:%'
+             ORDER BY sequence IS NOT NULL, sequence, created_at, rowid LIMIT 1",
+            params![thread_id, task_id],
+            |row| row.get(0),
+        );
+        Ok(call.optional()?)
     }
 
     /// Oldest first within each thread.

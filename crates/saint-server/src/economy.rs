@@ -127,6 +127,10 @@ fn idle_limit(settings: &Value, level: &str) -> Duration {
 /// Stops the thread's idle process and writes down that the agent sleeps. False when it has
 /// none, or a turn took it meanwhile.
 pub(crate) fn hibernate(state: &AppState, thread: &str, reason: &str, idle_for: Duration) -> bool {
+    // Its background tasks are at work.
+    if state.turn_runtime.background_thread_ids().contains(thread) {
+        return false;
+    }
     if !state.claude_processes.stop_idle_since(thread, idle_for) {
         return false;
     }

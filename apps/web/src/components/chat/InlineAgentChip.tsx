@@ -6,7 +6,9 @@
 // Exports: InlineAgentChip
 
 import { BotIcon } from "~/lib/icons";
+import { cn } from "~/lib/utils";
 import {
+  CHAT_INLINE_BOX_CHIP_CLASS_NAME,
   COMPOSER_INLINE_AGENT_CHIP_CLASS_NAME,
   COMPOSER_INLINE_AGENT_CHIP_ICON_CLASS_NAME,
   resolveAgentChipColor,
@@ -17,7 +19,7 @@ export const InlineAgentChip = function InlineAgentChip(props: { alias: string; 
   const colors = resolveAgentChipColor(props.color);
   return (
     <span
-      className={COMPOSER_INLINE_AGENT_CHIP_CLASS_NAME}
+      className={cn(COMPOSER_INLINE_AGENT_CHIP_CLASS_NAME, CHAT_INLINE_BOX_CHIP_CLASS_NAME)}
       style={{ backgroundColor: colors.bg, color: colors.text }}
     >
       <InlineChipContent

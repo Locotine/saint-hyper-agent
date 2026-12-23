@@ -1538,10 +1538,12 @@ export function hasLiveTurnTakenOver(input: {
   if (!input.localDispatch) {
     return false;
   }
-  if (input.phase === "running" || input.phase === "connecting") {
+  if (input.session?.activeTurnId != null) {
     return true;
   }
-  if (input.session?.activeTurnId != null) {
+  // A starting session goes "running", "connecting" and "ready" before it names its turn. Taking
+  // that for a live turn would send every queued message at once.
+  if (input.session === null && (input.phase === "running" || input.phase === "connecting")) {
     return true;
   }
   if (input.hasPendingApproval || input.hasPendingUserInput || Boolean(input.threadError)) {
@@ -1559,7 +1561,11 @@ export function hasLiveTurnTakenOver(input: {
     input.localDispatch.latestTurnStartedAt !== (latestTurn?.startedAt ?? null);
   const completedAtChanged =
     input.localDispatch.latestTurnCompletedAt !== (latestTurn?.completedAt ?? null);
-  if (startedAtChanged || completedAtChanged) {
+  // The turn before this dispatch can still get its final timestamps.
+  const isSettledPreviousTurn =
+    input.localDispatch.latestTurnCompletedAt !== null &&
+    input.localDispatch.latestTurnTurnId === (latestTurn?.turnId ?? null);
+  if ((startedAtChanged || completedAtChanged) && !isSettledPreviousTurn) {
     return true;
   }
 

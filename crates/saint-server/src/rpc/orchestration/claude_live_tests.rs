@@ -7,7 +7,7 @@ use super::super::*;
 use super::*;
 
 const FAKE_CLAUDE: &str = r#"#!/usr/bin/env python3
-import json, os, sys
+import json, os, sys, threading, time
 args = sys.argv[1:]
 log = open(__file__ + ".log", "a")
 def note(kind, value):
@@ -29,9 +29,16 @@ def result(**extra):
          "usage": {"input_tokens": 10, "cache_read_input_tokens": 30, "cache_creation_input_tokens": 0, "output_tokens": 5},
          "modelUsage": {"m": {"inputTokens": 10 * turns, "cacheReadInputTokens": 30 * turns, "cacheCreationInputTokens": 0, "outputTokens": 5 * turns, "contextWindow": 200000}},
          "total_cost_usd": 0.5 * turns, **extra})
-started = tasks = False
+def work(lines):
+    # What an agent does once the test lets it.
+    while not os.path.exists(__file__ + ".go"): time.sleep(0.01)
+    for value in lines: out(value)
+started = tasks = news = False
 for line in sys.stdin:
     msg = json.loads(line)
+    if msg["type"] == "control_response":
+        note("answer", msg["response"])
+        continue
     if msg["type"] == "control_request":
         request = msg["request"]
         note("control", request)
@@ -64,11 +71,38 @@ for line in sys.stdin:
         # Read between two tool calls: one result answers both messages.
         result(result="both", user_message_uuids=[waiting, msg["uuid"]])
         continue
+    if "news first" in text:
+        # What a resumed process says about a subagent that ended with the one before.
+        result(result="", num_turns=0, origin={"kind": "task-notification"})
+        out({"type": "assistant", "message": {"id": "late", "content": [{"type": "text", "text": "the answer"}]}})
+        result(result="the answer", user_message_uuids=[msg["uuid"]])
+        continue
+    if "only news" in text:
+        result(result="", num_turns=0, origin={"kind": "task-notification"})
+        os._exit(0)
+    if "agent works" in text:
+        out({"type": "system", "subtype": "background_tasks_changed", "tasks": [{"task_id": "b1"}]})
+        result(result="launched", user_message_uuids=[msg["uuid"]])
+        continue
+    if "agent ends" in text:
+        # The agent is done before the steer is answered; its news comes last.
+        out({"type": "system", "subtype": "background_tasks_changed", "tasks": []})
+        out({"type": "assistant", "message": {"id": "st", "content": [{"type": "text", "text": "steered"}]}})
+        result(result="steered", user_message_uuids=[msg["uuid"]])
+        news = True
+        continue
     if "two results" in text:
         result(result="first", user_message_uuids=[waiting])
     if "leave " in text:
         out({"type": "assistant", "message": {"id": "cut", "content": [{"type": "text", "text": "half"}]}})
         os._exit(int(text.split("leave ")[1]))
+    if "launch [" in text:
+        launched, later = json.loads(text[text.index("["):])
+        for value in launched: out(value)
+        out({"type": "assistant", "message": {"id": "la", "content": [{"type": "text", "text": "launched"}]}})
+        result(result="launched")
+        threading.Thread(target=work, args=(later,), daemon=True).start()
+        continue
     if "emit [" in text:
         for value in json.loads(text[text.index("["):]): out(value)
         result()
@@ -97,6 +131,9 @@ for line in sys.stdin:
         # After the context usage request, while the process waits for its next turn.
         sys.stdin.readline()
         os._exit(3)
+if news:
+    out({"type": "assistant", "message": {"id": "nw", "content": [{"type": "text", "text": "the agent is done"}]}})
+    result(result="the agent is done", origin={"kind": "task-notification"})
 note("eof", None)
 "#;
 
@@ -311,6 +348,15 @@ impl Fixture {
             .into_iter()
             .map(|(_, request)| request)
             .filter(|request| request["subtype"] == subtype)
+            .collect()
+    }
+
+    fn answers(&self) -> Vec<Value> {
+        let db = self.state.db.as_ref().unwrap().lock().unwrap();
+        let messages = db.list_thread_messages_json(THREAD).unwrap().into_iter();
+        messages
+            .filter(|message| message["role"] == "assistant")
+            .map(|message| message["text"].clone())
             .collect()
     }
 
@@ -552,6 +598,165 @@ async fn a_steer_ends_the_turn_with_its_own_result_or_with_the_prompts() {
 }
 
 #[tokio::test]
+async fn news_of_a_background_task_does_not_answer_the_prompt() {
+    let f = fixture();
+    f.run("news first", json!({})).await;
+    assert_eq!(f.answers(), ["the answer"]);
+    assert!(f.idle());
+    // A process that only had news left the prompt unanswered.
+    f.run("only news", json!({})).await;
+    let states = f.payloads("turn.completed");
+    assert_eq!(states[0]["state"], "completed");
+    assert_eq!(states.last().unwrap()["state"], "interrupted");
+}
+
+#[tokio::test]
+async fn a_turn_that_waits_for_its_agent_takes_steers_meanwhile() {
+    let f = fixture();
+    f.send("agent works", json!({ "waitsForTasks": true }))
+        .await;
+    // Saint asks for the context usage once the answer is in.
+    f.wait("the answer", |f| {
+        !f.controls("get_context_usage").is_empty()
+    })
+    .await;
+    f.send("agent ends", json!({ "dispatchMode": "steer" }))
+        .await;
+    f.wait("the end", |f| f.turns_completed() == 1).await;
+    assert_eq!(f.log("prompt").len(), 2);
+    assert_eq!(f.launches(), 1);
+    assert!(!f.trace(0).iter().any(|e| e == "turn-queued"));
+    assert_eq!(f.answers(), ["steered", "the agent is done"]);
+    assert_eq!(f.payloads("turn.completed")[0]["state"], "completed");
+}
+
+const KID: &str = "subagent:t-claude:ag";
+
+/// A prompt that launches a background agent; it does `later` once [`let_work`] is called.
+fn launch(later: &Value) -> String {
+    let input = json!({ "description": "Look", "prompt": "Find it", "run_in_background": true });
+    let call = json!({ "type": "tool_use", "id": "ag", "name": "Agent", "input": input });
+    let launched = json!([
+        { "type": "assistant", "message": { "content": [call] } },
+        { "type": "system", "subtype": "background_tasks_changed", "tasks": [{ "task_id": "b" }] },
+        { "type": "system", "subtype": "task_started", "task_id": "b", "tool_use_id": "ag",
+            "subagent_type": "Explore", "description": "Look", "is_backgrounded": true },
+        { "type": "user", "message": { "content": [
+            { "type": "tool_result", "tool_use_id": "ag", "content": "launched" }] } },
+    ]);
+    format!("launch {}", json!([launched, later]))
+}
+
+/// The agent finds something and ends, and Claude reports on it.
+fn finds() -> Value {
+    json!([
+        { "type": "assistant", "parent_tool_use_id": "ag",
+            "message": { "content": [{ "type": "text", "text": "Found" }] } },
+        { "type": "system", "subtype": "background_tasks_changed", "tasks": [] },
+        { "type": "system", "subtype": "task_notification", "task_id": "b", "tool_use_id": "ag",
+            "status": "completed" },
+        { "type": "system", "subtype": "init" },
+        { "type": "assistant", "message": { "id": "nw",
+            "content": [{ "type": "text", "text": "the agent is done" }] } },
+        { "type": "result", "subtype": "success", "is_error": false,
+            "result": "the agent is done", "origin": { "kind": "task-notification" } },
+    ])
+}
+
+fn let_work(f: &Fixture) {
+    std::fs::write(format!("{}.go", f.cli.display()), "").unwrap();
+}
+
+fn kid_said(f: &Fixture) -> Vec<Value> {
+    let db = f.state.db.as_ref().unwrap().lock().unwrap();
+    let messages = db.list_thread_messages_json(KID).unwrap().into_iter();
+    messages.map(|m| m["text"].clone()).collect()
+}
+
+fn agent_ends(f: &Fixture) -> Vec<Value> {
+    let ends = f.payloads("task.completed").into_iter();
+    ends.map(|end| end["status"].clone()).collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_chat_goes_on_while_an_agent_works_and_claude_reports_on_it() {
+    let f = fixture();
+    f.run(&launch(&finds()), json!({})).await;
+    f.wait("the agent", |f| {
+        f.state.turn_runtime.works_in_background(THREAD)
+    })
+    .await;
+    f.run("hello", json!({})).await;
+    // Stop ends what Claude itself does.
+    f.send("slow", json!({})).await;
+    f.wait("slow output", |f| f.answers().len() == 3).await;
+    f.interrupt().await;
+    f.wait("the stop", |f| f.turns_completed() == 3).await;
+    assert_eq!(f.controls("interrupt")[0]["spare_background_tasks"], true);
+    assert!(agent_ends(&f).is_empty());
+
+    let_work(&f);
+    f.wait("the report", |f| f.turns_completed() == 4).await;
+    assert_eq!(kid_said(&f), ["Find it", "Found"]);
+    assert_eq!(agent_ends(&f), ["completed"]);
+    assert_eq!(
+        f.answers(),
+        ["launched", "re: hello", "working", "the agent is done"]
+    );
+    let states: Vec<Value> = f
+        .payloads("turn.completed")
+        .iter()
+        .map(|turn| turn["state"].clone())
+        .collect();
+    assert_eq!(
+        states,
+        ["completed", "completed", "interrupted", "completed"]
+    );
+    assert_eq!(f.launches(), 1);
+    assert_eq!(f.log("prompt").len(), 3);
+    f.wait("rest", |f| {
+        f.idle() && !f.state.turn_runtime.works_in_background(THREAD)
+    })
+    .await;
+    f.run("after", json!({})).await;
+    assert_eq!(f.launches(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_that_needs_the_user_opens_a_turn() {
+    let f = fixture();
+    let asks = json!([{ "type": "control_request", "request_id": "r1", "request": {
+        "subtype": "can_use_tool", "tool_name": "Bash", "tool_use_id": "x",
+        "input": { "command": "ls" } } }]);
+    let supervised = json!({ "runtimeMode": "approval-required" });
+    f.run(&launch(&asks), supervised).await;
+    let_work(&f);
+    f.wait("the card", |f| f.payloads("approval.requested").len() == 1)
+        .await;
+    assert_eq!(f.turns_completed(), 1);
+    let card = f.payloads("approval.requested")[0]["requestId"].clone();
+    let accept = json!({ "type": "thread.approval.respond", "commandId": "yes",
+        "threadId": THREAD, "requestId": card, "decision": "accept", "createdAt": now_iso() });
+    dispatch_command(f.state.clone(), accept).await.unwrap();
+    f.wait("the answer", |f| f.log("answer").len() == 1).await;
+    assert_eq!(f.log("answer")[0].1["response"]["behavior"], "allow");
+    f.wait("the end", |f| f.turns_completed() == 2).await;
+    assert!(agent_ends(&f).is_empty());
+
+    // The agent ends with the process.
+    f.wait("rest", |f| f.idle()).await;
+    let stop = json!({ "type": "thread.session.stop", "commandId": "stop", "threadId": THREAD,
+        "createdAt": now_iso() });
+    dispatch_command(f.state.clone(), stop).await.unwrap();
+    f.wait("the agent's end", |f| agent_ends(f) == ["stopped"])
+        .await;
+    f.wait("no work", |f| {
+        !f.state.turn_runtime.works_in_background(THREAD)
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn a_turn_whose_process_leaves_without_a_result_is_not_complete() {
     let f = fixture();
     // An end without an error, a stop from outside, and a crash.
@@ -581,8 +786,9 @@ async fn processes_that_cannot_continue_are_replaced_without_losing_the_conversa
     assert_eq!(f.launches(), 2);
     assert_eq!(resumed(&f, 1), Some(session.clone()));
 
-    // Background work finishes in its own turn, so that process exits with the turn.
-    f.run("background", json!({})).await;
+    // Something acts on this turn, so it waits for its background work and the process exits.
+    f.run("background", json!({ "dispatchOrigin": "automation" }))
+        .await;
     assert!(!f.idle());
     // A login failure is remembered by the process.
     f.run("login", json!({})).await;
@@ -914,6 +1120,59 @@ async fn a_resumed_subagent_continues_in_its_own_thread() {
     };
     assert_eq!(messages("ag"), ["Find it", "Look again", "Found"]);
     assert!(messages("sm").is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_subagent_resumed_after_a_restart_continues_in_its_own_thread() {
+    let mut f = fixture();
+    let call = |id: &str, name: &str, input: Value| {
+        let call = json!({ "type": "tool_use", "id": id, "name": name, "input": input });
+        json!({ "type": "assistant", "message": { "content": [call] } })
+    };
+    let task = |subtype: &str, call: &str, status: Value| {
+        json!({ "type": "system", "subtype": subtype, "task_id": "b", "status": status,
+            "subagent_type": "Explore", "tool_use_id": call, "is_backgrounded": true })
+    };
+    let first = json!([
+        call(
+            "ag",
+            "Agent",
+            json!({ "description": "Look", "prompt": "Find it" })
+        ),
+        task("task_started", "ag", Value::Null),
+    ]);
+    f.run(&format!("emit {first}"), json!({})).await;
+    // The user stops the subagent, then the server restarts.
+    let kid = format!("subagent:{THREAD}:ag");
+    let stop = json!({ "type": "thread.turn.interrupt", "commandId": "stop-kid",
+        "threadId": kid, "createdAt": now_iso() });
+    dispatch_command(f.state.clone(), stop).await.unwrap();
+    f.state = Arc::new(AppState::from_config((*f.state.config).clone()));
+
+    // Claude names the first call in what the subagent does, and the new one in its task.
+    let again = json!([
+        call("sm", "SendMessage", json!({ "to": "b", "message": "Look again" })),
+        task("task_started", "sm", Value::Null),
+        { "type": "assistant", "parent_tool_use_id": "ag",
+            "message": { "content": [{ "type": "text", "text": "Found" }] } },
+        task("task_notification", "sm", json!("completed")),
+    ]);
+    f.run(&format!("emit {again}"), json!({})).await;
+    let statuses: Vec<Value> = replay_events(&f.state, 0, Some(&kid))
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|event| event["type"] == "thread.session-set")
+        .map(|event| event["payload"]["session"]["status"].clone())
+        .collect();
+    assert_eq!(statuses, ["interrupted", "running", "ready"]);
+    let db = f.state.db.as_ref().unwrap().lock().unwrap();
+    let messages = db.list_thread_messages_json(&kid).unwrap().into_iter();
+    let texts: Vec<Value> = messages.map(|m| m["text"].clone()).collect();
+    assert_eq!(texts, ["Find it", "Look again", "Found"]);
+    let split = format!("subagent:{THREAD}:task:b");
+    assert!(db.get_thread_shell_json(&split).unwrap().is_none());
 }
 
 #[tokio::test(flavor = "multi_thread")]
