@@ -1,5 +1,29 @@
 # Changelog
 
+## 2.0.1 — 2026-12-23
+
+**Claude chats stay free while subagents work, and hand-offs, the message queue, remote hosts and the usage ring are fixed.**
+
+### Changed
+
+- A Claude chat is free as soon as Claude has answered, also while its background subagents work: new messages go to the same session at once, Stop ends only what Claude itself does, and Claude reports in a new turn when a subagent is done.
+- **Default model**: Settings lists the models and effort levels Claude and Codex really offer instead of a built-in list, and new chats use a model Saint does not know yet.
+
+### Fixed
+
+- The first message after stopping a Claude chat with a background subagent is answered. News of the stopped subagent no longer counts as the answer.
+- A Claude subagent that is resumed after a server restart continues in its own thread and shows as running, instead of splitting into a second thread.
+- Messages queued above the composer go out one by one again, each after the answer to the one before, instead of all at once when a turn ends.
+- **Hand off thread** to a new thread works again. It used to fail and leave the app unable to load any thread; Saint repairs such threads when it starts.
+- Skill, file, agent, link and terminal chips in the chat can be selected, and a copied passage keeps their words.
+- An agent on a remote SSH host that reads another thread no longer freezes the Saint server there, which stopped every chat and subagent on that host.
+- Claude's usage ring no longer disappears with "Not signed in" when the saved token has expired. Saint asks a short Claude session for the usage instead, which sends no prompt.
+
+### Not verified
+
+- The built desktop app, macOS and a real remote SSH host were not tried by hand with these changes. The turn, hand-off and subagent changes were tried with the real Claude and Codex on Linux.
+- Changing the runtime mode or the maximum effort while Claude's subagents work still restarts Claude and stops them. A Claude CLI that does not know the new interrupt option also stops them on Stop.
+
 ## 2.0.0 — 2026-12-23
 
 **Completes the move to the native Rust server: the agent gateway, automations, hubs, Computer and the in-app browser now run on it. Saint now supports four providers (Claude, Codex, Antigravity and OpenCode) plus self-hosted models, and Saint Beta is retired.**

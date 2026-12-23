@@ -16,7 +16,7 @@
   </p>
 
   <p>
-    <a href="https://github.com/Locotine/saint-hyper-agent/releases/latest">⬇️ Download v2.0.0</a>
+    <a href="https://github.com/Locotine/saint-hyper-agent/releases/latest">⬇️ Download v2.0.1</a>
     &nbsp;·&nbsp;
     <a href="./docs/README.md">📚 Documentation</a>
     &nbsp;·&nbsp;
@@ -41,7 +41,7 @@
 <br />
 
 > [!NOTE]
-> Saint Hyper Agent is under active development. The current release is **v2.0.0** — see [CHANGELOG.md](./CHANGELOG.md) for the complete version history.
+> Saint Hyper Agent is under active development. The current release is **v2.0.1** — see [CHANGELOG.md](./CHANGELOG.md) for the complete version history.
 
 ## 🧭 Workspace Architecture
 
@@ -147,7 +147,7 @@ See [docs/external-mcp.md](./docs/external-mcp.md) for scoped External MCP setup
 
 ### Desktop Application
 
-The latest release is **v2.0.0** (see [CHANGELOG.md](./CHANGELOG.md)). Download from [GitHub Releases](https://github.com/Locotine/saint-hyper-agent/releases) or build from source. Installed apps auto-update from the same feed.
+The latest release is **v2.0.1** (see [CHANGELOG.md](./CHANGELOG.md)). Download from [GitHub Releases](https://github.com/Locotine/saint-hyper-agent/releases) or build from source. Installed apps auto-update from the same feed.
 
 | Platform                      | Artifact                                     | Install                                                                                           |
 | :---------------------------- | :------------------------------------------- | :------------------------------------------------------------------------------------------------ |

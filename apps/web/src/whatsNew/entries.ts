@@ -22,6 +22,30 @@ import type { WhatsNewEntry } from "./logic";
 
 export const WHATS_NEW_ENTRIES: readonly WhatsNewEntry[] = [
   {
+    version: "2.0.1",
+    date: "Dec 23",
+    features: [
+      {
+        id: "chat-while-subagents-work",
+        title: "Keep Chatting While Subagents Work",
+        description:
+          "A Claude chat is free as soon as Claude has answered, even while its background subagents work. Stop ends only what Claude itself does, and Claude reports in a new turn when a subagent is done.",
+      },
+      {
+        id: "default-models-from-your-provider",
+        title: "Default Models From Your Provider",
+        description:
+          "Settings lists the models and effort levels that Claude and Codex really offer you, instead of a built-in list.",
+      },
+      {
+        id: "hand-off-queue-and-remote-fixes",
+        title: "Hand-off, Queue & Remote Fixes",
+        description:
+          "Handing a thread off to a new one works again, queued messages go out one by one, remote hosts no longer freeze when an agent reads another thread, and copied text keeps the words of its chips.",
+      },
+    ],
+  },
+  {
     version: "2.0.0",
     date: "Dec 23",
     features: [
